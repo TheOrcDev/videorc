@@ -6,9 +6,7 @@
 use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px};
 use gpui_base::Selectable as _;
 use videorc_app_core::desktop::accelerator::{self as a, accelerator_label};
-use videorc_app_core::desktop::global_shortcuts::{
-    self as g, GlobalShortcutsConfig, unavailable_reason,
-};
+use videorc_app_core::desktop::global_shortcuts::{self as g, GlobalShortcutsConfig};
 use videorc_app_core::shortcuts::{RecorderStep, shortcut_recorder_step};
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -18,7 +16,7 @@ use videorc_kit::label::static_text;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 
-use super::super::{platform, wayland};
+use super::super::platform;
 use super::SceneDialogs;
 use crate::screens::dialogs::after_open_change;
 
@@ -200,7 +198,10 @@ impl SceneDialogs {
             return div().into_any_element();
         };
         let t = theme::resolve(None, window, cx);
-        let unavailable = unavailable_reason(cfg!(target_os = "linux"), wayland());
+        // What the live registration says, as Settings → Shortcuts reads it:
+        // a Wayland session whose GlobalShortcuts portal started hears keys,
+        // so only a refused or missing portal warns.
+        let unavailable = self.hotkeys.registration().unavailable;
         let value = self
             .shortcuts_config()
             .scenes
@@ -265,11 +266,11 @@ impl SceneDialogs {
                     }),
             );
         let mut body = div().flex().flex_col().gap(px(12.));
-        if let Some(reason) = unavailable {
+        if let Some(reason) = &unavailable {
             body = body.child(
                 Alert::new("scene-key-unavailable")
                     .variant(AlertVariant::Warning)
-                    .title(reason),
+                    .title(reason.clone()),
             );
         }
         body = body.child(field);

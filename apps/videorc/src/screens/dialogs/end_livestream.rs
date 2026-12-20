@@ -76,7 +76,9 @@ impl DialogsHost {
         let mut dialog = Dialog::new("end-livestream", &self.end, title)
             .description(body)
             .size(size)
-            .close_button(false)
+            // Electron's End livestream dialog is an AlertDialog: a backdrop
+            // press never drops the question.
+            .alert()
             .on_open_change(move |open, _, window, cx| {
                 if !open {
                     after_open_change(&host, window, cx, |host, window, cx| {

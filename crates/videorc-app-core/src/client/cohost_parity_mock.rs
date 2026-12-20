@@ -66,8 +66,8 @@ impl Default for CohostParityMock {
                 "listen": false,
                 "autoChat": {
                     "talk": "bubble",
-                    "answers": { "enabled": true },
-                    "banter": { "enabled": true },
+                    "answers": { "enabled": true, "cooldownSeconds": 20 },
+                    "banter": { "enabled": true, "cooldownSeconds": 240 },
                     "greetings": { "enabled": true, "ai": true }
                 }
             }),
@@ -149,6 +149,31 @@ fn substitute_time_tokens(value: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+
+/// The `cohost.settings.set` blocks the backend replaces whole
+/// (`CohostSettingsPatch`: "the whole persona", "the whole automatic chat
+/// block", "the whole community block"); the mock must not deep-merge them,
+/// or a partial patch that wipes a block for real passes here.
+const WHOLE_SETTINGS_BLOCKS: [&str; 3] = ["autoChat", "persona", "community"];
+
+/// `cohost.settings.set` as the backend applies it: top-level fields merge,
+/// the [`WHOLE_SETTINGS_BLOCKS`] replace.
+fn apply_settings_patch(settings: &mut Value, patch: &Value) {
+    let (Some(dst), Some(src)) = (settings.as_object_mut(), patch.as_object()) else {
+        return;
+    };
+    for (key, value) in src {
+        if WHOLE_SETTINGS_BLOCKS.contains(&key.as_str()) {
+            dst.insert(key.clone(), value.clone());
+        } else if let (Some(existing), Some(_)) = (dst.get_mut(key), value.as_object())
+            && existing.is_object()
+        {
+            merge_json_object(existing, value);
+        } else {
+            dst.insert(key.clone(), value.clone());
+        }
     }
 }
 
@@ -239,7 +264,7 @@ impl CohostParityMock {
             "cohost.settings.get" => Some((Ok(self.settings.clone()), Vec::new())),
             "cohost.settings.set" => {
                 self.record(method, params);
-                merge_json_object(&mut self.settings, params);
+                apply_settings_patch(&mut self.settings, params);
                 if let Some(enabled) = params.get("enabled").and_then(Value::as_bool)
                     && let Some(obj) = self.state.as_object_mut()
                 {
@@ -609,9 +634,10 @@ impl CohostParityMock {
                 Some((Ok(result), Vec::new()))
             }
             "cohost.community.list" => {
+                // `CommunityListParams` reads `query` only; an unknown key
+                // (the card's old `search`) filters nothing for real.
                 let query = params
                     .get("query")
-                    .or_else(|| params.get("search"))
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .trim()
@@ -651,5 +677,58 @@ impl CohostParityMock {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug hunt 2026-12-19 2.1: the mock deep-merged `autoChat`, so a
+    /// partial `{ talk }` patch that wipes Greetings, Answers and Banter on
+    /// the real backend kept them here. It replaces the block, as the
+    /// backend's `CohostSettings::apply` does; other fields still merge.
+    #[test]
+    fn settings_set_replaces_the_whole_blocks_like_the_backend() {
+        let mut mock = CohostParityMock::default();
+        mock.handle_request(
+            "cohost.settings.set",
+            &json!({ "autoChat": { "talk": "suggest" }, "listen": true }),
+        )
+        .unwrap()
+        .0
+        .unwrap();
+        let auto_chat = &mock.settings["autoChat"];
+        assert_eq!(auto_chat["talk"], "suggest");
+        assert!(
+            auto_chat.get("answers").is_none() && auto_chat.get("banter").is_none(),
+            "a partial block replaces the stored one: {auto_chat}"
+        );
+        assert_eq!(mock.settings["listen"], true);
+        assert_eq!(mock.settings["sensitivity"], "balanced", "untouched");
+    }
+
+    /// Bug hunt 2026-12-19 3.3: `cohost.community.list` filters on `query`;
+    /// the mock also read `search`, hiding the card's wrong key.
+    #[test]
+    fn community_list_filters_on_query_only() {
+        let mut mock = CohostParityMock {
+            community_people: vec![
+                json!({ "id": "p1", "name": "Casey" }),
+                json!({ "id": "p2", "name": "Robin" }),
+            ],
+            ..CohostParityMock::default()
+        };
+        let count = |mock: &mut CohostParityMock, params: Value| {
+            mock.handle_request("cohost.community.list", &params)
+                .unwrap()
+                .0
+                .unwrap()["people"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(count(&mut mock, json!({ "query": "cas" })), 1);
+        assert_eq!(count(&mut mock, json!({ "search": "cas" })), 2);
     }
 }

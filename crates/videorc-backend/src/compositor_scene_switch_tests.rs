@@ -1171,6 +1171,7 @@ async fn scene_switch_artifact_fixture() {
             from: camera.scene.clone().unwrap(),
             started_at: start,
             duration: Duration::from_millis(320),
+            matches: None,
         };
         let stream_store = Arc::new(StdMutex::new(FrameStore::new(2)));
         state.compositor.lock().await.stream_frame_store = Some(stream_store.clone());
@@ -2127,6 +2128,7 @@ async fn source_edit_takeover_pixels_do_not_prove_hidden_capture_and_clear_revea
         status: crate::protocol::StreamScreenStatus::Ready,
         created_at: String::new(),
         updated_at: String::new(),
+        video: None,
     });
     let request = SourceSwitchParams {
         session_id: "proof".into(),
@@ -2301,6 +2303,7 @@ async fn windows_source_render_edit_samples_glide_without_mutating_committed_pro
         from,
         started_at: now,
         duration: Duration::from_secs(2),
+        matches: None,
     });
     let committed = compositor.source_edit_snapshot().unwrap();
     let rendered = compositor

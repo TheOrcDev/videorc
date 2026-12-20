@@ -79,6 +79,9 @@ pub struct HealthScreen {
     runtime: tokio::runtime::Handle,
     logger: Logger,
     paths: AppPaths,
+    /// The backend's folders: its support bundles are beside its database
+    /// (`~/.videorc/support-bundles` on Linux).
+    folders: crate::app::managed_folders::ManagedFolders,
     permissions: Arc<Permissions>,
     camera: Arc<Camera>,
     active: bool,
@@ -105,6 +108,8 @@ pub struct HealthScreen {
     permission_pending: Option<videorc_app_core::desktop::permissions::SystemPermissionPane>,
     export_pending: bool,
     exported: Option<PathBuf>,
+    /// U7: "Copied" on Copy details, for 2 s after a press.
+    pub(super) risk_copied: bool,
     removing: bool,
     confirm: DialogHandle,
     /// Plan 257 / P1489: Linux desktop diagnostics + keyring probe.
@@ -115,11 +120,13 @@ pub struct HealthScreen {
 }
 
 impl HealthScreen {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         studio: Arc<Studio<BackendClient>>,
         runtime: tokio::runtime::Handle,
         logger: Logger,
         paths: AppPaths,
+        folders: crate::app::managed_folders::ManagedFolders,
         permissions: Arc<Permissions>,
         camera: Arc<Camera>,
         cx: &mut Context<Self>,
@@ -261,6 +268,7 @@ impl HealthScreen {
             runtime,
             logger,
             paths,
+            folders,
             permissions,
             camera,
             active: false,
@@ -284,6 +292,7 @@ impl HealthScreen {
             permission_pending: None,
             export_pending: false,
             exported: None,
+            risk_copied: false,
             removing: false,
             confirm: DialogHandle::new(false),
             linux_keyring: None,

@@ -13,8 +13,8 @@
 //! width (the page's, as they are flush) and redraw once when it changes.
 
 use gpui::{
-    AnyElement, App, Bounds, ElementId, Entity, IntoElement, Pixels, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, App, Bounds, ElementId, Entity, IntoElement, Pixels, ScrollHandle, SharedString,
+    Window, div, prelude::*, px,
 };
 use gpui_base::ElementExt as _;
 use smallvec::SmallVec;
@@ -108,6 +108,28 @@ pub enum ConfigColumn {
     Trail,
 }
 
+impl ConfigColumn {
+    const fn index(self) -> usize {
+        match self {
+            ConfigColumn::Lead => 0,
+            ConfigColumn::Trail => 1,
+        }
+    }
+
+    const fn scroll_suffix(self) -> &'static str {
+        match self {
+            ConfigColumn::Lead => "lead-scroll",
+            ConfigColumn::Trail => "trail-scroll",
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ColumnScroll {
+    enabled: bool,
+    handle: Option<ScrollHandle>,
+}
+
 /// Flush sections in one column, two from 940 px of page with a hairline
 /// between the columns. Rows stretch: a short section leaves the pane's
 /// background below it. [`ConfigGrid::pair`] is `CONFIG_GRID_PAIR`: two
@@ -122,7 +144,7 @@ pub struct ConfigGrid {
     /// Sections built once the grid knows its column count.
     sections_for: Option<SectionsFor>,
     tracks: [Track; 2],
-    scroll: Option<ConfigColumn>,
+    scroll: [ColumnScroll; 2],
     appearance: Option<Appearance>,
 }
 
@@ -135,7 +157,7 @@ impl ConfigGrid {
             children: SmallVec::new(),
             sections_for: None,
             tracks: CONFIG_GRID_TRACKS,
-            scroll: None,
+            scroll: [ColumnScroll::default(), ColumnScroll::default()],
             appearance: None,
         }
     }
@@ -150,12 +172,23 @@ impl ConfigGrid {
 
     /// In two columns, this column scrolls on its own while the other stays
     /// in view (Captions: the controls scroll beside the pinned preview,
-    /// Electron's `CAPTIONS_PREVIEW_PIN`). The grid then takes the rest of
-    /// the page's height, as [`Self::pair`] does, so put it in a pane that
-    /// does not scroll itself; stacked, nothing scrolls inside the grid.
+    /// Electron's `CAPTIONS_PREVIEW_PIN`). Can be called for both columns
+    /// when each side scrolls independently (Scene). The grid then takes the
+    /// rest of the page's height, as [`Self::pair`] does, so put it in a pane
+    /// that does not scroll itself; stacked, nothing scrolls inside the grid.
     /// For a grid of two sections.
     pub fn scroll_column(mut self, column: ConfigColumn) -> Self {
-        self.scroll = Some(column);
+        self.scroll[column.index()].enabled = true;
+        self
+    }
+
+    /// Like [`Self::scroll_column`], wired to a caller-owned [`ScrollHandle`]
+    /// so the screen can scroll a section into view or reset scroll position.
+    pub fn scroll_column_with_handle(mut self, column: ConfigColumn, handle: ScrollHandle) -> Self {
+        self.scroll[column.index()] = ColumnScroll {
+            enabled: true,
+            handle: Some(handle),
+        };
         self
     }
 
@@ -206,11 +239,14 @@ impl RenderOnce for ConfigGrid {
         let two = self
             .two_columns
             .unwrap_or_else(|| page_width(window) >= CONFIG_GRID_TWO_COLUMNS);
-        let scroll = self.scroll.filter(|_| two);
+        let any_scroll = two && (self.scroll[0].enabled || self.scroll[1].enabled);
+        let both_scroll = two && self.scroll[0].enabled && self.scroll[1].enabled;
         // A column that scrolls on its own needs the grid to have a height.
-        let fill = self.pair || scroll.is_some();
+        let fill = self.pair || any_scroll;
         let tracks = self.tracks;
-        let scroll_id = SharedString::from(format!("{}/scroll", self.id));
+        let id = self.id.clone();
+        let scroll = self.scroll;
+        let appearance = self.appearance;
         let mut children = self.children;
         if let Some(build) = self.sections_for {
             children.extend(build(two));
@@ -225,31 +261,41 @@ impl RenderOnce for ConfigGrid {
             return grid.children(children);
         }
         // One column: `minmax(min, fr)` as a flex item (basis 0, grows by
-        // its fr, never under its min); the one that scrolls wraps its
+        // its fr, never under its min); a column that scrolls wraps its
         // section in a ScrollArea of the row's height.
-        let cell = |track: Track, column: ConfigColumn, content: Option<AnyElement>| {
-            let mut cell = div()
-                .flex()
-                .flex_col()
-                .flex_basis(px(0.0))
-                .min_w(px(track.min))
-                .min_h(px(0.0));
-            cell.style().flex_grow = Some(track.fr);
-            cell.style().flex_shrink = Some(1.0);
-            let cell = cell.when(column == ConfigColumn::Lead, |cell| {
-                // `[&>*:nth-child(odd)]:border-r`: the column hairline.
-                cell.border_r_1().border_color(hsla(t.border))
-            });
-            if scroll == Some(column) {
-                cell.child(
-                    ScrollArea::new(scroll_id.clone())
-                        .children(content)
-                        .into_any_element(),
-                )
-            } else {
-                cell.children(content)
-            }
-        };
+        let cell =
+            |track: Track, column: ConfigColumn, content: Option<AnyElement>, first: bool| {
+                let mut cell = div()
+                    .flex()
+                    .flex_col()
+                    .flex_basis(px(0.0))
+                    .min_w(px(track.min))
+                    .min_h(px(0.0));
+                cell.style().flex_grow = Some(track.fr);
+                cell.style().flex_shrink = Some(1.0);
+                let cell = cell.when(column == ConfigColumn::Lead, |cell| {
+                    // `[&>*:nth-child(odd)]:border-r`: the column hairline.
+                    cell.border_r_1().border_color(hsla(t.border))
+                });
+                let column_scroll = &scroll[column.index()];
+                if first && column_scroll.enabled {
+                    let scroll_id = if both_scroll {
+                        SharedString::from(format!("{}/{}", id, column.scroll_suffix()))
+                    } else {
+                        SharedString::from(format!("{}/scroll", id))
+                    };
+                    let mut area = ScrollArea::new(scroll_id).children(content);
+                    if let Some(handle) = column_scroll.handle.clone() {
+                        area = area.handle(handle);
+                    }
+                    if let Some(appearance) = appearance {
+                        area = area.appearance(appearance);
+                    }
+                    cell.child(area.into_any_element())
+                } else {
+                    cell.children(content)
+                }
+            };
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut cells = children.into_iter().peekable();
         while let Some(left) = cells.next() {
@@ -261,8 +307,8 @@ impl RenderOnce for ConfigGrid {
                     .flex_row()
                     .w_full()
                     .when(fill && first, |row| row.flex_1().min_h(px(0.0)))
-                    .child(cell(tracks[0], ConfigColumn::Lead, Some(left)))
-                    .child(cell(tracks[1], ConfigColumn::Trail, right))
+                    .child(cell(tracks[0], ConfigColumn::Lead, Some(left), first))
+                    .child(cell(tracks[1], ConfigColumn::Trail, right, first))
                     .into_any_element(),
             );
         }
@@ -367,6 +413,10 @@ impl RenderOnce for PageStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{
+        Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext,
+        TouchPhase, point, size,
+    };
 
     #[test]
     fn gallery_fills_by_width() {
@@ -379,5 +429,245 @@ mod tests {
         // Five a row at most, however wide.
         assert_eq!(gallery_columns(2400.0, false, true), 5);
         assert_eq!(gallery_columns(940.0, false, true), 5);
+    }
+
+    struct DualScrollHost {
+        two_columns: bool,
+        page_scroll: ScrollHandle,
+        lead_scroll: ScrollHandle,
+        trail_scroll: ScrollHandle,
+    }
+
+    impl gpui::Render for DualScrollHost {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let lead = div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(200.0))
+                        .w_full()
+                        .debug_selector(|| "lead-canvas".into()),
+                )
+                .child(div().h(px(1200.0)).w_full());
+            let trail = div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(200.0))
+                        .w_full()
+                        .debug_selector(|| "trail-top".into()),
+                )
+                .child(div().h(px(1400.0)).w_full());
+            let grid = ConfigGrid::new("test-scene-grid")
+                .tracks(SCENE_GRID)
+                .two_columns(self.two_columns)
+                .scroll_column_with_handle(ConfigColumn::Lead, self.lead_scroll.clone())
+                .scroll_column_with_handle(ConfigColumn::Trail, self.trail_scroll.clone())
+                .child(lead)
+                .child(trail);
+            let body = if self.two_columns {
+                grid.into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .child(
+                        ScrollArea::new("test-page-scroll")
+                            .handle(self.page_scroll.clone())
+                            .child(grid),
+                    )
+                    .into_any_element()
+            };
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .min_h(px(0.0))
+                .child(body)
+        }
+    }
+
+    fn wheel(window: &mut gpui::VisualTestContext, at: gpui::Point<Pixels>, dy: f32) {
+        window.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: at,
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-dy))),
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                }),
+                cx,
+            );
+        });
+        window.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dual_scroll_columns_move_independently_in_wide_mode(cx: &mut TestAppContext) {
+        let page_scroll = ScrollHandle::new();
+        let lead_scroll = ScrollHandle::new();
+        let trail_scroll = ScrollHandle::new();
+        let handle = cx.open_window(size(px(1200.0), px(600.0)), |_, _| DualScrollHost {
+            two_columns: true,
+            page_scroll: page_scroll.clone(),
+            lead_scroll: lead_scroll.clone(),
+            trail_scroll: trail_scroll.clone(),
+        });
+        let mut window = gpui::VisualTestContext::from_window(handle.into(), cx);
+        window.run_until_parked();
+
+        assert!(
+            lead_scroll.max_offset().y > px(400.0),
+            "lead column should overflow vertically: {:?}",
+            lead_scroll.max_offset()
+        );
+        assert!(
+            trail_scroll.max_offset().y > px(600.0),
+            "trail column should overflow vertically: {:?}",
+            trail_scroll.max_offset()
+        );
+
+        let lead_before = window.debug_bounds("lead-canvas").expect("lead-canvas");
+        let trail_before = window.debug_bounds("trail-top").expect("trail-top");
+
+        // Scrolling over the right column moves only the right column; the left
+        // canvas stays pinned at the exact same screen position.
+        wheel(&mut window, trail_before.center(), 240.0);
+        let lead_after_trail_scroll = window.debug_bounds("lead-canvas").expect("lead-canvas");
+        let trail_after_trail_scroll = window.debug_bounds("trail-top").expect("trail-top");
+        assert!(
+            trail_scroll.offset().y < px(-100.0),
+            "trail scroll offset should move down: {:?}",
+            trail_scroll.offset()
+        );
+        assert_eq!(
+            lead_scroll.offset().y,
+            px(0.0),
+            "lead scroll offset must not move when scrolling trail"
+        );
+        assert_eq!(
+            lead_after_trail_scroll, lead_before,
+            "lead canvas bounds must stay fixed while scrolling trail"
+        );
+        assert!(
+            trail_after_trail_scroll.origin.y < trail_before.origin.y - px(100.0),
+            "trail content must move up as trail scrolls down"
+        );
+
+        // Scrolling over the left column moves only the left column so tall
+        // lead content stays reachable without losing the right pane's offset.
+        let trail_offset_before_lead_scroll = trail_scroll.offset().y;
+        wheel(&mut window, lead_before.center(), 180.0);
+        assert!(
+            lead_scroll.offset().y < px(-100.0),
+            "lead scroll offset should move down: {:?}",
+            lead_scroll.offset()
+        );
+        assert_eq!(
+            trail_scroll.offset().y,
+            trail_offset_before_lead_scroll,
+            "trail scroll offset must not move when scrolling lead"
+        );
+    }
+
+    #[gpui::test]
+    fn narrow_mode_falls_back_to_single_page_scroll(cx: &mut TestAppContext) {
+        let page_scroll = ScrollHandle::new();
+        let lead_scroll = ScrollHandle::new();
+        let trail_scroll = ScrollHandle::new();
+        let handle = cx.open_window(size(px(800.0), px(600.0)), |_, _| DualScrollHost {
+            two_columns: false,
+            page_scroll: page_scroll.clone(),
+            lead_scroll: lead_scroll.clone(),
+            trail_scroll: trail_scroll.clone(),
+        });
+        let mut window = gpui::VisualTestContext::from_window(handle.into(), cx);
+        window.run_until_parked();
+
+        assert!(
+            page_scroll.max_offset().y > px(1000.0),
+            "stacked page should scroll as one: {:?}",
+            page_scroll.max_offset()
+        );
+        assert_eq!(
+            lead_scroll.max_offset().y,
+            px(0.0),
+            "lead column must not nest a scroll view when stacked"
+        );
+        assert_eq!(
+            trail_scroll.max_offset().y,
+            px(0.0),
+            "trail column must not nest a scroll view when stacked"
+        );
+
+        let lead_before = window.debug_bounds("lead-canvas").expect("lead-canvas");
+        wheel(&mut window, lead_before.center(), 200.0);
+        assert!(
+            page_scroll.offset().y < px(-100.0),
+            "outer page scroll should move in narrow stacked mode: {:?}",
+            page_scroll.offset()
+        );
+    }
+
+    struct SingleScrollHost;
+
+    impl gpui::Render for SingleScrollHost {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let lead = div()
+                .h(px(220.0))
+                .w_full()
+                .debug_selector(|| "pinned-lead".into());
+            let trail = div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(200.0))
+                        .w_full()
+                        .debug_selector(|| "scrolling-trail".into()),
+                )
+                .child(div().h(px(1200.0)).w_full());
+            div().flex().flex_col().size_full().min_h(px(0.0)).child(
+                ConfigGrid::new("test-single-scroll-grid")
+                    .tracks(CAPTIONS_GRID)
+                    .two_columns(true)
+                    .scroll_column(ConfigColumn::Trail)
+                    .child(lead)
+                    .child(trail),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn single_scroll_column_keeps_other_column_pinned(cx: &mut TestAppContext) {
+        let handle = cx.open_window(size(px(1200.0), px(600.0)), |_, _| SingleScrollHost);
+        let mut window = gpui::VisualTestContext::from_window(handle.into(), cx);
+        window.run_until_parked();
+
+        let lead_before = window.debug_bounds("pinned-lead").expect("pinned-lead");
+        let trail_before = window
+            .debug_bounds("scrolling-trail")
+            .expect("scrolling-trail");
+
+        wheel(&mut window, trail_before.center(), 240.0);
+
+        let lead_after = window.debug_bounds("pinned-lead").expect("pinned-lead");
+        let trail_after = window
+            .debug_bounds("scrolling-trail")
+            .expect("scrolling-trail");
+        assert_eq!(lead_after, lead_before);
+        assert!(trail_after.origin.y < trail_before.origin.y - px(100.0));
     }
 }

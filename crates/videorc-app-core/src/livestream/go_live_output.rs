@@ -21,7 +21,9 @@ use videorc_protocol::{
 use super::go_live_copy;
 use crate::studio::capture_config::VIDEO_PRESETS;
 use crate::studio::inspector::format_video_quality;
-use crate::studio::performance_check::{OutputVerdict, is_untrusted, output_verdict};
+use crate::studio::performance_check::{
+    OutputVerdict, cpu_output_verdict, cpu_recommendation, is_untrusted,
+};
 
 /// `SOFTWARE_ENCODE_BACKENDS`.
 const SOFTWARE_ENCODE_BACKENDS: [&str; 3] = [
@@ -123,14 +125,17 @@ pub fn software_stream_advice(
     {
         return None;
     }
-    if result.below_floor {
+    // The CPU encodes this stream, so the cap and the floor are the CPU
+    // ladder's, not the take's (#3117).
+    let (cpu_recommended, cpu_below_floor) = cpu_recommendation(result);
+    if cpu_below_floor {
         return Some(OutputAdvice::BelowFloor {
-            floor: result.recommended.clone(),
+            floor: cpu_recommended,
         });
     }
-    let name = preset_name(&result.recommended);
+    let name = preset_name(&cpu_recommended);
     let recommended = preset_video(&name).filter(|_| name != "custom")?;
-    if output_verdict(stream_video, Some(result)) != OutputVerdict::TooHeavy
+    if cpu_output_verdict(stream_video, Some(result)) != OutputVerdict::TooHeavy
         || pixels(stream_video) < pixels(&recommended)
         || stream_video.fps < recommended.fps
         || (pixels(stream_video) == pixels(&recommended) && stream_video.fps == recommended.fps)
@@ -183,7 +188,8 @@ pub fn cpu_compositor_stream_advice(
         return None;
     }
     let fallback = preset_video(GO_LIVE_CPU_COMPOSITOR_DEFAULT)?;
-    let name = preset_name(&result.recommended);
+    // What the CPU compositor held, not what a take on D3D11 did (#3117).
+    let name = preset_name(&cpu_recommendation(result).0);
     let target = preset_video(&name)
         .filter(|recommended| name != "custom" && pixel_rate(recommended) < pixel_rate(&fallback))
         .unwrap_or(fallback);
@@ -345,6 +351,130 @@ mod tests {
         .unwrap();
         serde_json::from_value(json!({ "running": false, "stale": false, "result": result }))
             .unwrap()
+    }
+
+    /// #3117 review: the software cap and the Go Live headroom are the CPU's
+    /// evidence. Where the check also measured the take's D3D11 path and it
+    /// disagrees, they still read each rung's own verdict.
+    #[test]
+    fn the_cpus_readers_keep_the_cpu_verdict_beside_a_d3d11_one() {
+        use PerformanceCheckRungVerdict::{Failed, Passed};
+        let on_both = |preset: &str, cpu, d3d11| {
+            let mut both = rung(preset, cpu, true);
+            both.d3d11 = Some(Box::new(rung(preset, d3d11, false)));
+            both
+        };
+        // The CPU holds 1080p30, a take on D3D11 only 720p30.
+        let measured = state(
+            "tutorial-720p30",
+            false,
+            vec![
+                on_both("tutorial-1080p30", Passed, Failed),
+                on_both("tutorial-720p30", Passed, Passed),
+            ],
+        );
+        assert_eq!(
+            software_stream_advice(
+                &video("stream-safe-1080p30"),
+                Some("software-x264"),
+                Some(&measured)
+            ),
+            None,
+            "the CPU held 1080p30, so a software stream at it is left alone"
+        );
+        // The CPU's 1080p30 pass is 2.25x a 720p30 stream: headroom.
+        let untouched = json!({ "defaultOutputPreset": "tutorial-1080p30", "targets": [] });
+        assert_eq!(
+            cpu_compositor_stream_advice(&video("tutorial-720p30"), &untouched, Some(&measured)),
+            None
+        );
+
+        // Review of #3120: the recommendation itself differs. A take holds
+        // 1080p30 on D3D11; the CPU compositor holds only 540p30.
+        let cpu_weaker = state(
+            "tutorial-1080p30",
+            false,
+            vec![
+                on_both("tutorial-1080p30", Failed, Passed),
+                rung("tutorial-720p30", Failed, true),
+                rung("tutorial-540p30", Passed, true),
+            ],
+        );
+        let stepped_to = |advice: Option<OutputAdvice>| match advice {
+            Some(OutputAdvice::StepDown { reason, video, .. }) => {
+                Some((reason, video.width, video.height, video.fps))
+            }
+            _ => None,
+        };
+        // The take's 1080p30 used to leave this software stream alone, and
+        // to cap a 4K request at 1080p30, which the CPU cannot hold.
+        for stream in ["stream-safe-1080p30", "record-4k30"] {
+            assert_eq!(
+                stepped_to(software_stream_advice(
+                    &video(stream),
+                    Some("software-x264"),
+                    Some(&cpu_weaker)
+                )),
+                Some((StepDownReason::Encoder, 960, 540, 30)),
+                "{stream}"
+            );
+        }
+        // Go Live: the smaller output the CPU held, not the 720p30 default.
+        assert_eq!(
+            stepped_to(cpu_compositor_stream_advice(
+                &video("tutorial-1080p30"),
+                &untouched,
+                Some(&cpu_weaker)
+            )),
+            Some((StepDownReason::GoLiveHeadroom, 960, 540, 30))
+        );
+
+        // The CPU compositor holds 1080p30; a take on D3D11 only 540p30.
+        let cpu_stronger = state(
+            "tutorial-540p30",
+            false,
+            vec![
+                on_both("tutorial-1080p30", Passed, Failed),
+                on_both("tutorial-720p30", Passed, Failed),
+                on_both("tutorial-540p30", Passed, Passed),
+            ],
+        );
+        assert_eq!(
+            software_stream_advice(
+                &video("stream-safe-1080p30"),
+                Some("software-x264"),
+                Some(&cpu_stronger)
+            ),
+            None,
+            "the take's 540p30 is no cap for a stream the CPU held"
+        );
+        // No headroom for a 1080p30 stream: 720p30, not the take's 540p30.
+        assert_eq!(
+            stepped_to(cpu_compositor_stream_advice(
+                &video("tutorial-1080p30"),
+                &untouched,
+                Some(&cpu_stronger)
+            )),
+            Some((StepDownReason::GoLiveHeadroom, 1280, 720, 30))
+        );
+
+        // Nothing held on the CPU: its floor, though a take held 720p30.
+        let cpu_nothing = state(
+            "tutorial-720p30",
+            false,
+            vec![
+                on_both("tutorial-720p30", Failed, Passed),
+                rung("tutorial-540p30", Failed, true),
+            ],
+        );
+        assert!(matches!(
+            software_stream_advice(
+                &video("stream-safe-1080p30"),
+                Some("software-x264"),
+                Some(&cpu_nothing)
+            ),
+            Some(OutputAdvice::BelowFloor { floor }) if (floor.width, floor.height) == (960, 540)
+        ));
     }
 
     /// P833: a CPU encoder that can't hold the stream; nothing held at all.

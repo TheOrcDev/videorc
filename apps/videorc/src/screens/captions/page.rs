@@ -446,14 +446,28 @@ impl CaptionsPanel {
                                     )),
                             ),
                     )
-                    .child(backdrop_control.on_change(move |value, _, app| {
-                        if let Some(backdrop) = PreviewBackdrop::parse(value.as_ref()) {
-                            let _ = this.update(app, |this, cx| {
-                                this.backdrop = backdrop;
-                                cx.notify();
-                            });
-                        }
-                    })),
+                    // U16: the switch changes only the preview's backdrop,
+                    // so it says so on screen, not only to a screen reader.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .type_scale(text::META)
+                                    .text_color(hsla(t.muted_foreground))
+                                    .child(c::PREVIEW_BACKGROUND),
+                            )
+                            .child(backdrop_control.on_change(move |value, _, app| {
+                                if let Some(backdrop) = PreviewBackdrop::parse(value.as_ref()) {
+                                    let _ = this.update(app, |this, cx| {
+                                        this.backdrop = backdrop;
+                                        cx.notify();
+                                    });
+                                }
+                            })),
+                    ),
             )
             .into_any_element()
     }

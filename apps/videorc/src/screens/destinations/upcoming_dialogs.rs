@@ -131,7 +131,7 @@ impl DestinationsPanel {
         let busy = self.question_busy || pending_any;
         Dialog::new("scheduled-cancel", &self.cancel_dialog, title)
             .description(description)
-            .close_button(false)
+            .alert()
             .on_open_change({
                 let entity = entity.clone();
                 move |open, _, window, cx| {

@@ -3708,10 +3708,12 @@ where
 pub(crate) async fn stop_live_chat_for_session(
     state: &AppState,
     expected_session_id: &str,
+    listen_stop: crate::captions::ListenStop,
 ) -> Option<LiveChatSnapshot> {
     stop_live_chat_for_session_before_cohost_emit(
         state,
         expected_session_id,
+        listen_stop,
         std::future::ready(()),
     )
     .await
@@ -3720,6 +3722,7 @@ pub(crate) async fn stop_live_chat_for_session(
 async fn stop_live_chat_for_session_before_cohost_emit<F>(
     state: &AppState,
     expected_session_id: &str,
+    listen_stop: crate::captions::ListenStop,
     before_cohost_emit: F,
 ) -> Option<LiveChatSnapshot>
 where
@@ -3746,6 +3749,7 @@ where
         state,
         expected_session_id,
         &lifecycle_delivery,
+        listen_stop,
         before_cohost_emit,
     )
     .await;
@@ -7640,7 +7644,12 @@ mod tests {
 
         let stop_state = state.clone();
         let mut old_monitor_stop = tokio::spawn(async move {
-            stop_live_chat_for_session(&stop_state, "retired-session").await
+            stop_live_chat_for_session(
+                &stop_state,
+                "retired-session",
+                crate::captions::ListenStop::DrainWithCapture,
+            )
+            .await
         });
         assert!(
             timeout(Duration::from_millis(50), &mut old_monitor_stop)
@@ -7724,10 +7733,15 @@ mod tests {
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         let stop_state = state.clone();
         let stop = tokio::spawn(async move {
-            stop_live_chat_for_session_before_cohost_emit(&stop_state, "session-a", async move {
-                let _ = captured_tx.send(());
-                let _ = resume_rx.await;
-            })
+            stop_live_chat_for_session_before_cohost_emit(
+                &stop_state,
+                "session-a",
+                crate::captions::ListenStop::DrainWithCapture,
+                async move {
+                    let _ = captured_tx.send(());
+                    let _ = resume_rx.await;
+                },
+            )
             .await
         });
         captured_rx
@@ -7828,7 +7842,12 @@ mod tests {
 
         let scoped_state = state.clone();
         let mut scoped_stop = tokio::spawn(async move {
-            stop_live_chat_for_session(&scoped_state, "starting-session").await
+            stop_live_chat_for_session(
+                &scoped_state,
+                "starting-session",
+                crate::captions::ListenStop::DrainWithCapture,
+            )
+            .await
         });
         let explicit_state = state.clone();
         let mut explicit_stop = tokio::spawn(async move { stop_live_chat(&explicit_state).await });

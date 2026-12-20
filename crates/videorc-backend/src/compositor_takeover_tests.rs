@@ -304,3 +304,236 @@ fn the_linux_gles_plan_draws_only_the_takeover_over_the_whole_canvas() {
         }
     }
 }
+
+/// Plan 268 V2: a playing video takeover's newest frame stands in for its
+/// still on the takeover layer, with its own revision, and covers the whole
+/// frame like any takeover; a picture takeover never takes a frame.
+#[test]
+fn a_video_takeovers_frame_stands_in_for_its_still() {
+    let scene = staged_scene();
+    let red = solid(16, 9, [255, 0, 0]);
+    let still = solid(16, 9, [255, 255, 255]);
+    let frames = crate::video_takeover_player::TakeoverFrames::default();
+    let mut screen = StreamScreen {
+        id: "intro".into(),
+        name: "Intro".into(),
+        image_path: "/tmp/intro.png".into(),
+        thumbnail_path: None,
+        sort_order: 0,
+        status: crate::protocol::StreamScreenStatus::Ready,
+        created_at: String::new(),
+        updated_at: String::new(),
+        video: Some(crate::protocol::StreamScreenVideo {
+            file_path: "/tmp/intro.mp4".into(),
+            duration_ms: 1_000,
+            width: 16,
+            height: 9,
+            fps_milli: 30_000,
+            audio_path: None,
+            audio_offset_ms: 0,
+            level_db: 0.0,
+            volume_db: 0.0,
+            loop_playback: false,
+        }),
+    };
+
+    // Before the first frame: the still (the video's first frame).
+    let shown = takeover_frame_or_still(Some(&screen), Some(&still), &frames).unwrap();
+    assert_eq!(shown.content_revision, still.content_revision);
+
+    // A blue frame lands: it is drawn edge to edge in place of the still.
+    let blue_bgra: Vec<u8> = std::iter::repeat_n([255u8, 0, 0, 255], 16 * 9)
+        .flatten()
+        .collect();
+    frames.publish_for_test("intro", blue_bgra.clone(), 16, 9);
+    let shown = takeover_frame_or_still(Some(&screen), Some(&still), &frames).unwrap();
+    assert!(shown.content_revision > still.content_revision);
+    assert_eq!(
+        shown.image_path, still.image_path,
+        "the frame keeps the still's path"
+    );
+    for canvas in [LANDSCAPE, PORTRAIT] {
+        let frame = render(canvas, &scene, Some(&shown), &red);
+        assert_only(
+            &frame,
+            canvas,
+            [0, 0, 255],
+            &format!("video frame on {canvas:?}"),
+        );
+    }
+
+    // The next frame has a new revision, so every keyed path re-uploads.
+    frames.publish_for_test("intro", blue_bgra, 16, 9);
+    let next = takeover_frame_or_still(Some(&screen), Some(&still), &frames).unwrap();
+    assert!(next.content_revision > shown.content_revision);
+
+    // A picture takeover with the same id never takes a frame.
+    screen.video = None;
+    let picture = takeover_frame_or_still(Some(&screen), Some(&still), &frames).unwrap();
+    assert_eq!(picture.content_revision, still.content_revision);
+    // No takeover, nothing drawn.
+    assert!(takeover_frame_or_still(None, Some(&still), &frames).is_none());
+}
+
+/// A solid straight-BGRA frame of `rgb`, as the takeover player publishes.
+fn solid_bgra(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    std::iter::repeat_n([rgb[2], rgb[1], rgb[0], 255u8], (width * height) as usize)
+        .flatten()
+        .collect()
+}
+
+/// The frame's centre luma is `rgb`'s.
+#[cfg(target_os = "macos")]
+fn assert_centre(frame: &[u8], canvas: (u32, u32), rgb: [u8; 3], what: &str) {
+    let (y, _, _) = rgb_to_yuv(rgb[0], rgb[1], rgb[2]);
+    let centre = luma_at(frame, canvas, canvas.0 / 2, canvas.1 / 2);
+    assert!(
+        centre.abs_diff(y) <= 2,
+        "{what}: centre luma {centre} is not {rgb:?}'s {y}"
+    );
+}
+
+/// W12 (12-20 app check), the macOS and platform-neutral twin of
+/// `windows_d3d11_a_moving_takeover_uploads_every_new_frame`: a moving video
+/// takeover shows each new frame, never the still and never the frame
+/// before. The frames go the whole way a tick takes them: published into the
+/// runtime's takeover slot, picked up by the render cache (`from_runtime`,
+/// and the contended-lock refresh), judged changed by the unchanged-tick
+/// key, and drawn by the CPU compositor and (when a GPU is here) by Metal,
+/// whose takeover texture sits at one layer index and one size every frame,
+/// so only the frame's revision can make it upload again.
+#[test]
+fn a_moving_takeover_shows_every_new_frame() {
+    const CANVAS: (u32, u32) = (128, 72);
+    const VIDEO: (u32, u32) = (32, 18);
+    let mut runtime = initial_compositor_state();
+    let mut snapshot = staged_scene();
+    snapshot.active_screen = Some(StreamScreen {
+        id: "intro".into(),
+        name: "Intro".into(),
+        image_path: "/tmp/intro.png".into(),
+        thumbnail_path: None,
+        sort_order: 0,
+        status: crate::protocol::StreamScreenStatus::Ready,
+        created_at: String::new(),
+        updated_at: String::new(),
+        video: Some(crate::protocol::StreamScreenVideo {
+            file_path: "/tmp/intro.mp4".into(),
+            duration_ms: 1_000,
+            width: VIDEO.0,
+            height: VIDEO.1,
+            fps_milli: 30_000,
+            audio_path: None,
+            audio_offset_ms: 0,
+            level_db: 0.0,
+            volume_db: 0.0,
+            loop_playback: false,
+        }),
+    });
+    runtime.scene = Some(snapshot.clone());
+    // The still is the video's first frame: white.
+    runtime
+        .image_sources
+        .insert("intro".into(), solid(VIDEO.0, VIDEO.1, [255, 255, 255]));
+    let red_background = solid(16, 9, [255, 0, 0]);
+    let frames = runtime.takeover_frames();
+    let generation = frames.begin();
+
+    #[cfg(target_os = "macos")]
+    let mut gpu = new_gpu_compositor(false);
+    #[cfg(target_os = "macos")]
+    if gpu.is_none() {
+        eprintln!("Metal compositor unavailable: checking the CPU path only");
+    }
+
+    let cache = CompositorRenderCache::from_runtime(&runtime);
+    let still = cache.active_image_source.clone().expect("the still shows");
+    assert_eq!(
+        cache
+            .active_still_source
+            .as_ref()
+            .map(|s| s.content_revision),
+        Some(still.content_revision)
+    );
+    let mut previous = unchanged_tick::ImageIdentity::of(&still);
+    let mut previous_revision = still.content_revision;
+
+    // Same size every frame, so nothing but the frame itself changes.
+    let colours: [[u8; 3]; 5] = [
+        [0, 0, 255],
+        [0, 255, 0],
+        [255, 0, 255],
+        [0, 0, 0],
+        [0, 255, 255],
+    ];
+    for (index, rgb) in colours.into_iter().enumerate() {
+        let bgra = solid_bgra(VIDEO.0, VIDEO.1, rgb);
+        assert!(frames.publish(generation, "intro", bgra, VIDEO.0, VIDEO.1));
+        // The render cache as a tick builds it with the runtime lock...
+        let shown = CompositorRenderCache::from_runtime(&runtime)
+            .active_image_source
+            .expect("a takeover is up");
+        // ...and as the first cache, built before any frame, refreshes when
+        // that lock is contended.
+        let mut contended = CompositorRenderCache::from_runtime(&runtime);
+        contended.active_image_source = Some(still.clone());
+        contended.refresh_takeover_frame();
+        let what = format!("frame {index} {rgb:?}");
+        assert_eq!(
+            contended
+                .active_image_source
+                .as_ref()
+                .map(|s| s.content_revision),
+            Some(shown.content_revision),
+            "{what}: the contended refresh shows the same frame"
+        );
+        assert!(
+            shown.content_revision > previous_revision,
+            "{what}: a new revision"
+        );
+        previous_revision = shown.content_revision;
+        let identity = unchanged_tick::ImageIdentity::of(&shown);
+        assert!(
+            identity != previous,
+            "{what}: the unchanged tick composes it"
+        );
+        previous = identity;
+
+        let frame = render(CANVAS, &snapshot, Some(&shown), &red_background);
+        assert_only(&frame, CANVAS, rgb, &format!("cpu {what}"));
+
+        #[cfg(target_os = "macos")]
+        if let Some(gpu) = gpu.as_mut() {
+            let inputs = CompositorRenderInputs {
+                sequence: index as u64 + 1,
+                width: CANVAS.0,
+                height: CANVAS.1,
+                snapshot: Some(&snapshot),
+                active_image_source: Some(&shown),
+                background_image_source: Some(&red_background),
+                camera_frame: None,
+                screen_frame: None,
+                caption_overlay: None,
+                highlight_overlay: None,
+                chat_overlay: None,
+                buddy_overlay: None,
+                buddy_leg: None,
+                banners: &[],
+                live_background: None,
+                shared_live_frame: None,
+                shared_live_output: None,
+            };
+            let metal = try_gpu_compose(Some(gpu), &inputs, true)
+                .expect("metal frame")
+                .yuv;
+            assert_centre(&metal, CANVAS, rgb, &format!("metal {what}"));
+        }
+    }
+
+    // The next play starts empty: the still shows again until its frame.
+    frames.begin();
+    let after = CompositorRenderCache::from_runtime(&runtime)
+        .active_image_source
+        .unwrap();
+    assert_eq!(after.content_revision, still.content_revision);
+}

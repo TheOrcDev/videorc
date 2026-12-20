@@ -81,7 +81,10 @@ impl HealthScreen {
         let Some(path) = self.exported.clone() else {
             return;
         };
-        let root = self.paths.user_data_dir.join("support-bundles");
+        // Where the backend wrote it: beside its database, which on Linux is
+        // not the app's data folder (`revealSupportBundle` reads
+        // `dirname(databasePath)`).
+        let root = self.folders.support_bundles();
         let job = self
             .runtime
             .spawn_blocking(move || checked_bundle_path(&path, &root));
@@ -164,4 +167,73 @@ fn checked_bundle_path(path: &std::path::Path, root: &std::path::Path) -> Option
     }
     let canonical = std::fs::canonicalize(path).ok()?;
     (canonical.parent()? == std::fs::canonicalize(root).ok()?).then_some(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::managed_folders::ManagedFolders;
+
+    /// A scratch folder of this test's own, removed after.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// On Linux the backend writes its bundle under `~/.videorc`, while the
+    /// app's data folder is `~/.config/Videorc`: Show in folder must check
+    /// against the backend's folder, or every bundle is refused.
+    #[test]
+    fn a_bundle_in_the_backends_folder_is_revealed_not_the_apps() {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "videorc-health-reveal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        )));
+        let backend_data = scratch.0.join("dot-videorc");
+        let app_data = scratch.0.join("config-Videorc");
+        let bundles = backend_data.join("support-bundles");
+        std::fs::create_dir_all(&bundles).unwrap();
+        std::fs::create_dir_all(app_data.join("support-bundles")).unwrap();
+        let bundle = bundles.join("videorc-support-bundle-20261219-101500Z.json");
+        std::fs::write(&bundle, "{}").unwrap();
+
+        // The old root (the app's folder) refuses the backend's bundle.
+        assert_eq!(
+            checked_bundle_path(&bundle, &app_data.join("support-bundles")),
+            None
+        );
+        // The backend's folder, as the managed roots give it, reveals it.
+        let roots = videorc_app_core::process::ManagedAssetRoots {
+            screens: backend_data.join("Screens"),
+            banners: backend_data.join("Banners"),
+            sounds: None,
+        };
+        let (tx, rx) = tokio::sync::watch::channel(videorc_app_core::BackendState::Ready {
+            generation: 1,
+            bootstrap: videorc_app_core::BackendBootstrap {
+                host: "127.0.0.1".into(),
+                port: 1,
+                token: "t".into(),
+                admin_token: "a".into(),
+                pid: 2,
+                start: None,
+                parent_pid: None,
+                managed_asset_roots: Some(roots),
+            },
+        });
+        let folders = ManagedFolders::new(rx, app_data.clone());
+        let root = folders.support_bundles();
+        assert_eq!(root, bundles);
+        assert_eq!(
+            checked_bundle_path(&bundle, &root),
+            std::fs::canonicalize(&bundle).ok()
+        );
+        drop(tx);
+    }
 }

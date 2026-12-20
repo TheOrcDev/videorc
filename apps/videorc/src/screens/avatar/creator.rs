@@ -2780,7 +2780,7 @@ fn cancel_dialog(creator: &Creator, cx: &mut Context<AvatarScreen>) -> AnyElemen
         CANCEL_TITLE,
     )
     .description(CANCEL_BODY)
-    .close_button(false)
+    .alert()
     .footer(
         Button::new("avatar-creator-cancel-keep")
             .variant(ButtonVariant::Ghost)

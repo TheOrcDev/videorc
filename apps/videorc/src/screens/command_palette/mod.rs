@@ -14,7 +14,7 @@ use std::sync::Arc;
 use videorc_app_core::buddy::copy::{AVATAR_TABS, TABS as SIDEKICK_TABS};
 use videorc_app_core::desktop::capture_protection::{self, HideMethod};
 use videorc_app_core::livestream::copy as livestream_copy;
-use videorc_app_core::livestream::go_live_copy::GO_LIVE_COMMAND;
+use videorc_app_core::livestream::go_live_copy::{GO_LIVE_COMMAND, START_RECORDING_COMMAND};
 use videorc_app_core::protocol::{SoundboardState, VirtualCameraStatus};
 use videorc_app_core::settings_page::agents::copy as agents_copy;
 use videorc_app_core::shortcuts::shortcut_accelerator;
@@ -50,6 +50,7 @@ use videorc_kit::{
 };
 
 use crate::app::hotkeys::{ShortcutActions, StudioActions};
+use crate::screens::studio::transport::{RefusalShown, start_recording_shown};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -89,6 +90,10 @@ pub enum Command {
     PlaySound(String),
     /// Stop every playing sound (P103).
     StopAllSounds,
+    /// Plan 268 C3: a 5-minute "Starting soon" countdown that ends on the
+    /// scene on stream, and its stop.
+    StartCountdown,
+    StopCountdown,
     /// One of the Avatar page's tabs, by its index in `AVATAR_TABS`.
     AvatarTab(usize),
     /// One of Sidekick's tabs, by its index in `TABS`.
@@ -99,6 +104,10 @@ pub enum Command {
     RingLight(bool),
     /// Plan 263 R4: the Studio, with the ring light's popover open.
     RingLightSettings,
+    /// Plan 269 S2: Focus zoom, to this state.
+    FocusZoom(bool),
+    /// Plan 269 S2: the Studio, with Focus zoom's popover open.
+    FocusZoomSettings,
     /// Plan 258 S5 (P089, P090): the camera's Background, as the Studio's
     /// Camera row picks it (`background.choose`).
     CameraBackground(ChoiceId),
@@ -259,6 +268,35 @@ fn ring_light_rows(state: crate::ring_light::PaletteState) -> Vec<Row> {
     ]
 }
 
+/// Plan 269 S2: "Focus zoom in" or "Focus zoom out", and "Focus zoom
+/// settings".
+fn focus_zoom_rows(state: crate::focus_zoom::PaletteState) -> Vec<Row> {
+    use crate::focus_zoom::PaletteState;
+    use videorc_app_core::studio::focus_zoom::{PALETTE_IN, PALETTE_OUT, SETTINGS_LABEL};
+    const KEYWORDS: [&str; 5] = ["zoom", "magnify", "pointer", "cursor", "code"];
+    let on = state == PaletteState::On;
+    vec![
+        Row::new(
+            "focus-zoom",
+            "Session",
+            if on { PALETTE_OUT } else { PALETTE_IN },
+            Command::FocusZoom(!on),
+            state != PaletteState::Unavailable,
+        )
+        .keywords(&KEYWORDS)
+        .context("Studio"),
+        Row::new(
+            "focus-zoom-settings",
+            "Session",
+            SETTINGS_LABEL,
+            Command::FocusZoomSettings,
+            true,
+        )
+        .keywords(&KEYWORDS)
+        .context("Studio"),
+    ]
+}
+
 const RING_LIGHT_TURN_ON: &str = "Turn on ring light";
 const RING_LIGHT_TURN_OFF: &str = "Turn off ring light";
 
@@ -367,9 +405,20 @@ impl Row {
     }
 }
 
+/// The microphone row's glyph: the microphone, as the Studio's mute button
+/// draws it (`MuteToggle`), never a speaker (release check e24c). It shows
+/// what the row will do: struck to mute, plain to unmute.
+fn microphone_icon(muted: bool) -> IconName {
+    if muted {
+        IconName::Microphone
+    } else {
+        IconName::MicrophoneSlash
+    }
+}
+
 /// Each command's glyph in Electron's palette (`command-palette.tsx`, the
 /// aliases in `icons.tsx`). Hide screen has none there. Mute picks its
-/// speaker at the row, from the microphone's state.
+/// microphone at the row, from the microphone's state.
 fn command_icon(command: &Command) -> Option<IconName> {
     Some(match command {
         Command::Page(page) => crate::app::shell::page_icon(*page),
@@ -382,8 +431,9 @@ fn command_icon(command: &Command) -> Option<IconName> {
         Command::Record => IconName::Record,
         Command::GoLive => IconName::Broadcast,
         Command::HideScreen => return None,
-        Command::Stop | Command::StopAllSounds => IconName::Stop,
-        Command::Microphone => IconName::SpeakerSlash,
+        Command::Stop | Command::StopAllSounds | Command::StopCountdown => IconName::Stop,
+        Command::StartCountdown => IconName::ArrowCounterClockwise,
+        Command::Microphone => microphone_icon(false),
         Command::Clip(_) => IconName::Scissors,
         Command::Scene(_) | Command::AddScene => IconName::SquaresFour,
         Command::SceneBackground => IconName::SlidersHorizontal,
@@ -401,6 +451,7 @@ fn command_icon(command: &Command) -> Option<IconName> {
         Command::SidekickTab(_) => IconName::UserSound,
         Command::VideorcCamera(_) | Command::CameraBackground(_) => IconName::VideoCamera,
         Command::RingLight(_) | Command::RingLightSettings => IconName::Lightbulb,
+        Command::FocusZoom(_) | Command::FocusZoomSettings => IconName::MagnifyingGlassPlus,
         Command::StopAgents => IconName::Stop,
         // `HiddenFromStreamIcon` (Phosphor's EyeClosed).
         Command::StreamManagerHidden(_) => IconName::EyeClosed,
@@ -698,6 +749,13 @@ impl CommandPalette {
     pub fn set_open_windows(&mut self, windows: OpenWindows) {
         self.windows = windows;
     }
+    /// Where ⌘K's Record says why it was refused: in the start-blocked
+    /// dialog once the main window bound it, else in the Studio's card and
+    /// toast.
+    fn record_refusal_shown(&self) -> RefusalShown {
+        RefusalShown::with_dialog(self.dialogs.is_some())
+    }
+
     pub fn bind_dialogs(&mut self, dialogs: Entity<crate::screens::dialogs::DialogsHost>) {
         self.dialogs = Some(dialogs);
     }
@@ -722,7 +780,18 @@ impl CommandPalette {
     fn catalogue(&self) -> Vec<Row> {
         let s = self.snapshot();
         let connected = self.studio.is_connected();
-        let view = TransportView::from_snapshot(&s, &StartGates::of_snapshot(&s), false);
+        // In an open talk-show room the room's reasons gate the starts, not
+        // the local scene's sources (plan 224 C-G6). Go Live's checks hold
+        // both starts while they run (B-14).
+        let go_live_pending = self.studio.go_live_now().pending;
+        let view = self.studio.with_cloud(|cloud| {
+            TransportView::from_snapshot_in_room(
+                &s,
+                &StartGates::of_snapshot(&s),
+                go_live_pending,
+                cloud,
+            )
+        });
         let globals = s.settings.studio.global_shortcuts();
         let record_key = shortcut_accelerator("record-toggle");
         // Session: the transport's starts or its stop, in its words, then
@@ -741,7 +810,7 @@ impl CommandPalette {
             Row::new(
                 "record",
                 "Session",
-                "Start recording",
+                START_RECORDING_COMMAND,
                 Command::Record,
                 view.record_enabled,
             )
@@ -755,7 +824,9 @@ impl CommandPalette {
                     "Session",
                     GO_LIVE_COMMAND,
                     Command::GoLive,
-                    connected && view.record_enabled,
+                    // Go Live's own state, never Record's (a cloud recording
+                    // running in an open room blocks Record, not Go Live).
+                    connected && view.go_live_command_enabled(),
                 )
                 .keywords(&["stream", "livestream", "broadcast"]),
             );
@@ -815,6 +886,9 @@ impl CommandPalette {
         // Plan 263 R4: the ring light's two rows; the toggle is off while
         // the platform can't draw it, its settings always open.
         rows.extend(ring_light_rows(crate::ring_light::palette_state()));
+        // Plan 269 S2: Focus zoom in or out (off while nothing can be
+        // zoomed), and its settings.
+        rows.extend(focus_zoom_rows(crate::focus_zoom::palette_state()));
         // Plan 214 E2 (`command-palette.tsx:356-380`): a mirror of Output →
         // Videorc Camera, never where the camera is hidden, off while it
         // can't run.
@@ -847,7 +921,15 @@ impl CommandPalette {
                     "facetime",
                     "other apps",
                 ])
-                .context("Output"),
+                // U17: a row that can't run says why where it says where.
+                .context(
+                    videorc_app_core::studio::virtual_camera::palette_disabled_reason(
+                        &camera,
+                        connected,
+                        crate::app::hotkeys::node_platform(),
+                    )
+                    .unwrap_or("Output"),
+                ),
             );
         }
         rows.push(
@@ -862,12 +944,7 @@ impl CommandPalette {
                 Command::Microphone,
                 connected,
             )
-            // `MuteIcon`: the speaker on while muted (Unmute), off to mute.
-            .icon(if s.settings.capture.audio.microphone_muted {
-                IconName::SpeakerHigh
-            } else {
-                IconName::SpeakerSlash
-            })
+            .icon(microphone_icon(s.settings.capture.audio.microphone_muted))
             .keywords(&["mic", "microphone", "audio", "mute", "silence"])
             .shortcut(bound_accelerator(&globals, "micToggle")),
         );
@@ -1170,6 +1247,28 @@ impl CommandPalette {
                 );
             }
         }
+        // Plan 268 C3: the countdown (the Takeover section's popover is its
+        // home and sets its title, length and end).
+        rows.push(
+            Row::new(
+                "countdown-start",
+                "Takeover",
+                "Start countdown",
+                Command::StartCountdown,
+                connected,
+            )
+            .keywords(&["countdown", "starting soon", "timer", "intro", "takeover"]),
+        );
+        rows.push(
+            Row::new(
+                "countdown-stop",
+                "Takeover",
+                "Stop countdown",
+                Command::StopCountdown,
+                connected,
+            )
+            .keywords(&["countdown", "starting soon", "timer", "stop"]),
+        );
         // Avatar and Sidekick: every tab one jump away (plans 239, 150).
         for (index, (id, label)) in AVATAR_TABS.into_iter().enumerate() {
             rows.push(
@@ -1386,6 +1485,11 @@ impl CommandPalette {
                 .run(action);
             }
             Command::RingLight(on) => crate::ring_light::set_on(on, cx),
+            Command::FocusZoom(on) => crate::focus_zoom::set_on(on, cx),
+            Command::FocusZoomSettings => {
+                cx.emit(Command::Page(PageId::Studio));
+                crate::focus_zoom::request_settings(cx);
+            }
             Command::RingLightSettings => {
                 cx.emit(Command::Page(PageId::Studio));
                 crate::ring_light::request_settings(cx);
@@ -1400,8 +1504,11 @@ impl CommandPalette {
                 }
                 let dialogs = self.dialogs.clone();
                 if command == Command::Record {
+                    // A refusal reads once: in the dialog when it is bound,
+                    // else in the Studio's card and toast.
+                    let shown = self.record_refusal_shown();
                     cx.spawn(async move |_, cx| {
-                        let outcome = studio.start_recording().await;
+                        let outcome = start_recording_shown(&studio, shown).await;
                         if let videorc_app_core::StartOutcome::Refused { message } = outcome
                             && let Some(dialogs) = dialogs
                         {
@@ -1455,6 +1562,21 @@ impl CommandPalette {
                                 .backend()
                                 .sounds_request("sounds.stop", json!({}))
                                 .await;
+                        }
+                        Command::StartCountdown => {
+                            let then = studio.scenes().on_stream_id.unwrap_or_else(|| {
+                                videorc_app_core::studio::countdown::STAY_VALUE.to_string()
+                            });
+                            let params = videorc_app_core::studio::countdown::start_params(
+                                videorc_app_core::studio::countdown::DEFAULT_TITLE,
+                                videorc_app_core::studio::countdown::DEFAULT_LENGTH_MS,
+                                videorc_app_core::studio::countdown::STILL_VALUE,
+                                &then,
+                            );
+                            let _ = studio.backend().request("countdown.start", params).await;
+                        }
+                        Command::StopCountdown => {
+                            let _ = studio.backend().request("countdown.stop", json!({})).await;
                         }
                         // `camera.setOn(on, { toastFailure: true })`: the
                         // Output page follows `virtualCamera.changed`.
@@ -2016,6 +2138,32 @@ mod tests {
         assert_check_row(nodes, "Chat in Studio", "MenuItemCheckBox", chat);
     }
 
+    /// Plan 265 follow-up: ⌘K's refused Record reads once. With the main
+    /// window's dialogs bound it is the start-blocked dialog only; before
+    /// that the Studio's "Couldn't start" card and toast are where it shows.
+    #[gpui::test]
+    fn a_refused_record_reads_in_the_dialog_once_one_is_bound(cx: &mut gpui::TestAppContext) {
+        let (_runtime, palette, window) = open_palette(cx);
+        let shown = |window: &mut gpui::VisualTestContext| {
+            window.update(|_, cx| palette.read(cx).record_refusal_shown())
+        };
+        assert_eq!(shown(window), RefusalShown::CardAndToast, "no host yet");
+        let dialogs = window.update(|_, cx| {
+            let (studio, runtime) = {
+                let palette = palette.read(cx);
+                (palette.studio.clone(), palette.runtime.clone())
+            };
+            let controls = crate::app::bridge::mirror(
+                cx,
+                studio.watch(),
+                crate::screens::studio::transport::SessionControls::of,
+            );
+            cx.new(|cx| crate::screens::dialogs::DialogsHost::new(studio, runtime, controls, cx))
+        });
+        palette.update(window, |palette, _| palette.bind_dialogs(dialogs));
+        assert_eq!(shown(window), RefusalShown::InDialog, "the host is bound");
+    }
+
     /// Gap L1: the Preview row opens the Preview window on every platform
     /// (Windows has one since plan 260 S2.3b), never a dead row.
     #[gpui::test]
@@ -2292,6 +2440,19 @@ mod tests {
         assert_eq!(
             command_icon(&Command::HideAllBanners),
             Some(IconName::ImageSquare)
+        );
+    }
+
+    /// Release check e24c: Mute microphone wore a speaker while the Studio's
+    /// mute button had moved to the microphone. Struck to mute, plain to
+    /// unmute; never a speaker.
+    #[test]
+    fn the_microphone_row_wears_the_microphone_not_a_speaker() {
+        assert_eq!(microphone_icon(false), IconName::MicrophoneSlash);
+        assert_eq!(microphone_icon(true), IconName::Microphone);
+        assert_eq!(
+            command_icon(&Command::Microphone),
+            Some(IconName::MicrophoneSlash)
         );
     }
 }

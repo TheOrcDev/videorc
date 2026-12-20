@@ -223,6 +223,9 @@ pub struct ConfirmGate {
     pub view: DialogView,
     pub entitlement: Option<String>,
     pub blocked: bool,
+    /// Only the empty title holds the start (audit U3): the primary stays
+    /// pressable, and a press shows the title's error instead of going live.
+    pub waits_on_title: bool,
     pub non_public_youtube: Vec<NonPublicYouTube>,
 }
 
@@ -272,6 +275,18 @@ pub fn confirm_gate(
         || description_issue.is_some()
         || (has_instant && draft.is_none())
         || !view.destinations_ready;
+    let waits_on_title = blocked
+        && entitlement.is_none()
+        && !captions_block_start
+        && draft.is_some()
+        && title_issue.as_deref() == Some(super::copy::ADD_A_TITLE)
+        && description_issue.is_none()
+        && !view.destinations.is_empty()
+        && view.general_errors.is_empty()
+        && view
+            .destinations
+            .iter()
+            .all(|row| row.ready || row.problem.as_deref() == Some(go_live_copy::NEEDS_A_TITLE));
     let destinations = preflight
         .map(|p| p.destinations.as_slice())
         .unwrap_or_default();
@@ -285,7 +300,155 @@ pub fn confirm_gate(
         view,
         entitlement,
         blocked,
+        waits_on_title,
         non_public_youtube: non_public_youtube(&sent, destinations, draft),
+    }
+}
+
+/// The title's error as the dialog shows it (audit U3): an empty title says
+/// so only once the streamer left the field or pressed Go live; a title
+/// that is too long or has < or > says so at once.
+pub fn shown_title_issue(issue: Option<&str>, touched: bool) -> Option<String> {
+    issue
+        .filter(|issue| touched || *issue != super::copy::ADD_A_TITLE)
+        .map(str::to_string)
+}
+
+/// The primary's words (audit U3): it counts only the destinations that are
+/// ready, so it never promises more than the "N of M ready" chip.
+pub fn ready_confirm_label(view: &DialogView) -> String {
+    let total = view.destinations.len();
+    let ready = view.destinations.iter().filter(|row| row.ready).count();
+    if total > 1 && ready > 0 {
+        go_live_copy::go_live_on(ready)
+    } else {
+        go_live_copy::GO_LIVE.to_string()
+    }
+}
+
+/// Why the primary can't be pressed, as its tooltip and description.
+/// `left_out` is whether the streamer left any destination out of this
+/// livestream in the dialog ("Go live without …"): with every one left out,
+/// the fix is Add back, not Destinations (review of #3218).
+pub fn blocked_reason(view: &DialogView, left_out: bool) -> &'static str {
+    if view.destinations.is_empty() && left_out {
+        go_live_copy::ALL_LEFT_OUT_REASON
+    } else if view.destinations.is_empty() {
+        go_live_copy::NO_DESTINATION_REASON
+    } else if view.destinations.iter().all(|row| !row.ready) {
+        go_live_copy::NONE_READY_REASON
+    } else {
+        go_live_copy::GO_LIVE_BLOCKED_REASON
+    }
+}
+
+/// A destination row's one fix (audit U22).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowFix {
+    /// Connect, Reconnect or Check again ([`sign_in_fix`]).
+    SignIn(SignInFix),
+    /// Chat needs the Videorc account.
+    VideorcSignIn,
+    /// "Go live without …": nothing else here fixes it.
+    LeaveOut,
+}
+
+/// The row's other answers, in its ⋯ menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    UseStreamKey,
+    LeaveOut,
+}
+
+/// One destination row (audit U22): one state word with its tone, the one
+/// fix, what the platform said (under the row), and the rest in ⋯.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowState {
+    pub word: &'static str,
+    /// "good", "warn", "error" or "neutral", as [`read_label`]'s tones.
+    pub tone: &'static str,
+    pub fix: Option<RowFix>,
+    pub detail: Option<String>,
+    pub more: Vec<RowAction>,
+    /// Problems lead the list: 0 not ready, 1 ready with chat limited,
+    /// 2 ready.
+    pub rank: u8,
+}
+
+pub fn row_state(row: &DestinationRow, reconnected: bool) -> RowState {
+    let dest = &row.destination;
+    let non_empty = |text: &str| (!text.is_empty()).then(|| text.to_string());
+    if !row.ready {
+        let problem = row.problem.clone().or_else(|| non_empty(&dest.message));
+        let oauth = dest.auth_mode == "oauth";
+        let (word, fix, detail) = if problem.as_deref() == Some(go_live_copy::NEEDS_A_TITLE) {
+            // The title field above is the fix.
+            (go_live_copy::STATE_NEEDS_TITLE, None, None)
+        } else if problem.as_deref() == Some(go_live_copy::VERTICAL_LEG_UNSUPPORTED) {
+            (
+                go_live_copy::STATE_NO_VERTICAL,
+                Some(RowFix::LeaveOut),
+                problem,
+            )
+        } else if let Some(sign_in) = sign_in_fix(dest, reconnected) {
+            let signed_in = dest
+                .account_label
+                .as_deref()
+                .is_some_and(|label| !label.is_empty());
+            let word = if signed_in {
+                go_live_copy::STATE_NEEDS_RECONNECT
+            } else {
+                go_live_copy::STATE_NEEDS_SIGN_IN
+            };
+            (word, Some(RowFix::SignIn(sign_in)), problem)
+        } else {
+            (
+                go_live_copy::STATE_NOT_READY,
+                Some(RowFix::LeaveOut),
+                problem,
+            )
+        };
+        let mut more = Vec::new();
+        if oauth && word != go_live_copy::STATE_NEEDS_TITLE {
+            more.push(RowAction::UseStreamKey);
+        }
+        if fix != Some(RowFix::LeaveOut) {
+            more.push(RowAction::LeaveOut);
+        }
+        return RowState {
+            word,
+            tone: "warn",
+            fix,
+            detail,
+            more,
+            rank: 0,
+        };
+    }
+    let chat = |word, tone, fix| RowState {
+        word,
+        tone,
+        fix,
+        detail: non_empty(&dest.chat_message),
+        more: Vec::new(),
+        rank: 1,
+    };
+    match (dest.chat_read.as_str(), dest.chat_write.as_str()) {
+        ("needs-videorc-sign-in", _) => chat(
+            go_live_copy::STATE_CHAT_SIGN_IN,
+            "warn",
+            Some(RowFix::VideorcSignIn),
+        ),
+        (_, "missing-scope") => chat(go_live_copy::STATE_RECONNECT_TO_SEND, "warn", None),
+        ("failed", _) | (_, "failed") => chat(go_live_copy::STATE_CHAT_FAILED, "error", None),
+        (_, "read-only") => chat(go_live_copy::STATE_CHAT_READ_ONLY, "neutral", None),
+        _ => RowState {
+            word: go_live_copy::STATE_READY,
+            tone: "good",
+            fix: None,
+            detail: None,
+            more: Vec::new(),
+            rank: 2,
+        },
     }
 }
 
@@ -452,19 +615,30 @@ pub enum PrimaryPress {
     /// ("Go live unlisted?").
     AskPrivacy,
     GoLive,
+    /// Only the empty title holds the start: show its error and put the
+    /// cursor in it (audit U3).
+    ShowTitleIssue,
 }
 
 /// `confirm` and `onKeyDown`: `can_press` is the primary's enabled state,
 /// `asks_privacy` that the privacy step has words (some YouTube destination
-/// isn't Public), `step_open` that it or the SRT Camera's ask is up.
+/// isn't Public), `step_open` that it or the SRT Camera's ask is up, and
+/// `waits_on_title` that only the empty title holds it ([`ConfirmGate`]).
 pub fn primary_press(
     can_press: bool,
     partial: bool,
     asks_privacy: bool,
     step_open: bool,
+    waits_on_title: bool,
 ) -> PrimaryPress {
-    if step_open || !can_press {
+    if step_open {
         PrimaryPress::Nothing
+    } else if !can_press {
+        if waits_on_title && !partial {
+            PrimaryPress::ShowTitleIssue
+        } else {
+            PrimaryPress::Nothing
+        }
     } else if partial {
         PrimaryPress::ContinuePartial
     } else if asks_privacy {
@@ -800,24 +974,24 @@ mod tests {
     #[test]
     fn the_primary_asks_about_privacy_before_going_live() {
         assert_eq!(
-            primary_press(true, false, true, false),
+            primary_press(true, false, true, false, false),
             PrimaryPress::AskPrivacy
         );
         assert_eq!(
-            primary_press(true, false, false, false),
+            primary_press(true, false, false, false, false),
             PrimaryPress::GoLive
         );
         assert_eq!(
-            primary_press(false, false, true, false),
+            primary_press(false, false, true, false, false),
             PrimaryPress::Nothing
         );
         assert_eq!(
-            primary_press(true, true, true, false),
+            primary_press(true, true, true, false, false),
             PrimaryPress::ContinuePartial
         );
         // ⌘↵ while the step is up is its own.
         assert_eq!(
-            primary_press(true, false, true, true),
+            primary_press(true, false, true, true, false),
             PrimaryPress::Nothing
         );
 
@@ -861,6 +1035,206 @@ mod tests {
         assert_eq!(
             super::super::go_live_privacy::confirm_step(&gate.non_public_youtube),
             None
+        );
+    }
+
+    /// Audit U3: an empty title holds the start but says so only after a
+    /// press or a blur; the primary counts only ready destinations, and a
+    /// blocked one says why.
+    #[test]
+    fn an_empty_title_waits_for_a_press_and_the_primary_counts_ready_rows() {
+        let title_issue = |id: &str| PreflightIssue {
+            target_id: Some(id.into()),
+            severity: "error".into(),
+            message: "Title is required.".into(),
+            ..PreflightIssue::default()
+        };
+        let preflight = Preflight {
+            valid: false,
+            destinations: vec![
+                destination("yt", false, "Title is required."),
+                destination("tw", false, "Title is required."),
+            ],
+            issues: vec![title_issue("yt"), title_issue("tw")],
+        };
+        let empty = MetadataDraft::default();
+        let targets = [sent("yt", "youtube", None), sent("tw", "twitch", None)];
+        let gate = confirm_gate(Some(&preflight), Some(&empty), &targets, false, None, false);
+        assert!(gate.blocked);
+        assert!(gate.waits_on_title);
+        assert_eq!(gate.view.summary.as_deref(), Some("0 of 2 ready"));
+        // Nothing is ready yet, so the primary doesn't promise two.
+        assert_eq!(ready_confirm_label(&gate.view), "Go live");
+        // Red only after the streamer left the field or pressed Go live.
+        assert_eq!(shown_title_issue(gate.title_issue.as_deref(), false), None);
+        assert_eq!(
+            shown_title_issue(gate.title_issue.as_deref(), true).as_deref(),
+            Some("Add a title before you go live.")
+        );
+        assert_eq!(
+            shown_title_issue(Some("Titles can't contain < or >."), false).as_deref(),
+            Some("Titles can't contain < or >.")
+        );
+        assert_eq!(
+            primary_press(false, false, false, false, gate.waits_on_title),
+            PrimaryPress::ShowTitleIssue
+        );
+        // A partial setup never asks for the title.
+        assert_eq!(
+            primary_press(false, true, false, false, true),
+            PrimaryPress::Nothing
+        );
+
+        // Titled: both ready, and the primary names both.
+        let titled = MetadataDraft {
+            title: "Show".into(),
+            ..MetadataDraft::default()
+        };
+        let gate = confirm_gate(
+            Some(&preflight),
+            Some(&titled),
+            &targets,
+            false,
+            None,
+            false,
+        );
+        assert!(!gate.blocked && !gate.waits_on_title);
+        assert_eq!(ready_confirm_label(&gate.view), "Go live on 2 destinations");
+
+        // One of two ready: the primary counts the one, held with a reason.
+        let one_ready = Preflight {
+            valid: false,
+            destinations: vec![
+                destination("yt", true, ""),
+                destination("tw", false, "Add a stream key."),
+            ],
+            issues: Vec::new(),
+        };
+        let gate = confirm_gate(
+            Some(&one_ready),
+            Some(&titled),
+            &targets,
+            false,
+            None,
+            false,
+        );
+        assert!(gate.blocked && !gate.waits_on_title);
+        assert_eq!(ready_confirm_label(&gate.view), "Go live on 1 destination");
+        assert_eq!(
+            blocked_reason(&gate.view, false),
+            "Fix the items above, then go live."
+        );
+        let none_ready = Preflight {
+            destinations: vec![destination("tw", false, "Add a stream key.")],
+            ..one_ready
+        };
+        let view = dialog_view(Some(&none_ready), true, false, &[]);
+        assert_eq!(ready_confirm_label(&view), "Go live");
+        assert_eq!(
+            blocked_reason(&view, false),
+            "No destination is ready. Fix one above, then go live."
+        );
+        // A destination left out while another still shows: the rows speak.
+        assert_eq!(
+            blocked_reason(&view, true),
+            "No destination is ready. Fix one above, then go live."
+        );
+        assert_eq!(
+            blocked_reason(&DialogView::default(), false),
+            "Turn on a destination in Destinations, then go live."
+        );
+        // Review of #3218: every destination on was left out in the dialog,
+        // so Destinations is not the fix; Add back is.
+        assert_eq!(
+            blocked_reason(&DialogView::default(), true),
+            "Every destination is left out. Add one back above, then go live."
+        );
+    }
+
+    /// Audit U22: one state word per row and its one fix, problems first.
+    #[test]
+    fn each_row_says_one_state_and_its_one_fix() {
+        let row = |destination: DestinationPreflight, ready: bool, problem: Option<&str>| {
+            DestinationRow {
+                destination,
+                ready,
+                problem: problem.map(str::to_string),
+            }
+        };
+        let title = row_state(
+            &row(
+                destination("yt", false, ""),
+                false,
+                Some(go_live_copy::NEEDS_A_TITLE),
+            ),
+            false,
+        );
+        assert_eq!(
+            (title.word, title.fix, title.detail, title.rank),
+            ("Needs a title", None, None, 0)
+        );
+        assert_eq!(title.more, [RowAction::LeaveOut]);
+
+        let signed_out = DestinationPreflight {
+            auth_mode: "oauth".into(),
+            platform: "youtube".into(),
+            account_label: Some("Orc channel".into()),
+            ..destination("yt", false, "Sign in to YouTube again.")
+        };
+        let state = row_state(
+            &row(signed_out.clone(), false, Some("Sign in to YouTube again.")),
+            false,
+        );
+        assert_eq!(state.word, "Needs reconnect");
+        assert_eq!(
+            state.fix,
+            Some(RowFix::SignIn(SignInFix::Connect(
+                "Reconnect YouTube…".into()
+            )))
+        );
+        assert_eq!(state.detail.as_deref(), Some("Sign in to YouTube again."));
+        assert_eq!(state.more, [RowAction::UseStreamKey, RowAction::LeaveOut]);
+
+        let key = row_state(
+            &row(
+                destination("kick", false, "Add a stream key."),
+                false,
+                Some("Add a stream key."),
+            ),
+            false,
+        );
+        assert_eq!(
+            (key.word, key.fix, key.more.len()),
+            ("Not ready", Some(RowFix::LeaveOut), 0)
+        );
+
+        let ready = |read: &str, write: &str| {
+            row_state(
+                &row(
+                    DestinationPreflight {
+                        chat_read: read.into(),
+                        chat_write: write.into(),
+                        chat_message: "Chat note.".into(),
+                        ..destination("tw", true, "")
+                    },
+                    true,
+                    None,
+                ),
+                false,
+            )
+        };
+        assert_eq!(ready("ready", "ready").word, "Ready");
+        assert_eq!(ready("ready", "ready").detail, None);
+        assert_eq!(ready("unavailable", "unavailable").word, "Ready");
+        let read_only = ready("ready", "read-only");
+        assert_eq!((read_only.word, read_only.rank), ("Chat read-only", 1));
+        assert_eq!(read_only.detail.as_deref(), Some("Chat note."));
+        assert_eq!(ready("ready", "missing-scope").word, "Reconnect to send");
+        assert_eq!(ready("failed", "ready").word, "Chat failed");
+        let videorc = ready("needs-videorc-sign-in", "ready");
+        assert_eq!(
+            (videorc.word, videorc.fix),
+            ("Chat needs sign-in", Some(RowFix::VideorcSignIn))
         );
     }
 

@@ -94,6 +94,7 @@ mod community_service;
 mod community_store;
 mod compositor;
 mod compositor_synthetic;
+mod countdown;
 mod device_checkin;
 mod device_watch;
 mod devices;
@@ -110,7 +111,11 @@ mod ffmpeg;
 mod ffmpeg_input_queue;
 mod ffmpeg_work;
 mod fifo;
+mod focus_zoom;
+mod focus_zoom_pointer;
 mod frame_store;
+#[cfg(any(target_os = "windows", test))]
+mod gpu_engine_usage;
 mod html_overlay;
 mod join_chime;
 mod output_session;
@@ -311,6 +316,8 @@ mod twitch_chat;
 mod tzdb;
 mod ui_settings;
 mod usage_stats;
+mod video_takeover;
+mod video_takeover_player;
 #[cfg(target_os = "macos")]
 mod video_toolbox_encoder;
 mod videorc_api;
@@ -339,6 +346,7 @@ mod windows_d3d11_cpu_readback;
 mod windows_d3d11_device;
 #[allow(dead_code)]
 mod windows_d3d11_encoder_contract;
+mod windows_d3d11_nv12_converter;
 #[allow(dead_code)]
 mod windows_d3d11_preview;
 #[allow(dead_code)]
@@ -6558,6 +6566,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "remote.lan.pairing.cancel"
         | "remote.lan.devices.revoke"
         | "remote.lan.devices.rename"
+        | "remote.lan.devices.role"
         | "remote.intent.ack"
         | "agent.intent.ack"
         | "remote.intent"
@@ -6586,6 +6595,9 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "scene.sources.reorder"
         | "scene.editor.draft.set"
         | "scene.editor.draft.clear"
+        // Plan 269 S1: Focus zoom in and out, and the debug pointer.
+        | "compositor.focusZoom.set"
+        | "test.focusZoom.pointer"
         | "sessions.rename"
         | "sessions.duplicate"
         | "liveChat.start"
@@ -6611,6 +6623,10 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "streamTargets.manualKey.store"
         | "streamTargets.manualKey.restorePrevious"
         | "screens.rename"
+        | "screens.setVideoOptions"
+        | "countdown.start"
+        | "countdown.extend"
+        | "countdown.stop"
         | "screens.delete"
         | "screens.reorder"
         | "screens.activate"
@@ -6653,6 +6669,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         "cloud.allowance.refresh"
         | "cloud.room.invite.rotate"
         | "cloud.room.door.set"
+        | "cloud.room.guestChannels.set"
         | "cloud.room.token.refresh"
         | "cloud.guest.decide"
         | "cloud.guest.act"
@@ -6700,6 +6717,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         "sessions.delete"
         | "sessions.delete.complete"
         | "screens.importImage"
+        | "screens.importVideo"
         | "banners.importImage"
         | "banners.importHtml"
         | "sounds.import"
@@ -6933,6 +6951,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "cloud.recordings.downloads"
         | "cloud.iso.imports"
         | "compositor.status"
+        // Plan 269 S1: Focus zoom as the backend holds it.
+        | "compositor.focusZoom.get"
         | "preview.debug.sample"
         | "preview.camera.status"
         | "preview.screen.status"
@@ -6991,6 +7011,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "streamTargets.x.liveCategories"
         | "streamTargets.x.capability"
         | "screens.list"
+        // Plan 268: the countdown's clock, read by the Studio on refresh.
+        | "countdown.status"
         | "banners.list"
         | "htmlOverlays.targets.get"
         | "htmlOverlays.status.get"
@@ -7082,6 +7104,7 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         // Plan 186: one image import process-wide, takeovers and banners
         // alike; plan 189: a sound decode shares the lane.
         "screens.importImage"
+        | "screens.importVideo"
         | "banners.importImage"
         | "banners.importHtml"
         | "sounds.import"
@@ -7110,6 +7133,7 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         "cloud.allowance.refresh"
         | "cloud.room.invite.rotate"
         | "cloud.room.door.set"
+        | "cloud.room.guestChannels.set"
         | "cloud.room.token.refresh"
         | "cloud.guest.decide"
         | "cloud.guest.act"
@@ -7141,6 +7165,9 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         | "screens.activate"
         | "screens.clear"
         | "screens.delete"
+        | "countdown.start"
+        | "countdown.extend"
+        | "countdown.stop"
         | "banners.show"
         | "banners.hide"
         | "sounds.play"
@@ -10401,8 +10428,26 @@ async fn websocket_session_with_handler_role_and_redaction(
                 };
                 // Connection-local control messages never reach the shared
                 // dispatcher (the exclusion set is per socket).
+                // Plan 267 P3: a producer's phone never relays a key its
+                // role may not send (read live, so a role change applies at
+                // once). Answered here, before admission and the relay.
+                let producer_refusal = lan_session.as_ref().and_then(|session| {
+                    crate::remote_lan_server::producer_denial(
+                        &state,
+                        &session.device_id,
+                        text.as_str(),
+                    )
+                    .map(|id| {
+                        ServerResponse::error(
+                            id,
+                            "forbidden-intent",
+                            crate::remote_lan::PRODUCER_REFUSED,
+                        )
+                    })
+                });
                 if role == BackendRole::Remote
-                    && let Some(response) = deny_remote_connection_control(text.as_str())
+                    && let Some(response) =
+                        producer_refusal.or_else(|| deny_remote_connection_control(text.as_str()))
                 {
                     if !send_tracked_reliable_websocket_item(
                         &outgoing_tx,
@@ -10826,6 +10871,18 @@ async fn apply_active_screen_output(
     state: &AppState,
     active_screen: Option<protocol::StreamScreen>,
 ) -> Result<()> {
+    // Plan 268 C1: one takeover at a time. Anything but the countdown's own
+    // takeover on the output ends a running countdown.
+    if active_screen
+        .as_ref()
+        .is_none_or(|screen| screen.id != countdown::COUNTDOWN_SCREEN_ID)
+        && state.countdown.stop().is_some()
+    {
+        state.emit_event(
+            countdown::COUNTDOWN_CHANGED_EVENT,
+            countdown::CountdownStatus::default(),
+        );
+    }
     let legacy_overlay_preparation = {
         let recording = state.recording.lock().await;
         recording
@@ -10863,7 +10920,11 @@ async fn apply_active_screen_output(
     // Standby preview uses the same compositor. Publish the takeover there
     // before changing the authoritative persisted pointer.
     let watched = active_screen.clone();
+    let playing = active_screen.clone();
     update_compositor_active_screen(state, active_screen).await;
+    // Plan 268: a video takeover plays from its first frame; anything else
+    // stops the one playing (its still is already the takeover's picture).
+    sync_video_takeover(state, playing.as_ref()).await;
     // Plan 223: the watchdog guards on this takeover from its cache, never
     // from a SQLite read on the tick (a rollback passes back through here).
     // The image's mean luma (the dark-takeover guard) is decoded here, on a
@@ -10875,6 +10936,377 @@ async fn apply_active_screen_output(
     };
     crate::watchdog::observe_takeover(state, watched.as_ref(), luma);
     Ok(())
+}
+
+/// Plan 268 V2/V3: start the video takeover on air, or stop the one
+/// playing. The picture's frames land in the compositor's takeover slot; the
+/// sound joins the bus through the soundboard's player at the instant each
+/// pass starts, so the two share one clock.
+async fn sync_video_takeover(state: &AppState, active: Option<&protocol::StreamScreen>) {
+    let previous = state.video_takeover.stop();
+    if let Some(previous) = previous.as_deref() {
+        state.soundboard.stop_takeover_sound(state, previous);
+        emit_screen_playback_stopped(state, previous);
+    }
+    let Some(screen) = active.filter(|screen| screen.status == protocol::StreamScreenStatus::Ready)
+    else {
+        return;
+    };
+    let Some(video) = screen.video.clone() else {
+        return;
+    };
+    let canvas = {
+        let compositor = state.compositor.lock().await;
+        let status = &compositor.status;
+        if status.width >= 2 && status.height >= 2 {
+            (status.width, status.height)
+        } else {
+            (1920, 1080)
+        }
+    };
+    let ffmpeg_path = resolve_ffmpeg_path_ref(None);
+    let Some(request) = video_takeover_player::PlayRequest::for_screen(
+        screen,
+        &ffmpeg_path,
+        canvas,
+        std::time::Instant::now(),
+    ) else {
+        return;
+    };
+    let runtime = tokio::runtime::Handle::current();
+    let sink_state = state.clone();
+    let screen_id = screen.id.clone();
+    let sink: video_takeover_player::PlayerSink = std::sync::Arc::new(move |event| {
+        let state = sink_state.clone();
+        let screen_id = screen_id.clone();
+        let video = video.clone();
+        match event {
+            video_takeover_player::PlayerEvent::PassStarted { generation, at } => {
+                let Some(audio_path) = video.audio_path.clone() else {
+                    return;
+                };
+                runtime.spawn(async move {
+                    // Asked again after the WAV loads, under the sound
+                    // player's lock: a takeover that came off meanwhile
+                    // starts no sound.
+                    let still_playing = || state.video_takeover.sound_may_start(generation);
+                    if !still_playing() {
+                        return;
+                    }
+                    if let Err(error) = state
+                        .soundboard
+                        .play_takeover_sound(
+                            &state,
+                            &screen_id,
+                            &audio_path,
+                            video.level_db + video.volume_db,
+                            video.audio_offset_ms,
+                            at,
+                            still_playing,
+                        )
+                        .await
+                    {
+                        tracing::warn!(%screen_id, "A video takeover's sound did not start: {error:#}");
+                    }
+                });
+            }
+            video_takeover_player::PlayerEvent::Position(position) => {
+                state.emit_event(SCREENS_PLAYBACK_EVENT, Some(position));
+            }
+            video_takeover_player::PlayerEvent::Ended { generation, .. } => {
+                runtime.spawn(async move {
+                    end_video_takeover(&state, &screen_id, generation).await;
+                });
+            }
+            video_takeover_player::PlayerEvent::Failed {
+                generation, reason, ..
+            } => {
+                // The still holds for the rest of the video's length, then
+                // the takeover comes off as if it had played: never black.
+                // The sound stops now and the Studio's bar goes away.
+                tracing::warn!(%screen_id, "A video takeover stopped playing: {reason}");
+                video_takeover_failed(&state, &screen_id, generation);
+                runtime.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(video.duration_ms)).await;
+                    end_video_takeover(&state, &screen_id, generation).await;
+                });
+            }
+        }
+    });
+    state.video_takeover.start(request, sink);
+}
+
+/// Plan 268 C1: start a countdown. Its background is drawn once at the
+/// canvas size (and saved as the synthetic takeover's still, so the startup
+/// barrier, the watchdog and a cloud room see a real picture); the clock is
+/// drawn on it once a second into the takeover slot.
+async fn start_countdown(
+    state: &AppState,
+    params: countdown::CountdownStartParams,
+) -> Result<countdown::CountdownStatus> {
+    let title = countdown::validate_start(&params)?;
+    let (width, height) = {
+        let compositor = state.compositor.lock().await;
+        let status = &compositor.status;
+        if status.width >= 2 && status.height >= 2 {
+            (status.width, status.height)
+        } else {
+            (1920, 1080)
+        }
+    };
+    let background_path = match params.background_screen_id.as_deref() {
+        Some(id) => {
+            let screen = state
+                .database
+                .list_stream_screens()?
+                .into_iter()
+                .find(|screen| screen.id == id)
+                .filter(|screen| {
+                    screen.status == protocol::StreamScreenStatus::Ready && !screen.is_video()
+                })
+                .ok_or_else(|| anyhow::anyhow!(countdown::REFUSAL_BACKGROUND))?;
+            Some(std::path::PathBuf::from(screen.image_path))
+        }
+        None => None,
+    };
+    let still_dir = state.database.screen_assets_dir();
+    let still_path = still_dir.join("countdown.png");
+    let still_for_write = still_path.clone();
+    let background = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let rgba = match background_path {
+            Some(path) => countdown::cover_background(&path, width, height)?,
+            None => countdown::starting_soon_still_rgba(width, height),
+        };
+        std::fs::create_dir_all(&still_dir)?;
+        image::save_buffer(
+            &still_for_write,
+            &rgba,
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        Ok(rgba)
+    })
+    .await
+    .context("The countdown's background worker stopped")??;
+    let screen = protocol::StreamScreen {
+        id: countdown::COUNTDOWN_SCREEN_ID.to_string(),
+        name: countdown::COUNTDOWN_SCREEN_NAME.to_string(),
+        image_path: still_path.display().to_string(),
+        thumbnail_path: None,
+        sort_order: -1,
+        status: protocol::StreamScreenStatus::Ready,
+        created_at: String::new(),
+        updated_at: String::new(),
+        video: None,
+    };
+    let started = {
+        let _transition = state.active_screen_transition.lock().await;
+        // A takeover on air comes off for the countdown (its microphone
+        // mute is given back by the Studio on this event).
+        if state.database.active_stream_screen()?.is_some() {
+            state.database.clear_active_stream_screen()?;
+            state.emit_event(
+                "screens.active.changed",
+                Option::<protocol::StreamScreen>::None,
+            );
+        }
+        state.countdown.stop();
+        apply_active_screen_output(state, Some(screen)).await?;
+        // Review fix: the countdown is running before the transition lock
+        // is released, so a `screens.activate` or `screens.clear` that
+        // follows always finds it and ends it.
+        let generation = state.takeover_frames.begin();
+        let book = countdown::CountdownBook {
+            title,
+            ends_at: std::time::Instant::now() + Duration::from_millis(params.duration_ms),
+            duration_ms: params.duration_ms,
+            background_screen_id: params.background_screen_id,
+            then_scene_id: params.then_scene_id.filter(|id| !id.trim().is_empty()),
+            generation,
+        };
+        let status = book.status(std::time::Instant::now());
+        state.countdown.start(book);
+        (generation, status)
+    };
+    let (generation, status) = started;
+    let timer_state = state.clone();
+    tokio::spawn(async move {
+        run_countdown(
+            timer_state,
+            generation,
+            std::sync::Arc::new(background),
+            width,
+            height,
+        )
+        .await;
+    });
+    Ok(status)
+}
+
+/// The countdown's clock: a new frame whenever the shown second changes,
+/// `countdown.changed` with it, and the end.
+async fn run_countdown(
+    state: AppState,
+    generation: u64,
+    background: std::sync::Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+) {
+    let mut shown: Option<u64> = None;
+    loop {
+        let Some(book) = state.countdown.current(generation) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let remaining = book.remaining(now);
+        let seconds = countdown::shown_seconds(remaining);
+        if shown != Some(seconds) {
+            let clock = countdown::format_clock(seconds);
+            let title = book.title.clone();
+            let background = background.clone();
+            let frame = tokio::task::spawn_blocking(move || {
+                countdown::render_frame(&background, width, height, &title, &clock)
+            })
+            .await
+            .ok()
+            .flatten();
+            let landed = frame.is_some_and(|bgra| {
+                state.takeover_frames.publish(
+                    generation,
+                    countdown::COUNTDOWN_SCREEN_ID,
+                    bgra,
+                    width,
+                    height,
+                )
+            });
+            if !landed {
+                // Another play took the slot: this countdown is over.
+                if state.countdown.current(generation).is_some() {
+                    state.countdown.stop();
+                    state.emit_event(
+                        countdown::COUNTDOWN_CHANGED_EVENT,
+                        countdown::CountdownStatus::default(),
+                    );
+                }
+                return;
+            }
+            shown = Some(seconds);
+            state.emit_event(countdown::COUNTDOWN_CHANGED_EVENT, book.status(now));
+        }
+        if remaining.is_zero() {
+            if let Some(scene_id) = book.then_scene_id.clone() {
+                finish_countdown(&state, generation, scene_id).await;
+                return;
+            }
+            // "Stay on the countdown": 0:00 holds until it is stopped.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        let to_next = remaining
+            .saturating_sub(Duration::from_secs(seconds.saturating_sub(1)))
+            .max(Duration::from_millis(1));
+        tokio::time::sleep(to_next.min(Duration::from_millis(250))).await;
+    }
+}
+
+/// 0:00 with a scene: the countdown comes off and the Studio puts the scene
+/// on stream (`countdown.finished`).
+async fn finish_countdown(state: &AppState, generation: u64, then_scene_id: String) {
+    if state.countdown.current(generation).is_none() {
+        return;
+    }
+    state.countdown.stop();
+    take_countdown_off(state).await;
+    state.emit_event(
+        countdown::COUNTDOWN_CHANGED_EVENT,
+        countdown::CountdownStatus::default(),
+    );
+    state.emit_event(
+        countdown::COUNTDOWN_FINISHED_EVENT,
+        countdown::CountdownFinished { then_scene_id },
+    );
+}
+
+/// The countdown's takeover leaves the output, if it is still there.
+async fn take_countdown_off(state: &AppState) {
+    let _transition = state.active_screen_transition.lock().await;
+    let on_output = state
+        .compositor
+        .lock()
+        .await
+        .active_screen()
+        .is_some_and(|screen| screen.id == countdown::COUNTDOWN_SCREEN_ID);
+    if on_output && let Err(error) = apply_active_screen_output(state, None).await {
+        tracing::warn!("The countdown did not come off the output: {error:#}");
+    }
+}
+
+/// Plan 268 (review fix): the decoder failed. The still stays up for the
+/// video's length, but its sound ramps out and `screens.playback` says
+/// `null` at once, if this play is still the one on air.
+fn video_takeover_failed(state: &AppState, screen_id: &str, generation: u64) {
+    // Marked first: a sound still loading for this play then never starts
+    // (its check runs under the sound player's lock, after this mark), and
+    // one already started is stopped just below.
+    if !state.video_takeover.mark_failed(generation) {
+        return;
+    }
+    state.soundboard.stop_takeover_sound(state, screen_id);
+    emit_screen_playback_stopped(state, screen_id);
+}
+
+/// `screens.playback`: where the video takeover on air is, or `null`.
+const SCREENS_PLAYBACK_EVENT: &str = "screens.playback";
+
+fn emit_screen_playback_stopped(state: &AppState, screen_id: &str) {
+    tracing::debug!(%screen_id, "video takeover stopped");
+    state.emit_event(
+        SCREENS_PLAYBACK_EVENT,
+        Option::<protocol::ScreenPlayback>::None,
+    );
+}
+
+/// A non-looping video takeover reached its end: it comes off, exactly as
+/// `screens.clear` takes it off (which also gives the microphone back), but
+/// only if this play is still the one on air.
+///
+/// Boxed: it re-enters `apply_active_screen_output`, which starts plays.
+fn end_video_takeover<'a>(
+    state: &'a AppState,
+    screen_id: &'a str,
+    generation: u64,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(end_video_takeover_now(state, screen_id, generation))
+}
+
+async fn end_video_takeover_now(state: &AppState, screen_id: &str, generation: u64) {
+    if state.video_takeover.playing() != Some((screen_id.to_string(), generation)) {
+        return;
+    }
+    let still_active = state
+        .database
+        .active_stream_screen()
+        .ok()
+        .flatten()
+        .is_some_and(|active| active.id == screen_id);
+    if !still_active {
+        state.video_takeover.finish(generation);
+        return;
+    }
+    match commit_active_screen_transition(state, None, || {
+        state.database.clear_active_stream_screen()
+    })
+    .await
+    {
+        Ok(()) => state.emit_event(
+            "screens.active.changed",
+            Option::<protocol::StreamScreen>::None,
+        ),
+        Err(error) => {
+            tracing::warn!(%screen_id, "A finished video takeover did not come off: {error:#}");
+        }
+    }
 }
 
 async fn apply_output_then_persist<T, ApplyOutput, Persist, RollbackOutput, RollbackFuture>(
@@ -14016,6 +14448,21 @@ async fn handle_text_message_with_role(
                 }
             }
         }
+        "remote.lan.devices.role" => {
+            match serde_json::from_value::<crate::remote_lan_server::DeviceRoleParams>(
+                command.params,
+            ) {
+                Ok(params) => match crate::remote_lan_server::set_device_role(state, params) {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err(error) => {
+                        ServerResponse::error(command.id, "remote-lan", error.to_string())
+                    }
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         "remote.chat.snapshot" => {
             // Same whitelist projection as the live events — a remote socket
             // never sees a raw LiveChatMessage.
@@ -14317,6 +14764,27 @@ async fn handle_text_message_with_role(
                         Err(error) => ServerResponse::error(
                             command.id,
                             "cloud-room-door-failed",
+                            format!("{error:#}"),
+                        ),
+                    },
+                    None => cloud_unavailable(command.id),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "cloud.room.guestChannels.set" => {
+            match serde_json::from_value::<cloud_talk::RoomGuestChannelsParams>(command.params) {
+                Ok(params) => match cloud_context(state) {
+                    Some(context) => match context
+                        .set_guest_channels(account::stored_session_token(), params.enabled)
+                        .await
+                    {
+                        Ok(status) => ServerResponse::ok(command.id, status),
+                        Err(error) => ServerResponse::error(
+                            command.id,
+                            "cloud-room-guest-channels-failed",
                             format!("{error:#}"),
                         ),
                     },
@@ -14764,7 +15232,17 @@ async fn handle_text_message_with_role(
                 let result = if command.method == "cloud.recording.start" {
                     context.recording_start().await
                 } else {
-                    context.recording_stop().await
+                    // `showId` and `recordingRun`, when given, hold the stop
+                    // to that recording of that show (plan 265: a queued
+                    // menu bar click).
+                    match named_show(&command.params)
+                        .and_then(|show_id| Ok((show_id, named_recording(&command.params)?)))
+                    {
+                        Ok((show_id, run)) => context.recording_stop_of(show_id, run).await,
+                        Err(problem) => {
+                            return ServerResponse::error(command.id, "invalid-params", problem);
+                        }
+                    }
                 };
                 match result {
                     Ok(status) => ServerResponse::ok(command.id, status),
@@ -15316,18 +15794,35 @@ async fn handle_text_message_with_role(
             }
         }
         "cloud.show.legs.end" => match cloud_context(state) {
-            Some(context) => match context.legs_end().await {
-                Ok(status) => {
-                    live_chat::stop_live_chat(state).await;
-                    if let Some(show) = status.show.as_ref() {
-                        forget_cloud_show_services(state, &show.id);
+            // `showId`, when given, holds it to that show (plan 265). Another
+            // show keeps its chat and services.
+            Some(context) => {
+                let show_id = match named_show(&command.params) {
+                    Ok(show_id) => show_id,
+                    Err(problem) => {
+                        return ServerResponse::error(command.id, "invalid-params", problem);
                     }
-                    ServerResponse::ok(command.id, status)
+                };
+                match context.legs_end_of(show_id).await {
+                    Ok(end) => {
+                        if let Some(ended) = end.ended.as_deref() {
+                            // Session-matched: a show that took the room since
+                            // keeps its chat. Listening ends at once, as on
+                            // any explicit stop.
+                            stop_talk_show_chat(state, ended, captions::ListenStop::Abort).await;
+                            if end.status.show.is_some() {
+                                forget_cloud_show_services(state, ended);
+                            }
+                        }
+                        ServerResponse::ok(command.id, end)
+                    }
+                    Err(error) => ServerResponse::error(
+                        command.id,
+                        "cloud-legs-end-failed",
+                        format!("{error:#}"),
+                    ),
                 }
-                Err(error) => {
-                    ServerResponse::error(command.id, "cloud-legs-end-failed", format!("{error:#}"))
-                }
-            },
+            }
             None => cloud_unavailable(command.id),
         },
         "remote.intent" => {
@@ -15782,6 +16277,39 @@ async fn handle_text_message_with_role(
                 }
             }
         }
+        "compositor.focusZoom.set" => {
+            match serde_json::from_value::<protocol::FocusZoomParams>(command.params) {
+                Ok(params) => {
+                    ServerResponse::ok(command.id, compositor::set_focus_zoom(state, params).await)
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "compositor.focusZoom.get" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "compositor.focusZoom.get does not accept parameters.",
+                )
+            } else {
+                ServerResponse::ok(command.id, compositor::focus_zoom_status(state).await)
+            }
+        }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.focusZoom.pointer" => {
+            match serde_json::from_value::<protocol::FocusZoomPointerParams>(command.params) {
+                Ok(params) => ServerResponse::ok(
+                    command.id,
+                    compositor::set_focus_zoom_pointer_override(state, params).await,
+                ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         "scene.editor.draft.clear" => {
             if !rpc_params_are_empty(&command.params) {
                 ServerResponse::error(
@@ -16038,21 +16566,59 @@ async fn handle_text_message_with_role(
             start_session_command(state, command, role, SessionStartKind::CloudResume).await
         }
         "session.stop" => {
-            // Buddy's listen task drains with this capture (plan 068 review).
-            stop_live_chat_for_session_stop(state).await;
+            let names_a_session = command
+                .params
+                .get("expectedSessionId")
+                .is_some_and(|id| !id.is_null());
             // Older renderers send no params; the click timestamp is telemetry
-            // only, so a malformed payload degrades to "no timestamp".
+            // only, so a malformed payload degrades to "no timestamp". One
+            // that names a session is refused instead: it must never become a
+            // stop for whatever runs.
             let stop_params = if command.params.is_null() {
                 protocol::SessionStopParams::default()
             } else {
-                serde_json::from_value::<protocol::SessionStopParams>(command.params)
-                    .unwrap_or_default()
+                match serde_json::from_value::<protocol::SessionStopParams>(command.params) {
+                    Ok(params) => params,
+                    Err(error) if names_a_session => {
+                        return ServerResponse::error(
+                            command.id,
+                            "invalid-params",
+                            error.to_string(),
+                        );
+                    }
+                    Err(_) => protocol::SessionStopParams::default(),
+                }
             };
-            match stop_recording_with_intent(state.clone(), stop_params).await {
-                Ok(status) => {
+            // Buddy's listen task drains with this capture (plan 068 review).
+            let stop_chat = stop_live_chat_for_session_stop(state);
+            let named = stop_params.expected_session_id.clone();
+            let stopped = match named.as_deref() {
+                Some(session_id) => {
+                    recording::stop_recording_of(state.clone(), stop_params, session_id, stop_chat)
+                        .await
+                }
+                None => {
+                    stop_chat.await;
+                    stop_recording_with_intent(state.clone(), stop_params)
+                        .await
+                        .map(recording::SessionStop::Stopped)
+                }
+            };
+            match stopped {
+                // Plan 265: the named session ended before this stop, and
+                // another runs. Its chat, its cloud show and it go on.
+                Ok(recording::SessionStop::OtherSession(status)) => {
+                    ServerResponse::ok(command.id, status)
+                }
+                Ok(recording::SessionStop::Stopped(status)) => {
                     // Plan 184 C4: the desktop's Stop ends the cloud show this
                     // session fed. YouTube's `complete` stays with the renderer.
-                    cloud_show_session_stopped(state, status.session_id.as_deref()).await;
+                    cloud_show_session_stopped(
+                        state,
+                        status.session_id.as_deref(),
+                        named.as_deref(),
+                    )
+                    .await;
                     ServerResponse::ok(command.id, status)
                 }
                 Err(error) => {
@@ -18196,6 +18762,118 @@ async fn handle_text_message_with_role(
                 }
             }
         }
+        // Plan 268 V1: a video takeover, through the same capability and
+        // lane as a picture.
+        "screens.importVideo" => {
+            let mut params_value = command.params;
+            if let Err(error) = resolve_screen_import_resource(state, &mut params_value, role) {
+                return ServerResponse::error(
+                    command.id,
+                    "resource-capability-rejected",
+                    error.to_string(),
+                );
+            }
+            match serde_json::from_value::<protocol::ImportScreenImageParams>(params_value) {
+                Ok(params) => {
+                    let ffmpeg_path = resolve_ffmpeg_path_ref(params.ffmpeg_path.as_deref());
+                    let database = state.database.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        database.import_screen_video(&params.path, &ffmpeg_path)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(anyhow::anyhow!("Video import worker failed: {error}"))
+                    });
+                    match result {
+                        Ok(screen) => {
+                            let _ = publish_stream_screen_list(state);
+                            ServerResponse::ok(command.id, screen)
+                        }
+                        Err(error) => ServerResponse::error(
+                            command.id,
+                            "screen-import-failed",
+                            error.to_string(),
+                        ),
+                    }
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Plan 268 C1: the "Starting soon" countdown.
+        "countdown.start" => {
+            match serde_json::from_value::<countdown::CountdownStartParams>(command.params) {
+                Ok(params) => match start_countdown(state, params).await {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err(error) => ServerResponse::error(
+                        command.id,
+                        "countdown-start-failed",
+                        error.to_string(),
+                    ),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "countdown.extend" => {
+            match serde_json::from_value::<countdown::CountdownExtendParams>(command.params) {
+                Ok(params) => match state.countdown.extend(params.delta_ms) {
+                    Ok(status) => {
+                        state.emit_event(countdown::COUNTDOWN_CHANGED_EVENT, status.clone());
+                        ServerResponse::ok(command.id, status)
+                    }
+                    Err(error) => ServerResponse::error(
+                        command.id,
+                        "countdown-extend-failed",
+                        error.to_string(),
+                    ),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "countdown.stop" => {
+            if state.countdown.stop().is_some() {
+                take_countdown_off(state).await;
+                state.emit_event(
+                    countdown::COUNTDOWN_CHANGED_EVENT,
+                    countdown::CountdownStatus::default(),
+                );
+            }
+            ServerResponse::ok(command.id, countdown::CountdownStatus::default())
+        }
+        "countdown.status" => ServerResponse::ok(command.id, state.countdown.status()),
+        // Plan 268 V4: a video takeover's Loop and Volume.
+        "screens.setVideoOptions" => {
+            match serde_json::from_value::<protocol::SetScreenVideoOptionsParams>(command.params) {
+                Ok(params) => match state.database.set_stream_screen_video_options(
+                    &params.screen_id,
+                    params.loop_playback,
+                    params.volume_db,
+                ) {
+                    Ok(screen) => {
+                        let _ = publish_stream_screen_list(state);
+                        if let Ok(active) = state.database.active_stream_screen()
+                            && active.as_ref().map(|active| &active.id) == Some(&screen.id)
+                        {
+                            state.emit_event("screens.active.changed", active);
+                        }
+                        ServerResponse::ok(command.id, screen)
+                    }
+                    Err(error) => ServerResponse::error(
+                        command.id,
+                        "screen-video-options-failed",
+                        error.to_string(),
+                    ),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         "screens.rename" => {
             match serde_json::from_value::<protocol::RenameScreenParams>(command.params) {
                 Ok(params) => match state
@@ -18356,6 +19034,8 @@ async fn handle_text_message_with_role(
                     // in between frosts itself; this covers a static screen.
                     state.emit_event("screen.privacy.changed", privacy.clone());
                     preview_screen::hold_screen_now(state).await;
+                    // Plan 269: a zoom ends with the hide, ticking or not.
+                    compositor::settle_focus_zoom(state).await;
                     ServerResponse::ok(command.id, privacy)
                 }
             }
@@ -18372,6 +19052,8 @@ async fn handle_text_message_with_role(
                 let privacy = state.screen_privacy.show();
                 preview_screen::release_screen_now(state).await;
                 state.emit_event("screen.privacy.changed", privacy.clone());
+                // Plan 269: a zoom can run again (it stays off until asked).
+                compositor::settle_focus_zoom(state).await;
                 ServerResponse::ok(command.id, privacy)
             }
         }
@@ -18965,7 +19647,7 @@ async fn handle_text_message_with_role(
         }
         "recording.stop" => match stop_recording(state.clone()).await {
             Ok(status) => {
-                cloud_show_session_stopped(state, status.session_id.as_deref()).await;
+                cloud_show_session_stopped(state, status.session_id.as_deref(), None).await;
                 ServerResponse::ok(command.id, status)
             }
             Err(error) => {
@@ -19089,8 +19771,9 @@ fn cloud_show_reattach_may_follow(skipped: Option<&'static str>) -> bool {
     matches!(skipped, Some("not-live" | "another-device-owns-the-show"))
 }
 
-async fn stop_talk_show_chat(state: &AppState, show_id: &str) {
-    if live_chat::stop_live_chat_for_session(state, show_id)
+/// Ends the chat and Sidekick of the talk show `show_id`, and no other's.
+async fn stop_talk_show_chat(state: &AppState, show_id: &str, listen_stop: captions::ListenStop) {
+    if live_chat::stop_live_chat_for_session(state, show_id, listen_stop)
         .await
         .is_none()
     {
@@ -19100,6 +19783,7 @@ async fn stop_talk_show_chat(state: &AppState, show_id: &str) {
             state,
             show_id,
             &delivery,
+            listen_stop,
             std::future::ready(()),
         )
         .await;
@@ -19239,7 +19923,7 @@ async fn release_cloud_show_services(state: &AppState) {
     };
     tracing::info!("Cloud show services released: {reason}.");
     // Session-matched: a successor show's chat is never stopped here.
-    stop_talk_show_chat(state, &show_id).await;
+    stop_talk_show_chat(state, &show_id, captions::ListenStop::DrainWithCapture).await;
     // Forget only the identity that was armed, not one a new Go Live wrote
     // while this ran.
     if load_cloud_show_services(state)
@@ -19261,6 +19945,29 @@ fn load_cloud_show_services(state: &AppState) -> Option<cloud_services::CloudSer
             tracing::warn!("Could not read the cloud show's service identity: {error:#}");
             None
         }
+    }
+}
+
+/// The show a room stop is held to (`showId`), when its caller named one. One
+/// that can't be read is refused, never taken for "whatever show is open".
+fn named_show(params: &serde_json::Value) -> Result<Option<&str>, &'static str> {
+    match params.get("showId") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(show)) => Ok(Some(show)),
+        Some(_) => Err("showId must be a string."),
+    }
+}
+
+/// The recording a room's recording stop is held to (`recordingRun`), read
+/// as [`named_show`] reads the show.
+fn named_recording(
+    params: &serde_json::Value,
+) -> Result<Option<videorc_protocol::cloud_recording_run::CloudRecordingRun>, &'static str> {
+    match params.get("recordingRun") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(run) => serde_json::from_value(run.clone())
+            .map(Some)
+            .map_err(|_| "recordingRun must be a cloud recording's run."),
     }
 }
 
@@ -19832,7 +20539,12 @@ async fn reattach_cloud_show_services(state: &AppState) -> Option<&'static str> 
             && status.room.as_ref().is_some_and(|room| room.live)
     };
     if !still_owned {
-        stop_talk_show_chat(state, &identity.show_id).await;
+        stop_talk_show_chat(
+            state,
+            &identity.show_id,
+            captions::ListenStop::DrainWithCapture,
+        )
+        .await;
     }
     None
 }
@@ -19956,7 +20668,12 @@ fn cloud_hooks(state: &AppState) -> cloud_show::CloudHooks {
                             .show
                             .map(|show| show.id);
                         if let Some(show_id) = show_id {
-                            stop_talk_show_chat(&state, &show_id).await;
+                            stop_talk_show_chat(
+                                &state,
+                                &show_id,
+                                captions::ListenStop::DrainWithCapture,
+                            )
+                            .await;
                         }
                         state
                             .cloud_live_hold
@@ -20290,15 +21007,33 @@ async fn cloud_show_announce_seen(state: &AppState) -> Result<cloud_show::CloudS
     Ok(status)
 }
 
-/// After a stop: end the show the stopped session fed. With no session id
-/// (an older status), the show with a feeding session is the one that stopped.
-async fn cloud_show_session_stopped(state: &AppState, session_id: Option<&str>) {
+/// The session whose cloud show a stop ends. `stopped` is the one the backend
+/// stopped; `named` the one the stop asked for, which answers with no id once
+/// it had already ended. That one counts only while it feeds the show: the
+/// name alone says nothing was stopped, so it settles no failure of another
+/// session's show. With neither (an older status), the feeding session is the
+/// one that stopped. Pure.
+fn session_whose_show_ends(
+    stopped: Option<&str>,
+    named: Option<&str>,
+    feeding: Option<String>,
+) -> Option<String> {
+    match (stopped, named) {
+        (Some(stopped), _) => Some(stopped.to_string()),
+        (None, Some(named)) => feeding.filter(|feeding| feeding == named),
+        (None, None) => feeding,
+    }
+}
+
+/// After a stop: end the show the stopped session fed
+/// ([`session_whose_show_ends`]).
+async fn cloud_show_session_stopped(state: &AppState, stopped: Option<&str>, named: Option<&str>) {
     let feeding = state
         .cloud_show
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .feeding_session();
-    let Some(session_id) = session_id.map(str::to_string).or(feeding) else {
+    let Some(session_id) = session_whose_show_ends(stopped, named, feeding) else {
         return;
     };
     let Some(context) = cloud_context(state) else {
@@ -21066,6 +21801,20 @@ mod tests {
                 "params": { "pid": pid },
             })
             .to_string()
+        }
+
+        #[test]
+        fn a_stop_settles_only_the_show_of_the_session_it_stopped() {
+            let feeding = |id: &str| Some(id.to_string());
+            let ends = session_whose_show_ends;
+            assert_eq!(ends(Some("a"), Some("a"), None), feeding("a"));
+            assert_eq!(ends(Some("a"), None, feeding("b")), feeding("a"));
+            // The named session had already ended: only a show it still feeds.
+            assert_eq!(ends(None, Some("a"), feeding("a")), feeding("a"));
+            assert_eq!(ends(None, Some("a"), feeding("b")), None);
+            assert_eq!(ends(None, Some("a"), None), None, "no failure is settled");
+            assert_eq!(ends(None, None, feeding("b")), feeding("b"));
+            assert_eq!(ends(None, None, None), None);
         }
 
         #[test]
@@ -22421,6 +23170,79 @@ mod tests {
         assert_active_screen_output_failure_prevents_persist("delete-active").await;
     }
 
+    #[test]
+    fn a_room_stop_reads_its_show_or_is_refused() {
+        assert_eq!(named_show(&serde_json::Value::Null), Ok(None));
+        assert_eq!(named_show(&json!({})), Ok(None));
+        assert_eq!(named_show(&json!({ "showId": null })), Ok(None));
+        assert_eq!(named_show(&json!({ "showId": "sh_a" })), Ok(Some("sh_a")));
+        assert!(named_show(&json!({ "showId": 7 })).is_err());
+        assert_eq!(named_recording(&json!({ "showId": "sh_a" })), Ok(None));
+        assert_eq!(
+            named_recording(&json!({ "recordingRun": { "backend": 7, "number": 2 } })),
+            Ok(Some(
+                videorc_protocol::cloud_recording_run::CloudRecordingRun {
+                    backend: 7,
+                    number: 2
+                }
+            ))
+        );
+        assert!(named_recording(&json!({ "recordingRun": 2 })).is_err());
+        assert!(named_recording(&json!({ "recordingRun": { "number": 2 } })).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_names_another_session_touches_nothing_of_the_one_running() {
+        let state = test_state();
+        *state.recording.lock().await = Some(recording::test_active_recording_stub("b"));
+        state
+            .live_chat
+            .lock()
+            .await
+            .start_session("b".to_string(), Vec::new());
+        let stop = |params: serde_json::Value| {
+            json!({ "id": "stop", "method": "session.stop", "params": params }).to_string()
+        };
+
+        let response =
+            handle_text_message(&state, &stop(json!({ "expectedSessionId": "a" }))).await;
+        let status = response.payload.expect("b's status");
+        assert_eq!(status["sessionId"], "b");
+        assert_eq!(status["state"], "recording");
+
+        // A name that does not read never becomes a stop for whatever runs.
+        let response = handle_text_message(&state, &stop(json!({ "expectedSessionId": 7 }))).await;
+        assert_eq!(response.error.expect("a refusal").code, "invalid-params");
+
+        assert_eq!(state.live_chat.lock().await.session_id(), Some("b"));
+        assert!(state.recording_stop_timeline.lock().unwrap().is_none());
+        let running = state.recording.lock().await.take().expect("b still runs");
+        assert!(!running.stop_requested);
+    }
+
+    #[tokio::test]
+    async fn a_named_stop_with_nothing_running_still_ends_what_goes_with_the_capture() {
+        let state = test_state();
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        let stop = recording::stop_recording_of(
+            state.clone(),
+            protocol::SessionStopParams::default(),
+            "a",
+            async { ended.store(true, std::sync::atomic::Ordering::Release) },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            stop,
+            recording::SessionStop::Stopped(status) if status.state == RecordingState::Idle
+        ));
+        assert!(ended.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            state.recording_stop_timeline.lock().unwrap().is_none(),
+            "no timeline is left for the next session"
+        );
+    }
+
     #[tokio::test]
     async fn legacy_screen_decode_does_not_block_recording_finalization_intent() {
         let state = test_state();
@@ -22448,6 +23270,7 @@ mod tests {
             status: protocol::StreamScreenStatus::Ready,
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            video: None,
         };
         let apply_state = state.clone();
         let applying = tokio::spawn(async move {
@@ -24114,6 +24937,7 @@ mod tests {
 
         for method in [
             "screens.importImage",
+            "screens.importVideo",
             "banners.importImage",
             "banners.importHtml",
             "sounds.import",
@@ -24131,6 +24955,11 @@ mod tests {
                 "{method} must finish or become outcome-unknown before the renderer's 45-second envelope"
             );
         }
+        assert_eq!(
+            websocket_method_execution_policy("countdown.status"),
+            Some(WebSocketMethodExecutionPolicy::Observation),
+            "countdown.status only reads the countdown's clock"
+        );
         for method in ["sessions.delete.resolve", "sessions.delete.pending"] {
             assert_eq!(
                 websocket_method_execution_policy(method),
@@ -24301,6 +25130,7 @@ mod tests {
                 "cloud.recordings.list",
                 "cloud.return.set",
                 "cloud.room.door.set",
+                "cloud.room.guestChannels.set",
                 "cloud.room.invite.rotate",
                 "cloud.room.token.refresh",
                 "cloud.show.reconnectDestination",
@@ -28544,6 +29374,146 @@ mod tests {
         }
     }
 
+    /// Plan 268 review fix: a decoder failure stops the takeover's sound
+    /// and says `screens.playback = null` at once; a stale play's failure
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_failed_video_takeover_stops_its_sound_and_its_bar() {
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        let wav_dir = crate::test_temp_dir::TestTempDir::new("video-takeover-failed");
+        let wav = wav_dir.join("intro.wav");
+        std::fs::write(
+            &wav,
+            crate::sound_store::write_wav_s16_stereo_48k(&vec![500; 48_000 * 2]),
+        )
+        .unwrap();
+        let request = video_takeover_player::PlayRequest {
+            screen_id: "intro".to_string(),
+            file_path: "/nonexistent/intro.mp4".to_string(),
+            ffmpeg_path: "/nonexistent/ffmpeg".to_string(),
+            source_size: (160, 90),
+            canvas: (1920, 1080),
+            fps_milli: 30_000,
+            duration_ms: 1_000,
+            loop_playback: false,
+            started_at: std::time::Instant::now(),
+        };
+        let generation = state
+            .video_takeover
+            .start(request, std::sync::Arc::new(|_| {}));
+        assert!(
+            state
+                .soundboard
+                .play_takeover_sound(
+                    &state,
+                    "intro",
+                    wav.to_str().unwrap(),
+                    0.0,
+                    0,
+                    std::time::Instant::now(),
+                    || true,
+                )
+                .await
+                .unwrap()
+        );
+
+        video_takeover_failed(&state, "intro", generation + 1);
+        assert!(
+            state.soundboard.takeover_sound_playing("intro"),
+            "a stale play changes nothing"
+        );
+
+        video_takeover_failed(&state, "intro", generation);
+        assert!(!state.soundboard.takeover_sound_playing("intro"));
+        // The takeover stays on air (the still holds) but is failed.
+        assert_eq!(
+            state.video_takeover.playing().map(|(_, g)| g),
+            Some(generation)
+        );
+        assert!(!state.video_takeover.sound_may_start(generation));
+        let mut saw_null = false;
+        while let Ok(event) = events.try_recv() {
+            if event.event == SCREENS_PLAYBACK_EVENT && event.payload.is_null() {
+                saw_null = true;
+            }
+        }
+        assert!(saw_null, "screens.playback = null");
+        state.video_takeover.stop();
+    }
+
+    /// Plan 268 re-review fix: a failure that lands before the pass's WAV
+    /// has loaded wins. The sound's check (the one the PassStarted handler
+    /// hands it) then says no, so no sound starts over the frozen still.
+    #[tokio::test]
+    async fn a_failure_before_the_sound_loads_keeps_the_sound_off() {
+        let state = test_state();
+        let wav_dir = crate::test_temp_dir::TestTempDir::new("video-takeover-failed-first");
+        let wav = wav_dir.join("intro.wav");
+        std::fs::write(
+            &wav,
+            crate::sound_store::write_wav_s16_stereo_48k(&vec![500; 48_000 * 2]),
+        )
+        .unwrap();
+        let generation = state.video_takeover.start(
+            video_takeover_player::PlayRequest {
+                screen_id: "intro".to_string(),
+                file_path: "/nonexistent/intro.mp4".to_string(),
+                ffmpeg_path: "/nonexistent/ffmpeg".to_string(),
+                source_size: (160, 90),
+                canvas: (1920, 1080),
+                fps_milli: 30_000,
+                duration_ms: 1_000,
+                loop_playback: false,
+                started_at: std::time::Instant::now(),
+            },
+            std::sync::Arc::new(|_| {}),
+        );
+        assert!(state.video_takeover.sound_may_start(generation));
+        // The failure first, then the pass's sound finishes loading.
+        video_takeover_failed(&state, "intro", generation);
+        let started = state
+            .soundboard
+            .play_takeover_sound(
+                &state,
+                "intro",
+                wav.to_str().unwrap(),
+                0.0,
+                0,
+                std::time::Instant::now(),
+                || state.video_takeover.sound_may_start(generation),
+            )
+            .await
+            .unwrap();
+        assert!(!started);
+        assert!(!state.soundboard.takeover_sound_playing("intro"));
+        state.video_takeover.stop();
+    }
+
+    /// Plan 268 review fix: a countdown is running by the time its start
+    /// answers, so a takeover clear right after always ends it.
+    #[tokio::test]
+    async fn a_clear_right_after_a_countdown_start_ends_it() {
+        let state = test_state();
+        let started = handle_text_message(
+            &state,
+            r#"{"id":"1","method":"countdown.start","params":{"durationMs":60000}}"#,
+        )
+        .await;
+        assert!(started.error.is_none(), "{:?}", started.error);
+        assert!(state.countdown.status().running);
+        let cleared =
+            handle_text_message(&state, r#"{"id":"2","method":"screens.clear","params":{}}"#).await;
+        assert!(cleared.error.is_none(), "{:?}", cleared.error);
+        assert!(!state.countdown.status().running);
+        let status = handle_text_message(
+            &state,
+            r#"{"id":"3","method":"countdown.status","params":{}}"#,
+        )
+        .await;
+        assert_eq!(status.payload.as_ref().unwrap()["running"], false);
+    }
+
     fn test_state() -> AppState {
         let (events, _) = broadcast::channel(16);
         AppState::new(
@@ -28735,6 +29705,7 @@ mod tests {
             status: protocol::StreamScreenStatus::Ready,
             created_at: "2026-11-09T10:00:00Z".to_string(),
             updated_at: "2026-11-09T10:00:00Z".to_string(),
+            video: None,
         };
         let leftover =
             |runner: &mut tokio::sync::mpsc::UnboundedReceiver<cloud_show::ControlRequest>| {
@@ -28830,6 +29801,7 @@ mod tests {
             status: protocol::StreamScreenStatus::Ready,
             created_at: "2026-11-16T10:00:00Z".to_string(),
             updated_at: "2026-11-16T10:00:00Z".to_string(),
+            video: None,
         };
 
         let (applied, frames) = tokio::join!(
@@ -29705,6 +30677,82 @@ mod tests {
                 error.message
             );
         }
+    }
+
+    /// Plan 260 S1.5b: Choose thumbnail… (Stream details and Schedule) takes
+    /// the picked file's single-use `input-file` capability, issued on the
+    /// admin credential, never a path the Studio typed. The GPUI app sent a
+    /// raw `path` and every pick showed the refusal (0.39.5).
+    #[tokio::test]
+    async fn renderer_scheduled_thumbnail_import_takes_an_issued_capability_not_a_path() {
+        let state = test_state();
+        // Not an image: whatever the thumbnail root, the import stops at the
+        // decode and writes nothing; only the capability gate is under test.
+        let picked =
+            std::env::temp_dir().join(format!("videorc-thumbnail-pick-{}.png", Uuid::new_v4()));
+        std::fs::write(&picked, b"not an image").unwrap();
+
+        let raw = handle_text_message_with_role(
+            &state,
+            &serde_json::json!({
+                "id": "thumb-raw",
+                "method": "scheduledThumbnail.import",
+                "params": { "path": picked.display().to_string() }
+            })
+            .to_string(),
+            BackendRole::Renderer,
+        )
+        .await;
+        let refusal = raw.error.expect("a raw path is refused");
+        assert_eq!(refusal.code, "resource-capability-rejected");
+
+        let issued = handle_text_message(
+            &state,
+            &serde_json::json!({
+                "id": "thumb-issue",
+                "method": "resource.capability.issue",
+                "params": { "kind": "input-file", "path": picked.display().to_string() }
+            })
+            .to_string(),
+        )
+        .await;
+        assert!(issued.ok, "{:?}", issued.error);
+        let capability = issued.payload.expect("issued")["capabilityId"]
+            .as_str()
+            .expect("capability id")
+            .to_string();
+
+        let import = |id: &'static str| {
+            let state = state.clone();
+            let capability = capability.clone();
+            async move {
+                handle_text_message_with_role(
+                    &state,
+                    &serde_json::json!({
+                        "id": id,
+                        "method": "scheduledThumbnail.import",
+                        "params": { "sourceCapability": capability }
+                    })
+                    .to_string(),
+                    BackendRole::Renderer,
+                )
+                .await
+            }
+        };
+        let first = import("thumb-capability").await;
+        let first_error = first.error.expect("not an image");
+        assert_eq!(
+            first_error.code, "thumbnail-import-failed",
+            "the capability passed the gate and reached the import: {}",
+            first_error.message
+        );
+        // Single use: the same capability is refused the second time.
+        let second = import("thumb-capability-again").await;
+        assert_eq!(
+            second.error.expect("used").code,
+            "resource-capability-rejected"
+        );
+        let _ = std::fs::remove_file(&picked);
     }
 
     /// Plan 234: the Library's cloud download saves into the folder main
@@ -31831,11 +32879,11 @@ mod tests {
     async fn externally_ended_show_stops_its_chat_without_stopping_a_replacement() {
         let state = test_state();
         live_chat::start_live_chat(&state, fake_live_chat_start_params("sh_ended", "target")).await;
-        stop_talk_show_chat(&state, "sh_ended").await;
+        stop_talk_show_chat(&state, "sh_ended", captions::ListenStop::DrainWithCapture).await;
         assert!(state.live_chat.lock().await.session_id().is_none());
         live_chat::start_live_chat(&state, fake_live_chat_start_params("replacement", "target"))
             .await;
-        stop_talk_show_chat(&state, "sh_ended").await;
+        stop_talk_show_chat(&state, "sh_ended", captions::ListenStop::DrainWithCapture).await;
         assert_eq!(
             state.live_chat.lock().await.session_id(),
             Some("replacement")
@@ -31966,7 +33014,7 @@ mod tests {
 
         // The room's own End still stops it, and without a room `session.stop`
         // ends the chat that came with its capture, as before.
-        stop_talk_show_chat(&state, SHOW).await;
+        stop_talk_show_chat(&state, SHOW, captions::ListenStop::DrainWithCapture).await;
         assert_eq!(chat_session().await, None);
         *state.cloud_show.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
         live_chat::start_live_chat(&state, fake_live_chat_start_params("local-1", "target")).await;
@@ -32477,7 +33525,11 @@ mod agent_role_tests {
     /// Re-pinned for RingLightOn / RingLightOff / RingLightToggle (plan 263
     /// R7, the Stream Deck's Ring light key), with their leak argument in
     /// docs/remote-control.md ("Ring light on the Stream Deck and the
-    /// phone").
+    /// phone"). Re-pinned for RoomLayout / RoomPersonOn / RoomPersonOff /
+    /// RoomSpotlight (plan 267 P1, a producer runs the talk-show stage from
+    /// the phone, #3252), with their leak argument in
+    /// plans/267-guest-co-streaming-and-producer.md (P1) and
+    /// docs/remote-control.md ("The talk-show stage (plan 267)").
     #[test]
     fn remote_surface_is_pinned_to_dc1309cb() {
         assert_eq!(
@@ -32506,8 +33558,8 @@ mod agent_role_tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(
-            hash, "97a78212d5899a150deb795c1b1db7b3a9e8b4d69c4efc63ad0fc9328f285626",
-            "RemoteIntent is not byte-identical to its Stream Manager Screen pin"
+            hash, "cdd349c92e25872fdf4a7a4180cb424b7a83769b6f3b875676f62b8c506717a8",
+            "RemoteIntent is not byte-identical to its plan 267 (talk-show stage) pin"
         );
     }
 

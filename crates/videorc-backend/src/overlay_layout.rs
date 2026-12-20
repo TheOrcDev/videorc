@@ -574,7 +574,9 @@ pub fn program_shows(
         }) if record_enabled || stream_enabled => {
             (record_enabled && show_in_recording) || (stream_enabled && show_on_stream)
         }
-        _ => show_on_stream || show_in_recording,
+        _ => {
+            videorc_protocol::overlay_layout::idle_program_shows(show_on_stream, show_in_recording)
+        }
     }
 }
 

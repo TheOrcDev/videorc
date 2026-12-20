@@ -101,6 +101,8 @@ pub struct Button {
     tooltip_action: Option<Box<dyn Action>>,
     /// A caller-owned focus handle (first run's autofocus).
     track_focus: Option<FocusHandle>,
+    /// The widest the button grows; past it the label ends in an ellipsis.
+    max_width: Option<f32>,
     on_click: Option<ClickHandler>,
     children: SmallVec<[AnyElement; 2]>,
     appearance: Option<Appearance>,
@@ -125,6 +127,7 @@ impl Button {
             tooltip: None,
             tooltip_action: None,
             track_focus: None,
+            max_width: None,
             on_click: None,
             children: SmallVec::new(),
             appearance: None,
@@ -133,6 +136,16 @@ impl Button {
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// The widest the button grows (`max-w-*` with a `truncate` label): a
+    /// longer label ends in an ellipsis, its icons keep their size, and in
+    /// a row narrower still the button shrinks with it. A value the
+    /// streamer chose (a Twitch category) can be any length. Without it the
+    /// button is as wide as its words.
+    pub fn max_width(mut self, width: f32) -> Self {
+        self.max_width = Some(width);
         self
     }
 
@@ -429,6 +442,9 @@ impl RenderOnce for Button {
             .text_size(px(text_size))
             .line_height(px(line_height))
             .font_weight(weight);
+        if let Some(width) = self.max_width {
+            button = button.max_w(px(width)).min_w(px(0.0)).flex_shrink(1.0);
+        }
         button = if link_inline {
             button
         } else if square {
@@ -475,13 +491,25 @@ impl RenderOnce for Button {
         }
 
         // The words and icons, over every layer.
+        let truncates = self.max_width.is_some();
         let content = div()
             .relative()
             .flex()
             .items_center()
             .gap(px(gap))
+            .when(truncates, |content| content.min_w(px(0.0)))
             .children(self.leading_icon.map(|name| icon(name, icon_px, hsla(ink))))
-            .children(self.label)
+            .children(self.label.map(|label| {
+                if truncates {
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(label)
+                        .into_any_element()
+                } else {
+                    label.into_any_element()
+                }
+            }))
             .children(self.children)
             .children(
                 self.trailing_icon
@@ -769,4 +797,74 @@ fn chromatic(
             .left_0()
             .size_full(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, TestAppContext,
+        Window, div, px, size,
+    };
+
+    use super::{Button, ButtonVariant};
+    use crate::icon::IconName;
+
+    const LONG: &str = "Grand Theft Auto V: The Criminal Enterprise Starter Pack Edition";
+
+    /// A long label (a Twitch category) on an Outline button with a trailing
+    /// icon, with a width cap or without one.
+    struct Page {
+        max_width: Option<f32>,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut button = Button::new("category")
+                .label(LONG)
+                .variant(ButtonVariant::Outline)
+                .icon_end(IconName::CaretDown)
+                .child(div().debug_selector(|| "after-label".into()).size(px(1.0)));
+            if let Some(width) = self.max_width {
+                button = button.max_width(width);
+            }
+            // A row, so the marked box is as wide as the button (a block
+            // would stretch it across the window).
+            div().size_full().p(px(8.0)).flex().items_start().child(
+                div()
+                    .debug_selector(|| "button".into())
+                    .flex()
+                    .child(button),
+            )
+        }
+    }
+
+    fn button_width(max_width: Option<f32>, cx: &mut TestAppContext) -> (f32, f32) {
+        let (_, window) = cx.add_window_view(|_, _| Page { max_width });
+        window.simulate_resize(size(px(1200.0), px(200.0)));
+        window.run_until_parked();
+        let button = window.debug_bounds("button").expect("the button");
+        let after = window.debug_bounds("after-label").expect("the label's end");
+        (
+            f32::from(button.size.width),
+            f32::from(after.right() - button.left()),
+        )
+    }
+
+    /// The Destinations category trigger: a long chosen category ran past
+    /// its row. With a cap the button holds it, and what follows the label
+    /// (the trailing icon's side) stays inside: the label ends in an
+    /// ellipsis instead.
+    #[gpui::test]
+    fn a_capped_button_truncates_its_label(cx: &mut TestAppContext) {
+        let (width, end) = button_width(Some(160.0), cx);
+        assert!(width <= 160.0, "the button holds its cap: {width}");
+        assert!(end <= width, "the content stays inside: {end} of {width}");
+    }
+
+    /// No cap, no change: the button is as wide as its words.
+    #[gpui::test]
+    fn an_uncapped_button_fits_its_words(cx: &mut TestAppContext) {
+        let (width, _) = button_width(None, cx);
+        assert!(width > 300.0, "the whole label shows: {width}");
+    }
 }

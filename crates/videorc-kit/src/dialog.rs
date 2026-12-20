@@ -1,8 +1,9 @@
 //! Dialog (`components/ui/dialog.tsx`): gpui-base's modal host for the
-//! behaviour (focus trap, Escape cancels, Enter confirms, a backdrop press
-//! dismisses, the AccessKit dialog role), the dialog tier of the float
-//! glass: the panel radius, p-5, flat and opaque, four widths, never taller
-//! than the window less 16 px on each side, the body scrolling.
+//! behaviour (focus trap, Escape cancels, a backdrop press dismisses the
+//! topmost dialog, the AccessKit dialog role; Enter belongs to the focused
+//! control), the dialog tier of the float glass: the panel radius, p-5,
+//! flat and opaque, four widths, never wider or taller than the window less
+//! 16 px on each side, the body scrolling.
 //!
 //! The screen holds a `DialogHandle` and opens it with
 //! `handle.open(window, cx)`; focus moves into the dialog as it opens.
@@ -61,6 +62,8 @@ pub struct Dialog {
     /// Stacking index: a confirm over a card uses `1` so both stay open (L3 Forget).
     layer: usize,
     close_button: bool,
+    /// An AlertDialog: answered only by its buttons or Escape.
+    alert: bool,
     palette: bool,
     appearance: Option<Appearance>,
     initial_focus: Option<FocusHandle>,
@@ -83,6 +86,7 @@ impl Dialog {
             size: DialogSize::Md,
             layer: 0,
             close_button: true,
+            alert: false,
             palette: false,
             appearance: None,
             initial_focus: None,
@@ -134,6 +138,15 @@ impl Dialog {
     /// Hides the close button (an AlertDialog has none).
     pub fn close_button(mut self, shown: bool) -> Self {
         self.close_button = shown;
+        self
+    }
+
+    /// An AlertDialog (`alert-dialog.tsx`, Base UI's): no close button, and
+    /// a press on the backdrop leaves it open, so a stray click never drops
+    /// a Delete or End-livestream question. Its buttons and Escape answer it.
+    pub fn alert(mut self) -> Self {
+        self.alert = true;
+        self.close_button = false;
         self
     }
 
@@ -211,6 +224,9 @@ impl RenderOnce for Dialog {
         );
         let progress = shown.progress;
         let max_height = f32::from(window.viewport_size().height) - 32.0;
+        // `max-w-[calc(100%-2rem)]`: a narrow window (Stream Manager down to
+        // 320 px) keeps the card, its close button and its footer inside.
+        let width = surface_width(self.size, f32::from(window.viewport_size().width));
 
         let header = div()
             .flex()
@@ -289,7 +305,7 @@ impl RenderOnce for Dialog {
         .id("dialog-surface")
         .map(|surface| modal(surface, open))
         .occlude()
-        .w(px(self.size.width()))
+        .w(px(width))
         .max_h(px(max_height))
         .flex()
         .flex_col()
@@ -299,11 +315,23 @@ impl RenderOnce for Dialog {
         .text_color(hsla(t.popover_foreground))
         .children(close);
 
-        let topmost = self.layer > 0;
+        // Every open dialog takes its own backdrop press. A stacked dialog's
+        // backdrop covers the one below and stops the press, so only the
+        // topmost closes (a layer-0 dialog passed `false` here, and no plain
+        // dialog, the Command Palette included, closed from its backdrop).
         let dialog = gpui_base::Dialog::new(cx)
             .focus_handle(focus)
             .accessibility_label(self.title)
-            .layer(self.layer, topmost)
+            .layer(self.layer, true)
+            // Enter is the focused control's, as in Radix: gpui-base's Confirm
+            // closed the dialog on key down, so a focused footer button
+            // ("End livestream", "Delete") cancelled instead of acting. The
+            // Confirm goes on to the focused button, which arms its own
+            // Enter click; a field's dialog answers it (`submit_on_enter`).
+            .on_ok(|_, _, cx| {
+                cx.propagate();
+                false
+            })
             // The toolbar band stays the window's drag area under the scrim.
             .dismiss_below_y(px(size::TOOLBAR))
             .backdrop(
@@ -315,6 +343,7 @@ impl RenderOnce for Dialog {
             .popup(surface);
         if open || !shown.should_render() {
             dialog
+                .close_on_backdrop_press(!self.alert)
                 .handle(self.handle)
                 .on_open_change(move |open, reason, window, cx| {
                     if open {
@@ -350,6 +379,12 @@ impl RenderOnce for Dialog {
     }
 }
 
+/// A dialog's width in a window this wide: its size, never closer than
+/// 16 px to either side, and never under 200 px.
+fn surface_width(size: DialogSize, viewport_width: f32) -> f32 {
+    size.width().min((viewport_width - 32.0).max(200.0))
+}
+
 /// The page behind an open dialog is left out of the accessibility tree, as
 /// Radix's `aria-hidden` on the rest of the page. `aria_modal` is Videorc's
 /// gpui-pre patch, which this repo does not build with: the kit's
@@ -372,4 +407,143 @@ struct DialogFocus {
     before: Option<FocusHandle>,
     focused_open: bool,
     initial_pending: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        Context, Entity, FocusHandle, IntoElement, KeyUpEvent, Keystroke, Modifiers, ParentElement,
+        Render, Styled, TestAppContext, VisualTestContext, Window, div, point, px, size,
+    };
+
+    use super::{Dialog, DialogHandle, DialogSize};
+
+    /// One dialog (Md, 448 px), its footer button counting presses, and
+    /// optionally a second dialog stacked on it.
+    struct Page {
+        handle: DialogHandle,
+        stacked: DialogHandle,
+        button: FocusHandle,
+        presses: usize,
+        alert: bool,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let press = cx.listener(|page, _: &gpui::ClickEvent, _, cx| {
+                page.presses += 1;
+                cx.notify();
+            });
+            let first = Dialog::new("first", &self.handle, "End livestream?").footer(
+                gpui_base::Button::new("end")
+                    .track_focus(&self.button)
+                    .on_click(press)
+                    .child("End livestream"),
+            );
+            div()
+                .size_full()
+                .child(if self.alert { first.alert() } else { first })
+                .child(
+                    Dialog::new("second", &self.stacked, "Forget?")
+                        .size(DialogSize::Sm)
+                        .layer(1),
+                )
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, width: f32) -> (Entity<Page>, &mut VisualTestContext) {
+        cx.update(gpui_base::init);
+        let (page, window) = cx.add_window_view(|_, cx| Page {
+            handle: DialogHandle::new(false),
+            stacked: DialogHandle::new(false),
+            button: cx.focus_handle(),
+            presses: 0,
+            alert: false,
+        });
+        window.simulate_resize(size(px(width), px(600.0)));
+        window.run_until_parked();
+        let handle = page.read_with(window, |page, _| page.handle.clone());
+        window.update(|window, cx| handle.open(window, cx));
+        window.run_until_parked();
+        (page, window)
+    }
+
+    fn is_open(page: &Entity<Page>, window: &mut VisualTestContext) -> (bool, bool) {
+        page.read_with(window, |page, _| {
+            (page.handle.is_open(), page.stacked.is_open())
+        })
+    }
+
+    /// The bug hunt (visual #1): a press on the scrim never closed a plain
+    /// (layer 0) dialog, the Command Palette included.
+    #[gpui::test]
+    fn a_backdrop_press_closes_a_plain_dialog(cx: &mut TestAppContext) {
+        let (page, window) = open(cx, 800.0);
+        assert_eq!(is_open(&page, window), (true, false));
+        // Below the 40 px toolbar band, well outside the centred card.
+        window.simulate_click(point(px(20.0), px(560.0)), Modifiers::none());
+        window.run_until_parked();
+        assert_eq!(is_open(&page, window), (false, false));
+    }
+
+    /// Over a stacked dialog, the press closes only the topmost.
+    #[gpui::test]
+    fn a_backdrop_press_closes_only_the_topmost_dialog(cx: &mut TestAppContext) {
+        let (page, window) = open(cx, 800.0);
+        let stacked = page.read_with(window, |page, _| page.stacked.clone());
+        window.update(|window, cx| stacked.open(window, cx));
+        window.run_until_parked();
+        assert_eq!(is_open(&page, window), (true, true));
+        window.simulate_click(point(px(20.0), px(560.0)), Modifiers::none());
+        window.run_until_parked();
+        assert_eq!(is_open(&page, window), (true, false));
+    }
+
+    /// An AlertDialog (Delete, End livestream) stays for its answer, as
+    /// Base UI's does: a backdrop press leaves it open.
+    #[gpui::test]
+    fn a_backdrop_press_leaves_an_alert_dialog_open(cx: &mut TestAppContext) {
+        let (page, window) = open(cx, 800.0);
+        page.update(window, |page, cx| {
+            page.alert = true;
+            cx.notify();
+        });
+        window.run_until_parked();
+        window.simulate_click(point(px(20.0), px(560.0)), Modifiers::none());
+        window.run_until_parked();
+        assert_eq!(is_open(&page, window), (true, false));
+    }
+
+    /// The bug hunt (visual #2): Enter on a focused footer button closed the
+    /// dialog on key down, so "End livestream" cancelled instead of acting.
+    #[gpui::test]
+    fn enter_on_a_focused_button_presses_it(cx: &mut TestAppContext) {
+        let (page, window) = open(cx, 800.0);
+        let button = page.read_with(window, |page, _| page.button.clone());
+        window.update(|window, cx| button.focus(window, cx));
+        window.run_until_parked();
+        window.simulate_keystrokes("enter");
+        window.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        window.run_until_parked();
+        let presses = page.read_with(window, |page, _| page.presses);
+        assert_eq!(presses, 1, "Enter pressed the focused button once");
+        assert_eq!(is_open(&page, window), (true, false));
+    }
+
+    /// The bug hunt (visual #3): a 448 px dialog in a 320 px Stream Manager
+    /// ran past both sides, its close button and footer cut off.
+    #[gpui::test]
+    fn a_dialog_stays_inside_a_narrow_window(cx: &mut TestAppContext) {
+        let (_, window) = open(cx, 320.0);
+        let glass = window
+            .debug_bounds("floating-glass")
+            .expect("the dialog's glass");
+        // The glass grows from 98 % as it enters: allow its 1 % inset.
+        assert!(
+            glass.left() >= px(14.0) && glass.right() <= px(306.0),
+            "the card keeps 16 px from each side: {glass:?}"
+        );
+    }
 }

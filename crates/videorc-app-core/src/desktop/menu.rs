@@ -6,7 +6,7 @@
 //! Hide, Hide Others, Show All, Quit), Edit from the standard roles (AppKit
 //! delivers ⌘C, ⌘V, ⌘X, ⌘A and ⌘Z through the menu's key equivalents, so
 //! the Edit menu is load-bearing for every text field, the app's and a native
-//! panel's), View (the pages on their digits, Toggle Full Screen), Window
+//! panel's), View (the pages on their digits, Enter/Exit Full Screen), Window
 //! (the windows on their own shortcuts, Minimize, Zoom, Close, Bring All to
 //! Front) and Help (Release Notes). Windows and Linux get no menu bar, as the
 //! packaged Electron app has none.
@@ -230,7 +230,7 @@ impl MenuRole {
             MenuRole::SelectAll => "Select All".to_string(),
             MenuRole::StartSpeaking => "Start Speaking".to_string(),
             MenuRole::StopSpeaking => "Stop Speaking".to_string(),
-            MenuRole::ToggleFullScreen => "Toggle Full Screen".to_string(),
+            MenuRole::ToggleFullScreen => full_screen_title(false).to_string(),
             MenuRole::Minimize => "Minimize".to_string(),
             MenuRole::Zoom => "Zoom".to_string(),
             MenuRole::Close => "Close Window".to_string(),
@@ -273,6 +273,19 @@ impl MenuRole {
                 | MenuRole::Delete
                 | MenuRole::SelectAll
         )
+    }
+}
+
+/// The full screen item's title: what it will do, as AppKit's own item says
+/// (macOS convention), Enter Full Screen, or Exit Full Screen while the
+/// window it acts on is in full screen. A static Toggle Full Screen beside
+/// AppKit's injected Enter Full Screen read wrong in full screen (release
+/// check e24c); the app rebuilds the item when the window enters or leaves.
+pub fn full_screen_title(full_screen: bool) -> &'static str {
+    if full_screen {
+        "Exit Full Screen"
+    } else {
+        "Enter Full Screen"
     }
 }
 
@@ -725,6 +738,22 @@ mod tests {
                 assert!(!title.contains("Developer"), "{title}");
             }
         }
+    }
+
+    /// Release check e24c: the full screen item says what it will do, as
+    /// AppKit's own does, Exit Full Screen while the window is in full screen.
+    #[test]
+    fn the_full_screen_item_says_exit_while_the_window_is_in_full_screen() {
+        assert_eq!(full_screen_title(false), "Enter Full Screen");
+        assert_eq!(full_screen_title(true), "Exit Full Screen");
+        assert_eq!(
+            MenuEntry::Role(MenuRole::ToggleFullScreen).title(APP),
+            Some("Enter Full Screen".to_string())
+        );
+        assert_eq!(
+            MenuRole::ToggleFullScreen.accelerator(),
+            Some("Control+CmdOrCtrl+F")
+        );
     }
 
     #[test]

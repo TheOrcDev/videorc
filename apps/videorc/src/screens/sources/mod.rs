@@ -48,7 +48,7 @@ use videorc_app_core::studio::sources_page::{
 };
 use videorc_app_core::studio::sources_section::copy as section_copy;
 use videorc_app_core::studio::ui_local::UiLocal;
-use videorc_app_core::{BackendClient, Studio, StudioSnapshot};
+use videorc_app_core::{BackendClient, BackendEvent, Studio, StudioSnapshot};
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -770,6 +770,44 @@ impl SourcesPanel {
                         panel.push_model(cx);
                     }
                 });
+            }
+        })
+        .detach();
+        // The Sounds strip follows the board wherever it changes (Studio's
+        // Soundboard, a remote, an agent), and reads it again on a new
+        // connection.
+        let mut events = studio.backend().subscribe();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let alive = match event {
+                    BackendEvent::Ready(_) => this.update(cx, |panel, cx| panel.load_board(cx)),
+                    BackendEvent::Untyped { event, payload } if event == SOUNDS_CHANGED_EVENT => {
+                        this.update(cx, |panel, cx| {
+                            let Some(board) = sounds_board_after_change(
+                                payload,
+                                panel.board,
+                                panel.ui.sounds_gain_live,
+                            ) else {
+                                return;
+                            };
+                            if panel.board != Some(board) {
+                                panel.board = Some(board);
+                                if panel.active {
+                                    panel.push_model(cx);
+                                }
+                            }
+                        })
+                    }
+                    _ => continue,
+                };
+                if alive.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -2232,5 +2270,87 @@ mod tests {
             ]
         );
         assert_eq!(picker_lines("", None, Some("")), Vec::new());
+    }
+}
+
+/// The board's news (`sounds.changed` carries the whole board).
+const SOUNDS_CHANGED_EVENT: &str = "sounds.changed";
+
+/// The Sounds strip's board after a `sounds.changed`: its Level and "Hear
+/// sounds yourself" as the backend now holds them. A Level being dragged
+/// here keeps the drag's value until it lands. None when the payload
+/// doesn't read.
+fn sounds_board_after_change(
+    payload: serde_json::Value,
+    current: Option<SoundsBoard>,
+    dragging: bool,
+) -> Option<SoundsBoard> {
+    let board =
+        serde_json::from_value::<videorc_app_core::protocol::SoundboardState>(payload).ok()?;
+    let volume_db = match current {
+        Some(current) if dragging => current.volume_db,
+        _ => board.volume_db,
+    };
+    Some(SoundsBoard {
+        volume_db,
+        monitor: board.monitor,
+    })
+}
+
+#[cfg(test)]
+mod sounds_board_tests {
+    use super::*;
+
+    fn board(volume_db: i32, monitor: bool) -> serde_json::Value {
+        serde_json::to_value(videorc_app_core::protocol::SoundboardState {
+            sounds: Vec::new(),
+            volume_db,
+            monitor,
+            starters_seeded: true,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_change_made_elsewhere_reaches_the_strip() {
+        let before = Some(SoundsBoard {
+            volume_db: 0,
+            monitor: true,
+        });
+        assert_eq!(
+            sounds_board_after_change(board(-9, false), before, false),
+            Some(SoundsBoard {
+                volume_db: -9,
+                monitor: false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_level_being_dragged_keeps_its_value() {
+        let dragging = Some(SoundsBoard {
+            volume_db: 4,
+            monitor: true,
+        });
+        assert_eq!(
+            sounds_board_after_change(board(-9, false), dragging, true),
+            Some(SoundsBoard {
+                volume_db: 4,
+                monitor: false,
+            })
+        );
+    }
+
+    #[test]
+    fn an_unreadable_payload_changes_nothing() {
+        assert_eq!(
+            sounds_board_after_change(serde_json::json!("nope"), None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn the_board_event_is_on_the_socket() {
+        assert!(videorc_app_core::studio::STUDIO_EVENTS.contains(&SOUNDS_CHANGED_EVENT));
     }
 }

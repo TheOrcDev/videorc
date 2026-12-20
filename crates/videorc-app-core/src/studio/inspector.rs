@@ -35,6 +35,7 @@ use videorc_protocol::{RecordingState, VideoSettings};
 
 use super::health::{HealthTelemetry, RecentDrops};
 use super::health_page::{OPEN_HEALTH_LABEL, format_frame_rate, status_word_from_value};
+use super::remote::ProgramOverlays;
 use super::session::{SESSION_START_FAILED_TOAST_TITLE, SessionStartIntent, session_is_live};
 use super::source_selection::{scene_source_off_blocked_reason, scene_sources_turned_off};
 use super::transport::OPEN_DESTINATIONS_LABEL;
@@ -43,7 +44,7 @@ use crate::livestream::cloud_status::CloudStatus;
 use crate::livestream::on_air::{cloud_phase_label, format_cloud_countdown};
 use crate::nav::PageId;
 use crate::notices::{MicrophoneNotice, MicrophonePhase, microphone_notice_title};
-use crate::scenes::model::using_visual_sources;
+use crate::scenes::model::{scene_layout_shows, using_visual_sources};
 use crate::scenes::window::{AppWindowFailure, SceneAppState, app_window_failure_copy};
 use crate::stream_manager::buddy::{CohostState, active_alerts, alert_label, presence_view};
 use crate::stream_manager::dashboard::CLOUD_PHASES;
@@ -311,17 +312,57 @@ pub fn start_blocked_reason_for(
     gate(intent.stream, &gates.stream_split)
 }
 
+/// `startBlockedReasonFor(intent)` while the talk-show room is open (plan
+/// 224 C-G6, `use-studio.tsx`): the connection, a session that owns the
+/// transport, nothing to start, then the room's own reasons. The runner
+/// composes from the room, so the scene's sources, the local recorder and
+/// the local destination checks never block here: the room's output profile
+/// (`talkShowOutputStartProblem`) and its recording or live state
+/// (`talkShowStartBlockedReason`) do.
+pub fn room_start_blocked_reason(
+    snapshot: &StudioSnapshot,
+    cloud: Option<&CloudStatus>,
+    intent: SessionStartIntent,
+) -> Option<String> {
+    if let Some(reason) = connection_blocked_reason(&snapshot.connection) {
+        return Some(reason.to_string());
+    }
+    if snapshot.session.is_session_active() {
+        return Some(start_blocked_copy::SESSION_RUNNING.to_string());
+    }
+    if !intent.record && !intent.stream {
+        return Some(start_blocked_copy::NO_OUTPUT.to_string());
+    }
+    let profile = cloud
+        .and_then(|status| status.show.as_ref())
+        .and_then(|show| show.output_profile.as_ref())
+        .and_then(|profile| {
+            serde_json::from_value::<crate::livestream::talk_show_outputs::ManagedOutputProfile>(
+                profile.clone(),
+            )
+            .ok()
+        });
+    crate::livestream::talk_show_outputs::talk_show_output_start_problem(
+        &snapshot.settings.capture_doc,
+        profile.as_ref(),
+        intent.stream,
+    )
+    .or_else(|| {
+        let facts = cloud.map(super::dashboard::talk_show_facts);
+        crate::guests::session::talk_show_start_blocked_reason(
+            facts.as_ref(),
+            intent.record,
+            intent.stream,
+        )
+    })
+}
+
 /// `sceneSourcesTurnedOff` over the capture config's sources in use, then
 /// `sceneSourceOffBlockedReason`; a scene made for an app whose window
 /// isn't there says why in S2's words (plan 210 D1), never "Screen is set
 /// to None".
 fn source_off_blocked_reason(snapshot: &StudioSnapshot) -> Option<String> {
-    let capture = &snapshot.settings.capture_doc;
-    let visual = serde_json::json!({
-        "layout": capture.get("layout"),
-        "sources": using_visual_sources(capture.get("sources").unwrap_or(&Value::Null)),
-        "background": Value::Null,
-    });
+    let visual = visual_in_use(snapshot);
     let (screen, camera) = scene_sources_turned_off(&visual, &snapshot.sources.devices.devices);
     let scenes = &snapshot.scenes;
     let active = scenes
@@ -345,6 +386,68 @@ fn source_off_blocked_reason(snapshot: &StudioSnapshot) -> Option<String> {
         return Some(app_window_failure_copy(name, failure));
     }
     scene_source_off_blocked_reason(screen, camera).map(str::to_string)
+}
+
+/// The capture config's visual in use, as [`source_off_blocked_reason`]
+/// reads it.
+fn visual_in_use(snapshot: &StudioSnapshot) -> Value {
+    let capture = &snapshot.settings.capture_doc;
+    serde_json::json!({
+        "layout": capture.get("layout"),
+        "sources": using_visual_sources(capture.get("sources").unwrap_or(&Value::Null)),
+        "background": Value::Null,
+    })
+}
+
+/// Audit U20: why the docked Preview has nothing to show, for its empty
+/// state. The sources-off start reason, only when the program would draw
+/// nothing the streamer put there: the engine is connected, nothing runs or
+/// is on its way, every source the scene's layout shows is turned off, the
+/// scene has no background picture, and `overlays` know there is no takeover
+/// on air, no banner shown, and none of the items the compositor's idle run
+/// draws (the avatar, the chat box, a highlighted message). Anything unknown
+/// counts as drawn, so the card
+/// never covers a picture, and while a session runs the Preview always shows
+/// the program.
+pub fn preview_empty_reason(
+    snapshot: &StudioSnapshot,
+    overlays: ProgramOverlays,
+) -> Option<String> {
+    if !matches!(snapshot.connection, super::Connection::Connected { .. }) {
+        return None;
+    }
+    let session = &snapshot.session;
+    if session.is_session_active() || session.start_pending || session.stop_pending {
+        return None;
+    }
+    if overlays.may_draw() || scene_draws_background(snapshot) {
+        return None;
+    }
+    let visual = visual_in_use(snapshot);
+    let (screen_off, camera_off) =
+        scene_sources_turned_off(&visual, &snapshot.sources.devices.devices);
+    let (shows_screen, shows_camera) = scene_layout_shows(&visual);
+    let shows_something = (shows_screen && !screen_off) || (shows_camera && !camera_off);
+    if shows_something || !(screen_off || camera_off) {
+        return None;
+    }
+    source_off_blocked_reason(snapshot)
+}
+
+/// The look on stream has a background picture: the compositor draws it with
+/// every source off. Any of the places one can be named counts (the last
+/// commit's, the working look's, the capture config's).
+fn scene_draws_background(snapshot: &StudioSnapshot) -> bool {
+    let named = |value: Option<&Value>| value.is_some_and(|value| !value.is_null());
+    snapshot.scenes.working_background.is_some()
+        || named(
+            snapshot
+                .scenes
+                .working_visual
+                .as_ref()
+                .and_then(|visual| visual.get("background")),
+        )
+        || named(snapshot.settings.capture_doc.get("background"))
 }
 
 /// Why Record waits (`recordBlockedReason`).

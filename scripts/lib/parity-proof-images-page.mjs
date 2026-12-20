@@ -210,10 +210,8 @@ export const ROWS = [
   ),
   control('P1294', '"Replace …"', ['img-replace'], '^Replace ', 'button'),
   control('P1295', 'Banners "Import image…"', TOP, '^Import image…$', 'button'),
-  text('P1295', '"Import HTML…" (HTML banners come later)', TOP, '^Import HTML…$', 'button', {
-    disabled: true,
-    description: '^HTML banners come in a later update\\.$'
-  }),
+  // "Import HTML…" is hidden until the app has an HTML page host
+  // (OFFERED_BANNER_IMPORTS in videorc-app-core assets/view.rs).
   control('P1296', `Banner tile "${BANNER}"`, TOP, `^${BANNER}$`, 'list-item'),
   text('P1296', 'Chip "Showing"', TOP, '^Showing$'),
   menu('P1297', '"Hide"', ['img-banner-menu'], '^(Show|Hide)$'),
@@ -227,7 +225,7 @@ export const ROWS = [
   text('P1299', 'Offline alert', ['img-offline'], '^Videorc is reconnecting\\.'),
   text('P1300', 'Confirm "Delete banner?"', ['img-banner-delete'], '^Delete banner\\?$', 'dialog'),
   text('P1301', 'Section "Takeovers"', TOP, '^Takeovers$', 'heading'),
-  control('P1301', '"Import images…"', TOP, '^Import images…$', 'button'),
+  control('P1301', '"Import…"', TOP, '^Import…$', 'button'),
   text('P1302', 'Quiet alert', ['img-quiet'], '^You can import images now\\.'),
   control('P1303', '"Takeover name"', ['img-takeover-rename'], '^Takeover name$', 'text-input'),
   control(

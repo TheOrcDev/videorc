@@ -28,12 +28,13 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use videorc_protocol::cloud_recording_run::CloudRecordingRun;
 
 use crate::cloud_show::{
     ACK_TIMEOUT, ActiveShow, CloudApiError, CloudShowContext, CloudShowRuntime, CloudStatus,
@@ -151,6 +152,46 @@ pub struct RoomSettingsRecord {
     pub open_door: bool,
     #[serde(default)]
     pub limits: TalkLimits,
+    /// Plan 267 G2: guests may stream the show to their own channels. The
+    /// host's switch, off by default (D3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_channels: bool,
+    /// What this show can do, as the web says. Absent from an older web:
+    /// nothing new is offered.
+    #[serde(default, skip_serializing_if = "RoomFeatures::is_empty")]
+    pub features: RoomFeatures,
+}
+
+/// Plan 267 G2: the room's optional features, as the web reports them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomFeatures {
+    /// The web can take guests' own destinations (plan 267 W1 to W3).
+    #[serde(default)]
+    pub guest_channels: bool,
+}
+
+impl RoomFeatures {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Plan 267 G1: a guest's own channel, streaming the show (W2). It travels
+/// in the runner's room block, never in `legs`: an older desktop ignores it,
+/// and none of the host's leg logic (replace, resend, on air) can touch it.
+/// Secret-free by construction: no address, no key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudGuestLeg {
+    pub guest_id: String,
+    #[serde(default)]
+    pub platform: String,
+    /// `connecting`, `live`, `reconnecting`, `failed` or `ended`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// `PATCH /api/cloud/shows/:id/room`'s body; every field optional.
@@ -163,6 +204,10 @@ pub struct RoomPatch {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platforms: Option<Vec<String>>,
+    /// Plan 267 G2: sent in its own PATCH, so an older web that refuses the
+    /// field never breaks the door switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_channels: Option<bool>,
 }
 
 /// `GET /api/cloud/shows/:id/guests?since=` (the web's `HostGuestsView`).
@@ -198,6 +243,9 @@ pub enum GuestAction {
     Rename,
     AllowScreenShare,
     DisallowScreenShare,
+    /// Plan 267 G2: end this guest's own channel (W3). The room and the
+    /// guest stay; the runner's state drops their leg.
+    StopChannel,
 }
 
 /// Whether a failed guest action was an explicit refusal by the web (a 4xx
@@ -298,6 +346,10 @@ pub struct RunnerRoomState {
     /// until the current stage is composed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown: Option<CloudRoomShown>,
+    /// Plan 267 G1: guests' own channels streaming the show (W2). Absent
+    /// from an older runner or web.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_legs: Vec<CloudGuestLeg>,
     /// Plan 234 (web control, wire sections 6.2 and 6.3): how many times a
     /// program page has joined the room. A page that joins later saw none
     /// of the overlays sent before it, so a rise sends the untimed ones
@@ -741,6 +793,17 @@ pub struct CloudRoomStatus {
     pub live_since: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Plan 267 G2: the host's switch, and whether the web offers it.
+    /// Written only when true, so the status keeps its shape (the shared
+    /// contract fixture) until the web offers guest channels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_channels: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_channels_available: bool,
+    /// Plan 267 G1: each guest's own channel, from the runner. Never the
+    /// host's destinations: on air and every leg row read `legs` only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_legs: Vec<CloudGuestLeg>,
 }
 
 /// `CloudStatus.recording` (D10): the cloud recording of the program.
@@ -756,11 +819,47 @@ pub struct CloudRecordingStatus {
     pub orientations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Which of the recordings this backend has seen runs now
+    /// ([`RecordingRuns`]), while one does. `cloud.recording.stop` takes it
+    /// back as `recordingRun` (plan 265).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<CloudRecordingRun>,
+}
+
+/// This process's half of a [`CloudRecordingRun`].
+static RECORDING_RUNS_BACKEND: LazyLock<u32> = LazyLock::new(|| uuid::Uuid::new_v4().as_fields().0);
+
+/// Numbers the cloud recordings this backend sees. One show can record more
+/// than once, and the runner's own facts don't name a recording: `since` is
+/// the oldest output still recording, so it moves when one of two ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecordingRuns {
+    run: u64,
+    running: bool,
+}
+
+impl RecordingRuns {
+    /// A runner state says whether it records; one without the block (the
+    /// control just attached) says nothing, so the recording before it and
+    /// the one after it are the same.
+    pub fn note(&mut self, recording: Option<&RunnerRecordingState>) {
+        let Some(recording) = recording else {
+            return;
+        };
+        if recording.active && !self.running {
+            self.run += 1;
+        }
+        self.running = recording.active;
+    }
 }
 
 impl CloudRecordingStatus {
-    pub fn from_runner(recording: &RunnerRecordingState) -> Self {
+    pub fn from_runner(recording: &RunnerRecordingState, runs: RecordingRuns) -> Self {
         Self {
+            run: (recording.active && runs.running).then(|| CloudRecordingRun {
+                backend: *RECORDING_RUNS_BACKEND,
+                number: runs.run,
+            }),
             active: recording.active,
             since: recording.since.clone(),
             seconds: recording.seconds,
@@ -790,6 +889,13 @@ pub struct RoomOpenParams {
 #[serde(rename_all = "camelCase")]
 pub struct RoomDoorParams {
     pub open: bool,
+}
+
+/// `cloud.room.guestChannels.set` (plan 267 G2).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomGuestChannelsParams {
+    pub enabled: bool,
 }
 
 /// `cloud.show.goLive` (C-G6): the destinations as the Go Live dialog
@@ -1587,6 +1693,18 @@ pub(crate) fn runner_on_stage(host: &str, participants: &[RunnerParticipant]) ->
     on_stage
 }
 
+/// What [`CloudShowContext::legs_end_of`] did, as `cloud.show.legs.end`
+/// answers it: the status, with `endedShowId` beside its fields.
+#[derive(Debug, Clone, Serialize)]
+pub struct LegsEnd {
+    #[serde(flatten)]
+    pub status: CloudStatus,
+    /// The show whose platform legs ended; none when the show it was held to
+    /// is gone and nothing was sent. The status can name another show by then.
+    #[serde(rename = "endedShowId", skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+}
+
 /// What End livestream reads when the runner refused `legs.end` or never
 /// answered: the problem itself, and what to do. The legs are still up.
 pub fn legs_end_failure(problem: &str) -> String {
@@ -1630,6 +1748,9 @@ pub(crate) struct TalkShowState {
     pub phase: CloudRoomPhase,
     pub invite: Option<ShowInvite>,
     pub door_open: bool,
+    /// Plan 267 G2: the host's switch and the web's offer.
+    pub guest_channels: bool,
+    pub guest_channels_available: bool,
     pub title: Option<String>,
     pub platforms: Vec<String>,
     pub limits: Option<TalkLimits>,
@@ -1680,6 +1801,14 @@ impl std::fmt::Debug for TalkShowState {
 }
 
 impl TalkShowState {
+    /// Plan 267 G2: the switch and the web's offer, from any room answer
+    /// (the create, a PATCH, a resume's GET), so the switch never waits on
+    /// itself to appear.
+    pub(crate) fn note_guest_channels(&mut self, room: &RoomSettingsRecord) {
+        self.guest_channels = room.guest_channels;
+        self.guest_channels_available = room.features.guest_channels;
+    }
+
     /// A room that just opened or was resumed. The stage starts as the
     /// runner's own default, the host alone on Solo (plan 224 D8): a Bring
     /// on edits this stage, so the first `stage.set` always names the host
@@ -1689,6 +1818,8 @@ impl TalkShowState {
             phase: CloudRoomPhase::Open,
             invite,
             door_open: settings.open_door,
+            guest_channels: settings.guest_channels,
+            guest_channels_available: settings.features.guest_channels,
             title: (!settings.title.is_empty()).then_some(settings.title),
             platforms: settings.platforms,
             limits: Some(settings.limits),
@@ -1787,6 +1918,11 @@ impl TalkShowState {
             live: self.live,
             live_since: self.live_since.clone(),
             message: self.message.clone(),
+            guest_channels: self.guest_channels,
+            guest_channels_available: self.guest_channels_available,
+            guest_legs: runner_room
+                .map(|room| room.guest_legs.clone())
+                .unwrap_or_default(),
         }
     }
 }
@@ -2309,6 +2445,9 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
                     platforms,
                     open_door: false,
                     limits: created.limits.unwrap_or_default(),
+                    // Plan 267 G2: the web's offer, from the create answer.
+                    features: created.features,
+                    ..RoomSettingsRecord::default()
                 },
                 Some(invite),
                 &show_id,
@@ -2435,6 +2574,36 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
         if let Some(talk) = lock(&self.slot).talk.as_mut() {
             talk.door_open = answer.room.open_door;
             talk.limits = Some(answer.room.limits);
+            talk.note_guest_channels(&answer.room);
+        }
+        self.hooks.emit_from(&self.slot);
+        Ok(lock(&self.slot).status())
+    }
+
+    /// Plan 267 G2: "Guests can stream the show to their channels", off by
+    /// default (D3). Its own PATCH: an older web that refuses the field
+    /// leaves the door and the rest of the room as they were.
+    pub async fn set_guest_channels(
+        &self,
+        bearer: Option<String>,
+        enabled: bool,
+    ) -> Result<CloudStatus> {
+        let bearer = bearer_or_bail(bearer)?;
+        let show_id = self.open_room_show_id()?;
+        let answer = self
+            .web
+            .patch_room(
+                &bearer,
+                &show_id,
+                &RoomPatch {
+                    guest_channels: Some(enabled),
+                    ..RoomPatch::default()
+                },
+            )
+            .await
+            .map_err(anyhow::Error::new)?;
+        if let Some(talk) = lock(&self.slot).talk.as_mut() {
+            talk.note_guest_channels(&answer.room);
         }
         self.hooks.emit_from(&self.slot);
         Ok(lock(&self.slot).status())
@@ -2458,9 +2627,10 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
             )
             .await
         {
-            Ok(_) => {
+            Ok(answer) => {
                 if let Some(talk) = lock(&self.slot).talk.as_mut() {
                     talk.platforms = platforms;
+                    talk.note_guest_channels(&answer.room);
                 }
             }
             Err(error) => {
@@ -2554,6 +2724,8 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
                         guest.name = name.trim().to_string();
                     }
                 }
+                // The runner's next state drops the leg; nothing to keep here.
+                GuestAction::StopChannel => {}
                 GuestAction::AllowScreenShare | GuestAction::DisallowScreenShare => {
                     if let Some(guest) = talk
                         .guests
@@ -2629,9 +2801,55 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
         .await
     }
 
-    pub async fn recording_stop(&self) -> Result<CloudStatus> {
-        self.simple_intent("recording.stop", "Videorc Cloud did not stop the recording")
-            .await
+    /// `recording.stop` for the show `show_id` names, when the caller saw
+    /// one (the menu bar item's queued click, plan 265): the room's show is
+    /// another one now, so nothing is sent and the answer is the status as
+    /// it stands (the caller reads that its show is gone).
+    ///
+    /// The show is read and its control taken under one lock, so the stop
+    /// goes out on the control of the show it was checked against, never a
+    /// show a resume installed in between. A named show with no room open
+    /// (it ended first) is gone too: the status, not an error.
+    ///
+    /// `run` names the recording itself ([`CloudRecordingStatus::run`]): a
+    /// later one of the same show is left alone too. It is read from the
+    /// runner's last state, so one that began since is not told apart.
+    pub async fn recording_stop_of(
+        &self,
+        show_id: Option<&str>,
+        run: Option<CloudRecordingRun>,
+    ) -> Result<CloudStatus> {
+        let tx = {
+            let runtime = lock(&self.slot);
+            let current = if runtime.talk_show_open() {
+                runtime.show.as_ref().map(|show| show.record.id.clone())
+            } else {
+                None
+            };
+            match current {
+                None if show_id.is_some() => return Ok(runtime.status()),
+                None => bail!("The room is closed."),
+                Some(current) if !stop_reaches_show(&current, show_id) => {
+                    return Ok(runtime.status());
+                }
+                Some(_) => {
+                    let status = runtime.status();
+                    if !stop_reaches_recording(status.recording.as_ref(), run) {
+                        return Ok(status);
+                    }
+                }
+            }
+            runtime
+                .control_tx
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Videorc Cloud is not connected right now"))?
+        };
+        self.intent_through(
+            tx,
+            "recording.stop",
+            "Videorc Cloud did not stop the recording",
+        )
+        .await
     }
 
     /// `return.set`: the Program monitor's feed on or off.
@@ -2717,30 +2935,55 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
     /// running cloud recording stay, and the runner's next state lists no
     /// legs. A later Go Live hands fresh destinations over. A refusal or a
     /// silent runner is reported with its reason; nothing else changes.
-    pub async fn legs_end(&self) -> Result<CloudStatus> {
-        self.open_room_show_id()?;
-        // Stop recovery before sending End, even if its answer is lost.
-        // The retained destination list still travels on a retry; legs.end
-        // does not use the generation admission gate. Re-enabling recovery
-        // on failure could restart a stream whose stop actually succeeded.
-        lock(&self.slot).destinations_generation.stop();
-        let tx = self.control_tx().map_err(anyhow::Error::msg)?;
+    ///
+    /// `show_id` holds it to that show, when the caller names one (plan 265),
+    /// as [`Self::recording_stop_of`] does: the
+    /// show is read and its control and destinations are taken under one
+    /// lock, so another show's livestream never ends, and a named show that
+    /// is gone answers the status with nothing sent. The answer settles only
+    /// the show it was sent for.
+    pub async fn legs_end_of(&self, show_id: Option<&str>) -> Result<LegsEnd> {
+        let (ended, tx, held) = {
+            let runtime = lock(&self.slot);
+            let ended = match runtime.held_talk_show_id() {
+                Some(current) if stop_reaches_show(&current, show_id) => current,
+                None if show_id.is_none() => bail!("The room is closed."),
+                _ => {
+                    return Ok(LegsEnd {
+                        status: runtime.status(),
+                        ended: None,
+                    });
+                }
+            };
+            // Stop recovery before sending End, even if its answer is lost.
+            // The retained destination list still travels on a retry;
+            // legs.end does not use the generation admission gate.
+            // Re-enabling recovery on failure could restart a stream whose
+            // stop actually succeeded.
+            runtime.destinations_generation.stop();
+            let tx = runtime
+                .control_tx
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Videorc Cloud is not connected right now"))?;
+            // Plan 234 (wire section 2.3): the web keeps no address, so on
+            // web control the intent carries the list this computer holds,
+            // which is cleared below only after the answer. The socket's
+            // frame has no payload, as the runner expects.
+            let held = match &tx {
+                ControlHandle::Web(_) => runtime.show.as_ref().map(|show| {
+                    crate::cloud_control_web::legs_end_destinations(&show.destinations)
+                }),
+                ControlHandle::Node(_) => None,
+            };
+            (ended, tx, held)
+        };
         let id = new_intent_id();
         let mut frame = json!({ "t": "intent", "id": id, "kind": "legs.end" });
-        // Plan 234 (wire section 2.3): the web keeps no address, so on web
-        // control the intent carries the list this computer holds, which is
-        // cleared below only after the answer. The socket's frame has no
-        // payload, as the runner expects.
-        if matches!(tx, ControlHandle::Web(_)) {
-            let held = lock(&self.slot)
-                .show
-                .as_ref()
-                .map(|show| crate::cloud_control_web::legs_end_destinations(&show.destinations));
-            if let Some(held) = held {
-                frame["destinations"] = held;
-            }
+        if let Some(held) = held {
+            frame["destinations"] = held;
         }
-        match tx.intent(frame, id, ACK_TIMEOUT).await {
+        let answer = tx.intent(frame, id, ACK_TIMEOUT).await;
+        let failure = match &answer {
             Ok(Some(answer))
                 if answer.get("ending").and_then(serde_json::Value::as_bool) == Some(true) =>
             {
@@ -2748,29 +2991,37 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
                     "Videorc Cloud is still stopping the show. Wait for it to finish before completing the broadcast."
                 );
             }
-            Ok(_) => {
-                let mut runtime = lock(&self.slot);
-                if let Some(show) = runtime.show.as_mut() {
+            Ok(_) => None,
+            Err(problem) => Some(legs_end_failure(problem)),
+        };
+        {
+            let mut runtime = lock(&self.slot);
+            // Another show can hold the room by the time the answer lands:
+            // its destinations and its "on air" are its own.
+            if runtime.held_talk_show_id().as_deref() == Some(ended.as_str()) {
+                if failure.is_none()
+                    && let Some(show) = runtime.show.as_mut()
+                {
                     show.destinations.clear();
                     show.handed_over = false;
                 }
                 if let Some(talk) = runtime.talk.as_mut() {
-                    talk.live = false;
-                    talk.live_since = None;
-                    talk.message = None;
+                    talk.message = failure.clone();
+                    if failure.is_none() {
+                        talk.live = false;
+                        talk.live_since = None;
+                    }
                 }
-            }
-            Err(problem) => {
-                let message = legs_end_failure(&problem);
-                if let Some(talk) = lock(&self.slot).talk.as_mut() {
-                    talk.message = Some(message.clone());
-                }
-                self.hooks.emit_from(&self.slot);
-                bail!("{message}");
             }
         }
         self.hooks.emit_from(&self.slot);
-        Ok(lock(&self.slot).status())
+        if let Some(failure) = failure {
+            bail!("{failure}");
+        }
+        Ok(LegsEnd {
+            status: lock(&self.slot).status(),
+            ended: Some(ended),
+        })
     }
 
     /// `overlay.set` (D9): a PNG into a slot, per orientation, with a TTL.
@@ -3243,6 +3494,16 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
     async fn simple_intent(&self, kind: &str, failure: &str) -> Result<CloudStatus> {
         self.open_room_show_id()?;
         let tx = self.control_tx().map_err(anyhow::Error::msg)?;
+        self.intent_through(tx, kind, failure).await
+    }
+
+    /// Sends one intent on `tx` and answers the status once it is acked.
+    async fn intent_through(
+        &self,
+        tx: ControlHandle,
+        kind: &str,
+        failure: &str,
+    ) -> Result<CloudStatus> {
         let id = new_intent_id();
         let frame = json!({ "t": "intent", "id": id, "kind": kind });
         tx.intent(frame, id, ACK_TIMEOUT)
@@ -3428,6 +3689,7 @@ pub(crate) fn open_talk_show_for_tests(
             platforms: Vec::new(),
             open_door: false,
             limits: TalkLimits::default(),
+            ..RoomSettingsRecord::default()
         },
         None,
         show_id,
@@ -3448,9 +3710,155 @@ fn avatar_observation_visible(
         && ((enabled.0 && applied.0 && running.0) || (enabled.1 && applied.1 && running.1))
 }
 
+/// Whether a stop (the recording's, or the livestream's) the caller meant for
+/// `expected` (none named: whatever show is open) reaches the open show
+/// `current`. Pure.
+fn stop_reaches_show(current: &str, expected: Option<&str>) -> bool {
+    expected.is_none_or(|expected| expected == current)
+}
+
+/// Whether a recording stop meant for the run `expected` (none named:
+/// whichever runs) reaches the recording `current` names. One that isn't
+/// known to be another is taken as meant. Pure.
+fn stop_reaches_recording(
+    current: Option<&CloudRecordingStatus>,
+    expected: Option<CloudRecordingRun>,
+) -> bool {
+    let runs = current.and_then(|recording| recording.run);
+    !expected
+        .zip(runs)
+        .is_some_and(|(meant, runs)| runs.is_another_than(meant))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan 267 G1: guests' channels travel in the room block, never in the
+    /// runner's `legs`, so on air and every host leg row ignore them; the
+    /// room's status carries them, with no address or key.
+    #[test]
+    fn guest_legs_reach_the_room_status_and_never_the_host_s_legs() {
+        let state: crate::cloud_show::RunnerState = serde_json::from_value(json!({
+            "phase": "live",
+            "legs": [],
+            "room": {
+                "connected": true,
+                "guestLegs": [
+                    { "guestId": "g_bo", "platform": "twitch", "state": "live" },
+                    { "guestId": "g_cy", "platform": "kick", "state": "failed",
+                      "error": "Kick refused the stream key." }
+                ]
+            }
+        }))
+        .unwrap();
+        assert!(
+            state.legs.is_empty(),
+            "a guest's channel is never a host leg"
+        );
+        let room = state.room.as_ref().unwrap();
+        assert_eq!(room.guest_legs.len(), 2);
+        let talk = TalkShowState::new(
+            RoomSettingsRecord {
+                guest_channels: true,
+                features: RoomFeatures {
+                    guest_channels: true,
+                },
+                ..RoomSettingsRecord::default()
+            },
+            None,
+            "sh_1",
+        );
+        let status = talk.status(Some(room));
+        assert!(status.guest_channels && status.guest_channels_available);
+        assert_eq!(status.guest_legs[0].platform, "twitch");
+        assert_eq!(
+            status.guest_legs[1].error.as_deref(),
+            Some("Kick refused the stream key.")
+        );
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["guestLegs"][0]["guestId"], json!("g_bo"));
+        assert!(!wire.to_string().contains("rtmp"));
+    }
+
+    /// Plan 267 G2: an older web's room record parses with nothing offered,
+    /// and a patch that only sets the switch names only it.
+    #[test]
+    fn guest_channels_are_off_and_unoffered_from_an_older_web() {
+        let old: RoomSettingsRecord = serde_json::from_value(json!({
+            "title": "Tuesday", "platforms": [], "openDoor": true,
+            "limits": { "guestsOnStage": 5, "roomSize": 10 }
+        }))
+        .unwrap();
+        assert!(!old.guest_channels && !old.features.guest_channels);
+        // Serialized back, an old record keeps its old shape.
+        let wire = serde_json::to_value(&old).unwrap();
+        assert!(wire.get("guestChannels").is_none() && wire.get("features").is_none());
+        let patch = RoomPatch {
+            guest_channels: Some(false),
+            ..RoomPatch::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            json!({ "guestChannels": false })
+        );
+        assert_eq!(
+            serde_json::to_value(GuestAction::StopChannel).unwrap(),
+            json!("stop-channel")
+        );
+    }
+
+    #[test]
+    fn a_recording_stop_for_another_show_reaches_nothing() {
+        assert!(stop_reaches_show("show-7", None), "unnamed: the open show");
+        assert!(stop_reaches_show("show-7", Some("show-7")));
+        assert!(!stop_reaches_show("show-7", Some("show-1")));
+    }
+
+    #[test]
+    fn a_recording_keeps_its_run_until_it_ends() {
+        let state = |active: bool, since: &str| RunnerRecordingState {
+            active,
+            since: Some(since.to_string()),
+            ..RunnerRecordingState::default()
+        };
+        let mut runs = RecordingRuns::default();
+        let mut seen = |recording: Option<RunnerRecordingState>| {
+            runs.note(recording.as_ref());
+            recording
+                .map(|recording| CloudRecordingStatus::from_runner(&recording, runs))
+                .and_then(|status| status.run)
+                .map(|run| run.number)
+        };
+        assert_eq!(seen(Some(state(false, "t0"))), None);
+        assert_eq!(seen(Some(state(true, "t1"))), Some(1));
+        // One of its two outputs ended: the oldest left began later.
+        assert_eq!(seen(Some(state(true, "t2"))), Some(1));
+        // The control attached again, with nothing said yet.
+        assert_eq!(seen(None), None);
+        assert_eq!(seen(Some(state(true, "t2"))), Some(1));
+        assert_eq!(seen(Some(state(false, "t2"))), None);
+        assert_eq!(seen(Some(state(true, "t3"))), Some(2));
+    }
+
+    #[test]
+    fn a_recording_stop_for_an_earlier_recording_reaches_nothing() {
+        let run = |backend, number| Some(CloudRecordingRun { backend, number });
+        let recording = |run: Option<CloudRecordingRun>| CloudRecordingStatus {
+            active: true,
+            run,
+            ..CloudRecordingStatus::default()
+        };
+        let runs = recording(run(7, 2));
+        assert!(stop_reaches_recording(Some(&runs), None), "unnamed");
+        assert!(stop_reaches_recording(Some(&runs), run(7, 2)));
+        assert!(!stop_reaches_recording(Some(&runs), run(7, 1)));
+        // Not known to be another one: the runner decides.
+        assert!(stop_reaches_recording(None, run(7, 1)));
+        assert!(stop_reaches_recording(Some(&recording(None)), run(7, 1)));
+        // Numbered by the process before this one: it may be the same.
+        assert!(stop_reaches_recording(Some(&runs), run(6, 1)));
+    }
 
     fn room_output(
         orientation: crate::streaming::StreamOutputOrientation,

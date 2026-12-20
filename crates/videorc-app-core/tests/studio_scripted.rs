@@ -21,6 +21,7 @@ use videorc_app_core::studio::{
     SessionStartIntent, StartOutcome, StopExit, StopOrigin, StopOutcome, Studio, StudioBackend,
     StudioConfig, families, keys, settings_write_kept,
 };
+use videorc_protocol::cloud_recording_run::CloudRecordingRun;
 use videorc_protocol::ui_settings::{
     UI_SETTINGS_CHANGED_EVENT, UiSettingsChange, UiSettingsGetParams, UiSettingsSetParams,
     UiSettingsSnapshot,
@@ -4195,7 +4196,9 @@ async fn the_microphone_row_says_muted_and_muted_for_takeover() {
         takeover_active: true,
         room_open: false,
     });
-    assert_eq!(held.microphone.mute_chip, Some("Muted for takeover"));
+    // Smoke 2026-12-20: the short chip, so "Microphone" fits; the hint
+    // line names the takeover.
+    assert_eq!(held.microphone.mute_chip, Some("Muted"));
     assert_eq!(
         held.microphone.takeover_hint,
         Some("Your microphone comes back on when the takeover ends.")
@@ -6037,6 +6040,109 @@ async fn the_bootstrap_reads_the_accounts_and_an_announcement_closes_the_browser
 }
 
 #[tokio::test]
+async fn a_connected_account_links_its_sign_in_destination_for_scheduled_go_live() {
+    // Bug hunt 12-19 #6: connecting YouTube never wrote `accountId` onto the
+    // signed-in destination, so "Use for Go Live" on a scheduled event
+    // found no destination until the first instant stream.
+    let mut capture = capture_config_with_twitch();
+    capture["streaming"]["targets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "youtube", "platform": "youtube", "label": "YouTube",
+            "enabled": false, "authMode": "oauth",
+            "createdAt": "2026-11-08T00:00:00Z", "updatedAt": "2026-11-08T00:00:00Z"
+        }));
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture.to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let youtube = |studio: &Studio<Scripted>| {
+        studio.snapshot().settings.capture_doc["streaming"]["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|target| target["id"] == "youtube")
+            .cloned()
+            .expect("the YouTube destination")
+    };
+    assert!(youtube(&studio).get("accountId").is_none());
+
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "platformAccounts.changed".to_string(),
+            payload: json!([{
+                "platform": "youtube", "accountId": "UC1", "accountLabel": "Main channel"
+            }]),
+        })
+        .await;
+    let target = youtube(&studio);
+    assert_eq!(target["accountId"], "UC1", "{target}");
+    assert_eq!(target["accountLabel"], "Main channel", "{target}");
+}
+
+#[tokio::test]
+async fn reconnecting_an_expired_youtube_account_loads_its_channels() {
+    // Bug hunt 12-19 #8: the accounts announcement came first and was
+    // followed with the old "needs reconnect" check, so the channels were
+    // cleared and never loaded once the new check passed.
+    let backend = Scripted::new();
+    let account = json!([{ "platform": "youtube", "accountId": "UC1", "accountLabel": "Main" }]);
+    answer_livestream(&backend, "platformAccounts.list", account.clone());
+    answer_livestream(
+        &backend,
+        "platformAccounts.validate",
+        json!([{ "platform": "youtube", "state": "needs-reconnect" }]),
+    );
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    assert!(studio.platforms_now().youtube_channels.is_empty());
+
+    // The sign-in finishes: the list is announced, then the callback.
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "platformAccounts.changed".to_string(),
+            payload: account.clone(),
+        })
+        .await;
+    assert!(studio.platforms_now().youtube_channels.is_empty());
+    answer_livestream(&backend, "platformAccounts.list", account);
+    answer_livestream(
+        &backend,
+        "platformAccounts.validate",
+        json!([{ "platform": "youtube", "state": "valid" }]),
+    );
+    answer_livestream(
+        &backend,
+        "platformAccounts.youtube.channels",
+        json!({ "channels": [
+            { "channelId": "UC1", "title": "Main" },
+            { "channelId": "UC2", "title": "Second" }
+        ] }),
+    );
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "platformAccounts.oauth.callback".to_string(),
+            payload: json!({
+                "platform": "youtube", "status": "success", "accountConnected": true
+            }),
+        })
+        .await;
+    let channels: Vec<String> = studio
+        .platforms_now()
+        .youtube_channels
+        .into_iter()
+        .map(|channel| channel.channel_id)
+        .collect();
+    assert_eq!(channels, ["UC1", "UC2"]);
+}
+
+#[tokio::test]
 async fn disconnecting_says_so_and_offline_asks_nothing() {
     let backend = Scripted::new();
     let studio = new_studio(&backend);
@@ -6156,7 +6262,10 @@ async fn a_category_search_needs_two_characters_and_reads_numeric_ids() {
 
     studio.search_categories("twitch", " g ").await;
     assert_eq!(livestream_methods(&backend).len(), before);
-    assert_eq!(studio.details_now().category_searched, None);
+    assert_eq!(
+        studio.details_now().category_search("twitch").searched,
+        None
+    );
 
     answer_livestream(
         &backend,
@@ -6164,17 +6273,54 @@ async fn a_category_search_needs_two_characters_and_reads_numeric_ids() {
         json!({ "categories": [{ "id": 509658, "name": "Just Chatting" }] }),
     );
     studio.search_categories("twitch", "ju").await;
-    let details = studio.details_now();
+    let details = studio.details_now().category_search("twitch");
     assert_eq!(
-        details.category_results,
+        details.results,
         [("509658".to_string(), "Just Chatting".to_string())]
     );
-    assert_eq!(details.category_searched.as_deref(), Some("ju"));
-    assert!(!details.category_pending);
+    assert_eq!(details.searched.as_deref(), Some("ju"));
+    assert!(!details.pending);
     let script = backend.script.lock().unwrap();
     let (_, params) = script.livestream_calls.last().expect("a search");
     assert_eq!(params["first"], 10);
     assert_eq!(params["query"], "ju");
+}
+
+#[tokio::test]
+async fn twitch_and_kick_category_searches_keep_their_own_results() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+
+    answer_livestream(
+        &backend,
+        "streamTargets.twitch.searchCategories",
+        json!({ "categories": [{ "id": "509658", "name": "Just Chatting" }] }),
+    );
+    studio.search_categories("twitch", "ju").await;
+    answer_livestream(
+        &backend,
+        "streamTargets.kick.searchCategories",
+        json!({ "categories": [{ "id": 15, "name": "Gaming" }] }),
+    );
+    studio.search_categories("kick", "ga").await;
+
+    let details = studio.details_now();
+    let twitch = details.category_search("twitch");
+    let kick = details.category_search("kick");
+    assert_eq!(
+        twitch.results,
+        [("509658".to_string(), "Just Chatting".to_string())]
+    );
+    assert_eq!(twitch.searched.as_deref(), Some("ju"));
+    assert_eq!(kick.results, [("15".to_string(), "Gaming".to_string())]);
+    assert_eq!(kick.searched.as_deref(), Some("ga"));
+
+    // Clearing Kick's query leaves Twitch's list alone.
+    studio.search_categories("kick", "").await;
+    let details = studio.details_now();
+    assert!(details.category_search("kick").results.is_empty());
+    assert_eq!(details.category_search("twitch").results.len(), 1);
 }
 
 // --- S1.6c: plan 226's chat commands -----------------------------------
@@ -6746,6 +6892,203 @@ async fn a_cloud_recording_stop_that_did_not_happen_says_so_once() {
     assert!(!studio.stop_cloud_recording().await);
     assert_eq!(stop_calls(&backend), 0);
     assert_eq!(said(&mut notices), expected);
+}
+
+#[tokio::test]
+async fn a_cloud_recording_stop_for_another_show_sends_nothing_and_says_nothing() {
+    // The menu bar's click was for "show-1", which closed; "show-7" records now.
+    let (backend, studio) = talk_show_studio(true).await;
+    let mut notices = studio.notices();
+    assert!(
+        !studio
+            .stop_cloud_recording_of(Some("show-1".to_string()), None)
+            .await
+    );
+    assert_eq!(stop_calls(&backend), 0);
+    assert_eq!(said(&mut notices), []);
+    assert!(cloud_outputs(&studio).unwrap().recording);
+    assert!(!studio.cloud_now().recording_stop_pending);
+
+    // The show it was for stops as any Stop recording does.
+    answer_livestream(
+        &backend,
+        "cloud.recording.stop",
+        talk_show_status("show-7", false),
+    );
+    assert!(
+        studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), None)
+            .await
+    );
+    assert_eq!(stop_calls(&backend), 1);
+    // The show goes with the request, so the backend stops only it.
+    let sent: Vec<Value> = backend
+        .script
+        .lock()
+        .unwrap()
+        .livestream_calls
+        .iter()
+        .filter(|(method, _)| method == "cloud.recording.stop")
+        .map(|(_, params)| params.clone())
+        .collect();
+    assert_eq!(sent, [json!({ "showId": "show-7" })]);
+}
+
+#[tokio::test]
+async fn a_cloud_recording_stop_the_backend_finds_for_another_show_says_nothing() {
+    // Our status still reads "show-7"; the backend has moved on to "show-9",
+    // sends nothing for the named show, and answers with its own status.
+    let (backend, studio) = talk_show_studio(true).await;
+    answer_livestream(
+        &backend,
+        "cloud.recording.stop",
+        talk_show_status("show-9", true),
+    );
+    let mut notices = studio.notices();
+    assert!(
+        !studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), None)
+            .await
+    );
+    assert_eq!(
+        said(&mut notices),
+        [],
+        "the click's show is gone, not a failed stop"
+    );
+    assert!(!studio.cloud_now().recording_stop_pending);
+}
+
+#[tokio::test]
+async fn a_cloud_recording_stop_for_an_earlier_recording_of_the_same_show_stops_nothing() {
+    let numbered = |number: u64| CloudRecordingRun { backend: 7, number };
+    let recording = |number: u64| {
+        let mut status = talk_show_status("show-7", true);
+        status["recording"]["run"] = json!(numbered(number));
+        status
+    };
+    let stop = |number: u64| (Some("show-7".to_string()), Some(numbered(number)));
+    let (backend, studio) = talk_show_studio(true).await;
+    studio.handle_event(cloud_state(recording(2))).await;
+    let mut notices = studio.notices();
+
+    // The menu opened on the recording numbered 1; 2 runs now.
+    let (show, run) = stop(1);
+    assert!(!studio.stop_cloud_recording_of(show, run).await);
+    assert_eq!(stop_calls(&backend), 0);
+    assert!(!studio.cloud_now().recording_stop_pending);
+
+    // Our status lags: the backend finds 3 and sends nothing.
+    answer_livestream(&backend, "cloud.recording.stop", recording(3));
+    let (show, run) = stop(2);
+    assert!(!studio.stop_cloud_recording_of(show, run).await);
+    assert_eq!(said(&mut notices), [], "not a failed stop");
+
+    // The one it was for stops, named to the backend.
+    answer_livestream(
+        &backend,
+        "cloud.recording.stop",
+        talk_show_status("show-7", false),
+    );
+    let (show, run) = stop(3);
+    assert!(studio.stop_cloud_recording_of(show, run).await);
+    assert_eq!(said(&mut notices), []);
+    let sent = backend.script.lock().unwrap().livestream_calls.clone();
+    assert_eq!(
+        sent.last().map(|(_, params)| params.clone()),
+        Some(json!({ "showId": "show-7", "recordingRun": { "backend": 7, "number": 3 } }))
+    );
+}
+
+#[tokio::test]
+async fn a_cloud_recording_stop_outlives_a_backend_restart() {
+    // The menu opened on the show's second recording; the backend restarted,
+    // the room was rejoined, and the same recording is its first.
+    let (backend, studio) = talk_show_studio(true).await;
+    let mut status = talk_show_status("show-7", true);
+    status["recording"]["run"] = json!({ "backend": 8, "number": 1 });
+    studio.handle_event(cloud_state(status)).await;
+    answer_livestream(
+        &backend,
+        "cloud.recording.stop",
+        talk_show_status("show-7", false),
+    );
+    let opened = CloudRecordingRun {
+        backend: 7,
+        number: 2,
+    };
+    assert!(
+        studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), Some(opened))
+            .await
+    );
+    assert_eq!(stop_calls(&backend), 1);
+}
+
+#[tokio::test]
+async fn a_cloud_recording_stop_answered_while_the_room_closes_says_nothing() {
+    // The cloud ended the show while the click was queued: the backend has
+    // taken the room down but still names the show and its last recording.
+    let (backend, studio) = talk_show_studio(true).await;
+    answer_livestream(
+        &backend,
+        "cloud.recording.stop",
+        json!({
+            "phase": "live",
+            "show": { "id": "show-7", "kind": "talk" },
+            "recording": { "active": true, "seconds": 12 }
+        }),
+    );
+    let mut notices = studio.notices();
+    assert!(
+        !studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), None)
+            .await
+    );
+    assert_eq!(
+        said(&mut notices),
+        [],
+        "the room is gone, not a failed stop"
+    );
+    assert!(!studio.cloud_now().recording_stop_pending);
+}
+
+#[tokio::test]
+async fn a_named_cloud_recording_stop_while_the_room_is_closing_is_judged_on_its_answer() {
+    // A Close is under way (it can fail and open the room again): a stop
+    // that worked is a stop, and one that did not is said.
+    let closing = |recording: bool| {
+        json!({
+            "phase": "live",
+            "show": { "id": "show-7", "kind": "talk" },
+            "room": { "phase": "closing", "live": false, "connected": true },
+            "recording": { "active": recording, "seconds": 12 }
+        })
+    };
+    let (backend, studio) = talk_show_studio(true).await;
+    answer_livestream(&backend, "cloud.recording.stop", closing(false));
+    let mut notices = studio.notices();
+    assert!(
+        studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), None)
+            .await
+    );
+    assert_eq!(said(&mut notices), []);
+
+    let (backend, studio) = talk_show_studio(true).await;
+    answer_livestream(&backend, "cloud.recording.stop", closing(true));
+    let mut notices = studio.notices();
+    assert!(
+        !studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), None)
+            .await
+    );
+    assert_eq!(
+        said(&mut notices),
+        vec![(
+            COULD_NOT_STOP.0.to_string(),
+            Some(COULD_NOT_STOP.1.to_string())
+        )]
+    );
 }
 
 // --- The Resume notice's talk-show Resume (`cloud.room.resume`) ----------
@@ -7448,6 +7791,7 @@ fn takeover(id: &str) -> videorc_protocol::StreamScreen {
         status: videorc_protocol::StreamScreenStatus::Ready,
         created_at: "2026-01-01T00:00:00Z".to_string(),
         updated_at: "2026-01-01T00:00:00Z".to_string(),
+        video: None,
     }
 }
 
@@ -9001,4 +9345,502 @@ async fn a_session_a_windows_sign_out_ended_is_reported_as_windows_doing_once() 
         .await
         .expect("the follower ends with the supervisor")
         .unwrap();
+}
+
+// --- Bug hunt 2026-12-19: Go Live and the talk show ----------------------
+
+/// A talk show's status with the room open and on air.
+fn talk_show_live_status(show: &str, recording: bool) -> Value {
+    let mut status = talk_show_status(show, recording);
+    status["room"]["live"] = json!(true);
+    status
+}
+
+/// The cloud actions asked since `from` calls (the status reads left out).
+fn cloud_actions(backend: &Scripted, from: usize) -> Vec<String> {
+    livestream_methods(backend)[from..]
+        .iter()
+        .filter(|method| method.starts_with("cloud.") && *method != "cloud.status")
+        .cloned()
+        .collect()
+}
+
+/// Answers one livestream method with an error.
+fn refuse_livestream(backend: &Scripted, method: &str, message: &str) {
+    backend.with(|script| {
+        script
+            .livestream
+            .entry(method.to_string())
+            .or_default()
+            .push_back(Err(RpcError::new(method, "failed", message)));
+    });
+}
+
+/// #1: Record in an open room records in the cloud. Before, it sent
+/// `session.start`, which the backend refuses while the room is open.
+#[tokio::test]
+async fn record_in_an_open_room_starts_the_cloud_recording_not_a_session() {
+    let (backend, studio) = talk_show_studio(false).await;
+    answer_livestream(
+        &backend,
+        "cloud.recording.start",
+        talk_show_status("show-7", true),
+    );
+    let mut notices = studio.notices();
+    let from = livestream_methods(&backend).len();
+
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(backend.count("session.start"), 0, "no local session");
+    assert_eq!(cloud_actions(&backend, from), ["cloud.recording.start"]);
+    assert!(cloud_outputs(&studio).unwrap().recording, "committed");
+    assert_eq!(said(&mut notices), []);
+
+    // Already recording: refused with its reason, as a press's answer, and
+    // nothing is asked of the cloud.
+    assert_eq!(
+        studio.start_recording().await,
+        StartOutcome::Refused {
+            message: "The cloud recording is already running.".to_string()
+        }
+    );
+    assert_eq!(cloud_actions(&backend, from), ["cloud.recording.start"]);
+    assert_eq!(
+        said(&mut notices),
+        [(
+            "The cloud recording is already running.".to_string(),
+            Some("session-start-blocked".to_string())
+        )]
+    );
+
+    // A cloud that refuses: the reason under the cloud's id.
+    let (backend, studio) = talk_show_studio(false).await;
+    refuse_livestream(&backend, "cloud.recording.start", "The runner is away.");
+    let mut notices = studio.notices();
+    assert!(matches!(
+        studio.start_recording().await,
+        StartOutcome::Refused { .. }
+    ));
+    assert_eq!(backend.count("session.start"), 0);
+    let toasts = said(&mut notices);
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(
+        toasts[0]
+            .0
+            .starts_with("Couldn't start the cloud recording"),
+        "{toasts:?}"
+    );
+    assert_eq!(
+        toasts[0].1.as_deref(),
+        Some(videorc_app_core::livestream::cloud_view::CLOUD_TOAST_ID)
+    );
+}
+
+/// #1: Go Live in an open room hands the prepared destinations to the
+/// runner (`cloud.show.goLive`), the cloud recording first when Go Live
+/// records too. No local session starts.
+#[tokio::test]
+async fn go_live_in_an_open_room_hands_the_destinations_to_the_runner() {
+    let config = capture_config_with_twitch();
+    let streaming = config["streaming"].clone();
+    let (backend, studio) = scenes_studio(config).await;
+    studio
+        .handle_event(cloud_state(talk_show_status("show-7", false)))
+        .await;
+    answer_livestream(
+        &backend,
+        "cloud.recording.start",
+        talk_show_status("show-7", true),
+    );
+    answer_livestream(
+        &backend,
+        "cloud.show.goLive",
+        talk_show_live_status("show-7", true),
+    );
+
+    let from = livestream_methods(&backend).len();
+
+    studio.start_prepared_for_tests(streaming.clone()).await;
+
+    assert_eq!(backend.count("session.start"), 0, "no local session");
+    let calls = backend.script.lock().unwrap().livestream_calls.clone();
+    let cloud: Vec<&(String, Value)> = calls[from..]
+        .iter()
+        .filter(|(method, _)| method.starts_with("cloud.") && method != "cloud.status")
+        .collect();
+    assert_eq!(
+        cloud
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect::<Vec<_>>(),
+        ["cloud.recording.start", "cloud.show.goLive"]
+    );
+    assert_eq!(cloud[1].1["streaming"]["targets"][0]["id"], "twitch");
+    let outputs = cloud_outputs(&studio).unwrap();
+    assert!(outputs.live && outputs.recording);
+    assert!(studio.snapshot().session.start_failure.is_none());
+    assert!(!studio.go_live_now().open);
+}
+
+/// #1: a room that refuses Go Live is a refused Go Live (Retry asks
+/// again), never a local session.
+#[tokio::test]
+async fn go_live_the_room_refuses_is_a_refused_go_live() {
+    let mut config = capture_config_with_twitch();
+    config["recordEnabled"] = json!(false);
+    let streaming = config["streaming"].clone();
+    let (backend, studio) = scenes_studio(config).await;
+    studio
+        .handle_event(cloud_state(talk_show_status("show-7", false)))
+        .await;
+    refuse_livestream(&backend, "cloud.show.goLive", "The runner is away.");
+    let from = livestream_methods(&backend).len();
+
+    studio.start_prepared_for_tests(streaming).await;
+
+    assert_eq!(backend.count("session.start"), 0);
+    assert_eq!(
+        cloud_actions(&backend, from),
+        ["cloud.show.goLive"],
+        "Go Live without recording starts no cloud recording"
+    );
+    let failure = studio
+        .snapshot()
+        .session
+        .start_failure
+        .expect("a refused Go Live");
+    assert_eq!(failure.message, "The runner is away.");
+}
+
+/// #1: in an open room the local recorder and scene never gate Record or
+/// Go Live: the room composes the program. The room's own state does.
+#[tokio::test]
+async fn an_open_room_gates_record_and_go_live_on_the_room_alone() {
+    let backend = Scripted::new();
+    backend.with(|script| script.health_answers.push_back(health_ffmpeg_missing()));
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let snapshot = studio.snapshot();
+    let local = TransportView::from_snapshot(&snapshot, &StartGates::default(), false);
+    assert!(
+        local.record_blocked.is_some(),
+        "no recorder blocks a local take"
+    );
+    assert!(!local.record_enabled);
+
+    studio
+        .handle_event(cloud_state(talk_show_status("show-7", false)))
+        .await;
+    let room = studio.cloud_now();
+    let view =
+        TransportView::from_snapshot_in_room(&snapshot, &StartGates::default(), false, &room);
+    assert_eq!(view.record_blocked, None);
+    assert!(view.record_enabled);
+    assert_eq!(view.go_live_blocked, None);
+    assert!(view.go_live_enabled);
+    assert_eq!(view.blocked_reason, None);
+
+    // The room says what blocks it: already on air.
+    studio
+        .handle_event(cloud_state(talk_show_live_status("show-7", false)))
+        .await;
+    let room = studio.cloud_now();
+    let view =
+        TransportView::from_snapshot_in_room(&snapshot, &StartGates::default(), false, &room);
+    assert_eq!(
+        view.go_live_blocked.as_deref(),
+        Some("This show is already live.")
+    );
+    assert!(!view.go_live_enabled);
+
+    // A closed room reads as the local transport.
+    let closed = TransportView::from_snapshot_in_room(
+        &snapshot,
+        &StartGates::default(),
+        false,
+        &videorc_app_core::studio::cloud::CloudState::default(),
+    );
+    assert_eq!(closed, local);
+}
+
+/// #4: "Use stream key" on a partial setup's failed destination switches
+/// it to its key and back on (the setup had turned it off), and settles
+/// what the setup prepared before the card goes.
+#[tokio::test]
+async fn use_stream_key_on_a_partial_setup_keeps_the_destination_and_settles_what_was_prepared() {
+    use videorc_app_core::livestream::golive::Preflight;
+    use videorc_app_core::livestream::lifecycle::{PartialSetup, SetupFailure};
+
+    let youtube = json!({
+        "id": "youtube", "platform": "youtube", "label": "YouTube", "enabled": false,
+        "authMode": "oauth", "accountId": "a1",
+        "serverUrl": "rtmp://a.rtmp.youtube.com/live2", "streamKeyPresent": true,
+        "status": { "state": "warning", "message": "YouTube's API is paused." },
+        "createdAt": "2026-11-08T00:00:00Z", "updatedAt": "2026-11-08T00:00:00Z"
+    });
+    // A second channel's broadcast, prepared before the first failed.
+    let prepared = json!({
+        "id": "youtube-b", "platform": "youtube", "label": "YouTube B", "enabled": true,
+        "authMode": "oauth", "accountId": "a2",
+        "platformBroadcastId": "b2", "platformStreamId": "s2",
+        "serverUrl": "rtmp://a.rtmp.youtube.com/live2", "streamKeyPresent": true,
+        "status": { "state": "ready", "message": "YouTube broadcast prepared." },
+        "createdAt": "2026-11-08T00:00:00Z", "updatedAt": "2026-11-08T00:00:00Z"
+    });
+    let mut config = capture_config_with_twitch();
+    config["streaming"]["targets"]
+        .as_array_mut()
+        .unwrap()
+        .push(youtube);
+    let (backend, studio) = scenes_studio(config).await;
+    studio.seed_go_live_for_smoke(
+        Preflight::default(),
+        None,
+        None,
+        None,
+        None,
+        Some(PartialSetup {
+            streaming: json!({ "enabled": true, "targets": [prepared] }),
+            failures: vec![SetupFailure {
+                target_id: "youtube".into(),
+                platform: "youtube".into(),
+                label: "YouTube".into(),
+                message: "YouTube's API is paused.".into(),
+                manual_fallback: true,
+            }],
+            ready_labels: vec!["YouTube B".into()],
+        }),
+    );
+    let before = livestream_methods(&backend).len();
+
+    studio
+        .resolve_go_live_blocker("youtube", "manual-rtmp")
+        .await;
+
+    let state = studio.go_live_now();
+    assert!(state.open && !state.pending && state.partial.is_none());
+    let capture = studio.snapshot().settings.capture_doc;
+    let target = capture["streaming"]["targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|target| target["id"] == "youtube")
+        .cloned()
+        .expect("YouTube is still a destination");
+    assert_eq!(target["authMode"], "manual-rtmp");
+    assert_eq!(target["enabled"], true, "on again, with its key");
+    let after: Vec<String> = livestream_methods(&backend)[before..].to_vec();
+    assert!(
+        after
+            .iter()
+            .any(|method| method == "streamTargets.youtube.transition"),
+        "the prepared broadcast is completed: {after:?}"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|method| method == "streamTargets.confirmation.validate"),
+        "then checked again: {after:?}"
+    );
+}
+
+/// #13: Go Live pressed with nothing ready is answered where it was
+/// pressed (a toast), not only behind the bell.
+#[tokio::test]
+async fn go_live_with_nothing_ready_answers_the_press() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let mut notices = studio.notices();
+
+    studio.open_go_live().await;
+
+    let answers: Vec<bool> = std::iter::from_fn(|| notices.try_recv().ok())
+        .filter_map(|command| command.notice().map(|notice| notice.answers_press))
+        .collect();
+    assert_eq!(answers, [true]);
+}
+
+/// ⌘K's "Go live…" follows Go Live's own state, never Record's: a cloud
+/// recording running in an open room (or a recorder that isn't there)
+/// blocks Record, and Go Live stays offered. Go Live's checks hold it.
+#[tokio::test]
+async fn the_palettes_go_live_follows_go_live_not_record() {
+    // An open room with its cloud recording running.
+    let (_backend, studio) = talk_show_studio(true).await;
+    let snapshot = studio.snapshot();
+    let room = studio.cloud_now();
+    let view =
+        TransportView::from_snapshot_in_room(&snapshot, &StartGates::default(), false, &room);
+    assert!(!view.record_enabled, "Record answers: already recording");
+    assert!(view.go_live_command_enabled());
+
+    // Go Live's checks running: both starts wait.
+    let checking =
+        TransportView::from_snapshot_in_room(&snapshot, &StartGates::default(), true, &room);
+    assert!(!checking.go_live_command_enabled());
+
+    // No room, no recorder: Record is blocked, Go Live is still offered (its
+    // press says why it can't run).
+    let backend = Scripted::new();
+    backend.with(|script| script.health_answers.push_back(health_ffmpeg_missing()));
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let view = transport(&studio);
+    assert!(!view.record_enabled);
+    assert!(view.go_live_command_enabled());
+}
+
+/// Waits until a held livestream method is asked.
+async fn until_held(backend: &Scripted) {
+    let asked = async {
+        while !backend.script.lock().unwrap().held_reached {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), asked)
+        .await
+        .expect("the held request is sent");
+}
+
+/// #3248 review: while Go Live's `cloud.show.goLive` is out, the room's
+/// start holds every other one. A second Go Live opens nothing and
+/// prepares nothing, a second start sends the room nothing, Record waits,
+/// and the transport and ⌘K read busy. One `cloud.show.goLive` only.
+#[tokio::test]
+async fn a_second_go_live_while_the_room_starts_sends_nothing() {
+    let mut config = capture_config_with_twitch();
+    config["recordEnabled"] = json!(false);
+    let streaming = config["streaming"].clone();
+    let (backend, studio) = scenes_studio(config).await;
+    studio
+        .handle_event(cloud_state(talk_show_status("show-7", false)))
+        .await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.livestream_held = Some(("cloud.show.goLive".to_string(), gate.clone()));
+    });
+    answer_livestream(
+        &backend,
+        "cloud.show.goLive",
+        talk_show_live_status("show-7", false),
+    );
+    let first = tokio::spawn({
+        let studio = studio.clone();
+        let streaming = streaming.clone();
+        async move { studio.start_prepared_for_tests(streaming).await }
+    });
+    until_held(&backend).await;
+    let from = livestream_methods(&backend).len();
+
+    // Busy everywhere while it is out.
+    assert!(studio.cloud_now().room_start_pending);
+    let view = TransportView::from_snapshot_in_room(
+        &studio.snapshot(),
+        &StartGates::default(),
+        false,
+        &studio.cloud_now(),
+    );
+    assert!(!view.go_live_enabled && !view.record_enabled);
+    assert!(!view.go_live_command_enabled());
+    // A second Go Live press: no dialog, no preflight, nothing prepared.
+    studio.open_go_live().await;
+    assert!(!studio.go_live_now().open && !studio.go_live_now().pending);
+    // A second confirmed start: nothing sent to the room.
+    studio.start_prepared_for_tests(streaming.clone()).await;
+    // Record waits too.
+    assert_eq!(studio.start_recording().await, StartOutcome::Busy);
+    assert_eq!(
+        livestream_methods(&backend)[from..].to_vec(),
+        Vec::<String>::new(),
+        "nothing asked while the first start is out"
+    );
+
+    gate.add_permits(1);
+    first.await.unwrap();
+    assert!(!studio.cloud_now().room_start_pending, "released");
+    assert_eq!(
+        livestream_methods(&backend)
+            .iter()
+            .filter(|method| *method == "cloud.show.goLive")
+            .count(),
+        1
+    );
+    assert!(cloud_outputs(&studio).unwrap().live);
+}
+
+/// #3248 review: while Record's `cloud.recording.start` is out, a second
+/// Record and a Go Live wait; one request only.
+#[tokio::test]
+async fn a_second_record_while_the_cloud_recording_starts_sends_nothing() {
+    let (backend, studio) = talk_show_studio(false).await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.livestream_held = Some(("cloud.recording.start".to_string(), gate.clone()));
+    });
+    answer_livestream(
+        &backend,
+        "cloud.recording.start",
+        talk_show_status("show-7", true),
+    );
+    let first = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    until_held(&backend).await;
+    let from = livestream_methods(&backend).len();
+
+    assert_eq!(studio.start_recording().await, StartOutcome::Busy);
+    studio.open_go_live().await;
+    assert!(!studio.go_live_now().open && !studio.go_live_now().pending);
+    assert_eq!(
+        livestream_methods(&backend)[from..].to_vec(),
+        Vec::<String>::new()
+    );
+    let view = TransportView::from_snapshot_in_room(
+        &studio.snapshot(),
+        &StartGates::default(),
+        false,
+        &studio.cloud_now(),
+    );
+    assert!(!view.record_enabled && !view.go_live_command_enabled());
+
+    gate.add_permits(1);
+    assert_eq!(first.await.unwrap(), StartOutcome::Started);
+    assert!(!studio.cloud_now().room_start_pending);
+    assert_eq!(
+        livestream_methods(&backend)
+            .iter()
+            .filter(|method| *method == "cloud.recording.start")
+            .count(),
+        1
+    );
+}
+
+/// #3248 review: the room's reasons are asked again when the start runs,
+/// not only when the dialog opened. A show that went live meanwhile
+/// refuses the start before anything is sent to the room.
+#[tokio::test]
+async fn a_room_start_asks_the_rooms_reasons_again_before_it_sends() {
+    let mut config = capture_config_with_twitch();
+    config["recordEnabled"] = json!(false);
+    let streaming = config["streaming"].clone();
+    let (backend, studio) = scenes_studio(config).await;
+    studio
+        .handle_event(cloud_state(talk_show_live_status("show-7", false)))
+        .await;
+    let from = livestream_methods(&backend).len();
+
+    studio.start_prepared_for_tests(streaming).await;
+
+    assert_eq!(cloud_actions(&backend, from), Vec::<String>::new());
+    assert_eq!(
+        studio
+            .snapshot()
+            .session
+            .start_failure
+            .expect("refused")
+            .message,
+        "This show is already live."
+    );
+    assert!(!studio.cloud_now().room_start_pending);
 }

@@ -717,7 +717,7 @@ pub fn classify_v4l2_failure(device_path: &str, stderr: &str) -> V4l2StartFailur
 
 #[cfg(target_os = "linux")]
 pub(crate) mod native {
-    use super::{FOURCC_JPEG, FOURCC_MJPG, FOURCC_YUYV, V4l2Mode, ioctl::iowr};
+    use super::{FOURCC_JPEG, FOURCC_MJPG, FOURCC_NV12, FOURCC_YUYV, V4l2Mode, ioctl::iowr};
     use rayon::prelude::*;
     use std::fs::{File, OpenOptions};
     use std::io::{self, Cursor};
@@ -731,7 +731,7 @@ pub(crate) mod native {
     const BUFFER_ERROR: u32 = 0x0040;
 
     pub(crate) fn supports(code: u32) -> bool {
-        matches!(code, FOURCC_MJPG | FOURCC_JPEG | FOURCC_YUYV)
+        matches!(code, FOURCC_MJPG | FOURCC_JPEG | FOURCC_YUYV | FOURCC_NV12)
     }
 
     // Single-planar videodev2.h ABI. The format union includes pointer-bearing
@@ -830,15 +830,120 @@ pub(crate) mod native {
 
     const V4L2_PIX_FMT_PRIV_MAGIC: u32 = 0xfeed_cafe;
 
-    fn yuyv_is_bt601_limited(colorspace: u32, ycbcr_enc: u32, quantization: u32) -> bool {
-        // For DEFAULT encoding accept the known 601 defaults in videodev2.h.
-        colorspace != 7
-            && matches!(quantization, 0 | 2)
-            && match ycbcr_enc {
-                0 => matches!(colorspace, 0 | 1 | 5 | 6 | 8 | 9),
-                1 | 3 => true, // 601 or XV601
-                _ => false,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum YuvColorimetry {
+        Bt601Limited,
+        Bt601Full,
+        Bt709Limited,
+        Bt709Full,
+    }
+
+    #[derive(Clone, Copy)]
+    struct YuvMatrix {
+        y_scale: i32,
+        y_bias: i32,
+        r_cr: i32,
+        g_cb: i32,
+        g_cr: i32,
+        b_cb: i32,
+    }
+
+    impl YuvColorimetry {
+        const fn matrix(self) -> YuvMatrix {
+            match self {
+                Self::Bt601Limited => YuvMatrix {
+                    y_scale: 76_309,
+                    y_bias: 16,
+                    r_cr: 104_597,
+                    g_cb: -25_675,
+                    g_cr: -53_279,
+                    b_cb: 132_201,
+                },
+                Self::Bt601Full => YuvMatrix {
+                    y_scale: 65_536,
+                    y_bias: 0,
+                    r_cr: 91_881,
+                    g_cb: -22_553,
+                    g_cr: -46_802,
+                    b_cb: 116_130,
+                },
+                Self::Bt709Limited => YuvMatrix {
+                    y_scale: 76_309,
+                    y_bias: 16,
+                    r_cr: 117_489,
+                    g_cb: -13_975,
+                    g_cr: -34_925,
+                    b_cb: 138_438,
+                },
+                Self::Bt709Full => YuvMatrix {
+                    y_scale: 65_536,
+                    y_bias: 0,
+                    r_cr: 103_206,
+                    g_cb: -12_276,
+                    g_cr: -30_679,
+                    b_cb: 121_609,
+                },
             }
+        }
+
+        const fn nv12_decoder_label(self) -> &'static str {
+            match self {
+                Self::Bt601Limited => "nv12-bt601-limited",
+                Self::Bt601Full => "nv12-bt601-full",
+                Self::Bt709Limited => "nv12-bt709-limited",
+                Self::Bt709Full => "nv12-bt709-full",
+            }
+        }
+
+        const fn yuyv_decoder_label(self) -> &'static str {
+            match self {
+                Self::Bt601Limited => "yuyv-bt601",
+                Self::Bt601Full => "yuyv-bt601-full",
+                Self::Bt709Limited => "yuyv-bt709-limited",
+                Self::Bt709Full => "yuyv-bt709-full",
+            }
+        }
+    }
+
+    /// Maps V4L2 `colorspace` / `ycbcr_enc` / `quantization` (linux/videodev2.h
+    /// `V4L2_MAP_YCBCR_ENC_DEFAULT` and `V4L2_MAP_QUANTIZATION_DEFAULT`) to a
+    /// supported BT.601 / BT.709 matrix. Unknown or BT.2020/SMPTE240M formats
+    /// return `None` so capture falls back to FFmpeg.
+    fn v4l2_yuv_colorimetry(
+        colorspace: u32,
+        ycbcr_enc: u32,
+        quantization: u32,
+    ) -> Option<YuvColorimetry> {
+        let is_709 = match ycbcr_enc {
+            // V4L2_YCBCR_ENC_DEFAULT
+            0 => match colorspace {
+                // DEFAULT, SMPTE170M, 470_SYSTEM_M/BG, JPEG, SRGB, OPRGB
+                0 | 1 | 5 | 6 | 7 | 8 | 9 => false,
+                // REC709, DCI_P3
+                3 | 12 => true,
+                _ => return None,
+            },
+            // V4L2_YCBCR_ENC_601, XV601, SYCC
+            1 | 3 | 5 => false,
+            // V4L2_YCBCR_ENC_709, XV709
+            2 | 4 => true,
+            _ => return None,
+        };
+        let is_full = match quantization {
+            // V4L2_QUANTIZATION_DEFAULT: JPEG is full range, Y'CbCr otherwise limited.
+            0 => colorspace == 7,
+            // V4L2_QUANTIZATION_FULL_RANGE
+            1 => true,
+            // V4L2_QUANTIZATION_LIM_RANGE
+            2 => false,
+            _ => return None,
+        };
+        Some(match (is_709, is_full) {
+            (false, false) => YuvColorimetry::Bt601Limited,
+            (false, true) => YuvColorimetry::Bt601Full,
+            (true, false) => YuvColorimetry::Bt709Limited,
+            (true, true) => YuvColorimetry::Bt709Full,
+        })
     }
 
     fn timeperframe_fps(numerator: u32, denominator: u32) -> Option<f64> {
@@ -850,6 +955,7 @@ pub(crate) mod native {
         file: File,
         mode: V4l2Mode,
         stride: usize,
+        colorimetry: YuvColorimetry,
         negotiated_fps: Option<f64>,
     }
     impl Drop for Capture {
@@ -887,18 +993,18 @@ pub(crate) mod native {
             }
             // Offsets within v4l2_pix_format (relative to the format union):
             // colorspace at 24, ycbcr_enc at 36, quantization at 40, all u32.
-            if mode.fourcc == FOURCC_YUYV {
+            let colorimetry = if matches!(mode.fourcc, FOURCC_YUYV | FOURCC_NV12) {
                 let (encoding, quantization) = if actual[7] == V4L2_PIX_FMT_PRIV_MAGIC {
                     (actual[9], actual[10])
                 } else {
                     (0, 0)
                 };
-                if !yuyv_is_bt601_limited(actual[6], encoding, quantization) {
-                    return Err(io::Error::other(
-                        "V4L2 YUYV requires a different color conversion",
-                    ));
-                }
-            }
+                v4l2_yuv_colorimetry(actual[6], encoding, quantization).ok_or_else(|| {
+                    io::Error::other("V4L2 raw YUV requires an unsupported color conversion")
+                })?
+            } else {
+                YuvColorimetry::Bt601Limited
+            };
             let stride = actual[4] as usize;
             if mode.fourcc == FOURCC_YUYV
                 && (!mode.width.is_multiple_of(2)
@@ -907,6 +1013,14 @@ pub(crate) mod native {
                     || stride.checked_mul(mode.height as usize).is_none())
             {
                 return Err(io::Error::other("invalid V4L2 YUYV row stride or width"));
+            }
+            if mode.fourcc == FOURCC_NV12
+                && (!mode.width.is_multiple_of(2)
+                    || !mode.height.is_multiple_of(2)
+                    || stride < mode.width as usize
+                    || nv12_plane_len(mode.height, stride).is_none())
+            {
+                return Err(io::Error::other("invalid V4L2 NV12 row stride or size"));
             }
             let mut parm = [0u32; 51]; // v4l2_streamparm and capture.timeperframe
             parm[0] = VIDEO_CAPTURE;
@@ -937,6 +1051,7 @@ pub(crate) mod native {
                 maps: Vec::new(),
                 mode,
                 stride,
+                colorimetry,
                 negotiated_fps,
             };
             if request[0] < 2 {
@@ -1036,11 +1151,12 @@ pub(crate) mod native {
             let slot = Slot::default();
             let mode = self.mode;
             let stride = self.stride;
+            let colorimetry = self.colorimetry;
             std::thread::scope(|scope| {
                 let worker = std::thread::Builder::new()
                     .name("v4l2-decode".into())
                     .spawn_scoped(scope, || {
-                        decode_loop(&slot, mode, stride, output, buffer, publish)
+                        decode_loop(&slot, mode, stride, colorimetry, output, buffer, publish)
                     })?;
                 // Wake the scoped worker on all exits, including unwind.
                 let sender = CloseSlot(&slot);
@@ -1423,7 +1539,37 @@ pub(crate) mod native {
         Some([&bytes[..sos], dht.as_slice(), &bytes[sos..]].concat())
     }
 
-    fn yuyv(bytes: &[u8], (w, h): (u32, u32), stride: usize, dst: &mut [u8]) -> Option<()> {
+    fn nv12_plane_len(height: u32, stride: usize) -> Option<usize> {
+        let y_len = stride.checked_mul(height as usize)?;
+        let uv_len = stride.checked_mul((height as usize) / 2)?;
+        y_len.checked_add(uv_len)
+    }
+
+    fn yuyv_row_scalar(src: &[u8], out: &mut [u8], m: YuvMatrix) {
+        const ROUND: i32 = 1 << 15;
+        for (pair, pixels) in src.chunks_exact(4).zip(out.chunks_exact_mut(8)) {
+            let cb = i32::from(pair[1]) - 128;
+            let cr = i32::from(pair[3]) - 128;
+            let r_add = m.r_cr * cr + ROUND;
+            let g_add = m.g_cb * cb + m.g_cr * cr + ROUND;
+            let b_add = m.b_cb * cb + ROUND;
+            for (pixel, y) in pixels.chunks_exact_mut(4).zip([pair[0], pair[2]]) {
+                let luma = m.y_scale * (i32::from(y) - m.y_bias);
+                pixel[0] = ((luma + b_add) >> 16).clamp(0, 255) as u8;
+                pixel[1] = ((luma + g_add) >> 16).clamp(0, 255) as u8;
+                pixel[2] = ((luma + r_add) >> 16).clamp(0, 255) as u8;
+                pixel[3] = 255;
+            }
+        }
+    }
+
+    fn yuyv(
+        bytes: &[u8],
+        (w, h): (u32, u32),
+        stride: usize,
+        colorimetry: YuvColorimetry,
+        dst: &mut [u8],
+    ) -> Option<()> {
         use crate::camera_yuyv::{yuyv_bt601_video_to_bgra, yuyv_frame_len};
         let row = yuyv_frame_len(w, 1)?;
         if !w.is_multiple_of(2) || stride < row || bgra_len((w, h)) != Some(dst.len()) {
@@ -1433,14 +1579,194 @@ pub(crate) mod native {
         if bytes.len() < last {
             return None;
         }
-        if row == stride {
-            yuyv_bt601_video_to_bgra(bytes, w as usize, h as usize, dst);
+        if colorimetry == YuvColorimetry::Bt601Limited {
+            if row == stride {
+                yuyv_bt601_video_to_bgra(bytes, w as usize, h as usize, dst);
+            } else {
+                for (input, output) in bytes
+                    .chunks(stride)
+                    .zip(dst.chunks_exact_mut(w as usize * 4))
+                {
+                    yuyv_bt601_video_to_bgra(&input[..row], w as usize, 1, output);
+                }
+            }
         } else {
+            let matrix = colorimetry.matrix();
             for (input, output) in bytes
                 .chunks(stride)
                 .zip(dst.chunks_exact_mut(w as usize * 4))
             {
-                yuyv_bt601_video_to_bgra(&input[..row], w as usize, 1, output);
+                yuyv_row_scalar(&input[..row], output, matrix);
+            }
+        }
+        Some(())
+    }
+
+    /// Scalar reference for one NV12 row pair (`y0`, `y1`, shared interleaved `uv`).
+    fn nv12_row_pair_scalar(
+        y0: &[u8],
+        y1: &[u8],
+        uv: &[u8],
+        out0: &mut [u8],
+        out1: &mut [u8],
+        m: YuvMatrix,
+    ) {
+        const ROUND: i32 = 1 << 15;
+        let pairs = (y0.len().min(y1.len()).min(uv.len())) / 2;
+        for pair in 0..pairs {
+            let cb = i32::from(uv[pair * 2]) - 128;
+            let cr = i32::from(uv[pair * 2 + 1]) - 128;
+            let r_add = m.r_cr * cr + ROUND;
+            let g_add = m.g_cb * cb + m.g_cr * cr + ROUND;
+            let b_add = m.b_cb * cb + ROUND;
+            for (y_row, out_row) in [(y0, &mut *out0), (y1, &mut *out1)] {
+                for dx in 0..2 {
+                    let x = pair * 2 + dx;
+                    let luma = m.y_scale * (i32::from(y_row[x]) - m.y_bias);
+                    let px = &mut out_row[x * 4..x * 4 + 4];
+                    px[0] = ((luma + b_add) >> 16).clamp(0, 255) as u8;
+                    px[1] = ((luma + g_add) >> 16).clamp(0, 255) as u8;
+                    px[2] = ((luma + r_add) >> 16).clamp(0, 255) as u8;
+                    px[3] = 255;
+                }
+            }
+        }
+    }
+
+    /// AVX2 kernel for one NV12 row pair: 8 pixels per step across both luma
+    /// rows sharing one chroma load, exact bit-for-bit match with
+    /// `nv12_row_pair_scalar`. Returns converted pixels per row.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn nv12_row_pair_avx2(
+        y0: &[u8],
+        y1: &[u8],
+        uv: &[u8],
+        out0: &mut [u8],
+        out1: &mut [u8],
+        m: YuvMatrix,
+    ) -> usize {
+        use std::arch::x86_64::*;
+        let pixels = y0
+            .len()
+            .min(y1.len())
+            .min(uv.len())
+            .min(out0.len() / 4)
+            .min(out1.len() / 4);
+        let blocks = pixels / 8;
+        unsafe {
+            let y_scale = _mm256_set1_epi32(m.y_scale);
+            let y_bias = _mm256_set1_epi32(m.y_bias);
+            let c_bias = _mm256_set1_epi32(128);
+            let r_cr = _mm256_set1_epi32(m.r_cr);
+            let g_cb = _mm256_set1_epi32(m.g_cb);
+            let g_cr = _mm256_set1_epi32(m.g_cr);
+            let b_cb = _mm256_set1_epi32(m.b_cb);
+            let round = _mm256_set1_epi32(1 << 15);
+            let zero = _mm256_setzero_si256();
+            let max = _mm256_set1_epi32(255);
+            let alpha = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
+            let dup_cb = _mm_setr_epi8(0, 0, 2, 2, 4, 4, 6, 6, -1, -1, -1, -1, -1, -1, -1, -1);
+            let dup_cr = _mm_setr_epi8(1, 1, 3, 3, 5, 5, 7, 7, -1, -1, -1, -1, -1, -1, -1, -1);
+            let clamp = |value: __m256i| {
+                _mm256_max_epi32(_mm256_min_epi32(_mm256_srai_epi32::<16>(value), max), zero)
+            };
+            for block in 0..blocks {
+                let offset = block * 8;
+                let uv8 = _mm_loadl_epi64(uv.as_ptr().add(offset) as *const __m128i);
+                let cb =
+                    _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_shuffle_epi8(uv8, dup_cb)), c_bias);
+                let cr =
+                    _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_shuffle_epi8(uv8, dup_cr)), c_bias);
+                let r_add = _mm256_add_epi32(_mm256_mullo_epi32(r_cr, cr), round);
+                let g_add = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(g_cb, cb), _mm256_mullo_epi32(g_cr, cr)),
+                    round,
+                );
+                let b_add = _mm256_add_epi32(_mm256_mullo_epi32(b_cb, cb), round);
+
+                for (y_ptr, out_ptr) in [
+                    (y0.as_ptr().add(offset), out0.as_mut_ptr().add(block * 32)),
+                    (y1.as_ptr().add(offset), out1.as_mut_ptr().add(block * 32)),
+                ] {
+                    let y8 = _mm_loadl_epi64(y_ptr as *const __m128i);
+                    let luma = _mm256_mullo_epi32(
+                        _mm256_sub_epi32(_mm256_cvtepu8_epi32(y8), y_bias),
+                        y_scale,
+                    );
+                    let r = clamp(_mm256_add_epi32(luma, r_add));
+                    let g = clamp(_mm256_add_epi32(luma, g_add));
+                    let b = clamp(_mm256_add_epi32(luma, b_add));
+                    let pixel = _mm256_or_si256(
+                        _mm256_or_si256(b, _mm256_slli_epi32::<8>(g)),
+                        _mm256_or_si256(_mm256_slli_epi32::<16>(r), alpha),
+                    );
+                    _mm256_storeu_si256(out_ptr as *mut __m256i, pixel);
+                }
+            }
+        }
+        blocks * 8
+    }
+
+    fn nv12(
+        bytes: &[u8],
+        (w, h): (u32, u32),
+        stride: usize,
+        colorimetry: YuvColorimetry,
+        dst: &mut [u8],
+    ) -> Option<()> {
+        if w == 0
+            || h == 0
+            || !w.is_multiple_of(2)
+            || !h.is_multiple_of(2)
+            || stride < w as usize
+            || bgra_len((w, h)) != Some(dst.len())
+        {
+            return None;
+        }
+        let width = w as usize;
+        let height = h as usize;
+        let uv_offset = stride.checked_mul(height)?;
+        let last_uv_end =
+            uv_offset.checked_add((height / 2 - 1).checked_mul(stride)?.checked_add(width)?)?;
+        if bytes.len() < last_uv_end {
+            return None;
+        }
+        let (y_plane, uv_plane) = bytes.split_at(uv_offset);
+        let matrix = colorimetry.matrix();
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2 = false;
+        let out_row = width * 4;
+        for (pair, out_pair) in dst.chunks_exact_mut(out_row * 2).enumerate() {
+            let (out0, out1) = out_pair.split_at_mut(out_row);
+            let y0_start = pair * 2 * stride;
+            let y1_start = (pair * 2 + 1) * stride;
+            let uv_start = pair * stride;
+            let y0 = &y_plane[y0_start..y0_start + width];
+            let y1 = &y_plane[y1_start..y1_start + width];
+            let uv = &uv_plane[uv_start..uv_start + width];
+            let done = if avx2 {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: AVX2 support was verified via `is_x86_feature_detected!`.
+                unsafe {
+                    nv12_row_pair_avx2(y0, y1, uv, out0, out1, matrix)
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                0
+            } else {
+                0
+            };
+            if done < width {
+                nv12_row_pair_scalar(
+                    &y0[done..],
+                    &y1[done..],
+                    &uv[done..],
+                    &mut out0[done * 4..],
+                    &mut out1[done * 4..],
+                    matrix,
+                );
             }
         }
         Some(())
@@ -1476,6 +1802,7 @@ pub(crate) mod native {
     struct Decoder {
         mode: V4l2Mode,
         stride: usize,
+        colorimetry: YuvColorimetry,
         turbo: Option<Turbo>,
         scratch: Vec<u8>,
     }
@@ -1488,6 +1815,7 @@ pub(crate) mod native {
         ) -> Option<&'static str> {
             let source = (self.mode.width, self.mode.height);
             if source != output
+                && matches!(self.mode.fourcc, FOURCC_MJPG | FOURCC_JPEG)
                 && dct_scale(source, output)
                 && let Some(turbo) = self.turbo.as_mut()
                 && turbo.decode(bytes, source, output, dst)
@@ -1500,9 +1828,12 @@ pub(crate) mod native {
                 self.scratch.resize(bgra_len(source)?, 0);
                 self.scratch.as_mut_slice()
             };
-            let backend = if self.mode.fourcc == FOURCC_YUYV {
-                yuyv(bytes, source, self.stride, pixels)?;
-                "yuyv-bt601"
+            let backend = if self.mode.fourcc == FOURCC_NV12 {
+                nv12(bytes, source, self.stride, self.colorimetry, pixels)?;
+                self.colorimetry.nv12_decoder_label()
+            } else if self.mode.fourcc == FOURCC_YUYV {
+                yuyv(bytes, source, self.stride, self.colorimetry, pixels)?;
+                self.colorimetry.yuyv_decoder_label()
             } else if self
                 .turbo
                 .as_mut()
@@ -1524,6 +1855,7 @@ pub(crate) mod native {
         slot: &Slot,
         mode: V4l2Mode,
         stride: usize,
+        colorimetry: YuvColorimetry,
         output: (u32, u32),
         mut buffer: Vec<u8>,
         mut publish: impl FnMut(Vec<u8>, Instant) -> Vec<u8>,
@@ -1531,10 +1863,11 @@ pub(crate) mod native {
         let mut decoder = Decoder {
             mode,
             stride,
-            turbo: if mode.fourcc == FOURCC_YUYV {
-                None
-            } else {
+            colorimetry,
+            turbo: if matches!(mode.fourcc, FOURCC_MJPG | FOURCC_JPEG) {
                 Turbo::new()
+            } else {
+                None
             },
             scratch: Vec::new(),
         };
@@ -1559,20 +1892,68 @@ pub(crate) mod native {
         use super::*;
 
         #[test]
-        fn yuyv_requires_a_limited_range_601_matrix() {
+        fn yuv_colorimetry_resolves_bt601_and_bt709_limited_and_full() {
+            assert!(supports(FOURCC_NV12));
+            assert!(supports(FOURCC_YUYV));
+            assert!(supports(FOURCC_MJPG));
             for space in [0, 1, 5, 6, 8, 9] {
                 // DEFAULT, SMPTE170M, 470_SYSTEM_M/BG, SRGB, OPRGB
-                assert!(yuyv_is_bt601_limited(space, 0, 0));
-                assert!(yuyv_is_bt601_limited(space, 1, 2));
-                assert!(!yuyv_is_bt601_limited(space, 1, 1));
-                assert!(!yuyv_is_bt601_limited(space, 2, 2));
+                assert_eq!(
+                    v4l2_yuv_colorimetry(space, 0, 0),
+                    Some(YuvColorimetry::Bt601Limited)
+                );
+                assert_eq!(
+                    v4l2_yuv_colorimetry(space, 1, 2),
+                    Some(YuvColorimetry::Bt601Limited)
+                );
+                assert_eq!(
+                    v4l2_yuv_colorimetry(space, 1, 1),
+                    Some(YuvColorimetry::Bt601Full)
+                );
+                assert_eq!(
+                    v4l2_yuv_colorimetry(space, 2, 2),
+                    Some(YuvColorimetry::Bt709Limited)
+                );
+                assert_eq!(
+                    v4l2_yuv_colorimetry(space, 2, 1),
+                    Some(YuvColorimetry::Bt709Full)
+                );
             }
-            for space in [2, 3, 10, 12, u32::MAX] {
-                assert!(!yuyv_is_bt601_limited(space, 0, 2));
-                assert!(yuyv_is_bt601_limited(space, 3, 2));
+            // REC709 (GoPro / Frameline v4l2loopback) and DCI_P3 default to BT.709 limited.
+            for space in [3, 12] {
+                assert_eq!(
+                    v4l2_yuv_colorimetry(space, 0, 0),
+                    Some(YuvColorimetry::Bt709Limited)
+                );
+                assert_eq!(
+                    v4l2_yuv_colorimetry(space, 2, 2),
+                    Some(YuvColorimetry::Bt709Limited)
+                );
+                assert_eq!(
+                    v4l2_yuv_colorimetry(space, 4, 1),
+                    Some(YuvColorimetry::Bt709Full)
+                );
             }
-            assert!(!yuyv_is_bt601_limited(7, 0, 0));
-            assert!(!yuyv_is_bt601_limited(7, 1, 2));
+            // V4L2_COLORSPACE_JPEG defaults to BT.601 full range.
+            assert_eq!(
+                v4l2_yuv_colorimetry(7, 0, 0),
+                Some(YuvColorimetry::Bt601Full)
+            );
+            assert_eq!(
+                v4l2_yuv_colorimetry(7, 1, 2),
+                Some(YuvColorimetry::Bt601Limited)
+            );
+            // BT.2020, SMPTE240M, and unknown encodings/quantizations fall back to FFmpeg.
+            for bad in [
+                (10, 0, 0),
+                (2, 0, 2),
+                (3, 6, 2),
+                (3, 8, 2),
+                (3, 2, 99),
+                (u32::MAX, 0, 0),
+            ] {
+                assert_eq!(v4l2_yuv_colorimetry(bad.0, bad.1, bad.2), None);
+            }
         }
 
         #[test]
@@ -1687,14 +2068,109 @@ pub(crate) mod native {
         fn padded_yuyv_fits_an_odd_output_and_rejects_short_rows() {
             let src = [16, 128, 16, 128, 99, 99, 235, 128, 235, 128];
             let mut pixels = [0; 16];
-            yuyv(&src, (2, 2), 6, &mut pixels).unwrap();
+            yuyv(&src, (2, 2), 6, YuvColorimetry::Bt601Limited, &mut pixels).unwrap();
             assert_eq!(&pixels[..4], [0, 0, 0, 255]);
             assert_eq!(&pixels[8..12], [255; 4]);
-            assert!(yuyv(&src[..9], (2, 2), 6, &mut pixels).is_none());
+            assert!(
+                yuyv(
+                    &src[..9],
+                    (2, 2),
+                    6,
+                    YuvColorimetry::Bt601Limited,
+                    &mut pixels
+                )
+                .is_none()
+            );
             let mut fitted = [0; 5 * 3 * 4];
             fit(&pixels, (2, 2), &mut fitted, (5, 3));
             assert_eq!(&fitted[44..48], [255; 4]);
             assert_eq!(&fitted[56..60], [0, 0, 0, 255]);
+        }
+
+        #[test]
+        fn nv12_decodes_bt709_and_bt601_with_stride_and_avx2_scalar_parity() {
+            // BT.709 limited-range primaries (100% colour bars).
+            for (y, cb, cr, expected_rgb) in [
+                (16u8, 128u8, 128u8, [0u8, 0, 0]),
+                (235, 128, 128, [255, 255, 255]),
+                (63, 102, 240, [255, 0, 0]),
+                (173, 42, 26, [0, 255, 0]),
+                (32, 240, 118, [0, 0, 255]),
+            ] {
+                let src = [y, y, y, y, cb, cr];
+                let mut bgra = [0u8; 16];
+                nv12(&src, (2, 2), 2, YuvColorimetry::Bt709Limited, &mut bgra).unwrap();
+                for px in bgra.chunks_exact(4) {
+                    assert_eq!(px[3], 255);
+                    assert!(
+                        px[2].abs_diff(expected_rgb[0]) <= 1
+                            && px[1].abs_diff(expected_rgb[1]) <= 1
+                            && px[0].abs_diff(expected_rgb[2]) <= 1,
+                        "BT.709 ({y},{cb},{cr}) -> BGRA {px:?}, expected RGB {expected_rgb:?}"
+                    );
+                }
+            }
+
+            // Strided NV12 (width=2, height=2, stride=4) + short-buffer rejection.
+            let strided = [16, 235, 99, 99, 235, 16, 88, 88, 128, 128, 77, 77];
+            let mut bgra = [0u8; 16];
+            nv12(&strided, (2, 2), 4, YuvColorimetry::Bt709Limited, &mut bgra).unwrap();
+            assert_eq!(&bgra[0..4], [0, 0, 0, 255]);
+            assert_eq!(&bgra[4..8], [255, 255, 255, 255]);
+            assert_eq!(&bgra[8..12], [255, 255, 255, 255]);
+            assert_eq!(&bgra[12..16], [0, 0, 0, 255]);
+            // Need at least uv_offset + width = 8 + 2 = 10 bytes.
+            assert!(
+                nv12(
+                    &strided[..9],
+                    (2, 2),
+                    4,
+                    YuvColorimetry::Bt709Limited,
+                    &mut bgra
+                )
+                .is_none()
+            );
+            assert!(nv12(&strided, (3, 2), 4, YuvColorimetry::Bt709Limited, &mut bgra).is_none());
+
+            // AVX2 vs scalar exact byte-for-byte parity across tail widths and all 4 matrices.
+            for colorimetry in [
+                YuvColorimetry::Bt601Limited,
+                YuvColorimetry::Bt601Full,
+                YuvColorimetry::Bt709Limited,
+                YuvColorimetry::Bt709Full,
+            ] {
+                for width in [2usize, 8, 14, 16, 1918, 1920] {
+                    let height = 4usize;
+                    let stride = width + 4;
+                    let len = stride * height + stride * (height / 2);
+                    let src: Vec<u8> = (0..len).map(|i| ((i * 53 + 17) % 251) as u8).collect();
+                    let mut fast = vec![0u8; width * height * 4];
+                    nv12(
+                        &src,
+                        (width as u32, height as u32),
+                        stride,
+                        colorimetry,
+                        &mut fast,
+                    )
+                    .unwrap();
+                    let mut reference = vec![0u8; width * height * 4];
+                    let (y_plane, uv_plane) = src.split_at(stride * height);
+                    for pair in 0..height / 2 {
+                        let (out0, out1) = reference
+                            [pair * 2 * width * 4..(pair + 1) * 2 * width * 4]
+                            .split_at_mut(width * 4);
+                        nv12_row_pair_scalar(
+                            &y_plane[pair * 2 * stride..pair * 2 * stride + width],
+                            &y_plane[(pair * 2 + 1) * stride..(pair * 2 + 1) * stride + width],
+                            &uv_plane[pair * stride..pair * stride + width],
+                            out0,
+                            out1,
+                            colorimetry.matrix(),
+                        );
+                    }
+                    assert_eq!(fast, reference, "{colorimetry:?} width={width}");
+                }
+            }
         }
     }
 }

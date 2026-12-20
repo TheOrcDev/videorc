@@ -31,7 +31,7 @@ use videorc_app_core::studio::screen_views::{
 };
 use videorc_app_core::studio::session::{END_LIVESTREAM_LABEL, StopConfirmation};
 use videorc_app_core::studio::transport::{RecordButtonState, TransportView, stop_overrun_copy};
-use videorc_app_core::{BackendClient, StopOrigin, Studio, StudioSnapshot};
+use videorc_app_core::{BackendClient, StartOutcome, StopOrigin, Studio, StudioSnapshot};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::theme::{self, TypeScale, faded_over, hsla};
@@ -223,6 +223,10 @@ pub struct Transport {
     /// Go Live's checks running (`goLiveConfirmationPending`): Go Live reads
     /// "Checking…" and Record waits (P150).
     go_live_pending: Entity<Mirror<bool>>,
+    /// Audit U20: the reason the docked Preview's empty state says now; the
+    /// line under the buttons leaves out that same reason (Record keeps it
+    /// on its hover and focus).
+    reason_in_preview: Option<String>,
 }
 
 impl EventEmitter<OpenPage> for Transport {}
@@ -247,19 +251,35 @@ impl Transport {
             controls,
             talk_show,
             go_live_pending,
+            reason_in_preview: None,
+        }
+    }
+
+    /// Audit U20: the Preview's empty state shows `reason` (or nothing now).
+    pub fn set_reason_in_preview(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
+        if self.reason_in_preview != reason {
+            self.reason_in_preview = reason;
+            cx.notify();
         }
     }
 
     pub fn view(&self, cx: &gpui::App) -> TransportView {
-        // The mirrored view knows nothing of Go Live's checks; while they run
-        // the view is read again with them (as the Destinations page does).
-        if *self.go_live_pending.read(cx).value() {
+        // The mirrored view knows nothing of Go Live's checks or the
+        // talk-show room; while either applies the view is read again with
+        // them (as the Destinations page does). In an open room the room's
+        // reasons gate Record and Go Live, never the local scene's sources
+        // (plan 224 C-G6).
+        let pending = *self.go_live_pending.read(cx).value();
+        let room_open = self.talk_show.read(cx).value().open;
+        if pending || room_open {
             let snapshot = self.studio.snapshot();
-            return TransportView::from_snapshot(
-                &snapshot,
-                &StartGates::of_snapshot(&snapshot),
-                true,
-            );
+            let gates = StartGates::of_snapshot(&snapshot);
+            if room_open {
+                return self.studio.with_cloud(|cloud| {
+                    TransportView::from_snapshot_in_room(&snapshot, &gates, pending, cloud)
+                });
+            }
+            return TransportView::from_snapshot(&snapshot, &gates, true);
         }
         self.controls.read(cx).value().transport.clone()
     }
@@ -447,7 +467,8 @@ impl Transport {
                 )
             })
             .when_some(
-                view.blocked_reason.clone().filter(|_| !local_active),
+                shown_blocked_reason(view, self.reason_in_preview.as_deref())
+                    .filter(|_| !local_active),
                 |section, reason| {
                     let jump = view.blocked_jump;
                     // A reason with a jump is one step from its fix, so the
@@ -513,6 +534,17 @@ impl Render for Transport {
     }
 }
 
+/// The line under the buttons: the view's blocked reason, unless the docked
+/// Preview's empty state already says it (audit U20). A reason with a jump
+/// keeps its row: the jump is its fix.
+fn shown_blocked_reason(view: &TransportView, in_preview: Option<&str>) -> Option<String> {
+    let reason = view.blocked_reason.clone()?;
+    if view.blocked_jump.is_none() && in_preview == Some(reason.as_str()) {
+        return None;
+    }
+    Some(reason)
+}
+
 /// What pressed Record, as the log names it (#2512 item 2: recordings that
 /// nobody started, seen after a UI Automation Invoke).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -533,6 +565,8 @@ pub enum RecordOrigin {
     Keyboard(KeyboardButton),
     /// The Record button, tapped on a touch screen.
     Touch { at: (f32, f32) },
+    /// The menu bar item's Start recording (`app::status_item`, plan 265).
+    MenuBar,
 }
 
 impl RecordOrigin {
@@ -557,6 +591,7 @@ impl fmt::Display for RecordOrigin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Space => write!(f, "Space on the Studio page"),
+            Self::MenuBar => write!(f, "the menu bar"),
             Self::Pointer {
                 down,
                 up,
@@ -577,10 +612,47 @@ impl fmt::Display for RecordOrigin {
     }
 }
 
+/// Where a refused Record from ⌘K or the menu bar says why (plan 265): once,
+/// in the main window's start-blocked dialog when the caller has it bound,
+/// else in the Studio's own "Couldn't start" card and toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalShown {
+    /// `Studio::start_recording_for_dialog`: no card or toast as well.
+    InDialog,
+    /// `Studio::start_recording`: no dialog to show it in, so the card and
+    /// toast do.
+    CardAndToast,
+}
+
+impl RefusalShown {
+    /// Pure, so both branches are pinned by a test.
+    pub fn with_dialog(bound: bool) -> Self {
+        if bound {
+            Self::InDialog
+        } else {
+            Self::CardAndToast
+        }
+    }
+}
+
+/// Record, with its refusal shown where `shown` says.
+pub async fn start_recording_shown(studio: &AppStudio, shown: RefusalShown) -> StartOutcome {
+    match shown {
+        RefusalShown::InDialog => studio.start_recording_for_dialog().await,
+        RefusalShown::CardAndToast => studio.start_recording().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use videorc_app_core::studio::transport::GoLiveButtonState;
+
+    #[test]
+    fn a_refusal_reads_in_the_dialog_only_when_one_is_bound() {
+        assert_eq!(RefusalShown::with_dialog(true), RefusalShown::InDialog);
+        assert_eq!(RefusalShown::with_dialog(false), RefusalShown::CardAndToast);
+    }
 
     fn idle() -> TransportView {
         TransportView {
@@ -599,7 +671,42 @@ mod tests {
             blocked_reason: None,
             blocked_jump: None,
             stop_overrun: false,
+            starts_busy: false,
         }
+    }
+
+    /// Audit U20: the line under the buttons leaves out the reason the
+    /// Preview's empty state says, and only that one.
+    #[test]
+    fn the_blocked_line_leaves_out_the_reason_the_preview_shows() {
+        const BOTH: &str =
+            "This scene shows a screen and a camera, but both are off. Choose them in Sources.";
+        let blocked = TransportView {
+            record_enabled: false,
+            record_blocked: Some(BOTH.to_string()),
+            blocked_reason: Some(BOTH.to_string()),
+            ..idle()
+        };
+        assert_eq!(shown_blocked_reason(&blocked, None).as_deref(), Some(BOTH));
+        assert_eq!(shown_blocked_reason(&blocked, Some(BOTH)), None);
+        // Another reason in the Preview: the line keeps its own.
+        assert_eq!(
+            shown_blocked_reason(&blocked, Some("Something else.")).as_deref(),
+            Some(BOTH)
+        );
+        // A reason with a jump keeps its row (the jump is the fix).
+        let jump = TransportView {
+            blocked_jump: Some(videorc_app_core::studio::inspector::BlockedJump {
+                label: "Open Health",
+                page: videorc_app_core::nav::PageId::Diagnostics,
+            }),
+            ..blocked
+        };
+        assert_eq!(
+            shown_blocked_reason(&jump, Some(BOTH)).as_deref(),
+            Some(BOTH)
+        );
+        assert_eq!(shown_blocked_reason(&idle(), Some(BOTH)), None);
     }
 
     #[test]
@@ -759,5 +866,6 @@ mod tests {
             "the Record button: Enter key"
         );
         assert_eq!(RecordOrigin::Space.to_string(), "Space on the Studio page");
+        assert_eq!(RecordOrigin::MenuBar.to_string(), "the menu bar");
     }
 }

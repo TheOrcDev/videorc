@@ -83,6 +83,29 @@ impl OverlayItem {
         OverlayItem::Chat,
     ];
 
+    /// The items the compositor's idle run draws on the program while
+    /// nothing runs (`OverlayLegFlags::idle`), each one while either of its
+    /// switches is on ([`idle_program_shows`]) and it has something to draw.
+    /// Captions are not among them: Live captions alone puts them on a
+    /// session's legs. The app's empty Preview (audit U20) reads this list so
+    /// its card never covers what the idle run draws; a backend test pins the
+    /// list to the idle flags.
+    pub const IDLE_PROGRAM: [OverlayItem; 3] = [
+        OverlayItem::Highlight,
+        OverlayItem::Buddy,
+        OverlayItem::Chat,
+    ];
+
+    /// The item's key in the overlay layout (`overlays.layout`).
+    pub fn layout_key(self) -> &'static str {
+        match self {
+            OverlayItem::Highlight => "highlight",
+            OverlayItem::Captions => "captions",
+            OverlayItem::Buddy => "buddy",
+            OverlayItem::Chat => "chat",
+        }
+    }
+
     /// How the Go Live sheet names the item mid-sentence.
     pub fn label(self) -> &'static str {
         match self {
@@ -92,6 +115,13 @@ impl OverlayItem {
             OverlayItem::Chat => "chat",
         }
     }
+}
+
+/// Whether the program carries an item while nothing runs (plan 205 D1):
+/// either of its switches is on. The backend's `program_shows(None, …)`
+/// and the app's empty Preview both read it.
+pub fn idle_program_shows(show_on_stream: bool, show_in_recording: bool) -> bool {
+    show_on_stream || show_in_recording
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

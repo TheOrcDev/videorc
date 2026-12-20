@@ -52,6 +52,7 @@ macro_rules! secondary {
 }
 
 mod app;
+mod focus_zoom;
 mod platform;
 
 /// The version this build is released as: apps/desktop/package.json's, the
@@ -136,6 +137,9 @@ fn main() -> Result<()> {
     // bearer from the process env before spawning the backend or any helper.
     #[cfg(target_os = "windows")]
     {
+        // #3113: plain HWND swap chains instead of DirectComposition, so DWM
+        // does not blend opaque windows. First, before any thread.
+        platform::windows::prefer_hwnd_swap_chains();
         // P1522: below Windows 11, Electron's error dialog, then quit, before
         // any thread, window or backend.
         if platform::windows::enforce_windows_floor() {
@@ -642,6 +646,12 @@ fn main() -> Result<()> {
     links::receive(&deep_links, &args.links, LinkSource::CommandLine);
 
     let backend_state = supervisor.state();
+    // The backend's Screens, Banners and support-bundles folders (not the
+    // app's data folder on Linux).
+    let managed_folders = app::managed_folders::ManagedFolders::new(
+        backend_state.clone(),
+        paths.user_data_dir.clone(),
+    );
     let connection_state = client.state();
     // P1517: resume any waiting OAuth/deep-link completions once the backend connects.
     {
@@ -703,6 +713,10 @@ fn main() -> Result<()> {
     let exit_events = client.subscribe();
     let exit_runtime = runtime.handle().clone();
 
+    // Before the app finishes launching: the View menu's only full screen
+    // item is the app's own (release check e24c).
+    #[cfg(target_os = "macos")]
+    platform::macos::hide_automatic_full_screen_item();
     let application = gpui_platform::application();
     // Registered before `run`, so a link that starts the app is not lost.
     let apple_links = deep_links.clone();
@@ -836,6 +850,8 @@ fn main() -> Result<()> {
         let ring_light = ring_light::install(paths.user_data_dir.clone(), cx);
         ring_light::follow_studio(&ring_light, studio.clone(), &core_handle, cx);
         ring_light::follow_shortcut_and_session(&ring_light, ring_light_capture.clone(), cx);
+        // Focus zoom (plan 269): the backend holds it; the control follows.
+        focus_zoom::install(studio.clone(), &core_handle, cx);
 
         // Only Studio-owned actions register; Settings keeps the bindings current.
         let global_keys = hotkeys::Hotkeys::install(
@@ -867,6 +883,9 @@ fn main() -> Result<()> {
                 preview.update(cx, |preview, cx| preview.stop(cx));
             });
             quit_keys.release_all();
+            // The menu bar item goes with the process, never through
+            // `removeStatusItem:`, which would forget its ⌘-drag position
+            // (plan 265).
             sleep::release(&quit_guard);
             let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
             quit_instance.borrow_mut().take();
@@ -920,6 +939,7 @@ fn main() -> Result<()> {
             DestinationsPanel::new(
                 studio.clone(),
                 core_handle.clone(),
+                backend_state.clone(),
                 paths.user_data_dir.clone(),
                 cx,
             )
@@ -941,6 +961,7 @@ fn main() -> Result<()> {
             screens::avatar::AvatarScreen::new(
                 studio.clone(),
                 core_handle.clone(),
+                backend_state.clone(),
                 paths.user_data_dir.clone(),
                 cx,
             )
@@ -981,6 +1002,7 @@ fn main() -> Result<()> {
                 core_handle.clone(),
                 health_logger.clone(),
                 paths.clone(),
+                managed_folders.clone(),
                 settings_permissions.clone(),
                 camera_controller.clone(),
                 cx,
@@ -992,6 +1014,8 @@ fn main() -> Result<()> {
         let (window_bounds, window_min_size) =
             app::frames::initial_bounds_and_min_size((1180.0, 780.0), (960.0, 660.0), cx);
         let window_opening = std::time::Instant::now();
+        // The main window's dialogs, for the menu bar item's refused start.
+        let status_item_dialogs = app::status_item::DialogsSlot::default();
         let opened = cx.open_window(
             WindowOptions {
                 app_id: Some(APP_ID.into()),
@@ -1115,6 +1139,7 @@ fn main() -> Result<()> {
                 });
                 let takeover = cx.new(|cx| {
                     TakeoverSection::new(
+                        studio.clone(),
                         studio.backend().clone(),
                         core_handle.clone(),
                         takeover_link.clone(),
@@ -1171,6 +1196,7 @@ fn main() -> Result<()> {
                         core_handle.clone(),
                         talk_show.clone(),
                         paths.user_data_dir.clone(),
+                        managed_folders.clone(),
                         cx,
                     )
                 });
@@ -1223,6 +1249,7 @@ fn main() -> Result<()> {
                     )
                 });
                 palette.update(cx, |palette, _| palette.bind_dialogs(dialogs.clone()));
+                *status_item_dialogs.borrow_mut() = Some(dialogs.downgrade());
                 cloud_resume.update(cx, |slot, _| slot.bind_dialogs(dialogs.clone()));
                 let sounds = cx.new(|cx| {
                     SoundsPanel::new(
@@ -1240,7 +1267,7 @@ fn main() -> Result<()> {
                         core_handle.clone(),
                         global_keys.clone(),
                         preview.clone(),
-                        paths.user_data_dir.clone(),
+                        managed_folders.clone(),
                         window,
                         cx,
                     )
@@ -1283,6 +1310,16 @@ fn main() -> Result<()> {
             }
         };
         cx.activate(true);
+        // The menu bar item (plan 265): Start and stop recording with the
+        // window closed, on Show Videorc in the menu bar.
+        app::status_item::install(
+            app::status_item::Setup {
+                studio: studio.clone(),
+                runtime: core_handle.clone(),
+                dialogs: status_item_dialogs,
+            },
+            cx,
+        );
         // The Stream Manager's menu command and keys, and the window when it
         // was open at the last quit.
         screens::stream_manager::window::install(
@@ -1721,8 +1758,13 @@ fn backend_events() -> Vec<&'static str> {
         // The hide state: Follow the app in front, and Studio's
         // Scenes section (Hide screen).
         .chain(["screen.privacy.changed"])
+        // Plan 269: Focus zoom's state, including the backend's own changes.
+        .chain(focus_zoom::EVENTS)
         // The Videorc account and its plan (S1.6f).
         .chain(videorc_app_core::accounts::EVENTS)
+        // The notification bell's own reads (a failed YouTube thumbnail,
+        // Clips, agents, Clean cut, the performance check).
+        .chain(screens::notifications::HUB_EVENTS)
         .collect()
 }
 
@@ -1741,7 +1783,26 @@ mod backend_event_filter_tests {
             "session.log",
             "cohost.act.result",
             "srtInput.changed",
+            // Library -> Cloud -> Separate files' progress (bug hunt 3.1).
+            "cloud.iso.import",
+            "focusZoom.changed",
         ] {
+            assert!(
+                events.contains(&wanted),
+                "{wanted} is not in the event filter"
+            );
+        }
+    }
+
+    /// Bug hunt 2026-12-19 #12 (#3248 review): the bell read
+    /// `streamTargets.youtube.thumbnail`, but the filter left it out, so
+    /// "Thumbnail not set on YouTube" never arrived. Every event the bell
+    /// reads is in the filter.
+    #[test]
+    fn the_filter_takes_every_event_the_bell_reads() {
+        let events = super::backend_events();
+        assert!(events.contains(&"streamTargets.youtube.thumbnail"));
+        for wanted in crate::screens::notifications::HUB_EVENTS {
             assert!(
                 events.contains(&wanted),
                 "{wanted} is not in the event filter"

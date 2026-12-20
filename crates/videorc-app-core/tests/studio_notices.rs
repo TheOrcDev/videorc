@@ -405,6 +405,43 @@ async fn a_refused_start_toasts_retry_and_a_dismiss_takes_it_away() {
 }
 
 #[tokio::test]
+async fn a_start_refused_for_the_menu_bar_s_dialog_reads_only_there() {
+    // Plan 265: the menu bar item shows a refusal in its start-blocked
+    // dialog, so the Studio adds no "Couldn't start" card or toast for it.
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.start_answers.push_back(Err(RpcError::new(
+            "session.start",
+            "no-source",
+            "No video source is selected.",
+        )))
+    });
+    let studio = studio_on(&backend);
+    let mut notices = studio.notices();
+    studio.handle_event(ready()).await;
+    drain(&mut notices);
+    assert_eq!(
+        studio.start_recording_for_dialog().await,
+        StartOutcome::Refused {
+            message: "No video source is selected.".to_string()
+        }
+    );
+    let mut ran = false;
+    backend.with(|script| ran = script.start_answers.is_empty());
+    assert!(ran, "the start ran and was refused by the backend");
+    let snapshot = studio.snapshot();
+    assert_eq!(snapshot.session.start_failure, None, "no card");
+    assert!(!snapshot.session.start_pending);
+    assert!(!snapshot.session.phase.is_active(), "back to idle");
+    // The attempt still dismisses an earlier failure's toast; it shows none.
+    let shown = lines(&drain(&mut notices));
+    assert!(
+        !shown.iter().any(|line| line.starts_with("show ")),
+        "no toast: {shown:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_livestream_arms_the_hotkey_and_its_news_ends_with_it() {
     let backend = Scripted::new();
     backend.with(|script| script.start_answers.push_back(Ok(live("s2"))));

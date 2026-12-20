@@ -15889,6 +15889,7 @@ mod tests {
             &state,
             "caption-only-consent",
             &delivery,
+            ListenStop::DrainWithCapture,
             std::future::ready(()),
         )
         .await;
@@ -15897,6 +15898,7 @@ mod tests {
             &state,
             "replacement-consent",
             &delivery,
+            ListenStop::DrainWithCapture,
             std::future::ready(()),
         )
         .await;

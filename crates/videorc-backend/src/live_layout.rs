@@ -1436,7 +1436,8 @@ async fn apply_simulcast_leg_scene(
             scene: Some(scene.clone()),
             layout: params.layout.clone(),
             active_screen: None,
-            transition_ms: None,
+            // Plan 269 S4: the vertical leg glides with the program.
+            transition_ms: params.transition_ms,
         },
     )
     .await;

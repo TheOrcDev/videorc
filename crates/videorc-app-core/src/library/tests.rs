@@ -975,7 +975,7 @@ async fn noise_cleanup_and_cloud_download_events_reach_the_page_and_the_bell() {
     });
     assert!(notices.try_recv().is_err());
     library.cloud_view_shown(false);
-    assert_eq!(LIBRARY_EVENTS.len(), 5);
+    assert_eq!(LIBRARY_EVENTS.len(), 6);
 }
 
 // ── The page as one value ───────────────────────────────────────────────
@@ -1748,4 +1748,143 @@ async fn the_library_follows_clean_cut_jobs() {
             .any(|call| call.starts_with("sessions.list"))
     );
     assert!(LIBRARY_EVENTS.contains(&CLEAN_CUT_STATUS_EVENT));
+}
+
+/// U18: a take nobody renamed shows its moment once.
+#[test]
+fn an_automatic_title_is_recognised_and_a_chosen_one_is_kept() {
+    assert!(is_automatic_title("Session 2026-12-12 18:49"));
+    assert!(is_automatic_title(" Session 2026-12-12 18:49 "));
+    assert!(!is_automatic_title("Session with Theo"));
+    assert!(!is_automatic_title("Session 2026-12-12"));
+    assert!(!is_automatic_title("My take 2026-12-12 18:49"));
+    assert!(!is_automatic_title(""));
+}
+
+/// U18 review: an automatic name shows its moment once, the rename field
+/// starts from the stored name (saving unchanged keeps the automatic one),
+/// Open in Stream Manager still gets the start, and search matches what the
+/// row says as well as the stored name. The Stream Manager's history gets
+/// the stored start and no name for an automatic take.
+#[test]
+fn an_automatic_name_shows_once_and_renames_and_searches_by_what_is_stored_and_shown() {
+    let sessions = vec![
+        session(
+            json!({"id": "auto", "title": "Session 2026-07-01 12:00", "mp4Path": "/r/a.mp4", "durationMs": 60_000}),
+        ),
+        session(
+            json!({"id": "named", "title": "Weekly Dev Update", "mp4Path": "/r/b.mp4", "durationMs": 60_000}),
+        ),
+    ];
+    let page = hold_page(&sessions, &[], &[], status(RecordingState::Idle, None));
+    let row = |id: &str| page.rows.iter().find(|row| row.id == id).unwrap();
+    let day = crate::format::day_label("2026-07-01T10:00:00Z");
+
+    let auto = row("auto");
+    assert_eq!(auto.title, day);
+    assert_eq!(auto.stored_title, "Session 2026-07-01 12:00");
+    assert_eq!(auto.started, day);
+    assert!(!auto.meta.contains(&day), "the day once: {:?}", auto.meta);
+    // The Stream Manager's history: the raw start for its Session cell, and
+    // no name beside the start, so the bar says it once.
+    assert_eq!(auto.started_at, "2026-07-01T10:00:00Z");
+    assert_eq!(auto.history_title, "");
+
+    let named = row("named");
+    assert_eq!(named.title, "Weekly Dev Update");
+    assert_eq!(named.stored_title, "Weekly Dev Update");
+    assert!(named.meta.starts_with(&day));
+    assert_eq!(named.started, day);
+    assert_eq!(named.history_title, "Weekly Dev Update");
+
+    // Search: the stored name, and the day the row shows.
+    let found = |query: &str| ids(&filter_sessions(&sessions, LibraryFilter::All, query));
+    assert_eq!(found("session 2026"), ["auto"]);
+    let shown_word = day.split_whitespace().next().unwrap().to_string();
+    assert!(
+        found(&shown_word).contains(&"auto".to_string()),
+        "{shown_word}"
+    );
+    assert_eq!(found("weekly"), ["named"]);
+}
+
+/// Bug hunt 2026-12-19 record 3.1: Cloud -> Separate files reads each
+/// show and the journal, follows `cloud.iso.import` (a Library event), sends
+/// the import with its show, and cancels with the backend's real method.
+#[tokio::test]
+async fn cloud_separate_files_load_import_follow_and_cancel() {
+    let (library, fake, _) = library();
+    assert!(LIBRARY_EVENTS.contains(&cloud_iso::IMPORT_EVENT));
+    fake.answer(
+        cloud_iso::STATUS,
+        json!({ "availability": {}, "iso": { "takes": [] } }),
+    );
+    fake.answer(
+        cloud_iso::IMPORTS,
+        json!([{ "showId": "sh_1", "takeId": "tk_1", "programRecordingId": "rec_1", "records": [] }]),
+    );
+    fake.answer(cloud_iso::IMPORT, json!({ "jobId": "job_1" }));
+    fake.answer(cloud_iso::CANCEL_IMPORT, json!({ "ok": true }));
+
+    library.load_cloud_iso_shows(&["sh_1".into()], 42).await;
+    assert!(library.data().cloud_iso_by_show.contains_key("sh_1"));
+    assert_eq!(library.data().cloud_iso_checked_ms, 42);
+    library.reconcile_cloud_iso_imports().await;
+    assert_eq!(library.data().cloud_iso_journals.len(), 1);
+
+    library
+        .start_cloud_iso_import("sh_1", "tk_1", Some("cap-1"))
+        .await
+        .unwrap();
+    let sent: Value = fake
+        .calls()
+        .iter()
+        .find_map(|call| call.strip_prefix("cloud.iso.import "))
+        .map(|params| serde_json::from_str(params).unwrap())
+        .expect("cloud.iso.import was sent");
+    assert_eq!(
+        sent,
+        json!({ "showId": "sh_1", "takeId": "tk_1", "outputDirectoryCapability": "cap-1" })
+    );
+    assert_eq!(
+        library.data().cloud_iso_imports["tk_1"].job_id.as_deref(),
+        Some("job_1")
+    );
+
+    library.on_event(BackendEvent::Untyped {
+        event: cloud_iso::IMPORT_EVENT.into(),
+        payload: json!({
+            "jobId": "job_1", "showId": "sh_1", "takeId": "tk_1",
+            "entryId": "host/host-microphone/g1", "state": "downloading", "bytes": 5
+        }),
+    });
+    let file = &library.data().cloud_iso_imports["tk_1"].files["host/host-microphone/g1"];
+    assert_eq!(file.bytes, Some(5));
+
+    library.cancel_cloud_iso_import("job_1").await.unwrap();
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call == "cloud.iso.cancelImport {\"jobId\":\"job_1\"}")
+    );
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("cloud.iso.import.cancel"))
+    );
+
+    // A refused import gives the take its Import back.
+    fake.refuse(
+        cloud_iso::IMPORT,
+        RpcError::new(cloud_iso::IMPORT, "cloud-iso-import-failed", "boom"),
+    );
+    assert!(
+        library
+            .start_cloud_iso_import("sh_1", "tk_2", None)
+            .await
+            .is_err()
+    );
+    let take = &library.data().cloud_iso_imports["tk_2"];
+    assert!(take.failed && !take.starting);
 }

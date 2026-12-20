@@ -424,9 +424,72 @@ pub fn note_to_save(draft: &str, saved: &str) -> Option<String> {
     (next != saved.trim()).then_some(next)
 }
 
+/// The backend's one person write (`CommunityUpdateParams`): the note and
+/// the bot mark both go through it; there is no `note.set` or `bot.set`.
+pub const COMMUNITY_UPDATE: &str = "cohost.community.update";
+
+/// [`COMMUNITY_UPDATE`]'s params for "Your note".
+pub fn note_update_params(person_id: &str, note: &str) -> serde_json::Value {
+    serde_json::json!({ "personId": person_id, "note": note })
+}
+
+/// [`COMMUNITY_UPDATE`]'s params for "Mark as bot" / "Not a bot"
+/// (`status`: `bot` or `normal`, as Electron's person card sends).
+pub fn bot_update_params(person_id: &str, bot: bool) -> serde_json::Value {
+    serde_json::json!({
+        "personId": person_id,
+        "status": if bot { "bot" } else { "normal" },
+    })
+}
+
+/// `cohost.community.list`'s params for the card's "Same person as…"
+/// search: the words go in `query` (`CommunityListParams`), left out when
+/// blank so the list shows everyone.
+pub fn link_search_params(query: &str, limit: usize) -> serde_json::Value {
+    let mut params = serde_json::json!({ "filter": "everyone", "limit": limit });
+    let query = query.trim();
+    if !query.is_empty() {
+        params["query"] = serde_json::Value::from(query);
+    }
+    params
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug hunt 2026-12-19 3.1/3.2: the Stream Manager card called
+    /// `cohost.community.note.set` and `cohost.community.bot.set`, which the
+    /// backend does not have. Both are `cohost.community.update`, with the
+    /// fields `CommunityUpdateParams` reads.
+    #[test]
+    fn the_note_and_the_bot_mark_use_community_update() {
+        assert_eq!(COMMUNITY_UPDATE, "cohost.community.update");
+        assert_eq!(
+            note_update_params("p1", "Always early"),
+            serde_json::json!({ "personId": "p1", "note": "Always early" })
+        );
+        assert_eq!(
+            bot_update_params("p1", true),
+            serde_json::json!({ "personId": "p1", "status": "bot" })
+        );
+        assert_eq!(
+            bot_update_params("p1", false),
+            serde_json::json!({ "personId": "p1", "status": "normal" })
+        );
+    }
+
+    /// Bug hunt 2026-12-19 3.3: the search went out as `search`, a key
+    /// `CommunityListParams` ignores, so typing filtered nothing.
+    #[test]
+    fn the_link_search_sends_query() {
+        assert_eq!(
+            link_search_params("  cas ", 12),
+            serde_json::json!({ "filter": "everyone", "limit": 12, "query": "cas" })
+        );
+        let blank = link_search_params("  ", 12);
+        assert!(blank.get("query").is_none() && blank.get("search").is_none());
+    }
 
     fn at(iso: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(iso)

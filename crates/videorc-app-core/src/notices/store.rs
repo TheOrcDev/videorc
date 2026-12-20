@@ -72,7 +72,14 @@ pub struct Store {
     counted: Count,
     effects: Vec<Effect>,
     guard: Option<fn(&str) -> String>,
+    /// Keys the streamer removed with Clear, newest last, until something
+    /// publishes on them again: a late report on a cleared take must not
+    /// bring it back ([`Store::was_cleared`]).
+    cleared: Vec<String>,
 }
+
+/// How many cleared keys the store remembers.
+const CLEARED_REMEMBERED: usize = 64;
 
 impl Store {
     /// A store whose run starts `now`. `launch_quiet_ms` is
@@ -91,6 +98,7 @@ impl Store {
             effects: Vec::new(),
             // Electron's store guards every title and detail by default.
             guard: Some(super::guard::guard_text),
+            cleared: Vec::new(),
         }
     }
 
@@ -150,6 +158,39 @@ impl Store {
         self.held.iter().find(|item| item.entry.key == key)
     }
 
+    /// The state of the entry under `key`, cleared or not; `None` when the
+    /// store holds none.
+    pub fn state_of(&self, key: &str) -> Option<State> {
+        self.index(key).map(|index| self.held[index].entry.state)
+    }
+
+    /// Whether the streamer removed the entry under `key` with Clear and
+    /// nothing has published on it since.
+    pub fn was_cleared(&self, key: &str) -> bool {
+        self.cleared.iter().any(|each| each == key)
+    }
+
+    fn remember_cleared(&mut self, key: &str) {
+        self.cleared.retain(|each| each != key);
+        self.cleared.push(key.to_owned());
+        let over = self.cleared.len().saturating_sub(CLEARED_REMEMBERED);
+        self.cleared.drain(..over);
+    }
+
+    /// Pops the entry under `key` up as `kind`'s answer (Stop's "Recording
+    /// saved" over a take whose export already finished), only if it never
+    /// popped up: the entry itself, its read mark and the bell are left as
+    /// they are.
+    pub fn pop_up_once(&mut self, key: &str, kind: &str, now: u64) {
+        let (Some(index), Some(kind)) = (self.index(key), kinds::find(kind)) else {
+            return;
+        };
+        if self.held[index].last_pop.is_some() {
+            return;
+        }
+        self.show(index, kind, Change::Opened, 0, now);
+    }
+
     fn index(&self, key: &str) -> Option<usize> {
         self.held.iter().position(|item| item.entry.key == key)
     }
@@ -172,6 +213,7 @@ impl Store {
         let Some(kind) = kinds::find(&input.kind) else {
             return;
         };
+        self.cleared.retain(|each| *each != input.key);
         if kind.life == Life::Condition {
             self.publish_condition(input, kind, now);
         } else {
@@ -221,6 +263,14 @@ impl Store {
             self.effects.push(Effect::Announce {
                 entry: self.held[index].entry.clone(),
             });
+        }
+        self.show(index, kind, change, fine_for_ms, now);
+    }
+
+    /// The toast, if the pop-up rules let one through.
+    fn show(&mut self, index: usize, kind: &Kind, change: Change, fine_for_ms: u64, now: u64) {
+        if self.held[index].hidden.is_some() {
+            return;
         }
         let item = &self.held[index];
         let question = PopUpQuestion {
@@ -619,6 +669,7 @@ impl Store {
             self.held[index].hidden = Some(self.held[index].entry.tone);
         } else {
             self.held.remove(index);
+            self.remember_cleared(key);
         }
         self.effects.push(Effect::Cleared {
             key: key.to_owned(),
@@ -636,6 +687,9 @@ impl Store {
             .map(|item| item.entry.key.clone())
             .collect();
         self.held.retain(|item| !removed.contains(&item.entry.key));
+        for key in &removed {
+            self.remember_cleared(key);
+        }
         for key in removed {
             // Its toast may still be on screen, with a button that now does
             // nothing.
@@ -754,6 +808,7 @@ impl Store {
         }
         self.held.clear();
         self.lists_open.clear();
+        self.cleared.clear();
         self.commit(now);
     }
 }

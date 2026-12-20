@@ -12,7 +12,7 @@ use videorc_app_core::scenes::thumb::{
 };
 use videorc_app_core::studio::live_sources::copy as live_copy;
 use videorc_app_core::studio::scene_on_stream::{
-    FramingView, SCREEN_PRIVACY_CHANGED_EVENT, SCREEN_PRIVACY_GET_METHOD, copy,
+    FramingView, SCREEN_PRIVACY_CHANGED_EVENT, SCREEN_PRIVACY_GET_METHOD, ScreenPrivacyView, copy,
     screen_privacy_outcome, screen_privacy_request, vertical_framing_line, vertical_stream_pick,
 };
 use videorc_app_core::studio::sources_page::GrantAction;
@@ -126,6 +126,97 @@ fn compact_thumb(preset: &str, fit: bool, place: ThumbPlace, t: &Theme) -> AnyEl
 /// The Hide screen key as a screen reader says it: the one way a shortcut
 /// reads ("Ctrl+Alt+H"; "⌃⌥H" on macOS), not its keycaps run together
 /// ("CtrlAltH").
+/// Where Hide screen's key shows (P330–P332).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HideScreenKey {
+    /// Inside the button, beside its words, while the row has room. The
+    /// button then has no key tooltip: GPUI opens a tooltip at the pointer,
+    /// so over the button it covered the button's own keycaps (bug hunt
+    /// smoke, 2026-12-20).
+    InButton,
+    /// In the tooltip, for a row too narrow to carry it.
+    InTooltip,
+    /// No key bound: the tooltip names the action.
+    Unbound,
+}
+
+fn hide_screen_key(width: f32, bound: bool) -> HideScreenKey {
+    match (bound, width >= KEY_IN_BUTTON_PX) {
+        (false, _) => HideScreenKey::Unbound,
+        (true, true) => HideScreenKey::InButton,
+        (true, false) => HideScreenKey::InTooltip,
+    }
+}
+
+/// Hide screen / Show screen (P320, P330–P332): its key beside its words
+/// while the row has room, else in its tooltip, never both; its reason on
+/// hover while it can't run.
+fn hide_screen_control(
+    privacy: &ScreenPrivacyView,
+    width: f32,
+    platform: Option<&str>,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let key = hide_screen_key(width, privacy.accelerator.is_some());
+    let mut hide = Button::new("scene-hide-screen")
+        .variant(ButtonVariant::Outline)
+        .label(privacy.action_label)
+        .disabled(privacy.disabled_reason.is_some())
+        .on_click(on_click);
+    let spoken_keys = privacy
+        .accelerator
+        .as_deref()
+        .map(|accelerator| spoken_shortcut(accelerator, platform));
+    if let Some(reason) = privacy.disabled_reason.clone() {
+        hide = hide.accessibility_description(reason);
+    } else if let Some(spoken) = &spoken_keys {
+        hide = hide.accessibility_description(format!("Shortcut: {spoken}"));
+    }
+    if key == HideScreenKey::InButton
+        && let Some(keys) = privacy
+            .accelerator
+            .as_deref()
+            .map(|accelerator| accelerator_display_keys(Some(accelerator), platform))
+    {
+        hide = hide.child(
+            div()
+                .id("scene-hide-screen-shortcut")
+                .role(Role::Label)
+                .aria_label(spoken_keys.unwrap_or_default())
+                .ml(px(4.))
+                .child(kbd_group(keys.into_iter().map(Kbd::new))),
+        );
+    }
+    match (
+        privacy.disabled_reason.clone(),
+        key,
+        privacy.accelerator.clone(),
+    ) {
+        (Some(reason), ..) => div()
+            .id("scene-hide-screen-reason")
+            .role(Role::Group)
+            .aria_label(reason.clone())
+            .child(hide)
+            .tooltip(tooltip(reason))
+            .into_any_element(),
+        // Its words and keys are on the button: a tooltip would only say
+        // them again, on top of them.
+        (None, HideScreenKey::InButton, _) => hide.into_any_element(),
+        // Keyed by the label: a tooltip already showing under the pointer is
+        // not rebuilt, so after the press it kept saying "Hide screen" while
+        // the button read "Show screen".
+        (None, HideScreenKey::InTooltip, Some(accelerator)) => div()
+            .id(SharedString::from(format!(
+                "scene-hide-screen-tip-{}",
+                privacy.action_label
+            )))
+            .child(hide)
+            .tooltip(tooltip_with_accelerator(privacy.action_label, accelerator))
+            .into_any_element(),
+        (None, ..) => hide.tooltip(privacy.action_label).into_any_element(),
+    }
+}
+
 fn spoken_shortcut(accelerator: &str, platform: Option<&str>) -> String {
     accelerator_label(Some(accelerator), platform)
 }
@@ -538,66 +629,12 @@ impl ScenesSection {
             )
             .child(quiet_line(copy::SAVES_HERE, t));
 
-        // P320, P330–P332: Hide screen / Show screen, its key inside it
-        // while the row has room and always in its tooltip, its reason on
-        // hover while it can't run.
+        // P320, P330–P332: Hide screen / Show screen.
         let privacy = &view.privacy;
-        let display_keys = privacy
-            .accelerator
-            .as_deref()
-            .map(|accelerator| accelerator_display_keys(Some(accelerator), platform));
-        let mut hide = Button::new("scene-hide-screen")
-            .variant(ButtonVariant::Outline)
-            .label(privacy.action_label)
-            .disabled(privacy.disabled_reason.is_some())
-            .on_click({
-                let entity = entity.clone();
-                move |_, _, cx| entity.update(cx, |section, cx| section.toggle_privacy(cx))
-            });
-        let spoken_keys = privacy
-            .accelerator
-            .as_deref()
-            .map(|accelerator| spoken_shortcut(accelerator, platform));
-        if let Some(reason) = privacy.disabled_reason.clone() {
-            hide = hide.accessibility_description(reason);
-        } else if let Some(spoken) = &spoken_keys {
-            hide = hide.accessibility_description(format!("Shortcut: {spoken}"));
-        }
-        if self.width >= KEY_IN_BUTTON_PX
-            && let Some(keys) = display_keys
-        {
-            hide = hide.child(
-                div()
-                    .id("scene-hide-screen-shortcut")
-                    .role(Role::Label)
-                    .aria_label(spoken_keys.unwrap_or_default())
-                    .ml(px(4.))
-                    .child(kbd_group(keys.into_iter().map(Kbd::new))),
-            );
-        }
-        let hide: AnyElement = match privacy.disabled_reason.clone() {
-            Some(reason) => div()
-                .id("scene-hide-screen-reason")
-                .role(Role::Group)
-                .aria_label(reason.clone())
-                .child(hide)
-                .tooltip(tooltip(reason))
-                .into_any_element(),
-            None => match privacy.accelerator.clone() {
-                // Keyed by the label: a tooltip already showing under the
-                // pointer is not rebuilt, so after the press it kept saying
-                // "Hide screen" while the button read "Show screen".
-                Some(accelerator) => div()
-                    .id(SharedString::from(format!(
-                        "scene-hide-screen-tip-{}",
-                        privacy.action_label
-                    )))
-                    .child(hide)
-                    .tooltip(tooltip_with_accelerator(privacy.action_label, accelerator))
-                    .into_any_element(),
-                None => hide.tooltip(privacy.action_label).into_any_element(),
-            },
-        };
+        let hide = hide_screen_control(privacy, self.width, platform, {
+            let entity = entity.clone();
+            move |_, _, cx| entity.update(cx, |section, cx| section.toggle_privacy(cx))
+        });
         // P322: Change screen… beside Hide screen, off with its reason.
         let change_screen = Button::new("scene-change-screen")
             .variant(ButtonVariant::Outline)
@@ -895,7 +932,187 @@ impl ScenesSection {
 
 #[cfg(test)]
 mod tests {
-    use super::spoken_shortcut;
+    use super::{
+        HideScreenKey, KEY_IN_BUTTON_PX, ScreenPrivacyView, hide_screen_control, hide_screen_key,
+        spoken_shortcut,
+    };
+    use gpui::{
+        Context, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, div,
+        point, prelude::*, px,
+    };
+    use videorc_app_core::smoke::{
+        gpui_tree::parse_gpui_tree,
+        ui_tree::{UiNode, UiSelector},
+    };
+
+    fn privacy() -> ScreenPrivacyView {
+        ScreenPrivacyView {
+            hidden: false,
+            action_label: "Hide screen",
+            chip: None,
+            chip_detail: None,
+            accelerator: Some("Control+Alt+H".to_string()),
+            disabled_reason: None,
+        }
+    }
+
+    /// The Hide screen control alone, laid out in a row `width` wide.
+    struct Row {
+        width: f32,
+    }
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().p(px(16.)).flex().child(hide_screen_control(
+                &privacy(),
+                self.width,
+                Some("darwin"),
+                |_, _, _| {},
+            ))
+        }
+    }
+
+    fn tree(window: &mut VisualTestContext) -> UiNode {
+        window.run_until_parked();
+        window.update(|window, _| parse_gpui_tree(&window.debug_a11y_tree_json().unwrap()).unwrap())
+    }
+
+    fn bounds(node: &UiNode) -> (f64, f64, f64, f64) {
+        let b = node.bounds.as_ref().expect("laid out");
+        (b.x, b.y, b.x + b.width, b.y + b.height)
+    }
+
+    fn overlaps(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+        a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+    }
+
+    fn row(cx: &mut TestAppContext, width: f32) -> &mut VisualTestContext {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| Row { width });
+        window.update(|window, _| window.activate_a11y_in_process());
+        window
+    }
+
+    /// Hovers `at` past the tooltip delay.
+    fn hover(window: &mut VisualTestContext, at: (f64, f64)) {
+        window.simulate_mouse_move(
+            point(px(at.0 as f32), px(at.1 as f32)),
+            None,
+            Modifiers::none(),
+        );
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        window.run_until_parked();
+    }
+
+    fn tooltips(root: &UiNode) -> Vec<&UiNode> {
+        UiSelector {
+            role: Some("tooltip".to_string()),
+            ..UiSelector::default()
+        }
+        .find_all(root)
+    }
+
+    #[test]
+    fn the_key_shows_in_the_button_or_its_tooltip_never_both() {
+        assert_eq!(
+            hide_screen_key(KEY_IN_BUTTON_PX, true),
+            HideScreenKey::InButton
+        );
+        assert_eq!(
+            hide_screen_key(KEY_IN_BUTTON_PX - 1., true),
+            HideScreenKey::InTooltip
+        );
+        assert_eq!(hide_screen_key(900., false), HideScreenKey::Unbound);
+    }
+
+    /// Smoke on main 0e7c75072 (2026-12-20): the Hide screen hint opened at
+    /// the pointer over the button and covered the button's own keycaps.
+    /// With room, the words and keycaps sit side by side inside the button,
+    /// and hovering them (the keycaps included) opens nothing over them.
+    #[gpui::test]
+    fn the_button_keeps_its_words_and_keycaps_side_by_side_and_uncovered(cx: &mut TestAppContext) {
+        let window = row(cx, 600.);
+        let root = tree(window);
+        let button = UiSelector {
+            role: Some("button".to_string()),
+            label: Some("Hide screen".to_string()),
+            ..UiSelector::default()
+        }
+        .find(&root)
+        .map(bounds)
+        .expect("the button");
+        let keys = UiSelector {
+            id: Some("scene-hide-screen-shortcut".to_string()),
+            ..UiSelector::default()
+        }
+        .find(&root)
+        .map(bounds)
+        .expect("the keycaps in the button");
+        // Inside the button, on its right, within its height.
+        assert!(
+            keys.0 >= button.0 && keys.2 <= button.2 && keys.1 >= button.1 && keys.3 <= button.3,
+            "keycaps {keys:?} inside the button {button:?}"
+        );
+        assert!(
+            keys.0 - button.0 > (button.2 - button.0) / 3.,
+            "the words come first: keycaps {keys:?} in {button:?}"
+        );
+
+        for at in [
+            ((keys.0 + keys.2) / 2., (keys.1 + keys.3) / 2.),
+            ((button.0 + keys.0) / 2., (button.1 + button.3) / 2.),
+        ] {
+            hover(window, at);
+            let root = tree(window);
+            let covering: Vec<_> = tooltips(&root)
+                .into_iter()
+                .filter(|tip| tip.bounds.is_some() && overlaps(bounds(tip), keys))
+                .map(|tip| tip.label.clone())
+                .collect();
+            assert!(
+                covering.is_empty(),
+                "nothing opens over the keycaps when hovering {at:?}: {covering:?}"
+            );
+        }
+    }
+
+    /// Too narrow for the keycaps: the tooltip carries the words and key.
+    #[gpui::test]
+    fn a_narrow_row_puts_the_key_in_the_tooltip(cx: &mut TestAppContext) {
+        let window = row(cx, KEY_IN_BUTTON_PX - 100.);
+        let root = tree(window);
+        assert!(
+            UiSelector {
+                id: Some("scene-hide-screen-shortcut".to_string()),
+                ..UiSelector::default()
+            }
+            .find(&root)
+            .is_none(),
+            "no keycaps in a narrow button"
+        );
+        let button = UiSelector {
+            role: Some("button".to_string()),
+            label: Some("Hide screen".to_string()),
+            ..UiSelector::default()
+        }
+        .find(&root)
+        .map(bounds)
+        .expect("the button");
+        hover(
+            window,
+            ((button.0 + button.2) / 2., (button.1 + button.3) / 2.),
+        );
+        let root = tree(window);
+        assert_eq!(
+            tooltips(&root)
+                .iter()
+                .map(|tip| tip.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Hide screen"]
+        );
+    }
 
     #[test]
     fn the_hide_screen_key_is_spoken_with_its_separators() {

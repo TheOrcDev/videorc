@@ -4,6 +4,7 @@
 // textContent only, never as markup.
 
 import { RemoteClient, deviceFragment, parseFragment } from './remote-client.js'
+import { phoneRole, roleAllows, stageKeys } from './stage.js'
 
 const STORAGE_KEY = 'videorc.remote.device'
 const MAX_ROWS = 300
@@ -375,7 +376,13 @@ function paintHighlight() {
 
 let describe = null
 let state = null
+// Plan 267 P3: `producer` hides the keys the desktop would refuse.
+let role = 'full'
 let sessionControl = null
+// Plan 267 review: each person's key by identity, kept across redraws while
+// nothing about it changed or while it is held, so a state tick during the
+// hold never cancels a spotlight.
+let personKeys = new Map()
 const holdOwners = new Map()
 
 function cancelHolds() {
@@ -407,7 +414,17 @@ function updateKeys(container, nodes) {
   })
 }
 
-function key({ name, hint, on = false, toggle = false, accent, disabled = false, onTap, onHold }) {
+function key({
+  name,
+  hint,
+  on = false,
+  toggle = false,
+  accent,
+  disabled = false,
+  onTap,
+  onHold,
+  holdHint = 'Hold to stop.'
+}) {
   const node = el('button', 'key')
   node.type = 'button'
   node.disabled = disabled || !isConnected()
@@ -426,6 +443,14 @@ function key({ name, hint, on = false, toggle = false, accent, disabled = false,
     return node
   }
   node.append(el('span', 'hold'))
+  // A key that also taps (a person on the Stage, plan 267) taps from the
+  // keyboard too: Enter and Space click with no pointer (`detail` 0). A
+  // hold is never a keyboard action, so Stop stays a deliberate hold.
+  if (onTap) {
+    node.addEventListener('click', (event) => {
+      if (event.detail === 0) onTap()
+    })
+  }
   let timer = null
   let pointerId = null
   let retired = false
@@ -464,7 +489,12 @@ function key({ name, hint, on = false, toggle = false, accent, disabled = false,
   for (const type of ['pointerup', 'pointerleave', 'pointercancel']) {
     node.addEventListener(type, (event) => {
       if (event.pointerId !== pointerId) return
-      if (timer !== null && type === 'pointerup') snack('Hold to stop.')
+      // A key that also taps (a person on the Stage, plan 267) takes a short
+      // press as its tap; a hold-only key says how to use it.
+      if (timer !== null && type === 'pointerup') {
+        if (onTap) onTap()
+        else snack(holdHint)
+      }
       cancel()
     })
   }
@@ -492,30 +522,38 @@ function renderDeck() {
     : state.sessionActive
       ? 'recordStop'
       : 'recordStart'
+  // A producer runs the picture, never the session or the host's devices:
+  // no session key at all, so no hold owner is left behind (plan 267 review).
+  const producer = role === 'producer'
   if (
+    producer ||
     sessionControl?.action !== action ||
     sessionControl?.sessionState !== state.sessionState ||
     sessionControl?.connected !== connected
   ) {
     retireSessionControl()
   }
-  const session = state.sessionActive
-    ? (sessionControl?.node ??
-      key({
-        name: streaming ? 'End livestream' : 'Stop recording',
-        hint: 'Hold to stop',
-        on: true,
-        accent: 'record',
-        onHold: () => send({ kind: action })
-      }))
-    : key({
-        name: streaming ? 'Go Live' : 'Record',
-        hint: streaming && state.recordEnabled ? 'Stream + record' : 'Tap to start',
-        // Like the desktop: Record is the unlit LED, Go Live the chrome primary.
-        accent: streaming ? 'primary' : 'record',
-        onTap: () => send({ kind: action })
-      })
-  sessionControl = { action, sessionState: state.sessionState, connected, node: session }
+  const session = producer
+    ? null
+    : state.sessionActive
+      ? (sessionControl?.node ??
+        key({
+          name: streaming ? 'End livestream' : 'Stop recording',
+          hint: 'Hold to stop',
+          on: true,
+          accent: 'record',
+          onHold: () => send({ kind: action })
+        }))
+      : key({
+          name: streaming ? 'Go Live' : 'Record',
+          hint: streaming && state.recordEnabled ? 'Stream + record' : 'Tap to start',
+          // Like the desktop: Record is the unlit LED, Go Live the chrome primary.
+          accent: streaming ? 'primary' : 'record',
+          onTap: () => send({ kind: action })
+        })
+  if (session) {
+    sessionControl = { action, sessionState: state.sessionState, connected, node: session }
+  }
   // Plan 174 I-13: the key names the state, and a muted microphone never
   // lights up red (red means recording or on air).
   const mic = key({
@@ -542,8 +580,53 @@ function renderDeck() {
   })
   updateKeys(
     $('deck-main'),
-    [session, mic, systemAudio, comments].filter((node) => node !== null)
+    (producer ? [comments] : [session, mic, systemAudio, comments]).filter((node) => node !== null)
   )
+
+  // Plan 267 P2: the talk-show stage while a room is open. The desktop
+  // applies each key with the Show stage's rules and says why it refuses.
+  const stage = stageKeys(state.room)
+  for (const id of ['stage-label', 'deck-layouts', 'people-label', 'deck-people']) {
+    $(id).hidden = stage === null
+  }
+  updateKeys(
+    $('deck-layouts'),
+    (stage?.layouts ?? []).map((layout) =>
+      key({
+        name: layout.name,
+        hint: layout.hint,
+        on: layout.on,
+        toggle: true,
+        disabled: layout.disabled,
+        onTap: () => send(layout.intent)
+      })
+    )
+  )
+  const keptPeople = new Map()
+  const people = (stage?.people ?? []).map((person) => {
+    const signature = JSON.stringify([person, connected])
+    const kept = personKeys.get(person.identity)
+    const node =
+      kept && (kept.signature === signature || kept.node.dataset.holding === 'true')
+        ? kept.node
+        : key({
+            name: person.name,
+            hint: person.hint,
+            on: person.on,
+            toggle: true,
+            disabled: person.disabled,
+            onTap: person.tap ? () => send(person.tap) : undefined,
+            onHold: person.hold ? () => send(person.hold) : undefined,
+            holdHint: person.holdHint
+          })
+    keptPeople.set(person.identity, {
+      signature: kept?.node === node ? kept.signature : signature,
+      node
+    })
+    return node
+  })
+  personKeys = keptPeople
+  updateKeys($('deck-people'), people)
 
   const savedScenes = state.savedScenes ?? []
   $('scenes-label').hidden = savedScenes.length === 0
@@ -565,7 +648,10 @@ function renderDeck() {
       name: state.screenHidden ? 'Screen hidden' : 'Hide screen',
       on: Boolean(state.screenHidden),
       toggle: true,
-      onTap: () => send({ kind: 'screenHideToggle' })
+      // A producer hides and never shows: only the host puts it back.
+      disabled: !roleAllows(role, 'screenHideToggle') && Boolean(state.screenHidden),
+      onTap: () =>
+        send({ kind: roleAllows(role, 'screenHideToggle') ? 'screenHideToggle' : 'screenHide' })
     }),
     ...takeovers.map((takeover) => {
       const on = state.activeTakeoverId === takeover.id
@@ -733,7 +819,10 @@ function start() {
     'status',
     own(({ status, detail }) => {
       if (status !== 'connected') retireSessionControl()
-      if (status === 'connected') everConnected = true
+      if (status === 'connected') {
+        everConnected = true
+        role = phoneRole(detail)
+      }
       paintConnection(status)
       renderDeck()
       if (status === 'connected') {

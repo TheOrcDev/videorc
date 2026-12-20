@@ -655,7 +655,7 @@ pub(super) fn persona_dialogs(screen: &AvatarScreen, cx: &mut Context<AvatarScre
         words::replace_title("personality"),
     )
     .description(words::replace_description(&example))
-    .close_button(false)
+    .alert()
     .footer(
         Button::new("avatar-example-keep")
             .variant(ButtonVariant::Outline)
@@ -679,7 +679,7 @@ pub(super) fn persona_dialogs(screen: &AvatarScreen, cx: &mut Context<AvatarScre
         words::START_OVER_TITLE,
     )
     .description(words::start_over_description(&persona.name))
-    .close_button(false)
+    .alert()
     .footer(
         Button::new("avatar-start-over-keep")
             .variant(ButtonVariant::Outline)

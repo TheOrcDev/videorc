@@ -5244,6 +5244,50 @@ impl SoundboardHandle {
         self.volume_db.store(volume_db.to_bits(), Ordering::Release);
     }
 
+    /// Plan 268: a handle that answers `OnAir` and hands each start's
+    /// instant, PCM length, gain and loop flag to the test, and each stop's
+    /// key as `None` instants.
+    #[cfg(test)]
+    pub(crate) fn test_capturing_bus() -> (Self, mpsc::Receiver<TestCapturedSound>) {
+        let (commands, rx) = mpsc::sync_channel(16);
+        let (captured_tx, captured) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(command) = rx.recv() {
+                match command {
+                    SoundCommand::Start {
+                        voice,
+                        received_at,
+                        acknowledgement,
+                    } => {
+                        let _ = captured_tx.send(TestCapturedSound::Start {
+                            key: voice.key,
+                            received_at,
+                            samples: voice.pcm.len(),
+                            gain: voice.gain,
+                            looping: voice.looping,
+                        });
+                        let _ = acknowledgement.send(SoundPlacement::OnAir {
+                            sample: 0,
+                            late: false,
+                        });
+                    }
+                    SoundCommand::Stop { key } => {
+                        let _ = captured_tx.send(TestCapturedSound::Stop { key });
+                    }
+                }
+            }
+        });
+        (
+            Self {
+                commands,
+                volume_db: Arc::new(AtomicU32::new(0f32.to_bits())),
+                stop: Arc::new(AtomicBool::new(false)),
+                draining: Arc::new(AtomicBool::new(false)),
+            },
+            captured,
+        )
+    }
+
     /// A handle that answers `OnAir` and counts `start` calls. Used to prove
     /// a replay-only session (no `session_started`) never mixes a press.
     #[cfg(test)]
@@ -5278,6 +5322,22 @@ impl SoundboardHandle {
             starts,
         )
     }
+}
+
+/// Plan 268: what [`SoundboardHandle::test_capturing_bus`] saw.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TestCapturedSound {
+    Start {
+        key: u64,
+        received_at: Instant,
+        samples: usize,
+        gain: f32,
+        looping: bool,
+    },
+    Stop {
+        key: Option<u64>,
+    },
 }
 
 /// Applies queued sound commands at a chunk boundary (`cursor` is the next

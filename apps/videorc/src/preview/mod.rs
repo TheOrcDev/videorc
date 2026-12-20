@@ -330,6 +330,31 @@ pub fn start_scene_captures_at_launch(
 }
 
 impl Preview {
+    #[cfg(test)]
+    pub(crate) fn stub_for_test(cx: &mut App) -> Entity<Self> {
+        cx.new(|_| Self {
+            phase: Phase::Starting,
+            mode: WindowMode::Docked,
+            docked_shown: true,
+            logger: Logger::silent(),
+            native: None,
+            #[cfg(target_os = "linux")]
+            cpu: None,
+            #[cfg(target_os = "macos")]
+            floating: None,
+            #[cfg(target_os = "macos")]
+            opening: false,
+            frame: None,
+            output: (1920, 1080),
+            closed: false,
+            closed_from: WindowMode::Docked,
+            #[cfg(target_os = "linux")]
+            scrolled_away: false,
+            studio: None,
+            smoke_slots: [None, None],
+        })
+    }
+
     /// Starts the element in `window` (the main window, where the docked slot
     /// lives). A missing Metal device or a refused native view leaves the
     /// slot saying the preview failed, with the reason in the log, never a
@@ -1269,6 +1294,17 @@ impl Preview {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         self.apply_windows_visibility();
+    }
+
+    /// Audit U20: the Studio's empty state stands over the docked slot. GPUI
+    /// draws it over the slot's video on macOS and the CPU routes; Linux's
+    /// child sits above the window's drawing, so its picture is covered
+    /// while the empty state shows.
+    pub fn set_empty_cover(&mut self, on: bool) {
+        #[cfg(target_os = "linux")]
+        self.set_linux_empty_cover(on);
+        #[cfg(not(target_os = "linux"))]
+        let _ = on;
     }
 
     /// The docked slot, for the Studio page and Scene canvas: the video where

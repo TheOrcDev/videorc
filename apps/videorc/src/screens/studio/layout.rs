@@ -66,6 +66,61 @@ pub fn stage_slot_share(width: u32, height: u32) -> f32 {
     (stage_slot_aspect(width, height) / stage_footprint(width, height)).min(1.)
 }
 
+/// Audit U19: the cap never takes the stage under this, even when the window
+/// is too short to keep Scenes' first row in view as well. A column too
+/// narrow for it keeps its own shorter footprint (the cap only ever lowers
+/// the stage, never raises it past the column's width).
+pub const STAGE_MIN_HEIGHT_PX: f32 = 180.;
+
+/// The stage's box in the preview column (audit U19).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageFit {
+    /// The stage's height: the footprint at the column's width, capped.
+    pub height: f32,
+    /// The slot's width inside it: the canvas's aspect at the stage's
+    /// height, never wider than the column. Narrower than the column, the
+    /// slot is letterboxed (centred on the video ground).
+    pub slot_width: f32,
+}
+
+/// Audit U19: the stage's height so Scenes' first row of cards (their names,
+/// keys and ⋯) stays in view under it, the slot letterboxed inside.
+///
+/// - `column_width`: the stage's width (the column's, inside its gutters).
+/// - `footprint`: the stage's width over height ([`stage_footprint`]).
+/// - `slot_aspect`: the slot's width over height ([`stage_slot_aspect`]).
+/// - `view_height`: the page scroll's visible height.
+/// - `above`: from the top of the scrolled content to the stage's top (the
+///   column's gutter, and the Preview title when there is one).
+/// - `below`: from the stage's bottom to the bottom of Scenes' first card
+///   row (the foot row, the gutter, the Scenes heading and its controls).
+///
+/// Neither `above` nor `below` depends on the stage's height, so one
+/// measurement settles it. The stage is the footprint at the column's width
+/// when that fits, else the room left. The cap never goes under
+/// [`STAGE_MIN_HEIGHT_PX`] (a column under `STAGE_MIN_HEIGHT_PX * footprint`
+/// wide, 320 px at 16:9, keeps its shorter footprint) and the stage is never
+/// taller than the view leaves inside the column's two gutters (the docked
+/// slot must fit whole: Linux hides its child while the slot is not wholly in
+/// view).
+pub fn stage_fit(
+    column_width: f32,
+    footprint: f32,
+    slot_aspect: f32,
+    view_height: f32,
+    above: f32,
+    below: f32,
+    gutter: f32,
+) -> StageFit {
+    let natural = column_width.max(0.) / footprint;
+    let room = view_height - above - below;
+    let whole = (view_height - 2. * gutter).max(STAGE_MIN_HEIGHT_PX);
+    let cap = room.max(STAGE_MIN_HEIGHT_PX).min(whole);
+    let height = natural.min(cap);
+    let slot_width = (height * slot_aspect).min(column_width.max(0.));
+    StageFit { height, slot_width }
+}
+
 /// A section a door brings into view on the page's scroll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudioSection {
@@ -127,6 +182,75 @@ mod tests {
         // No canvas yet: the 16:9 footprint, whole.
         assert_eq!(stage_slot_aspect(0, 0), 16. / 9.);
         assert_eq!(stage_slot_share(0, 0), 1.);
+    }
+
+    const GUTTER: f32 = 16.;
+
+    /// Audit U19 at 1512 x 881: the 16:9 stage at the column's full width
+    /// would push Scenes' first row under the window, so it is capped to the
+    /// room left and the slot letterboxed in it.
+    #[test]
+    fn a_wide_window_caps_the_stage_so_the_first_scene_row_fits() {
+        let aspect = 16. / 9.;
+        // A 940 px column: 528.75 px tall at 16:9. The view is 800 px; the
+        // stage starts 16 px down and Scenes' first row ends 330 px under it.
+        let fit = stage_fit(940., aspect, aspect, 800., 16., 330., GUTTER);
+        assert_eq!(fit.height, 800. - 16. - 330.);
+        assert!((fit.slot_width - 454. * aspect).abs() < 1e-3);
+        assert!(fit.slot_width < 940. - 0.5, "letterboxed");
+        // The first row's bottom lands exactly on the view's bottom.
+        assert_eq!(16. + fit.height + 330., 800.);
+    }
+
+    /// At 1280 x 800 the stage already fits: nothing changes.
+    #[test]
+    fn a_stage_that_fits_keeps_its_footprint_at_the_column_width() {
+        let aspect = 16. / 9.;
+        // A 700 px column: 393.75 px tall, under the 454 px of room.
+        let fit = stage_fit(700., aspect, aspect, 800., 16., 330., GUTTER);
+        assert_eq!(fit.height, 700. / aspect);
+        assert_eq!(fit.slot_width, 700.);
+    }
+
+    #[test]
+    fn a_short_window_keeps_a_usable_stage_and_never_overflows_the_view() {
+        let aspect = 16. / 9.;
+        // No room at all for Scenes: the stage keeps its floor.
+        let fit = stage_fit(940., aspect, aspect, 400., 16., 330., GUTTER);
+        assert_eq!(fit.height, STAGE_MIN_HEIGHT_PX);
+        assert!((fit.slot_width - STAGE_MIN_HEIGHT_PX * aspect).abs() < 1e-3);
+        // A view shorter than the floor: the floor still, never negative.
+        let tiny = stage_fit(940., aspect, aspect, 100., 16., 330., GUTTER);
+        assert_eq!(tiny.height, STAGE_MIN_HEIGHT_PX);
+        // Plenty of room under a tall view: never taller than the view
+        // leaves inside the gutters, nor than the footprint.
+        let tall = stage_fit(2000., aspect, aspect, 900., 16., 0., GUTTER);
+        assert_eq!(tall.height, 900. - 2. * GUTTER);
+        let narrow = stage_fit(300., aspect, aspect, 900., 16., 0., GUTTER);
+        assert_eq!(narrow.height, 300. / aspect);
+        // A column under 320 px keeps its own footprint, under the floor:
+        // the cap only lowers the stage.
+        let slim = stage_fit(300., aspect, aspect, 400., 16., 330., GUTTER);
+        assert_eq!(slim.height, 300. / aspect);
+        assert!(slim.height < STAGE_MIN_HEIGHT_PX);
+        // A zero-width first paint: zero, not negative.
+        assert_eq!(
+            stage_fit(0., aspect, aspect, 800., 16., 330., GUTTER).height,
+            0.
+        );
+    }
+
+    /// A portrait canvas keeps its true 9:16 slot in the landscape footprint,
+    /// capped or not.
+    #[test]
+    fn a_portrait_slot_stays_true_under_the_cap() {
+        let footprint = 16. / 9.;
+        let portrait = 9. / 16.;
+        let fit = stage_fit(940., footprint, portrait, 800., 16., 330., GUTTER);
+        assert_eq!(fit.height, 454.);
+        assert!((fit.slot_width - 454. * portrait).abs() < 1e-3);
+        let free = stage_fit(700., footprint, portrait, 800., 16., 330., GUTTER);
+        assert!((free.slot_width - (700. / footprint) * portrait).abs() < 1e-3);
     }
 
     #[test]

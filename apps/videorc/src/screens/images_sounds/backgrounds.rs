@@ -36,7 +36,7 @@ use videorc_kit::power_slider::PowerSlider;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::select::Select;
 use videorc_kit::slider::{SliderEvent, SliderState};
-use videorc_kit::theme::{hsla, with_alpha};
+use videorc_kit::theme::{Appearance, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius};
 
 use super::images::ImagesPanel;
@@ -646,12 +646,6 @@ pub(super) fn background_slot_tile(
         .map(ImageSource::from);
     let pictured = picture.is_some();
 
-    let fade = linear_gradient(
-        0.,
-        linear_color_stop(hsla(with_alpha(t.background, 0.95)), 0.),
-        linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
-    );
-
     let tile_label = match status {
         BackgroundAssetSlotStatus::Empty => format!("Import into {name}"),
         BackgroundAssetSlotStatus::Active => format!("Remove {name} from the scene"),
@@ -719,44 +713,45 @@ pub(super) fn background_slot_tile(
         );
     }
 
-    let mut strip = div()
+    let mut strip = picture_name_strip(name.clone(), pictured, NAME_FEATHER_PX, t)
         .absolute()
         .left_0()
         .right_0()
         .bottom_0()
-        .flex()
-        .items_center()
         .gap(px(4.))
-        .px(px(8.))
-        .pt(px(20.))
-        .pb(px(4.))
-        .when(pictured, |strip| strip.bg(fade))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .truncate()
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(hsla(t.foreground))
-                .child(name.clone()),
-        );
+        .px(px(8.));
 
-    if !matches!(
+    // The status badge goes last, after the actions: hidden, the ⋯ is only
+    // transparent and keeps its width, so a badge placed before it would
+    // sit in from the band's end. Last, it sits flush at the strip's 8 px inset,
+    // where a Live tile's tag sits, and the actions show to its left.
+    let status_tag = (!matches!(
         status,
         BackgroundAssetSlotStatus::Ready | BackgroundAssetSlotStatus::Active
-    ) {
+    ))
+    .then(|| {
         let (badge_label, badge_variant) = status_badge(status);
-        strip = strip.child(
-            div()
-                .flex_none()
-                .child(Badge::new(badge_label).variant(badge_variant)),
-        );
-    }
+        div().flex_none().child(
+            Badge::new(badge_label)
+                .variant(badge_variant)
+                .when(pictured, |badge| badge.appearance(picture_chrome())),
+        )
+    });
 
     if let Some(asset) = asset {
-        let mut actions = div().flex_none().flex().items_center().gap(px(2.));
+        // Shown with the actions: always while the slot is in use, else on
+        // hover.
+        let chip = strip_control_chip(t);
+        let mut actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(radius::CHIP))
+            .when(pictured && active, |actions| actions.bg(chip))
+            .when(pictured && !active, |actions| {
+                actions.group_hover(KEBAB_HOST, move |style| style.bg(chip))
+            });
         if active && let Some(sliders) = sliders {
             actions = actions.child(background_style_popover(
                 SharedString::from(format!("bg-style-{slot_id}")),
@@ -890,6 +885,7 @@ pub(super) fn background_slot_tile(
         );
         strip = strip.child(actions);
     }
+    let strip = strip.children(status_tag);
 
     let mut wrapper = div()
         .group(KEBAB_HOST)
@@ -1002,12 +998,6 @@ pub(super) fn replace_background_dialog(
         })
         .unwrap_or_default();
 
-    let fade = linear_gradient(
-        0.,
-        linear_color_stop(hsla(with_alpha(t.background, 0.95)), 0.),
-        linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
-    );
-
     let mut grid = Gallery::new("images-replace-grid").rows_of_five(true);
     let slot_ids: Vec<String> = panel.registry.slots.iter().map(|s| s.id.clone()).collect();
     for slot in &panel.registry.slots {
@@ -1053,24 +1043,11 @@ pub(super) fn replace_background_dialog(
             );
         }
         tile = tile.child(
-            div()
+            picture_name_strip(name, pictured, NAME_FEATHER_PX / 2., t)
                 .relative()
                 .w_full()
                 .min_w(px(0.))
-                .px(px(6.))
-                .pt(px(12.))
-                .pb(px(4.))
-                .when(pictured, |strip| strip.bg(fade))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(hsla(t.foreground))
-                        .child(name),
-                ),
+                .px(px(6.)),
         );
         grid = grid.child(tile);
     }
@@ -1145,8 +1122,161 @@ pub(super) fn replace_background_dialog(
     )
 }
 
+/// How far the name strip's scrim feathers up into the picture.
+pub(super) const NAME_FEATHER_PX: f32 = 16.;
+
+/// The name strip over a picture (UI audit U15): picture chrome, not theme
+/// chrome, so it is the same fixed dark band in both themes (the video
+/// ground at 85%, about 13:1 for its 12 px words over the brightest art),
+/// with a feather above it into the picture. The old fade ran from 95% to
+/// nothing across the words, so white text sat on half-clear ground over
+/// bright art.
+fn name_scrim(t: &Theme) -> (gpui::Hsla, gpui::Background) {
+    let band = with_alpha(t.video_ground, NAME_BAND_ALPHA);
+    (
+        hsla(band),
+        linear_gradient(
+            0.,
+            linear_color_stop(hsla(band), 0.),
+            linear_color_stop(hsla(with_alpha(t.video_ground, 0.)), 1.),
+        ),
+    )
+}
+
+/// How much of the video ground the name band paints.
+const NAME_BAND_ALPHA: f32 = 0.85;
+
+/// The dark column the band's badges draw in, whatever the app's theme.
+pub(super) fn picture_chrome() -> Appearance {
+    Appearance::of(gpui::WindowAppearance::Dark, false)
+}
+
+/// The feather above the band: decoration, never a hit target.
+fn name_feather(feather: gpui::Background, height: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(-height))
+        .h(px(height))
+        .bg(feather)
+}
+
+/// The ground of a strip's controls over a picture. They keep the app's
+/// theme (their menus and popovers do), so over the dark band they sit on
+/// a chip of the theme's ground (`rounded-chip`).
+pub(super) fn strip_control_chip(t: &Theme) -> gpui::Hsla {
+    hsla(t.background)
+}
+
+/// The words of a name strip: white in the band over a picture, the
+/// theme's foreground on a tile with no picture.
+fn name_strip_text(t: &Theme, pictured: bool) -> gpui::Hsla {
+    hsla(if pictured {
+        t.video_ground_foreground
+    } else {
+        t.foreground
+    })
+}
+
+/// The name strip every picture tile on the Images page shares (a slot,
+/// a live background, the Replace dialog's tiles; UI audit U15): over a
+/// picture the fixed dark band ([`name_scrim`]) with its feather, and the
+/// name (12 px medium, truncated) in its words' colour. Callers place it
+/// and set its side padding and gap, then add their badges (drawn in
+/// [`picture_chrome`] while `pictured`) and controls after the name.
+pub(super) fn picture_name_strip(
+    name: impl Into<SharedString>,
+    pictured: bool,
+    feather_px: f32,
+    t: &Theme,
+) -> gpui::Div {
+    let (scrim, feather) = name_scrim(t);
+    div()
+        .flex()
+        .items_center()
+        .pt(px(4.))
+        .pb(px(4.))
+        .when(pictured, |strip| {
+            strip.bg(scrim).child(name_feather(feather, feather_px))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(name_strip_text(t, pictured))
+                .child(name.into()),
+        )
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// U15 review: the name band is picture chrome, the same in every theme,
+    /// and its words keep AA over the brightest art (pure white).
+    #[test]
+    fn the_name_band_keeps_aa_over_white_art_in_every_theme() {
+        use videorc_kit::theme::{contrast_ratio, faded_over};
+        use videorc_kit::tokens::{DARK, DARK_INCREASE_CONTRAST, LIGHT, LIGHT_INCREASE_CONTRAST};
+        for theme in [
+            &DARK,
+            &LIGHT,
+            &DARK_INCREASE_CONTRAST,
+            &LIGHT_INCREASE_CONTRAST,
+        ] {
+            let band = faded_over(theme.video_ground, 0xffffffff, super::NAME_BAND_ALPHA);
+            let ratio = contrast_ratio(theme.video_ground_foreground, band);
+            assert!(ratio >= 4.5, "{ratio:.2}:1 over white");
+            // Fixed: the light column's band is as dark as the dark one's.
+            assert_eq!(theme.video_ground, DARK.video_ground);
+        }
+    }
+
+    /// U15 follow-up: in every theme a pictured strip writes the band's
+    /// light words (never the light theme's dark ones), and a tile with no
+    /// picture keeps the theme's foreground on its muted ground.
+    #[test]
+    fn the_name_strip_writes_band_words_over_a_picture_in_every_theme() {
+        use videorc_kit::tokens::{DARK, DARK_INCREASE_CONTRAST, LIGHT, LIGHT_INCREASE_CONTRAST};
+        for theme in [
+            &DARK,
+            &LIGHT,
+            &DARK_INCREASE_CONTRAST,
+            &LIGHT_INCREASE_CONTRAST,
+        ] {
+            assert_eq!(
+                super::name_strip_text(theme, true),
+                hsla(theme.video_ground_foreground)
+            );
+            assert_eq!(super::name_strip_text(theme, false), hsla(theme.foreground));
+        }
+    }
+
+    /// U15 follow-up: the Live tiles kept the old fade after the picture
+    /// tiles moved to the band. Every Images tile now takes its strip from
+    /// `picture_name_strip`, so the one gradient left is the band's feather.
+    #[test]
+    fn every_images_tile_strip_is_the_shared_band() {
+        // Split so this test's own text never matches.
+        let fade = concat!("linear_", "gradient(");
+        let images = include_str!("images.rs");
+        let backgrounds = include_str!("backgrounds.rs");
+        assert!(
+            !images.contains(fade),
+            "images.rs draws its own fade; use picture_name_strip"
+        );
+        assert_eq!(
+            backgrounds.matches(fade).count(),
+            1,
+            "backgrounds.rs draws a fade besides name_scrim's; use picture_name_strip"
+        );
+        assert!(images.contains("picture_name_strip("));
+    }
+
     use super::*;
 
     #[test]

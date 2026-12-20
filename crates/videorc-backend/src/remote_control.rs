@@ -156,6 +156,43 @@ pub enum RemoteIntent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seconds: Option<u32>,
     },
+    /// Plan 267 P1: the talk-show stage from a remote (a producer's phone).
+    /// The Studio applies each one to the stage this desktop holds and sends
+    /// it whole (`cloud.stage.set`), exactly as the Show stage does; no room
+    /// open is a refusal there. `layout` is one of the four room layouts.
+    #[serde(rename_all = "camelCase")]
+    RoomLayout {
+        layout: String,
+    },
+    /// Bring someone in the room on stage (the host stays first).
+    #[serde(rename_all = "camelCase")]
+    RoomPersonOn {
+        identity: String,
+    },
+    /// Send someone backstage (their spotlight and screens go with them).
+    #[serde(rename_all = "camelCase")]
+    RoomPersonOff {
+        identity: String,
+    },
+    /// Spotlight someone on stage; without `identity`, clear the spotlight.
+    #[serde(rename_all = "camelCase")]
+    RoomSpotlight {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<String>,
+    },
+}
+
+/// The room layouts a remote may pick (`CloudStageLayout`'s wire names;
+/// Two screens is the Show stage's own card, never sent).
+pub const REMOTE_ROOM_LAYOUTS: [&str; 4] = ["solo", "side-by-side", "screen-people", "spotlight"];
+
+/// A room identity is a LiveKit identity: `CloudStage::validate`'s rule.
+pub const REMOTE_ROOM_IDENTITY_MAX_BYTES: usize = 128;
+
+fn bad_room_identity(identity: &str) -> bool {
+    identity.trim().is_empty()
+        || identity.len() > REMOTE_ROOM_IDENTITY_MAX_BYTES
+        || identity.chars().any(char::is_control)
 }
 
 /// Live-chat message ids are `{platform}:{providerMessageId}`; anything far
@@ -202,6 +239,11 @@ impl RemoteIntent {
             }
             Self::CommentHighlight { .. } | Self::CommentHighlightClear => "highlight",
             Self::ClipMark { .. } => "clip",
+            // One stage, one bucket: a bounce must not toggle a person twice.
+            Self::RoomLayout { .. }
+            | Self::RoomPersonOn { .. }
+            | Self::RoomPersonOff { .. }
+            | Self::RoomSpotlight { .. } => "room",
         }
     }
 
@@ -296,6 +338,19 @@ impl RemoteIntent {
                 seconds: Some(seconds),
             } if !crate::replay_buffer::CLIP_LENGTHS.contains(seconds) => {
                 Err(crate::replay_buffer::INVALID_CLIP_LENGTH_MESSAGE.to_string())
+            }
+            Self::RoomLayout { layout } if !REMOTE_ROOM_LAYOUTS.contains(&layout.as_str()) => {
+                Err("roomLayout needs solo, side-by-side, screen-people or spotlight.".to_string())
+            }
+            Self::RoomPersonOn { identity } | Self::RoomPersonOff { identity }
+                if bad_room_identity(identity) =>
+            {
+                Err("A room intent needs a valid identity.".to_string())
+            }
+            Self::RoomSpotlight {
+                identity: Some(identity),
+            } if bad_room_identity(identity) => {
+                Err("roomSpotlight needs a valid identity, or none to clear it.".to_string())
             }
             _ => Ok(()),
         }
@@ -800,6 +855,74 @@ mod tests {
             }
             .validate()
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn room_intents_use_camel_case_wire_tags_one_room_bucket_and_refuse_bad_values() {
+        let layout: RemoteIntent =
+            serde_json::from_str(r#"{"kind":"roomLayout","layout":"spotlight"}"#).unwrap();
+        assert_eq!(
+            layout,
+            RemoteIntent::RoomLayout {
+                layout: "spotlight".to_string()
+            }
+        );
+        let on: RemoteIntent =
+            serde_json::from_str(r#"{"kind":"roomPersonOn","identity":"g_1"}"#).unwrap();
+        let off: RemoteIntent =
+            serde_json::from_str(r#"{"kind":"roomPersonOff","identity":"g_1"}"#).unwrap();
+        let spot: RemoteIntent =
+            serde_json::from_str(r#"{"kind":"roomSpotlight","identity":"g_1"}"#).unwrap();
+        // Clearing the spotlight: no identity on the wire, never null.
+        let clear: RemoteIntent = serde_json::from_str(r#"{"kind":"roomSpotlight"}"#).unwrap();
+        assert_eq!(clear, RemoteIntent::RoomSpotlight { identity: None });
+        assert_eq!(
+            serde_json::to_value(&clear).unwrap(),
+            serde_json::json!({ "kind": "roomSpotlight" })
+        );
+        assert_eq!(
+            serde_json::to_value(&on).unwrap(),
+            serde_json::json!({ "kind": "roomPersonOn", "identity": "g_1" })
+        );
+        for intent in [&layout, &on, &off, &spot, &clear] {
+            assert!(intent.validate().is_ok(), "{intent:?}");
+            assert_eq!(intent.debounce_kind(), "room");
+        }
+        let refused = [
+            RemoteIntent::RoomLayout {
+                layout: "two-screens".to_string(),
+            },
+            RemoteIntent::RoomLayout {
+                layout: String::new(),
+            },
+            RemoteIntent::RoomPersonOn {
+                identity: " ".to_string(),
+            },
+            RemoteIntent::RoomPersonOff {
+                identity: "x".repeat(REMOTE_ROOM_IDENTITY_MAX_BYTES + 1),
+            },
+            RemoteIntent::RoomSpotlight {
+                identity: Some("g\n1".to_string()),
+            },
+        ];
+        for intent in refused {
+            assert!(intent.validate().is_err(), "{intent:?}");
+        }
+        // A bounce on one person key is refused; a banner key beside it passes.
+        let mut runtime = RemoteControlRuntime::default();
+        let now = Instant::now();
+        assert!(runtime.admit_intent(&on, now).accepted);
+        assert!(!runtime.admit_intent(&off, now).accepted);
+        assert!(
+            runtime
+                .admit_intent(
+                    &RemoteIntent::BannerShow {
+                        banner_id: "b".to_string()
+                    },
+                    now
+                )
+                .accepted
         );
     }
 

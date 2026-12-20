@@ -207,6 +207,15 @@ impl Hub {
                 videorc_app_core::studio::performance_check::COMPLETED_EVENT => {
                     self.output_too_heavy(payload);
                 }
+                // Plan 083: a Broadcast info thumbnail YouTube didn't take
+                // (bug hunt 2026-12-19 #12). The stream isn't affected, so it
+                // waits behind the bell, with Retry while one can help.
+                sources::platforms::YOUTUBE_THUMBNAIL_EVENT => {
+                    if let Some(input) = sources::platforms::youtube_thumbnail_failure_of(&payload)
+                    {
+                        self.store.publish(input, now());
+                    }
+                }
                 // P1443 (`AgentsWatcher`): an agent's on-air action, named.
                 sources::app::AGENTS_ACTIVITY_EVENT => {
                     if let Some(input) = sources::app::agent_activity_notice(&payload) {
@@ -777,13 +786,14 @@ mod tests {
         assert_eq!(pressed, ids.map(String::from).to_vec(), "marked, each pops");
     }
 
-    /// Q290: after a take, "Recording saved" (Play, Open in Library) and
-    /// "MP4 ready" (Show in Finder) arrive through the real Hub with every
-    /// button enabled, and each press asks the shell for the take's action
-    /// (Electron's `openFinishedRecording`, `openLibrary`, `revealSession`).
-    /// The bell greyed all three: none of them named an action it ran.
+    /// Q290, U8: after a take, its one entry, "Recording saved" (Play, Show
+    /// in Finder), arrives through the real Hub with every button enabled,
+    /// and each press asks the shell for the take's action (Electron's
+    /// `openFinishedRecording`, `revealSession`). The MP4 export runs and
+    /// finishes on the same entry: never "Recording saved" and "MP4 ready"
+    /// side by side.
     #[gpui::test]
-    fn a_takes_recording_saved_and_mp4_ready_buttons_are_enabled(cx: &mut gpui::TestAppContext) {
+    fn a_take_is_one_recording_saved_entry_with_enabled_buttons(cx: &mut gpui::TestAppContext) {
         use super::super::Navigate;
         use videorc_app_core::BackendEvent;
         use videorc_app_core::notices::NoticeAction;
@@ -807,6 +817,22 @@ mod tests {
                 session_id: Some("take-1".into()),
                 activity: SessionActivity::Recording,
             });
+            let finalizing: RecordingFinalizationEvent =
+                serde_json::from_value(serde_json::json!({
+                    "sessionId": "take-1", "state": "finalizing", "progressPercent": 40,
+                    "updatedAt": "2026-12-12T17:46:00.000Z"
+                }))
+                .unwrap();
+            hub.event(
+                BackendEvent::RecordingFinalization(Box::new(finalizing)),
+                cx,
+            );
+            hub.flush(cx);
+            assert_eq!(
+                hub.store.snapshot().len(),
+                1,
+                "the export is the take's entry"
+            );
             let finalized: RecordingFinalizationEvent = serde_json::from_value(serde_json::json!({
                 "sessionId": "take-1", "state": "finalized", "updatedAt": "2026-12-12T17:47:00.000Z"
             }))
@@ -816,6 +842,14 @@ mod tests {
             hub.flush(cx);
         });
 
+        let titles = rig.hub.read_with(cx, |hub, _| {
+            hub.store
+                .snapshot()
+                .iter()
+                .map(|entry| entry.title.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(titles, ["Recording saved"], "one entry per take");
         let buttons = rig.hub.read_with(cx, |hub, _| {
             hub.store
                 .snapshot()
@@ -829,17 +863,11 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         });
-        let mut labels: Vec<_> = buttons.iter().map(|(_, _, label)| label.as_str()).collect();
-        labels.sort_unstable();
-        let mut expected = vec![
-            "Play",
-            "Open in Library",
-            videorc_app_core::notices::sources::reveal_label(),
-        ];
-        expected.sort_unstable();
+        let labels: Vec<_> = buttons.iter().map(|(_, _, label)| label.as_str()).collect();
         assert_eq!(
-            labels, expected,
-            "Recording saved and MP4 ready, with their buttons"
+            labels,
+            ["Play", videorc_app_core::notices::sources::reveal_label()],
+            "Recording saved, with Play and its file"
         );
         for (key, id, label) in &buttons {
             assert!(
@@ -852,12 +880,9 @@ mod tests {
         }
         cx.run_until_parked();
         let asked = asked.borrow();
-        assert_eq!(asked.len(), 3, "each press asks the shell once");
+        assert_eq!(asked.len(), 2, "each press asks the shell once");
         for action in [
             NoticeAction::PlayRecording {
-                session_id: Some("take-1".into()),
-            },
-            NoticeAction::OpenLibrary {
                 session_id: Some("take-1".into()),
             },
             NoticeAction::RevealSession {

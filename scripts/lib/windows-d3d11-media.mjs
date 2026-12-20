@@ -55,18 +55,23 @@ export const WINDOWS_D3D11_SELECTION_ENVIRONMENT_KEYS = Object.freeze([
   'VIDEORC_ENCODER_BRIDGE',
   'VIDEORC_RECORDING_ENCODER_BRIDGE',
   'VIDEORC_STREAMING_ENCODER_BRIDGE',
-  'VIDEORC_WINDOWS_GRAPHICS_CAPTURE'
+  'VIDEORC_WINDOWS_GRAPHICS_CAPTURE',
+  // #3113: the opt-in NV12 converter. A default-path proof must measure the
+  // shader pass, never a video processor an inherited shell turned on.
+  'VIDEORC_WINDOWS_NV12_CONVERTER'
 ])
 
 export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
   contract: Object.freeze([
     'compositor::tests::windows_d3d11_export_handle_is_role_bound_and_releases_on_final_clone',
     'compositor::tests::windows_d3d11_pixel_formats_keep_preview_and_encoder_surfaces_distinct',
+    'diagnostics::tests::recording_frame_accounting_names_the_windows_d3d11_path',
     'diagnostics::tests::windows_d3d11_media_session_end_resets_only_the_ended_session',
     'native_preview_host::tests::windows_d3d11_main_owned_host_bounds_preserve_opaque_handle_and_generation',
     'protocol::tests::windows_d3d11_capture_route_reason_and_embedded_wgc_cursor_are_stable_on_the_wire',
     'protocol::tests::windows_d3d11_main_owned_preview_bounds_preserve_opaque_hwnd_and_generation',
     'protocol::tests::windows_d3d11_media_stage_timings_are_stable_on_the_wire',
+    'protocol::tests::windows_d3d11_nv12_converter_counts_are_stable_on_the_wire',
     'protocol::tests::windows_d3d11_opaque_hwnd_rejects_unsafe_wire_values',
     'protocol::tests::windows_d3d11_presenter_media_generation_is_stable_on_the_wire',
     'protocol::tests::windows_d3d11_renderer_preview_bounds_never_serialize_an_hwnd',
@@ -84,7 +89,9 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'recording::tests::windows_d3d11_stop_request_cuts_the_monitor_tick_short',
     'recording::windows_d3d11_media_stage_timing_tests::media_stage_timings_convert_to_milliseconds_stage_by_stage',
     'tests::windows_d3d11_main_owned_preview_bounds_are_admin_only',
+    'windows_d3d11_device::tests::a_generation_clears_the_preview_ring_only_if_it_fed_it',
     'windows_d3d11_device::tests::a_hold_keeps_the_media_thread_across_a_session_hand_over',
+    'windows_d3d11_device::tests::a_private_read_back_never_feeds_the_preview_ring',
     'windows_d3d11_device::tests::cancelled_capture_and_pointer_failure_wait_for_gpu_completion_before_reuse',
     'windows_d3d11_device::tests::canonical_dxgi_screen_id_round_trips_adapter_and_output',
     'windows_d3d11_device::tests::cloned_export_ticket_releases_role_exactly_once_on_last_drop',
@@ -108,10 +115,12 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_device::tests::windows_d3d11_pool_reserves_capture_preview_and_encoded_targets',
     'windows_d3d11_device::tests::windows_d3d11_texture_descriptor_validates_format_and_dimensions',
     'windows_d3d11_session::tests::windows_d3d11_record_encoder_pipelines_and_live_keeps_low_latency',
+    'windows_d3d11_session::tests::windows_d3d11_record_start_falls_back_to_the_shipped_depth_when_the_deeper_pool_fails',
     'windows_d3d11_stage_timing::tests::encoder_timers_split_submit_from_the_transform_calls',
     'windows_d3d11_stage_timing::tests::gpu_ticks_convert_per_pass_and_reject_malformed_sets',
     'windows_d3d11_stage_timing::tests::gpu_timers_count_disjoint_and_skipped_sets_apart_from_samples',
     'windows_d3d11_stage_timing::tests::read_back_copies_and_steps_add_up_their_parts_and_counts',
+    'windows_d3d11_stage_timing::tests::retired_encoders_keep_their_stages_and_refusals_after_stop',
     'windows_d3d11_stage_timing::tests::setup_iterations_never_become_the_slowest_loop',
     'windows_d3d11_stage_timing::tests::slowest_loop_and_compose_keep_the_whole_breakdown_of_one_moment',
     'windows_d3d11_stage_timing::tests::stage_samples_report_count_p95_and_all_time_max',
@@ -152,10 +161,23 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_compositor::tests::windows_d3d11_compositor_test_readback_is_separately_attributed',
     'windows_d3d11_compositor::tests::windows_d3d11_compositor_transforms_crop_mirror_and_masks_match_cpu_contract',
     'windows_d3d11_compositor::tests::windows_d3d11_compositor_unsupported_scene_feature_falls_back_whole_frame',
-    'windows_d3d11_device::tests::windows_d3d11_compositor_source_requires_live_role_bound_ticket'
+    'windows_d3d11_device::tests::windows_d3d11_compositor_source_requires_live_role_bound_ticket',
+    'windows_d3d11_nv12_converter::gpu_tests::a_failed_video_processor_blt_hands_the_generation_to_the_shader',
+    'windows_d3d11_nv12_converter::gpu_tests::a_first_blt_whose_drain_fails_hands_the_generation_to_the_shader',
+    'windows_d3d11_nv12_converter::gpu_tests::nv12_converter_probe',
+    'windows_d3d11_nv12_converter::gpu_tests::the_video_processor_converts_each_frames_own_scene',
+    'windows_d3d11_nv12_converter::gpu_tests::the_video_processor_writes_the_shaders_bt709_studio_range_nv12',
+    'windows_d3d11_nv12_converter::tests::only_a_drained_queue_lets_the_first_blt_run',
+    'windows_d3d11_nv12_converter::tests::shader_reasons_are_stable_diagnostics_words',
+    'windows_d3d11_nv12_converter::tests::the_shader_converts_unless_the_video_processor_is_asked_for'
   ]),
   encoder: Object.freeze([
     'encoder_bridge::tests::windows_d3d11_primary_sequence_newer_only_for_unseen_publications',
+    'encoder_bridge::tests::windows_d3d11_writer_carries_accepted_inputs_across_a_generation_replacement',
+    'encoder_bridge::tests::windows_d3d11_writer_counts_the_inputs_media_foundation_took',
+    'encoder_bridge::tests::windows_d3d11_writer_reports_session_totals_not_the_last_window',
+    'windows_d3d11_device::runtime::encoder_worker_progress_tests::a_failed_worker_still_hands_over_the_inputs_it_took',
+    'windows_d3d11_device::runtime::encoder_worker_progress_tests::windows_d3d11_writer_keeps_a_retired_generations_accepted_inputs',
     'windows_d3d11_encoder_contract::startup_failure_tests::mf_both_topology_failures_survive_long_multibyte_identity',
     'windows_d3d11_encoder_contract::startup_failure_tests::mf_unstructured_probe_failure_retains_its_reason',
     'windows_d3d11_encoder_contract::tests::windows_d3d11_encoder_callbacks_recycle_more_than_pool_capacity',
@@ -214,6 +236,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_preview_handover::tests::preview_handover_new_size_waits_until_the_app_adopted_the_current_set',
     'windows_d3d11_preview_handover::tests::preview_handover_retire_keeps_the_first_reason',
     'windows_d3d11_preview_handover::tests::preview_handover_writer_never_picks_the_latest_slot',
+    'windows_d3d11_session::benchmark::tests::a_refused_frame_stays_for_the_retry',
     'windows_d3d11_session::runtime::windows_buddy_legs_of_one_tick_share_the_animator_step',
     'windows_d3d11_session::runtime::windows_html_banner_draws_its_latest_frame_on_each_leg',
     'windows_d3d11_session::runtime::windows_live_plan_draws_the_live_background_on_the_stream_target',
@@ -228,6 +251,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_session::tests::the_preview_bit_follows_program_shows_over_every_d3d11_session_shape',
     'windows_d3d11_session::tests::the_preview_draws_the_program_and_each_encoded_leg_keeps_its_plan',
     'windows_d3d11_session::tests::windows_banner_layers_sit_between_scene_and_captions',
+    'windows_d3d11_session::tests::windows_d3d11_a_moving_takeover_uploads_every_new_frame',
     'windows_d3d11_session::tests::windows_d3d11_accepts_scaled_split_outputs_and_screen_camera_upload',
     'windows_d3d11_session::tests::windows_d3d11_auto_falls_back_past_level_5_1',
     'windows_d3d11_session::tests::windows_d3d11_auto_names_layout_and_window_fallbacks',

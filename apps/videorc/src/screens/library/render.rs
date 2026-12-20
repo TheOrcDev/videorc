@@ -841,7 +841,7 @@ impl Render for LibraryScreen {
                 Dialog::new("library-delete", &self.delete_dialog, delete.title)
                     .description(delete.description)
                     .size(DialogSize::Sm)
-                    .close_button(false)
+                    .alert()
                     .child(div().children(delete.names.into_iter().map(|name| div().child(name))))
                     .footer(
                         Button::new("library-delete-cancel")
@@ -1031,51 +1031,64 @@ impl LibraryScreen {
             .on_click(
                 cx.listener(move |this, _, _, cx| this.external_recording(play_id.clone(), cx)),
             );
-        let noise = row.noise.as_ref().map(|noise| {
-            let direct = noise.direct_action;
-            let glyph_ink = if direct.is_some() {
-                ink
-            } else {
-                hsla(with_alpha(t.foreground, 0.5))
-            };
-            let glyph = if noise.premium_locked {
-                icon(IconName::LockKey, 16., glyph_ink).into_any_element()
-            } else if noise.busy {
-                Spinner::new(SharedString::from(format!("noise-spin-{id}")))
-                    .size(16.)
-                    .into_any_element()
-            } else {
-                icon(IconName::WaveformSlash, 16., glyph_ink).into_any_element()
-            };
-            let label = noise.direct_label.clone().unwrap_or_default();
-            let mut button = Button::new(SharedString::from(format!("noise-{id}")))
-                .variant(ButtonVariant::Outline)
-                .disabled(direct.is_none())
-                .accessibility_label(if direct == Some(NoiseCleanupAction::OpenOutput) {
-                    format!("Open cleaned copy for {}", row.title)
+        // U18: Reduce noise lives in the row's ⋯ menu. The row keeps a
+        // button only while it says something: a cleanup that runs (its
+        // spinner) or a cleaned copy to open.
+        let noise = row
+            .noise
+            .as_ref()
+            .filter(|noise| {
+                noise.busy || noise.direct_action == Some(NoiseCleanupAction::OpenOutput)
+            })
+            .map(|noise| {
+                let direct = noise.direct_action;
+                let glyph_ink = if direct.is_some() {
+                    ink
                 } else {
-                    format!("Clean up noise in {}", row.title)
-                })
-                .child(glyph);
-            button = if wide {
-                button.child(label)
-            } else {
-                button.size(ButtonSize::Icon)
-            };
-            if let Some(help) = noise
-                .disabled_reason
-                .map(str::to_string)
-                .or_else(|| noise.detail.clone())
-            {
-                button = button.tooltip(help);
-            }
-            let noise_id = id.clone();
-            button.on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(action) = direct {
-                    this.noise_action(&noise_id, action, window, cx);
+                    hsla(with_alpha(t.foreground, 0.5))
+                };
+                let glyph = if noise.premium_locked {
+                    icon(IconName::LockKey, 16., glyph_ink).into_any_element()
+                } else if noise.busy {
+                    Spinner::new(SharedString::from(format!("noise-spin-{id}")))
+                        .size(16.)
+                        .into_any_element()
+                } else {
+                    icon(IconName::WaveformSlash, 16., glyph_ink).into_any_element()
+                };
+                let label = noise.direct_label.clone().unwrap_or_default();
+                let mut button = Button::new(SharedString::from(format!("noise-{id}")))
+                    .variant(ButtonVariant::Outline)
+                    .disabled(direct.is_none())
+                    .accessibility_label(if direct == Some(NoiseCleanupAction::OpenOutput) {
+                        format!("Open cleaned copy for {}", row.title)
+                    } else {
+                        format!("Clean up noise in {}", row.title)
+                    })
+                    .child(glyph);
+                button = if wide {
+                    button.child(label)
+                } else {
+                    button.size(ButtonSize::Icon)
+                };
+                if let Some(help) = noise
+                    .disabled_reason
+                    .map(str::to_string)
+                    .or_else(|| noise.detail.clone())
+                {
+                    // U17: the reason is read with the button, not only on hover.
+                    if direct.is_none() {
+                        button = button.accessibility_description(help.clone());
+                    }
+                    button = button.tooltip(help);
                 }
-            }))
-        });
+                let noise_id = id.clone();
+                button.on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(action) = direct {
+                        this.noise_action(&noise_id, action, window, cx);
+                    }
+                }))
+            });
         let actions = div()
             .flex()
             .items_center()

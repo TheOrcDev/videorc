@@ -266,6 +266,47 @@ impl OpenTab {
     }
 }
 
+/// The menu bar item's read-back and click (plan 265), debug builds only:
+/// `status-item-state` (no parameters) and `status-item-activate`
+/// (`{ "title": "Start recording", "phase": "open" | "pick" }`; without a
+/// phase the menu opens and the entry is picked at once).
+const STATUS_ITEM_COMMANDS: [&str; 2] = ["status-item-activate", "status-item-state"];
+
+/// How much of a click `status-item-activate` does: an open menu whose
+/// session changes before the pick is two calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusItemClickPhase {
+    Open,
+    Pick,
+    Whole,
+}
+
+/// `status-item-activate`'s parameters: the entry's words, and the phase.
+fn status_item_activate_params(
+    params: &serde_json::Map<String, Value>,
+) -> Result<(String, StatusItemClickPhase), String> {
+    if let Some(key) = params
+        .keys()
+        .find(|key| !["title", "phase"].contains(&key.as_str()))
+    {
+        return Err(format!(
+            "status-item-activate takes only title and phase, not {key:?}."
+        ));
+    }
+    let phase = match params.get("phase").map(Value::as_str) {
+        None => StatusItemClickPhase::Whole,
+        Some(Some("open")) => StatusItemClickPhase::Open,
+        Some(Some("pick")) => StatusItemClickPhase::Pick,
+        Some(_) => return Err("status-item-activate's phase is open or pick.".into()),
+    };
+    params
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.trim().is_empty())
+        .map(|title| (title.to_string(), phase))
+        .ok_or_else(|| "status-item-activate needs title (an entry's words).".into())
+}
+
 /// `open-tab {tab, waitFor?, subTab?, dialog?}` on the main window. `tab` is
 /// Electron's trigger id (`studio`, `sources`, `layout`, `streaming`, …) or a
 /// page's own id. `waitFor` is a CSS selector on Electron; the GPUI page is
@@ -288,6 +329,7 @@ impl SmokeCommandHandler for ShellCommands {
             || command == "app-menu"
             || command == "app-menu-activate"
             || command == "app-menu-key"
+            || (cfg!(debug_assertions) && STATUS_ITEM_COMMANDS.contains(&command))
             || command == "global-shortcuts-state"
             || command == "global-shortcuts-recorder"
             || command == "deep-link-apple-event"
@@ -677,6 +719,33 @@ impl SmokeCommandHandler for ShellCommands {
                 {
                     let _ = path;
                     return Err("app-menu-activate is only available on macOS.".into());
+                }
+            }
+            if command == "status-item-state" {
+                if !params.is_empty() {
+                    return Err("status-item-state takes no parameters.".into());
+                }
+                #[cfg(target_os = "macos")]
+                return self
+                    .ui
+                    .run_on_main(crate::platform::macos::status_item::state_json)
+                    .await?;
+                #[cfg(not(target_os = "macos"))]
+                return Err("status-item-state is only available on macOS.".into());
+            }
+            if command == "status-item-activate" {
+                let (title, phase) = status_item_activate_params(&params)?;
+                #[cfg(target_os = "macos")]
+                return self
+                    .ui
+                    .run_on_main(move || {
+                        crate::platform::macos::status_item::activate(&title, phase)
+                    })
+                    .await?;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (title, phase);
+                    return Err("status-item-activate is only available on macOS.".into());
                 }
             }
             if command == "app-menu-key" {
@@ -1342,7 +1411,8 @@ pub fn start(cx: &mut App, start: SmokeStart) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        OpenTab, SmokeDialog, StageGestureAction, room_switch_params, stage_gesture_params,
+        OpenTab, STATUS_ITEM_COMMANDS, SmokeDialog, StageGestureAction, StatusItemClickPhase,
+        room_switch_params, stage_gesture_params, status_item_activate_params,
     };
     use serde_json::{Map, Value, json};
     use videorc_app_core::first_run::{Goal, Step};
@@ -1410,6 +1480,50 @@ mod tests {
             .unwrap_err()
             .contains("unknown modifier")
         );
+    }
+
+    #[test]
+    fn status_item_activate_takes_a_title_and_a_phase() {
+        let read = |value| status_item_activate_params(&params(value));
+        for (value, phase) in [
+            (json!({ "title": "Stop" }), StatusItemClickPhase::Whole),
+            (
+                json!({ "title": "Stop", "phase": "open" }),
+                StatusItemClickPhase::Open,
+            ),
+            (
+                json!({ "title": "Stop", "phase": "pick" }),
+                StatusItemClickPhase::Pick,
+            ),
+        ] {
+            assert_eq!(read(value), Ok(("Stop".to_string(), phase)));
+        }
+        for (value, why) in [
+            (json!({}), "needs title"),
+            (json!({ "title": "  " }), "needs title"),
+            (json!({ "title": "Quit Videorc", "x": 1 }), "\"x\""),
+            (json!({ "title": "Stop", "phase": "close" }), "open or pick"),
+            (json!({ "title": "Stop", "phase": 1 }), "open or pick"),
+        ] {
+            let refused = read(value).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+    }
+
+    /// Debug-only, and only where the server admits them as window
+    /// commands (`smoke::security`, `smoke::commands`).
+    #[test]
+    fn the_status_item_commands_are_debug_window_commands() {
+        use videorc_app_core::smoke::APP_WINDOW_COMMANDS;
+        use videorc_app_core::smoke::security::is_smoke_command;
+        for name in STATUS_ITEM_COMMANDS {
+            assert_eq!(
+                APP_WINDOW_COMMANDS.contains(&name),
+                cfg!(debug_assertions),
+                "{name}"
+            );
+            assert_eq!(is_smoke_command(name), cfg!(debug_assertions), "{name}");
+        }
     }
 
     #[test]

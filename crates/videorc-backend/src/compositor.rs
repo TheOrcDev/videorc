@@ -31,8 +31,8 @@ use crate::color::{
 };
 #[cfg(target_os = "linux")]
 use crate::linux_gl_compositor::{
-    GpuCameraLook, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason, GpuLayer,
-    GpuLayerMask, GpuTextureSource, LinuxGlCompositor,
+    GpuCameraLook, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
+    GpuLayer, GpuLayerMask, GpuTextureSource, LinuxGlCompositor,
 };
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
@@ -486,6 +486,14 @@ pub struct CompositorRuntime {
     /// so every render path (Metal, CPU, preview, stream, recording) sees
     /// identical geometry by construction.
     scene_transition: Option<SceneTransition>,
+    /// Plan 269 S1: Focus zoom's request and animation, shared with the
+    /// render loop (which advances it once per tick at the same choke point
+    /// as `scene_transition`) and the `compositor.focusZoom.*` RPCs.
+    pub(crate) focus_zoom: Arc<crate::focus_zoom::FocusZoomControl>,
+    /// Plan 269 S4: the vertical leg's own scene motion, installed with its
+    /// scene like `scene_transition`, so a dual-orientation stream glides on
+    /// both legs.
+    simulcast_transition: Option<SceneTransition>,
     /// The Scene editor's live drag (plan 058): the dragged source's ghost
     /// rect plus selection chrome. Applied at the same snapshot choke point as
     /// `scene_transition`, on the native-preview run only, and dropped by TTL,
@@ -496,6 +504,9 @@ pub struct CompositorRuntime {
     /// release exactly the draft it observed and never a newer gesture's.
     editor_draft_generation: u64,
     image_sources: CompositorImageCache,
+    /// Plan 268: the video takeover's latest frame, which stands in for the
+    /// takeover's still while it plays.
+    takeover_frames: Arc<crate::video_takeover_player::TakeoverFrames>,
     frame_store: CompositorFrameStore,
     stream_frame_store: Option<CompositorFrameStore>,
     /// Plan 205 S6: the Preview's own picture, the program leg ("twin"):
@@ -1605,6 +1616,10 @@ struct CompositorRenderCache {
     snapshot: Option<CompositorSceneSnapshot>,
     simulcast_snapshot: Option<CompositorSceneSnapshot>,
     transition: Option<SceneTransition>,
+    /// Plan 269 S1: the runtime's Focus zoom control (one `Arc` clone).
+    focus_zoom: Arc<crate::focus_zoom::FocusZoomControl>,
+    /// Plan 269 S4: the vertical leg's scene motion.
+    simulcast_transition: Option<SceneTransition>,
     /// The editor draft as of the last refresh; `None` while a recording or a
     /// stream leases the run. The tick re-checks TTL and release revision
     /// before use.
@@ -1622,6 +1637,10 @@ struct CompositorRenderCache {
     /// `preview.frameReady` goes out for the tick.
     benchmark: bool,
     active_image_source: Option<CompositorImageSource>,
+    /// Plan 268: the takeover's still while a video takeover plays, kept so
+    /// each tick can lay the newest frame over it.
+    active_still_source: Option<CompositorImageSource>,
+    takeover_frames: Arc<crate::video_takeover_player::TakeoverFrames>,
     background_image_source: Option<CompositorImageSource>,
     /// The banner set and the session shape it is planned against (plan 186
     /// S3): one `Arc` clone per tick, read by both legs.
@@ -1668,7 +1687,22 @@ impl CompositorRenderCache {
             compositor.reap_faded_banners(now);
             compositor.sync_live_background(now);
             *self = Self::from_runtime(&compositor);
+        } else {
+            // Plan 268: a playing video takeover moves on even when the
+            // runtime lock is contended; its slot has its own short mutex.
+            self.refresh_takeover_frame();
         }
+    }
+
+    /// The takeover layer's newest frame (or its still), from the slot alone.
+    fn refresh_takeover_frame(&mut self) {
+        self.active_image_source = takeover_frame_or_still(
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.active_screen.as_ref()),
+            self.active_still_source.as_ref(),
+            &self.takeover_frames,
+        );
     }
 
     fn from_runtime(compositor: &CompositorRuntime) -> Self {
@@ -1679,10 +1713,15 @@ impl CompositorRenderCache {
             .benchmark_scene
             .as_ref()
             .or(compositor.scene.as_ref());
-        let active_image_source = snapshot
+        let active_still_source = snapshot
             .and_then(|snapshot| snapshot.active_screen.as_ref())
             .and_then(|screen| compositor.image_sources.get(&screen.id))
             .cloned();
+        let active_image_source = takeover_frame_or_still(
+            snapshot.and_then(|snapshot| snapshot.active_screen.as_ref()),
+            active_still_source.as_ref(),
+            &compositor.takeover_frames,
+        );
         let background_image_source = snapshot
             .and_then(|snapshot| snapshot.scene.as_ref())
             .and_then(|scene| scene.background.as_ref())
@@ -1702,6 +1741,11 @@ impl CompositorRenderCache {
             snapshot: snapshot.cloned(),
             simulcast_snapshot: compositor.simulcast_scene.clone(),
             transition: compositor.scene_transition.clone().filter(|_| !benchmark),
+            focus_zoom: compositor.focus_zoom.clone(),
+            simulcast_transition: compositor
+                .simulcast_transition
+                .clone()
+                .filter(|_| !benchmark),
             editor_draft: compositor.editor_draft.clone().filter(|_| {
                 !benchmark
                     && compositor
@@ -1717,6 +1761,8 @@ impl CompositorRenderCache {
             capture_leased: compositor.buffer_only_run || compositor.capture_lease.is_some(),
             benchmark,
             active_image_source,
+            active_still_source,
+            takeover_frames: compositor.takeover_frames.clone(),
             background_image_source,
             banners: Arc::clone(&compositor.banners),
             banner_session_shape: compositor.banner_session_shape,
@@ -2353,6 +2399,11 @@ struct SceneTransition {
     from: Scene,
     started_at: Instant,
     duration: Duration,
+    /// Plan 269 (Neon review): each target source's predecessor in `from`
+    /// ([`scene_motion_predecessors`]), worked out once at install so a
+    /// glide allocates nothing per frame. `None` (or a target that no longer
+    /// lines up) works it out per frame, as before.
+    matches: Option<Vec<Option<usize>>>,
 }
 
 /// Soft start, soft landing, no overshoot — the design language's
@@ -2433,23 +2484,67 @@ fn scene_with_transition(scene: Scene, transition: &SceneTransition, now: Instan
         return scene;
     }
     let mut scene = scene;
-    for source in scene.sources.iter_mut() {
+    let computed;
+    let predecessors: &[Option<usize>] = match transition.matches.as_deref() {
+        Some(matches) if matches.len() == scene.sources.len() => matches,
+        _ => {
+            computed = scene_motion_predecessors(&transition.from, &scene);
+            &computed
+        }
+    };
+    for (source, from) in scene.sources.iter_mut().zip(predecessors.iter().copied()) {
         if !source.visible {
             continue;
         }
-        let from = transition
-            .from
-            .sources
-            .iter()
-            .find(|previous| {
-                previous.visible
-                    && scene_motion_family(&previous.kind) == scene_motion_family(&source.kind)
-            })
+        let from = from
+            .and_then(|index| transition.from.sources.get(index))
             .map(|previous| previous.transform.clone())
             .unwrap_or_else(|| synthetic_enter_from(&source.transform));
         source.transform = lerp_scene_transform(&from, &source.transform, progress);
     }
     scene
+}
+
+/// Plan 269 S4: each visible target source's predecessor in `from`, by
+/// index. The same source (its id) first, then the first unused one of its
+/// motion family; a predecessor is never handed to two targets, so two
+/// cameras each glide from their own old place.
+fn scene_motion_predecessors(from: &Scene, to: &Scene) -> Vec<Option<usize>> {
+    let mut used = vec![false; from.sources.len()];
+    let mut matched: Vec<Option<usize>> = vec![None; to.sources.len()];
+    for (target, slot) in to.sources.iter().zip(matched.iter_mut()) {
+        if !target.visible {
+            continue;
+        }
+        if let Some(index) = from
+            .sources
+            .iter()
+            .position(|previous| previous.visible && previous.id == target.id)
+            .filter(|index| !used[*index])
+        {
+            used[index] = true;
+            *slot = Some(index);
+        }
+    }
+    for (target, slot) in to.sources.iter().zip(matched.iter_mut()) {
+        if !target.visible || slot.is_some() {
+            continue;
+        }
+        if let Some(index) = from
+            .sources
+            .iter()
+            .enumerate()
+            .position(|(index, previous)| {
+                !used[index]
+                    && previous.visible
+                    && scene_motion_family(&previous.kind) == scene_motion_family(&target.kind)
+            })
+        {
+            used[index] = true;
+            *slot = Some(index);
+        }
+    }
+    matched
 }
 
 /// Decide what transition a scene commit installs. A commit that asks for
@@ -2474,14 +2569,53 @@ fn next_scene_transition(
             from,
             started_at: now,
             duration: Duration::from_millis(u64::from(duration_ms.min(1_000))),
+            matches: None,
         }),
         (None, Some(from)) => active_remaining.map(|remaining| SceneTransition {
             from,
             started_at: now,
             duration: remaining,
+            matches: None,
         }),
         _ => None,
     }
+}
+
+/// The transition a leg installs with its next scene: from the current
+/// scene's EFFECTIVE transforms (mid-glide included), by
+/// [`next_scene_transition`]'s rules. One function for the program and
+/// (plan 269 S4) the vertical leg, so both legs move alike.
+fn transition_for_install(
+    current: Option<&CompositorSceneSnapshot>,
+    active: Option<&SceneTransition>,
+    transition_ms: Option<u32>,
+    target: Option<&Scene>,
+    now: Instant,
+) -> Option<SceneTransition> {
+    let active_remaining = active.and_then(|active| {
+        let remaining = active
+            .duration
+            .saturating_sub(now.saturating_duration_since(active.started_at));
+        (!remaining.is_zero()).then_some(remaining)
+    });
+    let previous_effective = current.and_then(|previous| {
+        previous.scene.clone().map(|previous_scene| match active {
+            Some(active) => scene_with_transition(previous_scene, active, now),
+            None => previous_scene,
+        })
+    });
+    next_scene_transition(
+        transition_ms,
+        previous_effective,
+        target.is_some(),
+        active_remaining,
+        now,
+    )
+    .map(|mut transition| {
+        transition.matches =
+            target.map(|target| scene_motion_predecessors(&transition.from, target));
+        transition
+    })
 }
 
 fn snapshot_with_transition(
@@ -2497,6 +2631,112 @@ fn snapshot_with_transition(
         snapshot.scene = Some(scene_with_transition(scene, transition, now));
     }
     Some(snapshot)
+}
+
+/// Plan 269 S1: advance Focus zoom one tick and crop both legs' base capture
+/// source with it. A benchmark scene is never zoomed. When the backend ends
+/// the zoom itself (Hide screen, a scene without a screen) the app hears it.
+fn apply_focus_zoom_for_tick(
+    state: &AppState,
+    control: &crate::focus_zoom::FocusZoomControl,
+    benchmark: bool,
+    last_screen_frame_size: Option<(u32, u32)>,
+    snapshot: Option<CompositorSceneSnapshot>,
+    simulcast: Option<CompositorSceneSnapshot>,
+) -> (
+    Option<CompositorSceneSnapshot>,
+    Option<CompositorSceneSnapshot>,
+) {
+    let hidden = state.screen_privacy.view().hidden;
+    let world = |scene| crate::focus_zoom::FocusZoomWorld {
+        scene,
+        hidden,
+        benchmark,
+        platform_supported: crate::focus_zoom_pointer::PLATFORM_SUPPORTED,
+    };
+    if benchmark {
+        // A performance check composes its own scene: a zoom that was on
+        // ends now, and the app hears it (Neon review, #3254).
+        if control.request().on
+            && let Some(status) = control.settle(world(None))
+        {
+            state.emit_event(crate::focus_zoom::CHANGED_EVENT, status);
+        }
+        return (snapshot, simulcast);
+    }
+    // Plan 269 (Neon review): a window capture fits the window into its
+    // buffer, so the pointer is placed by the last frame's size.
+    let frame_size = last_screen_frame_size;
+    let legs = focus_zoom_legs(
+        control,
+        hidden,
+        snapshot,
+        simulcast,
+        Instant::now(),
+        |selection| crate::focus_zoom_pointer::read_pointer(selection, frame_size),
+    );
+    if legs.turned_off {
+        let scene = legs
+            .primary
+            .as_ref()
+            .and_then(|snapshot| snapshot.scene.as_ref());
+        if let Some(status) = control.settle(world(scene)) {
+            state.emit_event(crate::focus_zoom::CHANGED_EVENT, status);
+        }
+    }
+    (legs.primary, legs.simulcast)
+}
+
+struct FocusZoomLegs {
+    primary: Option<CompositorSceneSnapshot>,
+    simulcast: Option<CompositorSceneSnapshot>,
+    turned_off: bool,
+}
+
+/// The pure half of [`apply_focus_zoom_for_tick`]: one tick of the control,
+/// applied to the primary and the vertical leg alike (the same point of the
+/// screen, each against its own framing).
+fn focus_zoom_legs(
+    control: &crate::focus_zoom::FocusZoomControl,
+    hidden: bool,
+    snapshot: Option<CompositorSceneSnapshot>,
+    simulcast: Option<CompositorSceneSnapshot>,
+    now: Instant,
+    read_pointer: impl FnOnce(
+        &crate::protocol::SourceSelection,
+    ) -> Option<crate::focus_zoom::SourcePoint>,
+) -> FocusZoomLegs {
+    let result = control.tick(
+        crate::focus_zoom::FocusZoomTick {
+            scene: snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.scene.as_ref()),
+            selection: snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.selected_sources.as_ref()),
+            hidden,
+            now,
+        },
+        read_pointer,
+    );
+    let Some(frame) = result.frame else {
+        return FocusZoomLegs {
+            primary: snapshot,
+            simulcast,
+            turned_off: result.turned_off,
+        };
+    };
+    let zoom = |mut snapshot: CompositorSceneSnapshot| {
+        if let Some(scene) = snapshot.scene.as_mut() {
+            crate::focus_zoom::apply_to_scene(scene, frame);
+        }
+        snapshot
+    };
+    FocusZoomLegs {
+        primary: snapshot.map(zoom),
+        simulcast: simulcast.map(zoom),
+        turned_off: result.turned_off,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2785,6 +3025,193 @@ pub async fn set_editor_draft(
 /// `scene.editor.draft.clear`: drops the draft immediately.
 pub async fn clear_editor_draft(state: &AppState) -> SceneEditorDraftAck {
     state.compositor.lock().await.clear_editor_draft()
+}
+
+/// Plan 269 S1: the request a `compositor.focusZoom.set` makes of `current`.
+/// `toggle` flips it, `on` sets it, neither keeps it; a press that would
+/// zoom where nothing can be zoomed stays off.
+pub(crate) fn next_focus_zoom_request(
+    current: crate::focus_zoom::FocusZoomRequest,
+    params: &crate::protocol::FocusZoomParams,
+    available: bool,
+) -> crate::focus_zoom::FocusZoomRequest {
+    let on = if params.toggle {
+        !current.on
+    } else {
+        params.on.unwrap_or(current.on)
+    };
+    crate::focus_zoom::FocusZoomRequest {
+        on: on && available,
+        level: params.level.unwrap_or(current.level),
+        follow: params.follow.unwrap_or(current.follow),
+        instant: params.instant.unwrap_or(current.instant),
+    }
+}
+
+impl CompositorRuntime {
+    /// What decides whether a zoom can run now: the program scene, Hide
+    /// screen and a performance check's own scene.
+    fn focus_zoom_world(&self, hidden: bool) -> crate::focus_zoom::FocusZoomWorld<'_> {
+        crate::focus_zoom::FocusZoomWorld {
+            scene: self.composed_program_scene(),
+            hidden,
+            benchmark: self.benchmark_scene.is_some(),
+            platform_supported: crate::focus_zoom_pointer::PLATFORM_SUPPORTED,
+        }
+    }
+
+    fn focus_zoom_status(&self, hidden: bool) -> crate::protocol::FocusZoomStatus {
+        self.focus_zoom.status(self.focus_zoom_world(hidden))
+    }
+
+    /// Bring Focus zoom in line with the scene and Hide screen now; the
+    /// status to tell clients when it changed.
+    fn settle_focus_zoom(&self, hidden: bool) -> Option<crate::protocol::FocusZoomStatus> {
+        self.focus_zoom.settle(self.focus_zoom_world(hidden))
+    }
+}
+
+/// Plan 269 (Neon review): after Hide screen, Show, or anything else that
+/// changes whether a zoom can run, settle it at once and tell the app. A
+/// hide must not leave a zoom armed to come back on Show.
+pub async fn settle_focus_zoom(state: &AppState) {
+    let hidden = state.screen_privacy.view().hidden;
+    let status = state.compositor.lock().await.settle_focus_zoom(hidden);
+    if let Some(status) = status {
+        state.emit_event(crate::focus_zoom::CHANGED_EVENT, status);
+    }
+}
+
+/// `compositor.focusZoom.set`: store the request and tell every client.
+pub async fn set_focus_zoom(
+    state: &AppState,
+    params: crate::protocol::FocusZoomParams,
+) -> crate::protocol::FocusZoomStatus {
+    let hidden = state.screen_privacy.view().hidden;
+    let status = {
+        let compositor = state.compositor.lock().await;
+        let available = compositor.focus_zoom_status(hidden).available;
+        let next = next_focus_zoom_request(compositor.focus_zoom.request(), &params, available);
+        compositor.focus_zoom.set(next);
+        let status = compositor.focus_zoom_status(hidden);
+        compositor.focus_zoom.reported(&status);
+        status
+    };
+    state.emit_event(crate::focus_zoom::CHANGED_EVENT, &status);
+    status
+}
+
+/// `compositor.focusZoom.get`. The answer is what the client now knows, so
+/// a later change is told (`focusZoom.changed`).
+pub async fn focus_zoom_status(state: &AppState) -> crate::protocol::FocusZoomStatus {
+    let hidden = state.screen_privacy.view().hidden;
+    let compositor = state.compositor.lock().await;
+    let status = compositor.focus_zoom_status(hidden);
+    compositor.focus_zoom.reported(&status);
+    status
+}
+
+/// `test.focusZoom.pointer`: pin the pointer (both coordinates), or give the
+/// real one back (neither).
+pub async fn set_focus_zoom_pointer_override(
+    state: &AppState,
+    params: crate::protocol::FocusZoomPointerParams,
+) -> crate::protocol::FocusZoomStatus {
+    let pointer = match (params.x, params.y) {
+        (Some(x), Some(y)) => Some(crate::focus_zoom::SourcePoint {
+            x: x.clamp(0.0, 1.0),
+            y: y.clamp(0.0, 1.0),
+        }),
+        _ => None,
+    };
+    let hidden = state.screen_privacy.view().hidden;
+    let compositor = state.compositor.lock().await;
+    compositor.focus_zoom.set_pointer_override(pointer);
+    compositor.focus_zoom_status(hidden)
+}
+
+#[cfg(test)]
+mod focus_zoom_rpc_tests {
+    use super::*;
+    use crate::focus_zoom::FocusZoomRequest;
+    use crate::protocol::{FocusZoomFollow, FocusZoomParams};
+
+    #[test]
+    fn the_key_toggles_and_keeps_the_level() {
+        let off = FocusZoomRequest {
+            level: 3.0,
+            ..FocusZoomRequest::default()
+        };
+        let toggle = FocusZoomParams {
+            toggle: true,
+            ..FocusZoomParams::default()
+        };
+        let on = next_focus_zoom_request(off, &toggle, true);
+        assert!(on.on);
+        assert_eq!(on.level, 3.0);
+        assert!(!next_focus_zoom_request(on, &toggle, true).on);
+    }
+
+    #[test]
+    fn nothing_to_zoom_keeps_it_off_but_saves_the_settings() {
+        let next = next_focus_zoom_request(
+            FocusZoomRequest::default(),
+            &FocusZoomParams {
+                on: Some(true),
+                level: Some(1.5),
+                follow: Some(FocusZoomFollow::Tight),
+                ..FocusZoomParams::default()
+            },
+            false,
+        );
+        assert!(!next.on);
+        assert_eq!(next.level, 1.5);
+        assert_eq!(next.follow, FocusZoomFollow::Tight);
+        // Turning off always works.
+        let on = FocusZoomRequest {
+            on: true,
+            ..FocusZoomRequest::default()
+        };
+        let toggled = next_focus_zoom_request(
+            on,
+            &FocusZoomParams {
+                toggle: true,
+                ..FocusZoomParams::default()
+            },
+            false,
+        );
+        assert!(!toggled.on);
+    }
+
+    #[test]
+    fn a_settings_change_keeps_the_zoom_as_it_is() {
+        let on = FocusZoomRequest {
+            on: true,
+            ..FocusZoomRequest::default()
+        };
+        let next = next_focus_zoom_request(
+            on,
+            &FocusZoomParams {
+                level: Some(3.0),
+                ..FocusZoomParams::default()
+            },
+            true,
+        );
+        assert!(next.on);
+        assert_eq!(next.level, 3.0);
+    }
+
+    #[test]
+    fn params_refuse_unknown_fields() {
+        assert!(
+            serde_json::from_value::<FocusZoomParams>(serde_json::json!({ "zoom": 2 })).is_err()
+        );
+        let parsed: FocusZoomParams =
+            serde_json::from_value(serde_json::json!({ "toggle": true, "follow": "tight" }))
+                .expect("parses");
+        assert!(parsed.toggle);
+        assert_eq!(parsed.follow, Some(FocusZoomFollow::Tight));
+    }
 }
 
 /// The live draft generation for `source_id`, captured by the transform
@@ -3810,12 +4237,15 @@ pub fn initial_compositor_state() -> CompositorRuntime {
         scene_request_token: 0,
         pending_scene_request: None,
         scene_transition: None,
+        focus_zoom: Arc::default(),
+        simulcast_transition: None,
         editor_draft: None,
         editor_draft_generation: 0,
         image_sources: CompositorImageCache::new(
             COMPOSITOR_IMAGE_CACHE_BUDGET_BYTES,
             COMPOSITOR_IMAGE_CACHE_ENTRY_BUDGET,
         ),
+        takeover_frames: Arc::default(),
         frame_store: Arc::new(StdMutex::new(FrameStore::new(2))),
         stream_frame_store: None,
         program_frame_store: Arc::new(StdMutex::new(FrameStore::new(2))),
@@ -4302,6 +4732,8 @@ async fn stop_compositor_if_run_id_with_lifecycle(
         compositor.status = status.clone();
         status
     };
+    // Plan 269 (Neon review): a check's scene left with the run.
+    settle_focus_zoom(state).await;
     crate::capture_recovery::note_compositor_lifecycle_changed(state, None).await;
     state.emit_event("compositor.status", status.clone());
     crate::comment_highlight::invalidate_comment_highlight_for_compositor_non_live(
@@ -4466,6 +4898,17 @@ enum CompositorLeaseRelease {
 /// the run is stopped exactly like a retired preview run. A missing or
 /// foreign lease is a no-op.
 pub async fn release_compositor_capture_lease(
+    state: &AppState,
+    session_id: &str,
+) -> Option<CompositorStatus> {
+    let released = release_compositor_capture_lease_inner(state, session_id).await;
+    // Plan 269 (Neon review): a benchmark lease takes its scene with it, so
+    // Focus zoom can run again; settle on every exit, outside the lock.
+    settle_focus_zoom(state).await;
+    released
+}
+
+async fn release_compositor_capture_lease_inner(
     state: &AppState,
     session_id: &str,
 ) -> Option<CompositorStatus> {
@@ -4664,6 +5107,10 @@ pub async fn commit_benchmark_scene(
         active_screen: None,
         synthetic_hard_content: true,
     });
+    drop(compositor);
+    // Plan 269 (Neon review): a performance check turns Focus zoom off and
+    // says it can't run, at once.
+    settle_focus_zoom(state).await;
     true
 }
 
@@ -5956,23 +6403,11 @@ async fn update_compositor_scene_with_selection_and_prepare_hook(
         // the new scene glides from wherever things currently are (including
         // mid-flight re-anchoring when commits interrupt a running glide).
         let now = Instant::now();
-        let active_remaining = compositor.scene_transition.as_ref().and_then(|active| {
-            let remaining = active.duration.saturating_sub(now - active.started_at);
-            (!remaining.is_zero()).then_some(remaining)
-        });
-        let previous_effective = compositor.scene.as_ref().and_then(|previous| {
-            previous.scene.clone().map(|previous_scene| {
-                match compositor.scene_transition.as_ref() {
-                    Some(active) => scene_with_transition(previous_scene, active, now),
-                    None => previous_scene,
-                }
-            })
-        });
-        compositor.scene_transition = next_scene_transition(
+        compositor.scene_transition = transition_for_install(
+            compositor.scene.as_ref(),
+            compositor.scene_transition.as_ref(),
             transition_ms,
-            previous_effective,
-            snapshot.scene.is_some(),
-            active_remaining,
+            snapshot.scene.as_ref(),
             now,
         );
         compositor
@@ -6015,8 +6450,15 @@ async fn update_compositor_scene_with_selection_and_prepare_hook(
         compositor.pending_scene_request = None;
         // A draft released at this revision ends the moment the scene installs.
         compositor.reap_editor_draft(now);
-        compositor.status.clone()
+        // Plan 269 (Neon review): a scene without a screen ends a zoom now,
+        // and a scene edit that changes whether one can run is told.
+        let zoom = compositor.settle_focus_zoom(state.screen_privacy.view().hidden);
+        (compositor.status.clone(), zoom)
     };
+    let (status, zoom) = status;
+    if let Some(zoom) = zoom {
+        state.emit_event(crate::focus_zoom::CHANGED_EVENT, zoom);
+    }
     state.emit_event("compositor.status", status.clone());
     status
 }
@@ -6400,6 +6842,9 @@ impl CompositorRuntime {
         let mut edit = self.source_edit_snapshot()?;
         edit.primary =
             snapshot_with_transition(Some(edit.primary), self.scene_transition.as_ref(), now)?;
+        // Plan 269 S4 (Neon review): the D3D11 vertical leg glides too.
+        edit.auxiliary =
+            snapshot_with_transition(edit.auxiliary, self.simulcast_transition.as_ref(), now);
         Some(edit)
     }
 
@@ -6565,9 +7010,7 @@ pub async fn update_compositor_simulcast_scene(
         scene,
         layout,
         active_screen,
-        // Scene motion is a primary-leg feature; the vertical leg switches
-        // instantly (no transition state exists for it).
-        transition_ms: _,
+        transition_ms,
     } = params;
     let mut compositor = state.compositor.lock().await;
     if compositor
@@ -6589,6 +7032,14 @@ pub async fn update_compositor_simulcast_scene(
         active_screen,
     };
     compositor.carry_source_edit_proof(state, &snapshot, true);
+    // Plan 269 S4: the vertical leg glides like the program.
+    compositor.simulcast_transition = transition_for_install(
+        compositor.simulcast_scene.as_ref(),
+        compositor.simulcast_transition.as_ref(),
+        transition_ms,
+        snapshot.scene.as_ref(),
+        Instant::now(),
+    );
     compositor.simulcast_scene = Some(snapshot);
 }
 
@@ -6596,6 +7047,7 @@ pub async fn update_compositor_simulcast_scene(
 pub async fn clear_compositor_simulcast_scene(state: &AppState) {
     let mut compositor = state.compositor.lock().await;
     compositor.simulcast_scene = None;
+    compositor.simulcast_transition = None;
 }
 
 /// The layout the simulcast leg currently composes (test evidence that a
@@ -6657,6 +7109,11 @@ impl CompositorRuntime {
         self.scene
             .as_ref()
             .and_then(|snapshot| snapshot.active_screen.clone())
+    }
+
+    /// Plan 268: the slot the video takeover player publishes into.
+    pub(crate) fn takeover_frames(&self) -> Arc<crate::video_takeover_player::TakeoverFrames> {
+        self.takeover_frames.clone()
     }
 
     fn cache_prepared_image(
@@ -6911,6 +7368,8 @@ async fn stop_current_compositor(state: &AppState) -> bool {
         compositor.stream_frame_store = None;
         compositor.source_iso_frame_stores = None;
     }
+    // Plan 269 (Neon review): a check's scene left with the run.
+    settle_focus_zoom(state).await;
     crate::capture_recovery::note_compositor_lifecycle_changed(state, None).await;
     true
 }
@@ -10260,6 +10719,21 @@ fn synthetic_hard_content_bgra(
     }
 }
 
+/// Issue #3117: the benchmark scene's noise as the performance check's D3D11
+/// rung uploads it, so the GPU path's rung encodes the same pixels as the CPU
+/// rung's (plan 212 S3). Returns the BGRA bytes and their width and height.
+#[cfg(target_os = "windows")]
+pub(crate) fn benchmark_noise_bgra(
+    sequence: u64,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> (Vec<u8>, u32, u32) {
+    let frame = synthetic_hard_content_bgra(sequence, canvas_width, canvas_height);
+    let width = u32::try_from(frame.width).unwrap_or(u32::MAX);
+    let height = u32::try_from(frame.height).unwrap_or(u32::MAX);
+    (frame.bytes, width, height)
+}
+
 /// The test-pattern source's pixels for one frame. `hard_content` is the
 /// scene's own flag (plan 212 S3: a performance check's benchmark scene, so
 /// the noise belongs to the benchmark and never to a user's test pattern);
@@ -10486,6 +10960,201 @@ mod scene_motion_tests {
         assert_eq!(requested.duration, Duration::from_millis(1_000));
     }
 
+    fn with_id(mut source: SceneSource, id: &str) -> SceneSource {
+        source.id = id.to_string();
+        source
+    }
+
+    #[test]
+    fn two_cameras_that_swap_places_each_glide_from_their_own() {
+        let left = transform(0.0, 0.0, 0.5, 1.0);
+        let right = transform(0.5, 0.0, 0.5, 1.0);
+        let from = scene_with(vec![
+            with_id(source(SceneSourceKind::Camera, left.clone()), "camera:a"),
+            with_id(source(SceneSourceKind::Camera, right.clone()), "camera:b"),
+        ]);
+        // The target lists b first: matching by kind alone would glide b
+        // from a's old place.
+        let to = scene_with(vec![
+            with_id(source(SceneSourceKind::Camera, left.clone()), "camera:b"),
+            with_id(source(SceneSourceKind::Camera, right.clone()), "camera:a"),
+        ]);
+        assert_eq!(
+            scene_motion_predecessors(&from, &to),
+            vec![Some(1), Some(0)]
+        );
+        let transition = SceneTransition {
+            matches: None,
+            from,
+            started_at: Instant::now() - Duration::from_millis(160),
+            duration: Duration::from_millis(320),
+        };
+        let mid = scene_with_transition(to, &transition, Instant::now());
+        // Both are mid-way, crossing: b moves left, a moves right.
+        assert!(mid.sources[0].transform.x > 0.0 && mid.sources[0].transform.x < 0.5);
+        assert!(mid.sources[1].transform.x > 0.0 && mid.sources[1].transform.x < 0.5);
+    }
+
+    #[test]
+    fn a_predecessor_is_never_used_twice() {
+        let from = scene_with(vec![with_id(
+            source(SceneSourceKind::Screen, transform(0.0, 0.0, 1.0, 1.0)),
+            "screen",
+        )]);
+        let to = scene_with(vec![
+            with_id(
+                source(SceneSourceKind::Screen, transform(0.0, 0.0, 0.5, 1.0)),
+                "s1",
+            ),
+            with_id(
+                source(SceneSourceKind::Window, transform(0.5, 0.0, 0.5, 1.0)),
+                "w1",
+            ),
+        ]);
+        // The first of the family takes it; the second grows in.
+        assert_eq!(scene_motion_predecessors(&from, &to), vec![Some(0), None]);
+    }
+
+    #[test]
+    fn the_vertical_leg_installs_its_own_glide() {
+        let now = Instant::now();
+        let previous = CompositorSceneSnapshot {
+            selected_sources: None,
+            revision: 1,
+            scene: Some(scene_with(vec![source(
+                SceneSourceKind::Camera,
+                transform(0.0, 0.0, 1.0, 0.5),
+            )])),
+            layout: crate::protocol::default_layout_settings(),
+            active_screen: None,
+            synthetic_hard_content: false,
+        };
+        let glide = transition_for_install(
+            Some(&previous),
+            None,
+            Some(320),
+            previous.scene.as_ref(),
+            now,
+        )
+        .expect("a vertical commit with motion glides");
+        assert_eq!(glide.duration, Duration::from_millis(320));
+        assert_eq!(Some(&glide.from), previous.scene.as_ref());
+        // Without motion and without a running glide it cuts, as before.
+        assert!(
+            transition_for_install(Some(&previous), None, None, previous.scene.as_ref(), now)
+                .is_none()
+        );
+        // Mid-glide, a background re-commit carries the rest forward.
+        let carried = transition_for_install(
+            Some(&previous),
+            Some(&glide),
+            None,
+            previous.scene.as_ref(),
+            now + Duration::from_millis(100),
+        )
+        .expect("carried");
+        assert_eq!(carried.duration, Duration::from_millis(220));
+    }
+
+    fn leg(scene: Scene, revision: u64) -> CompositorSceneSnapshot {
+        CompositorSceneSnapshot {
+            selected_sources: None,
+            revision,
+            scene: Some(scene),
+            layout: crate::protocol::default_layout_settings(),
+            active_screen: None,
+            synthetic_hard_content: false,
+        }
+    }
+
+    #[test]
+    fn an_install_works_out_the_matches_once() {
+        let now = Instant::now();
+        let previous = leg(
+            scene_with(vec![
+                with_id(
+                    source(SceneSourceKind::Camera, transform(0.0, 0.0, 0.5, 1.0)),
+                    "a",
+                ),
+                with_id(
+                    source(SceneSourceKind::Camera, transform(0.5, 0.0, 0.5, 1.0)),
+                    "b",
+                ),
+            ]),
+            1,
+        );
+        let target = scene_with(vec![
+            with_id(
+                source(SceneSourceKind::Camera, transform(0.0, 0.0, 0.5, 1.0)),
+                "b",
+            ),
+            with_id(
+                source(SceneSourceKind::Camera, transform(0.5, 0.0, 0.5, 1.0)),
+                "a",
+            ),
+        ]);
+        let glide = transition_for_install(Some(&previous), None, Some(320), Some(&target), now)
+            .expect("glides");
+        assert_eq!(glide.matches, Some(vec![Some(1), Some(0)]));
+        // The stored matches draw what working them out per frame draws.
+        let later = now + Duration::from_millis(160);
+        let unstored = SceneTransition {
+            matches: None,
+            ..glide.clone()
+        };
+        assert_eq!(
+            scene_with_transition(target.clone(), &glide, later),
+            scene_with_transition(target.clone(), &unstored, later)
+        );
+        // A target that no longer lines up falls back to working them out.
+        let wider = SceneTransition {
+            matches: Some(vec![Some(7)]),
+            ..glide
+        };
+        assert_eq!(
+            scene_with_transition(target.clone(), &wider, later),
+            scene_with_transition(target, &unstored, later)
+        );
+    }
+
+    /// Plan 269 S4 (Neon review): the Windows D3D11 session reads
+    /// `source_render_edit`; its vertical leg glides like the program.
+    #[test]
+    fn the_d3d11_edit_glides_the_vertical_leg_too() {
+        let now = Instant::now();
+        let from = scene_with(vec![source(
+            SceneSourceKind::Camera,
+            transform(0.0, 0.0, 1.0, 0.5),
+        )]);
+        let to = scene_with(vec![source(
+            SceneSourceKind::Camera,
+            transform(0.0, 0.5, 1.0, 0.5),
+        )]);
+        let mut runtime = initial_compositor_state();
+        runtime.scene = Some(leg(to.clone(), 2));
+        runtime.simulcast_scene = Some(leg(to.clone(), 2));
+        runtime.simulcast_transition = Some(SceneTransition {
+            from,
+            started_at: now - Duration::from_millis(160),
+            duration: Duration::from_millis(320),
+            matches: None,
+        });
+        let edit = runtime.source_render_edit(now).expect("an edit");
+        let vertical = &edit
+            .auxiliary
+            .expect("vertical leg")
+            .scene
+            .expect("scene")
+            .sources[0];
+        assert!(
+            vertical.transform.y > 0.0 && vertical.transform.y < 0.5,
+            "mid-glide: {}",
+            vertical.transform.y
+        );
+        // The program had no glide of its own: it draws its scene as is.
+        assert_eq!(edit.primary.scene.as_ref(), Some(&to));
+    }
+
     #[test]
     fn easing_is_soft_bounded_and_monotonic() {
         assert_eq!(ease_in_out_cubic(0.0), 0.0);
@@ -10510,6 +11179,7 @@ mod scene_motion_tests {
         let from_camera = transform(0.7, 0.0, 0.3, 1.0);
         let to_camera = transform(0.75, 0.05, 0.2, 0.2);
         let transition = SceneTransition {
+            matches: None,
             from: scene_with(vec![source(SceneSourceKind::Camera, from_camera.clone())]),
             started_at: Instant::now() - Duration::from_millis(160),
             duration: Duration::from_millis(320),
@@ -10533,6 +11203,7 @@ mod scene_motion_tests {
             transform(0.1, 0.1, 0.2, 0.2),
         )]);
         let transition = SceneTransition {
+            matches: None,
             from: scene_with(vec![source(
                 SceneSourceKind::Camera,
                 transform(0.0, 0.0, 1.0, 1.0),
@@ -10551,6 +11222,7 @@ mod scene_motion_tests {
     fn base_family_glides_across_capture_kinds_and_entrants_grow_in() {
         // Screen in the old scene, Window in the new: same slot, must glide.
         let transition = SceneTransition {
+            matches: None,
             from: scene_with(vec![source(
                 SceneSourceKind::Screen,
                 transform(0.0, 0.0, 0.7, 1.0),
@@ -10580,6 +11252,7 @@ mod scene_motion_tests {
     #[test]
     fn zero_or_absent_duration_never_installs_motion() {
         let transition = SceneTransition {
+            matches: None,
             from: scene_with(vec![source(
                 SceneSourceKind::Camera,
                 transform(0.0, 0.0, 1.0, 1.0),
@@ -10786,9 +11459,13 @@ fn publish_compositor_frame(
         .unwrap_or_default();
     // The simulcast leg composes its own scene; without a simulcast-bound aux
     // it is inert and the tick behaves byte-identically to before.
-    let simulcast_snapshot = stream_output
-        .filter(|output| output.composes_simulcast_scene)
-        .and_then(|_| render_cache.simulcast_snapshot.clone());
+    let simulcast_snapshot = snapshot_with_transition(
+        stream_output
+            .filter(|output| output.composes_simulcast_scene)
+            .and_then(|_| render_cache.simulcast_snapshot.clone()),
+        render_cache.simulcast_transition.as_ref(),
+        Instant::now(),
+    );
     let active_image_source = render_cache.active_image_source.clone();
     let background_image_source = render_cache.background_image_source.clone();
     // Plan 157: the ISO legs render ONE source each, full-frame, derived from
@@ -10801,6 +11478,20 @@ fn publish_compositor_frame(
     let iso_camera_snapshot = source_iso_frame_stores
         .as_ref()
         .and_then(|_| source_iso_snapshot(snapshot.as_ref(), SourceIsoRole::Camera));
+    // Plan 269 S1: Focus zoom crops the base capture source of both legs,
+    // after scene motion and the editor draft, and after the ISO legs took
+    // their full-frame copies above (the Screen file stays the whole screen).
+    let (snapshot, simulcast_snapshot) = apply_focus_zoom_for_tick(
+        state,
+        &render_cache.focus_zoom,
+        render_cache.benchmark,
+        live_sources
+            .last_screen_frame
+            .as_ref()
+            .map(|frame| (frame.width, frame.height)),
+        snapshot,
+        simulcast_snapshot,
+    );
     let scene_snapshot_ms = scene_snapshot_started_at.elapsed().as_secs_f64() * 1000.0;
     let draws_camera =
         scene_needs_live_camera_frame(snapshot.as_ref(), active_image_source.as_ref())
@@ -12558,7 +13249,7 @@ fn linux_layer(
     let len = u64::from(source.width)
         .checked_mul(u64::from(source.height))?
         .checked_mul(4)?;
-    if source.pixels.as_ref().as_ref().len() as u64 != len || options.chroma_key.is_some() {
+    if source.pixels.as_ref().as_ref().len() as u64 != len {
         return None;
     }
     let fit = source_fit(
@@ -12576,6 +13267,15 @@ fn linux_layer(
     {
         return None;
     }
+    let chroma_key = options.chroma_key.as_ref().map(|spec| {
+        let level = chroma_key_reduction_level(
+            fit.source_width,
+            fit.source_height,
+            f64::from(fit.width),
+            f64::from(fit.height),
+        );
+        GpuChromaKey::from_spec(spec, level)
+    });
     Some(GpuLayer {
         source,
         dest_rect: [
@@ -12591,7 +13291,7 @@ fn linux_layer(
             fit.source_height as f32,
         ],
         mirror_x: options.mirror_x,
-        bilinear: options.linear && cpu_fit_is_scaled(&fit),
+        bilinear: chroma_key.is_some() || (options.linear && cpu_fit_is_scaled(&fit)),
         mask: match options.mask {
             SceneMask::None => GpuLayerMask::None,
             SceneMask::Circle => GpuLayerMask::Circle,
@@ -12604,7 +13304,8 @@ fn linux_layer(
             contrast: options.camera_look.contrast as f32,
             saturation: options.camera_look.saturation as f32,
         }),
-        opaque: true,
+        chroma_key,
+        opaque: chroma_key.is_none(),
         premultiplied_alpha: false,
     })
 }
@@ -13973,6 +14674,35 @@ fn takeover_rect_pixels(width: u32, height: u32) -> PixelRect {
 /// so a picture of another aspect is cropped, never letterboxed with the
 /// scene showing beside it.
 const TAKEOVER_CONTAIN: bool = false;
+
+/// Plan 268: what the takeover layer draws this tick: the video takeover's
+/// newest frame when one has landed, otherwise its still (the video's first
+/// frame, or a picture takeover's picture). A frame keeps the still's path,
+/// so every check that names the takeover by its file keeps working.
+fn takeover_frame_or_still(
+    active_screen: Option<&StreamScreen>,
+    still: Option<&CompositorImageSource>,
+    frames: &crate::video_takeover_player::TakeoverFrames,
+) -> Option<CompositorImageSource> {
+    let screen = active_screen?;
+    let moves = screen.video.is_some() || screen.id == crate::countdown::COUNTDOWN_SCREEN_ID;
+    if moves && let Some(frame) = frames.latest_for(&screen.id) {
+        return Some(CompositorImageSource {
+            image_path: still
+                .map(|still| still.image_path.clone())
+                .unwrap_or_else(|| screen.image_path.clone()),
+            file_revision: None,
+            width: Some(frame.width),
+            height: Some(frame.height),
+            rgba: None,
+            bgra: Some(frame.bgra.clone()),
+            content_revision: frame.revision,
+            state: "live".to_string(),
+            message: None,
+        });
+    }
+    still.cloned()
+}
 
 fn takeover_blit_options() -> SourceRenderOptions {
     image_blit_options(SceneCrop::none(), TAKEOVER_CONTAIN)
@@ -16804,8 +17534,12 @@ mod tests {
                 snapshot: Some(snapshot),
                 simulcast_snapshot: None,
                 transition: None,
+                focus_zoom: Arc::default(),
+                simulcast_transition: None,
                 editor_draft: None,
                 active_image_source: None,
+                active_still_source: None,
+                takeover_frames: Arc::default(),
                 background_image_source: None,
                 banners: Arc::new(BannerSet::default()),
                 banner_session_shape: None,
@@ -16873,6 +17607,86 @@ mod tests {
                 "auxiliary source remains a health consumer"
             );
         }
+    }
+
+    #[test]
+    fn focus_zoom_crops_both_legs_and_never_the_camera() {
+        use crate::focus_zoom::{FocusZoomControl, FocusZoomRequest, SourcePoint};
+        let primary = test_scene_snapshot(
+            LayoutPreset::ScreenCamera,
+            Some("screen-1"),
+            Some("camera-1"),
+        );
+        let vertical = test_scene_snapshot(
+            LayoutPreset::ScreenCamera,
+            Some("screen-1"),
+            Some("camera-1"),
+        );
+        let control = FocusZoomControl::default();
+        // Off: both legs pass through untouched and the pointer is not read.
+        let idle = focus_zoom_legs(
+            &control,
+            false,
+            Some(primary.clone()),
+            Some(vertical.clone()),
+            Instant::now(),
+            |_| panic!("no zoom, no pointer"),
+        );
+        assert_eq!(idle.primary.as_ref(), Some(&primary));
+        assert_eq!(idle.simulcast.as_ref(), Some(&vertical));
+        control.set(FocusZoomRequest {
+            on: true,
+            instant: true,
+            ..FocusZoomRequest::default()
+        });
+        let zoomed = focus_zoom_legs(
+            &control,
+            false,
+            Some(primary.clone()),
+            Some(vertical.clone()),
+            Instant::now(),
+            |_| Some(SourcePoint { x: 0.5, y: 0.5 }),
+        );
+        for (before, after) in [(&primary, zoomed.primary), (&vertical, zoomed.simulcast)] {
+            let before = before.scene.as_ref().expect("scene");
+            let after = after.expect("leg").scene.expect("scene");
+            for (old, new) in before.sources.iter().zip(after.sources.iter()) {
+                match old.kind {
+                    SceneSourceKind::Camera => assert_eq!(old.transform, new.transform),
+                    _ => {
+                        let kept = 1.0 - new.transform.crop_left - new.transform.crop_right;
+                        let was = 1.0 - old.transform.crop_left - old.transform.crop_right;
+                        assert!((kept - was / 2.0).abs() < 1e-9, "{kept} vs {was}");
+                        assert_eq!(
+                            (old.transform.x, old.transform.width),
+                            (new.transform.x, new.transform.width)
+                        );
+                    }
+                }
+            }
+        }
+        // The Screen file is cut from the unzoomed snapshot (the tick takes
+        // it before the zoom), so it keeps the whole screen.
+        let iso = source_iso_snapshot(Some(&primary), SourceIsoRole::Screen).expect("iso");
+        let iso_scene = iso.scene.expect("scene");
+        assert!(
+            iso_scene
+                .sources
+                .iter()
+                .all(|source| source.transform.crop_left == 0.0
+                    && source.transform.crop_right == 0.0)
+        );
+        // Hide screen ends it at once and says so.
+        let hidden = focus_zoom_legs(
+            &control,
+            true,
+            Some(primary.clone()),
+            None,
+            Instant::now(),
+            |_| None,
+        );
+        assert!(hidden.turned_off);
+        assert_eq!(hidden.primary.as_ref(), Some(&primary));
     }
 
     #[test]
@@ -19869,8 +20683,6 @@ mod tests {
                 assert!(slot.worker.is_none());
                 assert_eq!(bytes, [0xee; 37]);
             };
-            let mut keyed = scene.clone();
-            keyed.layout.camera_chroma_key_enabled = true;
             let mut pattern = scene.clone();
             pattern.scene.as_mut().unwrap().sources[0].kind = SceneSourceKind::TestPattern;
             let overlay = test_caption_overlay(
@@ -19889,10 +20701,6 @@ mod tests {
             for inputs in [
                 CompositorRenderInputs {
                     snapshot: None,
-                    ..base
-                },
-                CompositorRenderInputs {
-                    snapshot: Some(&keyed),
                     ..base
                 },
                 CompositorRenderInputs {
@@ -20051,6 +20859,165 @@ mod tests {
                         "I420 byte {index}: GPU {gpu}, CPU {cpu}"
                     );
                 }
+            }
+            drop(slot);
+            drop(hardware_guard);
+        }
+
+        #[test]
+        fn screen_camera_chroma_key_matches_cpu_i420() {
+            let mut scene = test_scene_snapshot(
+                LayoutPreset::ScreenCamera,
+                Some("screen-1"),
+                Some("camera-1"),
+            );
+            scene.layout.camera_chroma_key_enabled = true;
+            scene.layout.camera_chroma_key_similarity_pct = 40;
+            scene.layout.camera_chroma_key_smoothness_pct = 8;
+            scene.layout.camera_chroma_key_spill_pct = 25;
+            scene.layout.camera_chroma_key_edges = crate::protocol::CameraKeyEdges {
+                left_pct: 5,
+                top_pct: 0,
+                right_pct: 5,
+                bottom_pct: 0,
+            };
+            scene.layout.camera_mirror = true;
+            scene.layout.camera_look.brightness = 0.04;
+            scene.layout.camera_look.contrast = 1.1;
+            scene.layout.camera_look.saturation = 0.85;
+
+            let (cw, ch) = (128u32, 72u32);
+            let screen = screen_frame(Instant::now());
+            let mut slot = LinuxGlCompositorSlot::default();
+            let hardware_guard = crate::linux_gl_compositor::hardware_test_guard();
+
+            for (idx, (key_color, screen_bgra, subject_bgra)) in [
+                ("#0000FF", [235u8, 25, 15, 255], [45u8, 120, 210, 255]),
+                ("#00FF00", [25u8, 230, 20, 255], [60u8, 95, 205, 255]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                scene.layout.camera_chroma_key_color = key_color.to_string();
+                let mut cam_pixels = Vec::with_capacity((cw * ch * 4) as usize);
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let in_subject = x >= cw / 4 && x < 3 * cw / 4 && y >= ch / 4;
+                        let px = if in_subject {
+                            subject_bgra
+                        } else {
+                            screen_bgra
+                        };
+                        cam_pixels.extend(px);
+                    }
+                }
+                let camera = FrameStore::new(0).publish(
+                    (idx + 1) as u64,
+                    cw,
+                    ch,
+                    PreviewCameraPixelFormat::Bgra8,
+                    sustained_camera_fixture_time(),
+                    cam_pixels,
+                );
+                let inputs = CompositorRenderInputs {
+                    camera_frame: Some(&camera),
+                    ..screen_crop_inputs(&scene, &screen, 128, 72)
+                };
+                let layers = linux_scene_layers(inputs, &[]).unwrap();
+                assert_eq!(layers.len(), 2);
+                assert!(layers[1].chroma_key.is_some());
+                assert!(!layers[1].opaque);
+
+                let mut reference = vec![0xee; raw_yuv420p_len(inputs.width, inputs.height)];
+                render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut reference);
+                if hardware_guard.is_none() {
+                    continue;
+                }
+                let mut bytes = vec![0; reference.len()];
+                let Some(output) = hardware_output(&mut slot, inputs, &mut bytes) else {
+                    return;
+                };
+                assert_eq!(output.i420.len(), reference.len());
+                for (index, (gpu, cpu)) in output.i420.iter().zip(reference).enumerate() {
+                    assert!(
+                        gpu.abs_diff(cpu) <= 3,
+                        "key {key_color} I420 byte {index}: GPU {gpu}, CPU {cpu}"
+                    );
+                }
+            }
+
+            // Full-HD 1920x1080 camera exercises the guided luma matte path
+            // (`matte_cell == 1`) and verifies parity + speed against CPU.
+            if hardware_guard.is_some() {
+                scene.layout.camera_chroma_key_color = "#0000FF".to_string();
+                let (fw, fh) = (1920u32, 1080u32);
+                let mut hd_screen_px = vec![0u8; (fw * fh * 4) as usize];
+                for chunk in hd_screen_px.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&[30, 80, 180, 255]);
+                }
+                let hd_screen = FrameStore::new(0).publish(
+                    10,
+                    fw,
+                    fh,
+                    PreviewScreenPixelFormat::Bgra8,
+                    Instant::now(),
+                    hd_screen_px,
+                );
+                let mut hd_cam_px = vec![0u8; (fw * fh * 4) as usize];
+                for y in 0..fh as usize {
+                    let row = &mut hd_cam_px[y * fw as usize * 4..(y + 1) * fw as usize * 4];
+                    for x in 0..fw as usize {
+                        let px = if (600..1320).contains(&x) && y >= 220 {
+                            [55u8, 125, 200, 255]
+                        } else {
+                            [235u8, 25, 15, 255]
+                        };
+                        row[x * 4..x * 4 + 4].copy_from_slice(&px);
+                    }
+                }
+                let hd_camera = FrameStore::new(0).publish(
+                    11,
+                    fw,
+                    fh,
+                    PreviewCameraPixelFormat::Bgra8,
+                    sustained_camera_fixture_time(),
+                    hd_cam_px,
+                );
+                let inputs = CompositorRenderInputs {
+                    camera_frame: Some(&hd_camera),
+                    ..screen_crop_inputs(&scene, &hd_screen, fw, fh)
+                };
+                let layers = linux_scene_layers(inputs, &[]).unwrap();
+                assert!(layers[1].chroma_key.is_some());
+                let cpu_started = Instant::now();
+                let mut reference = vec![0u8; raw_yuv420p_len(fw, fh)];
+                render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut reference);
+                let cpu_ms = cpu_started.elapsed().as_secs_f64() * 1000.0;
+
+                let mut bytes = vec![0u8; reference.len()];
+                let gpu_started = Instant::now();
+                let Some(output) = hardware_output(&mut slot, inputs, &mut bytes) else {
+                    return;
+                };
+                let gpu_ms = gpu_started.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "1080p chroma-key compose: CPU={cpu_ms:.1}ms GPU={gpu_ms:.1}ms (upload={}us render={}us readback={}us)",
+                    output.upload_us, output.render_us, output.readback_us
+                );
+                let mut max_diff = 0u8;
+                let mut mismatch_over_3 = 0usize;
+                for (gpu, cpu) in output.i420.iter().zip(&reference) {
+                    let diff = gpu.abs_diff(*cpu);
+                    max_diff = max_diff.max(diff);
+                    if diff > 3 {
+                        mismatch_over_3 += 1;
+                    }
+                }
+                let allowed = reference.len() / 2000; // <= 0.05% edge tie-breaks
+                assert!(
+                    mismatch_over_3 <= allowed,
+                    "1080p guided-matte chroma key parity: {mismatch_over_3} bytes > 3 (max_diff={max_diff}, allowed={allowed})"
+                );
             }
             drop(slot);
             drop(hardware_guard);
@@ -24635,6 +25602,47 @@ mod tests {
         );
     }
 
+    /// Review of #3227: the app's empty Preview counts exactly the items the
+    /// idle run draws on the program (`OverlayItem::IDLE_PROGRAM`), each on
+    /// either switch. An item turned on alone draws on the idle program iff
+    /// the list names it, so a new idle item can't hide under the card.
+    #[test]
+    fn the_idle_program_draws_exactly_the_items_the_app_counts() {
+        use crate::overlay_layout::{OverlayItem, OverlayItemLayout, OverlayLayout};
+        fn item(layout: &mut OverlayLayout, which: OverlayItem) -> &mut OverlayItemLayout {
+            match which {
+                OverlayItem::Highlight => &mut layout.highlight,
+                OverlayItem::Captions => &mut layout.captions,
+                OverlayItem::Buddy => &mut layout.buddy,
+                OverlayItem::Chat => &mut layout.chat,
+            }
+        }
+        let mut dark = OverlayLayout::default();
+        for which in OverlayItem::ALL {
+            let switches = item(&mut dark, which);
+            switches.show_on_stream = false;
+            switches.show_in_recording = false;
+        }
+        let none = OverlayLegFlags::idle(&dark);
+        assert!(!(none.highlight_on_program || none.buddy_on_program || none.chat_on_program));
+        for which in OverlayItem::ALL {
+            for (on_stream, in_recording) in [(true, false), (false, true)] {
+                let mut layout = dark;
+                let switches = item(&mut layout, which);
+                switches.show_on_stream = on_stream;
+                switches.show_in_recording = in_recording;
+                let idle = OverlayLegFlags::idle(&layout);
+                let drawn =
+                    idle.highlight_on_program || idle.buddy_on_program || idle.chat_on_program;
+                assert_eq!(
+                    drawn,
+                    OverlayItem::IDLE_PROGRAM.contains(&which),
+                    "{which:?} on stream {on_stream}, in recording {in_recording}"
+                );
+            }
+        }
+    }
+
     /// Plan 205 (S1, D1/D2): the idle run draws the program, so a stream-only
     /// Buddy is on its primary; a buffer-only (Clips) lease keeps the
     /// session's recording plan, which drops it, and a layout saved while
@@ -24997,6 +26005,19 @@ mod tests {
             .await
         );
 
+        // Plan 269 (Neon review): Focus zoom on the user's scene (its test
+        // pattern is a base source) before the check.
+        let supported = crate::focus_zoom_pointer::PLATFORM_SUPPORTED;
+        let zoom = set_focus_zoom(
+            &state,
+            crate::protocol::FocusZoomParams {
+                on: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(zoom.on, supported, "{zoom:?}");
+
         // In place: the benchmark arms the Preview's run.
         arm_compositor_for_capture(
             &state,
@@ -25018,6 +26039,17 @@ mod tests {
             )
             .await
         );
+        // The check's commit turns the zoom off and says it can't run,
+        // without waiting for a tick.
+        let during = focus_zoom_status(&state).await;
+        assert!(!during.on && !during.available, "{during:?}");
+        if supported {
+            assert_eq!(
+                during.unavailable_reason.as_deref(),
+                Some(crate::focus_zoom::BENCHMARK_REASON)
+            );
+        }
+        assert!(!state.compositor.lock().await.focus_zoom.request().on);
         // The arm resizes the loop at once and the commit lands a tick or
         // two later, so a frame of the user's scene at the benchmark's size
         // is possible in between: the wait names the revision too.
@@ -25065,6 +26097,11 @@ mod tests {
         // The release takes the benchmark scene with it; the next frame is
         // the user's scene at its own revision (no surface: the run stops).
         release_compositor_capture_lease(&state, "benchmark").await;
+        // Plan 269 (Neon review): the zoom can run again once the check's
+        // scene leaves, and stays off until asked.
+        let after = focus_zoom_status(&state).await;
+        assert_eq!(after.available, supported, "{after:?}");
+        assert!(!after.on, "a check never brings a zoom back");
         {
             let compositor = state.compositor.lock().await;
             assert!(compositor.benchmark_scene.is_none());
@@ -29083,6 +30120,7 @@ mod tests {
             status: StreamScreenStatus::Ready,
             created_at: "2026-06-04T00:00:00Z".to_string(),
             updated_at: "2026-06-04T00:00:00Z".to_string(),
+            video: None,
         }
     }
 }
@@ -30130,6 +31168,7 @@ mod banner_tests {
                 status: StreamScreenStatus::Ready,
                 created_at: String::new(),
                 updated_at: String::new(),
+                video: None,
             }),
         };
         // A 16x9 white takeover (contained, so the aspect fills the canvas).
@@ -32670,6 +33709,7 @@ mod live_background_metal_tests {
             status: crate::protocol::StreamScreenStatus::Ready,
             created_at: String::new(),
             updated_at: String::new(),
+            video: None,
         }
     }
 

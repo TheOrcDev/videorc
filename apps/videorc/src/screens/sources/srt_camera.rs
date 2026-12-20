@@ -448,7 +448,7 @@ impl SourcesPanel {
         let owner = cx.entity().downgrade();
         Dialog::new("srt-input-renew", &self.srt.renew, copy::RENEW_TITLE)
             .description(copy::RENEW_DESCRIPTION)
-            .close_button(false)
+            .alert()
             .on_open_change(move |open, _, window, cx| {
                 if !open {
                     after_open_change(&owner, window, cx, |panel, window, cx| {

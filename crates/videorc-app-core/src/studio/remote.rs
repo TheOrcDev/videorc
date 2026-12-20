@@ -41,6 +41,7 @@ use videorc_protocol::{DeviceKind, DeviceStatus, RecordingState};
 use super::audio_mixer;
 use super::remote_actions::{BannerVerb, PrivacyMode, SoundVerb};
 use super::remote_app::{BuddyLiveVerb, RingLightVerb};
+use super::remote_room::{RemoteRoom, RoomKey};
 use super::session::{SessionActivity, SessionStartIntent};
 use super::{Connection, MicrophoneMode, StartOutcome, Studio, StudioBackend, StudioSnapshot};
 use crate::client::RemoteIntentEnvelope;
@@ -145,6 +146,10 @@ pub struct RemoteState {
     /// One boolean; no screen, name or setting.
     pub ring_light: bool,
     pub stream_manager: RemoteStreamManager,
+    /// Plan 267 P1: the open talk show's stage (`remote_room.rs`); absent
+    /// while no room is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<RemoteRoom>,
 }
 
 /// `outputSession`: booleans from the output's owner. The GPUI app has no
@@ -241,6 +246,8 @@ pub struct RemoteExtras {
     pub screens: Vec<RemoteNamed>,
     pub screen_moves: ScreenMoves,
     pub ring_light: bool,
+    /// Plan 267 P1: the open talk show, from the cloud status.
+    pub room: Option<RemoteRoom>,
 }
 
 /// What only the app can tell the surface: which of its windows are open,
@@ -408,6 +415,7 @@ pub fn surface_of(snapshot: &StudioSnapshot, extras: &RemoteExtras) -> RemoteSur
             buddy_live: extras.buddy_live,
             ring_light: extras.ring_light,
             stream_manager: extras.stream_manager.clone(),
+            room: extras.room.clone(),
         },
         describe: RemoteDescribe {
             layout_presets: presets,
@@ -443,6 +451,8 @@ pub(super) struct RemotePublisher {
     /// Which lists this connection's events already said (`remote_lists.rs`):
     /// a read that answers later never overwrites them.
     pub(super) heard: super::remote_lists::ListsHeard,
+    /// Audit U20: which lists this connection has read (or heard).
+    pub(super) read: super::remote_lists::ListsRead,
     /// The soundboard in board order, and the sounds playing now, for
     /// `describe.sounds`.
     pub(super) board: Vec<RemoteNamed>,
@@ -451,6 +461,104 @@ pub(super) struct RemotePublisher {
     /// (answered or failed), or its wait ran out: the driver's first publish
     /// may go. A new connection starts unsettled.
     pub(super) lists_settled: bool,
+    /// Review of #3227: the overlay layout's switches for the items the idle
+    /// run draws, once read or heard on this connection.
+    pub(super) idle_items: Option<IdleProgramItems>,
+    /// The Studio's chat box is on stream (`chat_overlay`).
+    pub(super) chat_box_on_stream: bool,
+    /// The backend's highlight card is on stream (`comments.highlight.status`
+    /// says `live`), read with the lists on each connection and after a lag,
+    /// then followed by its push. Unread is none: the backend only sets a card
+    /// inside a session and clears it when one starts or ends.
+    pub(super) highlight_live: bool,
+}
+
+/// Review of #3227: which of the items the compositor's idle run draws
+/// (`OverlayItem::IDLE_PROGRAM`) the overlay layout switches on, by the
+/// backend's own idle rule (`idle_program_shows`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdleProgramItems {
+    pub highlight: bool,
+    pub buddy: bool,
+    pub chat: bool,
+    /// An idle item the app has no fact for: drawn whenever it is on.
+    pub other: bool,
+}
+
+impl IdleProgramItems {
+    /// From `overlays.layout` (its answer or its push). `None` when it is no
+    /// layout, which keeps the program unknown.
+    pub fn of_layout(layout: &Value) -> Option<Self> {
+        use videorc_protocol::overlay_layout::{OverlayItem, idle_program_shows};
+        if !layout.is_object() {
+            return None;
+        }
+        let mut items = Self::default();
+        for item in OverlayItem::IDLE_PROGRAM {
+            let switch = |name: &str| {
+                layout
+                    .get(item.layout_key())
+                    .and_then(|switches| switches.get(name))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
+            let on = idle_program_shows(switch("showOnStream"), switch("showInRecording"));
+            match item {
+                OverlayItem::Highlight => items.highlight = on,
+                OverlayItem::Buddy => items.buddy = on,
+                OverlayItem::Chat => items.chat = on,
+                OverlayItem::Captions => items.other |= on,
+            }
+        }
+        Some(items)
+    }
+}
+
+/// Audit U20: what the program draws past the scene's own sources and
+/// background, from the lists the Studio follows for the remotes and the
+/// overlay items the compositor's idle run draws.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProgramOverlays {
+    /// The takeover on air, the banners and the overlay layout were read (or
+    /// heard) on this connection. Until then nothing below can be trusted to
+    /// be false.
+    pub known: bool,
+    /// A takeover is on air: it covers the scene.
+    pub takeover_on_air: bool,
+    /// A banner shows on the program.
+    pub banner_shown: bool,
+    /// Review of #3227: the avatar is on an output, so the idle run draws
+    /// the pet (as it does any idle item the app has no fact for).
+    pub avatar_shown: bool,
+    /// The chat box is on an output and the Studio put a box on stream.
+    pub chat_box_shown: bool,
+    /// The highlight is on an output and a message is highlighted.
+    pub highlight_shown: bool,
+}
+
+impl ProgramOverlays {
+    /// The program may draw something the user put there, past the scene's
+    /// sources and background: unknown counts as drawn.
+    pub fn may_draw(&self) -> bool {
+        !self.known
+            || self.takeover_on_air
+            || self.banner_shown
+            || self.avatar_shown
+            || self.chat_box_shown
+            || self.highlight_shown
+    }
+}
+
+pub(super) fn program_overlays_of(remote: &RemotePublisher) -> ProgramOverlays {
+    let items = remote.idle_items;
+    ProgramOverlays {
+        known: remote.read.active_takeover && remote.read.banners && items.is_some(),
+        takeover_on_air: remote.extras.active_takeover_id.is_some(),
+        banner_shown: remote.extras.banners.iter().any(|banner| banner.shown),
+        avatar_shown: items.is_some_and(|items| items.buddy || items.other),
+        chat_box_shown: items.is_some_and(|items| items.chat) && remote.chat_box_on_stream,
+        highlight_shown: items.is_some_and(|items| items.highlight) && remote.highlight_live,
+    }
 }
 
 impl RemotePublisher {
@@ -462,6 +570,11 @@ impl RemotePublisher {
         self.generation += 1;
         self.lists_settled = false;
         self.heard = super::remote_lists::ListsHeard::default();
+        self.read = super::remote_lists::ListsRead::default();
+        // The layout is read again; a new backend holds no box and no card.
+        self.idle_items = None;
+        self.chat_box_on_stream = false;
+        self.highlight_live = false;
         // No sound plays on a backend that is gone (`disconnect`).
         self.playing.clear();
         self.extras.sounds = super::remote_lists::sounds_of(&self.board, &self.playing);
@@ -524,12 +637,14 @@ impl<B: StudioBackend> Studio<B> {
     /// One edit of the publisher; the surface is noted again when the
     /// extras changed. Never holds the lock past the edit.
     pub(super) fn edit_remote(&self, edit: impl FnOnce(&mut RemotePublisher)) {
-        let changed = {
+        let (changed, overlays) = {
             let mut remote = self.remote_lock();
             let before = remote.extras.clone();
             edit(&mut remote);
-            remote.extras != before
+            (remote.extras != before, program_overlays_of(&remote))
         };
+        self.program_overlays_tx
+            .send_if_modified(|current| std::mem::replace(current, overlays) != overlays);
         if changed {
             let snapshot = self.snapshot();
             self.note_remote_surface(&snapshot);
@@ -551,6 +666,25 @@ impl<B: StudioBackend> Studio<B> {
         if news {
             self.remote_publish_kick.notify_one();
         }
+    }
+
+    /// Audit U20: what the program draws past the scene itself (a takeover
+    /// on air, a banner shown), as this connection's lists say. Changes
+    /// only when they do.
+    pub fn program_overlays(&self) -> tokio::sync::watch::Receiver<ProgramOverlays> {
+        self.program_overlays_tx.subscribe()
+    }
+
+    /// The takeover screens as this connection's lists say (`screens.list`,
+    /// `screens.changed`), (id, name): Videorc Cloud's Hold image offers
+    /// them (`CloudSection`'s `screens`).
+    pub fn takeover_screens(&self) -> Vec<(String, String)> {
+        self.remote_lock()
+            .extras
+            .takeovers
+            .iter()
+            .map(|screen| (screen.id.clone(), screen.name.clone()))
+            .collect()
     }
 
     /// The surface the Studio would publish now (for the app and tests).
@@ -639,7 +773,13 @@ impl<B: StudioBackend> Studio<B> {
     /// last one held and wakes, so a wait on the old connection's lists
     /// re-checks at once instead of running its timer into the next one.
     pub(super) fn forget_remote_connection(&self) {
-        self.remote_lock().forget_connection();
+        let overlays = {
+            let mut remote = self.remote_lock();
+            remote.forget_connection();
+            program_overlays_of(&remote)
+        };
+        self.program_overlays_tx
+            .send_if_modified(|current| std::mem::replace(current, overlays) != overlays);
         self.remote_publish_kick.notify_one();
     }
 
@@ -858,6 +998,13 @@ impl<B: StudioBackend> Studio<B> {
             "ringLightOn" => self.remote_ring_light(RingLightVerb::On).await,
             "ringLightOff" => self.remote_ring_light(RingLightVerb::Off).await,
             "ringLightToggle" => self.remote_ring_light(RingLightVerb::Toggle).await,
+            // Plan 267 P1: the talk-show stage.
+            "roomLayout" | "roomPersonOn" | "roomPersonOff" | "roomSpotlight" => {
+                match RoomKey::of(kind, intent) {
+                    Some(key) => self.remote_room_key(key).await,
+                    None => refused(copy::UNSUPPORTED),
+                }
+            }
             _ => refused(copy::UNSUPPORTED),
         }
     }

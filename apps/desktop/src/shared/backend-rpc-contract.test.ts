@@ -1088,8 +1088,65 @@ describe('backend RPC contract', () => {
     expect(validateBackendRpcParams('session.stop', { requestedAtMs: 1_700_000_000_000 })).toEqual({
       requestedAtMs: 1_700_000_000_000
     })
+    expect(validateBackendRpcParams('session.stop', { expectedSessionId: 'session-a' })).toEqual({
+      expectedSessionId: 'session-a'
+    })
+    expect(() => validateBackendRpcParams('session.stop', { expectedSessionId: 7 })).toThrow()
     expect(() => validateBackendRpcParams('session.stop', { requestedAtMs: -1 })).toThrow()
     expect(() => validateBackendRpcParams('session.stop', { unexpected: true })).toThrow()
+  })
+
+  it.each(['cloud.recording.stop', 'cloud.show.legs.end'] as const)(
+    'holds %s to a show only when one is named',
+    (method) => {
+      expect(validateBackendRpcParams(method, undefined)).toBeUndefined()
+      expect(validateBackendRpcParams(method, { showId: 'sh_a' })).toEqual({ showId: 'sh_a' })
+      expect(() => validateBackendRpcParams(method, { showId: 7 })).toThrow()
+      expect(() => validateBackendRpcParams(method, { unexpected: true })).toThrow()
+    }
+  )
+
+  it('holds cloud.recording.stop to one recording, and End livestream never', () => {
+    const params = { showId: 'sh_a', recordingRun: { backend: 7, number: 2 } }
+    expect(validateBackendRpcParams('cloud.recording.stop', params)).toEqual(params)
+    expect(() =>
+      validateBackendRpcParams('cloud.recording.stop', { ...params, recordingRun: 2 })
+    ).toThrow()
+    expect(() => validateBackendRpcParams('cloud.show.legs.end', params)).toThrow()
+  })
+
+  it('reads which cloud recording runs', () => {
+    const status = (run: unknown) => ({
+      phase: 'live',
+      entitled: true,
+      settings: { enabled: true, holdMaxSeconds: 300, holdMaxChoices: [300] },
+      connected: true,
+      directFallbackAvailable: true,
+      recording: { active: true, seconds: 1, bytes: 0, run }
+    })
+    const read = (value: unknown) => validateBackendRpcResult('cloud.status', value)
+    const run = { backend: 4294967295, number: 2 }
+    expect(read(status(run))).toEqual(status(run))
+    expect(() => read(status(2))).toThrow()
+  })
+
+  it('reads the show End livestream ended beside the cloud status', () => {
+    const status = {
+      phase: 'live',
+      entitled: true,
+      settings: { enabled: true, holdMaxSeconds: 300, holdMaxChoices: [300] },
+      show: { id: 'sh_b', nodeId: 'n', resumable: true },
+      connected: true,
+      directFallbackAvailable: true
+    }
+    const read = (value: unknown) => validateBackendRpcResult('cloud.show.legs.end', value)
+    expect(read(status)).toEqual(status)
+    expect(read({ ...status, endedShowId: 'sh_a' })).toEqual({ ...status, endedShowId: 'sh_a' })
+    expect(() => read({ ...status, endedShowId: 7 })).toThrow()
+    expect(() => read({ ...status, unexpected: true })).toThrow()
+    expect(() =>
+      validateBackendRpcResult('cloud.status', { ...status, endedShowId: 'a' })
+    ).toThrow()
   })
 
   it('validates every destructive contract named in the runtime registry', () => {
@@ -2025,6 +2082,27 @@ describe('backend RPC contract', () => {
         }
       })
     ).toThrow('captureRouteReason')
+
+    // #3113: which converter made the encoders' NV12, and why the shader did.
+    const nv12Converters = {
+      ...diagnostics,
+      windowsD3d11Media: {
+        ...windowsD3d11Media,
+        nv12VideoProcessorFrames: 120,
+        nv12ShaderFrames: 3,
+        nv12ShaderReason: 'blt-failed'
+      }
+    }
+    expect(validateBackendRpcResult('diagnostics.stats', nv12Converters)).toEqual(nv12Converters)
+    expect(() =>
+      validateBackendRpcResult('diagnostics.stats', {
+        ...diagnostics,
+        windowsD3d11Media: {
+          ...windowsD3d11Media,
+          nv12ShaderReason: ''
+        }
+      })
+    ).toThrow('nv12ShaderReason')
 
     // #1042: who held the pool when it ran dry, and how long each role held.
     const unusedRoleHold = { releases: 0 }
@@ -3986,6 +4064,30 @@ describe('display identity contracts (plan 213 F1)', () => {
         warnings: []
       })
     ).toThrow()
+  })
+})
+
+describe('built-in camera contracts (plan 263 R3)', () => {
+  it('accepts the built-in camera mark on a listed camera, never null', () => {
+    const camera = {
+      id: 'camera:avfoundation:1',
+      name: 'FaceTime HD Camera',
+      kind: 'camera',
+      status: 'available'
+    }
+    for (const builtin of [true, false]) {
+      const payload = { devices: [{ ...camera, builtin }], warnings: [] }
+      expect(validateBackendRpcResult('devices.list', payload)).toEqual(payload)
+      expect(validateBackendEventPayload('devices.changed', payload)).toEqual(payload)
+    }
+    for (const builtin of [null, 'true', 1]) {
+      expect(() =>
+        validateBackendRpcResult('devices.list', {
+          devices: [{ ...camera, builtin }],
+          warnings: []
+        })
+      ).toThrow()
+    }
   })
 })
 

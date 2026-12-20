@@ -5185,7 +5185,6 @@ async fn start_session_with_timeline(
         &format!("Starting {mode} session."),
         None,
     );
-
     // Plan 200 C5: the notice counts minutes, from the bitrate of every file
     // this take writes. Sent once the Starting status is out (below).
     let disk_space_check = (params.output.record_enabled && !replay_only).then(|| {
@@ -8601,6 +8600,15 @@ async fn start_session_with_timeline(
     // production monitor in one cancellation-free publication edge. The
     // reader is already running, so a fast post-readiness exit cannot finalize
     // before its fatal line and last progress sample are consumed.
+    //
+    // #3113: what each process used of the GPU's engines during the take,
+    // summarized by the monitor at Stop. Started here, with no await or
+    // fallible step before the monitor owns the session, so a refused start
+    // never leaves it sampling. A Clips buffer alone is not a take.
+    #[cfg(target_os = "windows")]
+    if !replay_only {
+        crate::gpu_engine_usage::begin_session(&session_id);
+    }
     tokio::spawn(monitor_session(
         state.clone(),
         child,
@@ -9052,13 +9060,7 @@ pub async fn stop_recording_with_intent(
     state: AppState,
     params: SessionStopParams,
 ) -> Result<RecordingStatus> {
-    {
-        let mut timeline = RecordingStopTimeline::stop(params.requested_at_ms);
-        timeline.mark(RecordingStopPhase::Intent);
-        if let Ok(mut slot) = state.recording_stop_timeline.lock() {
-            *slot = Some(timeline);
-        }
-    }
+    park_stop_timeline(&state, stop_timeline(&params));
     // A direct stop caller must observe the same publication ordering as the
     // WebSocket stop lane. During startup, `state.recording` is intentionally
     // empty until FFmpeg has proven output progress; waiting on this fence
@@ -9072,6 +9074,68 @@ pub async fn stop_recording_with_intent(
         .await;
     let _stop_fence = state.recording_stop_fence.clone().lock_owned().await;
     stop_recording_serialized(state).await
+}
+
+fn stop_timeline(params: &SessionStopParams) -> RecordingStopTimeline {
+    let mut timeline = RecordingStopTimeline::stop(params.requested_at_ms);
+    timeline.mark(RecordingStopPhase::Intent);
+    timeline
+}
+
+fn park_stop_timeline(state: &AppState, timeline: RecordingStopTimeline) {
+    if let Ok(mut slot) = state.recording_stop_timeline.lock() {
+        *slot = Some(timeline);
+    }
+}
+
+/// How a stop held to one session ended ([`stop_recording_of`]).
+#[derive(Debug)]
+pub enum SessionStop {
+    Stopped(RecordingStatus),
+    /// Another session holds the slot. Nothing was stopped; this is that
+    /// one's status.
+    OtherSession(RecordingStatus),
+}
+
+/// [`stop_recording_with_intent`] for `session_id` alone (plan 265). The
+/// check runs under both fences, so no other session can be published or
+/// stopped between it and the stop; `before_stop` (what ends with the
+/// capture) runs after it, so a stop for a session that ended touches
+/// nothing of the next one's.
+pub async fn stop_recording_of(
+    state: AppState,
+    params: SessionStopParams,
+    session_id: &str,
+    before_stop: impl std::future::Future<Output = ()>,
+) -> Result<SessionStop> {
+    let timeline = stop_timeline(&params);
+    let _session_start_publication_fence = state
+        .session_start_publication_fence
+        .clone()
+        .lock_owned()
+        .await;
+    let _stop_fence = state.recording_stop_fence.clone().lock_owned().await;
+    let runs = state
+        .recording
+        .lock()
+        .await
+        .as_ref()
+        .map(|active| active.session_id == session_id);
+    match runs {
+        Some(false) => {
+            return Ok(SessionStop::OtherSession(
+                crate::current_recording_status(&state).await,
+            ));
+        }
+        Some(true) => park_stop_timeline(&state, timeline),
+        // It ended already: no stop to time, and a timeline left here would
+        // become the next session's.
+        None => {}
+    }
+    before_stop.await;
+    stop_recording_serialized(state)
+        .await
+        .map(SessionStop::Stopped)
 }
 
 /// Execute one operator stop/force-stop transaction while the caller owns the
@@ -10693,7 +10757,10 @@ pub(crate) async fn finish_recording_encoder_bridge_teardown(
     batch: Option<EncoderBridgeShutdownBatch>,
     origin: &'static str,
 ) -> Option<EncoderBridgeShutdownBatchReport> {
-    let report = batch?.finish().await;
+    let mut report = batch?.finish().await;
+    // #3116 review: a writer whose diagnostics task was late still lands
+    // its last counts, from the report itself.
+    crate::encoder_bridge::apply_unapplied_final_writer_events(state, &mut report.reports).await;
     if let Some(error) = report.task_error.as_ref() {
         state.emit_log(
             "warn",
@@ -13022,6 +13089,9 @@ async fn monitor_session(
     }
 
     let Some(mut monitored_recording) = monitored_recording else {
+        // #3113: no take to report on; the sampler still stops here.
+        #[cfg(target_os = "windows")]
+        let _ = crate::gpu_engine_usage::finish_session(&session_id);
         return;
     };
     // Plan 181: the ring dies with the session's FFmpeg child. A user stop
@@ -13041,7 +13111,13 @@ async fn monitor_session(
     // RPC or to the much longer media-finalization tail. Retire it as soon as
     // this monitor has successfully removed its own recording slot. The
     // expected-session check preserves a replacement capture's chat/co-host.
-    let _ = crate::live_chat::stop_live_chat_for_session(&state, &session_id).await;
+    let _ = crate::live_chat::stop_live_chat_for_session(
+        &state,
+        &session_id,
+        // The listen task drains in `finish_captions_for_capture` below.
+        crate::captions::ListenStop::DrainWithCapture,
+    )
+    .await;
     let mut encoder_bridge_lifecycle = EncoderBridgeLifecycleSnapshot::default();
     let mut encoder_bridge_teardown_duration_ms = 0_u64;
     let mut encoder_bridge_detached_writers = 0_usize;
@@ -13435,6 +13511,16 @@ async fn monitor_session(
         "recording-frame-accounting",
         &frame_accounting,
     );
+    #[cfg(target_os = "windows")]
+    if let Some(gpu_engine_usage) = crate::gpu_engine_usage::finish_session(&session_id) {
+        let _ = emit_health_event(
+            &state,
+            Some(&session_id),
+            HealthLevel::Info,
+            "gpu-engine-usage",
+            &gpu_engine_usage,
+        );
+    }
     publish_windows_d3d11_media_session_end(&state, &session_id).await;
     let recording_bridge_terminal_failure = monitored_recording
         .recording_bridge_terminal_failure
@@ -19655,6 +19741,18 @@ fn requested_session_video_output(
     }
 }
 
+/// The output a take asks the encoder bridge for, or `None` when the request
+/// alone sends it down the legacy path (`bridge_ruled_out` is
+/// [`compositor_encoder_bridge_ruled_out`], as `start_session` reads it).
+/// #3117 review: the performance check's D3D11 probe asked for the bridge's
+/// output whatever the opt-out said.
+fn take_bridge_video_output(
+    params: &StartSessionParams,
+    bridge_ruled_out: bool,
+) -> Option<EncoderBridgeVideoOutput> {
+    (!bridge_ruled_out).then(|| requested_session_video_output(params, true))
+}
+
 async fn should_use_compositor_encoder_bridge(
     state: &AppState,
     params: &StartSessionParams,
@@ -20581,7 +20679,17 @@ fn performance_check_software_cap(
         .filter(|rung| rung.verdict == crate::protocol::PerformanceCheckRungVerdict::Passed)
         .map(|rung| &rung.video)
         .max_by_key(|video| video.width.min(video.height));
-    let video = passed.or_else(|| result.below_floor.then_some(&result.recommended))?;
+    // #3117 review: the software encoder records on the CPU compositor, so
+    // only the CPU verdicts count: the rungs themselves, never the D3D11
+    // verdict the recommendation follows. Nothing passed: the floor, when
+    // the CPU measured it and it failed.
+    let video = passed.or_else(|| {
+        result
+            .rungs
+            .last()
+            .filter(|floor| floor.verdict == crate::protocol::PerformanceCheckRungVerdict::Failed)
+            .map(|floor| &floor.video)
+    })?;
     Some((
         video
             .width
@@ -20812,6 +20920,37 @@ async fn resolve_windows_record_only_video(
         cache.insert(key, selected.clone());
     }
     Some(selected)
+}
+
+/// #3117 review: whether a take with these params would hand the Media
+/// Foundation encoder D3D11 textures, as `media_foundation_selected` decides
+/// at session start: the encoded bridge resolved to Media Foundation and
+/// every leg's probed input accepts textures (plan 065, B2). The performance
+/// check asks it per rung; the probe behind the answer is cached per output.
+/// A request the bridge is ruled out for (the developer opt-out, a profile
+/// outside the bridge envelope) records through legacy FFmpeg and never
+/// reaches Media Foundation, so it is answered before any probe.
+pub(crate) async fn windows_take_feeds_d3d11_textures(params: &StartSessionParams) -> bool {
+    if !cfg!(target_os = "windows") {
+        return false;
+    }
+    let Some(requested) =
+        take_bridge_video_output(params, compositor_encoder_bridge_ruled_out(params))
+    else {
+        return false;
+    };
+    let Ok(plan) = encoder_output_topology_plan_from_session(params) else {
+        return false;
+    };
+    let ffmpeg_path = resolve_ffmpeg_path(params.output.ffmpeg_path.clone());
+    resolve_windows_encoded_bridge_decision(&ffmpeg_path, &plan, requested)
+        .await
+        .is_ok_and(|decision| {
+            matches!(
+                decision.effective,
+                EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs
+            ) && decision.bitrate_overrides.allows_d3d11_textures()
+        })
 }
 
 async fn resolve_windows_encoded_bridge_decision(
@@ -21950,6 +22089,12 @@ fn windows_d3d11_live_diagnostics(
         cursor_composited_frames: capture
             .map_or(0, |diagnostics| diagnostics.pointer_composited_frames),
         compositor_cpu_fallback_frames: 0,
+        nv12_video_processor_frames: compositor
+            .map_or(0, |diagnostics| diagnostics.nv12_video_processor_frames),
+        nv12_shader_frames: compositor.map_or(0, |diagnostics| diagnostics.nv12_shader_frames),
+        nv12_shader_reason: compositor
+            .and_then(|diagnostics| diagnostics.nv12_shader_reason)
+            .map(|reason| reason.as_str().to_string()),
         preview_presents: presenter.map_or(0, |presenter| presenter.successful_presents),
         preview_drops,
         preview_bmp_requests: polls.camera_bmp.saturating_add(polls.screen_bmp),
@@ -44797,6 +44942,33 @@ mod tests {
         assert!(args.contains(&"video=USB Camera".to_string()));
     }
 
+    /// #3117 review: a take the bridge is ruled out for (the developer
+    /// opt-out, a profile outside the envelope) records through legacy
+    /// FFmpeg, so the check's D3D11 probe has no bridge output to ask about.
+    #[tokio::test]
+    async fn a_take_the_bridge_is_ruled_out_for_asks_for_no_bridge_output() {
+        let params = base_params(true, false);
+        assert_eq!(
+            take_bridge_video_output(&params, false),
+            Some(requested_session_video_output(&params, true))
+        );
+        // The developer opt-out (`VIDEORC_ENCODER_BRIDGE=0`) rules the
+        // bridge out for any request.
+        assert!(encoder_bridge_disabled_setting(Some("0")));
+        assert_eq!(take_bridge_video_output(&params, true), None);
+
+        // Outside the envelope the request alone rules it out, and the
+        // probe answers before it resolves FFmpeg or an encoder.
+        let mut no_output = base_params(false, false);
+        no_output.output.ffmpeg_path = Some("no-such-ffmpeg-for-this-test".to_string());
+        assert!(compositor_encoder_bridge_ruled_out(&no_output));
+        assert_eq!(
+            take_bridge_video_output(&no_output, compositor_encoder_bridge_ruled_out(&no_output)),
+            None
+        );
+        assert!(!windows_take_feeds_d3d11_textures(&no_output).await);
+    }
+
     /// PH-10: `base_params` names FFmpeg devices a lookup would resolve to
     /// screen 3 and camera 0. A request the bridge carries must come back
     /// without them, which is the proof the device listing did not run.
@@ -48088,6 +48260,7 @@ mod tests {
             status: crate::protocol::StreamScreenStatus::Ready,
             created_at: String::new(),
             updated_at: String::new(),
+            video: None,
         };
         assert!(!stream_screen_image_usable(Some(&takeover)));
         let image_dir = std::env::temp_dir().join(format!("videorc-takeover-{}", Uuid::new_v4()));
@@ -60287,6 +60460,7 @@ mod low_end_windows_recording_tests {
                 delivered_fps: None,
                 drain_after_stop_ms: None,
                 reasons: Vec::new(),
+                d3d11: None,
             }
         };
         let result = |rungs: Vec<PerformanceCheckRung>, below_floor: bool| PerformanceCheckResult {
@@ -60349,6 +60523,31 @@ mod low_end_windows_recording_tests {
         assert_eq!(
             performance_check_software_cap(&state(Some(nothing_measured), false)),
             None
+        );
+        // #3117 review: the D3D11 verdict never moves the software cap. Its
+        // CPU rungs all failed while D3D11 held 720p, so the recommendation
+        // is 720p and not below the floor; the software encoder still gets
+        // the CPU floor.
+        let mut d3d11_held = rung(720, 4_000, PerformanceCheckRungVerdict::Failed);
+        d3d11_held.d3d11 = Some(Box::new(rung(
+            720,
+            4_000,
+            PerformanceCheckRungVerdict::Passed,
+        )));
+        let gpu_only = PerformanceCheckResult {
+            recommended: video(1280, 720, 30, 4_000),
+            ..result(
+                vec![
+                    rung(1080, 6_000, PerformanceCheckRungVerdict::Failed),
+                    d3d11_held,
+                    rung(540, 2_500, PerformanceCheckRungVerdict::Failed),
+                ],
+                false,
+            )
+        };
+        assert_eq!(
+            performance_check_software_cap(&state(Some(gpu_only), false)),
+            Some((540, 2_500))
         );
     }
 

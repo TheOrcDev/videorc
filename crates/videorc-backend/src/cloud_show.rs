@@ -1038,6 +1038,11 @@ pub struct CreateShowResponse {
     pub invite: Option<ShowInvite>,
     #[serde(default)]
     pub limits: Option<TalkLimits>,
+    /// Plan 267 G2: what the room can do (`features.guestChannels`), so a
+    /// room opens with the host's switch already offered. Absent from an
+    /// older web: nothing new is offered.
+    #[serde(default)]
+    pub features: crate::cloud_talk::RoomFeatures,
 }
 
 /// `GET /api/cloud/shows/current`. The web never stores ingest keys, so
@@ -2012,6 +2017,8 @@ pub struct CloudShowRuntime {
     last_discovery: Option<tokio::time::Instant>,
     pub(crate) show: Option<ActiveShow>,
     pub(crate) runner: Option<RunnerState>,
+    /// Which cloud recording runs (plan 265).
+    recording_runs: crate::cloud_talk::RecordingRuns,
     pub(crate) failed: Option<FailedShow>,
     pub(crate) fallback: Option<CloudFallback>,
     pub(crate) end_reason: Option<String>,
@@ -2200,6 +2207,7 @@ impl CloudShowRuntime {
         if self.allowance_live_mark.is_none() {
             self.allowance_live_mark = Some(state.live_seconds);
         }
+        self.recording_runs.note(state.recording.as_ref());
         self.runner = Some(state);
     }
 
@@ -2347,7 +2355,7 @@ impl CloudShowRuntime {
                 .map(|talk| talk.status(runner.and_then(|runner| runner.room.as_ref()))),
             recording: runner
                 .and_then(|runner| runner.recording.as_ref())
-                .map(CloudRecordingStatus::from_runner),
+                .map(|recording| CloudRecordingStatus::from_runner(recording, self.recording_runs)),
             command_times: self.show.as_ref().and_then(|show| {
                 self.command_times
                     .as_ref()
@@ -6414,6 +6422,7 @@ mod tests {
             room: None,
             invite: None,
             limits: None,
+            features: crate::cloud_talk::RoomFeatures::default(),
         }
     }
 
@@ -6531,6 +6540,9 @@ mod tests {
         stages: Vec<Value>,
         /// Every `POST …/legs/end` body, in order.
         legs_ends: Vec<Value>,
+        /// Runs once as the next `POST …/legs/end` is taken, before its
+        /// answer lands.
+        during_legs_end: Option<Box<dyn FnOnce() + Send>>,
         /// Every `POST …/recording` `on`, in order.
         recordings: Vec<bool>,
         /// Answers for the next stage, legs/end and recording calls, in the
@@ -6768,6 +6780,7 @@ mod tests {
                         room_size: 10,
                         recording_retention_days: 30,
                     },
+                    ..crate::cloud_talk::RoomSettingsRecord::default()
                 },
                 invite: Some(ShowInvite {
                     slug: "k7m2k7m2k7m2k7m2".to_string(),
@@ -6797,6 +6810,11 @@ mod tests {
                         guests_on_stage: 5,
                         room_size: 10,
                         recording_retention_days: 30,
+                    },
+                    // Plan 267 G2: this fake web offers guest channels.
+                    guest_channels: patch.guest_channels.unwrap_or(false),
+                    features: crate::cloud_talk::RoomFeatures {
+                        guest_channels: true,
                     },
                 },
                 invite: None,
@@ -6961,9 +6979,15 @@ mod tests {
             _show_id: &str,
             body: &DestinationsBody,
         ) -> std::result::Result<ControlRevAnswer, CloudApiError> {
-            let mut managed = self.managed.lock().unwrap();
-            managed.legs_ends.push(body.as_json().clone());
-            managed.route_answer()
+            let during = {
+                let mut managed = self.managed.lock().unwrap();
+                managed.legs_ends.push(body.as_json().clone());
+                managed.during_legs_end.take()
+            };
+            if let Some(during) = during {
+                during();
+            }
+            self.managed.lock().unwrap().route_answer()
         }
 
         async fn set_recording(
@@ -7866,6 +7890,80 @@ mod tests {
         );
     }
 
+    /// Plan 267 G2 (review): a room opens with the switch already offered
+    /// when the create answer says the web takes guest channels, and an
+    /// older web's answer (no `features`) opens it with nothing offered.
+    #[tokio::test(start_paused = true)]
+    async fn a_room_opens_with_guest_channels_offered_when_the_web_says_so() {
+        for (offered, features) in [(true, true), (false, false)] {
+            let harness = harness(true);
+            lock(&harness.context.slot).entitlement = talk_entitlement();
+            let mut created = created_talk();
+            created.features = crate::cloud_talk::RoomFeatures {
+                guest_channels: features,
+            };
+            *harness.context.web.create.lock().unwrap() = Some(Ok(created));
+            let context = harness.context.clone();
+            let open = tokio::spawn(async move {
+                context
+                    .open_room(Some("bearer".to_string()), room_open_params(), false)
+                    .await
+            });
+            let mut server = harness.context.connector.accept().await;
+            let _hello = server.next_frame().await;
+            server.send(welcome_talk(false));
+            let status = open.await.unwrap().unwrap();
+            let room = status.room.expect("an open room");
+            assert_eq!(room.guest_channels_available, offered);
+            assert!(!room.guest_channels, "the switch starts off (D3)");
+        }
+        // A PATCH answer (the door) keeps the offer in step with the web.
+        let harness = harness(true);
+        let _control =
+            crate::cloud_talk::open_talk_show_for_tests(&harness.context.slot, "sh_door", true);
+        let status = harness
+            .context
+            .set_door(Some("bearer".to_string()), true)
+            .await
+            .unwrap();
+        assert!(status.room.unwrap().guest_channels_available);
+    }
+
+    /// Plan 267 G2: the host's switch is its own PATCH (an older web that
+    /// refuses the field leaves the door alone), and the answer lands in the
+    /// room's status with the web's offer.
+    #[tokio::test]
+    async fn guest_channels_are_their_own_patch_and_reach_the_room_status() {
+        let harness = harness(true);
+        let _control =
+            crate::cloud_talk::open_talk_show_for_tests(&harness.context.slot, "sh_gc", true);
+        let before = lock(&harness.context.slot).status();
+        let room = before.room.expect("a room");
+        assert!(!room.guest_channels && !room.guest_channels_available);
+        let status = harness
+            .context
+            .set_guest_channels(Some("bearer".to_string()), true)
+            .await
+            .expect("the fake web takes it");
+        let room = status.room.expect("a room");
+        assert!(room.guest_channels);
+        assert!(room.guest_channels_available);
+        let patches = harness.context.web.room_patches.lock().unwrap().clone();
+        assert_eq!(
+            serde_json::to_value(patches.last().unwrap()).unwrap(),
+            json!({ "guestChannels": true })
+        );
+        // No bearer: refused before anything reaches the web.
+        assert!(
+            harness
+                .context
+                .set_guest_channels(None, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(harness.context.web.room_patches.lock().unwrap().len(), 1);
+    }
+
     /// Plan 224 D6: a take that records the camera refuses the lend, and
     /// nothing reaches the web.
     #[tokio::test(start_paused = true)]
@@ -8082,12 +8180,12 @@ mod tests {
         // desktop reads off air, the room stays open, the destinations are
         // forgotten so the next Go Live hands fresh ones over.
         let context = harness.context.clone();
-        let end = tokio::spawn(async move { context.legs_end().await });
+        let end = tokio::spawn(async move { context.legs_end_of(None).await });
         let frame = server.next_frame().await;
         assert_eq!(frame["kind"], "legs.end");
         assert_eq!(frame.as_object().unwrap().len(), 3, "no payload: {frame}");
         server.send(json!({ "t": "ack", "id": frame["id"], "ok": true }));
-        let status = end.await.unwrap().expect("legs.end is acked");
+        let status = end.await.unwrap().expect("legs.end is acked").status;
         let room = status.room.as_ref().unwrap();
         assert!(!room.live, "off air once the legs end");
         assert!(room.live_since.is_none());
@@ -8134,7 +8232,7 @@ mod tests {
         assert!(status.room.as_ref().unwrap().live_since.is_some());
         // A refusal names the runner's problem and changes nothing.
         let context = harness.context.clone();
-        let end = tokio::spawn(async move { context.legs_end().await });
+        let end = tokio::spawn(async move { context.legs_end_of(None).await });
         let frame = server.next_frame().await;
         assert_eq!(frame["kind"], "legs.end");
         server.send(
@@ -15454,7 +15552,7 @@ mod tests {
                 .await
                 .unwrap();
             harness.context.recording_start().await.unwrap();
-            harness.context.legs_end().await.unwrap();
+            harness.context.legs_end_of(None).await.unwrap();
         }
     }
 
@@ -15491,7 +15589,7 @@ mod tests {
             // The failing first request is observed while virtual time is
             // still inside the one-second retry gap.
             wait_until(|| web.destination_bodies().len() == 2).await;
-            harness.context.legs_end().await.unwrap();
+            harness.context.legs_end_of(None).await.unwrap();
             web.set_state(managed_talk_state(json!([]), true, 1));
             tokio::time::sleep(Duration::from_secs(2)).await;
             assert_eq!(
@@ -15818,7 +15916,7 @@ mod tests {
 
         // End livestream: `POST …/legs/end` with the addresses this
         // computer holds, cleared only after the answer. The room stays.
-        let status = harness.context.legs_end().await.unwrap();
+        let status = harness.context.legs_end_of(None).await.unwrap().status;
         assert_eq!(
             web.managed.lock().unwrap().legs_ends,
             vec![json!({ "destinations": [
@@ -15853,7 +15951,7 @@ mod tests {
             .unwrap()
             .route_errors
             .push_back(web_error(409, "cloud-legs-end-solo"));
-        let error = harness.context.legs_end().await.unwrap_err();
+        let error = harness.context.legs_end_of(None).await.unwrap_err();
         assert_eq!(
             error.to_string(),
             "Couldn't end the livestream: legs.end is for talk shows; a solo show ends with show.end. Try again, or close the room."
@@ -15879,6 +15977,202 @@ mod tests {
         }
     }
 
+    // Plan 265: a stop named for a show that is no longer the room's sends
+    // nothing and answers the status; the room's own show stops.
+    #[tokio::test(start_paused = true)]
+    async fn a_recording_stop_for_another_show_sends_nothing() {
+        let harness = harness(true);
+        managed_room(&harness).await;
+        let web = harness.context.web.clone();
+        harness.context.recording_start().await.unwrap();
+        let status = harness
+            .context
+            .recording_stop_of(Some("sh_other"), None)
+            .await
+            .unwrap();
+        assert_eq!(web.managed.lock().unwrap().recordings, vec![true]);
+        assert_eq!(
+            status.show.as_ref().map(|show| show.id.as_str()),
+            Some("sh_abc")
+        );
+        harness
+            .context
+            .recording_stop_of(Some("sh_abc"), None)
+            .await
+            .unwrap();
+        assert_eq!(web.managed.lock().unwrap().recordings, vec![true, false]);
+
+        // The room closed before a named stop arrived: its show is gone, so
+        // the status, not "The room is closed".
+        harness
+            .context
+            .close_room(Some("bearer".to_string()))
+            .await
+            .unwrap();
+        let status = harness
+            .context
+            .recording_stop_of(Some("sh_abc"), None)
+            .await
+            .unwrap();
+        assert!(status.show.is_none());
+        assert_eq!(web.managed.lock().unwrap().recordings, vec![true, false]);
+        // Unnamed, a closed room is still refused.
+        assert_eq!(
+            harness
+                .context
+                .recording_stop_of(None, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "The room is closed."
+        );
+    }
+
+    // Plan 265: the room records again by the time a stop for its earlier
+    // recording arrives. Nothing is sent; the running one's own stop works.
+    #[tokio::test(start_paused = true)]
+    async fn a_recording_stop_for_an_earlier_recording_sends_nothing() {
+        let harness = harness(true);
+        managed_room(&harness).await;
+        let web = harness.context.web.clone();
+        let run = || {
+            lock(&harness.context.slot)
+                .status()
+                .recording
+                .and_then(|recording| recording.run)
+        };
+        let heard = async |active: bool, expected: Option<u64>| {
+            let mut state = managed_talk_state(json!([]), false, 0);
+            state["recording"] = json!({ "active": active, "seconds": 1 });
+            web.set_state(state);
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while run().map(|run| run.number) != expected {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the room's recording is read");
+        };
+        heard(true, Some(1)).await;
+        let earlier = run();
+        heard(false, None).await;
+        heard(true, Some(2)).await;
+
+        let stop = |run| harness.context.recording_stop_of(Some("sh_abc"), run);
+        let status = stop(earlier).await.unwrap();
+        assert_eq!(status.recording.and_then(|recording| recording.run), run());
+        assert!(web.managed.lock().unwrap().recordings.is_empty());
+        stop(run()).await.unwrap();
+        assert_eq!(web.managed.lock().unwrap().recordings, vec![false]);
+    }
+
+    /// A managed room on air to two platforms.
+    async fn managed_room_on_air(harness: &Harness) {
+        managed_room(harness).await;
+        harness
+            .context
+            .talk_go_live(
+                Some("bearer".to_string()),
+                destinations(),
+                vec!["youtube".to_string(), "twitch".to_string()],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Plan 265: End livestream answered for a show that is no longer the
+    // room's sends nothing and leaves the one on air as it is.
+    #[tokio::test(start_paused = true)]
+    async fn ending_another_shows_livestream_sends_nothing() {
+        let harness = harness(true);
+        managed_room_on_air(&harness).await;
+        let web = harness.context.web.clone();
+        let generation = lock(&harness.context.slot)
+            .destinations_generation
+            .current();
+        let end = harness.context.legs_end_of(Some("sh_other")).await.unwrap();
+        assert_eq!(end.ended, None);
+        let sent = serde_json::to_value(&end).unwrap();
+        assert_eq!(sent.get("endedShowId"), None);
+        assert!(end.status.room.as_ref().unwrap().live);
+        assert!(web.managed.lock().unwrap().legs_ends.is_empty());
+        {
+            let runtime = lock(&harness.context.slot);
+            assert_eq!(runtime.show.as_ref().unwrap().destinations.len(), 2);
+            assert_eq!(
+                runtime.destinations_generation.current(),
+                generation,
+                "its recovery is not stopped either"
+            );
+        }
+
+        // Its own show ends as any End livestream does.
+        let end = harness.context.legs_end_of(Some("sh_abc")).await.unwrap();
+        assert_eq!(end.ended.as_deref(), Some("sh_abc"));
+        let sent = serde_json::to_value(&end).unwrap();
+        assert_eq!(sent["endedShowId"], "sh_abc");
+        assert_eq!(sent["show"]["id"], "sh_abc", "beside the status's fields");
+        assert!(!end.status.room.as_ref().unwrap().live);
+        assert_eq!(web.managed.lock().unwrap().legs_ends.len(), 1);
+
+        // The room closed first: the status, not "The room is closed".
+        harness
+            .context
+            .close_room(Some("bearer".to_string()))
+            .await
+            .unwrap();
+        let end = harness.context.legs_end_of(Some("sh_abc")).await.unwrap();
+        assert_eq!(end.ended, None);
+        assert_eq!(web.managed.lock().unwrap().legs_ends.len(), 1);
+        assert_eq!(
+            harness
+                .context
+                .legs_end_of(None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "The room is closed."
+        );
+    }
+
+    // The room's show is replaced while End livestream is on the wire: the
+    // answer, good or bad, settles nothing of the show that took its place.
+    #[tokio::test(start_paused = true)]
+    async fn the_answer_to_an_ended_livestream_never_settles_the_next_show() {
+        for refused in [false, true] {
+            let harness = harness(true);
+            managed_room_on_air(&harness).await;
+            let slot = harness.context.slot.clone();
+            {
+                let mut managed = harness.context.web.managed.lock().unwrap();
+                managed.during_legs_end = Some(Box::new(move || {
+                    lock(&slot).show.as_mut().unwrap().record.id = "sh_next".to_string();
+                }));
+                if refused {
+                    managed
+                        .route_errors
+                        .push_back(web_error(409, "cloud-legs-end-solo"));
+                }
+            }
+            let end = harness.context.legs_end_of(Some("sh_abc")).await;
+            match end {
+                Ok(end) => {
+                    assert!(!refused);
+                    assert_eq!(end.ended.as_deref(), Some("sh_abc"));
+                    let sent = serde_json::to_value(&end).unwrap();
+                    assert_eq!(sent["endedShowId"], "sh_abc");
+                    assert_eq!(sent["show"]["id"], "sh_next");
+                }
+                Err(_) => assert!(refused),
+            }
+            let runtime = lock(&harness.context.slot);
+            assert_eq!(runtime.show.as_ref().unwrap().destinations.len(), 2);
+            let room = runtime.status().room.unwrap();
+            assert!(room.live, "the next show stays on air");
+            assert_eq!(room.message, None);
+        }
+    }
+
     // Wire section 2.6: Record is `POST …/recording`, and each refusal
     // reads as the node path's does for the same case (the runner acks
     // `recording.start` with its `problem`).
@@ -15888,7 +16182,7 @@ mod tests {
         managed_room(&harness).await;
         let web = harness.context.web.clone();
         harness.context.recording_start().await.unwrap();
-        harness.context.recording_stop().await.unwrap();
+        harness.context.recording_stop_of(None, None).await.unwrap();
         assert_eq!(web.managed.lock().unwrap().recordings, vec![true, false]);
 
         let refuse =
@@ -15917,7 +16211,7 @@ mod tests {
         assert_eq!(
             harness
                 .context
-                .recording_stop()
+                .recording_stop_of(None, None)
                 .await
                 .unwrap_err()
                 .to_string(),

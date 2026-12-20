@@ -4,6 +4,7 @@
 //! corner pick writes the highlight's place into the overlay layout
 //! (Electron's `snapHighlightToAnchor`).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -69,6 +70,7 @@ use videorc_kit::{
     input::{Input, InputState},
     label::static_text_with_id,
     platform_glyph::PlatformMark,
+    popover::popup_surface,
     shortcut_keys::ShortcutKeys,
     switch::Switch,
     theme::{self, hsla},
@@ -156,7 +158,14 @@ impl HighlightAnchor {
 const COMPOSER_PLACEHOLDER: &str = "Message, /marker [title] or /clip…";
 const COMPOSER_PLACEHOLDER_LOCAL: &str = "/marker [title], /clip · Local commands";
 
-actions!(videorc_chat_composer, [AcceptComposerCompletion]);
+actions!(
+    videorc_chat_composer,
+    [
+        AcceptComposerCompletion,
+        ComposerCompletionPrev,
+        ComposerCompletionNext
+    ]
+);
 actions!(
     chat_list,
     [
@@ -199,12 +208,49 @@ pub fn bind_list_keys(cx: &mut App) {
 const COMPOSER_COMPLETIONS_CONTEXT: &str = "ChatComposerCompletions";
 const COMPOSER_COMPLETIONS_INPUT_PREDICATE: &str = "ChatComposerCompletions > Input";
 
+/// Tab accepts; Up and Down move the selection. Up/Down are bound rather
+/// than read from the raw key: a key binding runs before any key listener,
+/// so a field that claims Up/Down for itself would otherwise swallow them.
 fn composer_bindings() -> Vec<KeyBinding> {
-    vec![KeyBinding::new(
-        "tab",
-        AcceptComposerCompletion,
-        Some(COMPOSER_COMPLETIONS_INPUT_PREDICATE),
-    )]
+    vec![
+        KeyBinding::new(
+            "tab",
+            AcceptComposerCompletion,
+            Some(COMPOSER_COMPLETIONS_INPUT_PREDICATE),
+        ),
+        KeyBinding::new(
+            "up",
+            ComposerCompletionPrev,
+            Some(COMPOSER_COMPLETIONS_INPUT_PREDICATE),
+        ),
+        KeyBinding::new(
+            "down",
+            ComposerCompletionNext,
+            Some(COMPOSER_COMPLETIONS_INPUT_PREDICATE),
+        ),
+    ]
+}
+
+/// The completion row Up (`forward: false`) or Down moves to, wrapping
+/// at both ends.
+fn step_completion(index: usize, count: usize, forward: bool) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let index = index.min(count - 1);
+    if forward {
+        (index + 1) % count
+    } else {
+        (index + count - 1) % count
+    }
+}
+
+/// The floating completion list's height cap: the room above the composer
+/// (its top, less the 4 px gap and an 8 px window margin), at most the
+/// list's own 384 px. The list floats over the chat rather than pushing it
+/// out of a short window.
+fn completion_popup_max_height(composer_top: gpui::Pixels) -> f32 {
+    (f32::from(composer_top) - 12.).clamp(96., 384.)
 }
 
 /// Binds composer completion keys. Call once after `app::tab_focus::init`.
@@ -320,6 +366,12 @@ pub struct ChatPane {
     completion_index: usize,
     /// Esc dismissed the completion list until the next edit.
     completion_dismissed: bool,
+    /// The completion list's scroll, kept across renders so a redraw does
+    /// not snap it back to the top.
+    completion_scroll: ScrollHandle,
+    /// Where the composer was last painted: the floating completion list
+    /// stands on its top edge.
+    composer_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// Marker and clip availability + voice-marker status (P973, P977).
     marker_context: MarkerContextState,
     /// Banners known to the window for `/banner` commands and completions.
@@ -416,6 +468,7 @@ impl ChatPane {
             InputEvent::Change => {
                 this.completion_index = 0;
                 this.completion_dismissed = false;
+                this.completion_scroll.scroll_to_item(0);
                 if state.read(cx).value().trim().is_empty() {
                     this.is_sidekick_draft = false;
                 }
@@ -557,6 +610,8 @@ impl ChatPane {
             pending_draft: None,
             completion_index: 0,
             completion_dismissed: false,
+            completion_scroll: ScrollHandle::new(),
+            composer_bounds: Rc::new(Cell::new(None)),
             marker_context: MarkerContextState::default(),
             banners: Vec::new(),
             sounds: Vec::new(),
@@ -1526,6 +1581,31 @@ impl ChatPane {
     /// Whether a send can go out (writable destinations + a session).
     pub fn can_send(&self) -> bool {
         self.can_send
+    }
+
+    /// Up/Down in the composer while completions show: moves the selection
+    /// and scrolls it into view. `false` (the key goes on to the field) while
+    /// an IME composes, or with no list.
+    fn move_completion(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.draft.update(cx, |input, cx| {
+            gpui::EntityInputHandler::marked_text_range(input, window, cx).is_some()
+        }) {
+            return false;
+        }
+        let draft = self.draft.read(cx).value().to_string();
+        let count = self.current_completions(&draft).len();
+        if count == 0 {
+            return false;
+        }
+        self.completion_index = step_completion(self.completion_index, count, forward);
+        self.completion_scroll.scroll_to_item(self.completion_index);
+        cx.notify();
+        true
     }
 
     fn current_completions(&self, draft: &str) -> Vec<CompletionRow> {
@@ -3033,7 +3113,8 @@ impl Render for ChatPane {
         let latest = latest_by_message(&self.operations);
         let requesting = self.requesting.clone();
         let pictures = self.pictures.clone();
-        let completion_scroll = ScrollHandle::new();
+        let completion_scroll = self.completion_scroll.clone();
+        let composer_bounds = self.composer_bounds.get();
         let show_jump = !self.following && !shown.is_empty();
         let (jump_label, jump_name) = view::jump_chip(self.unread, self.incomplete);
         let list_focused = self.list_focus.is_focused(window);
@@ -3378,6 +3459,7 @@ impl Render for ChatPane {
                 pane.child(
                     div()
                         .id("chat-composer")
+                        .relative()
                         .flex_none()
                         .w_full()
                         .flex()
@@ -3404,19 +3486,6 @@ impl Render for ChatPane {
                                                     this.completion_dismissed = true;
                                                     cx.notify();
                                                     cx.stop_propagation();
-                                                } else if key == "down" && completion_count > 0 {
-                                                    this.completion_index = (this.completion_index
-                                                        + 1)
-                                                        % completion_count;
-                                                    cx.notify();
-                                                    cx.stop_propagation();
-                                                } else if key == "up" && completion_count > 0 {
-                                                    this.completion_index = (this.completion_index
-                                                        + completion_count
-                                                        - 1)
-                                                        % completion_count;
-                                                    cx.notify();
-                                                    cx.stop_propagation();
                                                 }
                                             },
                                         ))
@@ -3426,6 +3495,20 @@ impl Render for ChatPane {
                                                 |this, _: &AcceptComposerCompletion, window, cx| {
                                                     this.accept_selected_completion(window, cx);
                                                     cx.stop_propagation();
+                                                },
+                                            ))
+                                            .on_action(cx.listener(
+                                                |this, _: &ComposerCompletionPrev, window, cx| {
+                                                    if !this.move_completion(false, window, cx) {
+                                                        cx.propagate();
+                                                    }
+                                                },
+                                            ))
+                                            .on_action(cx.listener(
+                                                |this, _: &ComposerCompletionNext, window, cx| {
+                                                    if !this.move_completion(true, window, cx) {
+                                                        cx.propagate();
+                                                    }
                                                 },
                                             ))
                                         })
@@ -3461,12 +3544,28 @@ impl Render for ChatPane {
                                         }),
                                 ),
                         )
-                        .when(!completions.is_empty(), |composer| {
-                            let this = this.clone();
-                            let rows = completions.clone();
-                            composer.child(
-                                CommandList::new("chat-completions", &completion_scroll).children(
-                                    rows.into_iter().enumerate().map(|(index, row)| {
+                        // Measures the composer for the floating list.
+                        .child({
+                            let cell = self.composer_bounds.clone();
+                            gpui::canvas(
+                                move |bounds, _, _| cell.set(Some(bounds)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                        })
+                        .when_some(
+                            composer_bounds.filter(|_| !completions.is_empty()),
+                            |composer, bounds| {
+                                let this = this.clone();
+                                let rows = completions.clone();
+                                // Floats above the composer, over the chat: in the
+                                // flow it grew the composer and squeezed the list
+                                // to nothing in a short window.
+                                let list = CommandList::new("chat-completions", &completion_scroll)
+                                    .children(rows.into_iter().enumerate().map(|(index, row)| {
                                         let this = this.clone();
                                         let picked = row.clone();
                                         let title = if row.value == EDIT_CHAT_COMMANDS {
@@ -3486,10 +3585,31 @@ impl Render for ChatPane {
                                                 });
                                             },
                                         )
-                                    }),
-                                ),
-                            )
-                        })
+                                    }));
+                                composer.child(gpui::deferred(
+                                    gpui::anchored()
+                                        .position(gpui::point(
+                                            bounds.left() + px(8.),
+                                            bounds.top() - px(4.),
+                                        ))
+                                        .anchor(gpui::Anchor::BottomLeft)
+                                        .snap_to_window_with_margin(px(8.))
+                                        .child(
+                                            popup_surface(t)
+                                                .id("chat-completions-float")
+                                                .occlude()
+                                                .w(bounds.size.width - px(16.))
+                                                .max_h(px(completion_popup_max_height(
+                                                    bounds.top(),
+                                                )))
+                                                .flex()
+                                                .flex_col()
+                                                .overflow_hidden()
+                                                .child(list),
+                                        ),
+                                ))
+                            },
+                        )
                         .children(voice_status_line)
                         .children(notice_line)
                         .children(sidekick_draft_hint)
@@ -3958,6 +4078,101 @@ mod tests {
         assert!(to_load.is_empty());
         assert!(cache.is_empty());
         assert_eq!(evicted.len(), 2);
+    }
+
+    /// Bug hunt 2026-12-19 #11: Up and Down move the completion selection
+    /// through bindings in the completions context, bound after the field's
+    /// own Up/Down so they come first whatever the field does with them.
+    #[test]
+    fn up_and_down_move_the_completion_only_while_completions_show() {
+        use gpui::{Action, KeyContext, Keymap, Keystroke};
+
+        actions!(chat_arrow_test, [FieldUp, FieldDown]);
+
+        let mut keymap = Keymap::default();
+        // The field's own (gpui-base binds `up`/`down` in `Input`), first,
+        // as `videorc_kit::init` runs before `init_composer_keys`.
+        keymap.add_bindings([
+            KeyBinding::new("up", FieldUp, Some("Input")),
+            KeyBinding::new("down", FieldDown, Some("Input")),
+        ]);
+        keymap.add_bindings(composer_bindings());
+        let first = |key: &'static str, stack: &[&str]| -> String {
+            let contexts: Vec<KeyContext> = stack
+                .iter()
+                .map(|ctx| KeyContext::parse(ctx).unwrap())
+                .collect();
+            let (found, _) =
+                keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &contexts);
+            found.first().unwrap().action().name().to_string()
+        };
+        let open = ["TabRoot", COMPOSER_COMPLETIONS_CONTEXT, "Input"];
+        assert_eq!(first("up", &open), ComposerCompletionPrev.name());
+        assert_eq!(first("down", &open), ComposerCompletionNext.name());
+        let closed = ["TabRoot", "Input"];
+        assert_eq!(first("up", &closed), FieldUp.name());
+        assert_eq!(first("down", &closed), FieldDown.name());
+    }
+
+    #[test]
+    fn completion_steps_wrap_at_both_ends() {
+        assert_eq!(step_completion(0, 3, true), 1);
+        assert_eq!(step_completion(2, 3, true), 0);
+        assert_eq!(step_completion(0, 3, false), 2);
+        assert_eq!(step_completion(1, 3, false), 0);
+        assert_eq!(step_completion(9, 3, true), 0, "a stale index clamps first");
+        assert_eq!(step_completion(0, 0, true), 0);
+    }
+
+    /// Bug hunt 2026-12-19 #11: the list floats above the composer, no
+    /// taller than the room above it.
+    #[test]
+    fn the_floating_completions_fit_above_the_composer() {
+        assert_eq!(completion_popup_max_height(px(900.)), 384.);
+        assert_eq!(completion_popup_max_height(px(300.)), 288.);
+        assert_eq!(completion_popup_max_height(px(40.)), 96.);
+    }
+
+    /// The composer's completion wrapper around the real kit field.
+    struct ArrowRig {
+        draft: Entity<InputState>,
+        prev: usize,
+        next: usize,
+    }
+
+    impl Render for ArrowRig {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context(COMPOSER_COMPLETIONS_CONTEXT)
+                .on_action(cx.listener(|this, _: &ComposerCompletionPrev, _, _| this.prev += 1))
+                .on_action(cx.listener(|this, _: &ComposerCompletionNext, _, _| this.next += 1))
+                .child(Input::new("chat-draft", &self.draft))
+        }
+    }
+
+    /// Bug hunt 2026-12-19 #11, end to end through GPUI's dispatch: with the
+    /// focus in the single-line kit field, Up and Down reach the composer.
+    #[gpui::test]
+    fn arrows_in_the_draft_reach_the_completions(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            videorc_kit::init(cx);
+            init_composer_keys(cx);
+        });
+        let (view, window) = cx.add_window_view(|window, cx| ArrowRig {
+            draft: cx.new(|cx| InputState::new(window, cx)),
+            prev: 0,
+            next: 0,
+        });
+        window.run_until_parked();
+        window.update(|window, cx| {
+            let focus = view.read(cx).draft.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("down down up");
+        window.run_until_parked();
+        let (prev, next) = view.read_with(window, |rig, _| (rig.prev, rig.next));
+        assert_eq!((prev, next), (1, 2));
     }
 
     #[test]

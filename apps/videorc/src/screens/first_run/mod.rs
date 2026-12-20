@@ -332,6 +332,34 @@ enum CameraShape {
     Circle,
 }
 
+impl CameraShape {
+    /// `cameraShapePatch`'s word.
+    fn id(self) -> &'static str {
+        match self {
+            CameraShape::Rectangle => "rectangle",
+            CameraShape::Rounded => "rounded",
+            CameraShape::Circle => "circle",
+        }
+    }
+}
+
+/// The look the Studio has now (`useFirstRunLook` reads
+/// `captureConfig.layout`): its orientation and its camera's shape, so the
+/// step opens on what Studio shows, a replay too.
+fn look_of(layout: &videorc_app_core::protocol::LayoutSettings) -> (Orientation, CameraShape) {
+    let orientation = if layout.layout_preset.is_vertical() {
+        Orientation::Vertical
+    } else {
+        Orientation::Horizontal
+    };
+    let shape = match layout.camera_shape {
+        videorc_app_core::protocol::CameraShape::Rectangle => CameraShape::Rectangle,
+        videorc_app_core::protocol::CameraShape::Rounded => CameraShape::Rounded,
+        videorc_app_core::protocol::CameraShape::Circle => CameraShape::Circle,
+    };
+    (orientation, shape)
+}
+
 impl EventEmitter<OpenPage> for FirstRunScreen {}
 
 impl FirstRunScreen {
@@ -656,6 +684,10 @@ impl FirstRunScreen {
         }
         let platform = Some(self.platform());
         self.mode = SetupMode::Replay { return_to };
+        // A setup already open keeps the look it shows.
+        if !self.open {
+            self.sync_look_from_studio();
+        }
         self.goal = setting_text(&self.studio, fr::FIRST_RUN_KEY)
             .as_deref()
             .and_then(|value| fr::parse_record(Some(value)))
@@ -691,6 +723,10 @@ impl FirstRunScreen {
     pub fn open_first_run(&mut self, step: Step, goal: Option<Goal>, cx: &mut Context<Self>) {
         let platform = Some(self.platform());
         self.mode = SetupMode::FirstRun;
+        // A setup already open keeps the look it shows.
+        if !self.open {
+            self.sync_look_from_studio();
+        }
         self.goal = goal;
         let steps = fr::steps_for(goal, platform);
         self.step = steps
@@ -1106,6 +1142,54 @@ impl FirstRunScreen {
         let studio = self.studio.clone();
         self.runtime
             .spawn(async move { studio.set_system_audio_enabled(enabled).await });
+        cx.notify();
+    }
+
+    /// Look's orientation and shape as the Studio has them now, and the
+    /// layout the Studio's own (not one remembered from an earlier opening).
+    fn sync_look_from_studio(&mut self) {
+        let snapshot = self.studio.snapshot();
+        let (orientation, shape) = look_of(&snapshot.settings.capture.layout);
+        self.orientation = orientation;
+        self.camera_shape = shape;
+        self.layout_preset = None;
+    }
+
+    /// Look's Orientation (`setOrientation`): the Studio switches at once,
+    /// to the scene on stream's layout for it (or the orientation's
+    /// default), and the cards follow the Studio's layout.
+    fn set_orientation(&mut self, orientation: Orientation, cx: &mut Context<Self>) {
+        if orientation == self.orientation
+            || fr::replay_locked(&self.studio.snapshot().session.status)
+        {
+            return;
+        }
+        self.orientation = orientation;
+        self.layout_preset = None;
+        let vertical = orientation == Orientation::Vertical;
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            if !studio.switch_orientation(vertical).await {
+                eprintln!("[videorc-app] Setup: the orientation didn't change");
+            }
+        });
+        cx.notify();
+    }
+
+    /// Look's Camera shape (`setShape`): written to the Studio at once
+    /// (`cameraShapePatch`), as the Scene page's shape control writes it.
+    fn set_camera_shape(&mut self, shape: CameraShape, cx: &mut Context<Self>) {
+        if shape == self.camera_shape || fr::replay_locked(&self.studio.snapshot().session.status) {
+            return;
+        }
+        self.camera_shape = shape;
+        let patch = videorc_app_core::editor::inspector::camera_shape_patch(shape.id());
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            if !studio.apply_camera_preset(patch, false).await {
+                eprintln!("[videorc-app] Setup: the camera shape didn't change");
+            }
+        });
         cx.notify();
     }
 
@@ -2348,12 +2432,12 @@ fn look_body(
         let entity = entity.clone();
         move |value, _, cx| {
             entity.update(cx, |this, cx| {
-                this.orientation = if value.as_ref() == "vertical" {
+                let orientation = if value.as_ref() == "vertical" {
                     Orientation::Vertical
                 } else {
                     Orientation::Horizontal
                 };
-                cx.notify();
+                this.set_orientation(orientation, cx);
             })
         }
     });
@@ -2364,22 +2448,18 @@ fn look_body(
         .option(Segment::new("rectangle", "Rectangle"))
         .option(Segment::new("rounded", "Rounded"))
         .option(Segment::new("circle", "Circle"))
-        .value(Some(SharedString::from(match screen.camera_shape {
-            CameraShape::Rectangle => "rectangle",
-            CameraShape::Rounded => "rounded",
-            CameraShape::Circle => "circle",
-        })))
+        .value(Some(SharedString::from(screen.camera_shape.id())))
         .disabled(locked);
     shape = shape.on_change({
         let entity = entity.clone();
         move |value, _, cx| {
             entity.update(cx, |this, cx| {
-                this.camera_shape = match value.as_ref() {
+                let shape = match value.as_ref() {
                     "rounded" => CameraShape::Rounded,
                     "circle" => CameraShape::Circle,
                     _ => CameraShape::Rectangle,
                 };
-                cx.notify();
+                this.set_camera_shape(shape, cx);
             })
         }
     });
@@ -3024,6 +3104,45 @@ fn destinations_body(
 #[cfg(test)]
 mod tests {
     use super::{CARD_PADDING, ShellSurface, card_column, shell_surface_for};
+
+    /// Bug hunt 2026-12-19 record 5.1: setup's Look opens on the Studio's
+    /// own orientation and camera shape (a replay too), never a hardcoded
+    /// Horizontal / Rectangle, and each shape names its patch word.
+    #[test]
+    fn look_opens_on_the_studios_orientation_and_shape() {
+        use super::{CameraShape, Orientation, look_of};
+        use videorc_app_core::protocol::{
+            CameraShape as Wire, LayoutPreset, LayoutSettings, default_layout_settings,
+        };
+        let layout = |preset: LayoutPreset, shape: Wire| -> LayoutSettings {
+            LayoutSettings {
+                layout_preset: preset,
+                camera_shape: shape,
+                ..default_layout_settings()
+            }
+        };
+        assert_eq!(
+            look_of(&layout(LayoutPreset::VerticalCameraTop, Wire::Circle)),
+            (Orientation::Vertical, CameraShape::Circle)
+        );
+        assert_eq!(
+            look_of(&layout(LayoutPreset::ScreenCamera, Wire::Rounded)),
+            (Orientation::Horizontal, CameraShape::Rounded)
+        );
+        assert_eq!(
+            look_of(&layout(LayoutPreset::ScreenCamera, Wire::Rectangle)).1,
+            CameraShape::Rectangle
+        );
+        // Each shape's patch word is the wire's own.
+        for (shape, wire) in [
+            (CameraShape::Rectangle, Wire::Rectangle),
+            (CameraShape::Rounded, Wire::Rounded),
+            (CameraShape::Circle, Wire::Circle),
+        ] {
+            assert_eq!(serde_json::to_value(&wire).unwrap(), shape.id());
+        }
+    }
+
     use gpui::{Bounds, Pixels, TestAppContext, div, prelude::*, px, relative};
 
     /// A window `height` tall holding the card as `render` builds it (no

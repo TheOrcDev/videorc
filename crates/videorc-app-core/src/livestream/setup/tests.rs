@@ -541,3 +541,20 @@ fn clips_alone_leave_destinations_editable_but_output_and_pending_transitions_lo
     snapshot.session.status.state = RecordingState::Idle;
     check(&snapshot, false);
 }
+
+#[test]
+fn full_url_mode_says_the_key_is_in_the_url_not_server_and_key() {
+    let mut capture = config();
+    let platforms = PlatformsState::default();
+    let guidance = |capture: &Value| {
+        let view = setup_view(&input(capture, &platforms), &PageMemory::default());
+        card(&view, "custom").guidance.clone().map(|(line, _)| line)
+    };
+    assert_eq!(
+        guidance(&capture).as_deref(),
+        Some(copy::GUIDANCE_CUSTOM),
+        "Server + key"
+    );
+    capture["streaming"]["targets"][8]["urlMode"] = json!("full-url");
+    assert_eq!(guidance(&capture).as_deref(), Some(copy::GUIDANCE_FULL_URL));
+}

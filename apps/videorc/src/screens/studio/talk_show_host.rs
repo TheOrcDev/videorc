@@ -164,6 +164,9 @@ pub struct TalkShowRoomHost {
     talk_show: Entity<Mirror<TalkShowRoomView>>,
     /// App user-data root: managed backgrounds live under `background-assets`.
     user_data_dir: PathBuf,
+    /// The backend's folders: the takeover pictures (`Screens`) are there,
+    /// not in the app's data folder on Linux.
+    folders: crate::app::managed_folders::ManagedFolders,
     recording_watch: CloudRecordingWatch,
     last_host_identity: Option<String>,
     last_recording_active: bool,
@@ -249,6 +252,7 @@ impl TalkShowRoomHost {
         runtime: tokio::runtime::Handle,
         talk_show: Entity<Mirror<TalkShowRoomView>>,
         user_data_dir: PathBuf,
+        folders: crate::app::managed_folders::ManagedFolders,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&talk_show, |host, mirror, cx| {
@@ -547,6 +551,7 @@ impl TalkShowRoomHost {
             runtime,
             talk_show,
             user_data_dir,
+            folders,
             recording_watch: CloudRecordingWatch::default(),
             last_host_identity: None,
             last_recording_active: false,
@@ -733,9 +738,10 @@ impl TalkShowRoomHost {
         self.room_media.as_ref()
     }
 
-    /// The app's data folder (the managed `Screens` and `Banners` live in it).
-    pub fn user_data_dir(&self) -> &std::path::Path {
-        &self.user_data_dir
+    /// The backend's managed `Screens` folder, where the takeover pictures
+    /// live (`~/.videorc/Screens` on Linux).
+    pub fn screens_dir(&self) -> PathBuf {
+        self.folders.screens()
     }
 
     /// What the room's program pages draw of the avatar, the graphics and the
