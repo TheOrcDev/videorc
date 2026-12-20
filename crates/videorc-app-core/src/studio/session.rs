@@ -296,6 +296,25 @@ pub enum StopOrigin {
     Quit,
     /// The main window is closing while on air (⌘W).
     CloseWindow,
+    /// The menu bar item's Stop recording or End livestream. While on air it
+    /// asks first, as an in-app stop does: the app brings the main window
+    /// forward so the question is seen (never the hotkey's arm, never a
+    /// silent end).
+    MenuBar,
+}
+
+/// What a stop is for, as its caller saw it (plan 265). One held to a target
+/// never stops anything that began after it ([`SessionState::reaches`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopTarget {
+    /// The local session with this id.
+    Session(String),
+    /// This Studio's start by its number, from the press until the session
+    /// it became ends: what "Stop recording" and "Cancel livestream" are for
+    /// before the backend has named the session.
+    Start(u64),
+    /// The talk show with this id: its livestream, or its cloud recording.
+    Show(String),
 }
 
 /// What the app does once the livestream ended for a quit or close question.
@@ -384,9 +403,9 @@ pub enum StopDecision {
 }
 
 /// `stopDecision`: a recording that is not live stops at once from every
-/// origin; while live, an in-app stop and the app leaving ask first, a
-/// global hotkey arms and stops on a second press within the window, and
-/// Stream Deck and phone intents stop at once.
+/// origin; while live, an in-app stop, the menu bar item and the app leaving
+/// ask first, a global hotkey arms and stops on a second press within the
+/// window, and Stream Deck and phone intents stop at once.
 pub fn stop_decision(
     origin: StopOrigin,
     live: bool,
@@ -595,7 +614,33 @@ pub struct SessionState {
     /// resume the stream".
     start_resumes: bool,
     start_pending: bool,
+    /// Counts this Studio's starts ([`StopTarget::Start`]).
+    start_number: u64,
+    /// What the last start asked for ([`Self::pending_intent`]).
+    start_intent: Option<SessionStartIntent>,
+    /// The session the last start became, once it answered.
+    started_session: Option<String>,
+    /// The start's request went out, once it has ([`Self::mark_start_sent`]).
+    start_sent: Option<StartSent>,
     stop_pending: bool,
+    /// How many statuses have been read, so an answer can tell whether one
+    /// was heard after its request went out.
+    reports: u64,
+    stop_sent: Option<StopSent>,
+}
+
+/// What ran here as a start's request went out.
+#[derive(Debug, Clone)]
+struct StartSent {
+    running: Option<String>,
+}
+
+/// The session `session.stop` was for, and what had been heard, as it went
+/// out.
+#[derive(Debug, Clone)]
+struct StopSent {
+    reports: u64,
+    session: Option<String>,
 }
 
 /// `idle_status()` on the backend, as the Studio starts.
@@ -643,7 +688,13 @@ impl SessionState {
             start_lifecycle: None,
             start_resumes: false,
             start_pending: false,
+            start_number: 0,
+            start_intent: None,
+            started_session: None,
+            start_sent: None,
             stop_pending: false,
+            reports: 0,
+            stop_sent: None,
         }
     }
 
@@ -704,6 +755,107 @@ impl SessionState {
         self.armed_at
     }
 
+    /// What the start in flight asked for, until it answers.
+    /// [`Self::active_intent`] goes earlier when the start takes over from
+    /// the Clips buffer, whose last status ends that session in the middle
+    /// of the start.
+    pub fn pending_intent(&self) -> Option<SessionStartIntent> {
+        self.start_intent.filter(|_| self.start_pending)
+    }
+
+    /// What a stop asked for now is for; none while nothing runs. While a
+    /// start is pending it is that start, whatever the status says: the
+    /// Clips buffer it takes over from still reports its own. None for a
+    /// status that names no session while no start here has one either (a
+    /// Studio that connected as the backend finalizes another's): there is
+    /// nothing a stop could be held to.
+    pub fn stop_target(&self) -> Option<StopTarget> {
+        if self.start_pending {
+            return Some(StopTarget::Start(self.start_number));
+        }
+        if !self.is_active() {
+            return None;
+        }
+        match &self.status.session_id {
+            Some(id) => Some(StopTarget::Session(id.clone())),
+            None => self
+                .started_session
+                .is_some()
+                .then_some(StopTarget::Start(self.start_number)),
+        }
+    }
+
+    /// `target`, named by its session once its start has answered.
+    pub fn resolve_stop_target(&self, target: &StopTarget) -> StopTarget {
+        match (target, &self.started_session) {
+            (StopTarget::Start(number), Some(id))
+                if *number == self.start_number && !self.start_pending =>
+            {
+                StopTarget::Session(id.clone())
+            }
+            _ => target.clone(),
+        }
+    }
+
+    /// Whether `target` is what runs (or starts) here now. A talk show never
+    /// is: the Studio reads that one from the cloud.
+    pub fn reaches(&self, target: &StopTarget) -> bool {
+        match self.resolve_stop_target(target) {
+            StopTarget::Session(id) => {
+                self.is_active()
+                    && match &self.status.session_id {
+                        Some(running) => *running == id,
+                        // A status that names none (a stop's finalizing, read
+                        // again after a reconnect) is the last start's.
+                        None => matches!(target, StopTarget::Start(_)),
+                    }
+            }
+            StopTarget::Start(number) => {
+                number == self.start_number
+                    && (self.start_pending
+                        || (self.is_active() && self.status.session_id.is_none()))
+            }
+            StopTarget::Show(_) => false,
+        }
+    }
+
+    /// The start's request goes out now. A session already running is another
+    /// client's: the backend has one slot, so it can't become this start's.
+    pub fn mark_start_sent(&mut self) {
+        if self.start_pending {
+            self.start_sent = Some(StartSent {
+                running: self.running_session(),
+            });
+        }
+    }
+
+    /// The session that runs, the Clips buffer left out.
+    fn running_session(&self) -> Option<String> {
+        self.status
+            .session_id
+            .clone()
+            .filter(|_| self.is_active() && !self.status.replay_only)
+    }
+
+    /// The session that began after the start's request went out: the start's
+    /// own, as far as the statuses can say. None for a start never sent.
+    fn session_since_start_sent(&self) -> Option<String> {
+        let sent = self.start_sent.as_ref()?;
+        self.running_session()
+            .filter(|id| sent.running.as_ref() != Some(id))
+    }
+
+    /// The session pushed while the start's request was out is that start's,
+    /// though its answer never said so: it was dropped, its answer is unknown
+    /// (the deadline, a lost connection), or it failed after the session ran
+    /// (a cloud Resume waits for the show). Not for a start the backend
+    /// refused: a session that runs then is another's (#1270).
+    pub fn adopt_started_session(&mut self) {
+        if let Some(id) = self.session_since_start_sent() {
+            self.started_session = Some(id);
+        }
+    }
+
     // --- the recording.status event ---
 
     /// A status the backend pushed (`recording.status`), or read at
@@ -713,6 +865,7 @@ impl SessionState {
         incoming: RecordingStatus,
         now: Instant,
     ) -> Vec<SessionEffect> {
+        self.reports += 1;
         // A `stopping` that arrives after the same session's terminal status
         // is the reordered tail of a stop (the event and the answer to
         // `session.stop` travel on different lanes): the terminal status
@@ -950,6 +1103,10 @@ impl SessionState {
             return false;
         }
         self.start_pending = true;
+        self.start_number += 1;
+        self.start_intent = Some(intent);
+        self.started_session = None;
+        self.start_sent = None;
         self.start_resumes = false;
         self.active_intent = Some(intent);
         self.start_failure = None;
@@ -991,6 +1148,7 @@ impl SessionState {
         });
         let resolution = reconcile_start_response(response, authoritative.as_ref());
         let effects = self.apply_reported_status(resolution.status.clone(), now);
+        self.started_session = resolution.status.session_id.clone();
         self.start_pending = false;
         self.start_resumes = false;
         self.start_lifecycle = None;
@@ -1046,11 +1204,14 @@ impl SessionState {
             idle.message = Some(READY_TO_START_MESSAGE.to_string());
             self.apply_status(idle);
         }
-        // A session pushed while the start ran is this start's: it keeps its
-        // intent.
-        if !self.is_active() {
+        // A session that began once the request was out is this start's: it
+        // keeps its intent. Any other is another client's.
+        if !self.is_active()
+            || (self.status.session_id.is_some() && self.session_since_start_sent().is_none())
+        {
             self.active_intent = None;
         }
+        self.adopt_started_session();
         self.start_pending = false;
         self.start_resumes = false;
         self.start_lifecycle = None;
@@ -1187,15 +1348,39 @@ impl SessionState {
         true
     }
 
-    /// The answer to `session.stop`.
+    /// `session.stop` goes out now, for `session` when one is known.
+    pub fn mark_stop_sent(&mut self, session: Option<String>) {
+        self.stop_sent = Some(StopSent {
+            reports: self.reports,
+            session,
+        });
+    }
+
+    /// The answer to `session.stop`. A status heard since the request went
+    /// out is newer than one about another session, and another session that
+    /// began since is newer than this one's end: both stay.
     pub fn finish_stop(&mut self, response: RecordingStatus, now: Instant) -> Vec<SessionEffect> {
         self.stop_pending = false;
+        let sent = self.stop_sent.take();
+        let others = |status: &RecordingStatus, session: &String| {
+            is_active_state(&status.state)
+                && status.session_id.as_ref().is_some_and(|id| id != session)
+        };
+        if sent.is_some_and(|sent| {
+            sent.reports != self.reports
+                && sent.session.is_some_and(|session| {
+                    others(&response, &session) || others(&self.status, &session)
+                })
+        }) {
+            return Vec::new();
+        }
         self.apply_reported_status(response, now)
     }
 
     /// `session.stop` failed, or was not needed.
     pub fn end_stop(&mut self) {
         self.stop_pending = false;
+        self.stop_sent = None;
     }
 
     /// `health.event` `recording-stop-finalize-overrun` (B-16).
@@ -1297,6 +1482,49 @@ mod tests {
     }
 
     #[test]
+    fn the_clips_buffer_s_end_leaves_the_pending_start_s_intent_and_target() {
+        let now = Instant::now();
+        let ring = |state| RecordingStatus {
+            replay_only: true,
+            ..status(state, Some("ring"))
+        };
+        let live = SessionStartIntent::livestream(false);
+        let mut session = SessionState::new();
+        assert_eq!(session.pending_intent(), None);
+        session.apply_reported_status(ring(RecordingState::Recording), now);
+        assert!(session.begin_start(live));
+        for state in [RecordingState::Stopping, RecordingState::Idle] {
+            session.apply_reported_status(ring(state), now);
+            assert_eq!(session.pending_intent(), Some(live));
+            assert_eq!(session.stop_target(), Some(StopTarget::Start(1)));
+        }
+        session.fail_start("No.".to_string(), now);
+        assert_eq!(session.pending_intent(), None);
+        assert_eq!(session.stop_target(), None);
+    }
+
+    #[test]
+    fn a_start_s_stop_target_becomes_its_session_and_never_another() {
+        let now = Instant::now();
+        let mut session = SessionState::new();
+        assert_eq!(session.stop_target(), None);
+        assert!(session.begin_start(SessionStartIntent::RECORD));
+        let first = session.stop_target().expect("the start");
+        assert!(session.reaches(&first));
+        session.finish_start(status(RecordingState::Recording, Some("s1")), now);
+        let s1 = StopTarget::Session("s1".to_string());
+        assert_eq!(session.resolve_stop_target(&first), s1);
+        assert!(session.reaches(&first) && session.reaches(&s1));
+        // Another session, then another start of this Studio's.
+        session.apply_reported_status(status(RecordingState::Recording, Some("s2")), now);
+        assert!(!session.reaches(&first) && !session.reaches(&s1));
+        session.apply_reported_status(status(RecordingState::Idle, Some("s2")), now);
+        assert!(session.begin_start(SessionStartIntent::RECORD));
+        assert!(!session.reaches(&first));
+        assert!(!session.reaches(&StopTarget::Show("s1".to_string())));
+    }
+
+    #[test]
     fn a_dropped_start_goes_back_to_idle_without_a_failure() {
         let now = Instant::now();
         let mut session = SessionState::new();
@@ -1310,13 +1538,89 @@ mod tests {
         // The next press starts again.
         assert!(session.begin_start(SessionStartIntent::RECORD));
 
-        // A session pushed while the start ran stays, with its intent.
+        // A session pushed once the request was out stays, with its intent.
+        session.mark_start_sent();
         session.apply_reported_status(status(RecordingState::Recording, Some("s1")), now);
         assert!(session.abandon_start());
         assert_eq!(session.phase(), SessionPhase::Recording);
         assert_eq!(session.active_intent(), Some(SessionStartIntent::RECORD));
         // An answered start leaves nothing to abandon.
         assert!(!session.abandon_start());
+    }
+
+    #[test]
+    fn only_a_session_begun_since_the_request_is_the_start_s() {
+        let now = Instant::now();
+        let running = |id| status(RecordingState::Recording, Some(id));
+        // Another client's session, while ours had asked for nothing yet.
+        let mut session = SessionState::new();
+        assert!(session.begin_start(SessionStartIntent::livestream(false)));
+        let start = session.stop_target().expect("the start");
+        session.apply_reported_status(running("theirs"), now);
+        assert!(session.abandon_start());
+        assert_eq!(session.active_intent(), None);
+        assert!(!session.reaches(&start));
+        session.apply_reported_status(status(RecordingState::Idle, Some("theirs")), now);
+
+        // It ran before the request went out, and still does: not ours.
+        assert!(session.begin_start(SessionStartIntent::RECORD));
+        let start = session.stop_target().expect("the start");
+        session.apply_reported_status(running("theirs-2"), now);
+        session.mark_start_sent();
+        assert!(session.abandon_start());
+        assert!(!session.reaches(&start));
+        session.apply_reported_status(status(RecordingState::Idle, Some("theirs-2")), now);
+
+        // It began once the request was out.
+        assert!(session.begin_start(SessionStartIntent::RECORD));
+        let start = session.stop_target().expect("the start");
+        session.mark_start_sent();
+        session.apply_reported_status(running("ours"), now);
+        assert!(session.abandon_start());
+        assert!(session.reaches(&start));
+    }
+
+    #[test]
+    fn a_stop_s_answer_about_another_session_never_hides_a_newer_status() {
+        let now = Instant::now();
+        let recording = |id| status(RecordingState::Recording, Some(id));
+        // The stop was for "a"; the backend runs "b" and says so.
+        for newer in [true, false] {
+            let mut session = SessionState::new();
+            session.apply_reported_status(recording("a"), now);
+            assert!(session.begin_stop());
+            session.mark_stop_sent(Some("a".to_string()));
+            if newer {
+                session.apply_reported_status(recording("b"), now);
+                session.apply_reported_status(status(RecordingState::Idle, Some("b")), now);
+            }
+            session.finish_stop(recording("b"), now);
+            assert!(!session.stop_pending());
+            assert_eq!(session.is_active(), !newer);
+        }
+        // Its own session's end comes after another one began: that one
+        // stays, and nothing of it ends.
+        for id in [Some("a"), None] {
+            let mut session = SessionState::new();
+            session.apply_reported_status(recording("a"), now);
+            assert!(session.begin_stop());
+            session.mark_stop_sent(Some("a".to_string()));
+            session.apply_reported_status(status(RecordingState::Idle, Some("a")), now);
+            session.apply_reported_status(recording("b"), now);
+            let effects = session.finish_stop(status(RecordingState::Idle, id), now);
+            assert!(effects.is_empty(), "{effects:?}");
+            assert!(!session.stop_pending());
+            assert_eq!(session.status().session_id.as_deref(), Some("b"));
+            assert!(session.is_active());
+        }
+        // Otherwise its own session's answer counts.
+        let mut session = SessionState::new();
+        session.apply_reported_status(recording("a"), now);
+        assert!(session.begin_stop());
+        session.mark_stop_sent(Some("a".to_string()));
+        session.apply_reported_status(status(RecordingState::Stopping, Some("a")), now);
+        session.finish_stop(status(RecordingState::Idle, Some("a")), now);
+        assert!(!session.is_active());
     }
 
     #[test]
@@ -1817,6 +2121,7 @@ mod tests {
             StopOrigin::FailureBanner,
             StopOrigin::Quit,
             StopOrigin::CloseWindow,
+            StopOrigin::MenuBar,
         ] {
             assert_eq!(stop_decision(origin, false, None, now), StopDecision::Stop);
         }
@@ -1857,6 +2162,37 @@ mod tests {
         assert_eq!(
             end_livestream_confirm_label(StopOrigin::CloseWindow),
             "End livestream and close"
+        );
+    }
+
+    /// The menu bar item stops a recording at once, and while on air always
+    /// asks: never a silent end, never the hotkey's arm (even right after a
+    /// hotkey press armed one).
+    #[test]
+    fn the_menu_bar_stops_a_recording_and_asks_before_ending_a_livestream() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(500);
+        for (live, armed_at, expected) in [
+            (false, None, StopDecision::Stop),
+            (false, Some(now), StopDecision::Stop),
+            (true, None, StopDecision::Confirm),
+            (true, Some(now), StopDecision::Confirm),
+        ] {
+            assert_eq!(
+                stop_decision(StopOrigin::MenuBar, live, armed_at, later),
+                expected,
+                "live={live} armed={}",
+                armed_at.is_some()
+            );
+        }
+        assert_eq!(exit_for_stop_origin(StopOrigin::MenuBar), None);
+        assert_eq!(
+            end_livestream_title(StopOrigin::MenuBar),
+            END_LIVESTREAM_TITLE
+        );
+        assert_eq!(
+            end_livestream_confirm_label(StopOrigin::MenuBar),
+            END_LIVESTREAM_LABEL
         );
     }
 

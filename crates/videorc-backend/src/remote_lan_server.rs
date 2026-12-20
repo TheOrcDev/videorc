@@ -36,6 +36,8 @@ const APP_JS: &str = include_str!("../remote_web/app.js");
 const APP_CSS: &str = include_str!("../remote_web/app.css");
 const REMOTE_CLIENT_JS: &str = include_str!("../remote_web/remote-client.js");
 const HMAC_JS: &str = include_str!("../remote_web/hmac.js");
+/// Plan 267 P2: the Stage group's keys (pure, over `state.room`).
+const STAGE_JS: &str = include_str!("../remote_web/stage.js");
 const MANIFEST: &str = include_str!("../remote_web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../remote_web/icon.svg");
 /// YouTube's official icon, the same file the desktop app shows (plan 165,
@@ -77,6 +79,8 @@ pub struct RemoteLanDeviceStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
     pub connected: bool,
+    /// Plan 267 P3: `full` or `producer`.
+    pub role: remote_lan::LanRole,
 }
 
 /// Renderer/admin-only. Carries no key material: device keys never leave the
@@ -109,6 +113,14 @@ pub struct RemoteLanPairing {
 pub struct BeginPairingParams {
     #[serde(default)]
     pub address: Option<String>,
+}
+
+/// `remote.lan.devices.role` (plan 267 P3).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRoleParams {
+    pub id: String,
+    pub role: remote_lan::LanRole,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +158,7 @@ pub fn status(state: &AppState) -> RemoteLanStatus {
                 created_at: device.created_at.clone(),
                 last_seen_at: device.last_seen_at.clone(),
                 connected: runtime.connected.get(&device.id).copied().unwrap_or(0) > 0,
+                role: device.role,
             })
             .collect(),
         bind_error: runtime.bind_error.clone(),
@@ -374,6 +387,44 @@ pub fn revoke_device(state: &AppState, params: DeviceParams) -> anyhow::Result<R
     Ok(publish_status(state))
 }
 
+/// Plan 267 P3: a device becomes a producer or gets full control back. Its
+/// open sockets are cut, so the page reconnects and learns its role from
+/// `ready`; the refusal itself reads the role live, frame by frame.
+pub fn set_device_role(
+    state: &AppState,
+    params: DeviceRoleParams,
+) -> anyhow::Result<RemoteLanStatus> {
+    let changed = state
+        .remote_lan
+        .runtime
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Phone remote state unavailable."))?
+        .set_device_role(&params.id, params.role);
+    if changed {
+        persist(state)?;
+        let _ = state.remote_lan.cuts.send(LanCut::Device(params.id));
+    }
+    Ok(publish_status(state))
+}
+
+/// Plan 267 P3: whether a phone's frame is a key its role may not send.
+/// Read live, so a role change applies to the very next frame. A device the
+/// runtime no longer knows (revoked, its socket not closed yet) and an
+/// unreadable runtime send no key at all.
+pub(crate) fn producer_denial(state: &AppState, device_id: &str, text: &str) -> Option<String> {
+    let role = state
+        .remote_lan
+        .runtime
+        .lock()
+        .ok()
+        .and_then(|runtime| runtime.device_role(device_id));
+    match role {
+        Some(remote_lan::LanRole::Full) => None,
+        Some(remote_lan::LanRole::Producer) => remote_lan::producer_denial(text),
+        None => remote_lan::intent_denial(text),
+    }
+}
+
 pub fn rename_device(state: &AppState, params: DeviceParams) -> anyhow::Result<RemoteLanStatus> {
     let renamed = state
         .remote_lan
@@ -404,6 +455,10 @@ pub fn lan_router(state: AppState) -> Router {
         .route(
             "/hmac.js",
             get(|| async { asset("text/javascript; charset=utf-8", HMAC_JS) }),
+        )
+        .route(
+            "/stage.js",
+            get(|| async { asset("text/javascript; charset=utf-8", STAGE_JS) }),
         )
         .route(
             "/app.css",
@@ -661,6 +716,7 @@ async fn lan_session(mut socket: WebSocket, state: AppState, peer: IpAddr) {
             "protocol": LAN_PROTOCOL,
             "deviceId": session.device_id,
             "deviceName": session.device_name,
+            "role": session.role,
             "mac": session.ready_mac,
         }),
     )
@@ -1137,6 +1193,7 @@ mod tests {
                     key: "KEY-MATERIAL".to_string(),
                     created_at: "2026-09-18T10:00:00Z".to_string(),
                     last_seen_at: None,
+                    role: crate::remote_lan::LanRole::Producer,
                 });
             runtime.begin_pairing(Instant::now());
         }
@@ -1145,6 +1202,8 @@ mod tests {
         assert!(!serialized.contains("\"key\""));
         assert!(!serialized.contains("null"), "{serialized}");
         assert!(serialized.contains("pairingExpiresAt"));
+        // Plan 267 P3: the role reaches Settings.
+        assert!(serialized.contains(r#""role":"producer""#), "{serialized}");
     }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {

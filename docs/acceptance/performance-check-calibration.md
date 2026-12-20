@@ -22,6 +22,62 @@ only together with a new row here.
 Each rung: 1.5 s warm-up (discarded) + 4 s measured, hard synthetic content
 (per-frame noise), test-pattern source, no microphone.
 
+### Windows: the D3D11 rung (#3117)
+
+The CPU rung records a test pattern with no screen, so on Windows it always
+measures the CPU compositor. A take with a monitor and the Media Foundation
+encoded bridge composes on the D3D11 path instead. When a take at the rung's
+size would feed D3D11 textures to Media Foundation (the same bridge decision
+and bitrate rule a Record makes, inside the D3D11 envelope, with no separate
+files), the same rung runs again on the D3D11 path
+(`windows_d3d11_session::benchmark`). That run uses its own media coordinator
+(so a Record pressed during the check never waits on it), the take's
+compositor, NV12 pool and Media Foundation encoder, on the first DXGI monitor's
+adapter. It uploads the same noise where the captured screen would be, and
+drops the encoded frames. Beside that it carries a take's load: it captures
+that monitor at the take's poll cadence (each frame stays on the GPU and is
+released unused), and each tick it composes the Preview and reads it back to
+the CPU as the GPUI Preview reads a take's, into staging of its own that is
+counted and dropped. If the capture cannot open, the rung does not start and
+the CPU verdict stands. It never touches the Preview the user sees or the
+shared compositor. The app's own drawing of the Preview is not in it: the
+check holds the Preview still.
+
+The rung keeps its CPU verdict, which the software encoder cap and CPU Go
+Live headroom read. The D3D11 measurement rides beside it as `d3d11`, and the
+recommendation follows the take's verdict: the D3D11 one when it ran, else
+the CPU one. The ladder keeps stepping down until both a CPU verdict and a
+take verdict have passed, and stops measuring D3D11 once a take rung has
+passed. A D3D11 rung that cannot start
+leaves the CPU verdict standing, as a take would fall back.
+
+The fast-skip (a CPU rung whose encoder ran far below realtime also drops the
+next rung) is the CPU compositor's evidence. While the take's verdict is still
+open it drops only the CPU session of the next rung: a take that composes on
+D3D11 there is still measured, and the rung is saved as CPU `skipped` with its
+`d3d11` verdict. The wall budget drops both paths. A request the encoder
+bridge is ruled out for (the developer opt-out, a profile outside the bridge
+envelope) records through legacy FFmpeg, so it gets no D3D11 rung.
+
+The apps read the same take verdict for Recording Output, the automatic apply
+and the too-heavy notice (`outputVerdict`, `output_verdict`): the `d3d11`
+verdict where a rung has one, down to the take's first pass. The CPU rungs
+measured below that pass only finish the CPU ladder and say nothing about a
+take.
+
+The CPU's readers keep the CPU ladder whole: the software stream cap and CPU
+Go Live headroom read each rung's own verdict, and take their recommendation
+and floor from that ladder too (`cpuRecommendation`, `cpu_recommendation`:
+the first rung the CPU held, else its floor). `recommended` and `belowFloor`
+on the result are the take's and differ wherever the two paths disagree.
+
+| Signal | Budget | Source |
+| --- | --- | --- |
+| Encoded fps | >= 0.95 x target | frames the encoder returned per second over the measured window |
+| Skipped slots | <= 2 % of the measured window | output slots with nothing sent: no composed frame in time, no NV12 texture, or no encoder credit within a frame (#1075's retry) |
+| Compose call p95 | <= 1 frame | `compose_scene` round trip: upload, scene and NV12 passes queued |
+| Drain after the last slot | <= 2000 ms | `drain_encoder` wall time |
+
 ## Measurements
 
 ### 2026-09-20 — Apple silicon Mac, macOS, debug backend, VideoToolbox + Metal
@@ -98,7 +154,65 @@ window (each pinned to within 20 ms by waiting for the clock to move). The
 budget stays 0.95. The 1440p and
 1080p rungs fail on every other signal as before.
 
+### 2026-12-14 — Windows 11, Core Ultra 7 PC, GPUI dev app, D3D11 + CPU rungs (#3117)
+
+GPUI debug app on an isolated profile; `VIDEORC_PERFORMANCE_CHECK_FORCE_FAIL_ABOVE_HEIGHT=1080`
+so the ladder stepped down from 4K30 and three rungs ran on both paths. The
+4K and 1440p verdicts are the seam's; the measurements are real.
+
+| Rung | Path | Delivered / encoded fps | Skipped | Compose call p95 | Writer active p95 | Drain | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 3840x2160@30 | CPU | 30.00 | 0 | — | 3.1 ms | 98 ms | (forced) |
+| 3840x2160@30 | D3D11 | 30.00 | 0 | 0.63 ms | — | 0 ms | (forced) |
+| 2560x1440@30 | CPU | 30.00 | 0 | — | 1.9 ms | 93 ms | (forced) |
+| 2560x1440@30 | D3D11 | 30.00 | 0 | 0.48 ms | — | 0 ms | (forced) |
+| 1920x1080@30 | CPU | 30.00 | 0 | — | 1.0 ms | 92 ms | passed |
+| 1920x1080@30 | D3D11 | 30.00 | 0 | 0.41 ms | — | 0 ms | passed |
+
+The whole three-rung check took 48 s with both paths (about 6 s per D3D11
+rung). The drain reads 0 ms because the encoder had nothing left to drain:
+every accepted input was already encoded.
+
+### 2026-12-14 — HP EliteBook 840 G6 (UHD 620), packaged GPUI release build (#3117)
+
+Unsigned release build of this branch, the owner's own profile, no test seam.
+The display is 1080p, so the ladder starts at 1080p30 and that was the only
+rung.
+
+| Rung | Path | Delivered / encoded fps | Skipped | Compose call p95 | Writer active p95 | Drain | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1920x1080@30 | CPU | 29.82 | 0 | — | 6.5 ms | 146 ms | passed |
+| 1920x1080@30 | D3D11 | 30.00 | 0 | 0.81 ms | — | 103 ms | passed |
+
+Recommended 1080p30, which matches this laptop's earlier 1080p screen takes on
+the D3D11 path (no drops), and a 25 s Screen + camera take right after it on
+the D3D11 path held: capture 30 fps, 0 dropped frames, Health good after 1 s.
+The run took 13 s. It does not show the D3D11 rung
+failing a weak GPU.
+
+### Reference failure — Intel Iris Xe, Windows, GPUI 0.38.4 (#3117)
+
+Not a check run: a 1080p30 take on the D3D11 path, scored by the unit test
+`the_iris_xe_take_fails_the_d3d11_rung_its_cpu_rung_passed`. Its CPU rung had
+failed 1080p30 and passed 720p30 (`frames-skipped-or-repeated`,
+`encoder-input-no-headroom`).
+
+| Output | Encoded fps | Skipped slots | GPU compose p95 | Quick Sync hold | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| 1920x1080@30 | 13.3 | 1,026 in 115 s | 36 ms | 266 ms mean | fails fps, skipped, compose |
+
+The test passes the take's GPU compose p95 as the compose call p95. The call
+queues GPU work without waiting for it, so on that laptop the encoded-fps and
+skipped-slot budgets are the ones expected to fail the rung.
+
 ## Still to calibrate
+
+- The D3D11 rung on the Iris Xe tester's laptop. Its first version captured
+  no screen and read back no Preview, and passed 1080p30 there while real
+  1080p30 takes recorded 11 to 12 fps. The rung now carries both; it still
+  misses the app's drawing, and Desktop Duplication delivers a frame only when
+  the screen changes, so a still desktop during the check captures less than
+  a busy take.
 
 - A real run on the UHD 600 tester's machine (expected: 720p30 or 1080p30).
 - The Windows CI runner and one mid-range Windows laptop (D3D11 + Media

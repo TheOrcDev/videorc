@@ -93,7 +93,7 @@ fn session_runs_for_the_window(status: &RecordingStatus) -> bool {
     ) && !session_is_replay_only(status)
 }
 
-fn talk_show_facts(status: &CloudStatus) -> TalkShowFacts {
+pub(crate) fn talk_show_facts(status: &CloudStatus) -> TalkShowFacts {
     serde_json::from_value(json!({
         "phase": status.phase,
         "show": status.show.as_ref().map(|show| json!({

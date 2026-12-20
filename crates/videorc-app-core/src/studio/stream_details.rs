@@ -6,6 +6,8 @@
 //! Both live apart from the snapshot (`DetailsState` on its own watch): a
 //! keystroke in the title redraws the page, never the Studio.
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use super::{Studio, StudioBackend};
@@ -13,8 +15,11 @@ use crate::client::RpcError;
 use crate::livestream::details::{MetadataDraft, TargetDraft, Validation};
 use crate::livestream::discord::{self, Preview, Snapshot};
 use crate::livestream::ready::Topology;
-use crate::livestream::{DetailsState, copy, methods};
+use crate::livestream::{CategorySearch, DetailsState, copy, methods};
 use crate::notices::{NoticeAction, NoticeCommand, ToastRequest};
+use crate::process::BackendBootstrap;
+use crate::resources::capability::{IssueOptions, ResourceKind};
+use crate::resources::issue_capability;
 use crate::user_error::UserErrorContext;
 
 /// `streamTargets.metadata.changed`.
@@ -22,6 +27,29 @@ pub const METADATA_CHANGED_EVENT: &str = "streamTargets.metadata.changed";
 
 /// The Discord failure's one entry (`publishDiscordFailure`'s key).
 pub const DISCORD_FAILURE_ID: &str = "discord-announce";
+
+/// `scheduledThumbnail.import`.
+pub const SCHEDULED_THUMBNAIL_IMPORT: &str = "scheduledThumbnail.import";
+
+/// `scheduledThumbnail.import`'s params: the picked file's `input-file`
+/// capability, never its path (the backend refuses a path on the Studio's
+/// credential with `resource-capability-rejected`).
+pub fn scheduled_thumbnail_import_params(source_capability: &str) -> Value {
+    json!({ "sourceCapability": source_capability })
+}
+
+/// The words under Thumbnail for a refused import. The backend's
+/// `thumbnail-import-failed` answers are written for people (JPEG or PNG,
+/// 2 MB, 20 megapixels) and show as they are; anything else (a used or
+/// expired capability, a restarted backend, bad params) asks for the image
+/// again and never shows the backend's own words.
+pub fn thumbnail_import_error_message(error: &RpcError) -> String {
+    let message = error.message.trim();
+    if error.code == "thumbnail-import-failed" && !message.is_empty() {
+        return message.to_string();
+    }
+    copy::THUMBNAIL_IMPORT_FAILED.to_string()
+}
 
 impl<B: StudioBackend> Studio<B> {
     /// S3.5b: Stream details and Discord, as they change.
@@ -185,11 +213,11 @@ impl<B: StudioBackend> Studio<B> {
             object: "the stream details",
         };
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return;
         }
         let Some(draft) = self.details_now().draft else {
-            self.post(vec![NoticeCommand::Show(
+            self.post_press_answers(vec![NoticeCommand::Show(
                 ToastRequest::warning(crate::user_error::DETAILS_STILL_LOADING)
                     .description(crate::user_error::OFFLINE_NEXT_STEP)
                     .finish(),
@@ -221,7 +249,7 @@ impl<B: StudioBackend> Studio<B> {
                 self.edit_details(|state| state.draft = Some(saved));
                 if !validation.valid {
                     let count = validation.issues.len();
-                    self.post(vec![NoticeCommand::Show(
+                    self.post_press_answers(vec![NoticeCommand::Show(
                         ToastRequest::warning(crate::user_error::saved_needs_attention(count))
                             .id("stream-details-saved")
                             .finish(),
@@ -232,18 +260,28 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
-    /// `scheduledThumbnail.import`: pick a file path into the managed
+    /// `scheduledThumbnail.import`: copy the picked file into the managed
     /// thumbnail root. Answers the asset id, or `None` when refused.
-    pub async fn import_scheduled_thumbnail(&self, path: &str) -> Option<String> {
-        self.import_scheduled_thumbnail_result(path).await.ok()
+    pub async fn import_scheduled_thumbnail(&self, source_capability: &str) -> Option<String> {
+        self.import_scheduled_thumbnail_result(source_capability)
+            .await
+            .ok()
     }
 
-    /// `scheduledThumbnail.import`, returning the backend's refusal message
-    /// when import fails so the field can show it under Thumbnail.
-    pub async fn import_scheduled_thumbnail_result(&self, path: &str) -> Result<String, String> {
+    /// `scheduledThumbnail.import` with the `input-file` capability the app
+    /// issued for the picked file (plan 260 S1.5b: the backend refuses a raw
+    /// `path` on the Studio's credential). Answers the asset id, or the
+    /// words the field shows under Thumbnail.
+    pub async fn import_scheduled_thumbnail_result(
+        &self,
+        source_capability: &str,
+    ) -> Result<String, String> {
         match self
             .backend
-            .livestream_request("scheduledThumbnail.import", json!({ "path": path }))
+            .livestream_request(
+                SCHEDULED_THUMBNAIL_IMPORT,
+                scheduled_thumbnail_import_params(source_capability),
+            )
             .await
         {
             Ok(value) => value
@@ -251,40 +289,63 @@ impl<B: StudioBackend> Studio<B> {
                 .or_else(|| value.get("assetId"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .ok_or_else(|| "Couldn't import that image.".to_string()),
+                .ok_or_else(|| copy::THUMBNAIL_IMPORT_FAILED.to_string()),
             Err(error) => {
                 self.config.logger.warn(format!(
                     "Studio: scheduledThumbnail.import did not import ({error})."
                 ));
-                let message = error.message.trim();
-                if message.is_empty() {
-                    Err("Couldn't import that image.".to_string())
-                } else {
-                    Err(message.to_string())
-                }
+                Err(thumbnail_import_error_message(&error))
             }
         }
     }
 
-    /// `searchTwitchCategories` / `searchKickCategories`.
+    /// Choose thumbnail… (Stream details and Schedule): the picked file's
+    /// single-use `input-file` capability, issued on `bootstrap`'s admin
+    /// credential, then [`Self::import_scheduled_thumbnail_result`] with it,
+    /// as Images, Sounds and the Library import theirs. Answers the stored
+    /// asset id, or the words the field shows under Thumbnail.
+    pub async fn import_scheduled_thumbnail_file(
+        &self,
+        bootstrap: &BackendBootstrap,
+        path: &Path,
+    ) -> Result<String, String> {
+        let (_, issued) = issue_capability(
+            bootstrap,
+            path,
+            ResourceKind::InputFile,
+            IssueOptions::default(),
+        )
+        .await
+        .map_err(|error| {
+            self.config.logger.warn(format!(
+                "Studio: Choose thumbnail has no file capability ({error})."
+            ));
+            copy::THUMBNAIL_IMPORT_FAILED.to_string()
+        })?;
+        self.import_scheduled_thumbnail_result(&issued.capability_id)
+            .await
+    }
+
+    /// `searchTwitchCategories` / `searchKickCategories`. Each platform keeps
+    /// its own results, so a Kick search never replaces Twitch's list.
     pub async fn search_categories(&self, platform: &str, query: &str) {
         let trimmed = query.trim().to_string();
         let kick = platform == "kick";
-        if trimmed.chars().count() < 2 {
+        let set = |search: CategorySearch| {
             self.edit_details(|state| {
-                state.category_results.clear();
-                state.category_pending = false;
-                state.category_searched = None;
+                state.category_searches.insert(platform.to_string(), search);
             });
+        };
+        if trimmed.chars().count() < 2 {
+            set(CategorySearch::default());
             return;
         }
         #[cfg(debug_assertions)]
         if let Some(seed) = self.details_now().smoke_category_search {
             if seed.pending {
-                self.edit_details(|state| {
-                    state.category_results.clear();
-                    state.category_pending = true;
-                    state.category_searched = None;
+                set(CategorySearch {
+                    pending: true,
+                    ..CategorySearch::default()
                 });
                 return;
             }
@@ -294,10 +355,10 @@ impl<B: StudioBackend> Studio<B> {
                 .into_iter()
                 .filter(|(_, name)| name.to_lowercase().contains(&needle))
                 .collect();
-            self.edit_details(|state| {
-                state.category_results = filtered;
-                state.category_pending = false;
-                state.category_searched = Some(trimmed.clone());
+            set(CategorySearch {
+                results: filtered,
+                pending: false,
+                searched: Some(trimmed.clone()),
             });
             return;
         }
@@ -305,7 +366,13 @@ impl<B: StudioBackend> Studio<B> {
             .platforms_now()
             .account(platform)
             .map(|a| a.account_id.clone());
-        self.edit_details(|state| state.category_pending = true);
+        self.edit_details(|state| {
+            state
+                .category_searches
+                .entry(platform.to_string())
+                .or_default()
+                .pending = true;
+        });
         let (method, params) = if kick {
             (
                 methods::KICK_SEARCH_CATEGORIES,
@@ -336,10 +403,10 @@ impl<B: StudioBackend> Studio<B> {
                     .collect()
             })
             .unwrap_or_default();
-        self.edit_details(|state| {
-            state.category_results = results;
-            state.category_pending = false;
-            state.category_searched = Some(trimmed.clone());
+        set(CategorySearch {
+            results,
+            pending: false,
+            searched: Some(trimmed.clone()),
         });
         if let Err(error) = answer {
             let object = if kick {
@@ -398,9 +465,7 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.edit_details(|state| {
             if seed.clear {
-                state.category_results.clear();
-                state.category_pending = false;
-                state.category_searched = None;
+                state.category_searches.clear();
                 state.smoke_category_search = None;
                 state.smoke_thumbnail_error = None;
                 state.smoke_x_live = None;
@@ -443,9 +508,7 @@ impl<B: StudioBackend> Studio<B> {
                 });
             }
             if let Some(category_search) = seed.category_search {
-                state.category_results.clear();
-                state.category_pending = false;
-                state.category_searched = None;
+                state.category_searches.clear();
                 state.smoke_category_search = category_search;
             }
             if let Some(twitch_category) = seed.twitch_category {
@@ -996,4 +1059,89 @@ pub struct SmokeDiscordParitySeed {
     pub session_active: bool,
     pub connecting: bool,
     pub mock_actions: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::studio::StudioConfig;
+    use crate::studio::test_support::RecordingLivestream;
+
+    /// The backend refuses a raw `path` on the Studio's credential (plan 260
+    /// S1.5b), so Choose thumbnail… sends the picked file's capability.
+    #[tokio::test]
+    async fn a_thumbnail_import_sends_the_capability_never_a_path() {
+        let backend = Arc::new(RecordingLivestream::answering(Ok(
+            json!({ "id": "thumb-1", "width": 1280, "height": 720 }),
+        )));
+        let studio = Studio::new(backend.clone(), StudioConfig::default());
+
+        let imported = studio
+            .import_scheduled_thumbnail_result("resource:0b8f0f0e-1d6c-4f55-9c1a-6d8d2c1e1a11")
+            .await;
+
+        assert_eq!(imported.as_deref(), Ok("thumb-1"));
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 1);
+        let (method, params) = &requests[0];
+        assert_eq!(method, SCHEDULED_THUMBNAIL_IMPORT);
+        assert_eq!(
+            params,
+            &json!({ "sourceCapability": "resource:0b8f0f0e-1d6c-4f55-9c1a-6d8d2c1e1a11" })
+        );
+        assert!(params.get("path").is_none(), "no raw path: {params}");
+    }
+
+    /// A capability refusal never shows the backend's words under Thumbnail.
+    #[tokio::test]
+    async fn a_capability_refusal_asks_for_the_image_again_in_plain_words() {
+        let backend = Arc::new(RecordingLivestream::answering(Err(RpcError::new(
+            SCHEDULED_THUMBNAIL_IMPORT,
+            "resource-capability-rejected",
+            "sourceCapability is required; raw path is not accepted.",
+        ))));
+        let studio = Studio::new(backend, StudioConfig::default());
+
+        let refused = studio
+            .import_scheduled_thumbnail_result("resource:used")
+            .await
+            .expect_err("refused");
+
+        assert_eq!(refused, copy::THUMBNAIL_IMPORT_FAILED);
+        assert!(!refused.contains("sourceCapability"));
+        assert!(!refused.contains("raw path"));
+    }
+
+    #[test]
+    fn the_image_s_own_refusal_shows_as_the_backend_wrote_it() {
+        let too_big = RpcError::new(
+            SCHEDULED_THUMBNAIL_IMPORT,
+            "thumbnail-import-failed",
+            "Thumbnail exceeds 20 megapixels.",
+        );
+        assert_eq!(
+            thumbnail_import_error_message(&too_big),
+            "Thumbnail exceeds 20 megapixels."
+        );
+        for (code, message) in [
+            (
+                "resource-capability-rejected",
+                "Resource capability expired.",
+            ),
+            ("invalid-params", "missing field `path`"),
+            ("not-connected", ""),
+            ("thumbnail-import-failed", "   "),
+        ] {
+            let error = RpcError::new(SCHEDULED_THUMBNAIL_IMPORT, code, message);
+            assert_eq!(
+                thumbnail_import_error_message(&error),
+                copy::THUMBNAIL_IMPORT_FAILED,
+                "{code}"
+            );
+        }
+    }
 }

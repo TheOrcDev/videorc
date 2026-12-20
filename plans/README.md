@@ -1,5 +1,31 @@
 # Implementation Plans
 
+- 2026-12-20: [Plan 268](268-video-takeovers-and-countdown.md), the
+  owner's pick (Q374): play MP4/WebM intro, sponsor or B-roll videos with
+  their sound on stream and in recordings, and a "Starting soon" countdown
+  that switches to the main scene at 0:00. Built as **video takeovers**
+  ("clip" is the replay buffer's word): a takeover whose first frame is its
+  still, decoded by the bundled FFmpeg into the takeover layer per tick on
+  all four render paths, its sound placed on the session bus at the press
+  sample like the soundboard. The countdown draws title and time on the
+  same layer; the Studio switches the scene at the end. Slices V1-V4, C1-C3,
+  P1 (one build and smoke on main after merge).
+- 2026-12-20: [Plan 267](267-guest-co-streaming-and-producer.md), the
+  owner's pick (Q374): talk-show guests stream the show to their own
+  channels, and an off-camera Producer runs the stage. Desktop first: stage
+  intents and a Producer role on the Phone remote (PR A), guest legs kept
+  apart from the host's and the host's guest-channels switch (PR B). The
+  guest page, guest legs and producer seats from anywhere are cloud work
+  (W1 to W6), planned only.
+- 2026-12-20: [Plan 269](269-scene-transitions-and-focus-zoom.md), the
+  owner's pick (Q374): smooth scene transitions and Focus zoom. The 0.9.63
+  glide exists (off by default, one speed, the vertical leg cuts); Focus
+  zoom is new: one key eases the screen or window into 2× around the
+  pointer on every output, applied once at the compositor's snapshot choke
+  point like the glide, so no capture re-opens. 8 slices: S1 the key on
+  macOS, S2 the Studio control, S3 sharp capture, S4 both legs glide, S5
+  Cut/Move with a speed, S6 Windows and Linux X11, S7 fades (later), S8 one
+  build and smoke on main. D1-D11 built with the recommendations.
 - 2026-12-15: [Plan 264](264-camera-only-background-from-assets.md), the
   owner's ask: a background picture from Images behind the camera only, the
   screen recording left clean. Plan 258's camera picture already does it on
@@ -8,6 +34,17 @@
   door. C1 (draft PR, code freeze until 0.39): the library on the camera,
   import re-registration, "Use as camera background" and an "On camera"
   badge in Images. C2 Remove/Replace warnings, C3 a recording proof.
+- 2026-12-14: [Plan 265](265-menu-bar-record.md), the owner's ask: start
+  and stop a recording from the macOS menu bar. IN PROGRESS 2026-12-14,
+  five slices, D1-D9 taken with the recommended defaults:
+  - macOS first, an `NSStatusItem` in the GPUI app; its click opens a menu
+    (the status bar's words, the Studio's own Record or Stop action, Open
+    Videorc, Quit Videorc), never a recording.
+  - `StopOrigin::MenuBar` asks before ending a livestream; SF Symbols, red
+    only while recording or on air; "Show Videorc in the menu bar" in
+    Settings → General, on by default.
+  - Windows (`Shell_NotifyIconW`) and Linux (StatusNotifierItem over zbus)
+    are follow-ups, with no `tray-icon` crate.
 - 2026-12-14: [Plan 263](263-screen-edge-light-ring.md), the owner's ask:
   a "light ring", a frame of light along the edges of a chosen monitor to
   light the streamer's face. DECIDED 2026-12-14 (Q1-Q9), not started: Ring

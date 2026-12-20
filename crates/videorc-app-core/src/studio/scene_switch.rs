@@ -117,8 +117,9 @@ pub const COMPOSITOR_STATUS_METHOD: &str = "compositor.status";
 pub const SCENE_GET_METHOD: &str = "scene.get";
 pub const DIAGNOSTICS_STATS_METHOD: &str = "diagnostics.stats";
 
-/// `SCENE_TRANSITION_MS`: "Animate scene changes" glides a commit in.
-pub const SCENE_TRANSITION_MS: u64 = 320;
+/// `SCENE_TRANSITION_MS`: the default Move speed (plan 269 S5 made it a
+/// setting, `StudioSettings::scene_transition_ms`).
+pub const SCENE_TRANSITION_MS: u64 = super::settings::SCENE_TRANSITION_SMOOTH_MS as u64;
 /// `LIVE_LAYOUT_PROOF_WAIT_TIMEOUT_MS` and its interval.
 pub const LIVE_PROOF_WAIT: Duration = Duration::from_millis(5000);
 const LIVE_PROOF_EVERY: Duration = Duration::from_millis(100);
@@ -1344,8 +1345,11 @@ impl<B: StudioBackend> Studio<B> {
         } else if flags.retain_screen {
             params["retainScreen"] = json!(true);
         }
-        if studio.animate_scene_changes() && !options.camera_look_only {
-            params["transitionMs"] = json!(SCENE_TRANSITION_MS);
+        if let Some(ms) = studio
+            .scene_transition_ms()
+            .filter(|_| !options.camera_look_only)
+        {
+            params["transitionMs"] = json!(ms);
         }
         // #1275: what the scene shows decides which first frame it waits on.
         let requested_scene =

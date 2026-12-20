@@ -43,7 +43,7 @@ use crate::protocol::{
     NoiseCleanupJobStatus, OutputSettings, SessionAiArtifactsPage, SessionHealthEventsPage,
     SessionListItem, SessionListPage, SessionLogEntry, SessionLogsPage, SessionStorageTotals,
     SessionSummary, Sound, SoundMode, SoundboardSettingsParams, SoundboardState, SourceSelection,
-    StreamScreen, StreamScreenStatus,
+    StreamScreen, StreamScreenStatus, StreamScreenVideo,
 };
 use crate::repair::{GateStatus, RepairJob, RepairJobStatus};
 use crate::sound_store::{
@@ -109,6 +109,10 @@ pub struct UiSettingsApplied {
 /// unavailable selection deliberately carries only its id: a missing or
 /// tampered path must never cross back into the compositor/recording output.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "plan 268: a takeover carries its video record; one selection is read per transition, never stored in bulk"
+)]
 pub(crate) enum ActiveStreamScreenSelection {
     Inactive,
     Ready(StreamScreen),
@@ -7648,19 +7652,74 @@ impl Database {
     where
         F: FnOnce(&Path, &Path) -> Result<()>,
     {
+        validate_screen_image_source(Path::new(image_path))?;
+        self.import_screen_with(image_path, |source, destination, _, _| {
+            optimize(source, destination).map(|()| None)
+        })
+    }
+
+    /// Plan 268: import a video takeover. The video's first frame becomes
+    /// its still (the picture optimizer reads one frame), its sound is
+    /// extracted and levelled, and the file is copied as it is.
+    pub fn import_screen_video(&self, video_path: &str, ffmpeg_path: &str) -> Result<StreamScreen> {
+        let ffprobe_path = crate::ffmpeg::ffprobe_path_for(ffmpeg_path);
+        self.import_screen_video_with(video_path, |source, still, id, screen_dir| {
+            crate::video_takeover::prepare_video_takeover(
+                &crate::video_takeover::VideoImportTools {
+                    ffmpeg_path,
+                    ffprobe_path: &ffprobe_path,
+                },
+                source,
+                still,
+                id,
+                screen_dir,
+                |source, destination| optimize_screen_image(source, destination, ffmpeg_path),
+            )
+        })
+    }
+
+    pub(crate) fn import_screen_video_with<F>(
+        &self,
+        video_path: &str,
+        prepare: F,
+    ) -> Result<StreamScreen>
+    where
+        F: FnOnce(&Path, &Path, &str, &Path) -> Result<StreamScreenVideo>,
+    {
+        crate::video_takeover::validate_video_source(Path::new(video_path))?;
+        self.import_screen_with(video_path, |source, still, id, screen_dir| {
+            prepare(source, still, id, screen_dir).map(Some)
+        })
+    }
+
+    /// One takeover import: `prepare` writes the still at the given path
+    /// (and, for a video, its managed files) and returns the video record.
+    fn import_screen_with<F>(&self, image_path: &str, prepare: F) -> Result<StreamScreen>
+    where
+        F: FnOnce(&Path, &Path, &str, &Path) -> Result<Option<StreamScreenVideo>>,
+    {
         let source_path = Path::new(image_path);
-        validate_screen_image_source(source_path)?;
         let now = Utc::now().to_rfc3339();
         let id = Uuid::new_v4().to_string();
         let screen_dir = self.screen_assets_dir();
         std::fs::create_dir_all(&screen_dir)
             .with_context(|| format!("Could not create {}", screen_dir.display()))?;
-        validate_managed_screen_root(&screen_dir)?;
+        // The resolved folder, so a video's paths read as the list reads them.
+        let canonical_dir = validate_managed_screen_root(&screen_dir)?;
         let optimized_path = screen_dir.join(format!("{id}.png"));
-        if let Err(error) = optimize(source_path, &optimized_path) {
-            let _ = std::fs::remove_file(&optimized_path);
-            return Err(error);
-        }
+        let video = match prepare(source_path, &optimized_path, &id, &canonical_dir) {
+            Ok(video) => video,
+            Err(error) => {
+                let _ = std::fs::remove_file(&optimized_path);
+                crate::video_takeover::remove_video_files(&screen_dir, &id);
+                return Err(error);
+            }
+        };
+        let remove_video_files = || {
+            if video.is_some() {
+                crate::video_takeover::remove_video_files(&screen_dir, &id);
+            }
+        };
         let optimized_path =
             match resolve_managed_screen_image_path(&screen_dir, &id, &optimized_path)
                 .context("Optimized Screen image did not remain a managed regular file")
@@ -7668,6 +7727,7 @@ impl Database {
                 Ok(path) => path,
                 Err(error) => {
                     let _ = std::fs::remove_file(&optimized_path);
+                    remove_video_files();
                     return Err(error);
                 }
             };
@@ -7678,9 +7738,11 @@ impl Database {
             Ok(identity) => identity,
             Err(error) => {
                 let _ = std::fs::remove_file(&optimized_path);
+                remove_video_files();
                 return Err(error);
             }
         };
+        let video_json = video.as_ref().map(serde_json::to_string).transpose()?;
 
         let insertion = (|| -> Result<StreamScreen> {
             // Revalidate the exact managed asset immediately before the short
@@ -7716,11 +7778,13 @@ impl Database {
                 status: StreamScreenStatus::Ready,
                 created_at: now.clone(),
                 updated_at: now.clone(),
+                video: video.clone(),
             };
             transaction.execute(
                 "INSERT INTO stream_screens (
-                    id, name, image_path, thumbnail_path, sort_order, status, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    id, name, image_path, thumbnail_path, sort_order, status, created_at, updated_at,
+                    video_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     screen.id,
                     screen.name,
@@ -7730,6 +7794,7 @@ impl Database {
                     serde_json::to_string(&screen.status)?,
                     screen.created_at,
                     screen.updated_at,
+                    video_json,
                 ],
             )?;
             transaction.commit()?;
@@ -7764,6 +7829,7 @@ impl Database {
                     == Some(&optimized_identity)
             {
                 let _ = std::fs::remove_file(&optimized_path);
+                remove_video_files();
             }
         }
         insertion
@@ -7772,7 +7838,8 @@ impl Database {
     pub fn list_stream_screens(&self) -> Result<Vec<StreamScreen>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, image_path, thumbnail_path, sort_order, status, created_at, updated_at
+            "SELECT id, name, image_path, thumbnail_path, sort_order, status, created_at, updated_at,
+                    video_json
              FROM stream_screens
              ORDER BY sort_order ASC, created_at ASC",
         )?;
@@ -7800,6 +7867,44 @@ impl Database {
             anyhow::bail!("Screen not found.");
         }
 
+        self.stream_screen_by_id_locked(&conn, screen_id)
+    }
+
+    /// Plan 268 V4: a video takeover's Loop and Volume (−24 to +12 dB).
+    pub fn set_stream_screen_video_options(
+        &self,
+        screen_id: &str,
+        loop_playback: Option<bool>,
+        volume_db: Option<f64>,
+    ) -> Result<StreamScreen> {
+        let conn = self.lock()?;
+        let screen = self
+            .stream_screen_by_id_raw_locked(&conn, screen_id)
+            .optional()?
+            .context("Screen not found.")?;
+        let Some(mut video) = screen.video else {
+            bail!("This takeover is not a video.");
+        };
+        if let Some(loop_playback) = loop_playback {
+            video.loop_playback = loop_playback;
+        }
+        if let Some(volume_db) = volume_db {
+            if !volume_db.is_finite() {
+                bail!("Volume must be a number.");
+            }
+            video.volume_db = crate::sound_loudness::round_tenth(volume_db.clamp(
+                crate::video_takeover::MIN_VOLUME_DB,
+                crate::video_takeover::MAX_VOLUME_DB,
+            ));
+        }
+        conn.execute(
+            "UPDATE stream_screens SET video_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![
+                screen_id,
+                serde_json::to_string(&video)?,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
         self.stream_screen_by_id_locked(&conn, screen_id)
     }
 
@@ -7848,6 +7953,11 @@ impl Database {
                 path = %path.display(),
                 "Could not remove deleted Screen asset after database commit: {error}"
             );
+        }
+        // Plan 268: a video takeover's video and sound go with it. Only the
+        // managed names for this id are touched, never a stored path.
+        if screen.video.is_some() && Uuid::parse_str(&screen.id).is_ok() {
+            crate::video_takeover::remove_video_files(&self.screen_assets_dir(), &screen.id);
         }
         Ok(())
     }
@@ -8597,7 +8707,8 @@ impl Database {
         screen_id: &str,
     ) -> rusqlite::Result<StreamScreen> {
         conn.query_row(
-            "SELECT id, name, image_path, thumbnail_path, sort_order, status, created_at, updated_at
+            "SELECT id, name, image_path, thumbnail_path, sort_order, status, created_at, updated_at,
+                    video_json
              FROM stream_screens
              WHERE id = ?1",
             params![screen_id],
@@ -8617,10 +8728,47 @@ impl Database {
                 // an old/tampered auxiliary path merely because the primary
                 // image was valid.
                 screen.thumbnail_path = None;
-                screen
+                match screen.video.take() {
+                    None => screen,
+                    Some(video) => match self.validate_screen_video(&screen.id, video) {
+                        Some(video) => {
+                            screen.video = Some(video);
+                            screen
+                        }
+                        // A video takeover whose video is gone is missing,
+                        // never silently a picture.
+                        None => missing_stream_screen(screen),
+                    },
+                }
             }
             Err(_) => missing_stream_screen(screen),
         }
+    }
+
+    /// Plan 268: the video's managed files, resolved; `None` when the video
+    /// itself is gone. A missing sound plays the picture silent.
+    fn validate_screen_video(
+        &self,
+        screen_id: &str,
+        mut video: StreamScreenVideo,
+    ) -> Option<StreamScreenVideo> {
+        let root = self.screen_assets_dir();
+        let video_path = Path::new(&video.file_path);
+        let extension = video_path
+            .extension()
+            .and_then(|value| value.to_str())
+            .filter(|value| crate::video_takeover::is_video_extension(value))?
+            .to_string();
+        video.file_path = resolve_managed_screen_asset(&root, screen_id, video_path, &extension)
+            .ok()?
+            .display()
+            .to_string();
+        video.audio_path = video.audio_path.as_deref().and_then(|audio| {
+            resolve_managed_screen_asset(&root, screen_id, Path::new(audio), "wav")
+                .ok()
+                .map(|path| path.display().to_string())
+        });
+        Some(video)
     }
 
     fn active_screen_id_locked(&self, conn: &Connection) -> Result<Option<String>> {
@@ -9249,6 +9397,8 @@ impl Database {
             ensure_column(&conn, "clip_marks", column, definition)?;
         }
         ensure_column(&conn, "sessions", "container", "container TEXT")?;
+        // Plan 268: a video takeover's video (JSON), NULL for a picture.
+        ensure_column(&conn, "stream_screens", "video_json", "video_json TEXT")?;
         // Noise-cleanup derivatives used to store their literal mp4-family
         // extension as the container, which the session protocol enum rejects —
         // one such row broke sessions.list (and with it recording) for every
@@ -9890,6 +10040,11 @@ fn stream_screen_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StreamScr
         status: serde_json::from_str(&status_json).unwrap_or(StreamScreenStatus::Missing),
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
+        // Plan 268: an unreadable video record reads as a picture takeover
+        // showing the video's first frame, never as an error.
+        video: row
+            .get::<_, Option<String>>(8)?
+            .and_then(|json| serde_json::from_str(&json).ok()),
     })
 }
 
@@ -10112,9 +10267,21 @@ fn validate_managed_screen_root(root: &Path) -> Result<PathBuf> {
 }
 
 fn resolve_managed_screen_image_path(root: &Path, screen_id: &str, path: &Path) -> Result<PathBuf> {
+    resolve_managed_screen_asset(root, screen_id, path, "png")
+}
+
+/// Plan 268: a managed takeover file, `Screens/<id>.<extension>`, reached
+/// without a symlink: the still (`png`), the video (its own extension) or
+/// its sound (`wav`).
+pub(crate) fn resolve_managed_screen_asset(
+    root: &Path,
+    screen_id: &str,
+    path: &Path,
+    extension: &str,
+) -> Result<PathBuf> {
     Uuid::parse_str(screen_id).context("Screen id is invalid.")?;
     let root = validate_managed_screen_root(root)?;
-    let expected_name = format!("{screen_id}.png");
+    let expected_name = format!("{screen_id}.{extension}");
     if path.file_name() != Some(OsStr::new(&expected_name)) {
         bail!("Screen image does not match its managed object id.");
     }
@@ -19119,6 +19286,260 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("PNG, JPEG, or WebP"));
+    }
+
+    /// Plan 268: the FFmpeg the import would use, with the encoders a test
+    /// needs to make its own fixture; `None` (and why) otherwise.
+    fn video_fixture_ffmpeg(encoders: &[&str]) -> Option<String> {
+        let path = crate::ffmpeg::resolve_ffmpeg_path(None);
+        let Ok(output) = Command::new(&path)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+        else {
+            eprintln!("skipping: no FFmpeg at {path} on this machine");
+            return None;
+        };
+        let listed = String::from_utf8_lossy(&output.stdout).to_string();
+        for encoder in encoders {
+            if !listed.contains(&format!(" {encoder} ")) {
+                eprintln!("skipping: FFmpeg at {path} has no {encoder} encoder");
+                return None;
+            }
+        }
+        Some(path)
+    }
+
+    /// A lavfi test video with a 1 kHz tone, made at test time.
+    fn make_video_fixture(ffmpeg: &str, path: &Path, seconds: &str, codecs: &[&str]) {
+        let status = Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size=320x180:rate=30:duration={seconds}"),
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=1000:sample_rate=48000:duration={seconds}"),
+            ])
+            .args(codecs)
+            .arg("-shortest")
+            .arg(path)
+            .status()
+            .expect("run ffmpeg");
+        assert!(
+            status.success(),
+            "fixture encode failed for {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn a_video_takeover_imports_with_its_still_sound_and_level() {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&["libx264", "aac"]) else {
+            return;
+        };
+        let dir = TestTempDir::new("video-takeover");
+        let source = dir.join("my-intro.mp4");
+        make_video_fixture(
+            &ffmpeg,
+            &source,
+            "2",
+            &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"],
+        );
+        let database = test_database();
+
+        let screen = database
+            .import_screen_video(source.to_str().unwrap(), &ffmpeg)
+            .expect("import");
+        assert_eq!(screen.name, "My Intro");
+        assert!(Path::new(&screen.image_path).is_file(), "the still");
+        let video = screen.video.clone().expect("a video record");
+        assert!(video.file_path.ends_with(&format!("{}.mp4", screen.id)));
+        assert!(Path::new(&video.file_path).is_file());
+        assert!(
+            (1_900..=2_100).contains(&video.duration_ms),
+            "{}",
+            video.duration_ms
+        );
+        assert_eq!((video.width, video.height), (320, 180));
+        assert_eq!(video.fps_milli, 30_000);
+        let audio = video.audio_path.clone().expect("the sound");
+        let pcm =
+            crate::sound_store::read_wav_s16_stereo_48k(&std::fs::read(&audio).unwrap()).unwrap();
+        let frames = pcm.len() / 2;
+        assert!(
+            (90_000..=100_000).contains(&frames),
+            "{frames} frames of sound"
+        );
+        assert!(video.level_db.is_finite());
+        assert!(!video.loop_playback);
+
+        // Listed as it was imported, and its options change.
+        let listed = database.list_stream_screens().unwrap();
+        assert_eq!(listed[0].video, Some(video.clone()));
+        let looped = database
+            .set_stream_screen_video_options(&screen.id, Some(true), Some(40.0))
+            .unwrap();
+        let looped_video = looped.video.unwrap();
+        assert!(looped_video.loop_playback);
+        assert_eq!(looped_video.volume_db, crate::video_takeover::MAX_VOLUME_DB);
+
+        // Delete takes the still, the video and the sound.
+        database.delete_stream_screen(&screen.id).unwrap();
+        assert!(!Path::new(&screen.image_path).exists());
+        assert!(!Path::new(&video.file_path).exists());
+        assert!(!Path::new(&audio).exists());
+    }
+
+    /// Plan 268 V3: picture and sound line up after import. A fixture turns
+    /// white and starts a 1 kHz tone at 1.000 s; the first white frame's
+    /// time and the tone's first sample in the extracted WAV, moved by the
+    /// stored offset, agree within one frame plus 5 ms (AAC priming and the
+    /// MP4 edit list included).
+    #[test]
+    fn a_video_takeovers_sound_lines_up_with_its_picture() {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&["libx264", "aac"]) else {
+            return;
+        };
+        let dir = TestTempDir::new("video-takeover-sync");
+        let source = dir.join("flash.mp4");
+        let status = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=2"])
+            .args(["-f", "lavfi", "-i", "color=c=white:s=160x90:r=30:d=2"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1000:sample_rate=48000:duration=2",
+            ])
+            .args([
+                "-filter_complex",
+                "[0:v][1:v]overlay=enable='gte(t,1)'[v];[2:a]volume=enable='lt(t,1)':volume=0[a]",
+            ])
+            .args(["-map", "[v]", "-map", "[a]"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let database = test_database();
+        let screen = database
+            .import_screen_video(source.to_str().unwrap(), &ffmpeg)
+            .unwrap();
+        let video = screen.video.unwrap();
+
+        // The first white frame, as the player decodes it.
+        let gray = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&video.file_path)
+            .args([
+                "-an",
+                "-vf",
+                "format=gray",
+                "-r",
+                "30",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        let frame_bytes = 160 * 90;
+        let white_frame = gray
+            .stdout
+            .chunks_exact(frame_bytes)
+            .position(|frame| {
+                frame.iter().map(|&value| u64::from(value)).sum::<u64>() / frame_bytes as u64 > 128
+            })
+            .expect("a white frame");
+        let picture_s = white_frame as f64 / 30.0;
+
+        // The tone's first loud sample in the extracted sound.
+        let pcm = crate::sound_store::read_wav_s16_stereo_48k(
+            &std::fs::read(video.audio_path.unwrap()).unwrap(),
+        )
+        .unwrap();
+        let tone_frame = pcm
+            .chunks_exact(2)
+            .position(|frame| frame[0].unsigned_abs() > 2_000)
+            .expect("the tone");
+        let sound_s = tone_frame as f64 / 48_000.0 + video.audio_offset_ms as f64 / 1000.0;
+        assert!(
+            (picture_s - sound_s).abs() <= 1.0 / 30.0 + 0.005,
+            "picture at {picture_s:.4} s, sound at {sound_s:.4} s (offset {} ms)",
+            video.audio_offset_ms
+        );
+    }
+
+    #[test]
+    fn a_webm_video_takeover_imports() {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&["libvpx-vp9", "libopus"]) else {
+            return;
+        };
+        let dir = TestTempDir::new("video-takeover-webm");
+        let source = dir.join("b-roll.webm");
+        make_video_fixture(
+            &ffmpeg,
+            &source,
+            "1",
+            &[
+                "-c:v",
+                "libvpx-vp9",
+                "-deadline",
+                "realtime",
+                "-c:a",
+                "libopus",
+            ],
+        );
+        let database = test_database();
+        let screen = database
+            .import_screen_video(source.to_str().unwrap(), &ffmpeg)
+            .expect("import");
+        let video = screen.video.expect("a video record");
+        assert!(video.file_path.ends_with(".webm"));
+        assert!(video.audio_path.is_some());
+    }
+
+    #[test]
+    fn a_video_takeover_import_refuses_what_cannot_play() {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&[]) else {
+            return;
+        };
+        let dir = TestTempDir::new("video-takeover-refusals");
+        let database = test_database();
+
+        let not_video = dir.join("notes.txt");
+        std::fs::write(&not_video, b"text").unwrap();
+        let error = database
+            .import_screen_video(not_video.to_str().unwrap(), &ffmpeg)
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::video_takeover::REFUSAL_NOT_VIDEO);
+
+        let broken = dir.join("broken.mp4");
+        std::fs::write(&broken, b"not a video at all").unwrap();
+        let error = database
+            .import_screen_video(broken.to_str().unwrap(), &ffmpeg)
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::video_takeover::REFUSAL_FORMAT);
+        assert!(database.list_stream_screens().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_picture_takeover_reads_and_writes_no_video_field() {
+        let database = test_database();
+        let screen = import_stub_screen(&database, "plain.png");
+        assert!(screen.video.is_none());
+        let json = serde_json::to_value(&screen).unwrap();
+        assert!(json.get("video").is_none(), "no `video` key: {json}");
+        let error = database
+            .set_stream_screen_video_options(&screen.id, Some(true), None)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "This takeover is not a video.");
     }
 
     #[test]

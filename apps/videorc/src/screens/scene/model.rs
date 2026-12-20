@@ -87,6 +87,9 @@ pub mod copy {
     pub const ANIMATE: &str = "Animate scene changes";
     pub const ANIMATE_DESCRIPTION: &str =
         "Layout switches glide into place instead of cutting, on stream and in recordings.";
+    /// Plan 269 S5: how fast the glide is.
+    pub const SPEED: &str = "Speed";
+    pub const SPEED_DESCRIPTION: &str = "How long a scene change takes to glide into place.";
 
     /// The Delete confirmation's line (`scene-dialogs.tsx`): curly quotes
     /// round the names, a curly apostrophe in "What’s".
@@ -196,6 +199,9 @@ pub struct SceneModel {
     /// The Hide screen key as an accelerator; empty means "Not set".
     pub hide_accelerator: String,
     pub platform: Option<&'static str>,
+    /// Plan 269 S5: the Move transition's speed in ms, under Animate scene
+    /// changes while it is on.
+    pub transition_speed_ms: u32,
 }
 
 fn global_shortcuts(snapshot: &StudioSnapshot) -> (Value, GlobalShortcutsConfig) {
@@ -231,7 +237,13 @@ fn needs_sources(scene: &SavedScene, snapshot: &StudioSnapshot) -> bool {
 }
 
 impl SceneModel {
-    pub fn of(snapshot: &StudioSnapshot, platform: Option<&'static str>, wayland: bool) -> Self {
+    /// `global_shortcuts_unavailable`: Hide screen's key can't be heard here
+    /// (a Wayland session without a working portal).
+    pub fn of(
+        snapshot: &StudioSnapshot,
+        platform: Option<&'static str>,
+        global_shortcuts_unavailable: bool,
+    ) -> Self {
         let view = &snapshot.scenes;
         let devices = &snapshot.sources.devices.devices;
         let session_active = transport_active(&snapshot.session);
@@ -361,7 +373,7 @@ impl SceneModel {
             Some(hide_accelerator.clone()),
             platform == Some("darwin"),
             &snapshot.settings.families.privacy,
-            wayland,
+            global_shortcuts_unavailable,
         );
 
         Self {
@@ -370,6 +382,7 @@ impl SceneModel {
             hide,
             hide_accelerator,
             platform,
+            transition_speed_ms: snapshot.settings.studio.scene_transition_speed_ms(),
         }
     }
 }

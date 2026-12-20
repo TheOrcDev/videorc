@@ -14,7 +14,9 @@
 
 use std::time::Duration;
 
-use gpui::{App, Div, IntoElement, Window, div, prelude::*, px, relative};
+use gpui::{
+    App, Bounds, Div, IntoElement, Pixels, ScrollHandle, Window, div, prelude::*, px, relative,
+};
 use gpui_base::{Easing, Presence, PresenceSample, Transition, TransitionId};
 
 use crate::{
@@ -53,6 +55,14 @@ pub struct Glass {
 /// and fades in with its drop, and `content` fades in over it. Size and pad
 /// the returned box; the glass covers it, padding included. `content` stands
 /// on the glass's fill: a disabled control in it fades over that fill.
+///
+/// Scroll inside `content`, never the returned box: a scrolling box moves
+/// every child, so the glass would scroll away with the rows and leave them
+/// see-through. Make the returned box a flex column with the height cap, and
+/// `content` a block (not a flex column) with `flex_1`, `min_h(0)`,
+/// `overflow_y_scroll` and the inset as its padding, around a flex column of
+/// rows: a flex scroller shrinks its rows to fit, and its clip cuts anything
+/// that reaches past it into the padding.
 pub fn floating(glass: Glass, progress: f32, content: impl IntoElement) -> Div {
     let p = progress.clamp(0.0, 1.0);
     // zoom-in-[0.98]: one per cent in from each side at the start.
@@ -72,6 +82,7 @@ pub fn floating(glass: Glass, progress: f32, content: impl IntoElement) -> Div {
         .relative()
         .child(
             div()
+                .debug_selector(|| "floating-glass".into())
                 .absolute()
                 .top(inset)
                 .bottom(inset)
@@ -97,4 +108,27 @@ pub fn floating(glass: Glass, progress: f32, content: impl IntoElement) -> Div {
                 // window's solid (`theme::ground`).
                 .child(ground_scope(glass.fill, content)),
         )
+}
+
+/// Scrolls a floating list so `row`, as laid out this frame, sits inside
+/// its scrolling box at least `inset` from the top and bottom edges. Call it
+/// from the row's prepaint after a keyboard step: Up and Down past the
+/// visible rows moved the highlight out of sight. The move shows next frame,
+/// so it asks for that one frame (`refresh` does nothing mid-draw).
+pub fn reveal_row(scroll: &ScrollHandle, row: Bounds<Pixels>, inset: Pixels, window: &mut Window) {
+    let view = scroll.bounds();
+    let top = view.top() + inset;
+    let bottom = view.bottom() - inset;
+    let mut offset = scroll.offset();
+    if row.top() < top {
+        offset.y += top - row.top();
+    } else if row.bottom() > bottom {
+        // A row taller than the box shows its top.
+        offset.y -= (row.bottom() - bottom).min(row.top() - top);
+    } else {
+        return;
+    }
+    offset.y = offset.y.min(px(0.0)).max(-scroll.max_offset().y);
+    scroll.set_offset(offset);
+    window.request_animation_frame();
 }

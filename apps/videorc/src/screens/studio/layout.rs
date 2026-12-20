@@ -121,27 +121,6 @@ pub fn stage_fit(
     StageFit { height, slot_width }
 }
 
-/// Audit U5: the foot row's ring light control says "Ring light" beside its
-/// bulb from this column width; narrower, the bulb stands alone (its
-/// tooltip and accessible name still say it). The row then holds the
-/// control with its words (about 120 px), Pop out and Close Preview (about
-/// 230 px together) and their gaps with room to spare.
-pub const RING_LIGHT_WORDS_MIN_COLUMN_PX: f32 = 440.;
-
-/// The preview column's width inside its gutters, for the page's width.
-pub fn preview_column_width(page_width: f32, gutter: f32) -> f32 {
-    let column = match StudioLayout::for_width(page_width) {
-        StudioLayout::Wide => page_width - INSPECTOR_MAX_PX,
-        StudioLayout::Narrow => page_width,
-    };
-    (column - 2. * gutter).max(0.)
-}
-
-/// Whether the foot row's ring light control has room for its words.
-pub fn ring_light_words_fit(page_width: f32, gutter: f32) -> bool {
-    preview_column_width(page_width, gutter) >= RING_LIGHT_WORDS_MIN_COLUMN_PX
-}
-
 /// A section a door brings into view on the page's scroll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudioSection {
@@ -272,24 +251,6 @@ mod tests {
         assert!((fit.slot_width - 454. * portrait).abs() < 1e-3);
         let free = stage_fit(700., footprint, portrait, 800., 16., 330., GUTTER);
         assert!((free.slot_width - (700. / footprint) * portrait).abs() < 1e-3);
-    }
-
-    #[test]
-    fn the_ring_light_says_its_name_while_the_column_has_room() {
-        // Wide from 720: the column is the page less the 320 px inspector.
-        assert_eq!(preview_column_width(1192., GUTTER), 840.);
-        assert_eq!(preview_column_width(700., GUTTER), 668.);
-        assert_eq!(preview_column_width(0., GUTTER), 0.);
-        assert!(ring_light_words_fit(1192., GUTTER));
-        // 720 wide: a 368 px column, too narrow for the words.
-        assert!(!ring_light_words_fit(720., GUTTER));
-        // Narrow (one column) at 700: room again.
-        assert!(ring_light_words_fit(700., GUTTER));
-        assert!(!ring_light_words_fit(400., GUTTER));
-        assert!(ring_light_words_fit(
-            INSPECTOR_MAX_PX + RING_LIGHT_WORDS_MIN_COLUMN_PX + 2. * GUTTER,
-            GUTTER
-        ));
     }
 
     #[test]

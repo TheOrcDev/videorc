@@ -605,6 +605,8 @@ mod remote_role_tests {
             "remote.lan.status",
             "remote.lan.pairing.begin",
             "remote.lan.devices.revoke",
+            // Plan 267 P3: a phone can never change its own role.
+            "remote.lan.devices.role",
             "liveChat.snapshot",
             "liveChat.send",
             "liveChat.moderation.request",

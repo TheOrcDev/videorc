@@ -126,7 +126,7 @@ try {
   }
   const html = await page.text()
   if (/https?:\/\//.test(html)) fail('page references a third-party URL')
-  for (const asset of ['/app.js', '/remote-client.js', '/hmac.js', '/app.css', '/icon.svg']) {
+  for (const asset of ['/app.js', '/remote-client.js', '/hmac.js', '/stage.js', '/app.css', '/icon.svg']) {
     if ((await fetch(`${origin}${asset}`)).status !== 200) fail(`${asset} not served`)
   }
   // Plan 208 S6: the chrome ground under the page, as WebP.

@@ -1313,9 +1313,16 @@ impl<B: StudioBackend> Studio<B> {
             .await
     }
 
-    /// "Animate scene changes" (`settings.animateSceneChanges`).
+    /// "Animate scene changes" (`settings.animateSceneChanges`): Move on,
+    /// Cut off (plan 269 S5's Scene transition row).
     pub async fn set_animate_scene_changes(&self, on: bool) -> Result<(), RpcError> {
         self.update_studio_settings(|settings| settings.set("animateSceneChanges", json!(on)))
+            .await
+    }
+
+    /// Plan 269 S5: the Move transition's speed (`settings.sceneTransitionMs`).
+    pub async fn set_scene_transition_speed(&self, ms: u32) -> Result<(), RpcError> {
+        self.update_studio_settings(|settings| settings.set("sceneTransitionMs", json!(ms)))
             .await
     }
 }

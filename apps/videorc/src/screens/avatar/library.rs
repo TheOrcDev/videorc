@@ -674,7 +674,7 @@ pub fn delete_dialog(
         words::library_delete_title(&target.name),
     )
     .description(words::LIBRARY_DELETE_BODY)
-    .close_button(false);
+    .alert();
     if let Some(problem) = problem {
         dialog = dialog.child(
             div()

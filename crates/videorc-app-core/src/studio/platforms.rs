@@ -171,9 +171,28 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
-    /// The effects on the accounts: YouTube's channels for a connected
-    /// account, X Live's capability for an X account (each only then).
+    /// A signed-in YouTube or X destination with no account takes the
+    /// connected one ([`targets::link_connected_accounts`]), so "Use for Go
+    /// Live" on a scheduled event finds it. Saved only when something
+    /// changed.
+    async fn link_platform_accounts(&self) {
+        let accounts = self.platforms_now().accounts;
+        let mut probe = self.snapshot().settings.capture_doc.clone();
+        if !targets::link_connected_accounts(&mut probe, &accounts) {
+            return;
+        }
+        let _ = self
+            .update_capture_config(|config| {
+                targets::link_connected_accounts(config, &accounts);
+            })
+            .await;
+    }
+
+    /// The effects on the accounts: the sign-in destinations take their
+    /// account, YouTube's channels for a connected account, X Live's
+    /// capability for an X account (each only then).
     async fn follow_platform_accounts(&self) {
+        self.link_platform_accounts().await;
         let state = self.platforms_now();
         match state.account("youtube") {
             Some(account) if should_auto_refresh_youtube(account, &state.validations) => {
@@ -297,12 +316,33 @@ impl<B: StudioBackend> Studio<B> {
         if status == Some("success") && connected {
             self.refresh_platform_accounts().await;
             self.validate_platform_accounts().await;
+            self.link_platform_accounts().await;
+            self.reload_youtube_channels_after_reconnect().await;
         } else if status == Some("success") && platform == Some("x") && token {
             let account = self
                 .platforms_now()
                 .account("x")
                 .map(|a| a.account_id.clone());
             self.refresh_x_capability(account).await;
+        }
+    }
+
+    /// The `platformAccounts.changed` before a sign-in's callback is
+    /// followed with the old checks, so a reconnected YouTube account (last
+    /// checked "needs reconnect") had its channels cleared. Once the new
+    /// check passes they load (Electron's effect on the validations). Only
+    /// when the list is empty, so a plain connect never asks YouTube twice.
+    async fn reload_youtube_channels_after_reconnect(&self) {
+        let state = self.platforms_now();
+        let Some(account) = state.account("youtube") else {
+            return;
+        };
+        if should_auto_refresh_youtube(account, &state.validations)
+            && state.youtube_channels.is_empty()
+            && !state.youtube_channels_loading
+        {
+            self.refresh_youtube_channels(Some(account.account_id.clone()), true)
+                .await;
         }
     }
 
@@ -321,7 +361,7 @@ impl<B: StudioBackend> Studio<B> {
         }
         let ctx = context(copy::ACTION_CONNECT, platform_object(platform));
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return None;
         }
         // A debug parity seed's fake page: no provider is asked.
@@ -358,7 +398,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn disconnect_platform(&self, platform: &str) -> bool {
         let ctx = context(copy::ACTION_DISCONNECT, platform_object(platform));
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return false;
         }
         match self
@@ -367,13 +407,16 @@ impl<B: StudioBackend> Studio<B> {
         {
             Ok(_) => {
                 self.refresh_platform_accounts().await;
+                // The gone account's last check goes with it, so a later
+                // connect is never judged by it.
+                self.edit_platforms(|state| state.validations.retain(|v| v.platform != platform));
                 let platform_owned = platform.to_string();
                 let _ = self
                     .update_capture_config(|config| {
                         targets::forget_account(config, &platform_owned)
                     })
                     .await;
-                self.post(vec![NoticeCommand::Show(
+                self.post_press_answers(vec![NoticeCommand::Show(
                     ToastRequest::success(copy::disconnected(platform_label(platform))).finish(),
                 )]);
                 true
@@ -386,11 +429,16 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// `patchStreamingTarget`: the destination's edit, saved.
+    /// A switch to Sign in takes the connected account at once.
     pub async fn patch_stream_target(&self, target_id: &str, patch: TargetPatch) {
         let now = (self.config.clock)();
         let id = target_id.to_string();
+        let accounts = self.platforms_now().accounts;
         let _ = self
-            .update_capture_config(|config| targets::patch_target(config, &id, &patch, &now))
+            .update_capture_config(|config| {
+                targets::patch_target(config, &id, &patch, &now);
+                targets::link_connected_accounts(config, &accounts);
+            })
             .await;
     }
 
@@ -408,7 +456,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn save_manual_stream_key(&self, target_id: &str, stream_key: &str) -> bool {
         let ctx = crate::user_error::SAVE_THE_STREAM_KEY;
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return false;
         }
         let answer = self
@@ -424,7 +472,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn restore_previous_stream_key(&self, target_id: &str) -> bool {
         let ctx = crate::user_error::RESTORE_THE_PREVIOUS_STREAM_KEY;
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return false;
         }
         let answer = self
@@ -450,7 +498,10 @@ impl<B: StudioBackend> Studio<B> {
                 let id = target_id.to_string();
                 let _ = self
                     .update_capture_config(|config| {
-                        targets::apply_stored_key(config, &id, &stored, &now)
+                        targets::apply_stored_key(config, &id, &stored, &now);
+                        // The slot now holds this mode's key: the other URL
+                        // mode's remembered key is gone from it.
+                        targets::forget_other_url_mode_keys(config, &id);
                     })
                     .await;
                 true
@@ -500,7 +551,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn select_youtube_channel(&self, channel_id: &str, account_id: Option<String>) {
         let ctx = context("change", "the YouTube channel");
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return;
         }
         let answer = self
@@ -700,7 +751,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn start_x_live_authorization(&self) -> Option<String> {
         let ctx = context("start", "X Live approval");
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return None;
         }
         // A debug parity seed's fake page: X is not asked.
@@ -736,20 +787,20 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
         let message = error.message.trim();
         if crate::notices::is_premium_upgrade_message(message) {
-            self.post(vec![NoticeCommand::Show(crate::notices::premium_upgrade(
+            self.post_press_answers(vec![NoticeCommand::Show(crate::notices::premium_upgrade(
                 message, None,
             ))]);
             return;
         }
         if let Some(command) = crate::user_error::backend_error_toast(error, connected, context) {
-            self.post(vec![command]);
+            self.post_press_answers(vec![command]);
         }
     }
 
     /// `showBrowserApproval`: until the accounts change, with the link to
     /// copy into the browser that is signed in.
     pub fn show_browser_approval(&self, title: &str, url: &str) {
-        self.post(vec![NoticeCommand::Show(
+        self.post_press_answers(vec![NoticeCommand::Show(
             ToastRequest::info(title)
                 .id(BROWSER_APPROVAL_TOAST_ID)
                 .description(BROWSER_APPROVAL_DESCRIPTION)

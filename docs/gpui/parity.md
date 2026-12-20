@@ -3513,7 +3513,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1292 | "Adjust style" popover: "Fit" (Fill / Fit / Stretch) + Visibility, Scale, Pan X, Pan Y, Blur, Dim, Saturation | Tunes image placement and look | `renderer/components/tabs/assets-tab.tsx:551` | [x] | [x] | [x] |
 | P1293 | Confirm "Remove applied background?" / "Remove {name}?" | Confirms removing a background | `renderer/components/tabs/assets-tab.tsx:310` | [x] | [x] | [x] |
 | P1294 | Dialog "Replace which background?" + "Replace {slot}" | Chooses the slot when all slots are full | `renderer/components/background-replace-dialog.tsx:107` | [x] | [x] | [x] |
-| P1295 | Section "Banners": "Import image…" / "Import HTML…" | Imports a banner | `renderer/components/banners-section.tsx:106` | [x] | [x] | [x] |
+| P1295 | Section "Banners": "Import image…" | Imports a banner | `renderer/components/banners-section.tsx:106` | [x] | [x] | [x] |
 | P1296 | Banner tiles (drag to reorder, "Showing" chip, timing chip) | Banner gallery | `renderer/components/banners-section.tsx:150` | [x] | [x] | [x] |
 | P1297 | Banner menu: "Show"/"Hide", "Place on Scene", "Rename…", "Move earlier" (Alt+←), "Move later" (Alt+→), "Delete…" | Banner actions | `renderer/components/banners-section.tsx:305` | [x] | [x] | [x] |
 | P1298 | Banner rename input (Enter / Esc) | Renames a banner | `renderer/components/banners-section.tsx:382` | [x] | [x] | [x] |

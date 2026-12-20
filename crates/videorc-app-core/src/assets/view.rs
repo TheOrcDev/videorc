@@ -96,6 +96,14 @@ pub fn banner_import_blocked_reason(
     None
 }
 
+/// The banner imports this app offers, in order. An HTML banner has no page
+/// host in this app yet (`videorc-page-host` is empty until plan 260 S1.7),
+/// so "Import HTML…" is hidden rather than offered as a dead end; HTML
+/// banners already in the library keep their note
+/// ([`copy::HTML_BANNERS_LATER`]). Add [`BannerImportKind::Html`] back here
+/// once the host draws them.
+pub const OFFERED_BANNER_IMPORTS: &[BannerImportKind] = &[BannerImportKind::Image];
+
 /// Why banner Import is off for `kind`: an HTML banner has no page host in
 /// this app yet, so its import says so first, whatever else holds
 /// ([`copy::HTML_BANNERS_LATER`]); an image follows [`banner_import_blocked_reason`].
@@ -289,11 +297,11 @@ pub fn live_backgrounds_offered() -> &'static [&'static str] {
 /// Takeover import button label.
 pub fn takeover_import_label(choosing: bool, importing: bool) -> &'static str {
     if choosing {
-        "Choosing images…"
+        copy::CHOOSING_FILES
     } else if importing {
         copy::IMPORTING
     } else {
-        copy::IMPORT_IMAGES
+        copy::IMPORT_TAKEOVERS
     }
 }
 
@@ -331,6 +339,64 @@ pub fn live_background_style(id: &str) -> Option<serde_json::Value> {
 
 /// Electron's `SCREEN_IMAGE_EXTENSIONS` (`shared/screen-image-files.ts`).
 pub const TAKEOVER_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+/// Plan 268: the videos a takeover is imported from.
+pub const TAKEOVER_VIDEO_EXTENSIONS: [&str; 4] = ["mp4", "m4v", "mov", "webm"];
+
+fn extension_in(path: &std::path::Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| extensions.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Plan 268: whether a picked or dropped file becomes a video takeover.
+pub fn is_takeover_video(path: &std::path::Path) -> bool {
+    extension_in(path, &TAKEOVER_VIDEO_EXTENSIONS)
+}
+
+/// Plan 268: a takeover import refusal the backend words for the streamer
+/// (a video too long, too big, or in a format that can't play), found in
+/// the error so the toast says it as written.
+pub fn takeover_refusal(message: &str) -> Option<&'static str> {
+    videorc_protocol::takeover_video::REFUSALS
+        .iter()
+        .copied()
+        .find(|sentence| message.contains(sentence))
+}
+
+/// What a takeover import toast names: "the takeover" or "the takeovers".
+pub fn takeover_import_object(picked: usize) -> &'static str {
+    if picked == 1 {
+        "the takeover"
+    } else {
+        "the takeovers"
+    }
+}
+
+/// The backend method that imports this file as a takeover.
+pub fn takeover_import_method(path: &std::path::Path) -> &'static str {
+    if is_takeover_video(path) {
+        "screens.importVideo"
+    } else {
+        "screens.importImage"
+    }
+}
+
+/// The words beside a takeover's name in Images: a video's kind and length
+/// ("Video · 0:42", plus "· Loop"); a picture keeps its place number.
+pub fn takeover_row_context(screen: &videorc_protocol::StreamScreen) -> String {
+    match screen.video.as_ref() {
+        Some(video) => {
+            let length = crate::studio::video_takeover::format_length(video.duration_ms);
+            if video.loop_playback {
+                format!("{} · {length} · {}", copy::VIDEO, copy::LOOP)
+            } else {
+                format!("{} · {length}", copy::VIDEO)
+            }
+        }
+        None => format!("{}", screen.sort_order),
+    }
+}
+
 /// Electron's `SCREEN_IMAGE_BATCH_MAX`.
 pub const TAKEOVER_BATCH_MAX: usize = 32;
 
@@ -342,9 +408,7 @@ pub fn dropped_takeover_refusal(
     is_file: impl Fn(&std::path::Path) -> bool,
 ) -> Option<&'static str> {
     let image = |path: &std::path::Path| {
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| TAKEOVER_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+        extension_in(path, &TAKEOVER_EXTENSIONS) || is_takeover_video(path)
     };
     // Too many answers first, whatever the files are (Electron's
     // `SCREEN_IMAGE_REFUSALS` order).
@@ -362,6 +426,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn video_refusals_are_found_in_the_error() {
+        use videorc_protocol::takeover_video::*;
+        for sentence in REFUSALS {
+            assert_eq!(
+                takeover_refusal(&format!("screens.importVideo: {sentence}")),
+                Some(sentence)
+            );
+        }
+        assert_eq!(takeover_refusal("Could not optimize Screen image."), None);
+        assert_eq!(takeover_import_object(1), "the takeover");
+        assert_eq!(takeover_import_object(3), "the takeovers");
+    }
+
+    #[test]
+    fn a_video_file_imports_as_a_video_takeover() {
+        use std::path::Path;
+        assert_eq!(
+            takeover_import_method(Path::new("/a/intro.mp4")),
+            "screens.importVideo"
+        );
+        assert_eq!(
+            takeover_import_method(Path::new("/a/b-roll.WEBM")),
+            "screens.importVideo"
+        );
+        assert_eq!(
+            takeover_import_method(Path::new("/a/ad.mov")),
+            "screens.importVideo"
+        );
+        assert_eq!(
+            takeover_import_method(Path::new("/a/brb.png")),
+            "screens.importImage"
+        );
+        let mut screen = videorc_protocol::StreamScreen {
+            id: "a".into(),
+            name: "Intro".into(),
+            image_path: String::new(),
+            thumbnail_path: None,
+            sort_order: 3,
+            status: videorc_protocol::StreamScreenStatus::Ready,
+            created_at: String::new(),
+            updated_at: String::new(),
+            video: None,
+        };
+        assert_eq!(takeover_row_context(&screen), "3");
+        screen.video = Some(videorc_protocol::StreamScreenVideo {
+            file_path: String::new(),
+            duration_ms: 42_000,
+            width: 1920,
+            height: 1080,
+            fps_milli: 30_000,
+            audio_path: None,
+            audio_offset_ms: 0,
+            level_db: 0.0,
+            volume_db: 0.0,
+            loop_playback: false,
+        });
+        assert_eq!(takeover_row_context(&screen), "Video · 0:42");
+        screen.video.as_mut().unwrap().loop_playback = true;
+        assert_eq!(takeover_row_context(&screen), "Video · 0:42 · Loop");
+    }
+
+    #[test]
     fn a_takeover_drop_takes_only_png_jpeg_or_webp_files_up_to_32() {
         let root = if cfg!(windows) { r"C:\drop" } else { "/drop" };
         let at = |name: &str| std::path::Path::new(root).join(name);
@@ -373,8 +499,13 @@ mod tests {
             ),
             None
         );
+        // Plan 268: videos are takeovers too; other files are not.
         assert_eq!(
-            dropped_takeover_refusal(&[at("a.png"), at("clip.mp4")], files),
+            dropped_takeover_refusal(&[at("a.png"), at("intro.MP4"), at("b.webm")], files),
+            None
+        );
+        assert_eq!(
+            dropped_takeover_refusal(&[at("a.png"), at("clip.mkv")], files),
             Some(copy::TAKEOVER_NOT_IMAGES)
         );
         assert_eq!(
@@ -507,6 +638,12 @@ mod tests {
             "Showing a still frame: your graphics card is too busy to animate it."
         );
         assert_eq!(live_background_still_line(None), "Showing a still frame.");
+    }
+
+    #[test]
+    fn only_the_image_import_is_offered_until_html_banners_draw() {
+        assert_eq!(OFFERED_BANNER_IMPORTS, &[BannerImportKind::Image]);
+        assert!(!OFFERED_BANNER_IMPORTS.contains(&BannerImportKind::Html));
     }
 
     #[test]

@@ -327,8 +327,13 @@ pub fn ready_confirm_label(view: &DialogView) -> String {
 }
 
 /// Why the primary can't be pressed, as its tooltip and description.
-pub fn blocked_reason(view: &DialogView) -> &'static str {
-    if view.destinations.is_empty() {
+/// `left_out` is whether the streamer left any destination out of this
+/// livestream in the dialog ("Go live without …"): with every one left out,
+/// the fix is Add back, not Destinations (review of #3218).
+pub fn blocked_reason(view: &DialogView, left_out: bool) -> &'static str {
+    if view.destinations.is_empty() && left_out {
+        go_live_copy::ALL_LEFT_OUT_REASON
+    } else if view.destinations.is_empty() {
         go_live_copy::NO_DESTINATION_REASON
     } else if view.destinations.iter().all(|row| !row.ready) {
         go_live_copy::NONE_READY_REASON
@@ -1116,7 +1121,7 @@ mod tests {
         assert!(gate.blocked && !gate.waits_on_title);
         assert_eq!(ready_confirm_label(&gate.view), "Go live on 1 destination");
         assert_eq!(
-            blocked_reason(&gate.view),
+            blocked_reason(&gate.view, false),
             "Fix the items above, then go live."
         );
         let none_ready = Preflight {
@@ -1126,12 +1131,23 @@ mod tests {
         let view = dialog_view(Some(&none_ready), true, false, &[]);
         assert_eq!(ready_confirm_label(&view), "Go live");
         assert_eq!(
-            blocked_reason(&view),
+            blocked_reason(&view, false),
+            "No destination is ready. Fix one above, then go live."
+        );
+        // A destination left out while another still shows: the rows speak.
+        assert_eq!(
+            blocked_reason(&view, true),
             "No destination is ready. Fix one above, then go live."
         );
         assert_eq!(
-            blocked_reason(&DialogView::default()),
+            blocked_reason(&DialogView::default(), false),
             "Turn on a destination in Destinations, then go live."
+        );
+        // Review of #3218: every destination on was left out in the dialog,
+        // so Destinations is not the fix; Add back is.
+        assert_eq!(
+            blocked_reason(&DialogView::default(), true),
+            "Every destination is left out. Add one back above, then go live."
         );
     }
 

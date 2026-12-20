@@ -156,6 +156,16 @@ impl PlatformLifecycle {
         lock(&self.book).owners.claim(session_id)
     }
 
+    /// [`Self::claim`] for a show that ended, moving the run on in the same
+    /// step, only when the owner is still there: without one the cleanup is
+    /// done, and the run may be the next Go Live's.
+    pub(super) fn claim_ended(&self, session_id: &str) -> Option<Owner> {
+        let mut book = lock(&self.book);
+        let owner = book.owners.claim(session_id)?;
+        book.run += 1;
+        Some(owner)
+    }
+
     /// The stop's claim: the owner and its mutation in one step, so a
     /// mutation that finishes after the claim still reaches this cleanup.
     fn claim_with_mutation(

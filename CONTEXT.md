@@ -231,15 +231,39 @@ Windows and Linux) until changed in Settings → Shortcuts, and on macOS a
 password manager in front hides the screen too. Plan 210.
 _Avoid_: blur (it isn't live), privacy mode, BRB (that's a takeover), censor
 
+**Focus zoom**:
+Eases the scene's screen or window into a zoom around the pointer (1.5×, 2×
+or 3×) on every output except the Screen file, follows the pointer calmly,
+and eases back out on the next press; the camera and banners stay where
+they are. Its key is Control-Option-Z (Ctrl+Alt+Z on Windows and Linux)
+until changed in Settings → Shortcuts; the Studio's Zoom toggle under the
+Preview, the status bar's "Zoom 2×" chip and ⌘K mirror it. Hide screen and
+a scene without a screen end it. Plan 269.
+_Avoid_: magnifier, spotlight, zoom to cursor, punch-in
+
 **Source**:
 A capture input: a screen or window, a camera, a microphone, system audio.
 _Avoid_: input, feed
 
 **Takeover**:
-A full-frame image the streamer puts on stream over everything else.
-Images → Takeovers manages them; Studio's Takeover section puts one on
+A full-frame image or video the streamer puts on stream over everything
+else. Images → Takeovers manages them; Studio's Takeover section puts one on
 stream.
 _Avoid_: screen, takeover screen
+
+**Video takeover**:
+A takeover that plays a video (MP4, MOV or WebM) with its sound into the
+recording and every stream, then comes off by itself, or plays again with
+Loop (plan 268). Its first frame is its still. It is not a clip: a clip is
+what Clips saves.
+_Avoid_: clip, media, B-roll (as the feature's name), intro video
+
+**Countdown**:
+The "Starting soon" clock on stream (plan 268): a title and the time left
+over a designed still or a picture takeover, started from the Takeover
+section's Countdown. At 0:00 it comes off and the chosen scene goes on
+stream, or it holds 0:00 with "Stay on the countdown".
+_Avoid_: timer, starting-soon screen
 
 **Banner**:
 An image the streamer places anywhere on the picture: a sponsor, their
@@ -476,6 +500,19 @@ _Avoid_: alerts, inbox, activity (Activity is the Stream Manager's feed)
 The rule, and its switch in Settings → General → Notifications, that only an
 urgent notification pops up while a recording or a livestream runs.
 _Avoid_: Do not disturb, DND, focus mode
+
+**Menu bar item**:
+Videorc's icon in the macOS menu bar (plan 265). A click opens its menu,
+never a recording: the status bar's words and clock ("Recording 2:05"),
+then "Start recording", or while something runs "Stop recording" or "End
+livestream" (a talk show's livestream ends in the Studio), then "Open
+Videorc" and "Quit Videorc". Its icon turns red
+only while a recording or a livestream runs. The switch is "Show Videorc in
+the menu bar" in Settings → General. When the ports land, Windows calls the
+same place the notification area and Linux the system tray; copy takes the
+platform's word.
+_Avoid_: tray (on macOS), status bar icon (the status bar is the Studio's),
+menulet
 
 ### Agents
 

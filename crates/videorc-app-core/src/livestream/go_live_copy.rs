@@ -13,6 +13,9 @@ pub const GO_LIVE: &str = "Go live";
 pub const GO_LIVE_LABEL: &str = "Go Live";
 /// `GO_LIVE_COMMAND`: ⌘K keeps the "…".
 pub const GO_LIVE_COMMAND: &str = "Go live…";
+/// `START_RECORDING_COMMAND`: Record as a command (⌘K's row and the menu bar
+/// item), where the Studio's button reads "Record".
+pub const START_RECORDING_COMMAND: &str = "Start recording";
 /// `goLiveConfirmLabel`'s count: the Go Live dialog's primary.
 pub fn go_live_on(count: usize) -> String {
     if count == 1 {
@@ -79,6 +82,10 @@ pub const GO_LIVE_BLOCKED_REASON: &str = "Fix the items above, then go live.";
 pub const NONE_READY_REASON: &str = "No destination is ready. Fix one above, then go live.";
 /// The primary's reason when no destination is on.
 pub const NO_DESTINATION_REASON: &str = "Turn on a destination in Destinations, then go live.";
+/// The primary's reason when every destination on was left out of this
+/// livestream ("Go live without …"): the fix is Add back, in the dialog.
+pub const ALL_LEFT_OUT_REASON: &str =
+    "Every destination is left out. Add one back above, then go live.";
 
 /// A destination row's one state word (audit U22): what it needs, or that
 /// it is ready. Chat words show only when chat can't do its job.

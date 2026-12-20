@@ -350,6 +350,22 @@ const TURN_OFF_LIVE: UserErrorContext = UserErrorContext {
     action: "turn off",
     object: "Sidekick Live",
 };
+/// "Allow cloud AI…" saves the consent alone (U11): its failure says so,
+/// never "Couldn't turn on Sidekick Live" (review of #3226).
+const ALLOW_CLOUD_AI: UserErrorContext = UserErrorContext {
+    action: "allow",
+    object: "cloud AI",
+};
+
+/// What a failed consent save toasts: the switch's turn-on when it asked to
+/// turn Sidekick Live on, else the consent alone.
+fn consent_failure_context(turn_on: bool) -> UserErrorContext {
+    if turn_on {
+        TURN_ON_LIVE
+    } else {
+        ALLOW_CLOUD_AI
+    }
+}
 
 pub struct SidekickScreen {
     studio: Arc<AppStudio>,
@@ -1375,15 +1391,16 @@ impl SidekickScreen {
         .detach();
     }
 
-    /// The consent dialog's failure: "Couldn't turn on Sidekick Live" with
-    /// Retry (`BuddyTabConsentDialog`, id `buddy-live-consent`).
+    /// The consent dialog's failure: "Couldn't turn on Sidekick Live" (or,
+    /// from "Allow cloud AI…", "Couldn't allow cloud AI") with Retry
+    /// (`BuddyTabConsentDialog`, id `buddy-live-consent`).
     fn consent_failed(
         &mut self,
         error: &videorc_app_core::client::RpcError,
         turn_on: bool,
         cx: &mut Context<Self>,
     ) {
-        let copy = user_error_message(Failure::Rpc(error), Some(TURN_ON_LIVE));
+        let copy = user_error_message(Failure::Rpc(error), Some(consent_failure_context(turn_on)));
         if copy.kind == UserErrorKind::Canceled {
             return;
         }
@@ -1786,8 +1803,23 @@ mod tests {
 
     use super::{
         ENTITLEMENTS_UPDATED, backend_event_invalidates_tabs, backend_event_triggers_refresh,
-        save_error_line,
+        consent_failure_context, save_error_line,
     };
+    use videorc_app_core::user_error::could_not_title;
+
+    /// Review of #3226: a failed consent save from "Allow cloud AI…" (which
+    /// turns nothing on) never says it couldn't turn Sidekick Live on.
+    #[test]
+    fn a_failed_consent_says_what_was_asked() {
+        assert_eq!(
+            could_not_title(Some(consent_failure_context(true))),
+            "Couldn't turn on Sidekick Live"
+        );
+        assert_eq!(
+            could_not_title(Some(consent_failure_context(false))),
+            "Couldn't allow cloud AI"
+        );
+    }
 
     struct FailedSave;
 

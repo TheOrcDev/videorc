@@ -147,6 +147,9 @@ pub const GUIDANCE_INSTAGRAM_URL: &str = "https://www.instagram.com/live/produce
 pub const GUIDANCE_LIVE_PRODUCER_LINK: &str = "Live Producer";
 pub const GUIDANCE_FACEBOOK: &str = "Facebook keys come from Live Producer: choose Streaming software, and turn on Persistent stream key to reuse it. Start the stream here, then press \"Go live\" there. Pages and professional profiles need 100 followers.";
 pub const GUIDANCE_CUSTOM: &str = "Your streaming server gives you its server URL and stream key.";
+/// Full URL mode's line: one address, the key inside it.
+pub const GUIDANCE_FULL_URL: &str =
+    "Paste the full RTMP URL your streaming server gives you. It includes the stream key.";
 
 /// The key fields.
 pub const FULL_RTMP_URL: &str = "Full RTMP URL";
@@ -434,6 +437,8 @@ pub const REPLACE_THUMBNAIL: &str = "Replace thumbnail…";
 pub const CHOOSE_THUMBNAIL: &str = "Choose thumbnail…";
 pub const REMOVE_THUMBNAIL: &str = "Remove thumbnail";
 pub const THUMBNAIL_MISSING: &str = "The thumbnail file is missing. Choose it again.";
+/// A thumbnail import refused for a reason that isn't the image itself.
+pub const THUMBNAIL_IMPORT_FAILED: &str = "Couldn't use that image. Choose it again.";
 pub const NOT_SIXTEEN_NINE: &str = "This image isn't 16:9. YouTube will add bars.";
 pub const CHOOSE_CATEGORY: &str = "Choose a category…";
 pub const SEARCH_CATEGORIES: &str = "Search categories…";

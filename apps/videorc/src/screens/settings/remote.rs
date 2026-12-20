@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{AnyElement, ClipboardItem, SharedString};
+use videorc_app_core::settings_page::phone_role;
 use videorc_app_core::settings_page::{agents, remote as r};
 use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::theme::TypeScale as _;
@@ -322,8 +323,20 @@ impl SettingsScreen {
                     .cloned()
                     .unwrap_or_else(|| phone.name.clone());
                 let edit = phone.clone();
+                // Plan 267 P3: a producer runs the stage and graphics only.
+                let (role_label, next_role) = phone_role::phone_role_action(phone);
+                let role_id = id.clone();
                 phones = phones.item(div()
                         .child(ListRow::new(("phone", index), name.clone())
+                            .child(Button::new(("phone-role", index)).label(role_label)
+                                .variant(ButtonVariant::Outline).disabled(self.disabled())
+                                .tooltip(phone_role::PRODUCER_HINT)
+                                .on_click(cx.listener(move |this, _, _, cx| this.request(
+                                    "remote.lan.devices.role",
+                                    json!({"id": role_id, "role": next_role}),
+                                    "Couldn't change what the phone can do. Try again.",
+                                    cx,
+                                ))))
                             .child(Button::new(("rename-phone", index)).label("Rename…")
                                 .variant(ButtonVariant::Outline).disabled(self.disabled())
                                 .on_click(cx.listener(move |this, _, window, cx| this.rename_phone(edit.clone(), window, cx))))
@@ -336,7 +349,7 @@ impl SettingsScreen {
                         .child(div().px(px(12.)).pb(px(8.)).type_scale(text::META).text_color(hsla(t.muted_foreground))
                             .child(static_text_with_id(
                                 SharedString::from(format!("phone-{index}/activity")),
-                                r::device_activity_label(phone, chrono::Utc::now().timestamp_millis()),
+                                phone_role::phone_activity_line(phone, chrono::Utc::now().timestamp_millis()),
                             ))));
             }
         }

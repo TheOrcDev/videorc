@@ -2056,7 +2056,7 @@ fn delete_confirm(
     )
     .layer(1)
     .description(words::LIBRARY_DELETE_BODY)
-    .close_button(false)
+    .alert()
     .footer(
         Button::new("avatar-onboarding-delete-keep")
             .variant(ButtonVariant::Ghost)
@@ -2090,7 +2090,7 @@ fn replace_confirm(onboarding: &Onboarding, cx: &mut Context<AvatarScreen>) -> A
     )
     .layer(1)
     .description(words::replace_description(&example))
-    .close_button(false)
+    .alert()
     .footer(
         Button::new("avatar-onboarding-replace-keep")
             .variant(ButtonVariant::Outline)

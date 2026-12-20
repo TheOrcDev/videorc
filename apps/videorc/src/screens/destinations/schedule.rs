@@ -22,6 +22,7 @@ use videorc_kit::field::Field as KitField;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
 use videorc_kit::label::static_text_with_id;
+use videorc_kit::list_row::ListRow;
 use videorc_kit::popover::Popover;
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
@@ -41,6 +42,18 @@ use crate::screens::dialogs::{after_open_change, hold_on_enter, submit_on_enter}
 
 /// Debounce before asking the backend to confirm a wall time (`150 ms`).
 const RESOLVE_TIME_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// One row of the Time zone list: left aligned across the list, as every
+/// other dropdown's options are, and marked while it is the zone chosen. A
+/// Ghost button centred its words (release check e24c).
+fn time_zone_option(index: usize, label: impl Into<SharedString>, selected: bool) -> ListRow {
+    ListRow::new(
+        SharedString::from(format!("schedule-timezone-opt-{index}")),
+        label,
+    )
+    .compact(true)
+    .selected(selected)
+}
 
 /// Maximum time zone rows rendered at once when the search box is empty.
 const ZONE_LIST_IDLE_LIMIT: usize = 80;
@@ -607,6 +620,7 @@ impl DestinationsPanel {
             prompt: Some(page_copy::CHOOSE_THUMBNAIL.into()),
         });
         let studio = self.studio.clone();
+        let backend = self.backend.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let paths = picked.await;
@@ -616,9 +630,10 @@ impl DestinationsPanel {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let path_str = path.to_string_lossy().to_string();
             let result = runtime
-                .spawn(async move { studio.import_scheduled_thumbnail_result(&path_str).await })
+                .spawn(super::thumbnail::import_thumbnail_file(
+                    studio, backend, path,
+                ))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let user_data_dir = this.user_data_dir.clone();
@@ -986,6 +1001,7 @@ impl DestinationsPanel {
         let tz_query = editor.zone_query.clone();
         let tz_search = editor.zone_search.clone();
         let tz_open = editor.zone_open;
+        let tz_current = editor.time_zone.clone();
         let tz_items = if tz_open {
             let filtered = scheduled::filter_time_zones(&editor.zone_catalog, &tz_query);
             if tz_query.trim().is_empty() && filtered.len() > ZONE_LIST_IDLE_LIMIT {
@@ -1057,27 +1073,27 @@ impl DestinationsPanel {
                             let picked = zone_id.clone();
                             let entity = entity.clone();
                             list = list.child(
-                                Button::new(SharedString::from(format!(
-                                    "schedule-timezone-opt-{index}"
-                                )))
-                                .label(zone_label.clone())
-                                .variant(ButtonVariant::Ghost)
-                                .on_click(move |_, _, cx| {
-                                    let picked = picked.clone();
-                                    entity.update(cx, |this, cx| {
-                                        if let Some(editor) = this.schedule.as_mut() {
-                                            let current_start =
-                                                editor.start.read(cx).value().trim().to_string();
-                                            editor.time_zone = picked;
-                                            editor.offset_choice = None;
-                                            editor.zone_open = false;
-                                            editor.dirty = true;
-                                            editor.apply_local_time_preview(&current_start);
-                                        }
-                                        this.schedule_resolve_time_debounced(cx);
-                                        cx.notify();
-                                    });
-                                }),
+                                time_zone_option(index, zone_label.clone(), *zone_id == tz_current)
+                                    .on_click(move |_, _, cx| {
+                                        let picked = picked.clone();
+                                        entity.update(cx, |this, cx| {
+                                            if let Some(editor) = this.schedule.as_mut() {
+                                                let current_start = editor
+                                                    .start
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                editor.time_zone = picked;
+                                                editor.offset_choice = None;
+                                                editor.zone_open = false;
+                                                editor.dirty = true;
+                                                editor.apply_local_time_preview(&current_start);
+                                            }
+                                            this.schedule_resolve_time_debounced(cx);
+                                            cx.notify();
+                                        });
+                                    }),
                             );
                         }
                     }
@@ -1451,7 +1467,7 @@ impl DestinationsPanel {
         )
         .layer(1)
         .size(DialogSize::Sm)
-        .close_button(false)
+        .alert()
         .description(copy::DISCARD_DESCRIPTION)
         .on_open_change({
             let entity = entity.clone();
@@ -1742,6 +1758,62 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    struct ZoneList;
+
+    impl Render for ZoneList {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(320.))
+                .flex()
+                .flex_col()
+                .p(px(4.))
+                .child(time_zone_option(0, "London (GMT+00:00)", false).on_click(|_, _, _| {}))
+                .child(time_zone_option(1, "Tokyo (GMT+09:00)", true).on_click(|_, _, _| {}))
+        }
+    }
+
+    /// Release check e24c: the Time zone list's words start at the row's left
+    /// edge, as every other dropdown's options do; the Ghost buttons it used
+    /// centred them in the 320 px list.
+    #[gpui::test]
+    fn the_time_zone_list_is_left_aligned(cx: &mut gpui::TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| ZoneList);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let tree = window.update(|window, _| {
+            videorc_app_core::smoke::gpui_tree::parse_gpui_tree(
+                &window.debug_a11y_tree_json().unwrap(),
+            )
+            .unwrap()
+        });
+        // Tokyo is the zone chosen: the marked row reads the same way.
+        for words in ["London (GMT+00:00)", "Tokyo (GMT+09:00)"] {
+            let nodes: Vec<_> = tree
+                .walk()
+                .into_iter()
+                .filter(|node| node.label == words || node.value.as_deref() == Some(words))
+                .collect();
+            let row = nodes
+                .iter()
+                .find(|node| node.role == "button")
+                .unwrap_or_else(|| panic!("{words}: a row button in {nodes:?}"));
+            let text = nodes
+                .iter()
+                .find(|node| node.role != "button")
+                .unwrap_or_else(|| panic!("{words}: its words in {nodes:?}"));
+            let (row, text) = (row.bounds.as_ref().unwrap(), text.bounds.as_ref().unwrap());
+            assert!(
+                row.width > 300.0,
+                "{words}: the row spans the list: {row:?}"
+            );
+            assert!(
+                text.x - row.x <= 16.0,
+                "{words}: words start at the row's left edge, not centred: row {row:?}, words {text:?}"
+            );
+        }
+    }
 
     fn saved_event(revision: u64, published: bool) -> Event {
         serde_json::from_value(json!({

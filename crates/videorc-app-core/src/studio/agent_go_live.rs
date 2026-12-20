@@ -306,7 +306,7 @@ impl<B: StudioBackend> Studio<B> {
         if go_live_state.open {
             return AgentIntentOutcome::refused(copy::DIALOG_OPEN);
         }
-        if go_live_state.pending || self.start_in_flight() {
+        if go_live_state.pending || self.start_in_flight() || self.room_start_in_flight() {
             return AgentIntentOutcome::refused(copy::IN_FLIGHT);
         }
         // The dialog's preflight refuses first with the one fix (a scene
@@ -540,12 +540,37 @@ impl<B: StudioBackend> Studio<B> {
             }
         };
 
+        // Plan 224 C-G6: the room's start is claimed before the transport is
+        // let go of, so no second Go Live or Record slips in between.
+        let room_start = if self.talk_show_room_open() {
+            match self.claim_room_start() {
+                Some(room_start) => Some(room_start),
+                None => {
+                    self.edit_go_live_state(|state| *state = GoLiveState::default());
+                    self.settle_prepared_platforms(streaming).await;
+                    return AgentIntentOutcome::refused(copy::IN_FLIGHT);
+                }
+            }
+        } else {
+            None
+        };
         let record = self.snapshot().settings.capture.record_enabled;
         let run = self.platform.run();
         self.note_session_output(&output);
         self.edit_go_live_state(|state| {
             *state = GoLiveState::default();
         });
+        // Plan 224 C-G6: in an open talk-show room the runner takes the
+        // destinations; no local session starts (the backend refuses one).
+        if let Some(room_start) = room_start {
+            if let Err(message) = self
+                .go_live_in_room(room_start, streaming.clone(), record, run)
+                .await
+            {
+                return AgentIntentOutcome::refused(message);
+            }
+            return go_live_answer(&streaming, record);
+        }
         // The start asks once more, on the composition it sends: the SRT
         // Camera's hold can run out during the checks above.
         let srt_refusal = (!allow_no_signal).then_some(super::srt_input::copy::HEADLESS_NO_SIGNAL);
@@ -558,6 +583,7 @@ impl<B: StudioBackend> Studio<B> {
                     owner: Some(streaming.clone()),
                     output_video: self.session_output_video(&output),
                     srt_refusal,
+                    ..super::StartVia::default()
                 },
             )
             .await;
@@ -577,34 +603,38 @@ impl<B: StudioBackend> Studio<B> {
         };
         self.activate_platforms(streaming.clone(), Some(session_id), run)
             .await;
-
-        let live_destinations: Vec<Value> = stream_targets(&json!({ "streaming": streaming }))
-            .into_iter()
-            .filter(|t| t.enabled)
-            .map(|t| {
-                json!({
-                    "id": t.id,
-                    "platform": t.platform,
-                    "label": destination_label(&t.label),
-                })
-            })
-            .collect();
-        let labels = live_destinations
-            .iter()
-            .filter_map(|d| d.get("label").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let message = format!(
-            "You're live on {labels}.{}",
-            if record { " Recording too." } else { "" }
-        );
-        AgentIntentOutcome::ok(
-            message,
-            json!({
-                "live": true,
-                "destinations": live_destinations,
-                "recording": record,
-            }),
-        )
+        go_live_answer(&streaming, record)
     }
+}
+
+/// The agent's answer once it is live on `streaming`'s destinations.
+fn go_live_answer(streaming: &Value, record: bool) -> AgentIntentOutcome {
+    let live_destinations: Vec<Value> = stream_targets(&json!({ "streaming": streaming }))
+        .into_iter()
+        .filter(|t| t.enabled)
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "platform": t.platform,
+                "label": destination_label(&t.label),
+            })
+        })
+        .collect();
+    let labels = live_destinations
+        .iter()
+        .filter_map(|d| d.get("label").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = format!(
+        "You're live on {labels}.{}",
+        if record { " Recording too." } else { "" }
+    );
+    AgentIntentOutcome::ok(
+        message,
+        json!({
+            "live": true,
+            "destinations": live_destinations,
+            "recording": record,
+        }),
+    )
 }

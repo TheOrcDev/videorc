@@ -81,6 +81,10 @@ pub fn supported(action: &str) -> bool {
             | "layout-previous"
             | videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
     ) || action.starts_with("scene:")
+        // Plan 269 S1: only where the backend can read the pointer (macOS
+        // until S6), so the key is never taken from every app for nothing.
+        || (action == videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE
+            && cfg!(target_os = "macos"))
         || videorc_app_core::desktop::global_shortcuts::scene_slot_position(action).is_some()
 }
 impl ShortcutActions for StudioActions {
@@ -92,6 +96,16 @@ impl ShortcutActions for StudioActions {
         // hops there (`ring_light::request_toggle`).
         if action == videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE {
             crate::ring_light::request_toggle();
+            return;
+        }
+        // Plan 269 S1: Focus zoom is the backend's; the key only asks it.
+        if action == videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE {
+            let studio = self.studio.clone();
+            self.runtime.spawn(async move {
+                if let Err(error) = studio.toggle_focus_zoom().await {
+                    eprintln!("[videorc-app] Focus zoom key: {error}");
+                }
+            });
             return;
         }
         let studio = self.studio.clone();
@@ -106,7 +120,19 @@ impl ShortcutActions for StudioActions {
             let replay_only = snapshot.session.status.replay_only;
             match action.as_str() {
                 "record-toggle" => {
-                    if replay_only {
+                    // In an open talk-show room Record is the cloud
+                    // recording (plan 224 D10): the toggle stops it while it
+                    // runs, and starts it otherwise.
+                    let room = videorc_app_core::studio::screen_views::talk_show_room_in(
+                        &studio.cloud_now(),
+                    );
+                    if room.open {
+                        if room.recording {
+                            studio.stop_cloud_recording().await;
+                        } else {
+                            studio.start_recording().await;
+                        }
+                    } else if replay_only {
                         studio.start_recording().await;
                     } else {
                         match snapshot.session.phase {
@@ -339,6 +365,40 @@ pub struct Hotkeys {
 }
 
 impl Hotkeys {
+    #[cfg(test)]
+    pub(crate) fn noop_for_test(logger: Logger) -> Self {
+        struct NoopActions;
+        impl ShortcutActions for NoopActions {
+            fn supported(&self, _: &str) -> bool {
+                false
+            }
+            fn run(&self, _: &str) {}
+        }
+        let (notices, notices_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (armed_tx, _) = tokio::sync::watch::channel(None);
+        Self {
+            state: Rc::new(RefCell::new(State {
+                gate: None,
+                #[cfg(target_os = "linux")]
+                portal: None,
+                #[cfg(target_os = "linux")]
+                portal_requested: Vec::new(),
+                #[cfg(target_os = "linux")]
+                portal_dirty: false,
+                #[cfg(target_os = "linux")]
+                portal_unavailable: None,
+                actions: Rc::new(NoopActions),
+                armed_at: None,
+                armed_tx,
+                result: Default::default(),
+                logger,
+                last_config: GlobalShortcutsConfig::default(),
+                notices,
+                notices_rx: Some(notices_rx),
+            })),
+        }
+    }
+
     /// Creates the OS registry and reads the key presses on the main thread.
     pub fn install(cx: &mut App, actions: Rc<dyn ShortcutActions>, logger: Logger) -> Self {
         let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
@@ -760,6 +820,15 @@ mod tests {
             videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
         ));
         assert!(!super::supported("ring-light"));
+    }
+
+    /// Plan 269 S1: so is Focus zoom's, where the pointer can be read.
+    #[test]
+    fn the_focus_zoom_toggle_is_supported_on_macos() {
+        assert_eq!(
+            super::supported(videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE),
+            cfg!(target_os = "macos")
+        );
     }
 
     use std::collections::BTreeMap;

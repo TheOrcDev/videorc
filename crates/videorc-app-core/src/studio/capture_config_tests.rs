@@ -936,3 +936,38 @@ fn the_vertical_leg_is_armed_only_beside_a_16_9_studio_with_a_vertical_destinati
     disabled["streaming"]["targets"][1]["enabled"] = json!(false);
     assert!(!simulcast_armed(&disabled));
 }
+
+#[test]
+fn a_url_modes_memory_survives_a_reload_checked() {
+    let saved = json!({ "targets": [{
+        "id": "custom", "platform": "custom", "urlMode": "full-url",
+        "urlModeMemory": {
+            "server-and-key": {
+                "serverUrl": "rtmp://live.example.com/app",
+                "streamKeySecretRef": "stream-target:custom:manual-key",
+                "streamKeyPresent": true,
+                "streamKeyHint": "7f3a",
+                "streamKey": "never-kept",
+                "status": { "state": "ready", "message": "Ready." }
+            },
+            "other-mode": { "serverUrl": "rtmp://dropped" }
+        }
+    }] });
+    let normalized = normalize_streaming_settings(Some(&saved), "now");
+    let custom = normalized["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "custom")
+        .unwrap();
+    assert_eq!(
+        custom["urlModeMemory"],
+        json!({ "server-and-key": {
+            "serverUrl": "rtmp://live.example.com/app",
+            "streamKeySecretRef": "stream-target:custom:manual-key",
+            "streamKeyPresent": true,
+            "streamKeyHint": "7f3a",
+            "status": { "state": "ready", "message": "Ready." }
+        } })
+    );
+}

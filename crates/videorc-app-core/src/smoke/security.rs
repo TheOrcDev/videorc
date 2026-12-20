@@ -287,6 +287,14 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "app-menu",
     "app-menu-activate",
     "app-menu-key",
+    // The macOS menu bar item (`NSStatusItem`) read back from AppKit (present,
+    // icon, accessibility label, its menu's entries), and an entry picked as
+    // a click picks it (a disabled one refused). Debug builds only, never a
+    // packaged app's harness: it starts and stops recordings.
+    #[cfg(debug_assertions)]
+    "status-item-activate",
+    #[cfg(debug_assertions)]
+    "status-item-state",
     // S2.6a: an open-URL Apple Event sent to the app's own pid, and what the
     // links did (kinds, ids and outcomes, never a link's code).
     "deep-link-apple-event",

@@ -30,7 +30,9 @@ impl DialogsHost {
         let host = cx.entity().downgrade();
         Dialog::new("shell-confirm", &self.confirm, question.title)
             .description(question.description)
-            .close_button(false)
+            // Electron's ConfirmDialog is an AlertDialog: a backdrop press
+            // never drops the question.
+            .alert()
             .on_open_change(move |open, _, window, cx| {
                 if !open {
                     after_open_change(&host, window, cx, |host, window, cx| {

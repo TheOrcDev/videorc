@@ -8,7 +8,7 @@
 //! only when there are two. An older desktop, program page, guest page or
 //! runner reads `screen` and shows that one.
 
-use super::wire::{RoomStatus, Stage, StageLayout};
+use super::wire::{DrawnStageLayout, RoomStatus, Stage, StageLayout};
 
 /// The most screens a stage shows at once.
 pub const STAGE_MAX_SCREENS: usize = 2;
@@ -219,6 +219,97 @@ pub fn one_screen_stage(stage: &Stage) -> Stage {
     }
 }
 
+// --- Stage edits shared by the Show stage and the remotes (plan 267 P1) -----
+
+/// Bring on / Send backstage: the host leads the list (Electron `stageWith`).
+/// A spotlight on someone who left the stage goes, and so do their screens.
+pub fn stage_with(
+    stage: &Stage,
+    identity: &str,
+    on_stage: bool,
+    host_identity: Option<&str>,
+) -> Stage {
+    let without: Vec<String> = stage
+        .on_stage
+        .iter()
+        .filter(|entry| entry.as_str() != identity)
+        .cloned()
+        .collect();
+    let next = if on_stage {
+        let mut next = without;
+        next.push(identity.to_string());
+        next
+    } else {
+        without
+    };
+    let ordered = match host_identity {
+        Some(host) => {
+            let mut ordered = vec![host.to_string()];
+            ordered.extend(next.into_iter().filter(|entry| entry != host));
+            ordered
+        }
+        None => next,
+    };
+    let spotlight = stage
+        .spotlight
+        .as_ref()
+        .filter(|spot| ordered.contains(spot))
+        .cloned();
+    prune_stage_screens(&Stage {
+        on_stage: ordered,
+        spotlight,
+        ..stage.clone()
+    })
+}
+
+/// A layout card's stage. Two screens needs someone on stage sharing a
+/// screen; without one there is nothing to show (`None`).
+pub fn stage_for_layout(
+    stage: &Stage,
+    layout: DrawnStageLayout,
+    room: Option<&RoomStatus>,
+    host_identity: Option<&str>,
+    host_sharing: bool,
+) -> Option<Stage> {
+    match layout {
+        DrawnStageLayout::TwoScreens => {
+            let sharers = stage_sharers(room, host_identity, host_sharing);
+            two_screens_stage(stage, &sharers)
+        }
+        DrawnStageLayout::ScreenPeople => Some(one_screen_stage(stage)),
+        DrawnStageLayout::Solo => Some(Stage {
+            layout: StageLayout::Solo,
+            ..stage.clone()
+        }),
+        DrawnStageLayout::SideBySide => Some(Stage {
+            layout: StageLayout::SideBySide,
+            ..stage.clone()
+        }),
+        DrawnStageLayout::Spotlight => Some(Stage {
+            layout: StageLayout::Spotlight,
+            ..stage.clone()
+        }),
+    }
+}
+
+/// Spotlight someone on stage: the Spotlight layout with them large. `None`
+/// clears the spotlight and keeps the layout. Someone not on stage can't be
+/// spotlit (`None` back).
+pub fn stage_with_spotlight(stage: &Stage, identity: Option<&str>) -> Option<Stage> {
+    match identity {
+        None => Some(Stage {
+            spotlight: None,
+            ..stage.clone()
+        }),
+        Some(identity) if stage.on_stage.iter().any(|entry| entry == identity) => Some(Stage {
+            layout: StageLayout::Spotlight,
+            spotlight: Some(identity.to_string()),
+            ..stage.clone()
+        }),
+        Some(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +324,66 @@ mod tests {
             on_stage: ids(on_stage),
             ..Stage::default()
         }
+    }
+
+    #[test]
+    fn bring_on_puts_the_host_first_and_send_backstage_drops_their_spotlight_and_screen() {
+        let base = stage(StageLayout::SideBySide, &["g"]);
+        let on = stage_with(&base, "k", true, Some("h"));
+        assert_eq!(on.on_stage, ids(&["h", "g", "k"]));
+        let spot = Stage {
+            spotlight: Some("k".into()),
+            screen: Some("k".into()),
+            ..on
+        };
+        let off = stage_with(&spot, "k", false, Some("h"));
+        assert_eq!(off.on_stage, ids(&["h", "g"]));
+        assert_eq!(off.spotlight, None);
+        assert_eq!(off.screen, None);
+        // Again on: no duplicate, still after the host.
+        let twice = stage_with(
+            &stage_with(&base, "g", true, Some("h")),
+            "g",
+            true,
+            Some("h"),
+        );
+        assert_eq!(twice.on_stage, ids(&["h", "g"]));
+    }
+
+    #[test]
+    fn a_layout_card_sets_its_layout_and_two_screens_needs_a_sharer() {
+        let base = stage(StageLayout::SideBySide, &["h", "g"]);
+        let solo = stage_for_layout(&base, DrawnStageLayout::Solo, None, Some("h"), false);
+        assert_eq!(solo.unwrap().layout, StageLayout::Solo);
+        assert_eq!(
+            stage_for_layout(&base, DrawnStageLayout::TwoScreens, None, Some("h"), false),
+            None
+        );
+        let room = RoomStatus {
+            stage: base.clone(),
+            ..RoomStatus::default()
+        };
+        let shared = stage_for_layout(
+            &base,
+            DrawnStageLayout::TwoScreens,
+            Some(&room),
+            Some("h"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(shared.screen.as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn only_someone_on_stage_can_be_spotlit_and_clearing_keeps_the_layout() {
+        let base = stage(StageLayout::SideBySide, &["h", "g"]);
+        let spot = stage_with_spotlight(&base, Some("g")).unwrap();
+        assert_eq!(spot.layout, StageLayout::Spotlight);
+        assert_eq!(spot.spotlight.as_deref(), Some("g"));
+        assert_eq!(stage_with_spotlight(&base, Some("backstage")), None);
+        let cleared = stage_with_spotlight(&spot, None).unwrap();
+        assert_eq!(cleared.spotlight, None);
+        assert_eq!(cleared.layout, StageLayout::Spotlight);
     }
 
     #[test]

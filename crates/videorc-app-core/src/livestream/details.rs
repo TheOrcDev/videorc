@@ -180,12 +180,17 @@ pub fn is_sixteen_by_nine(width: u32, height: u32) -> bool {
 }
 
 /// `ThumbnailField`'s own state: the preview that failed to load, the size
-/// the loaded preview measured, and an import failure.
+/// the loaded preview measured, an import failure, and which pick an
+/// import's answer must still belong to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ThumbnailField {
     pub broken_id: Option<String>,
     pub size: Option<(String, u32, u32)>,
     pub error: String,
+    /// Bumped by every pick and Remove: an import answer for an older pick
+    /// is dropped, so a slow first import can't overwrite a second pick or
+    /// undo a Remove.
+    import_epoch: u64,
 }
 
 /// What the field shows for its asset.
@@ -203,8 +208,34 @@ pub struct ThumbnailView {
 }
 
 impl ThumbnailField {
-    pub fn choose_started(&mut self) {
+    /// A pick starts: answers the ticket [`Self::import_finished`] takes, and
+    /// makes every earlier pick's answer stale.
+    pub fn choose_started(&mut self) -> u64 {
         self.error.clear();
+        self.import_epoch = self.import_epoch.wrapping_add(1);
+        self.import_epoch
+    }
+    /// The import for `ticket` answered: the asset id to store, or `None`
+    /// when it failed (the error is shown) or a later pick or Remove made it
+    /// stale (nothing changes).
+    pub fn import_finished(
+        &mut self,
+        ticket: u64,
+        result: Result<String, String>,
+    ) -> Option<String> {
+        if ticket != self.import_epoch {
+            return None;
+        }
+        match result {
+            Ok(id) => {
+                self.picked();
+                Some(id)
+            }
+            Err(message) => {
+                self.import_failed(&message);
+                None
+            }
+        }
     }
     /// A picked image: the same bytes keep the same id, so a missing preview
     /// is tried again (#1494).
@@ -216,6 +247,7 @@ impl ThumbnailField {
     }
     pub fn removed(&mut self) {
         self.error.clear();
+        self.import_epoch = self.import_epoch.wrapping_add(1);
     }
     pub fn preview_failed(&mut self, asset_id: &str) {
         self.broken_id = Some(asset_id.to_string());
@@ -646,5 +678,49 @@ mod tests {
         );
         field.choose_started();
         assert_eq!(field.view(None, true).error, None);
+    }
+
+    /// Stream details had no guard: a slow first import overwrote the second
+    /// pick, or put back a thumbnail Remove had taken off.
+    #[test]
+    fn a_stale_thumbnail_import_never_lands() {
+        let mut field = ThumbnailField::default();
+
+        // A second pick while the first imports: only the second lands.
+        let first = field.choose_started();
+        let second = field.choose_started();
+        assert_eq!(field.import_finished(first, Ok("old".into())), None);
+        assert_eq!(
+            field.import_finished(second, Ok("new".into())),
+            Some("new".into())
+        );
+
+        // Remove while an import is in flight: its answer is dropped.
+        let pending = field.choose_started();
+        field.removed();
+        assert_eq!(field.import_finished(pending, Ok("back".into())), None);
+
+        // A stale failure shows nothing; the current one shows its words.
+        let failing = field.choose_started();
+        let current = field.choose_started();
+        assert_eq!(field.import_finished(failing, Err("Too big".into())), None);
+        assert_eq!(field.view(None, true).error, None);
+        assert_eq!(
+            field.import_finished(current, Err("Not an image".into())),
+            None
+        );
+        assert_eq!(
+            field.view(None, true).error.as_deref(),
+            Some("Not an image")
+        );
+
+        // A current answer clears a broken preview for a re-picked id.
+        field.preview_failed("a1");
+        let repick = field.choose_started();
+        assert_eq!(
+            field.import_finished(repick, Ok("a1".into())),
+            Some("a1".into())
+        );
+        assert!(field.view(Some("a1"), true).preview);
     }
 }

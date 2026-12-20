@@ -974,7 +974,10 @@ with `skip_serializing_if`):
 - `cloud.guest.decide` (`{ requestId, decision }`), `cloud.guest.act`
   (`{ guestId, action, name? }`).
 - `cloud.stage.set` (the `stage.set` body), `cloud.recording.start`,
-  `cloud.recording.stop`.
+  `cloud.recording.stop` (`{ showId?, recordingRun? }`: when given, only
+  that recording of that show (`CloudStatus.recording.run`) stops; another one
+  is left alone and the answer is the status as it stands, plan 265).
+  `cloud.show.legs.end` takes `{ showId? }` the same way.
 - `CloudStatus` gains `room?: { phase: 'closed'|'opening'|'open'|'closing',
   inviteUrl, doorOpen, requests[], participants[], layout, hostAway,
   limits }` and `recording?`. New phases stay inside the existing

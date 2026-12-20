@@ -1051,7 +1051,10 @@ export async function startFakeCloudWeb({
    * guestAssets? }`. `recording` is the target the node gets (`bucket`,
    * `endpoint`, `region`, `credentials`), prefixed per show here.
    * `guestAssets` maps `/guest-assets/<name>` to a file. Without `talk`, a
-   * talk create answers 400 as before.
+   * talk create answers 400 as before. Plan 267 G2: `guestChannels: true`
+   * offers the host's "Guests can stream the show to their channels"
+   * switch (`features.guestChannels`); without it the room offers nothing
+   * new and the field is never answered, as an older web.
    */
   talk = null
 }) {
@@ -1220,7 +1223,10 @@ export async function startFakeCloudWeb({
       title: room.title,
       platforms: room.platforms,
       openDoor: room.openDoor,
-      limits: room.limits
+      limits: room.limits,
+      ...(talk?.guestChannels
+        ? { guestChannels: room.guestChannels, features: { guestChannels: true } }
+        : {})
     },
     ...(room.invite ? { invite: room.invite } : {})
   })
@@ -1752,6 +1758,7 @@ export async function startFakeCloudWeb({
           title: parsed.room.title,
           platforms: parsed.room.platforms,
           openDoor: false,
+          guestChannels: false,
           limits: talkLimits(),
           returnWidth: parsed.room.returnWidth,
           returnHeight: parsed.room.returnHeight,
@@ -1827,7 +1834,9 @@ export async function startFakeCloudWeb({
                 name: showId
               },
               invite: talkRoom.invite,
-              limits: talkRoom.limits
+              limits: talkRoom.limits,
+              // Plan 267 G2: the room opens with the switch offered.
+              ...(talk.guestChannels ? { features: { guestChannels: true } } : {})
             }
           : {})
       })
@@ -1867,6 +1876,9 @@ export async function startFakeCloudWeb({
         }
         if (!isRecord(body)) return fail(400, 'invalid-request', 'The body must be a JSON object.')
         if (typeof body.openDoor === 'boolean') room.openDoor = body.openDoor
+        if (typeof body.guestChannels === 'boolean' && talk?.guestChannels) {
+          room.guestChannels = body.guestChannels
+        }
         if (typeof body.title === 'string') room.title = body.title.trim().slice(0, 80)
         if (Array.isArray(body.platforms)) {
           room.platforms = body.platforms.filter((entry) => typeof entry === 'string')
@@ -2150,6 +2162,7 @@ export async function startFakeCloudWeb({
         title: room.title,
         platforms: [...room.platforms],
         openDoor: room.openDoor,
+        guestChannels: room.guestChannels,
         limits: { ...room.limits },
         invite: room.invite ? { ...room.invite } : null,
         oldSlugs: [...room.oldSlugs],

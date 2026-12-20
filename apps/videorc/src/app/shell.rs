@@ -303,7 +303,7 @@ impl SessionWords {
 /// How long until the session clock next turns over: the rest of the
 /// current elapsed second, so the clocks change on the second (a second when
 /// `startedAt` doesn't read).
-fn until_next_clock_tick(
+pub(crate) fn until_next_clock_tick(
     started_at: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> std::time::Duration {
@@ -3441,6 +3441,8 @@ impl Render for Shell {
                                 )
                                 // Plan 263 R4: "Ring light" while it is on.
                                 .children(crate::ring_light::status_chip(cx))
+                                // Plan 269 S2: "Zoom 2×" while zoomed.
+                                .children(crate::focus_zoom::status_chip(cx))
                                 .child(self.notices.clone()),
                         ),
                 )

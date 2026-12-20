@@ -34,6 +34,7 @@
 
 pub mod cloud;
 pub mod cloud_archive;
+pub mod cloud_iso;
 pub mod cloud_markers;
 pub mod cloud_takes;
 pub mod copy;
@@ -79,14 +80,15 @@ pub const CLEAN_CUT_STATUS_EVENT: &str = "cleanCut.status";
 pub const CLEAN_CUT_LIST: &str = "cleanCut.list";
 
 /// The events the Library reads beyond the Studio's (the client's include
-/// list adds them): the markers, noise cleanup's and Clean cut's jobs and
-/// the Cloud tab's downloads.
-pub const LIBRARY_EVENTS: [&str; 5] = [
+/// list adds them): the markers, noise cleanup's and Clean cut's jobs, the
+/// Cloud tab's downloads and its separate files' imports.
+pub const LIBRARY_EVENTS: [&str; 6] = [
     MARKER_CREATED_EVENT,
     MARKER_CHANGED_EVENT,
     noise::STATUS_EVENT,
     CLEAN_CUT_STATUS_EVENT,
     cloud::CLOUD_DOWNLOAD_EVENT,
+    cloud_iso::IMPORT_EVENT,
 ];
 
 /// What the Library tells the window beyond the page (behind the bell, or
@@ -166,6 +168,14 @@ pub struct LibraryData {
     pub clean_cuts: Vec<CleanCutJob>,
     /// The Cloud tab's downloads, kept for the life of the window.
     pub cloud_downloads: cloud::CloudDownloads,
+    /// Cloud -> Separate files: each asked show's takes (`cloud.iso.status`).
+    pub cloud_iso_by_show: BTreeMap<String, Vec<crate::guests::iso::IsoParsedTake>>,
+    /// When the shows were last asked (a file's retention is read against it).
+    pub cloud_iso_checked_ms: i64,
+    /// This computer's import journal (`cloud.iso.imports`).
+    pub cloud_iso_journals: Vec<crate::guests::iso::IsoImportJournal>,
+    /// Each take's import, by take id (the journal, then the events).
+    pub cloud_iso_imports: crate::guests::iso::IsoImports,
 }
 
 impl LibraryData {
@@ -413,12 +423,110 @@ impl<B: LibraryBackend, F: LibraryFiles> Library<B, F> {
         }
     }
 
+    /// Cloud -> Separate files: asks each show (`cloud.iso.status`, one
+    /// call per show). A show that can't answer simply has none here; a take
+    /// this computer imported from still shows through the journal.
+    pub async fn load_cloud_iso_shows(&self, show_ids: &[String], now_ms: i64) {
+        let mut by_show = BTreeMap::new();
+        for show_id in show_ids {
+            let takes = match self
+                .backend
+                .library_request(cloud_iso::STATUS, json!({ "showId": show_id }))
+                .await
+                .and_then(|value| read::<crate::guests::iso::IsoAnswer>(cloud_iso::STATUS, value))
+            {
+                Ok(answer) => crate::guests::iso::iso_parsed_takes(answer.iso.as_ref()),
+                Err(_) => Vec::new(),
+            };
+            by_show.insert(show_id.clone(), takes);
+        }
+        self.data.send_modify(|data| {
+            data.cloud_iso_by_show = by_show;
+            data.cloud_iso_checked_ms = now_ms;
+        });
+    }
+
+    /// `cloud.iso.imports`: the journal, the truth for each file. A failed
+    /// read keeps what the rows had; the next ready or lag tries again.
+    pub async fn reconcile_cloud_iso_imports(&self) {
+        let Ok(journals) = self
+            .backend
+            .library_request(cloud_iso::IMPORTS, json!({}))
+            .await
+            .and_then(|value| {
+                read::<Vec<crate::guests::iso::IsoImportJournal>>(cloud_iso::IMPORTS, value)
+            })
+        else {
+            return;
+        };
+        self.data.send_modify(|data| {
+            data.cloud_iso_imports =
+                crate::guests::iso::iso_imports_from_journal(&data.cloud_iso_imports, &journals);
+            data.cloud_iso_journals = journals;
+        });
+    }
+
+    /// Import separate files: one backend job per take, its files reporting
+    /// through `cloud.iso.import` events. Output's folder, when one is
+    /// chosen, arrives as its capability.
+    pub async fn start_cloud_iso_import(
+        &self,
+        show_id: &str,
+        take_id: &str,
+        output_directory_capability: Option<&str>,
+    ) -> Result<(), RpcError> {
+        self.data.send_modify(|data| {
+            data.cloud_iso_imports =
+                crate::guests::iso::iso_import_starting(&data.cloud_iso_imports, take_id);
+        });
+        let answer = self
+            .backend
+            .library_request(
+                cloud_iso::IMPORT,
+                cloud_iso::import_params(show_id, take_id, output_directory_capability),
+            )
+            .await;
+        let job_id = answer.as_ref().ok().and_then(|value| {
+            value
+                .get("jobId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        self.data.send_modify(|data| {
+            data.cloud_iso_imports = crate::guests::iso::iso_import_answered(
+                &data.cloud_iso_imports,
+                take_id,
+                job_id.as_deref(),
+            );
+        });
+        answer.map(drop)
+    }
+
+    /// An import that could not start (a folder that can't be used): the
+    /// take's Import comes back.
+    pub fn cloud_iso_import_not_started(&self, take_id: &str) {
+        self.data.send_modify(|data| {
+            data.cloud_iso_imports =
+                crate::guests::iso::iso_import_answered(&data.cloud_iso_imports, take_id, None);
+        });
+    }
+
+    /// Cancel on a running import, then the journal again.
+    pub async fn cancel_cloud_iso_import(&self, job_id: &str) -> Result<(), RpcError> {
+        self.backend
+            .library_request(cloud_iso::CANCEL_IMPORT, json!({ "jobId": job_id }))
+            .await?;
+        self.reconcile_cloud_iso_imports().await;
+        Ok(())
+    }
+
     fn spawn_side_reads(self: &Arc<Self>) {
         let library = self.clone();
         tokio::spawn(async move {
             let _ = library.refresh_noise_jobs().await;
             let _ = library.refresh_clean_cuts().await;
             library.reconcile_cloud_downloads().await;
+            library.reconcile_cloud_iso_imports().await;
         });
     }
 
@@ -873,6 +981,19 @@ impl<B: LibraryBackend, F: LibraryFiles> Library<B, F> {
                     if let Some(notice) = notice {
                         self.notify(LibraryNotice::CloudDownload(notice));
                     }
+                }
+                cloud_iso::IMPORT_EVENT => {
+                    let Ok(event) =
+                        serde_json::from_value::<crate::guests::iso::IsoImportEvent>(payload)
+                    else {
+                        return;
+                    };
+                    self.data.send_modify(|data| {
+                        data.cloud_iso_imports = crate::guests::iso::reduce_iso_import_event(
+                            &data.cloud_iso_imports,
+                            &event,
+                        );
+                    });
                 }
                 MARKER_CREATED_EVENT | MARKER_CHANGED_EVENT => {
                     if let Some(session_id) = payload.get("sessionId").and_then(Value::as_str) {

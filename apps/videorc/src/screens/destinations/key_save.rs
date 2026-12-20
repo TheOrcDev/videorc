@@ -237,7 +237,7 @@ impl DestinationsPanel {
         let entity = cx.entity();
         Dialog::new("dest-key-save", &self.key_save_confirm, words.title)
             .description(words.description)
-            .close_button(false)
+            .alert()
             .on_open_change({
                 let entity = entity.clone();
                 move |open, _, window, cx| {

@@ -80,6 +80,7 @@ mod tests {
             blocked_reason: None,
             blocked_jump: None,
             stop_overrun: false,
+            starts_busy: false,
         }
     }
 

@@ -869,7 +869,12 @@ fn destination_view(
         }
     });
     let guidance = (!oauth_mode).then(|| {
-        let (line, link) = manual_key_guidance(platform);
+        // Full URL mode has no separate server or key to point at.
+        let (line, link) = if target.full_url() {
+            (copy::GUIDANCE_FULL_URL, None)
+        } else {
+            manual_key_guidance(platform)
+        };
         (
             line.to_string(),
             link.map(|(label, url)| Link {

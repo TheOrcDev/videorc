@@ -32,15 +32,19 @@ pub const BANNERS_CHANGED_EVENT: &str = "banners.changed";
 pub const SOUNDS_CHANGED_EVENT: &str = "sounds.changed";
 /// `sounds.playback`: every sound playing now.
 pub const SOUNDS_PLAYBACK_EVENT: &str = "sounds.playback";
+/// `comments.highlight.status`: the backend's highlight card (review of
+/// #3227: the empty Preview never covers a highlighted message).
+pub const HIGHLIGHT_STATUS_EVENT: &str = crate::chat::highlight_driver::STATUS_EVENT;
 
 /// The events the surface's lists follow (the takeover on air rides
 /// `screens.active.changed`, which the Studio reads for its mute already).
-pub const EVENTS: [&str; 5] = [
+pub const EVENTS: [&str; 6] = [
     TAKEOVERS_CHANGED_EVENT,
     BANNERS_CHANGED_EVENT,
     SOUNDS_CHANGED_EVENT,
     SOUNDS_PLAYBACK_EVENT,
     SCREEN_PRIVACY_CHANGED_EVENT,
+    HIGHLIGHT_STATUS_EVENT,
 ];
 
 /// Whether `event` is one of [`EVENTS`].
@@ -58,6 +62,8 @@ pub(super) struct ListsHeard {
     pub(super) board: bool,
     pub(super) screen_hidden: bool,
     pub(super) buddy_live: bool,
+    /// `comments.highlight.status` (review of #3238).
+    pub(super) highlight: bool,
 }
 
 /// Audit U20: which of this connection's list reads answered (an event that
@@ -153,6 +159,16 @@ pub fn screen_hidden_of(value: &Value) -> Option<bool> {
     value.get("hidden")?.as_bool()
 }
 
+/// A message is highlighted on stream (`comments.highlight.status`'s phase
+/// is `live`). A payload that doesn't read counts as one, so the empty
+/// Preview never covers a card it can't rule out.
+pub fn highlight_live_of(value: &Value) -> bool {
+    serde_json::from_value::<crate::chat::model::CommentHighlightState>(value.clone())
+        .map_or(true, |state| {
+            state.phase == crate::chat::model::CommentHighlightPhase::Live
+        })
+}
+
 /// The board changed or a sound started or stopped: the sounds again.
 fn resound(remote: &mut RemotePublisher) {
     remote.extras.sounds = sounds_of(&remote.board, &remote.playing);
@@ -205,6 +221,13 @@ impl<B: StudioBackend> Studio<B> {
                         remote.extras.screen_hidden = hidden;
                     });
                 }
+            }
+            HIGHLIGHT_STATUS_EVENT => {
+                let live = highlight_live_of(payload);
+                self.edit_remote(|remote| {
+                    remote.heard.highlight = true;
+                    remote.highlight_live = live;
+                });
             }
             _ => {}
         }
@@ -315,6 +338,29 @@ impl<B: StudioBackend> Studio<B> {
                 }
             }
             Err(error) => warn("the banners", &error),
+        }
+        // Review of #3227: the empty Preview needs the overlay items the idle
+        // run draws (the avatar, the chat box, the highlight). Both are read
+        // again after a lag, which may have dropped their pushes (#3238).
+        let layout_revision = self.overlay_layout_revision();
+        match self.overlay_layout().await {
+            Ok(layout) => self.take_overlay_layout_read(generation, layout_revision, layout),
+            Err(error) => warn("the overlay layout", &error),
+        }
+        match self
+            .backend
+            .chat_request(crate::chat::highlight_driver::STATUS_METHOD, Value::Null)
+            .await
+        {
+            Ok(state) => {
+                let live = highlight_live_of(&state);
+                self.take_list_read(generation, |remote| {
+                    if !remote.heard.highlight {
+                        remote.highlight_live = live;
+                    }
+                });
+            }
+            Err(error) => warn("the highlight on stream", &error),
         }
         match self.backend.sounds_list().await {
             Ok(board) => {

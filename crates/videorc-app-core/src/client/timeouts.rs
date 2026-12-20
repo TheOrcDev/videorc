@@ -36,11 +36,18 @@ pub fn backend_request_timeout(method: &str) -> Duration {
         }
         "session.source.switch" => return SOURCE_SWITCH_REQUEST_TIMEOUT,
         "session.sources.get" => 10_000,
-        // Backend file mutations have a 30 s outcome-unknown boundary; 15 s
-        // more for queue admission and the answer.
-        "screens.importImage" | "banners.importImage" | "sounds.import" | "sessions.delete" => {
-            45_000
-        }
+        // Backend file mutations have a 30 s outcome-unknown boundary
+        // (`WEBSOCKET_FILE_MUTATION_MAX_EXECUTION_AGE`); 15 s more for queue
+        // admission and the answer.
+        "screens.importImage"
+        | "banners.importImage"
+        | "sounds.import"
+        | "sessions.delete"
+        | "scheduledThumbnail.import"
+        | "banners.importHtml" => 45_000,
+        // A camera or scene background: Electron main's `IMAGE_IMPORT_TIMEOUT_MS`
+        // (also past the 30 s boundary).
+        "backgrounds.import" => 60_000,
         // A cloud show's resume is a session start bound to the live show;
         // its hand-off stops one (plan 184).
         "stream.output.topology.probe"
@@ -74,6 +81,10 @@ mod tests {
             Duration::from_secs(5)
         );
         assert_eq!(
+            backend_request_timeout("backgrounds.import"),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
             backend_request_timeout("scene.layout.apply_live"),
             Duration::from_secs(45)
         );
@@ -89,6 +100,28 @@ mod tests {
             backend_request_timeout("no.such.method"),
             DEFAULT_REQUEST_TIMEOUT
         );
+    }
+
+    /// Every backend file mutation (30 s on the backend) waits 45 s here, so
+    /// a slow import reports its own outcome instead of the client's timeout.
+    #[test]
+    fn backend_file_mutations_get_headroom_past_the_backends_30_seconds() {
+        for method in [
+            "screens.importImage",
+            "banners.importImage",
+            "banners.importHtml",
+            "sounds.import",
+            "scheduledThumbnail.import",
+            "sessions.delete",
+        ] {
+            assert_eq!(
+                backend_request_timeout(method),
+                Duration::from_secs(45),
+                "{method}"
+            );
+        }
+        // A background keeps Electron main's longer 60 s, past the same boundary.
+        assert!(backend_request_timeout("backgrounds.import") >= Duration::from_secs(45));
     }
 
     /// Sums `{ a: 5_000, b: 15_000 }` the way `Object.values(...).reduce` does.

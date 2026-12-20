@@ -120,6 +120,9 @@ pub struct DestinationsPanel {
     active: bool,
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
+    /// The backend that is ready now: Choose thumbnail… issues the picked
+    /// file's capability on its admin credential.
+    backend: tokio::sync::watch::Receiver<videorc_app_core::BackendState>,
     user_data_dir: PathBuf,
     tab: DestinationsTab,
     memory: PageMemory,
@@ -191,7 +194,8 @@ pub struct DestinationsPanel {
     /// One of the three questions' answers runs: its button is off at once,
     /// before the request is spawned, so a double-click sends one.
     question_busy: bool,
-    category_picker: Option<category::CategoryPicker>,
+    /// One category picker per platform (Twitch, Kick).
+    category_pickers: std::collections::BTreeMap<String, category::CategoryPicker>,
     thumbnail_field: thumbnail::Field,
     thumbnail_probe: Option<thumbnail::ThumbnailProbe>,
     schedule: Option<schedule::ScheduleEditor>,
@@ -277,6 +281,7 @@ impl DestinationsPanel {
     pub fn new(
         studio: Arc<AppStudio>,
         runtime: tokio::runtime::Handle,
+        backend: tokio::sync::watch::Receiver<videorc_app_core::BackendState>,
         user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -369,6 +374,7 @@ impl DestinationsPanel {
             active: false,
             studio,
             runtime,
+            backend,
             user_data_dir,
             tab: DestinationsTab::Setup,
             memory: PageMemory::default(),
@@ -413,7 +419,7 @@ impl DestinationsPanel {
             youtube_consent_accepted: false,
             disconnect_confirm: DialogHandle::new(false),
             disconnect_platform: None,
-            category_picker: None,
+            category_pickers: std::collections::BTreeMap::new(),
             thumbnail_field: thumbnail::Field::default(),
             thumbnail_probe: None,
             schedule: None,
@@ -453,6 +459,14 @@ impl DestinationsPanel {
         }
         self.active = active;
         if active {
+            // `PageMemory::page_opened` (Electron's cards mounting): the URL
+            // boxes start from what is saved, and a saved bad server URL
+            // says so at once (D-19). The boxes are made again on the next
+            // draw from that.
+            let capture = self.studio.snapshot().settings.capture_doc;
+            self.memory.page_opened(&capture);
+            self.manual_url_drafts.clear();
+            self.manual_looks.clear();
             self.rebuild(cx);
         }
     }
@@ -1055,7 +1069,7 @@ impl DestinationsPanel {
         let entity = cx.entity();
         videorc_kit::dialog::Dialog::new("dest-clear-key", &self.clear_key_confirm, words.title)
             .description(words.description)
-            .close_button(false)
+            .alert()
             .on_open_change({
                 let entity = entity.clone();
                 move |open, _, window, cx| {
@@ -1136,11 +1150,24 @@ impl DestinationsPanel {
                 manual.key_placeholder.clone(),
             );
             if self.manual_looks.get(&dest.id) != Some(&look) {
+                // URL mode switched: the box holds the other mode's text (a
+                // typed full URL carries the key, and blurring it in Server
+                // URL mode would save it as the server). It starts again from
+                // what that mode shows (bug hunt 12-19 #9).
+                let mode_switched =
+                    url_mode_switched(self.manual_looks.get(&dest.id).map(|l| l.1), look.1);
+                if mode_switched {
+                    self.memory.url_drafts.remove(&dest.id);
+                }
                 if let Some(input) = self.manual_url_drafts.get(&dest.id) {
                     let (placeholder, masked) = (look.0.clone(), look.1);
+                    let value = manual.server_value.clone();
                     input.update(cx, |state, cx| {
                         state.set_placeholder(placeholder, window, cx);
                         state.set_masked(masked, window, cx);
+                        if mode_switched {
+                            state.set_value(value, window, cx);
+                        }
                     });
                 }
                 if let Some(input) = self.manual_key_drafts.get(&dest.id) {
@@ -1629,7 +1656,7 @@ impl DestinationsPanel {
                                                     let entity = entity.clone();
                                                     move |_, window, cx| {
                                                         entity.update(cx, |this, cx| {
-                                                            this.begin_connect(
+                                                            this.begin_permission_reconnect(
                                                                 platform.clone(),
                                                                 window,
                                                                 cx,
@@ -1766,60 +1793,64 @@ impl DestinationsPanel {
                     }
                 }
                 if let Some(key_input) = self.manual_key_drafts.get(&dest.id) {
-                    detail = detail.child(card_field(
-                        t,
-                        format!("dest-key-{}", dest.id),
-                        page_copy::ROW_STREAM_KEY,
-                        manual.key_description.clone(),
-                        dest.disabled,
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                Input::new(format!("dest-key-input-{}", dest.id), key_input)
-                                    .accessibility_label(manual.key_placeholder.clone())
-                                    .disabled(dest.disabled),
-                            )
-                            .when(manual.save_key, |row| {
-                                let entity = entity.clone();
-                                let id = id.clone();
-                                let key_input = key_input.clone();
-                                row.child(
-                                    Button::new(format!("dest-save-key-{}", dest.id))
-                                        .label(page_copy::SAVE_KEY)
-                                        .variant(ButtonVariant::Outline)
-                                        .disabled(dest.disabled)
-                                        .on_click(move |_, window, cx| {
-                                            let key = key_input.read(cx).value().to_string();
-                                            entity.update(cx, |this, cx| {
-                                                this.request_key_save(
-                                                    id.clone(),
-                                                    key,
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                        }),
+                    // Full URL mode: the key is inside the URL, so there is
+                    // no key field (Electron's `!fullUrl`). Restore stays.
+                    detail = detail.when(!manual.full_url, |detail| {
+                        detail.child(card_field(
+                            t,
+                            format!("dest-key-{}", dest.id),
+                            page_copy::ROW_STREAM_KEY,
+                            manual.key_description.clone(),
+                            dest.disabled,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    Input::new(format!("dest-key-input-{}", dest.id), key_input)
+                                        .accessibility_label(manual.key_placeholder.clone())
+                                        .disabled(dest.disabled),
                                 )
-                            })
-                            .when(manual.clear_key, |row| {
-                                let entity = entity.clone();
-                                let id = id.clone();
-                                row.child(
-                                    Button::new(format!("dest-clear-key-{}", dest.id))
-                                        .label(page_copy::CLEAR)
-                                        .variant(ButtonVariant::Outline)
-                                        .disabled(dest.disabled)
-                                        .on_click(move |_, window, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                this.ask_clear_key(id.clone(), window, cx)
-                                            })
-                                        }),
-                                )
-                            }),
-                    ));
+                                .when(manual.save_key, |row| {
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    let key_input = key_input.clone();
+                                    row.child(
+                                        Button::new(format!("dest-save-key-{}", dest.id))
+                                            .label(page_copy::SAVE_KEY)
+                                            .variant(ButtonVariant::Outline)
+                                            .disabled(dest.disabled)
+                                            .on_click(move |_, window, cx| {
+                                                let key = key_input.read(cx).value().to_string();
+                                                entity.update(cx, |this, cx| {
+                                                    this.request_key_save(
+                                                        id.clone(),
+                                                        key,
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                            }),
+                                    )
+                                })
+                                .when(manual.clear_key, |row| {
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    row.child(
+                                        Button::new(format!("dest-clear-key-{}", dest.id))
+                                            .label(page_copy::CLEAR)
+                                            .variant(ButtonVariant::Outline)
+                                            .disabled(dest.disabled)
+                                            .on_click(move |_, window, cx| {
+                                                entity.update(cx, |this, cx| {
+                                                    this.ask_clear_key(id.clone(), window, cx)
+                                                })
+                                            }),
+                                    )
+                                }),
+                        ))
+                    });
                     if let Some(restore) = &manual.restore {
                         let entity = entity.clone();
                         let id = id.clone();
@@ -2225,10 +2256,43 @@ fn destination_card_id(dest_id: &str) -> SharedString {
     SharedString::from(format!("dest-card-{dest_id}"))
 }
 
+/// A manual destination's URL mode changed since the box was last shaped
+/// (`None`: the box is new, so it already holds the right text).
+fn url_mode_switched(previous_full_url: Option<bool>, full_url: bool) -> bool {
+    previous_full_url.is_some_and(|was| was != full_url)
+}
+
 #[cfg(test)]
 mod cloud_focus_tests {
     use super::{CHAT_COMMANDS_REVEAL, cloud_reveal_offset, destination_card_id, take_reveal};
     use std::cell::RefCell;
+
+    /// The Destinations list has no empty state because it is never empty:
+    /// it is the built-in cards (`STREAM_TARGET_DEFS`), which have a switch
+    /// but no Remove, and the loader rebuilds every card from them, even
+    /// over a stored list with none (a new profile, a hand-edited or damaged
+    /// config). Only the debug `studio-capture-configure` fixture can hold
+    /// an empty list in memory. If this ever fails, the list needs an
+    /// `Empty` with an add action, and Stream details a hint that fits.
+    #[test]
+    fn the_destinations_list_is_never_empty_after_a_load() {
+        use videorc_app_core::livestream::targets::targets;
+        use videorc_app_core::studio::capture_config::{STREAM_TARGET_DEFS, load_capture_config};
+        let now = "2026-12-19T00:00:00.000Z";
+        for stored in [
+            None,
+            Some(serde_json::json!({ "streaming": { "targets": [] } })),
+            Some(serde_json::json!({ "streaming": { "enabled": true } })),
+            Some(serde_json::json!({ "streaming": null })),
+        ] {
+            let loaded = load_capture_config(stored.as_ref(), now);
+            assert_eq!(
+                targets(&loaded).len(),
+                STREAM_TARGET_DEFS.len(),
+                "{stored:?} loaded without every built-in destination"
+            );
+        }
+    }
 
     /// P691/P807: a reveal runs once, and only for the element it names.
     #[test]
@@ -2290,6 +2354,18 @@ mod cloud_focus_tests {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn the_url_box_starts_again_only_when_the_url_mode_switches() {
+        assert!(
+            !url_mode_switched(None, true),
+            "a new box already holds its text"
+        );
+        assert!(!url_mode_switched(Some(false), false));
+        assert!(!url_mode_switched(Some(true), true));
+        assert!(url_mode_switched(Some(false), true));
+        assert!(url_mode_switched(Some(true), false));
+    }
 
     struct FailureBanner;
 

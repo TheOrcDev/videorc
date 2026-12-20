@@ -56,8 +56,20 @@ describe('Windows D3D11 selection environment contract', () => {
       'VIDEORC_ENCODER_BRIDGE',
       'VIDEORC_RECORDING_ENCODER_BRIDGE',
       'VIDEORC_STREAMING_ENCODER_BRIDGE',
-      'VIDEORC_WINDOWS_GRAPHICS_CAPTURE'
+      'VIDEORC_WINDOWS_GRAPHICS_CAPTURE',
+      'VIDEORC_WINDOWS_NV12_CONVERTER'
     ])
+  })
+
+  it('names the NV12 converter variable the backend reads (#3113)', () => {
+    const source = readFileSync(
+      fileURLToPath(
+        new URL('../../crates/videorc-backend/src/windows_d3d11_nv12_converter.rs', import.meta.url)
+      ),
+      'utf8'
+    )
+    assert.match(source, /WINDOWS_NV12_CONVERTER_ENV: &str = "VIDEORC_WINDOWS_NV12_CONVERTER";/)
+    assert.ok(WINDOWS_D3D11_SELECTION_ENVIRONMENT_KEYS.includes('VIDEORC_WINDOWS_NV12_CONVERTER'))
   })
 
   it('keeps the D3D11 runner rejection bound to the shared selector set', () => {

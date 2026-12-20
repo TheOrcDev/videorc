@@ -31,7 +31,7 @@
 //! drawing to them.
 
 mod buddy;
-mod canvas;
+pub(crate) mod canvas;
 mod caption;
 mod card;
 mod card_text;
@@ -40,7 +40,7 @@ mod highlight;
 mod images;
 mod marks;
 mod milestone;
-mod text;
+pub(crate) mod text;
 
 #[cfg(test)]
 mod golden_tests;

@@ -14,6 +14,7 @@
 pub mod backend_proof;
 pub mod buddy_pet;
 pub mod captions;
+pub mod cloud_recording_run;
 pub mod cloud_source_iso;
 pub mod cohost;
 pub mod community;
@@ -1397,6 +1398,62 @@ pub struct EditorChrome {
     pub slot_css_width: Option<f64>,
 }
 
+/// Plan 269: how Focus zoom's view follows the pointer.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum FocusZoomFollow {
+    /// A wide still zone and a slow follow: typing and small clicks hold
+    /// the view still.
+    #[default]
+    Calm,
+    /// The pointer stays near the middle of the view.
+    Tight,
+}
+
+/// `compositor.focusZoom.set`: every field optional. `toggle` flips the
+/// current state (the key); `on` sets it. Neither keeps it and only changes
+/// the level or the follow.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FocusZoomParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub toggle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<FocusZoomFollow>,
+    /// Reduce Motion: cut in and out instead of easing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instant: Option<bool>,
+}
+
+/// Focus zoom as the backend holds it: the answer to
+/// `compositor.focusZoom.set` and `.get`, and the `focusZoom.changed` event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusZoomStatus {
+    pub on: bool,
+    pub level: f64,
+    pub follow: FocusZoomFollow,
+    /// Whether a press would zoom now.
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+/// `test.focusZoom.pointer` (debug builds only): pins the pointer at a point
+/// of the zoomed source, 0 to 1 across it, or gives the real one back.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FocusZoomPointerParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+}
+
 /// One frame of the Scene editor's live drag: the ghost rect of the dragged
 /// source plus the chrome to draw. Applied by the compositor at its snapshot
 /// choke point; never committed, never recorded. Without a `transform` the
@@ -1844,6 +1901,11 @@ pub struct SessionStopParams {
     /// Renderer Stop click timestamp (epoch ms) for latency attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_at_ms: Option<u64>,
+    /// The only session this stop may end (plan 265). While another one runs
+    /// nothing is stopped, and the answer is that one's running status.
+    /// Absent: stops whatever runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_id: Option<String>,
 }
 
 /// Live-caption output intent for this session. Stream selection shapes the
@@ -2692,6 +2754,13 @@ pub struct PerformanceCheckRung {
     /// Bounded reason codes; empty when the rung passed.
     #[serde(default)]
     pub reasons: Vec<String>,
+    /// Windows (#3117): the same rung on the D3D11 path, the one a take with
+    /// a monitor composes on. The rung itself stays the CPU compositor's
+    /// verdict (the software encoder's cap and CPU Go Live headroom read
+    /// it); the result's recommendation follows this one where it was
+    /// measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d3d11: Option<Box<PerformanceCheckRung>>,
 }
 
 /// A completed check. `capability_key` names the machine the verdict belongs
@@ -2850,6 +2919,18 @@ pub struct WindowsD3d11MediaDiagnostics {
     pub cursor_composited_frames: u64,
     #[serde(default)]
     pub compositor_cpu_fallback_frames: u64,
+    /// #3113: encoded outputs the D3D11 video processor converted to NV12.
+    #[serde(default)]
+    pub nv12_video_processor_frames: u64,
+    /// Encoded outputs the compositor's shader pass converted to NV12.
+    #[serde(default)]
+    pub nv12_shader_frames: u64,
+    /// Why the shader pass converts: `default` (the video processor is
+    /// opt-in, `VIDEORC_WINDOWS_NV12_CONVERTER=video-processor`), or, once
+    /// it was on, `video-unavailable`, `conversion-unsupported`,
+    /// `setup-failed`, `first-drain-failed` or `blt-failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nv12_shader_reason: Option<String>,
     #[serde(default)]
     pub preview_presents: u64,
     #[serde(default)]
@@ -6097,13 +6178,100 @@ pub struct StreamScreen {
     pub status: StreamScreenStatus,
     pub created_at: String,
     pub updated_at: String,
+    /// Plan 268: a video takeover's video. Absent for a picture takeover,
+    /// whose JSON stays byte-identical (never `null` on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<StreamScreenVideo>,
 }
+
+impl StreamScreen {
+    /// Plan 268: whether this takeover plays a video.
+    pub fn is_video(&self) -> bool {
+        self.video.is_some()
+    }
+}
+
+/// Plan 268: what a video takeover plays. `image_path` on the takeover is
+/// the video's first frame (its still), so every path that only knows
+/// pictures keeps a real picture.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamScreenVideo {
+    /// The managed copy, `Screens/<id>.<ext>`.
+    pub file_path: String,
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Frames per second × 1000, capped at 60 000.
+    pub fps_milli: u32,
+    /// The levelled sound, `Screens/<id>.wav` (48 kHz stereo s16), when the
+    /// video has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_path: Option<String>,
+    /// The sound's start minus the picture's start in the file, in ms.
+    #[serde(default)]
+    pub audio_offset_ms: i64,
+    /// The soundboard's levelling (−18 LUFS), in dB.
+    #[serde(default)]
+    pub level_db: f64,
+    /// The streamer's Volume on top of the levelling, in dB.
+    #[serde(default)]
+    pub volume_db: f64,
+    /// Loop until taken off, instead of coming off at the end.
+    #[serde(default)]
+    pub loop_playback: bool,
+}
+
+// The dB fields are always finite (rounded to a tenth on the way in).
+impl Eq for StreamScreenVideo {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportScreenImageParams {
     pub path: String,
     pub ffmpeg_path: Option<String>,
+}
+
+/// Plan 268: a video takeover import's refusals, word for word. The backend
+/// refuses with them; the Images page finds them in the error and says them
+/// as written.
+pub mod takeover_video {
+    pub const REFUSAL_TOO_LONG: &str =
+        "This video is longer than 10 minutes. Trim it and try again.";
+    pub const REFUSAL_FORMAT: &str =
+        "Videorc can't play this video's format. Export it as MP4 (H.264) and try again.";
+    pub const REFUSAL_TOO_BIG: &str = "This video is bigger than 2 GB.";
+    pub const REFUSAL_NOT_VIDEO: &str =
+        "Only MP4, MOV or WebM video files can become video takeovers.";
+    /// Every refusal, for matching.
+    pub const REFUSALS: [&str; 4] = [
+        REFUSAL_TOO_LONG,
+        REFUSAL_FORMAT,
+        REFUSAL_TOO_BIG,
+        REFUSAL_NOT_VIDEO,
+    ];
+}
+
+/// `screens.setVideoOptions` (plan 268 V4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetScreenVideoOptionsParams {
+    pub screen_id: String,
+    #[serde(default)]
+    pub loop_playback: Option<bool>,
+    #[serde(default)]
+    pub volume_db: Option<f64>,
+}
+
+/// `screens.playback` (plan 268 V2): where the video takeover on air is.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenPlayback {
+    pub screen_id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub playing: bool,
+    pub loop_playback: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

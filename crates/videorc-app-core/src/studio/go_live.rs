@@ -103,6 +103,18 @@ pub fn go_live_captions_readiness_on(
     )
 }
 
+/// Plan 083: the Broadcast info thumbnail, asked again.
+pub const YOUTUBE_THUMBNAIL_RETRY: &str = "streamTargets.youtube.thumbnail.retry";
+
+/// What the bell's thumbnail Retry came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ThumbnailRetry {
+    /// The thumbnail is on YouTube now: the entry resolves.
+    Set,
+    /// It still isn't: the entry, said again with this answer's words.
+    Failed(crate::notices::Input),
+}
+
 /// `streamTargets.youtube.prepare`'s quota refusal (plan 094, G5).
 pub const YOUTUBE_QUOTA_PAUSED_CODE: &str = "youtube-quota-paused";
 /// How long YouTube's ingest is waited for (`attempt < 8`, 2 s apart).
@@ -212,12 +224,12 @@ impl<B: StudioBackend> Studio<B> {
         } else {
             ToastRequest::warning(reason).id("session-start-blocked")
         };
-        self.post(vec![NoticeCommand::Show(toast.finish())]);
+        self.post_press_answers(vec![NoticeCommand::Show(toast.finish())]);
     }
 
     /// `reportSessionStartFailure(…, goLive)`: a Go Live that failed before
     /// the start is a refused Go Live; Retry opens the dialog again.
-    fn go_live_failed(&self, message: String) {
+    pub(super) fn go_live_failed(&self, message: String) {
         let effects = {
             let mut inner = self.lock();
             inner.last_error = Some(message.clone());
@@ -475,7 +487,11 @@ impl<B: StudioBackend> Studio<B> {
     /// refused start asks again (plan 255 D15).
     pub(super) async fn open_go_live_with(&self, excluded: Vec<String>, without_captions: bool) {
         let state = self.go_live_now();
-        if state.open || state.pending || self.session_owns_transport() {
+        if state.open
+            || state.pending
+            || self.session_owns_transport()
+            || self.room_start_in_flight()
+        {
             return;
         }
         if let Some(reason) = self.live_start_blocked_reason() {
@@ -532,52 +548,88 @@ impl<B: StudioBackend> Studio<B> {
     /// over the gates the app holds). The dialog, an agent's `go_live` and the
     /// cloud's Resume all ask it before anything is checked or prepared. With
     /// a talk show's room open the room composes the stream, so the scene's
-    /// own sources never block it: only the connection does.
+    /// own sources never block it: the connection and the room's own
+    /// reasons do (already live, its output profile, its recording).
     pub(super) fn live_start_blocked_reason(&self) -> Option<String> {
-        let snapshot = self.snapshot();
         if self.talk_show_room_open() {
-            return super::connection_blocked_reason(&snapshot.connection).map(str::to_string);
+            let record = self.snapshot().settings.capture.record_enabled;
+            return self.room_start_blocked_reason(SessionStartIntent::livestream(record));
         }
+        let snapshot = self.snapshot();
         let gates = super::inspector::StartGates::of_snapshot(&snapshot);
         super::inspector::live_stream_blocked_reason(&snapshot, &gates)
     }
 
     /// `cancelGoLiveConfirmation`: closes it (ignored while a confirmed Go
-    /// Live runs); what a partial setup prepared is settled.
-    pub async fn cancel_go_live(&self) {
+    /// Live runs); what a partial setup prepared is settled. True when it
+    /// closed: an ignored cancel leaves the dialog open, so a dialog that
+    /// asked for it shows again rather than staying open unseen.
+    pub async fn cancel_go_live(&self) -> bool {
         let state = self.go_live_now();
         if state.pending {
-            return;
+            return false;
         }
         self.edit_go_live(|state| *state = GoLiveState::default());
         self.set_captions_suppressed_for_session(false);
         if let Some(partial) = state.partial {
             self.settle_prepared_platforms(partial.streaming).await;
         }
+        true
     }
 
     /// Leave a destination out of this livestream, add it back, or switch
     /// it to its stream key (`onResolveBlocker`), then check again.
+    ///
+    /// A partial setup's card goes with it: what that setup prepared (a
+    /// YouTube or X broadcast, a scheduled lease) is settled first, as a
+    /// cancel settles it, so nothing prepared is left behind on a platform.
+    /// The dialog holds ("Checking…") meanwhile. A destination the setup
+    /// turned off for its failure goes back on when the streamer switches it
+    /// to its stream key: that is the way it goes live now.
     pub async fn resolve_go_live_blocker(&self, target_id: &str, resolution: &str) {
-        match resolution {
-            "exclude" | "include" => {
-                let exclude = resolution == "exclude";
-                self.edit_go_live(|state| {
-                    state.excluded = crate::livestream::golive::update_exclusions(
-                        &state.excluded,
-                        target_id,
-                        exclude,
-                    );
-                    state.partial = None;
-                });
+        if !matches!(resolution, "exclude" | "include" | "manual-rtmp") {
+            return;
+        }
+        let mut busy = false;
+        let mut partial = None;
+        self.edit_go_live(|state| {
+            if !state.open || state.pending {
+                busy = true;
+                return;
             }
-            "manual-rtmp" => {
-                let patch = crate::livestream::targets::TargetPatch::default()
-                    .set("authMode", Value::String("manual-rtmp".into()));
-                self.patch_stream_target(target_id, patch).await;
-                self.edit_go_live(|state| state.partial = None);
+            partial = state.partial.take();
+            state.pending = partial.is_some();
+        });
+        if busy {
+            return;
+        }
+        if let Some(partial) = &partial {
+            self.settle_prepared_platforms(partial.streaming.clone())
+                .await;
+            self.edit_go_live(|state| state.pending = false);
+        }
+        if resolution == "manual-rtmp" {
+            let mut patch = crate::livestream::targets::TargetPatch::default()
+                .set("authMode", Value::String("manual-rtmp".into()));
+            let turned_off_by_setup = partial.as_ref().is_some_and(|partial| {
+                partial
+                    .failures
+                    .iter()
+                    .any(|failure| failure.target_id == target_id)
+            });
+            if turned_off_by_setup {
+                patch = patch.set("enabled", Value::Bool(true));
             }
-            _ => return,
+            self.patch_stream_target(target_id, patch).await;
+        } else {
+            let exclude = resolution == "exclude";
+            self.edit_go_live(|state| {
+                state.excluded = crate::livestream::golive::update_exclusions(
+                    &state.excluded,
+                    target_id,
+                    exclude,
+                );
+            });
         }
         self.recheck_go_live().await;
     }
@@ -681,7 +733,7 @@ impl<B: StudioBackend> Studio<B> {
         });
         self.edit_go_live(|state| state.preflight = Some(preflight.clone()));
         if changed {
-            self.post(vec![NoticeCommand::Show(
+            self.post_press_answers(vec![NoticeCommand::Show(
                 ToastRequest::warning(go_live_copy::SCHEDULED_EVENT_CHANGED)
                     .description(go_live_copy::SCHEDULED_EVENT_CHANGED_DESCRIPTION)
                     .finish(),
@@ -762,6 +814,24 @@ impl<B: StudioBackend> Studio<B> {
         if let Some(output) = &output {
             self.note_session_output(output);
         }
+        // Plan 224 C-G6: in an open talk-show room the runner takes the
+        // destinations; no local session starts (the backend refuses one).
+        // The room's start is claimed before the dialog lets go of the
+        // transport, so no second Go Live or Record slips in between.
+        let room_start = if self.talk_show_room_open() {
+            match self.claim_room_start() {
+                Some(room_start) => Some(room_start),
+                None => {
+                    // Another start is on its way to the room: this one
+                    // leaves nothing prepared behind.
+                    self.edit_go_live(|state| *state = GoLiveState::default());
+                    self.settle_prepared_platforms(streaming).await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         // The dialog closes as the start goes (`setGoLiveConfirmationOpen(false)`).
         self.edit_go_live(|state| *state = GoLiveState::default());
         let record = self.snapshot().settings.capture.record_enabled;
@@ -770,6 +840,11 @@ impl<B: StudioBackend> Studio<B> {
         // the owner it installed and moves the run on, and no activation
         // starts after it.
         let run = self.platform.run();
+        if let Some(room_start) = room_start {
+            self.start_talk_show_livestream(room_start, streaming, record, run)
+                .await;
+            return;
+        }
         let srt_refusal = (!go_live_anyway).then_some(super::srt_input::copy::NO_SIGNAL);
         // The start installs the session's owner from its answer, before a
         // waiting stop runs (`sessionStartInFlightRef`).
@@ -784,6 +859,7 @@ impl<B: StudioBackend> Studio<B> {
                         .as_ref()
                         .and_then(|output| self.session_output_video(output)),
                     srt_refusal,
+                    ..super::StartVia::default()
                 },
             )
             .await;
@@ -808,6 +884,51 @@ impl<B: StudioBackend> Studio<B> {
             .await;
     }
 
+    /// The bell's Retry on "Thumbnail not set on YouTube" (plan 083,
+    /// `publishYouTubeThumbnailFailure`'s `retry`): the draft's current
+    /// thumbnail goes up again (`streamTargets.youtube.thumbnail.retry`).
+    pub async fn retry_youtube_thumbnail(
+        &self,
+        broadcast_id: &str,
+        account_id: Option<&str>,
+        target_id: Option<&str>,
+    ) -> ThumbnailRetry {
+        use crate::notices::sources::platforms::{
+            youtube_thumbnail_failure, youtube_thumbnail_failure_of,
+        };
+        let answer = self
+            .backend
+            .livestream_request(
+                YOUTUBE_THUMBNAIL_RETRY,
+                json!({
+                    "accountId": account_id,
+                    "broadcastId": broadcast_id,
+                    "targetId": target_id,
+                }),
+            )
+            .await;
+        match answer {
+            Ok(result) => match youtube_thumbnail_failure_of(&result) {
+                Some(again) => ThumbnailRetry::Failed(again),
+                None => ThumbnailRetry::Set,
+            },
+            Err(error) => {
+                let copy = user_error_message(crate::user_error::Failure::Rpc(&error), None);
+                self.config.logger.warn(format!(
+                    "[youtube] thumbnail retry failed: {}",
+                    error.message
+                ));
+                ThumbnailRetry::Failed(youtube_thumbnail_failure(
+                    broadcast_id,
+                    account_id,
+                    target_id,
+                    &copy.description,
+                    true,
+                ))
+            }
+        }
+    }
+
     /// The scripted tests' Go Live from the start on: what the dialog
     /// prepared goes out, the owner is installed by the start, then the
     /// activation.
@@ -826,7 +947,7 @@ impl<B: StudioBackend> Studio<B> {
     /// True when the session runs.
     pub async fn resume_cloud_show(&self) -> bool {
         let state = self.go_live_now();
-        if state.open || state.pending || self.start_in_flight() {
+        if state.open || state.pending || self.start_in_flight() || self.room_start_in_flight() {
             return false;
         }
         if let Some(reason) = self.live_start_blocked_reason() {
@@ -1195,7 +1316,11 @@ impl<B: StudioBackend> Studio<B> {
                     let mut active = false;
                     let mut last = None;
                     for attempt in 0..YOUTUBE_INGEST_ATTEMPTS {
-                        if !self.session_owns_transport() || self.platform.run() != run {
+                        // A talk show has no local session: its End
+                        // livestream moves the run on instead.
+                        if !(talk_show || self.session_owns_transport())
+                            || self.platform.run() != run
+                        {
                             return Ok(None);
                         }
                         let status = self
@@ -1208,7 +1333,9 @@ impl<B: StudioBackend> Studio<B> {
                         // A stop that finished during the read wrote the
                         // destination's last status; a late reply never
                         // overwrites it.
-                        if !self.session_owns_transport() || self.platform.run() != run {
+                        if !(talk_show || self.session_owns_transport())
+                            || self.platform.run() != run
+                        {
                             return Ok(None);
                         }
                         active = status.get("active").and_then(Value::as_bool) == Some(true);

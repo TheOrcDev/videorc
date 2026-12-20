@@ -11,7 +11,7 @@ use gpui::{
 };
 use serde_json::json;
 use tokio::sync::watch;
-use videorc_app_core::protocol::{Sound, SoundMode, SoundboardState};
+use videorc_app_core::protocol::{Sound, SoundMode, SoundboardState, SoundsPlayback};
 use videorc_app_core::resources::{
     capability::{IssueOptions, ResourceKind},
     issue_capability,
@@ -26,7 +26,7 @@ use videorc_app_core::studio::audio_mixer::format_db;
 use videorc_app_core::user_error::{
     Failure, OFFLINE_REASON, UserErrorContext, toast_offline, toast_user_error,
 };
-use videorc_app_core::{BackendClient, BackendState, Studio};
+use videorc_app_core::{BackendClient, BackendEvent, BackendState, Studio};
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
@@ -44,7 +44,15 @@ use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{size, text};
 
+use super::import_errors::{ImportFailure, import_failure_notice, log_handover_failures};
+
 pub type AppStudio = Studio<BackendClient>;
+
+/// One toast for a sound import, replaced by the next (`IMPORT_TOAST`).
+const SOUND_IMPORT_TOAST_ID: &str = "sound-import";
+/// What the page hears from the backend: the board changed elsewhere (Studio,
+/// a remote, an agent), or which sounds play now.
+const EVENTS: [&str; 2] = ["sounds.changed", "sounds.playback"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoardState {
@@ -63,7 +71,7 @@ pub struct SoundsPanel {
     smoke_offline: bool,
     board: Option<SoundboardState>,
     board_state: BoardState,
-    playing: std::collections::BTreeSet<String>,
+    playing: BTreeSet<String>,
     import_phase: ImportPhase,
     restoring: bool,
     /// The starter sounds the app ships (`sounds/starter`), read once.
@@ -100,6 +108,28 @@ impl SoundsPanel {
             }
         })
         .detach();
+        // Studio's Soundboard follows the same two events: a sound that
+        // ends clears its Stop, and an edit made elsewhere lands here.
+        let mut events = studio.backend().subscribe();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if !crate::app::backend_events::is_named(&event, &EVENTS) {
+                    continue;
+                }
+                if this
+                    .update(cx, |panel, cx| panel.on_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let mut panel = Self {
             studio,
@@ -109,7 +139,7 @@ impl SoundsPanel {
             smoke_offline: false,
             board: None,
             board_state: BoardState::Loading,
-            playing: std::collections::BTreeSet::new(),
+            playing: BTreeSet::new(),
             import_phase: ImportPhase::Idle,
             restoring: false,
             starters: {
@@ -146,8 +176,38 @@ impl SoundsPanel {
             }
             if !connected {
                 self.board_state = BoardState::Loading;
+                // A backend that went away plays nothing.
+                self.playing.clear();
             }
             cx.notify();
+        }
+    }
+
+    fn on_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
+        let BackendEvent::Untyped { event, payload } = event else {
+            return;
+        };
+        match event.as_str() {
+            "sounds.changed" => {
+                if let Ok(board) = serde_json::from_value::<SoundboardState>(payload) {
+                    // A read in flight is older than this.
+                    self.load_epoch = self.load_epoch.wrapping_add(1);
+                    self.board = Some(board);
+                    self.board_state = BoardState::Ready;
+                    self.load_failures = 0;
+                    cx.notify();
+                }
+            }
+            "sounds.playback" => {
+                if let Ok(playback) = serde_json::from_value::<SoundsPlayback>(payload) {
+                    let playing = playing_sounds(&playback);
+                    if playing != self.playing {
+                        self.playing = playing;
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -566,35 +626,68 @@ impl SoundsPanel {
         let studio = self.studio.clone();
         let runtime = self.runtime.clone();
         let backend = self.backend.clone();
+        let picked = paths.len();
         cx.spawn(async move |this, cx| {
+            // `importSounds`: a file the board refuses says why and the rest
+            // still import; a full board (or a lost connection) stops it.
             let job = runtime.spawn(async move {
-                let bootstrap = backend
-                    .borrow()
-                    .bootstrap()
-                    .cloned()
-                    .ok_or_else(|| "Videorc is reconnecting.".to_string())?;
+                let mut failures = Vec::new();
                 for path in paths {
-                    let (_, issued) = issue_capability(
-                        &bootstrap,
-                        &path,
-                        ResourceKind::InputFile,
-                        IssueOptions::default(),
-                    )
-                    .await?;
-                    let _ = studio
-                        .backend()
-                        .sounds_request(
-                            "sounds.import",
-                            json!({ "sourceCapability": issued.capability_id }),
+                    let one = async {
+                        let bootstrap = backend
+                            .borrow()
+                            .bootstrap()
+                            .cloned()
+                            .ok_or(ImportFailure::Offline)?;
+                        let (_, issued) = issue_capability(
+                            &bootstrap,
+                            &path,
+                            ResourceKind::InputFile,
+                            IssueOptions::default(),
                         )
                         .await
-                        .map_err(|error| error.message)?;
+                        .map_err(ImportFailure::Handover)?;
+                        studio
+                            .backend()
+                            .sounds_request(
+                                "sounds.import",
+                                json!({ "sourceCapability": issued.capability_id }),
+                            )
+                            .await
+                            .map_err(ImportFailure::Rpc)?;
+                        Ok::<(), ImportFailure>(())
+                    };
+                    if let Err(failure) = one.await {
+                        let stop = failure.stops_batch(limit_refusal);
+                        failures.push(failure);
+                        if stop {
+                            break;
+                        }
+                    }
                 }
-                Ok::<(), String>(())
+                failures
             });
-            let _ = job.await;
+            let failures = job.await.unwrap_or_else(|_| {
+                vec![ImportFailure::Handover("the import task stopped".into())]
+            });
             let _ = this.update(cx, |panel, cx| {
                 panel.import_phase = ImportPhase::Idle;
+                log_handover_failures(&failures, "sound import");
+                if let Some(notice) = import_failure_notice(
+                    &failures,
+                    soundboard::sound_refusal,
+                    UserErrorContext {
+                        action: "import",
+                        object: if picked == 1 {
+                            "the sound"
+                        } else {
+                            "the sounds"
+                        },
+                    },
+                    SOUND_IMPORT_TOAST_ID,
+                ) {
+                    panel.studio.post_press_answers(vec![notice]);
+                }
                 panel.refresh(cx);
                 cx.notify();
             });
@@ -1038,6 +1131,16 @@ impl Render for SoundsPanel {
     }
 }
 
+/// The sounds playing now, from `sounds.playback` (every voice, oldest
+/// first): a row shows Stop while its sound has a voice.
+fn playing_sounds(playback: &SoundsPlayback) -> BTreeSet<String> {
+    playback
+        .voices
+        .iter()
+        .map(|voice| voice.sound_id.clone())
+        .collect()
+}
+
 fn mode_value(mode: SoundMode) -> &'static str {
     match mode {
         SoundMode::OneShot => "oneShot",
@@ -1134,4 +1237,54 @@ async fn import_starters(
         }
     }
     outcome
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+    use videorc_app_core::protocol::SoundVoice;
+
+    fn voice(sound_id: &str) -> SoundVoice {
+        SoundVoice {
+            voice_id: format!("v-{sound_id}"),
+            sound_id: sound_id.into(),
+            started_at_ms: 0,
+            duration_ms: 1_200,
+            r#loop: false,
+            on_air: false,
+        }
+    }
+
+    #[test]
+    fn a_sound_that_ended_is_no_longer_playing() {
+        // Play pressed: the backend's playback names the sound.
+        let playing = playing_sounds(&SoundsPlayback {
+            voices: vec![voice("airhorn")],
+            session_without_sounds: false,
+        });
+        assert_eq!(playing, BTreeSet::from(["airhorn".to_string()]));
+        // It ends: the next playback has no voice, so the row is back on Play.
+        let ended = playing_sounds(&SoundsPlayback {
+            voices: Vec::new(),
+            session_without_sounds: false,
+        });
+        assert!(ended.is_empty());
+    }
+
+    #[test]
+    fn two_voices_of_one_sound_are_one_playing_row() {
+        let playing = playing_sounds(&SoundsPlayback {
+            voices: vec![voice("drum"), voice("drum"), voice("bell")],
+            session_without_sounds: false,
+        });
+        assert_eq!(
+            playing,
+            BTreeSet::from(["bell".to_string(), "drum".to_string()])
+        );
+    }
+
+    #[test]
+    fn the_page_hears_the_board_and_its_playback() {
+        assert_eq!(EVENTS, ["sounds.changed", "sounds.playback"]);
+    }
 }

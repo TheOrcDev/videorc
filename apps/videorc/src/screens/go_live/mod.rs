@@ -55,6 +55,24 @@ pub type AppStudio = Studio<BackendClient>;
 const CANCEL: &str = "Cancel";
 const READY: &str = "Ready";
 
+/// What closing the sheet does (Escape, the backdrop, its ×).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dismissal {
+    /// Go Live is preparing or starting: the close is ignored.
+    KeepOpen,
+    /// Same as Cancel.
+    Cancel,
+}
+
+/// Electron's `onOpenChange(false)` while `pending` ignores the close.
+fn dismissal(pending: bool) -> Dismissal {
+    if pending {
+        Dismissal::KeepOpen
+    } else {
+        Dismissal::Cancel
+    }
+}
+
 pub struct GoLiveDialog {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
@@ -299,7 +317,7 @@ impl GoLiveDialog {
             // Only the ready destinations, as the "N of M ready" chip counts.
             golive::ready_confirm_label(&gate.view)
         };
-        let blocked_reason = golive::blocked_reason(&gate.view);
+        let blocked_reason = golive::blocked_reason(&gate.view, !excluded.is_empty());
         // What YouTube gets: its customised override, else the draft's
         // privacy (`effectiveInstantYouTubePrivacy`), while an instant
         // YouTube destination goes live.
@@ -628,9 +646,8 @@ impl GoLiveDialog {
                         self.dialog.open(window, cx);
                         self.was_open = true;
                     } else {
-                        self.was_open = false;
                         self.dismissing = true;
-                        self.cancel();
+                        self.cancel(cx);
                     }
                 } else {
                     self.dialog.open(window, cx);
@@ -752,11 +769,45 @@ impl GoLiveDialog {
         }
     }
 
-    fn cancel(&self) {
+    /// Cancel. A cancel the Studio ignored (Go Live started preparing
+    /// meanwhile) ends the dismissal: the sheet shows again over the open
+    /// dialog instead of leaving it open unseen, with Go Live and
+    /// Destinations' Setup locked behind it.
+    fn cancel(&self, cx: &mut Context<Self>) {
         let studio = self.studio.clone();
-        self.runtime.spawn(async move {
-            studio.cancel_go_live().await;
-        });
+        let task = self
+            .runtime
+            .spawn(async move { studio.cancel_go_live().await });
+        cx.spawn(async move |this, cx| {
+            if !task.await.unwrap_or(false) {
+                let _ = this.update(cx, |this, cx| {
+                    this.dismissing = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The sheet closed by Escape, the backdrop or its ×
+    /// (`onOpenChange(false)`). While Go Live prepares or starts, the close
+    /// is ignored and the sheet stays up, as in Electron; otherwise it is
+    /// Cancel. The Studio's state is read now: the dialog's copy may lag a
+    /// press that just started.
+    fn dismissed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match dismissal(self.studio.go_live_now().pending) {
+            Dismissal::KeepOpen => {
+                if !self.dialog.is_open() {
+                    self.dialog.open(window, cx);
+                }
+                self.was_open = true;
+            }
+            Dismissal::Cancel => {
+                self.dismissing = true;
+                self.cancel(cx);
+            }
+        }
+        cx.notify();
     }
 
     fn confirm(&self, path: GoOnPath, go_live_anyway: bool) {
@@ -1426,11 +1477,12 @@ impl Render for GoLiveDialog {
         let dialog = Dialog::new("go-live-dialog", &self.dialog, copy::GO_LIVE)
             .size(DialogSize::Xl)
             .description(copy::GO_LIVE_DESCRIPTION)
+            // No × while Go Live prepares or starts: a close then is ignored.
+            .close_button(!pending)
             .on_open_change(move |open, _, window, cx| {
                 if !open {
-                    after_open_change(&owner, window, cx, |this, _, _| {
-                        this.dismissing = true;
-                        this.cancel();
+                    after_open_change(&owner, window, cx, |this, window, cx| {
+                        this.dismissed(window, cx);
                     });
                 }
             })
@@ -1442,7 +1494,7 @@ impl Render for GoLiveDialog {
                     .disabled(pending)
                     .on_click({
                         let entity = entity.clone();
-                        move |_, _, cx| entity.update(cx, |this, _| this.cancel())
+                        move |_, _, cx| entity.update(cx, |this, cx| this.cancel(cx))
                     }),
             )
             .footer(
@@ -1489,9 +1541,9 @@ impl GoLiveDialog {
     /// "Go live unlisted?" (`ConfirmDialog` nested in the Go Live dialog,
     /// P840): names each YouTube destination that isn't Public and what its
     /// privacy means. "Change privacy" (or "Go back" when only scheduled
-    /// events ask) and Escape return to the dialog; a plain Enter is the
-    /// kit's close, so it is the safe answer too. Up only while the primary
-    /// would take a click.
+    /// events ask) and Escape return to the dialog; a plain Enter presses
+    /// the focused button, and a backdrop press does nothing (an
+    /// AlertDialog). Up only while the primary would take a click.
     fn privacy_step_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(step) = self
             .privacy_step
@@ -1504,7 +1556,7 @@ impl GoLiveDialog {
         let owner = entity.downgrade();
         Dialog::new("go-live-privacy", &self.privacy_dialog, step.title)
             .layer(1)
-            .close_button(false)
+            .alert()
             .description(step.description)
             .on_open_change(move |open, _, window, cx| {
                 if !open {
@@ -1557,7 +1609,7 @@ impl GoLiveDialog {
             srt_input::copy::NO_SIGNAL_TITLE,
         )
         .layer(1)
-        .close_button(false)
+        .alert()
         .description(srt_input::copy::NO_SIGNAL)
         .on_open_change(move |open, _, window, cx| {
             if !open {
@@ -1594,5 +1646,19 @@ impl GoLiveDialog {
                 }),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dismissal, dismissal};
+
+    /// Bug hunt 2026-12-19 #3: Escape, the backdrop or × while Go Live
+    /// prepares is ignored (the sheet stays up), never a cancel the Studio
+    /// drops while the sheet is gone.
+    #[test]
+    fn a_close_while_go_live_prepares_keeps_the_sheet() {
+        assert_eq!(dismissal(true), Dismissal::KeepOpen);
+        assert_eq!(dismissal(false), Dismissal::Cancel);
     }
 }

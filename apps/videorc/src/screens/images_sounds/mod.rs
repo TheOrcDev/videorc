@@ -4,6 +4,7 @@
 
 mod backgrounds;
 mod images;
+mod import_errors;
 mod sounds;
 
 pub use images::ImagesPanel;

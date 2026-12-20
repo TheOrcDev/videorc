@@ -31,7 +31,7 @@ use videorc_app_core::studio::screen_views::{
 };
 use videorc_app_core::studio::session::{END_LIVESTREAM_LABEL, StopConfirmation};
 use videorc_app_core::studio::transport::{RecordButtonState, TransportView, stop_overrun_copy};
-use videorc_app_core::{BackendClient, StopOrigin, Studio, StudioSnapshot};
+use videorc_app_core::{BackendClient, StartOutcome, StopOrigin, Studio, StudioSnapshot};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::theme::{self, TypeScale, faded_over, hsla};
@@ -264,15 +264,22 @@ impl Transport {
     }
 
     pub fn view(&self, cx: &gpui::App) -> TransportView {
-        // The mirrored view knows nothing of Go Live's checks; while they run
-        // the view is read again with them (as the Destinations page does).
-        if *self.go_live_pending.read(cx).value() {
+        // The mirrored view knows nothing of Go Live's checks or the
+        // talk-show room; while either applies the view is read again with
+        // them (as the Destinations page does). In an open room the room's
+        // reasons gate Record and Go Live, never the local scene's sources
+        // (plan 224 C-G6).
+        let pending = *self.go_live_pending.read(cx).value();
+        let room_open = self.talk_show.read(cx).value().open;
+        if pending || room_open {
             let snapshot = self.studio.snapshot();
-            return TransportView::from_snapshot(
-                &snapshot,
-                &StartGates::of_snapshot(&snapshot),
-                true,
-            );
+            let gates = StartGates::of_snapshot(&snapshot);
+            if room_open {
+                return self.studio.with_cloud(|cloud| {
+                    TransportView::from_snapshot_in_room(&snapshot, &gates, pending, cloud)
+                });
+            }
+            return TransportView::from_snapshot(&snapshot, &gates, true);
         }
         self.controls.read(cx).value().transport.clone()
     }
@@ -558,6 +565,8 @@ pub enum RecordOrigin {
     Keyboard(KeyboardButton),
     /// The Record button, tapped on a touch screen.
     Touch { at: (f32, f32) },
+    /// The menu bar item's Start recording (`app::status_item`, plan 265).
+    MenuBar,
 }
 
 impl RecordOrigin {
@@ -582,6 +591,7 @@ impl fmt::Display for RecordOrigin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Space => write!(f, "Space on the Studio page"),
+            Self::MenuBar => write!(f, "the menu bar"),
             Self::Pointer {
                 down,
                 up,
@@ -602,10 +612,47 @@ impl fmt::Display for RecordOrigin {
     }
 }
 
+/// Where a refused Record from ⌘K or the menu bar says why (plan 265): once,
+/// in the main window's start-blocked dialog when the caller has it bound,
+/// else in the Studio's own "Couldn't start" card and toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalShown {
+    /// `Studio::start_recording_for_dialog`: no card or toast as well.
+    InDialog,
+    /// `Studio::start_recording`: no dialog to show it in, so the card and
+    /// toast do.
+    CardAndToast,
+}
+
+impl RefusalShown {
+    /// Pure, so both branches are pinned by a test.
+    pub fn with_dialog(bound: bool) -> Self {
+        if bound {
+            Self::InDialog
+        } else {
+            Self::CardAndToast
+        }
+    }
+}
+
+/// Record, with its refusal shown where `shown` says.
+pub async fn start_recording_shown(studio: &AppStudio, shown: RefusalShown) -> StartOutcome {
+    match shown {
+        RefusalShown::InDialog => studio.start_recording_for_dialog().await,
+        RefusalShown::CardAndToast => studio.start_recording().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use videorc_app_core::studio::transport::GoLiveButtonState;
+
+    #[test]
+    fn a_refusal_reads_in_the_dialog_only_when_one_is_bound() {
+        assert_eq!(RefusalShown::with_dialog(true), RefusalShown::InDialog);
+        assert_eq!(RefusalShown::with_dialog(false), RefusalShown::CardAndToast);
+    }
 
     fn idle() -> TransportView {
         TransportView {
@@ -624,6 +671,7 @@ mod tests {
             blocked_reason: None,
             blocked_jump: None,
             stop_overrun: false,
+            starts_busy: false,
         }
     }
 
@@ -818,5 +866,6 @@ mod tests {
             "the Record button: Enter key"
         );
         assert_eq!(RecordOrigin::Space.to_string(), "Space on the Studio page");
+        assert_eq!(RecordOrigin::MenuBar.to_string(), "the menu bar");
     }
 }

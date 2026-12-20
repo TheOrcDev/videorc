@@ -1,10 +1,14 @@
 //! Stream details thumbnail field (`ThumbnailField`, P758-P763).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{AnyElement, Context, ObjectFit, PathPromptOptions, Window, div, img, prelude::*, px};
+use tokio::sync::watch;
+use videorc_app_core::BackendState;
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::details::{self, ThumbnailField};
+use videorc_app_core::livestream::scheduled_copy;
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::field::Field as KitField;
 use videorc_kit::icon::{IconName, icon};
@@ -12,11 +16,31 @@ use videorc_kit::label::static_text_with_id;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{radius, text};
 
-use super::DestinationsPanel;
+use super::{AppStudio, DestinationsPanel};
 
 /// Managed subdirectory holding imported livestream thumbnails
 /// (`VIDEORC_MANAGED_THUMBNAIL_ROOT`).
 const MANAGED_THUMBNAIL_DIR: &str = "scheduled-thumbnails";
+
+/// Choose thumbnail… for Stream details and Schedule, on the backend that is
+/// ready now: [`AppStudio::import_scheduled_thumbnail_file`] (the picked
+/// file's `input-file` capability, never its path; plan 260 S1.5b). Answers
+/// the stored asset id, or the words the field shows under Thumbnail. Runs
+/// on the tokio runtime (the admin request is a socket).
+pub(super) async fn import_thumbnail_file(
+    studio: Arc<AppStudio>,
+    backend: watch::Receiver<BackendState>,
+    path: PathBuf,
+) -> Result<String, String> {
+    let bootstrap = backend
+        .borrow()
+        .bootstrap()
+        .cloned()
+        .ok_or_else(|| scheduled_copy::RECONNECTING.to_string())?;
+    studio
+        .import_scheduled_thumbnail_file(&bootstrap, &path)
+        .await
+}
 
 /// Cached disk probe for the currently selected thumbnail asset id so paint
 /// frames never stat or decode headers repeatedly.
@@ -268,7 +292,8 @@ impl DestinationsPanel {
     }
 
     fn choose_thumbnail(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.thumbnail_field.choose_started();
+        // A later pick or Remove makes this pick's answer stale.
+        let ticket = self.thumbnail_field.choose_started();
         cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -277,6 +302,8 @@ impl DestinationsPanel {
             prompt: Some(page_copy::CHOOSE_THUMBNAIL.into()),
         });
         let studio = self.studio.clone();
+        let backend = self.backend.clone();
+        let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let paths = picked.await;
             let Ok(Ok(Some(paths))) = paths else {
@@ -285,21 +312,17 @@ impl DestinationsPanel {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let path_str = path.to_string_lossy().to_string();
-            let result = studio.import_scheduled_thumbnail_result(&path_str).await;
+            let result = runtime
+                .spawn(import_thumbnail_file(studio, backend, path))
+                .await
+                .unwrap_or_else(|_| Err(scheduled_copy::RECONNECTING.to_string()));
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(id) => {
-                        this.thumbnail_field.picked();
-                        this.thumbnail_probe = None;
-                        this.studio.patch_metadata_draft(|draft| {
-                            draft.thumbnail_asset_id = Some(id);
-                        });
-                        this.details_dirty = true;
-                    }
-                    Err(message) => {
-                        this.thumbnail_field.import_failed(&message);
-                    }
+                if let Some(id) = this.thumbnail_field.import_finished(ticket, result) {
+                    this.thumbnail_probe = None;
+                    this.studio.patch_metadata_draft(|draft| {
+                        draft.thumbnail_asset_id = Some(id);
+                    });
+                    this.details_dirty = true;
                 }
                 cx.notify();
             });

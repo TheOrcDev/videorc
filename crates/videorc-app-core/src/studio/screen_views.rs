@@ -14,6 +14,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use videorc_protocol::cloud_recording_run::CloudRecordingRun;
 
 use super::StudioSnapshot;
 use super::cloud::CloudState;
@@ -365,6 +366,7 @@ struct RoomFacts {
 struct RecordingFacts {
     active: bool,
     since: Option<String>,
+    run: Option<CloudRecordingRun>,
     seconds: u64,
     problem: Option<String>,
 }
@@ -407,10 +409,15 @@ pub struct TalkShowRoomView {
     /// The cloud recording of the program runs.
     pub recording: bool,
     pub recording_since: Option<String>,
+    /// Which recording it is, as the backend numbers them (plan 265).
+    pub recording_run: Option<CloudRecordingRun>,
     pub recording_seconds: u64,
     pub recording_problem: Option<String>,
     /// `Studio::stop_cloud_recording` is waiting on the backend.
     pub recording_stopping: bool,
+    /// Record or Go Live in the room is on its way
+    /// ([`CloudState::room_start_pending`]).
+    pub start_pending: bool,
     /// Plan 224 D7 (C-G5): the Show stage replaces the Preview while the
     /// room is open.
     pub preview_replaced: bool,
@@ -436,6 +443,7 @@ impl TalkShowRoomView {
 pub fn talk_show_room_in(state: &CloudState) -> TalkShowRoomView {
     TalkShowRoomView {
         recording_stopping: state.recording_stop_pending,
+        start_pending: state.room_start_pending,
         ..talk_show_room(state.status.as_ref())
     }
 }
@@ -471,9 +479,11 @@ pub fn talk_show_room(status: Option<&CloudStatus>) -> TalkShowRoomView {
         message: room.message,
         recording: recording.active,
         recording_since: recording.since,
+        recording_run: recording.run,
         recording_seconds: recording.seconds,
         recording_problem: recording.problem,
         recording_stopping: false,
+        start_pending: false,
         preview_replaced: open,
         host_identity: show_id.filter(|_| open).map(|id| format!("host:{id}")),
         guests_row: open,

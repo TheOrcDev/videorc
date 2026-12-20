@@ -2110,6 +2110,11 @@ export interface SimulcastParams {
 export interface SessionStopParams {
   /** Renderer Stop click timestamp (epoch ms) for stop-latency attribution. */
   requestedAtMs?: number
+  /**
+   * The only session this stop may end (plan 265; the GPUI app's menu bar item sends it). While
+   * another one runs nothing is stopped, and the answer is that one's status.
+   */
+  expectedSessionId?: string
 }
 
 /** One phase boundary of a start/stop latency timeline (ms since backend admission). */
@@ -2547,6 +2552,12 @@ export interface PerformanceCheckRung {
   deliveredFps?: number
   drainAfterStopMs?: number
   reasons: string[]
+  /**
+   * Windows (#3117): the same rung on the D3D11 path, the one a take with a
+   * monitor composes on. The rung itself stays the CPU compositor's verdict;
+   * the result's recommendation follows this one where it was measured.
+   */
+  d3d11?: PerformanceCheckRung
 }
 
 export interface PerformanceCheckResult {
@@ -2627,6 +2638,12 @@ export interface WindowsD3d11MediaDiagnostics {
   cursorShapeUploads: number
   cursorCompositedFrames: number
   compositorCpuFallbackFrames: number
+  /** #3113: encoded outputs the D3D11 video processor converted to NV12. */
+  nv12VideoProcessorFrames?: number
+  /** Encoded outputs the compositor's shader pass converted to NV12. */
+  nv12ShaderFrames?: number
+  /** Why the shader pass converts: `default` (the video processor is opt-in), or e.g. `blt-failed`. */
+  nv12ShaderReason?: string
   previewPresents: number
   previewDrops: number
   previewBmpRequests: number
@@ -6123,6 +6140,11 @@ export interface CloudStatus {
    */
   controller?: CloudControllerFacts
 }
+/** End livestream's answer: the status, and the show whose livestream it ended. */
+export interface CloudLegsEnd extends CloudStatus {
+  /** Absent when nothing was ended; the status can name another show by then. */
+  endedShowId?: string
+}
 
 /** Plan 249 S24: what a controller grant tells this computer. */
 export type CloudControllerFacts = {
@@ -6645,6 +6667,15 @@ export interface CloudRecordingStatus {
   bytes: number
   orientations?: string[]
   problem?: string
+  /** Which recording runs (plan 265). */
+  run?: CloudRecordingRun
+}
+
+/** A cloud recording as one backend process numbered it: each counts from 1,
+ *  so two numbers compare only when `backend` is the same. */
+export interface CloudRecordingRun {
+  backend: number
+  number: number
 }
 
 /** `cloud.room.open`: the outputs a Go Live would create the show with. */

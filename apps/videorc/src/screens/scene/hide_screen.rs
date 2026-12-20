@@ -30,6 +30,7 @@ use super::{SceneNavigate, ScenePage};
 impl ScenePage {
     pub(super) fn hide_screen_section(
         &mut self,
+        last: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -95,6 +96,7 @@ impl ScenePage {
         let mut section = PanelSection::new("hide-screen")
             .title(copy::HIDE_SCREEN_TITLE)
             .description_text(copy::HIDE_SCREEN_DESCRIPTION)
+            .last(last)
             .child(settings);
 
         if view.mac {
@@ -259,8 +261,11 @@ impl ScenePage {
                 })),
             );
         }
+        // The popover's own width less its padding: a fixed 288 px ran 24 px
+        // past the glass of the 288 px, 12 px-padded popover.
         div()
-            .w(px(288.))
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap(px(8.))

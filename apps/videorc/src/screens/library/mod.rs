@@ -59,6 +59,8 @@ pub struct LibraryScreen {
     cloud_archive_jobs: Vec<videorc_app_core::library::cloud_archive::CloudArchiveView>,
     cloud_archive_busy: bool,
     cloud_archive_error: Option<String>,
+    /// Cloud -> Separate files: the shows last asked about their files.
+    cloud_iso_shows: Vec<String>,
     #[cfg(debug_assertions)]
     smoke_cloud_seed: Option<videorc_app_core::studio::cloud_clips::SmokeCloudLibrarySeed>,
     #[cfg(debug_assertions)]
@@ -336,6 +338,7 @@ impl LibraryScreen {
             cloud_archive_jobs: Vec::new(),
             cloud_archive_busy: false,
             cloud_archive_error: None,
+            cloud_iso_shows: Vec::new(),
             #[cfg(debug_assertions)]
             smoke_cloud_seed: None,
             #[cfg(debug_assertions)]

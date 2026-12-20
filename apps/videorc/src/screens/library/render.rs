@@ -841,7 +841,7 @@ impl Render for LibraryScreen {
                 Dialog::new("library-delete", &self.delete_dialog, delete.title)
                     .description(delete.description)
                     .size(DialogSize::Sm)
-                    .close_button(false)
+                    .alert()
                     .child(div().children(delete.names.into_iter().map(|name| div().child(name))))
                     .footer(
                         Button::new("library-delete-cancel")

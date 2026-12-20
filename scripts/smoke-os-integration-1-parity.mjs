@@ -513,14 +513,21 @@ try {
     assert.equal((await smoke('main-window-state')).page, 'Library')
     record('P1503', 'View: Library ⌘0', 'chord + live navigation')
 
-    // P1505: View: Toggle Full Screen (Ctrl+Cmd+F)
+    // P1505: View: Enter Full Screen (Ctrl+Cmd+F), the only full screen
+    // item: AppKit's own injected one is turned off (release check e24c).
     assertChord(
-      findMenuItem(viewMenu.items, 'Toggle Full Screen'),
+      findMenuItem(viewMenu.items, 'Enter Full Screen'),
       'f',
       ['ctrl', 'cmd'],
-      'Toggle Full Screen'
+      'Enter Full Screen'
     )
-    record('P1505', 'View: Toggle Full Screen', 'present & enabled with ⌃⌘F')
+    assert.equal(
+      (viewMenu.items ?? []).filter((item) => !item.separator && /Full Screen/.test(item.title))
+        .length,
+      1,
+      'View has one full screen item'
+    )
+    record('P1505', 'View: Enter Full Screen', 'present & enabled with ⌃⌘F, the only one')
 
     // P1506: Window: Preview ⌘P, Notes ⇧⌘N, Stream Manager ⇧⌘J, Captions reader ⇧⌘C + toggles + reopen main
     assertChord(findMenuItem(windowMenu.items, 'Preview'), 'p', ['cmd'], 'Preview')

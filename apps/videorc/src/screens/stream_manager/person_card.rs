@@ -9,14 +9,16 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, FocusHandle, FontWeight, IntoElement, Pixels, SharedString,
+    Window, div, prelude::*, px,
 };
 use gpui_base::input::InputEvent;
 use serde::Deserialize;
 use serde_json::json;
 use videorc_app_core::buddy::community::{
-    self, BUDDY_REMEMBERS_LOCK_REASON, X_SELF_LINK_REASON, account_label, forget_copy,
-    forget_memory_label, has_x, memory_forget_copy, note_to_save, nothing_remembered_line,
+    self, BUDDY_REMEMBERS_LOCK_REASON, COMMUNITY_UPDATE, X_SELF_LINK_REASON, account_label,
+    bot_update_params, forget_copy, forget_memory_label, has_x, link_search_params,
+    memory_forget_copy, note_to_save, note_update_params, nothing_remembered_line,
     person_load_failed_line, person_stats_line, support_line,
 };
 use videorc_app_core::buddy::copy as words;
@@ -55,6 +57,19 @@ const CANCEL: &str = "Cancel";
 const FORGETTING: &str = "Forgetting…";
 const PREMIUM_URL: &str = "https://videorc.com/premium";
 const WAVED_FOR: Duration = Duration::from_millis(3_000);
+/// The popover's gap under the window top (`pt`).
+const POPOVER_TOP: f32 = 56.;
+/// The popover's tallest, on a window with room for it.
+const POPOVER_MAX_H: f32 = 480.;
+/// The popover's shortest: below this it scrolls rather than shrink further.
+const POPOVER_MIN_H: f32 = 160.;
+
+/// The Wide/Medium popover's height cap: what fits between its top gap and
+/// a 16 px bottom margin, so the action row (Wave, Same person as…, Mark as
+/// bot, Forget) stays inside a short window and the card scrolls instead.
+fn popover_max_height(viewport_height: Pixels) -> f32 {
+    (f32::from(viewport_height) - POPOVER_TOP - 16.).clamp(POPOVER_MIN_H, POPOVER_MAX_H)
+}
 
 /// Which person the card was opened for (from a chat row).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +151,10 @@ pub struct PersonCardHost {
     popover_open: bool,
     /// Open state for Narrow dialog mode (`width < 640`).
     narrow_dialog: DialogHandle,
+    /// The Wide/Medium popover's focus, so Escape reaches it.
+    popover_focus: FocusHandle,
+    /// Where the focus was when the popover opened; it goes back on close.
+    focus_before: Option<FocusHandle>,
     /// Inline "Same person as…" search mode inside the card.
     linking: bool,
     link_search: Entity<InputState>,
@@ -190,6 +209,8 @@ impl PersonCardHost {
             busy: false,
             popover_open: false,
             narrow_dialog: DialogHandle::new(false),
+            popover_focus: cx.focus_handle(),
+            focus_before: None,
             linking: false,
             link_search,
             link_hits: Vec::new(),
@@ -232,7 +253,7 @@ impl PersonCardHost {
             self.narrow_dialog.open(window, cx);
         } else {
             self.narrow_dialog.close(window, cx);
-            self.popover_open = true;
+            self.open_popover(window, cx);
         }
         self.fetch_person(cx);
         if start_in_link {
@@ -241,7 +262,27 @@ impl PersonCardHost {
         cx.notify();
     }
 
+    /// Shows the Wide/Medium popover and moves the focus into it (Escape
+    /// closes it), keeping where the focus was for [`Self::close`].
+    fn open_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.popover_open {
+            self.focus_before = window
+                .focused(cx)
+                .filter(|focused| *focused != self.popover_focus);
+        }
+        self.popover_open = true;
+        self.popover_focus.focus(window, cx);
+    }
+
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popover_open {
+            let had_focus = self.popover_focus.contains_focused(window, cx);
+            if let Some(before) = self.focus_before.take()
+                && had_focus
+            {
+                before.focus(window, cx);
+            }
+        }
         self.popover_open = false;
         self.narrow_dialog.close(window, cx);
         self.linking = false;
@@ -304,7 +345,7 @@ impl PersonCardHost {
             if narrow {
                 self.narrow_dialog.open(window, cx);
             } else {
-                self.popover_open = true;
+                self.open_popover(window, cx);
             }
         }
         match params.get("forget").and_then(serde_json::Value::as_str) {
@@ -384,24 +425,25 @@ impl PersonCardHost {
         let Some(trimmed) = note_to_save(&draft, &self.note_saved) else {
             return;
         };
-        self.note_saved = trimmed.clone();
         let backend = self.studio.backend().clone();
         let studio = self.studio.clone();
-        let job = self.runtime.spawn(async move {
-            backend
-                .request(
-                    "cohost.community.note.set",
-                    json!({ "personId": person_id, "note": trimmed }),
-                )
-                .await
-        });
+        let params = note_update_params(&person_id, &trimmed);
+        let job = self
+            .runtime
+            .spawn(async move { backend.request(COMMUNITY_UPDATE, params).await });
         cx.spawn(async move |this, cx| {
-            if let Ok(Err(error)) = job.await {
+            let result = job.await;
+            // Saved only once the backend took it: a failed save leaves the
+            // draft different from `note_saved`, so the next blur tries again.
+            if let Ok(Ok(_)) = result {
+                let _ = this.update(cx, |host, _| {
+                    if host.person.as_ref().is_some_and(|p| p.id == person_id) {
+                        host.note_saved = trimmed;
+                    }
+                });
+            } else if let Ok(Err(error)) = result {
                 if let Some(cmd) = toast_user_error(
-                    Failure::Sentence {
-                        text: &error.message,
-                        warning: false,
-                    },
+                    Failure::Rpc(&error),
                     UserErrorContext {
                         action: "save the note for",
                         object: "this person",
@@ -435,10 +477,7 @@ impl PersonCardHost {
         cx.spawn(async move |this, cx| {
             if let Ok(Err(error)) = job.await
                 && let Some(cmd) = toast_user_error(
-                    Failure::Sentence {
-                        text: &error.message,
-                        warning: false,
-                    },
+                    Failure::Rpc(&error),
                     UserErrorContext {
                         action: "wave at",
                         object: "this person",
@@ -466,22 +505,41 @@ impl PersonCardHost {
         let person_id = person.id.clone();
         let next_bot = person.status != "bot";
         let backend = self.studio.backend().clone();
+        let studio = self.studio.clone();
         self.busy = true;
         cx.notify();
-        let job = self.runtime.spawn(async move {
-            backend
-                .request(
-                    "cohost.community.bot.set",
-                    json!({ "personId": person_id, "bot": next_bot }),
-                )
-                .await
-        });
+        let params = bot_update_params(&person_id, next_bot);
+        let job = self
+            .runtime
+            .spawn(async move { backend.request(COMMUNITY_UPDATE, params).await });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |host, cx| {
                 host.busy = false;
-                if matches!(result, Ok(Ok(_))) {
-                    host.fetch_person(cx);
+                match result {
+                    Ok(Ok(_)) => host.fetch_person(cx),
+                    Ok(Err(error)) => {
+                        if let Some(cmd) = toast_user_error(
+                            Failure::Rpc(&error),
+                            // "Couldn't mark this person as a bot" /
+                            // "Couldn't clear the bot mark on this person".
+                            if next_bot {
+                                UserErrorContext {
+                                    action: "mark",
+                                    object: "this person as a bot",
+                                }
+                            } else {
+                                UserErrorContext {
+                                    action: "clear the bot mark on",
+                                    object: "this person",
+                                }
+                            },
+                            "community-card",
+                        ) {
+                            studio.post_press_answers(vec![cmd]);
+                        }
+                    }
+                    Err(_) => {}
                 }
                 cx.notify();
             });
@@ -493,16 +551,11 @@ impl PersonCardHost {
         if !self.linking {
             return;
         }
-        let query = self.link_search.read(cx).value().trim().to_string();
+        let params = link_search_params(&self.link_search.read(cx).value(), 12);
         let backend = self.studio.backend().clone();
-        let job = self.runtime.spawn(async move {
-            backend
-                .request(
-                    "cohost.community.list",
-                    json!({ "filter": "everyone", "search": query, "limit": 12 }),
-                )
-                .await
-        });
+        let job = self
+            .runtime
+            .spawn(async move { backend.request("cohost.community.list", params).await });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(value)) = job.await else {
                 return;
@@ -586,10 +639,7 @@ impl PersonCardHost {
                     Ok(Err(error)) => {
                         let _ = forget_dialog;
                         if let Some(cmd) = toast_user_error(
-                            Failure::Sentence {
-                                text: &error.message,
-                                warning: false,
-                            },
+                            Failure::Rpc(&error),
                             UserErrorContext {
                                 action: "forget",
                                 object: "this person",
@@ -650,10 +700,7 @@ impl PersonCardHost {
                     }
                     Ok(Err(error)) => {
                         if let Some(cmd) = toast_user_error(
-                            Failure::Sentence {
-                                text: &error.message,
-                                warning: false,
-                            },
+                            Failure::Rpc(&error),
                             UserErrorContext {
                                 action: "forget",
                                 object: "that memory",
@@ -1038,6 +1085,8 @@ impl Render for PersonCardHost {
         let viewport = window.viewport_size();
         let popover = (!narrow && self.popover_open).then(|| {
             let close_backdrop = entity.clone();
+            let close_backdrop_right = entity.clone();
+            let close_escape = entity.clone();
             let close_btn = entity.clone();
             gpui::deferred(
                 gpui::anchored()
@@ -1050,15 +1099,32 @@ impl Render for PersonCardHost {
                             .flex()
                             .items_start()
                             .justify_center()
-                            .pt(px(56.))
+                            .pt(px(POPOVER_TOP))
+                            // Nothing behind the card hovers, scrolls or opens
+                            // its right-click menu while it is open.
+                            .occlude()
                             .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
                                 close_backdrop.update(cx, |host, cx| host.close(window, cx));
+                            })
+                            .on_mouse_down(gpui::MouseButton::Right, move |_, window, cx| {
+                                close_backdrop_right.update(cx, |host, cx| host.close(window, cx));
                             })
                             .child(
                                 div()
                                     .id("person-card-popover")
+                                    .track_focus(&self.popover_focus)
+                                    .occlude()
+                                    .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+                                        if event.keystroke.key == "escape"
+                                            && !event.keystroke.modifiers.modified()
+                                        {
+                                            cx.stop_propagation();
+                                            close_escape
+                                                .update(cx, |host, cx| host.close(window, cx));
+                                        }
+                                    })
                                     .w(px(340.))
-                                    .max_h(px(480.))
+                                    .max_h(px(popover_max_height(viewport.height)))
                                     .overflow_y_scroll()
                                     .rounded(px(radius::PANEL))
                                     .border_1()
@@ -1071,6 +1137,9 @@ impl Render for PersonCardHost {
                                     .gap(px(8.))
                                     .aria_label(title.clone())
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
                                     .child(
@@ -1119,7 +1188,7 @@ impl Render for PersonCardHost {
                 .map(|c| c.description.clone())
                 .unwrap_or_default(),
         )
-        .close_button(false)
+        .alert()
         .footer(
             Button::new("person-forget-cancel")
                 .label(CANCEL)
@@ -1172,7 +1241,7 @@ impl Render for PersonCardHost {
                 .map(|c| c.description.clone())
                 .unwrap_or_default(),
         )
-        .close_button(false)
+        .alert()
         .footer(
             Button::new("person-memory-forget-cancel")
                 .label(CANCEL)
@@ -1209,5 +1278,103 @@ impl Render for PersonCardHost {
             .child(narrow_dialog)
             .child(forget_dialog)
             .child(memory_dialog)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Render, TestAppContext};
+
+    /// Bug hunt 2026-12-19 #12: a fixed 480 px cap under a 56 px gap clipped
+    /// the action row below a 536 px window. The cap follows the window,
+    /// down to a floor the card scrolls within.
+    #[test]
+    fn the_popover_height_fits_the_window() {
+        assert_eq!(popover_max_height(px(1095.)), POPOVER_MAX_H);
+        assert_eq!(popover_max_height(px(360.)), 360. - POPOVER_TOP - 16.);
+        assert!(POPOVER_TOP + popover_max_height(px(360.)) <= 360.);
+        assert_eq!(popover_max_height(px(200.)), POPOVER_MIN_H);
+    }
+
+    /// The Stream Manager row that opens the card, holding the focus.
+    struct Host {
+        before: FocusHandle,
+        card: Entity<PersonCardHost>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(div().w(px(40.)).h(px(20.)).track_focus(&self.before))
+                .child(self.card.clone())
+        }
+    }
+
+    /// Bug hunt 2026-12-19 #12: the Wide/Medium card took no focus and had
+    /// no Escape. It takes the focus when it opens, Escape closes it, and
+    /// the focus goes back to where it was.
+    #[gpui::test]
+    fn escape_closes_the_wide_card_and_gives_the_focus_back(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio, StudioConfig};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let (_, backend) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(backend, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let handle = runtime.handle().clone();
+        cx.update(videorc_kit::init);
+        let (view, window) = cx.add_window_view(|window, cx| {
+            let card = cx.new(|cx| PersonCardHost::new(studio, handle, window, cx));
+            Host {
+                before: cx.focus_handle(),
+                card,
+            }
+        });
+        window.run_until_parked();
+        let card = view.read_with(window, |host, _| host.card.clone());
+        let before = view.read_with(window, |host, _| host.before.clone());
+        window.update(|window, cx| {
+            assert!(
+                f32::from(window.viewport_size().width) >= MEDIUM_MIN,
+                "the test window shows the popover, not the Narrow dialog"
+            );
+            before.focus(window, cx);
+            card.update(cx, |card, cx| {
+                card.open(
+                    PersonCardTarget {
+                        platform: "twitch".into(),
+                        author_id: "casey".into(),
+                        name: "Casey".into(),
+                    },
+                    false,
+                    window,
+                    cx,
+                );
+            });
+        });
+        window.run_until_parked();
+        let (open, card_focused) = window.update(|window, cx| {
+            let card = card.read(cx);
+            (card.popover_open, card.popover_focus.is_focused(window))
+        });
+        assert!(open, "the popover opened");
+        assert!(card_focused, "the popover took the focus");
+
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        let (open, before_focused) =
+            window.update(|window, cx| (card.read(cx).popover_open, before.is_focused(window)));
+        assert!(!open, "Escape closed the popover");
+        assert!(before_focused, "the focus went back to the row");
     }
 }

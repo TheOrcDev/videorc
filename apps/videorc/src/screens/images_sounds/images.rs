@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable, ImageSource,
     KeyDownEvent, ObjectFit, PathPromptOptions, Role, SharedString, Task, WeakEntity, Window, div,
-    img, linear_color_stop, linear_gradient, prelude::*, px,
+    img, prelude::*, px,
 };
 use gpui_base::input::InputEvent;
 
@@ -35,7 +35,7 @@ use videorc_app_core::scenes::background::{
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::camera_background_view;
 use videorc_app_core::studio::scene_editor::{
-    BACKGROUND_NOT_APPLIED, BACKGROUND_NOT_APPLIED_CODE, BACKGROUND_TRY_AGAIN,
+    BACKGROUND_NOT_APPLIED, BACKGROUND_NOT_APPLIED_CODE, BACKGROUND_TRY_AGAIN, banner_refusal,
 };
 use videorc_app_core::studio::scene_switch::SwitchRefusal;
 use videorc_app_core::user_error::{Failure, UserErrorContext, toast_user_error};
@@ -56,17 +56,27 @@ use videorc_kit::panel_section::PanelSection;
 use videorc_kit::scroll_area::ScrollArea;
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::spinner::Spinner;
-use videorc_kit::theme::{self, FONT, TypeScale, hsla, with_alpha};
+use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, radius, size, text};
 
 use super::backgrounds::{
-    BackgroundStyleSliders, CameraDoor, LiveStyleSliders, PendingBackgroundReplace, StyleTarget,
-    background_slot_tile, background_style_popover, live_background_style_popover,
+    BackgroundStyleSliders, CameraDoor, LiveStyleSliders, NAME_FEATHER_PX,
+    PendingBackgroundReplace, StyleTarget, background_slot_tile, background_style_popover,
+    live_background_style_popover, picture_chrome, picture_name_strip,
     remove_background_confirm_copy, replace_background_dialog, replace_with_camera_line,
+    strip_control_chip,
+};
+use super::import_errors::{
+    ImportFailure, import_failure_notice, log_handover_failures, no_refusal,
 };
 use crate::app::shell::Shell;
 
 pub type AppStudio = Studio<BackendClient>;
+
+/// One toast per importer, replaced by its next (`toastUserError`'s ids).
+const BANNER_IMPORT_TOAST_ID: &str = "banner-import";
+const TAKEOVER_IMPORT_TOAST_ID: &str = "takeover-import";
+const BACKGROUND_IMPORT_TOAST_ID: &str = "background-import";
 
 /// Maximum banner name length (`BANNER_NAME_MAX_CHARS` in Electron & backend).
 const BANNER_NAME_MAX_CHARS: usize = 40;
@@ -928,24 +938,43 @@ impl ImagesPanel {
                     .borrow()
                     .bootstrap()
                     .cloned()
-                    .ok_or_else(|| "Videorc is reconnecting.".to_string())?;
+                    .ok_or(ImportFailure::Offline)?;
                 let (_, issued) = issue_capability(
                     &bootstrap,
                     &path,
                     ResourceKind::InputFile,
                     IssueOptions::default(),
                 )
-                .await?;
-                let _ = studio
+                .await
+                .map_err(ImportFailure::Handover)?;
+                studio
                     .backend()
                     .scene_request(method, json!({ "sourceCapability": issued.capability_id }))
                     .await
-                    .map_err(|error| error.message)?;
-                Ok::<(), String>(())
+                    .map_err(ImportFailure::Rpc)?;
+                Ok::<(), ImportFailure>(())
             });
-            let _ = job.await;
+            let failures = match job.await {
+                Ok(Ok(())) => Vec::new(),
+                Ok(Err(failure)) => vec![failure],
+                Err(_) => vec![ImportFailure::Handover("the import task stopped".into())],
+            };
             let _ = this.update(cx, |panel, cx| {
                 panel.banner_import = ImportPhase::Idle;
+                log_handover_failures(&failures, "banner import");
+                // `reportBannerError`: a refusal is a warning with its
+                // sentence, anything else the usual failure.
+                if let Some(notice) = import_failure_notice(
+                    &failures,
+                    banner_refusal,
+                    UserErrorContext {
+                        action: "import",
+                        object: "the banner",
+                    },
+                    BANNER_IMPORT_TOAST_ID,
+                ) {
+                    panel.studio.post_press_answers(vec![notice]);
+                }
                 panel.refresh(cx);
                 cx.notify();
             });
@@ -963,7 +992,7 @@ impl ImagesPanel {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(assets::IMPORT_IMAGES.into()),
+            prompt: Some(assets::IMPORT_TAKEOVERS.into()),
         });
         cx.spawn(async move |this, cx| {
             let paths = match picked.await {
@@ -1011,40 +1040,72 @@ impl ImagesPanel {
         self.run_takeover_import(paths, cx);
     }
 
-    /// Imports `paths` one by one; `takeover_importing` is already on.
+    /// Imports `paths` one by one; `takeover_importing` is already on. A
+    /// file that fails doesn't stop the rest (`runTakeoverBatch`); the batch
+    /// raises one toast, the first failure's.
     fn run_takeover_import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let studio = self.studio.clone();
         let runtime = self.runtime.clone();
         let backend = self.backend.clone();
+        let picked = paths.len();
         cx.spawn(async move |this, cx| {
             let job = runtime.spawn(async move {
-                let bootstrap = backend
-                    .borrow()
-                    .bootstrap()
-                    .cloned()
-                    .ok_or_else(|| "Videorc is reconnecting.".to_string())?;
+                let mut failures = Vec::new();
                 for path in paths {
-                    let (_, issued) = issue_capability(
-                        &bootstrap,
-                        &path,
-                        ResourceKind::InputFile,
-                        IssueOptions::default(),
-                    )
-                    .await?;
-                    let _ = studio
-                        .backend()
-                        .sources_request(
-                            "screens.importImage",
-                            json!({ "sourceCapability": issued.capability_id }),
+                    let one = async {
+                        let bootstrap = backend
+                            .borrow()
+                            .bootstrap()
+                            .cloned()
+                            .ok_or(ImportFailure::Offline)?;
+                        let (_, issued) = issue_capability(
+                            &bootstrap,
+                            &path,
+                            ResourceKind::InputFile,
+                            IssueOptions::default(),
                         )
                         .await
-                        .map_err(|error| error.message)?;
+                        .map_err(ImportFailure::Handover)?;
+                        studio
+                            .backend()
+                            .sources_request(
+                                // Plan 268: a video becomes a video takeover.
+                                videorc_app_core::assets::takeover_import_method(&path),
+                                json!({ "sourceCapability": issued.capability_id }),
+                            )
+                            .await
+                            .map_err(ImportFailure::Rpc)?;
+                        Ok::<(), ImportFailure>(())
+                    };
+                    if let Err(failure) = one.await {
+                        let stop = failure.stops_batch(no_refusal);
+                        failures.push(failure);
+                        if stop {
+                            break;
+                        }
+                    }
                 }
-                Ok::<(), String>(())
+                failures
             });
-            let _ = job.await;
+            let failures = job.await.unwrap_or_else(|_| {
+                vec![ImportFailure::Handover("the import task stopped".into())]
+            });
             let _ = this.update(cx, |panel, cx| {
                 panel.takeover_importing = false;
+                log_handover_failures(&failures, "takeover import");
+                // Plan 268: a video refusal (too long, too big, a format
+                // that can't play) is said as written.
+                if let Some(notice) = import_failure_notice(
+                    &failures,
+                    videorc_app_core::assets::takeover_refusal,
+                    UserErrorContext {
+                        action: "import",
+                        object: videorc_app_core::assets::takeover_import_object(picked),
+                    },
+                    TAKEOVER_IMPORT_TOAST_ID,
+                ) {
+                    panel.studio.post_press_answers(vec![notice]);
+                }
                 panel.refresh(cx);
                 cx.notify();
             });
@@ -1394,9 +1455,12 @@ impl ImagesPanel {
             == Some(live_id);
         let pending = self.background_pending.as_deref() == Some(&format!("live-{live_id}"));
         let entity = cx.entity();
+        let pictured = picture.is_some();
         // Adjust style in the name strip (P1286), while live or not. A tile
         // that isn't on the scene shows it on hover and focus, and keeps it
-        // while its popover is open (`REVEAL_ON_HOVER`).
+        // while its popover is open (`REVEAL_ON_HOVER`). Over the band it
+        // sits on the theme's chip, as the picture tiles' actions do; the
+        // chip shows and hides with it.
         let style = self.live_style.get(live_id).map(|sliders| {
             let open = self.live_style_open == Some(live_id);
             let focus = window
@@ -1432,7 +1496,8 @@ impl ImagesPanel {
             });
             div()
                 .flex_none()
-                .ml_auto()
+                .rounded(px(radius::CHIP))
+                .when(pictured, |host| host.bg(strip_control_chip(t)))
                 .track_focus(&focus)
                 .when(hidden, |host| {
                     host.opacity(0.0)
@@ -1535,14 +1600,15 @@ impl ImagesPanel {
                     .borrow()
                     .bootstrap()
                     .cloned()
-                    .ok_or_else(|| "Videorc is reconnecting.".to_string())?;
+                    .ok_or(ImportFailure::Offline)?;
                 let (_, issued) = issue_capability(
                     &bootstrap,
                     &path,
                     ResourceKind::InputFile,
                     IssueOptions::default(),
                 )
-                .await?;
+                .await
+                .map_err(ImportFailure::Handover)?;
                 let value = studio_import
                     .backend()
                     .sources_request(
@@ -1550,9 +1616,9 @@ impl ImagesPanel {
                         json!({ "sourceCapability": issued.capability_id }),
                     )
                     .await
-                    .map_err(|error| error.message)?;
-                let imported: BackgroundImportAnswer =
-                    serde_json::from_value(value).map_err(|error| error.to_string())?;
+                    .map_err(ImportFailure::Rpc)?;
+                let imported: BackgroundImportAnswer = serde_json::from_value(value)
+                    .map_err(|error| ImportFailure::Handover(format!("answer: {error}")))?;
                 let asset_url = format!(
                     "{MANAGED_BACKGROUND_ROOT}{}",
                     encode_uri_component(&imported.asset_file_name)
@@ -1566,7 +1632,7 @@ impl ImagesPanel {
                     encode_uri_component(thumb_file)
                 );
                 let now = chrono::Utc::now().to_rfc3339();
-                Ok::<BackgroundAsset, String>(create_imported_asset(
+                Ok::<BackgroundAsset, ImportFailure>(create_imported_asset(
                     imported.id,
                     name,
                     asset_url,
@@ -1574,34 +1640,55 @@ impl ImagesPanel {
                     now,
                 ))
             });
-            let result = job.await;
+            let result = job
+                .await
+                .unwrap_or_else(|_| Err(ImportFailure::Handover("the import task stopped".into())));
             let _ = this.update_in(cx, |panel, window, cx| {
                 panel.background_importing = false;
-                if let Ok(Ok(asset)) = result {
-                    match target {
-                        BackgroundImportTarget::Replace {
-                            preselected_slot_id,
-                        } => {
-                            panel.pending_replace = Some(PendingBackgroundReplace {
-                                asset,
-                                chosen_slot_id: preselected_slot_id,
-                            });
-                            panel.replace_dialog.open(window, cx);
+                // `toastUserError(error, {import, the image}, {id:
+                // 'background-import'})`: a failed import says so.
+                let asset = match result {
+                    Ok(asset) => asset,
+                    Err(failure) => {
+                        let failures = [failure];
+                        log_handover_failures(&failures, "background import");
+                        if let Some(notice) = import_failure_notice(
+                            &failures,
+                            no_refusal,
+                            UserErrorContext {
+                                action: "import",
+                                object: "the image",
+                            },
+                            BACKGROUND_IMPORT_TOAST_ID,
+                        ) {
+                            panel.studio.post_press_answers(vec![notice]);
                         }
-                        BackgroundImportTarget::Slot { slot_id } => {
-                            let studio = panel.studio.clone();
-                            let runtime = panel.runtime.clone();
-                            cx.spawn(async move |_, _| {
-                                let _ = runtime
-                                    .spawn(async move {
-                                        let _ = studio
-                                            .import_background_into_slot(&slot_id, asset)
-                                            .await;
-                                    })
-                                    .await;
-                            })
-                            .detach();
-                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+                match target {
+                    BackgroundImportTarget::Replace {
+                        preselected_slot_id,
+                    } => {
+                        panel.pending_replace = Some(PendingBackgroundReplace {
+                            asset,
+                            chosen_slot_id: preselected_slot_id,
+                        });
+                        panel.replace_dialog.open(window, cx);
+                    }
+                    BackgroundImportTarget::Slot { slot_id } => {
+                        let studio = panel.studio.clone();
+                        let runtime = panel.runtime.clone();
+                        cx.spawn(async move |_, _| {
+                            let _ = runtime
+                                .spawn(async move {
+                                    let _ =
+                                        studio.import_background_into_slot(&slot_id, asset).await;
+                                })
+                                .await;
+                        })
+                        .detach();
                     }
                 }
                 cx.notify();
@@ -1645,8 +1732,10 @@ fn ghost_btn(
 
 /// A Gallery picture tile (`PresetTile`, `LiveBackgroundTile`): a 16:9
 /// frame on a hairline (`rounded-row border`, `hover:border-foreground/30`)
-/// with its name strip along the bottom (`px-2 pt-5 pb-1`, the name at
-/// text-xs medium) and, for a live background, its outline Live tag.
+/// with the Images page's name strip along the bottom
+/// ([`picture_name_strip`], the same band the picture tiles below carry)
+/// and, for a live background, its outline Live tag drawn in the band's
+/// dark column so it reads over the brightest frame.
 fn picture_tile(
     id: SharedString,
     name: SharedString,
@@ -1655,15 +1744,7 @@ fn picture_tile(
     trailing: Option<AnyElement>,
     t: &Theme,
 ) -> MediaCard {
-    // Over a picture the strip fades up from the background
-    // (`bg-gradient-to-t from-background/95 to-transparent`), so the name
-    // reads on any picture.
     let pictured = picture.is_some();
-    let fade = linear_gradient(
-        0.,
-        linear_color_stop(hsla(with_alpha(t.background, 0.95)), 0.),
-        linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
-    );
     MediaCard::new(id)
         .relative()
         .w_full()
@@ -1686,37 +1767,31 @@ fn picture_tile(
                 .object_fit(ObjectFit::Cover)
         }))
         .child(
-            div()
+            picture_name_strip(name, pictured, NAME_FEATHER_PX, t)
                 .relative()
                 .w_full()
                 .min_w(px(0.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
+                .gap(px(4.))
                 .px(px(8.))
-                .pt(px(20.))
-                .pb(px(4.))
-                .when(pictured, |strip| strip.bg(fade))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(hsla(t.foreground))
-                        .child(name),
-                )
-                .when(live, |strip| {
-                    strip.child(
-                        div()
-                            .flex_none()
-                            .child(Badge::new(assets::LIVE_BADGE).variant(BadgeVariant::Outline)),
-                    )
-                })
-                // The tile's one control, at the strip's end (`ml-auto`).
-                .children(trailing),
+                // The tile's one control goes before the Live tag. Hidden,
+                // it is only transparent and keeps its width, so after the
+                // tag it pushed the tag in from the band's end. Here the tag
+                // sits flush at the strip's 8 px inset, and the control
+                // shows to its left without moving it.
+                .children(trailing)
+                .when(live, |strip| strip.child(live_tag(pictured))),
         )
+}
+
+/// A live background's outline Live tag: in the band over a picture it
+/// draws in the band's dark column, like the picture tiles' status badges,
+/// so it never sits light-on-bright over a frame.
+fn live_tag(pictured: bool) -> gpui::Div {
+    div().flex_none().child(
+        Badge::new(assets::LIVE_BADGE)
+            .variant(BadgeVariant::Outline)
+            .when(pictured, |badge| badge.appearance(picture_chrome())),
+    )
 }
 
 fn style_from_scene_background(raw: &Value) -> BackgroundStyle {
@@ -2090,17 +2165,25 @@ impl Render for ImagesPanel {
                 }
             })
         };
+        // Only the imports this app offers: "Import HTML…" stays hidden
+        // until HTML banners draw (`OFFERED_BANNER_IMPORTS`).
+        let banner_import_id = |kind: BannerImportKind, empty: bool| match (kind, empty) {
+            (BannerImportKind::Image, false) => "banner-import-image",
+            (BannerImportKind::Html, false) => "banner-import-html",
+            (BannerImportKind::Image, true) => "banner-import-empty",
+            (BannerImportKind::Html, true) => "banner-import-html-empty",
+        };
         let banner_actions = div()
             .flex()
             .flex_wrap()
             .items_center()
             .justify_end()
             .gap(px(8.))
-            .child(banner_import(
-                "banner-import-image",
-                BannerImportKind::Image,
-            ))
-            .child(banner_import("banner-import-html", BannerImportKind::Html));
+            .children(
+                assets::OFFERED_BANNER_IMPORTS
+                    .iter()
+                    .map(|&kind| banner_import(banner_import_id(kind, false), kind)),
+            );
 
         let mut banners_section = PanelSection::new("images-banners")
             .icon(icon(IconName::ImageSquare, 16., hsla(t.muted_foreground)))
@@ -2410,7 +2493,7 @@ impl Render for ImagesPanel {
                     );
                 }
                 LoadState::Ready => {
-                    // Both imports, as in the section's header.
+                    // The section header's imports.
                     banners_section = banners_section.child(
                         div()
                             .id("images-banners-empty")
@@ -2424,13 +2507,10 @@ impl Render for ImagesPanel {
                                         .items_center()
                                         .justify_center()
                                         .gap(px(8.))
-                                        .child(banner_import(
-                                            "banner-import-empty",
-                                            BannerImportKind::Image,
-                                        ))
-                                        .child(banner_import(
-                                            "banner-import-html-empty",
-                                            BannerImportKind::Html,
+                                        .children(assets::OFFERED_BANNER_IMPORTS.iter().map(
+                                            |&kind| {
+                                                banner_import(banner_import_id(kind, true), kind)
+                                            },
                                         )),
                                 ),
                             ),
@@ -2471,77 +2551,117 @@ impl Render for ImagesPanel {
                 let first = index == 0;
                 let last = index + 1 == self.takeovers.len();
                 let edit_locked = offline || session_lock;
+                // Plan 268: a video wears the play icon, its length and a
+                // Loop toggle.
+                let video_loop = screen.video.as_ref().map(|video| video.loop_playback);
+                let mut row = ListRow::new(format!("takeover-{}", screen.id), screen.name.clone())
+                    .context(videorc_app_core::assets::takeover_row_context(screen));
+                if video_loop.is_some() {
+                    row = row.icon(icon(IconName::Play, 16., hsla(t.muted_foreground)));
+                }
                 list = list.item(
-                    ListRow::new(format!("takeover-{}", screen.id), screen.name.clone())
-                        .context(format!("{}", screen.sort_order))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(ghost_btn(
-                                    format!("takeover-rename-{id}"),
-                                    assets::RENAME_ELLIPSIS,
-                                    edit_locked,
-                                    {
-                                        let entity = entity.clone();
-                                        let screen = screen.clone();
-                                        move |_, window, cx| {
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when_some(video_loop, |actions, looping| {
+                                let entity = entity.clone();
+                                let id = id.clone();
+                                actions.child(
+                                    Button::new(SharedString::from(format!("takeover-loop-{id}")))
+                                        .label(assets::LOOP)
+                                        .size(ButtonSize::Xs)
+                                        .variant(ButtonVariant::Outline)
+                                        .when(looping, |button| button.icon(IconName::Check))
+                                        .accessibility_description(if looping {
+                                            assets::LOOP_ON
+                                        } else {
+                                            assets::LOOP_OFF
+                                        })
+                                        .tooltip(if looping {
+                                            assets::LOOP_ON
+                                        } else {
+                                            assets::LOOP_OFF
+                                        })
+                                        .disabled(offline)
+                                        .on_click(move |_, _, cx| {
                                             entity.update(cx, |panel, cx| {
-                                                panel.open_rename_takeover(&screen, window, cx)
-                                            })
-                                        }
-                                    },
-                                ))
-                                .child(ghost_btn(
-                                    format!("takeover-earlier-{id}"),
-                                    assets::MOVE_EARLIER,
-                                    edit_locked || first,
-                                    {
-                                        let entity = entity.clone();
-                                        let id = id.clone();
-                                        move |_, _, cx| {
-                                            entity.update(cx, |panel, cx| {
-                                                panel.move_takeover(id.clone(), true, cx)
-                                            })
-                                        }
-                                    },
-                                ))
-                                .child(ghost_btn(
-                                    format!("takeover-later-{id}"),
-                                    assets::MOVE_LATER,
-                                    edit_locked || last,
-                                    {
-                                        let entity = entity.clone();
-                                        let id = id.clone();
-                                        move |_, _, cx| {
-                                            entity.update(cx, |panel, cx| {
-                                                panel.move_takeover(id.clone(), false, cx)
-                                            })
-                                        }
-                                    },
-                                ))
-                                .child(ghost_btn(
-                                    format!("takeover-delete-{id}"),
-                                    assets::DELETE_TAKEOVER,
-                                    edit_locked,
-                                    {
-                                        let entity = entity.clone();
-                                        let id = id.clone();
-                                        let name = name.clone();
-                                        move |_, window, cx| {
-                                            entity.update(cx, |panel, cx| {
-                                                panel.ask_delete_takeover(
-                                                    id.clone(),
-                                                    name.clone(),
-                                                    window,
+                                                panel.screens_request(
+                                                    "screens.setVideoOptions",
+                                                    json!({
+                                                        "screenId": id.clone(),
+                                                        "loopPlayback": !looping,
+                                                    }),
                                                     cx,
                                                 )
                                             })
-                                        }
-                                    },
-                                )),
-                        ),
+                                        }),
+                                )
+                            })
+                            .child(ghost_btn(
+                                format!("takeover-rename-{id}"),
+                                assets::RENAME_ELLIPSIS,
+                                edit_locked,
+                                {
+                                    let entity = entity.clone();
+                                    let screen = screen.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |panel, cx| {
+                                            panel.open_rename_takeover(&screen, window, cx)
+                                        })
+                                    }
+                                },
+                            ))
+                            .child(ghost_btn(
+                                format!("takeover-earlier-{id}"),
+                                assets::MOVE_EARLIER,
+                                edit_locked || first,
+                                {
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    move |_, _, cx| {
+                                        entity.update(cx, |panel, cx| {
+                                            panel.move_takeover(id.clone(), true, cx)
+                                        })
+                                    }
+                                },
+                            ))
+                            .child(ghost_btn(
+                                format!("takeover-later-{id}"),
+                                assets::MOVE_LATER,
+                                edit_locked || last,
+                                {
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    move |_, _, cx| {
+                                        entity.update(cx, |panel, cx| {
+                                            panel.move_takeover(id.clone(), false, cx)
+                                        })
+                                    }
+                                },
+                            ))
+                            .child(ghost_btn(
+                                format!("takeover-delete-{id}"),
+                                assets::DELETE_TAKEOVER,
+                                edit_locked,
+                                {
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    let name = name.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |panel, cx| {
+                                            panel.ask_delete_takeover(
+                                                id.clone(),
+                                                name.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    }
+                                },
+                            )),
+                    ),
                 );
             }
             takeovers_section = takeovers_section.child(list);

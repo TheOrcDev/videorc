@@ -501,7 +501,8 @@ impl ScenePage {
         let mut section = PanelSection::new("scene-banners")
             .title(copy::BANNERS_TITLE)
             .icon(icon(IconName::ImageSquare, 16., hsla(t.muted_foreground)))
-            .description_text(copy::BANNERS_DESCRIPTION);
+            .description_text(copy::BANNERS_DESCRIPTION)
+            .last(true);
         if view.offline && view.offline_alert {
             section = section.child(
                 Alert::new("scene-banners-offline")
@@ -579,7 +580,7 @@ impl ScenePage {
             .iter()
             .find(|banner| banner.id == id)
             .and_then(|banner| {
-                super::stage::banner_file(&self.user_data_dir, &banner.thumbnail_file)
+                super::stage::banner_file(&self.folders.banners(), &banner.thumbnail_file)
             });
         // `CHECKERBOARD` at the row's `bg-size-[8px_8px]`: 4 px squares of
         // the foreground at 9 %, so a banner's transparency shows the same

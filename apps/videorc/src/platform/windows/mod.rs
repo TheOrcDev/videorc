@@ -43,6 +43,35 @@ pub fn set_app_user_model_id(app_id: &str) {
     }
 }
 
+/// The variable gpui-pre-windows reads as it creates each window
+/// (`platform.rs`): `1` or `true` draws the window through a plain HWND
+/// flip swap chain instead of a DirectComposition visual.
+const GPUI_DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
+
+/// The value to give `GPUI_DISABLE_DIRECT_COMPOSITION`, or `None` when the
+/// user set a value (so `0` keeps DirectComposition on).
+fn direct_composition_override(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    current.is_none_or(|value| value.is_empty()).then_some("1")
+}
+
+/// Issue #3113: GPUI draws every window into a premultiplied-alpha
+/// DirectComposition swap chain, so DWM blends each one as a see-through
+/// layer. Videorc's windows are opaque (the root paints `glass_solid`), so a
+/// plain HWND swap chain shows the same pixels for less DWM work: in 1080p30
+/// takes with the Studio open on a GTX 1650 SUPER, DWM's share of the 3D
+/// engine fell from 6.8% to 4.6% on average (Mica or opaque backdrop
+/// alike). On the Iris Xe tester's laptop DWM held 47% of a full 3D engine,
+/// and Quick Sync waited behind it. Runs at the top of `main`, before any
+/// thread.
+pub fn prefer_hwnd_swap_chains() {
+    let current = std::env::var_os(GPUI_DISABLE_DIRECT_COMPOSITION);
+    if let Some(value) = direct_composition_override(current.as_deref()) {
+        // SAFETY: called at the top of `main`, before any other thread
+        // exists, so nothing reads the environment concurrently.
+        unsafe { std::env::set_var(GPUI_DISABLE_DIRECT_COMPOSITION, value) };
+    }
+}
+
 /// Makes sure the toast identity's key (`HKCU\Software\Classes\AppUserModelId
 /// \<app_id>`) is whole before any toast: `DisplayName`, and in a package the
 /// `IconUri` of its Videorc icon. The installer writes it; this repairs an
@@ -825,6 +854,17 @@ fn set_native_frame(window: &Window, frame: ScreenFrame) -> OsResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_draw_without_direct_composition_unless_the_user_says_otherwise() {
+        use std::ffi::OsStr;
+        assert_eq!(direct_composition_override(None), Some("1"));
+        assert_eq!(direct_composition_override(Some(OsStr::new(""))), Some("1"));
+        // A value the user set stays: `0` keeps DirectComposition on.
+        assert_eq!(direct_composition_override(Some(OsStr::new("0"))), None);
+        assert_eq!(direct_composition_override(Some(OsStr::new("1"))), None);
+        assert_eq!(direct_composition_override(Some(OsStr::new("true"))), None);
+    }
 
     #[test]
     fn device_access_reads_as_electron_words() {

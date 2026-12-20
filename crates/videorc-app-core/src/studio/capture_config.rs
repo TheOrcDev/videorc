@@ -1052,6 +1052,50 @@ fn is_uuid(text: &str) -> bool {
         )
 }
 
+/// What each URL mode had when it was left (`targets::URL_MODE_MEMORY`),
+/// checked: the two modes only, and in each only the server URL, the key
+/// slot's reference, hint and presence, and the status. None when empty.
+fn url_mode_memory(saved: Option<&Value>) -> Option<Value> {
+    let Some(Value::Object(saved)) = saved else {
+        return None;
+    };
+    let mut memory = Map::new();
+    for mode in ["server-and-key", "full-url"] {
+        let Some(Value::Object(kept)) = saved.get(mode) else {
+            continue;
+        };
+        let mut clean = Map::new();
+        for key in ["serverUrl", "streamKeySecretRef", "streamKeyHint"] {
+            if let Some(value) = kept
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+            {
+                clean.insert(key.into(), json!(value));
+            }
+        }
+        if let Some(present) = kept.get("streamKeyPresent").and_then(Value::as_bool) {
+            clean.insert("streamKeyPresent".into(), json!(present));
+        }
+        if let Some(state) = kept
+            .get("status")
+            .and_then(|status| status.get("state"))
+            .and_then(Value::as_str)
+        {
+            let mut status = Map::new();
+            status.insert("state".into(), json!(state));
+            if let Some(message) = kept["status"].get("message").and_then(Value::as_str) {
+                status.insert("message".into(), json!(message));
+            }
+            clean.insert("status".into(), Value::Object(status));
+        }
+        if !clean.is_empty() {
+            memory.insert(mode.into(), Value::Object(clean));
+        }
+    }
+    (!memory.is_empty()).then_some(Value::Object(memory))
+}
+
 /// `normalizeStreamTarget(base, saved)`: the card's identity and status from
 /// `base`, each stored field checked; credentials of a sign-in the platform
 /// does not offer are dropped.
@@ -1151,6 +1195,14 @@ fn normalize_stream_target(base: &Map<String, Value>, saved: &Value) -> Map<Stri
             None
         }
     };
+    put(
+        crate::livestream::targets::URL_MODE_MEMORY,
+        if oauth_unavailable {
+            None
+        } else {
+            url_mode_memory(field(crate::livestream::targets::URL_MODE_MEMORY))
+        },
+    );
     put("accountId", when_oauth("accountId"));
     put("accountLabel", when_oauth("accountLabel"));
     put("scheduledEventId", scheduled_event_id.map(|id| json!(id)));
