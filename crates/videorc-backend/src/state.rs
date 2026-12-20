@@ -158,7 +158,7 @@ pub(crate) struct WindowsD3d11MediaCoordinator {
     state: WindowsD3d11MediaCoordinatorState,
     active_adapter_luid: Option<DxgiAdapterLuid>,
     /// The texture pool the running thread was built with. A held thread
-    /// (#1330) serves only an acquire that asks for the same pool.
+    /// (#1330) serves only an acquire that accepts that pool.
     #[cfg(target_os = "windows")]
     active_pool_config: Option<WindowsD3d11TexturePoolConfig>,
     #[cfg(target_os = "windows")]
@@ -239,33 +239,38 @@ impl WindowsD3d11MediaCoordinator {
     }
 
     /// A thread that only a hold keeps (#1330) is reused when it can serve
-    /// this acquire unchanged. Otherwise it retires here and the acquire
-    /// starts a fresh one, as it would have without the hold.
+    /// this acquire unchanged: its pool is one of `pools`. Otherwise it
+    /// retires here and the acquire starts a fresh one, as it would have
+    /// without the hold.
     #[cfg(target_os = "windows")]
     fn retire_held_thread_unless_reusable(
         &mut self,
         selection: WindowsDxgiOutputSelection,
-        pool_config: WindowsD3d11TexturePoolConfig,
+        pools: &[WindowsD3d11TexturePoolConfig],
     ) -> Result<(), WindowsD3d11Error> {
         if !self.state.only_held() {
             return Ok(());
         }
         let reason = if self.active_adapter_luid != Some(selection.adapter_luid) {
             "another adapter"
-        } else if self.active_pool_config != Some(pool_config) {
+        } else if !self
+            .active_pool_config
+            .is_some_and(|active| pools.contains(&active))
+        {
             "another texture pool"
-        } else if self
+        } else if let Some(client) = self
             .client
             .as_ref()
-            .is_none_or(WindowsD3d11MediaClient::owns_encoders)
+            .filter(|client| !client.owns_encoders())
         {
-            "an encoder the last session left on it"
-        } else {
             tracing::info!(
                 generation = self.state.generation(),
                 "Reusing the held D3D11 media thread for the next session"
             );
+            client.begin_next_session();
             return Ok(());
+        } else {
+            "an encoder the last session left on it"
         };
         tracing::info!(
             generation = self.state.generation(),
@@ -305,6 +310,7 @@ impl Drop for WindowsD3d11MediaCoordinator {
 pub(crate) struct WindowsD3d11MediaRoleHandle {
     lease: Option<WindowsD3d11RoleLease>,
     client: WindowsD3d11MediaClient,
+    pool_config: WindowsD3d11TexturePoolConfig,
     coordinator: std::sync::Weak<StdMutex<WindowsD3d11MediaCoordinator>>,
 }
 
@@ -312,6 +318,12 @@ pub(crate) struct WindowsD3d11MediaRoleHandle {
 impl WindowsD3d11MediaRoleHandle {
     pub(crate) fn client(&self) -> WindowsD3d11MediaClient {
         self.client.clone()
+    }
+
+    /// The texture pool the media thread runs with (#3113): the first of
+    /// the acquire's pools the device could create, or a held thread's.
+    pub(crate) fn pool_config(&self) -> WindowsD3d11TexturePoolConfig {
+        self.pool_config
     }
 
     pub(crate) fn role(&self) -> WindowsD3d11MediaRole {
@@ -337,23 +349,32 @@ impl Drop for WindowsD3d11MediaRoleHandle {
     }
 }
 
+/// Acquires `role` on the media thread, starting one with the first of
+/// `pools` (in order of preference) the device can create when none runs.
 #[cfg(target_os = "windows")]
 pub(crate) fn acquire_windows_d3d11_media(
     coordinator: &WindowsD3d11MediaCoordinatorSlot,
     screen_id: &str,
     role: WindowsD3d11MediaRole,
-    pool_config: WindowsD3d11TexturePoolConfig,
+    pools: &[WindowsD3d11TexturePoolConfig],
 ) -> Result<WindowsD3d11MediaRoleHandle, WindowsD3d11Error> {
     let selection = WindowsDxgiOutputSelection::parse(screen_id)?;
     let mut owner = coordinator
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    owner.retire_held_thread_unless_reusable(selection, pool_config)?;
+    owner.retire_held_thread_unless_reusable(selection, pools)?;
     let (lease, action) = owner.state.acquire(selection.adapter_luid, role)?;
     match action {
         crate::windows_d3d11_device::WindowsD3d11CoordinatorAcquireAction::StartMediaThread => {
             let started = Instant::now();
-            let spawned = WindowsD3d11MediaThread::spawn(selection, lease.generation, pool_config);
+            // #3113: every pool is tried under this one lease, so a refused
+            // deeper pool never retires the generation recovery expects.
+            let spawned = crate::windows_d3d11_device::start_with_first_creatable_pool(
+                pools,
+                |pool_config| {
+                    WindowsD3d11MediaThread::spawn(selection, lease.generation, pool_config)
+                },
+            );
             tracing::info!(
                 generation = lease.generation,
                 elapsed_ms = started.elapsed().as_millis() as u64,
@@ -361,7 +382,7 @@ pub(crate) fn acquire_windows_d3d11_media(
                 "D3D11 media thread started"
             );
             match spawned {
-                Ok(media_thread) => {
+                Ok((media_thread, pool_config)) => {
                     owner.client = Some(media_thread.client());
                     owner.media_thread = Some(media_thread);
                     owner.active_adapter_luid = Some(selection.adapter_luid);
@@ -388,16 +409,17 @@ pub(crate) fn acquire_windows_d3d11_media(
             }
         }
     }
-    let client = owner.client.clone().ok_or_else(|| {
-        WindowsD3d11Error::new(
+    let (Some(client), Some(pool_config)) = (owner.client.clone(), owner.active_pool_config) else {
+        return Err(WindowsD3d11Error::new(
             crate::windows_d3d11_device::WindowsD3d11ErrorCode::CommandChannelClosed,
             "D3D11 coordinator did not publish its media client",
-        )
-    })?;
+        ));
+    };
     drop(owner);
     Ok(WindowsD3d11MediaRoleHandle {
         lease: Some(lease),
         client,
+        pool_config,
         coordinator: Arc::downgrade(coordinator),
     })
 }

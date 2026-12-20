@@ -1470,6 +1470,14 @@ mod runtime {
                 .map(|queries| queries.timers.summary())
         }
 
+        /// A held media thread's next session (#1330) reports its own compose
+        /// passes, not the last session's (#3113).
+        pub(crate) fn reset_gpu_timings(&mut self) {
+            if let Some(queries) = self.gpu_queries.as_mut() {
+                queries.timers = WindowsD3d11ComposeGpuTimers::default();
+            }
+        }
+
         /// Maintains a clean Desktop Duplication surface and composites the
         /// separate pointer entirely on the generation-owned GPU. Pointer-only
         /// acquisitions redraw from the clean cache, so an old cursor can

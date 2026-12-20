@@ -85,6 +85,8 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'recording::windows_d3d11_media_stage_timing_tests::media_stage_timings_convert_to_milliseconds_stage_by_stage',
     'tests::windows_d3d11_main_owned_preview_bounds_are_admin_only',
     'windows_d3d11_device::tests::a_hold_keeps_the_media_thread_across_a_session_hand_over',
+    'windows_d3d11_device::tests::a_refused_texture_pool_retries_at_the_same_generation',
+    'windows_d3d11_device::tests::a_reused_thread_reports_only_the_next_takes_encoder_numbers',
     'windows_d3d11_device::tests::cancelled_capture_and_pointer_failure_wait_for_gpu_completion_before_reuse',
     'windows_d3d11_device::tests::canonical_dxgi_screen_id_round_trips_adapter_and_output',
     'windows_d3d11_device::tests::cloned_export_ticket_releases_role_exactly_once_on_last_drop',

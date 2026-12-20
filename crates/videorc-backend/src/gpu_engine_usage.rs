@@ -204,6 +204,12 @@ struct GpuEngineAccumulator {
     span: Duration,
     totals: BTreeMap<GpuEngineKey, GpuEngineTotals>,
     latest: BTreeMap<GpuEngineKey, GpuEngineRoleValues>,
+    /// The backend's use of every engine on each adapter, summed over the
+    /// session and in the latest read. It picks the adapter to report: a
+    /// type's busiest engine can be another process's while the backend
+    /// works a different engine of the same type.
+    backend_totals: BTreeMap<String, f64>,
+    latest_backend: BTreeMap<String, f64>,
     latest_cost: Duration,
     costs_micros: Vec<u64>,
     cost_max_micros: u64,
@@ -238,7 +244,16 @@ impl GpuEngineAccumulator {
             values[GpuEngineRole::All.index()] += utilization;
         }
         self.latest.clear();
+        self.latest_backend.clear();
         for ((adapter, engine_type), per_engine) in engines {
+            let backend_use: f64 = per_engine
+                .values()
+                .map(|values| values[GpuEngineRole::Backend.index()].min(100.0))
+                .sum();
+            if backend_use > 0.0 {
+                *self.latest_backend.entry(adapter.to_string()).or_default() += backend_use;
+                *self.backend_totals.entry(adapter.to_string()).or_default() += backend_use;
+            }
             // One physical engine's whole role vector, so the roles in a
             // sample always describe who used the same engine.
             let busiest = per_engine
@@ -329,9 +344,10 @@ impl GpuEngineAccumulator {
         if let Some(failure) = &self.last_failure {
             let _ = write!(message, " lastFailure=\"{failure}\"");
         }
-        let Some(report) =
-            busiest_adapter(self.totals.iter().map(|(key, totals)| (key, &totals.sum)))
-        else {
+        let Some(report) = busiest_adapter(
+            &self.backend_totals,
+            self.totals.iter().map(|(key, totals)| (key, &totals.sum)),
+        ) else {
             message.push_str("; no GPU engine use recorded");
             return message;
         };
@@ -389,7 +405,7 @@ impl GpuEngineAccumulator {
             self.samples,
             self.latest_cost.as_secs_f64() * 1000.0
         );
-        let Some(report) = busiest_adapter(self.latest.iter()) else {
+        let Some(report) = busiest_adapter(&self.latest_backend, self.latest.iter()) else {
             line.push_str(" no GPU engine use");
             return line;
         };
@@ -481,15 +497,18 @@ impl GpuEngineReportAdapter<'_> {
     }
 }
 
-/// The adapter with the most backend use, then the most use by anyone.
+/// The adapter with the most backend use on any of its engines, then the
+/// most use by anyone of each type's busiest engine.
 fn busiest_adapter<'a>(
+    backend_use: &'a BTreeMap<String, f64>,
     entries: impl Iterator<Item = (&'a GpuEngineKey, &'a GpuEngineRoleValues)>,
 ) -> Option<GpuEngineReportAdapter<'a>> {
     let mut per_adapter: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
     for ((adapter, _), values) in entries {
-        let use_of = per_adapter.entry(adapter.as_str()).or_default();
-        use_of.0 += values[GpuEngineRole::Backend.index()];
-        use_of.1 += values[GpuEngineRole::All.index()];
+        per_adapter.entry(adapter.as_str()).or_default().1 += values[GpuEngineRole::All.index()];
+    }
+    for (adapter, backend) in backend_use {
+        per_adapter.entry(adapter.as_str()).or_default().0 += backend;
     }
     per_adapter
         .into_iter()
@@ -959,16 +978,67 @@ mod tests {
             ],
             5,
         );
+        // The backend's use of engine 0 still names this adapter as its own.
         assert_eq!(
             accumulator.latest_line(),
-            "sample=1 costMs=10.0 adapterBasis=busiest; 3D all=75.0 other=75.0"
+            "sample=1 costMs=10.0 adapterBasis=backend; 3D all=75.0 other=75.0"
         );
         let summary = accumulator.summary();
+        assert!(summary.contains(" adapterBasis=backend;"), "{summary}");
         assert!(
             summary.ends_with("; 3D all=75.0/75.0 other=75.0/75.0"),
             "{summary}"
         );
         assert!(!summary.contains("backend="), "{summary}");
+    }
+
+    #[test]
+    fn the_backends_adapter_is_chosen_by_its_use_of_every_engine() {
+        // The iGPU's busiest 3D engine is another process's, while the
+        // backend works engine 0 hard; the backend barely touches the dGPU.
+        let mut accumulator = GpuEngineAccumulator::default();
+        add(
+            &mut accumulator,
+            &[
+                (name(10, IGPU, 0, "3D"), 70.0),
+                (name(40, IGPU, 1, "3D"), 75.0),
+                (name(10, DGPU, 0, "3D"), 1.0),
+            ],
+            5,
+        );
+        assert_eq!(
+            accumulator.latest_line(),
+            "sample=1 costMs=10.0 adapterBasis=backend; 3D all=75.0 other=75.0"
+        );
+        let summary = accumulator.summary();
+        assert!(summary.contains(" adapterBasis=backend;"), "{summary}");
+        assert!(
+            summary.ends_with("; 3D all=75.0/75.0 other=75.0/75.0"),
+            "{summary}"
+        );
+        assert!(!summary.contains("1.0/1.0"), "{summary}");
+
+        // The session's totals choose too: the dGPU wins only once the
+        // backend has used it more than the iGPU over the whole take.
+        add(&mut accumulator, &[(name(10, DGPU, 0, "3D"), 60.0)], 10);
+        assert!(
+            accumulator
+                .latest_line()
+                .ends_with("; 3D all=60.0 backend=60.0"),
+            "{}",
+            accumulator.latest_line()
+        );
+        let summary = accumulator.summary();
+        assert!(
+            summary.ends_with("; 3D all=37.5/75.0 other=37.5/75.0"),
+            "{summary}"
+        );
+        add(&mut accumulator, &[(name(10, DGPU, 0, "3D"), 60.0)], 15);
+        let summary = accumulator.summary();
+        assert!(
+            summary.ends_with("; 3D all=40.3/60.0 backend=40.3/60.0"),
+            "{summary}"
+        );
     }
 
     #[test]

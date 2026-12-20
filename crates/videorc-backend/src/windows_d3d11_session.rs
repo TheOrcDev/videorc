@@ -479,13 +479,12 @@ fn windows_d3d11_primary_encoder_plans(
     plans
 }
 
-/// Whether a start that failed with `code` is retried with the next,
-/// shallower plan: only when creating the pool's textures failed.
+/// Which of the plans' `pools` the media thread runs with, so the encoder
+/// keeps no more inputs in flight than that pool has surfaces for (#3113).
+/// A pool none of the plans asked for runs the preferred plan, as before.
 #[cfg(any(target_os = "windows", test))]
-fn windows_d3d11_retry_at_shallower_depth(
-    code: crate::windows_d3d11_device::WindowsD3d11ErrorCode,
-) -> bool {
-    code == crate::windows_d3d11_device::WindowsD3d11ErrorCode::TextureCreationFailed
+fn windows_d3d11_plan_index_for_pool<P: PartialEq>(pools: &[P], running: &P) -> usize {
+    pools.iter().position(|pool| pool == running).unwrap_or(0)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -2015,46 +2014,39 @@ mod runtime {
                 plan.auxiliary.is_some(),
                 plan.primary.fps,
             );
-            let mut attempt = 0;
             // #3113: a device that cannot allocate the deeper Record pool
             // starts at the depth #1042 shipped instead of leaving the path.
-            let (encoder_plan, roles) = loop {
-                let encoder_plan = encoder_plans[attempt];
-                let pool = Self::texture_pool(&plan, encoder_plan.nv12_slots)?;
-                let mut roles = Vec::with_capacity(plan.roles.len());
-                let mut failure = None;
-                for role in &plan.roles {
-                    match acquire_windows_d3d11_media(coordinator, &plan.screen_id, *role, pool) {
-                        Ok(handle) => roles.push(handle),
-                        Err(error) => {
-                            failure = Some((*role, error));
-                            break;
-                        }
-                    }
-                }
-                let Some((role, error)) = failure else {
-                    break (encoder_plan, roles);
-                };
-                drop(roles);
-                if let Some(next) = encoder_plans.get(attempt + 1)
-                    && super::windows_d3d11_retry_at_shallower_depth(error.code)
-                {
-                    tracing::warn!(
-                        "D3D11 {role:?} pool of {} NV12 surfaces could not be created ({error}); retrying with {}",
-                        encoder_plan.nv12_slots,
-                        next.nv12_slots
-                    );
-                    attempt += 1;
-                    continue;
-                }
-                return Err(format!(
-                    "could not acquire D3D11 {role:?} authority: {error}"
-                ));
-            };
-            let client = roles
+            // The media thread tries the pools in this order under one
+            // generation, which recovery's successor check depends on.
+            let pools = encoder_plans
+                .iter()
+                .map(|encoder_plan| Self::texture_pool(&plan, encoder_plan.nv12_slots))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut roles = Vec::with_capacity(plan.roles.len());
+            for role in &plan.roles {
+                roles.push(
+                    acquire_windows_d3d11_media(coordinator, &plan.screen_id, *role, &pools)
+                        .map_err(|error| {
+                            format!("could not acquire D3D11 {role:?} authority: {error}")
+                        })?,
+                );
+            }
+            let first_role = roles
                 .first()
-                .ok_or_else(|| "D3D11 session plan acquired no roles".to_string())?
-                .client();
+                .ok_or_else(|| "D3D11 session plan acquired no roles".to_string())?;
+            let plan_index =
+                super::windows_d3d11_plan_index_for_pool(&pools, &first_role.pool_config());
+            let encoder_plan = encoder_plans[plan_index];
+            if plan_index > 0 {
+                tracing::warn!(
+                    "D3D11 {:?} session runs the shallower pool: {} NV12 surfaces and {} inputs in flight, not {}",
+                    plan.primary_role,
+                    encoder_plan.nv12_slots,
+                    encoder_plan.in_flight,
+                    encoder_plans[0].nv12_slots
+                );
+            }
+            let client = first_role.client();
             let status = client.status().map_err(|error| error.to_string())?;
             let selection = WindowsDxgiOutputSelection::parse(&plan.screen_id)
                 .map_err(|error| error.to_string())?;
@@ -6374,7 +6366,9 @@ mod tests {
 
     #[test]
     fn windows_d3d11_record_start_falls_back_to_the_shipped_depth_when_the_deeper_pool_fails() {
-        use crate::windows_d3d11_device::WindowsD3d11ErrorCode;
+        use crate::windows_d3d11_device::{
+            WindowsD3d11Error, WindowsD3d11ErrorCode, start_with_first_creatable_pool,
+        };
 
         // #3113: at 4K30 the 400 ms Record queue holds 14 NV12 surfaces; a
         // device that cannot create them retries with the 8 that #1042
@@ -6425,20 +6419,30 @@ mod tests {
             1
         );
 
-        // Only a texture allocation failure retries; anything else is the
-        // same on a shallower pool.
-        assert!(windows_d3d11_retry_at_shallower_depth(
-            WindowsD3d11ErrorCode::TextureCreationFailed
-        ));
-        for code in [
-            WindowsD3d11ErrorCode::AdapterNotFound,
-            WindowsD3d11ErrorCode::DeviceCreationFailed,
-            WindowsD3d11ErrorCode::DeviceLost,
-            WindowsD3d11ErrorCode::AdapterMismatch,
-            WindowsD3d11ErrorCode::GenerationClosing,
-        ] {
-            assert!(!windows_d3d11_retry_at_shallower_depth(code), "{code:?}");
-        }
+        // The media thread starts with the first pool the device creates
+        // (only a texture allocation failure moves on), and the session
+        // runs the plan of the pool it got: never 12 inputs in flight on a
+        // pool of 8 surfaces.
+        let pools: Vec<usize> = record_30.iter().map(|plan| plan.nv12_slots).collect();
+        let (_, running) = start_with_first_creatable_pool(&pools, |slots| {
+            if slots > 8 {
+                Err(WindowsD3d11Error::new(
+                    WindowsD3d11ErrorCode::TextureCreationFailed,
+                    "E_OUTOFMEMORY",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        let index = windows_d3d11_plan_index_for_pool(&pools, &running);
+        assert_eq!(
+            (record_30[index].in_flight, record_30[index].nv12_slots),
+            (6, 8)
+        );
+        assert_eq!(windows_d3d11_plan_index_for_pool(&pools, &14), 0);
+        // A pool none of the plans asked for runs the preferred plan.
+        assert_eq!(windows_d3d11_plan_index_for_pool(&pools, &5), 0);
     }
 
     #[test]

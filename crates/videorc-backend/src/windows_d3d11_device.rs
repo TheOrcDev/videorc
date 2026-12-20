@@ -480,6 +480,41 @@ impl WindowsD3d11Error {
     }
 }
 
+/// Starts a media thread with the first of `pools`, in order of preference,
+/// whose textures the device can create, and returns which one it used
+/// (#3113). Every attempt runs under the caller's one lease: a pool the device
+/// refuses never retires that generation, so automatic recovery and ticket
+/// replacement still see the immediate successor they accept. Only a texture
+/// creation failure moves on to the next pool; any other failure would be the
+/// same on a shallower one.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn start_with_first_creatable_pool<P: Copy, T>(
+    pools: &[P],
+    mut start: impl FnMut(P) -> Result<T, WindowsD3d11Error>,
+) -> Result<(T, P), WindowsD3d11Error> {
+    let mut last_error = WindowsD3d11Error::new(
+        WindowsD3d11ErrorCode::InvalidTextureDescriptor,
+        "no D3D11 texture pool was offered",
+    );
+    for (index, &pool) in pools.iter().enumerate() {
+        match start(pool) {
+            Ok(started) => return Ok((started, pool)),
+            Err(error)
+                if error.code == WindowsD3d11ErrorCode::TextureCreationFailed
+                    && index + 1 < pools.len() =>
+            {
+                tracing::warn!(
+                    pool = index,
+                    "D3D11 texture pool could not be created ({error}); trying the next, shallower pool"
+                );
+                last_error = error;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error)
+}
+
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowsD3d11PreviewStatusAuthority {
@@ -1770,6 +1805,13 @@ pub(crate) struct WindowsD3d11MediaRuntimeCounters {
 }
 
 impl WindowsD3d11MediaRuntimeCounters {
+    /// A thread kept across a hand-over (#1330) starts the next session's
+    /// take here: the counts and stages of the encoders the last session
+    /// already shut down describe that take, not this one (#3113).
+    fn begin_next_session(&mut self) {
+        *self = Self::default();
+    }
+
     fn include_encoder_totals(
         &mut self,
         gpu_samples: u64,
@@ -3352,7 +3394,8 @@ mod runtime {
                 | WindowsD3d11MediaCommand::ConfigurePreview { .. }
                 | WindowsD3d11MediaCommand::DestroyPreview { .. }
                 | WindowsD3d11MediaCommand::OpenPreviewHandover { .. }
-                | WindowsD3d11MediaCommand::ClosePreviewHandover { .. } => Self::Setup,
+                | WindowsD3d11MediaCommand::ClosePreviewHandover { .. }
+                | WindowsD3d11MediaCommand::BeginNextSession => Self::Setup,
             }
         }
     }
@@ -3590,6 +3633,9 @@ mod runtime {
         },
         /// Closes the hand-over only if it is still the one `token` names.
         ClosePreviewHandover { token: u64 },
+        /// A held thread (#1330) starts the next session: the take's encoder
+        /// counts and stage timings start over (#3113).
+        BeginNextSession,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4049,6 +4095,15 @@ mod runtime {
         /// away, and its hand-over with it.
         pub(crate) fn close_preview_handover(&self, token: u64) {
             let _ = self.enqueue(WindowsD3d11MediaCommand::ClosePreviewHandover { token });
+            let _ = self.wake();
+        }
+
+        /// Queued ahead of the next session's own commands, which the thread
+        /// runs in order, so the take's numbers start over before its
+        /// encoders exist. A full or closed queue means the thread is going
+        /// away, and the session with it.
+        pub(crate) fn begin_next_session(&self) {
+            let _ = self.enqueue(WindowsD3d11MediaCommand::BeginNextSession);
             let _ = self.wake();
         }
 
@@ -5317,6 +5372,14 @@ mod runtime {
                     media_runtime
                         .preview_handover_active
                         .store(false, AtomicOrdering::Release);
+                }
+                false
+            }
+            WindowsD3d11MediaCommand::BeginNextSession => {
+                media_runtime.retired_encoder_counters.begin_next_session();
+                media_runtime.stage_timers = WindowsD3d11MediaStageTimers::default();
+                if let Ok(compositor) = media_runtime.compositor.as_mut() {
+                    compositor.reset_gpu_timings();
                 }
                 false
             }
@@ -6797,6 +6860,103 @@ mod tests {
                 .is_err(),
             "an unacknowledged signal keeps its internal role held"
         );
+    }
+
+    #[test]
+    fn a_refused_texture_pool_retries_at_the_same_generation() {
+        // #3113: recovery accepts only the immediate successor generation.
+        // A deeper pool the device refuses must not retire the generation
+        // that the shallower pool then starts at.
+        let adapter = DxgiAdapterLuid::from_u64(7);
+        let mut coordinator = WindowsD3d11MediaCoordinatorState::new(5).unwrap();
+        let (lease, action) = coordinator
+            .acquire(adapter, WindowsD3d11MediaRole::Record)
+            .unwrap();
+        assert_eq!(
+            action,
+            WindowsD3d11CoordinatorAcquireAction::StartMediaThread
+        );
+        let mut attempts = Vec::new();
+        let started = start_with_first_creatable_pool(&[14_usize, 8], |slots| {
+            attempts.push((slots, lease.generation));
+            if slots > 8 {
+                Err(WindowsD3d11Error::new(
+                    WindowsD3d11ErrorCode::TextureCreationFailed,
+                    "E_OUTOFMEMORY",
+                ))
+            } else {
+                Ok(lease.generation)
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, [(14, 5), (8, 5)]);
+        assert_eq!(started, (5, 8));
+        assert_eq!(coordinator.generation(), 5);
+        assert!(matches!(
+            coordinator.release(lease).unwrap(),
+            WindowsD3d11CoordinatorReleaseAction::DrainAndJoin {
+                retired_generation: 5,
+                next_generation: 6
+            }
+        ));
+
+        // Anything but a texture allocation failure would be the same on a
+        // shallower pool, so it is returned at once.
+        for code in [
+            WindowsD3d11ErrorCode::AdapterNotFound,
+            WindowsD3d11ErrorCode::DeviceCreationFailed,
+            WindowsD3d11ErrorCode::DeviceLost,
+            WindowsD3d11ErrorCode::AdapterMismatch,
+            WindowsD3d11ErrorCode::ResponseTimeout,
+        ] {
+            let mut tried = 0;
+            let error = start_with_first_creatable_pool(&[14_usize, 8], |_| {
+                tried += 1;
+                Err::<(), _>(WindowsD3d11Error::new(code, "refused"))
+            })
+            .unwrap_err();
+            assert_eq!((tried, error.code), (1, code));
+        }
+        // The last pool's refusal is the one reported.
+        let error = start_with_first_creatable_pool(&[14_usize, 8], |slots| {
+            Err::<(), _>(WindowsD3d11Error::new(
+                WindowsD3d11ErrorCode::TextureCreationFailed,
+                format!("{slots} surfaces"),
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(error.detail, "8 surfaces");
+        assert!(start_with_first_creatable_pool::<usize, ()>(&[], |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn a_reused_thread_reports_only_the_next_takes_encoder_numbers() {
+        use crate::windows_d3d11_stage_timing::WindowsD3d11MediaStageTimings;
+
+        // #3113: a Clips session shuts its encoder down on a held thread
+        // (#1330), then Record reuses the thread.
+        let mut counters = WindowsD3d11MediaRuntimeCounters::default();
+        counters.include_encoder_totals(900, 0, 4, 1, 0, 2);
+        counters
+            .retired_encoder_stages
+            .include_encoder_refusals(3, 40, 12);
+        counters.begin_next_session();
+        assert_eq!(counters, WindowsD3d11MediaRuntimeCounters::default());
+
+        // The Record encoder retires at Stop: its snapshot is its own.
+        counters.include_encoder_totals(300, 0, 1, 0, 0, 0);
+        counters
+            .retired_encoder_stages
+            .include_encoder_refusals(0, 2, 8);
+        let mut stage_timings = WindowsD3d11MediaStageTimings::default();
+        stage_timings.include_retired_encoders(&counters.retired_encoder_stages);
+        assert_eq!(counters.encoder_gpu_samples, 300);
+        assert_eq!(counters.encoder_backpressure_events, 1);
+        assert_eq!(counters.synchronization_timeouts, 0);
+        assert_eq!(counters.stale_generation_callbacks, 0);
+        assert_eq!(stage_timings.encoder_credit_refusals, 0);
+        assert_eq!(stage_timings.encoder_capacity_refusals, 2);
+        assert_eq!(stage_timings.encoder_max_in_flight, 8);
     }
 
     #[test]
