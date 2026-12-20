@@ -7009,6 +7009,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "streamTargets.x.liveCategories"
         | "streamTargets.x.capability"
         | "screens.list"
+        // Plan 268: the countdown's clock, read by the Studio on refresh.
+        | "countdown.status"
         | "banners.list"
         | "htmlOverlays.targets.get"
         | "htmlOverlays.status.get"
@@ -24746,6 +24748,11 @@ mod tests {
                 "{method} must finish or become outcome-unknown before the renderer's 45-second envelope"
             );
         }
+        assert_eq!(
+            websocket_method_execution_policy("countdown.status"),
+            Some(WebSocketMethodExecutionPolicy::Observation),
+            "countdown.status only reads the countdown's clock"
+        );
         for method in ["sessions.delete.resolve", "sessions.delete.pending"] {
             assert_eq!(
                 websocket_method_execution_policy(method),
