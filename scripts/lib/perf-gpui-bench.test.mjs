@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
+  binaryPredatesCheckoutHead,
+  cargoBinaryLayout,
   checkBudgets,
   cpuBetween,
   isCargoProfileBinary,
@@ -10,9 +12,68 @@ import {
   parseTimelineMarks,
   parseTopMem,
   processTree,
+  pythonCommand,
+  stopSpawnedChild,
   summarize,
   summarizeAll
 } from './perf-gpui-bench.mjs'
+
+test('the Library seed uses the py launcher on Windows and python3 elsewhere', () => {
+  assert.deepEqual(pythonCommand({ platform: 'win32', env: {} }), {
+    command: 'py',
+    args: ['-3']
+  })
+  assert.deepEqual(pythonCommand({ platform: 'darwin', env: {} }), {
+    command: 'python3',
+    args: []
+  })
+  // VIDEORC_SMOKE_PYTHON_PATH names the interpreter on any platform.
+  assert.deepEqual(
+    pythonCommand({ platform: 'win32', env: { VIDEORC_SMOKE_PYTHON_PATH: 'C:/py/python.exe' } }),
+    { command: 'C:/py/python.exe', args: [] }
+  )
+})
+
+test('a binary older than its checkout HEAD is flagged; a missing time is unknown', () => {
+  const head = '2026-12-20T10:00:00+00:00'
+  assert.equal(
+    binaryPredatesCheckoutHead({
+      binaryModifiedAt: '2026-12-20T09:00:00.000Z',
+      headCommittedAt: head
+    }),
+    true
+  )
+  assert.equal(
+    binaryPredatesCheckoutHead({
+      binaryModifiedAt: '2026-12-20T11:00:00.000Z',
+      headCommittedAt: head
+    }),
+    false
+  )
+  assert.equal(
+    binaryPredatesCheckoutHead({ binaryModifiedAt: '2026-12-20T09:00:00Z', headCommittedAt: null }),
+    null
+  )
+  assert.equal(
+    binaryPredatesCheckoutHead({ binaryModifiedAt: 'not a date', headCommittedAt: head }),
+    null
+  )
+})
+
+test('a pre-ready stop signals only a child that is still running', () => {
+  const calls = []
+  const signal = (...args) => calls.push(args)
+  const running = { pid: 42, exitCode: null, signalCode: null }
+  assert.equal(stopSpawnedChild(running, signal), true)
+  assert.deepEqual(calls, [[42, running, 'SIGTERM']])
+
+  const exited = { pid: 42, exitCode: 0, signalCode: null }
+  assert.equal(stopSpawnedChild(exited, signal), false)
+  const killed = { pid: 42, exitCode: null, signalCode: 'SIGKILL' }
+  assert.equal(stopSpawnedChild(killed, signal), false)
+  assert.equal(stopSpawnedChild(null, signal), false)
+  assert.equal(calls.length, 1)
+})
 
 test('ps cputime parses the macOS and the POSIX forms', () => {
   assert.equal(parseCpuTime('0:01.25'), 1.25)
@@ -124,6 +185,18 @@ test('a recording that never started leaves its metrics empty, not a crash', () 
   assert.equal(summary.idleCpuPct.median, 5.5)
 })
 
+test('a cargo binary names the checkout and profile it was built in', () => {
+  assert.deepEqual(cargoBinaryLayout('C:\\Users\\me\\vrc tester\\target\\release\\Videorc.exe'), {
+    checkout: 'C:\\Users\\me\\vrc tester',
+    profile: 'release'
+  })
+  assert.deepEqual(cargoBinaryLayout('/w/videorc/target/debug/Videorc'), {
+    checkout: '/w/videorc',
+    profile: 'debug'
+  })
+  assert.deepEqual(cargoBinaryLayout('/w/bins/base/Videorc'), { checkout: null, profile: null })
+})
+
 test('only a binary in a cargo profile folder runs as a dev build (never packaged)', () => {
   assert.equal(isCargoProfileBinary('/w/targets/s3/release/Videorc'), false)
   assert.equal(isCargoProfileBinary('/w/bins/base/Videorc'), false)
@@ -134,7 +207,10 @@ test('only a binary in a cargo profile folder runs as a dev build (never package
 })
 
 test('the page tour idle windows and the in-app switch time summarize', () => {
-  const window = (pct) => ({ cpu: { totalPct: pct, byRolePct: { app: pct / 2 } }, redrawsPerSecond: 0 })
+  const window = (pct) => ({
+    cpu: { totalPct: pct, byRolePct: { app: pct / 2 } },
+    redrawsPerSecond: 0
+  })
   const summary = summarizeAll({
     quiet: [],
     ui: [

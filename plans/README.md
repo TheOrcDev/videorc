@@ -105,6 +105,23 @@
   macOS, S2 the Studio control, S3 sharp capture, S4 both legs glide, S5
   Cut/Move with a speed, S6 Windows and Linux X11, S7 fades (later), S8 one
   build and smoke on main. D1-D11 built with the recommendations.
+- 2026-12-19: [Plan 270](270-windows-performance.md), the owner's ask:
+  Windows performance, recording and preview first, then shared wins. S1 in
+  PR #3130, S4 in PR #3120. S2 IN PROGRESS: `pnpm perf:gpui` runs on
+  Windows; first baseline 26% of a core idle with no source (30 unchanged
+  presents/s), and each preview frame spends 2.6 of its 4.3 ms rebuilding
+  the whole window, so cache the views around the Preview after Plan 272.
+  The display fixture (S2.3) and S3 are TODO. Startup, event volume and
+  Library scrolling reuse [Plan 261](261-make-the-app-100x-faster.md) S5, S4
+  and S7, remeasured on Windows. Three plans hang off it:
+  - [Plan 271](271-windows-preview-pacing.md): the 30 ms readback pace keeps
+    900 of 1,800 copies at 30 fps with ±4 ms jitter. S1 done (pinned by
+    tests); S2-S4 TODO.
+  - [Plan 272](272-static-preview.md): stop recomposing an unchanged Windows
+    preview, as Plan 261 S2 already does on macOS. READY.
+  - [Plan 273](273-playback-buffer-reuse.md): Library playback reuses the
+    frame store's buffers on Windows and Linux. Steps 1-3 done; step 4, the
+    hardware playback comparison, not run.
 - 2026-12-15: [Plan 264](264-camera-only-background-from-assets.md), the
   owner's ask: a background picture from Images behind the camera only, the
   screen recording left clean. Plan 258's camera picture already does it on

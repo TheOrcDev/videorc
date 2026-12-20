@@ -251,11 +251,21 @@ impl Decoder {
             .ok_or_else(|| "FFmpeg gave no output pipe.".to_string())?;
         Ok(Self { child, stdout })
     }
+}
 
-    /// Reads exactly `buffer.len()` bytes; false at the end of the stream.
-    fn read_exact(&mut self, buffer: &mut [u8]) -> bool {
-        self.stdout.read_exact(buffer).is_ok()
-    }
+// A complete I420 frame overwrites every byte. Release the store lock before
+// waiting on FFmpeg so the ring can keep reading the last published frame.
+fn read_video_pixels(
+    reader: &mut impl Read,
+    store: &CompositorFrameStore,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let mut bytes = store
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .checkout_overwrite_buffer(len);
+    reader.read_exact(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 impl Drop for Decoder {
@@ -554,12 +564,12 @@ impl Thread {
 
     /// The next frame from the decoder, or `None` at its end.
     fn read_frame(&mut self) -> Option<(Vec<u8>, u64)> {
-        let mut bytes = vec![0_u8; self.frame_len()];
+        let len = self.frame_len();
         let decoder = self.video.as_mut()?;
-        if !decoder.read_exact(&mut bytes) {
+        let Some(bytes) = read_video_pixels(&mut decoder.stdout, &self.store, len) else {
             self.video = None;
             return None;
-        }
+        };
         let at = self.frame_time_ms(self.decoded);
         self.decoded += 1;
         Some((bytes, at))
@@ -1284,6 +1294,42 @@ pub(crate) fn handle_playback_frame_lease_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_reuses_complete_frames_without_overwriting_a_reader() {
+        let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
+        // 4x2 I420, including both chroma planes.
+        let publish = |sequence: u64| {
+            let pixels = [sequence as u8; 12];
+            let bytes = read_video_pixels(&mut &pixels[..], &store, pixels.len()).unwrap();
+            assert_eq!(bytes, pixels);
+            store.lock().unwrap().publish_with_metadata(
+                sequence,
+                4,
+                2,
+                CompositorPixelFormat::yuv420p_cpu_buffer(),
+                Default::default(),
+                Instant::now(),
+                bytes,
+            )
+        };
+        for sequence in 1..=300 {
+            publish(sequence);
+        }
+        assert_eq!(store.lock().unwrap().stats().buffer_allocations, 2);
+        let held = publish(301);
+        for sequence in 302..=306 {
+            publish(sequence);
+        }
+        assert_eq!(held.bytes, [held.sequence as u8; 12]);
+        assert_eq!(store.lock().unwrap().stats().buffer_allocations, 3);
+        drop(held);
+        // A truncated last frame must not publish old chroma from the spare.
+        assert!(read_video_pixels(&mut &[0; 9][..], &store, 12).is_none());
+        assert!(read_video_pixels(&mut &[][..], &store, 12).is_none());
+        assert_eq!(store.lock().unwrap().latest().unwrap().sequence, 306);
+        publish(307);
+    }
 
     fn boxes(spec: &[(u32, &[u8; 4])], tail: usize) -> Vec<u8> {
         let mut bytes = Vec::new();

@@ -23,6 +23,7 @@ import {
   appSpawnSpec,
   createLineBuffer,
   devAppFailureMessage,
+  redactMarkerPayload,
   devAppSpawnOptions,
   devBackendPrebuildFailure,
   devBackendPrebuildSpec,
@@ -832,6 +833,25 @@ test('dev app launch failures include the latest child output', () => {
   assert.match(message, /vite failed to bind port 5173/)
   assert.match(message, /electron-vite exited with code 1/)
   assert.equal(devAppFailureMessage('plain failure', []), 'plain failure')
+})
+
+test('redactMarkerPayload drops handshake payloads from recent output', () => {
+  const handshake = '[smoke] backend-ready {"port":4321,"token":"tok-secret-123"}'
+  const redacted = redactMarkerPayload(handshake)
+  assert.equal(redacted, '[smoke] backend-ready {redacted}')
+  assert.equal(redacted.includes('tok-secret-123'), false)
+
+  const prefixed = '2026-12-20 [smoke] preview-motion-ready {"capability":"secret"}'
+  const prefixedRedacted = redactMarkerPayload(prefixed)
+  assert.equal(prefixedRedacted, '2026-12-20 [smoke] preview-motion-ready {redacted}')
+  assert.equal(prefixedRedacted.includes('secret'), false)
+
+  const plain = 'vite ready in 120 ms'
+  assert.equal(redactMarkerPayload(plain), plain)
+  const note = '[smoke] note some text'
+  assert.equal(redactMarkerPayload(note), note)
+  const noSpace = '[smoke] backend-ready'
+  assert.equal(redactMarkerPayload(noSpace), noSpace)
 })
 
 test('line buffering preserves a FIFO hook marker split across stdout chunks', () => {
