@@ -859,6 +859,7 @@ impl<B: StudioBackend> Studio<B> {
                         .as_ref()
                         .and_then(|output| self.session_output_video(output)),
                     srt_refusal,
+                    ..super::StartVia::default()
                 },
             )
             .await;

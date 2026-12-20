@@ -10,8 +10,11 @@
 //!   puts the item in and takes it out. Nothing shows until the settings
 //!   have been read once, so an item turned off never flashes at launch; a
 //!   reconnect keeps the last answer.
-//! - Start recording is the Studio's `start_recording`; a refusal brings the
-//!   main window forward with its start-blocked dialog, as ⌘K's does. Stop
+//! - Start recording is the Studio's `start_recording_for_dialog`; a refusal
+//!   brings the main window forward with its start-blocked dialog, as ⌘K's
+//!   does, and reads only there (no "Couldn't start" card or toast too).
+//!   Before the main window's dialogs are bound it is `start_recording`, whose
+//!   card and toast say it instead (`RefusalShown`). Stop
 //!   asks first while on air (`StopOrigin::MenuBar`), and the question
 //!   brings the main window forward so it can be answered. Quit is the exit
 //!   guard's, which asks first while on air.
@@ -34,7 +37,9 @@ use videorc_protocol::RecordingState;
 use crate::app::exit::ExitGuard;
 use crate::app::shell::until_next_clock_tick;
 use crate::screens::dialogs::DialogsHost;
-use crate::screens::studio::transport::{AppStudio, RecordOrigin, talk_show_of};
+use crate::screens::studio::transport::{
+    AppStudio, RecordOrigin, RefusalShown, start_recording_shown, talk_show_of,
+};
 
 /// The main window's dialogs, once it has them: a refused start shows its
 /// reason there.
@@ -300,9 +305,16 @@ fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
     match call {
         MenuCall::Start => {
             let studio = setup.studio.clone();
+            let bound = setup
+                .dialogs
+                .borrow()
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .is_some();
+            let shown = RefusalShown::with_dialog(bound);
             let job = setup
                 .runtime
-                .spawn(async move { studio.start_recording().await });
+                .spawn(async move { start_recording_shown(&studio, shown).await });
             let dialogs = setup.dialogs.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let Ok(outcome) = job.await else {
@@ -329,7 +341,7 @@ fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
                 let Ok(outcome) = job.await else {
                     return;
                 };
-                eprintln!("[videorc-app] Stop: {outcome:?} (from the menu bar)");
+                eprintln!("[videorc-app] {}", stop_log_line(&outcome));
                 if brings_window_forward(&outcome) {
                     // The End livestream question is the main window's.
                     cx.update(ExitGuard::show_main_window);
@@ -363,6 +375,17 @@ fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
 /// in front; one that stopped (or armed) does not.
 fn brings_window_forward(outcome: &StopOutcome) -> bool {
     matches!(outcome, StopOutcome::Confirm(_))
+}
+
+/// The log line for a menu bar Stop: a stale one (the session the menu showed
+/// had ended by the click) says it was ignored, never that it stopped.
+fn stop_log_line(outcome: &StopOutcome) -> String {
+    match outcome {
+        StopOutcome::Stale => {
+            "Stop: ignored, what the menu showed had already ended (from the menu bar)".to_string()
+        }
+        outcome => format!("Stop: {outcome:?} (from the menu bar)"),
+    }
 }
 
 /// A refused start, as ⌘K shows it: the main window, and its reason in the
@@ -519,6 +542,7 @@ mod tests {
         assert!(!brings_window_forward(&StopOutcome::Stopped(true)));
         assert!(!brings_window_forward(&StopOutcome::Stopped(false)));
         assert!(!brings_window_forward(&StopOutcome::Armed));
+        assert!(!brings_window_forward(&StopOutcome::Stale));
         assert!(brings_window_forward(&StopOutcome::Confirm(
             StopConfirmation {
                 origin: StopOrigin::MenuBar,
@@ -527,6 +551,17 @@ mod tests {
                 also_records: true,
             }
         )));
+    }
+
+    #[test]
+    fn a_stale_stop_logs_as_ignored() {
+        let line = stop_log_line(&StopOutcome::Stale);
+        assert!(line.starts_with("Stop: ignored"), "{line}");
+        assert!(!line.contains("Stopped"), "{line}");
+        assert_eq!(
+            stop_log_line(&StopOutcome::Stopped(true)),
+            "Stop: Stopped(true) (from the menu bar)"
+        );
     }
 
     #[test]

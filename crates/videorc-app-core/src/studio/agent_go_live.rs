@@ -583,6 +583,7 @@ impl<B: StudioBackend> Studio<B> {
                     owner: Some(streaming.clone()),
                     output_video: self.session_output_video(&output),
                     srt_refusal,
+                    ..super::StartVia::default()
                 },
             )
             .await;

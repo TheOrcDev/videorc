@@ -92,8 +92,9 @@ impl<B: StudioBackend> Studio<B> {
     /// the cloud recording; nothing starts on this computer. Busy while Go
     /// Live owns the transport or another start runs, as a local Record is;
     /// while its request is out, Record and Go Live wait
-    /// (`startRequestPending`).
-    pub(super) async fn start_cloud_recording(&self) -> StartOutcome {
+    /// (`startRequestPending`). `caller_shows_refusal`: a refusal is left to
+    /// the caller's dialog, with no toast of its own (the menu bar item).
+    pub(super) async fn start_cloud_recording(&self, caller_shows_refusal: bool) -> StartOutcome {
         let state = self.go_live_now();
         if state.open || state.pending || self.start_in_flight() {
             return StartOutcome::Busy;
@@ -104,7 +105,9 @@ impl<B: StudioBackend> Studio<B> {
         let _running = self.start_lock.lock().await;
         // Asked under the lock: what a start that ran meanwhile left.
         if let Some(reason) = self.room_start_blocked_reason(SessionStartIntent::RECORD) {
-            self.refuse_room_start(&reason);
+            if !caller_shows_refusal {
+                self.refuse_room_start(&reason);
+            }
             return StartOutcome::Refused { message: reason };
         }
         match self.cloud_request(RECORDING_START, Value::Null).await {
@@ -122,7 +125,9 @@ impl<B: StudioBackend> Studio<B> {
             Err(error) => {
                 // `toastUserError(error, { action: 'start', object: 'the
                 // cloud recording' }, { id: CLOUD_TOAST_ID })`.
-                self.toast_cloud_error(&error, "start", "the cloud recording");
+                if !caller_shows_refusal {
+                    self.toast_cloud_error(&error, "start", "the cloud recording");
+                }
                 StartOutcome::Refused {
                     message: error.message,
                 }

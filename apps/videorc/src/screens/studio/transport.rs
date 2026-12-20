@@ -31,7 +31,7 @@ use videorc_app_core::studio::screen_views::{
 };
 use videorc_app_core::studio::session::{END_LIVESTREAM_LABEL, StopConfirmation};
 use videorc_app_core::studio::transport::{RecordButtonState, TransportView, stop_overrun_copy};
-use videorc_app_core::{BackendClient, StopOrigin, Studio, StudioSnapshot};
+use videorc_app_core::{BackendClient, StartOutcome, StopOrigin, Studio, StudioSnapshot};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::theme::{self, TypeScale, faded_over, hsla};
@@ -612,10 +612,47 @@ impl fmt::Display for RecordOrigin {
     }
 }
 
+/// Where a refused Record from ⌘K or the menu bar says why (plan 265): once,
+/// in the main window's start-blocked dialog when the caller has it bound,
+/// else in the Studio's own "Couldn't start" card and toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalShown {
+    /// `Studio::start_recording_for_dialog`: no card or toast as well.
+    InDialog,
+    /// `Studio::start_recording`: no dialog to show it in, so the card and
+    /// toast do.
+    CardAndToast,
+}
+
+impl RefusalShown {
+    /// Pure, so both branches are pinned by a test.
+    pub fn with_dialog(bound: bool) -> Self {
+        if bound {
+            Self::InDialog
+        } else {
+            Self::CardAndToast
+        }
+    }
+}
+
+/// Record, with its refusal shown where `shown` says.
+pub async fn start_recording_shown(studio: &AppStudio, shown: RefusalShown) -> StartOutcome {
+    match shown {
+        RefusalShown::InDialog => studio.start_recording_for_dialog().await,
+        RefusalShown::CardAndToast => studio.start_recording().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use videorc_app_core::studio::transport::GoLiveButtonState;
+
+    #[test]
+    fn a_refusal_reads_in_the_dialog_only_when_one_is_bound() {
+        assert_eq!(RefusalShown::with_dialog(true), RefusalShown::InDialog);
+        assert_eq!(RefusalShown::with_dialog(false), RefusalShown::CardAndToast);
+    }
 
     fn idle() -> TransportView {
         TransportView {

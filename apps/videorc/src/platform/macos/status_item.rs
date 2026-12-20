@@ -368,14 +368,25 @@ fn rebuild(
     }
 }
 
+/// How a red symbol is painted.
+#[derive(Clone, Copy)]
+enum Red {
+    /// Every layer in the one red: the on-air waves and their dot.
+    Palette,
+    /// The primary layer in red, the others in lighter reds: the recording
+    /// symbol's disc and its dot read apart. One palette red would paint
+    /// both, a solid red dot.
+    Hierarchical,
+}
+
 /// The SF Symbol for `icon` (macOS 11+; the app's floor is 12): a template
 /// ring at idle, which the menu bar tints; red while Record is lit or on
 /// air. `None` when AppKit has no such symbol.
 fn picture(icon: StatusItemIcon) -> Option<Retained<NSImage>> {
     let (name, red) = match icon {
-        StatusItemIcon::Idle => ("record.circle", false),
-        StatusItemIcon::Recording => ("record.circle.fill", true),
-        StatusItemIcon::OnAir => ("dot.radiowaves.left.and.right", true),
+        StatusItemIcon::Idle => ("record.circle", None),
+        StatusItemIcon::Recording => ("record.circle.fill", Some(Red::Hierarchical)),
+        StatusItemIcon::OnAir => ("dot.radiowaves.left.and.right", Some(Red::Palette)),
     };
     let description = NSString::from_str(APP_NAME);
     let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -389,11 +400,11 @@ fn picture(icon: StatusItemIcon) -> Option<Retained<NSImage>> {
         }
         return None;
     };
-    if !red {
+    let Some(red) = red else {
         image.setTemplate(true);
         return Some(image);
-    }
-    match tinted_red(&image) {
+    };
+    match tinted_red(&image, red) {
         Some(tinted) => {
             tinted.setTemplate(false);
             Some(tinted)
@@ -411,14 +422,23 @@ fn picture(icon: StatusItemIcon) -> Option<Retained<NSImage>> {
 }
 
 /// `image` drawn in the system red (`NSImageSymbolConfiguration
-/// configurationWithPaletteColors:`, macOS 12).
-fn tinted_red(image: &NSImage) -> Option<Retained<NSImage>> {
+/// configurationWithPaletteColors:` or `configurationWithHierarchicalColor:`,
+/// both macOS 12).
+fn tinted_red(image: &NSImage, red: Red) -> Option<Retained<NSImage>> {
     let class = AnyClass::get(c"NSImageSymbolConfiguration")?;
-    let colors = NSArray::from_retained_slice(&[NSColor::systemRedColor()]);
-    // SAFETY: a class method that answers an autoreleased configuration
-    // (or nil before macOS 12); main thread.
-    let config: Option<Retained<AnyObject>> =
-        unsafe { msg_send![class, configurationWithPaletteColors: &*colors] };
+    let config: Option<Retained<AnyObject>> = match red {
+        Red::Palette => {
+            let colors = NSArray::from_retained_slice(&[NSColor::systemRedColor()]);
+            // SAFETY: a class method that answers an autoreleased
+            // configuration (or nil before macOS 12); main thread.
+            unsafe { msg_send![class, configurationWithPaletteColors: &*colors] }
+        }
+        Red::Hierarchical => {
+            let color = NSColor::systemRedColor();
+            // SAFETY: as above, with one NSColor.
+            unsafe { msg_send![class, configurationWithHierarchicalColor: &*color] }
+        }
+    };
     let config = config?;
     // SAFETY: NSImage's `imageWithSymbolConfiguration:` (macOS 11) answers a
     // new image or nil; main thread.
