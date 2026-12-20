@@ -562,9 +562,13 @@ toasts it — a new device on the control surface is never silent).
 A **producer** phone (plan 267 P3) runs the show's picture and never the
 session or the host's devices. Its `remote.intent` frames are checked on the
 socket, before admission and the relay, against `PRODUCER_INTENT_KINDS` in
-`remote_lan.rs`: the room intents, `sceneApply`, takeovers, banners, comment
+`remote_lan.rs`: the room intents, `sceneApply` (by `sceneId` or
+`layoutPreset`, never with a `screenId`: changing which display is captured
+could put a monitor the host never shared on stream, the same reason agents'
+`switch_scene` takes `sceneId` only), takeovers, banners, comment
 highlights, sounds, `screenHide` (hide only; only the host shows the screen
-again) and `clipMark`. Anything else answers `forbidden-intent` with "A
+again) and `clipMark`. A device the runtime no longer knows (revoked, its
+socket not closed yet) sends no intent at all. Anything else answers `forbidden-intent` with "A
 producer can't do that. Ask the host." The role is read live, frame by
 frame; a role change also closes the device's sockets so its page reconnects
 and learns the role from `ready` (`role`), and hides the keys it would be

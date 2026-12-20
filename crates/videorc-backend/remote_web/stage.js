@@ -11,7 +11,10 @@ export const STAGE_COPY = {
   tapToBringOn: 'Tap to bring on',
   tapToSend: 'Tap to send backstage · Hold to spotlight',
   tapToSendSpotlit: 'Tap to send backstage · Hold to clear',
-  hostHint: 'Always on stage · Hold to spotlight'
+  hostHint: 'Always on stage · Hold to spotlight',
+  hostHintSpotlit: 'Always on stage · Hold to clear',
+  holdToSpotlight: 'Hold to spotlight.',
+  holdToClear: 'Hold to clear the spotlight.'
 }
 
 // Plan 267 P3: the keys a producer's phone may send. The desktop refuses
@@ -60,7 +63,7 @@ export function stageKeys(room) {
   const people = room.people.map((person) => {
     const blocked = !person.onStage && !person.host ? room.bringOnBlocked : undefined
     let hint
-    if (person.host) hint = STAGE_COPY.hostHint
+    if (person.host) hint = person.spotlight ? STAGE_COPY.hostHintSpotlit : STAGE_COPY.hostHint
     else if (!person.onStage) hint = blocked ?? STAGE_COPY.tapToBringOn
     else hint = person.spotlight ? STAGE_COPY.tapToSendSpotlit : STAGE_COPY.tapToSend
     return {
@@ -80,7 +83,9 @@ export function stageKeys(room) {
         ? person.spotlight
           ? { kind: 'roomSpotlight' }
           : { kind: 'roomSpotlight', identity: person.identity }
-        : null
+        : null,
+      // What a short tap on a hold-only key (the host) says.
+      holdHint: person.spotlight ? STAGE_COPY.holdToClear : STAGE_COPY.holdToSpotlight
     }
   })
   return { layouts, people }

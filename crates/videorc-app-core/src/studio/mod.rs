@@ -4061,13 +4061,17 @@ impl<B: StudioBackend> Studio<B> {
             }
         }
         if let Some(status) = cloud_update {
-            self.cloud_tx.send_if_modified(|state| {
+            let changed = self.cloud_tx.send_if_modified(|state| {
                 if state.status == status {
                     return false;
                 }
                 state.status = status;
                 true
             });
+            // Plan 267 P1: a seeded room reaches the remotes' room block too.
+            if changed {
+                self.note_remote_room();
+            }
         }
         self.publish();
     }

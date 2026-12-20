@@ -74,6 +74,9 @@ test('people: the host first and never sent off, a tap moves a guest, a hold spo
   assert.deepEqual(cy.tap, { kind: 'roomPersonOn', identity: 'g_cy' })
   assert.equal(cy.hold, null)
   assert.equal(cy.hint, STAGE_COPY.tapToBringOn)
+  // A short tap on the host (hold-only) says how to spotlight, never "stop".
+  assert.equal(host.holdHint, STAGE_COPY.holdToSpotlight)
+  assert.equal(bo.holdHint, STAGE_COPY.holdToClear)
 })
 
 test('a full stage: backstage keys are off and say why', () => {
@@ -108,4 +111,15 @@ test('the page and the desktop name the same producer keys', () => {
   assert.ok(block, 'PRODUCER_INTENT_KINDS is in remote_lan.rs')
   const kinds = [...block[1].matchAll(/"([A-Za-z]+)"/g)].map((match) => match[1])
   assert.deepEqual(kinds, PRODUCER_INTENT_KINDS)
+})
+
+test('a spotlit host says a hold clears it', () => {
+  const spotlitHost = {
+    ...room,
+    people: room.people.map((person) => ({ ...person, spotlight: person.host }))
+  }
+  const host = stageKeys(spotlitHost).people[0]
+  assert.equal(host.hint, STAGE_COPY.hostHintSpotlit)
+  assert.deepEqual(host.hold, { kind: 'roomSpotlight' })
+  assert.equal(host.holdHint, STAGE_COPY.holdToClear)
 })

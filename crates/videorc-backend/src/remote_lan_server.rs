@@ -408,18 +408,21 @@ pub fn set_device_role(
 }
 
 /// Plan 267 P3: whether a phone's frame is a key its role may not send.
-/// Read live, so a role change applies to the very next frame.
+/// Read live, so a role change applies to the very next frame. A device the
+/// runtime no longer knows (revoked, its socket not closed yet) and an
+/// unreadable runtime send no key at all.
 pub(crate) fn producer_denial(state: &AppState, device_id: &str, text: &str) -> Option<String> {
     let role = state
         .remote_lan
         .runtime
         .lock()
-        .map(|runtime| runtime.device_role(device_id))
-        .unwrap_or(remote_lan::LanRole::Producer);
-    if role.is_full() {
-        return None;
+        .ok()
+        .and_then(|runtime| runtime.device_role(device_id));
+    match role {
+        Some(remote_lan::LanRole::Full) => None,
+        Some(remote_lan::LanRole::Producer) => remote_lan::producer_denial(text),
+        None => remote_lan::intent_denial(text),
     }
-    remote_lan::producer_denial(text)
 }
 
 pub fn rename_device(state: &AppState, params: DeviceParams) -> anyhow::Result<RemoteLanStatus> {

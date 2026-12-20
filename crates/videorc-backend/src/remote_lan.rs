@@ -195,30 +195,54 @@ pub fn producer_allows(kind: &str) -> bool {
     PRODUCER_INTENT_KINDS.contains(&kind)
 }
 
-/// A producer's frame that must not reach the dispatcher: a `remote.intent`
-/// whose kind is not a producer's. Returns the command id to answer.
-/// Every other method (describe, the chat snapshot) passes, and so does a
-/// frame that doesn't parse (the dispatcher refuses it as it always has).
-pub fn producer_denial(text: &str) -> Option<String> {
+/// A `remote.intent` frame's command id, or `None` for any other method or
+/// a frame that doesn't parse (the dispatcher refuses those as it always
+/// has). With the intent's params.
+fn intent_frame(text: &str) -> Option<(String, serde_json::Value)> {
     let command: serde_json::Value = serde_json::from_str(text).ok()?;
     if command.get("method").and_then(serde_json::Value::as_str) != Some("remote.intent") {
         return None;
     }
-    let kind = command
-        .get("params")
-        .and_then(|params| params.get("kind"))
+    let id = command
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Some((
+        id,
+        command
+            .get("params")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    ))
+}
+
+/// Any `remote.intent` frame: the command id to refuse it with (a device
+/// the runtime no longer knows, plan 267 P3 review).
+pub fn intent_denial(text: &str) -> Option<String> {
+    intent_frame(text).map(|(id, _)| id)
+}
+
+/// A producer's frame that must not reach the dispatcher: a `remote.intent`
+/// whose kind is not a producer's, or a `sceneApply` that names a screen
+/// (`screenId` changes the host's capture to another display, which could
+/// put an unshared monitor on stream: the host's device, never a
+/// producer's; agents' `switch_scene` takes `sceneId` only for the same
+/// reason). Returns the command id to answer. Every other method
+/// (describe, the chat snapshot) passes.
+pub fn producer_denial(text: &str) -> Option<String> {
+    let (id, params) = intent_frame(text)?;
+    let kind = params
+        .get("kind")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    if producer_allows(kind) {
+    let names_a_screen = params
+        .get("screenId")
+        .is_some_and(|screen| !screen.is_null());
+    if producer_allows(kind) && !(kind == "sceneApply" && names_a_screen) {
         return None;
     }
-    Some(
-        command
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-    )
+    Some(id)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -531,14 +555,15 @@ impl LanRuntime {
         self.persisted.devices.len() != before
     }
 
-    /// The role a paired device has now (an unknown device reads as a
-    /// producer, the narrower one: it can't be on a live socket anyway).
-    pub fn device_role(&self, device_id: &str) -> LanRole {
+    /// The role a paired device has now. `None` for a device the runtime
+    /// no longer knows (revoked a moment before its socket closes): the
+    /// caller refuses every intent from it.
+    pub fn device_role(&self, device_id: &str) -> Option<LanRole> {
         self.persisted
             .devices
             .iter()
             .find(|device| device.id == device_id)
-            .map_or(LanRole::Producer, |device| device.role)
+            .map(|device| device.role)
     }
 
     /// True when the device exists and its role changed.
@@ -1345,6 +1370,35 @@ mod tests {
         ] {
             assert_eq!(producer_denial(&frame(kind)), None, "{kind}");
         }
+        // Review B1: a scene key may switch scenes, never the host's screen.
+        let scene = |params: serde_json::Value| {
+            serde_json::json!({ "id": "c-3", "method": "remote.intent", "params": params })
+                .to_string()
+        };
+        assert_eq!(
+            producer_denial(&scene(
+                serde_json::json!({ "kind": "sceneApply", "sceneId": "s1" })
+            )),
+            None
+        );
+        assert_eq!(
+            producer_denial(&scene(
+                serde_json::json!({ "kind": "sceneApply", "screenId": "1" })
+            )),
+            Some("c-3".to_string())
+        );
+        assert_eq!(
+            producer_denial(&scene(
+                serde_json::json!({ "kind": "sceneApply", "sceneId": "s1", "screenId": "1" })
+            )),
+            Some("c-3".to_string())
+        );
+        assert_eq!(
+            producer_denial(&scene(
+                serde_json::json!({ "kind": "sceneApply", "sceneId": "s1", "screenId": null })
+            )),
+            None
+        );
         // Other methods pass: the page still reads describe and the chat.
         let describe = r#"{"id":"c-2","method":"remote.describe","params":{}}"#;
         assert_eq!(producer_denial(describe), None);
@@ -1362,12 +1416,18 @@ mod tests {
             last_seen_at: None,
             role: LanRole::Full,
         });
-        assert_eq!(runtime.device_role("d1"), LanRole::Full);
+        assert_eq!(runtime.device_role("d1"), Some(LanRole::Full));
         assert!(runtime.set_device_role("d1", LanRole::Producer));
         assert!(!runtime.set_device_role("d1", LanRole::Producer));
-        assert_eq!(runtime.device_role("d1"), LanRole::Producer);
+        assert_eq!(runtime.device_role("d1"), Some(LanRole::Producer));
         assert!(!runtime.set_device_role("gone", LanRole::Full));
-        // An unknown device reads as the narrower role.
-        assert_eq!(runtime.device_role("gone"), LanRole::Producer);
+        // A device the runtime no longer knows has no role: refused whole.
+        assert_eq!(runtime.device_role("gone"), None);
+        let frame = r#"{"id":"c-9","method":"remote.intent","params":{"kind":"bannerShow","bannerId":"b"}}"#;
+        assert_eq!(intent_denial(frame), Some("c-9".to_string()));
+        assert_eq!(
+            intent_denial(r#"{"id":"c-9","method":"remote.describe"}"#),
+            None
+        );
     }
 }
