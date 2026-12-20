@@ -1066,7 +1066,11 @@ fn url_mode_memory(saved: Option<&Value>) -> Option<Value> {
         };
         let mut clean = Map::new();
         for key in ["serverUrl", "streamKeySecretRef", "streamKeyHint"] {
-            if let Some(value) = kept.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+            if let Some(value) = kept
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+            {
                 clean.insert(key.into(), json!(value));
             }
         }

@@ -1077,12 +1077,18 @@ mod tests {
         // Smoke 12-20: a Ready Custom RTMP went "Needs setup" after Full URL
         // and back, with nothing typed.
         let mut config = ready_custom();
-        assert_eq!(destination_setup(&custom_target(&config), None), Setup::Ready);
+        assert_eq!(
+            destination_setup(&custom_target(&config), None),
+            Setup::Ready
+        );
 
         switch(&mut config, "full-url");
         let full = custom_target(&config);
         assert!(full.full_url());
-        assert_eq!(full.server_url, "", "the backend never reads the server as a full URL");
+        assert_eq!(
+            full.server_url, "",
+            "the backend never reads the server as a full URL"
+        );
         assert!(full.stream_key_secret_ref.is_none(), "nor the key as one");
         assert!(!full.stream_key_present);
 
@@ -1097,7 +1103,9 @@ mod tests {
         assert_eq!(back.stream_key_hint.as_deref(), Some("7f3a"));
         assert_eq!(destination_setup(&back, None), Setup::Ready);
         assert!(
-            config["streaming"]["targets"][0].get(URL_MODE_MEMORY).is_some(),
+            config["streaming"]["targets"][0]
+                .get(URL_MODE_MEMORY)
+                .is_some(),
             "Full URL is remembered for next time (it had nothing)"
         );
     }
@@ -1114,7 +1122,10 @@ mod tests {
         raw["streamKeyHint"] = json!("b2c9");
         switch(&mut config, "server-and-key");
         let server = custom_target(&config);
-        assert_eq!(server.server_url, "rtmp://live.example.com/app", "the URL stays");
+        assert_eq!(
+            server.server_url, "rtmp://live.example.com/app",
+            "the URL stays"
+        );
         assert!(
             !server.stream_key_present,
             "the slot holds the full URL now, so the key is not claimed"

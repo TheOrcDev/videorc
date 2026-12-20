@@ -1797,58 +1797,58 @@ impl DestinationsPanel {
                     // no key field (Electron's `!fullUrl`). Restore stays.
                     detail = detail.when(!manual.full_url, |detail| {
                         detail.child(card_field(
-                        t,
-                        format!("dest-key-{}", dest.id),
-                        page_copy::ROW_STREAM_KEY,
-                        manual.key_description.clone(),
-                        dest.disabled,
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                Input::new(format!("dest-key-input-{}", dest.id), key_input)
-                                    .accessibility_label(manual.key_placeholder.clone())
-                                    .disabled(dest.disabled),
-                            )
-                            .when(manual.save_key, |row| {
-                                let entity = entity.clone();
-                                let id = id.clone();
-                                let key_input = key_input.clone();
-                                row.child(
-                                    Button::new(format!("dest-save-key-{}", dest.id))
-                                        .label(page_copy::SAVE_KEY)
-                                        .variant(ButtonVariant::Outline)
-                                        .disabled(dest.disabled)
-                                        .on_click(move |_, window, cx| {
-                                            let key = key_input.read(cx).value().to_string();
-                                            entity.update(cx, |this, cx| {
-                                                this.request_key_save(
-                                                    id.clone(),
-                                                    key,
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                        }),
+                            t,
+                            format!("dest-key-{}", dest.id),
+                            page_copy::ROW_STREAM_KEY,
+                            manual.key_description.clone(),
+                            dest.disabled,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    Input::new(format!("dest-key-input-{}", dest.id), key_input)
+                                        .accessibility_label(manual.key_placeholder.clone())
+                                        .disabled(dest.disabled),
                                 )
-                            })
-                            .when(manual.clear_key, |row| {
-                                let entity = entity.clone();
-                                let id = id.clone();
-                                row.child(
-                                    Button::new(format!("dest-clear-key-{}", dest.id))
-                                        .label(page_copy::CLEAR)
-                                        .variant(ButtonVariant::Outline)
-                                        .disabled(dest.disabled)
-                                        .on_click(move |_, window, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                this.ask_clear_key(id.clone(), window, cx)
-                                            })
-                                        }),
-                                )
-                            }),
+                                .when(manual.save_key, |row| {
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    let key_input = key_input.clone();
+                                    row.child(
+                                        Button::new(format!("dest-save-key-{}", dest.id))
+                                            .label(page_copy::SAVE_KEY)
+                                            .variant(ButtonVariant::Outline)
+                                            .disabled(dest.disabled)
+                                            .on_click(move |_, window, cx| {
+                                                let key = key_input.read(cx).value().to_string();
+                                                entity.update(cx, |this, cx| {
+                                                    this.request_key_save(
+                                                        id.clone(),
+                                                        key,
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                            }),
+                                    )
+                                })
+                                .when(manual.clear_key, |row| {
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    row.child(
+                                        Button::new(format!("dest-clear-key-{}", dest.id))
+                                            .label(page_copy::CLEAR)
+                                            .variant(ButtonVariant::Outline)
+                                            .disabled(dest.disabled)
+                                            .on_click(move |_, window, cx| {
+                                                entity.update(cx, |this, cx| {
+                                                    this.ask_clear_key(id.clone(), window, cx)
+                                                })
+                                            }),
+                                    )
+                                }),
                         ))
                     });
                     if let Some(restore) = &manual.restore {
