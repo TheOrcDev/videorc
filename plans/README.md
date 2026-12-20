@@ -31,6 +31,26 @@
   reader, the ONNX runtime and on-device speech come from plan 278 (Camera
   vision foundation). D1-D10 taken as the recommended defaults (the
   owner closed the page without choosing).
+- 2026-12-20: [Plan 274](274-say-it-see-it.md), the owner's pick (W44,
+  round 2 idea 3): **Say it, see it**. While recording or live, the creator
+  says "look at this" or "the error at the bottom" and a ring, highlight or
+  zoom lands on that spot on every output. DECIDED 2026-12-20, no code.
+  S1 (about a week, macOS): pointing phrases from Sidekick's listening mark where the
+  pointer was when the word was said (a 4 s pointer history), plus a Point
+  here key; drawn once at the compositor choke point, the Screen file clean.
+  S2 Studio control, S3 Highlight and Zoom looks, S4 names by on-device OCR
+  (Vision through objc2), S5 Windows (Windows.Media.Ocr, the D3D11 mark) and
+  Linux (PP-OCRv5; Wayland names only), S6 on-device hearing, S7
+  accessibility names (later), S8 a research spike for things with no words,
+  S9 one build and smoke on main. From plan 278 (Camera vision
+  foundation): F1's screen side (`screen_frames.rs`) for S4/S5, F3a's ONNX
+  Runtime and F3b's model store for S5, F5's `local_stt` for S6; S1-S3
+  need none of them. Revised after Neon's reviews. The owner took
+  all eight recommended answers (D1-D8): the control is called Point (key
+  Point here), no wake word, Circle, Sidekick's stream first, Premium while
+  cloud and free once on-device, Screen file clean, Linux OCR models
+  downloaded (matches plan 278 D1), and a research spike only for things
+  with no words.
 - 2026-12-20: [Plan 268](268-video-takeovers-and-countdown.md), the
   owner's pick (Q374): play MP4/WebM intro, sponsor or B-roll videos with
   their sound on stream and in recordings, and a "Starting soon" countdown
