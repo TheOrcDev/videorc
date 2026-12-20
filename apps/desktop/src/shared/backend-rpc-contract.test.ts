@@ -2026,6 +2026,27 @@ describe('backend RPC contract', () => {
       })
     ).toThrow('captureRouteReason')
 
+    // #3113: which converter made the encoders' NV12, and why the shader did.
+    const nv12Converters = {
+      ...diagnostics,
+      windowsD3d11Media: {
+        ...windowsD3d11Media,
+        nv12VideoProcessorFrames: 120,
+        nv12ShaderFrames: 3,
+        nv12ShaderReason: 'blt-failed'
+      }
+    }
+    expect(validateBackendRpcResult('diagnostics.stats', nv12Converters)).toEqual(nv12Converters)
+    expect(() =>
+      validateBackendRpcResult('diagnostics.stats', {
+        ...diagnostics,
+        windowsD3d11Media: {
+          ...windowsD3d11Media,
+          nv12ShaderReason: ''
+        }
+      })
+    ).toThrow('nv12ShaderReason')
+
     // #1042: who held the pool when it ran dry, and how long each role held.
     const unusedRoleHold = { releases: 0 }
     const withPoolPressure = JSON.parse(

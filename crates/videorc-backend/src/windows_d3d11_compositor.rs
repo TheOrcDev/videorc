@@ -579,6 +579,13 @@ impl WindowsD3d11ScenePlan {
 pub(crate) struct WindowsD3d11CompositorDiagnostics {
     pub(crate) composed_frames: u64,
     pub(crate) camera_upload_frames: u64,
+    /// #3113: encoded outputs the D3D11 video processor converted to NV12.
+    pub(crate) nv12_video_processor_frames: u64,
+    /// Encoded outputs the shader pass converted to NV12.
+    pub(crate) nv12_shader_frames: u64,
+    /// Why the shader pass converts, once it does.
+    pub(crate) nv12_shader_reason:
+        Option<crate::windows_d3d11_nv12_converter::WindowsD3d11Nv12ShaderReason>,
     /// There is deliberately no production method that can increment this.
     pub(crate) production_readback_frames: u64,
     pub(crate) parity_test_readback_frames: u64,
@@ -1054,6 +1061,11 @@ mod runtime {
         WindowsD3d11PointerTransform, WindowsD3d11Rect, transform_windows_d3d11_pointer,
     };
     use crate::windows_d3d11_device::WindowsD3d11Device;
+    use crate::windows_d3d11_nv12_converter::{
+        WINDOWS_NV12_CONVERTER_ENV, WindowsD3d11Nv12Converter, WindowsD3d11Nv12ShaderReason,
+        WindowsD3d11Nv12VideoProcessor, WindowsD3d11Nv12VideoProcessorError,
+        drain_immediate_context, first_blt_after_drain, windows_nv12_converter_preference,
+    };
     use crate::windows_d3d11_stage_timing::{
         WindowsD3d11ComposeCpuTimings, WindowsD3d11ComposeGpuTimers, WindowsD3d11ComposeGpuTimings,
         windows_d3d11_gpu_sample_from_ticks,
@@ -1062,7 +1074,7 @@ mod runtime {
     use std::marker::PhantomData;
     use std::mem;
     use std::rc::Rc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{S_FALSE, S_OK};
     use windows::Win32::Graphics::Direct3D::Fxc::{
         D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile,
@@ -1098,6 +1110,12 @@ mod runtime {
     use windows::core::{Interface, PCSTR};
 
     const MAX_UPLOAD_CACHE_ENTRIES: usize = 32;
+    /// The video processor's content rate: a hint only, since it converts one
+    /// frame per call and never interpolates.
+    const NV12_VIDEO_PROCESSOR_RATE_HINT: u32 = 30;
+    /// How long a new video processor waits for the 3D work before its
+    /// first Blt, once per processor.
+    const NV12_VIDEO_PROCESSOR_FIRST_BLT_DRAIN: Duration = Duration::from_millis(250);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum WindowsD3d11UploadPixelOrder {
@@ -1367,7 +1385,7 @@ mod runtime {
     struct EncodedSceneSurface {
         role: WindowsD3d11EncodedOutputRole,
         dimensions: WindowsD3d11OutputDimensions,
-        _texture: ID3D11Texture2D,
+        texture: ID3D11Texture2D,
         render_target: ID3D11RenderTargetView,
         shader_resource: ID3D11ShaderResourceView,
     }
@@ -1411,6 +1429,14 @@ mod runtime {
         warned_preview_srv: bool,
         #[cfg(test)]
         pub(crate) fail_next_preview_srv: bool,
+        /// #3113: one video processor per encoded output size, at most
+        /// `MAX_ENCODED_OUTPUTS`; emptied for good once the shader takes over.
+        nv12_processors: Vec<WindowsD3d11Nv12VideoProcessor>,
+        #[cfg(test)]
+        pub(crate) fail_next_nv12_blt: bool,
+        /// Makes the next new processor's first-Blt drain report a timeout.
+        #[cfg(test)]
+        pub(crate) fail_next_nv12_drain: bool,
         pointer_desktop: Option<PointerDesktopCache>,
         pointer_shape: Option<PointerShapeCache>,
         diagnostics: WindowsD3d11CompositorDiagnostics,
@@ -1437,6 +1463,14 @@ mod runtime {
             let sampler = create_sampler(raw_device)?;
             let alpha_blend = create_alpha_blend(raw_device)?;
             let constant_buffer = create_constant_buffer(raw_device)?;
+            let requested = windows_nv12_converter_preference(
+                std::env::var(WINDOWS_NV12_CONVERTER_ENV).ok().as_deref(),
+            );
+            let diagnostics = WindowsD3d11CompositorDiagnostics {
+                nv12_shader_reason: (requested == WindowsD3d11Nv12Converter::Shader)
+                    .then_some(WindowsD3d11Nv12ShaderReason::Default),
+                ..WindowsD3d11CompositorDiagnostics::default()
+            };
             Ok(Self {
                 adapter_luid: device.adapter_luid(),
                 generation,
@@ -1449,9 +1483,14 @@ mod runtime {
                 warned_preview_srv: false,
                 #[cfg(test)]
                 fail_next_preview_srv: false,
+                nv12_processors: Vec::with_capacity(MAX_ENCODED_OUTPUTS),
+                #[cfg(test)]
+                fail_next_nv12_blt: false,
+                #[cfg(test)]
+                fail_next_nv12_drain: false,
                 pointer_desktop: None,
                 pointer_shape: None,
-                diagnostics: WindowsD3d11CompositorDiagnostics::default(),
+                diagnostics,
                 gpu_queries: None,
                 gpu_queries_attempted: false,
                 _thread_affinity: PhantomData,
@@ -1830,11 +1869,13 @@ mod runtime {
                                 }
                             })
                             .ok()
+                            .map(|srv| (srv, preview.clone()))
                     });
-                let scene_shader_resource = if let Some(srv) = shared {
-                    srv
+                let (scene_shader_resource, scene_texture) = if let Some(shared) = shared {
+                    shared
                 } else {
-                    let (rtv, srv) = self.resolve_encoded_scene_surface(device, *output)?;
+                    let (rtv, srv, texture) =
+                        self.resolve_encoded_scene_surface(device, *output)?;
                     render_scene_target(
                         context,
                         &self.shaders,
@@ -1847,21 +1888,35 @@ mod runtime {
                         output.dimensions,
                         &rtv,
                     );
-                    srv
+                    (srv, texture)
                 };
                 self.stamp_gpu(gpu_set);
                 cpu_timings.encoded_pass_micros += micros_since(pass_started_at);
                 let nv12_started_at = Instant::now();
-                render_nv12_output(
+                if self.convert_nv12_on_video_processor(
                     device,
-                    &self.shaders,
-                    &self.sampler,
-                    &self.constant_buffer,
-                    &scene_shader_resource,
                     output.dimensions,
-                    output.dimensions,
+                    &scene_texture,
                     target.texture,
-                )?;
+                ) {
+                    self.diagnostics.nv12_video_processor_frames = self
+                        .diagnostics
+                        .nv12_video_processor_frames
+                        .saturating_add(1);
+                } else {
+                    render_nv12_output(
+                        device,
+                        &self.shaders,
+                        &self.sampler,
+                        &self.constant_buffer,
+                        &scene_shader_resource,
+                        output.dimensions,
+                        output.dimensions,
+                        target.texture,
+                    )?;
+                    self.diagnostics.nv12_shader_frames =
+                        self.diagnostics.nv12_shader_frames.saturating_add(1);
+                }
                 self.stamp_gpu(gpu_set);
                 cpu_timings.nv12_pass_micros += micros_since(nv12_started_at);
             }
@@ -1902,12 +1957,139 @@ mod runtime {
             }
         }
 
+        /// #3113: converts one encoded output on the video processor, or
+        /// answers `false` so the caller runs the shader pass. The first
+        /// setup or Blt failure hands every later frame of this generation to
+        /// the shader and is logged once with its detail.
+        fn convert_nv12_on_video_processor(
+            &mut self,
+            device: &WindowsD3d11Device,
+            dimensions: WindowsD3d11OutputDimensions,
+            source: &ID3D11Texture2D,
+            output: &ID3D11Texture2D,
+        ) -> bool {
+            if self.diagnostics.nv12_shader_reason.is_some() {
+                return false;
+            }
+            let size = (dimensions.width, dimensions.height);
+            let mut created = false;
+            let index = match self
+                .nv12_processors
+                .iter()
+                .position(|processor| processor.dimensions() == size)
+            {
+                Some(index) => index,
+                None => match WindowsD3d11Nv12VideoProcessor::new(
+                    device.raw_device(),
+                    device.immediate_context(),
+                    size.0,
+                    size.1,
+                    NV12_VIDEO_PROCESSOR_RATE_HINT,
+                ) {
+                    Ok(processor) => {
+                        if self.nv12_processors.len() >= MAX_ENCODED_OUTPUTS {
+                            self.nv12_processors.remove(0);
+                        }
+                        tracing::info!(
+                            "D3D11 NV12 conversion runs on the video processor at {}x{}",
+                            size.0,
+                            size.1
+                        );
+                        self.nv12_processors.push(processor);
+                        created = true;
+                        self.nv12_processors.len() - 1
+                    }
+                    Err(error) => {
+                        self.convert_nv12_with_shader_from_now(error);
+                        return false;
+                    }
+                },
+            };
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next_nv12_blt) {
+                self.convert_nv12_with_shader_from_now(WindowsD3d11Nv12VideoProcessorError {
+                    reason: WindowsD3d11Nv12ShaderReason::BltFailed,
+                    detail: "injected VideoProcessorBlt failure".into(),
+                });
+                return false;
+            }
+            // On Intel the first Blt on a device reads its input before the
+            // frame's 3D draws land and writes black (Y 16, UV 128); later
+            // Blts are ordered. A new processor drains the 3D work once, so
+            // no take starts on a black frame
+            // (`the_video_processor_converts_each_frames_own_scene`).
+            // A drain that times out or cannot be read leaves that ordering
+            // unproven, so the shader converts this frame and the rest of the
+            // generation rather than risk a Blt of an unfinished scene.
+            if created {
+                let drained = drain_immediate_context(
+                    device.raw_device(),
+                    device.immediate_context(),
+                    NV12_VIDEO_PROCESSOR_FIRST_BLT_DRAIN,
+                );
+                #[cfg(test)]
+                let drained = if std::mem::take(&mut self.fail_next_nv12_drain) {
+                    Ok(false)
+                } else {
+                    drained
+                };
+                if let Err(error) =
+                    first_blt_after_drain(drained, NV12_VIDEO_PROCESSOR_FIRST_BLT_DRAIN)
+                {
+                    self.convert_nv12_with_shader_from_now(error);
+                    return false;
+                }
+            }
+            match self.nv12_processors[index].convert(source, output) {
+                Ok(()) => true,
+                Err(error) => {
+                    self.convert_nv12_with_shader_from_now(error);
+                    false
+                }
+            }
+        }
+
+        fn convert_nv12_with_shader_from_now(
+            &mut self,
+            error: WindowsD3d11Nv12VideoProcessorError,
+        ) {
+            tracing::warn!(
+                "D3D11 NV12 conversion uses the shader pass from now on ({}): {}",
+                error.reason.as_str(),
+                error.detail
+            );
+            self.diagnostics.nv12_shader_reason = Some(error.reason);
+            self.nv12_processors.clear();
+        }
+
+        /// Tests compare the two converters on the same device, whatever
+        /// `VIDEORC_WINDOWS_NV12_CONVERTER` says.
+        #[cfg(test)]
+        pub(crate) fn convert_nv12_with_shader_for_test(&mut self) {
+            self.diagnostics.nv12_shader_reason = Some(WindowsD3d11Nv12ShaderReason::Default);
+            self.nv12_processors.clear();
+        }
+
+        /// Turns the video processor on for one compositor, as the variable
+        /// does for a session, without changing the test process's
+        /// environment.
+        #[cfg(test)]
+        pub(crate) fn convert_nv12_on_video_processor_for_test(&mut self) {
+            self.diagnostics.nv12_shader_reason = None;
+        }
+
         fn resolve_encoded_scene_surface(
             &mut self,
             device: &WindowsD3d11Device,
             output: WindowsD3d11EncodedOutputPlan,
-        ) -> Result<(ID3D11RenderTargetView, ID3D11ShaderResourceView), WindowsD3d11CompositorError>
-        {
+        ) -> Result<
+            (
+                ID3D11RenderTargetView,
+                ID3D11ShaderResourceView,
+                ID3D11Texture2D,
+            ),
+            WindowsD3d11CompositorError,
+        > {
             if let Some(index) = self.encoded_scene_surfaces.iter().position(|surface| {
                 surface.role == output.role && surface.dimensions == output.dimensions
             }) {
@@ -1915,6 +2097,7 @@ mod runtime {
                 return Ok((
                     surface.render_target.clone(),
                     surface.shader_resource.clone(),
+                    surface.texture.clone(),
                 ));
             }
             if let Some(index) = self
@@ -1938,11 +2121,11 @@ mod runtime {
             self.encoded_scene_surfaces.push(EncodedSceneSurface {
                 role: output.role,
                 dimensions: output.dimensions,
-                _texture: texture,
+                texture: texture.clone(),
                 render_target: render_target.clone(),
                 shader_resource: shader_resource.clone(),
             });
-            Ok((render_target, shader_resource))
+            Ok((render_target, shader_resource, texture))
         }
 
         fn resolve_upload(

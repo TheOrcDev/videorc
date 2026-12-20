@@ -55,7 +55,10 @@ export const WINDOWS_D3D11_SELECTION_ENVIRONMENT_KEYS = Object.freeze([
   'VIDEORC_ENCODER_BRIDGE',
   'VIDEORC_RECORDING_ENCODER_BRIDGE',
   'VIDEORC_STREAMING_ENCODER_BRIDGE',
-  'VIDEORC_WINDOWS_GRAPHICS_CAPTURE'
+  'VIDEORC_WINDOWS_GRAPHICS_CAPTURE',
+  // #3113: the opt-in NV12 converter. A default-path proof must measure the
+  // shader pass, never a video processor an inherited shell turned on.
+  'VIDEORC_WINDOWS_NV12_CONVERTER'
 ])
 
 export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
@@ -68,6 +71,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'protocol::tests::windows_d3d11_capture_route_reason_and_embedded_wgc_cursor_are_stable_on_the_wire',
     'protocol::tests::windows_d3d11_main_owned_preview_bounds_preserve_opaque_hwnd_and_generation',
     'protocol::tests::windows_d3d11_media_stage_timings_are_stable_on_the_wire',
+    'protocol::tests::windows_d3d11_nv12_converter_counts_are_stable_on_the_wire',
     'protocol::tests::windows_d3d11_opaque_hwnd_rejects_unsafe_wire_values',
     'protocol::tests::windows_d3d11_presenter_media_generation_is_stable_on_the_wire',
     'protocol::tests::windows_d3d11_renderer_preview_bounds_never_serialize_an_hwnd',
@@ -157,7 +161,15 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_compositor::tests::windows_d3d11_compositor_test_readback_is_separately_attributed',
     'windows_d3d11_compositor::tests::windows_d3d11_compositor_transforms_crop_mirror_and_masks_match_cpu_contract',
     'windows_d3d11_compositor::tests::windows_d3d11_compositor_unsupported_scene_feature_falls_back_whole_frame',
-    'windows_d3d11_device::tests::windows_d3d11_compositor_source_requires_live_role_bound_ticket'
+    'windows_d3d11_device::tests::windows_d3d11_compositor_source_requires_live_role_bound_ticket',
+    'windows_d3d11_nv12_converter::gpu_tests::a_failed_video_processor_blt_hands_the_generation_to_the_shader',
+    'windows_d3d11_nv12_converter::gpu_tests::a_first_blt_whose_drain_fails_hands_the_generation_to_the_shader',
+    'windows_d3d11_nv12_converter::gpu_tests::nv12_converter_probe',
+    'windows_d3d11_nv12_converter::gpu_tests::the_video_processor_converts_each_frames_own_scene',
+    'windows_d3d11_nv12_converter::gpu_tests::the_video_processor_writes_the_shaders_bt709_studio_range_nv12',
+    'windows_d3d11_nv12_converter::tests::only_a_drained_queue_lets_the_first_blt_run',
+    'windows_d3d11_nv12_converter::tests::shader_reasons_are_stable_diagnostics_words',
+    'windows_d3d11_nv12_converter::tests::the_shader_converts_unless_the_video_processor_is_asked_for'
   ]),
   encoder: Object.freeze([
     'encoder_bridge::tests::windows_d3d11_primary_sequence_newer_only_for_unseen_publications',

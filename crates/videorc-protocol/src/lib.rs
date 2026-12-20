@@ -2857,6 +2857,18 @@ pub struct WindowsD3d11MediaDiagnostics {
     pub cursor_composited_frames: u64,
     #[serde(default)]
     pub compositor_cpu_fallback_frames: u64,
+    /// #3113: encoded outputs the D3D11 video processor converted to NV12.
+    #[serde(default)]
+    pub nv12_video_processor_frames: u64,
+    /// Encoded outputs the compositor's shader pass converted to NV12.
+    #[serde(default)]
+    pub nv12_shader_frames: u64,
+    /// Why the shader pass converts: `default` (the video processor is
+    /// opt-in, `VIDEORC_WINDOWS_NV12_CONVERTER=video-processor`), or, once
+    /// it was on, `video-unavailable`, `conversion-unsupported`,
+    /// `setup-failed`, `first-drain-failed` or `blt-failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nv12_shader_reason: Option<String>,
     #[serde(default)]
     pub preview_presents: u64,
     #[serde(default)]
