@@ -4702,6 +4702,8 @@ async fn stop_compositor_if_run_id_with_lifecycle(
         compositor.status = status.clone();
         status
     };
+    // Plan 269 (Neon review): a check's scene left with the run.
+    settle_focus_zoom(state).await;
     crate::capture_recovery::note_compositor_lifecycle_changed(state, None).await;
     state.emit_event("compositor.status", status.clone());
     crate::comment_highlight::invalidate_comment_highlight_for_compositor_non_live(
@@ -4866,6 +4868,17 @@ enum CompositorLeaseRelease {
 /// the run is stopped exactly like a retired preview run. A missing or
 /// foreign lease is a no-op.
 pub async fn release_compositor_capture_lease(
+    state: &AppState,
+    session_id: &str,
+) -> Option<CompositorStatus> {
+    let released = release_compositor_capture_lease_inner(state, session_id).await;
+    // Plan 269 (Neon review): a benchmark lease takes its scene with it, so
+    // Focus zoom can run again; settle on every exit, outside the lock.
+    settle_focus_zoom(state).await;
+    released
+}
+
+async fn release_compositor_capture_lease_inner(
     state: &AppState,
     session_id: &str,
 ) -> Option<CompositorStatus> {
@@ -5064,6 +5077,10 @@ pub async fn commit_benchmark_scene(
         active_screen: None,
         synthetic_hard_content: true,
     });
+    drop(compositor);
+    // Plan 269 (Neon review): a performance check turns Focus zoom off and
+    // says it can't run, at once.
+    settle_focus_zoom(state).await;
     true
 }
 
@@ -7316,6 +7333,8 @@ async fn stop_current_compositor(state: &AppState) -> bool {
         compositor.stream_frame_store = None;
         compositor.source_iso_frame_stores = None;
     }
+    // Plan 269 (Neon review): a check's scene left with the run.
+    settle_focus_zoom(state).await;
     crate::capture_recovery::note_compositor_lifecycle_changed(state, None).await;
     true
 }
@@ -25920,6 +25939,19 @@ mod tests {
             .await
         );
 
+        // Plan 269 (Neon review): Focus zoom on the user's scene (its test
+        // pattern is a base source) before the check.
+        let supported = crate::focus_zoom_pointer::PLATFORM_SUPPORTED;
+        let zoom = set_focus_zoom(
+            &state,
+            crate::protocol::FocusZoomParams {
+                on: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(zoom.on, supported, "{zoom:?}");
+
         // In place: the benchmark arms the Preview's run.
         arm_compositor_for_capture(
             &state,
@@ -25941,6 +25973,17 @@ mod tests {
             )
             .await
         );
+        // The check's commit turns the zoom off and says it can't run,
+        // without waiting for a tick.
+        let during = focus_zoom_status(&state).await;
+        assert!(!during.on && !during.available, "{during:?}");
+        if supported {
+            assert_eq!(
+                during.unavailable_reason.as_deref(),
+                Some(crate::focus_zoom::BENCHMARK_REASON)
+            );
+        }
+        assert!(!state.compositor.lock().await.focus_zoom.request().on);
         // The arm resizes the loop at once and the commit lands a tick or
         // two later, so a frame of the user's scene at the benchmark's size
         // is possible in between: the wait names the revision too.
@@ -25988,6 +26031,11 @@ mod tests {
         // The release takes the benchmark scene with it; the next frame is
         // the user's scene at its own revision (no surface: the run stops).
         release_compositor_capture_lease(&state, "benchmark").await;
+        // Plan 269 (Neon review): the zoom can run again once the check's
+        // scene leaves, and stays off until asked.
+        let after = focus_zoom_status(&state).await;
+        assert_eq!(after.available, supported, "{after:?}");
+        assert!(!after.on, "a check never brings a zoom back");
         {
             let compositor = state.compositor.lock().await;
             assert!(compositor.benchmark_scene.is_none());
