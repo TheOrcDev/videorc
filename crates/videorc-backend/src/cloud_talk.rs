@@ -1752,6 +1752,14 @@ impl std::fmt::Debug for TalkShowState {
 }
 
 impl TalkShowState {
+    /// Plan 267 G2: the switch and the web's offer, from any room answer
+    /// (the create, a PATCH, a resume's GET), so the switch never waits on
+    /// itself to appear.
+    pub(crate) fn note_guest_channels(&mut self, room: &RoomSettingsRecord) {
+        self.guest_channels = room.guest_channels;
+        self.guest_channels_available = room.features.guest_channels;
+    }
+
     /// A room that just opened or was resumed. The stage starts as the
     /// runner's own default, the host alone on Solo (plan 224 D8): a Bring
     /// on edits this stage, so the first `stage.set` always names the host
@@ -2388,6 +2396,8 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
                     platforms,
                     open_door: false,
                     limits: created.limits.unwrap_or_default(),
+                    // Plan 267 G2: the web's offer, from the create answer.
+                    features: created.features,
                     ..RoomSettingsRecord::default()
                 },
                 Some(invite),
@@ -2515,6 +2525,7 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
         if let Some(talk) = lock(&self.slot).talk.as_mut() {
             talk.door_open = answer.room.open_door;
             talk.limits = Some(answer.room.limits);
+            talk.note_guest_channels(&answer.room);
         }
         self.hooks.emit_from(&self.slot);
         Ok(lock(&self.slot).status())
@@ -2543,8 +2554,7 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
             .await
             .map_err(anyhow::Error::new)?;
         if let Some(talk) = lock(&self.slot).talk.as_mut() {
-            talk.guest_channels = answer.room.guest_channels;
-            talk.guest_channels_available = answer.room.features.guest_channels;
+            talk.note_guest_channels(&answer.room);
         }
         self.hooks.emit_from(&self.slot);
         Ok(lock(&self.slot).status())
@@ -2568,9 +2578,10 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
             )
             .await
         {
-            Ok(_) => {
+            Ok(answer) => {
                 if let Some(talk) = lock(&self.slot).talk.as_mut() {
                     talk.platforms = platforms;
+                    talk.note_guest_channels(&answer.room);
                 }
             }
             Err(error) => {

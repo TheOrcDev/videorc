@@ -166,11 +166,10 @@ fn channel_view(room: Option<&RoomStatus>, person: &RoomPerson) -> Option<Channe
     let room = room?;
     let guest_id = person.guest_id.as_deref()?;
     let chip = channels::guest_channel_chip(room, guest_id)?;
-    let problem = channels::guest_channel_problem(room, guest_id);
     Some(ChannelView {
         chip,
-        failed: problem.is_some(),
-        problem,
+        failed: channels::guest_channel_failed(room, guest_id),
+        problem: channels::guest_channel_problem(room, guest_id),
         can_stop: channels::guest_channel_can_stop(room, guest_id),
     })
 }
@@ -1322,7 +1321,9 @@ fn moderation_dialogs(
             let copy = channels::stop_channel_copy(name);
             let entity = entity.clone();
             out.push(
+                // A destructive question: the backdrop never dismisses it.
                 Dialog::new("guest-stop-channel", &panel.confirm, copy.title.clone())
+                    .alert()
                     .size(DialogSize::Sm)
                     .description(copy.description.clone())
                     .footer(

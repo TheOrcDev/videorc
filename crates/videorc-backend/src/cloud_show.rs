@@ -1038,6 +1038,11 @@ pub struct CreateShowResponse {
     pub invite: Option<ShowInvite>,
     #[serde(default)]
     pub limits: Option<TalkLimits>,
+    /// Plan 267 G2: what the room can do (`features.guestChannels`), so a
+    /// room opens with the host's switch already offered. Absent from an
+    /// older web: nothing new is offered.
+    #[serde(default)]
+    pub features: crate::cloud_talk::RoomFeatures,
 }
 
 /// `GET /api/cloud/shows/current`. The web never stores ingest keys, so
@@ -6414,6 +6419,7 @@ mod tests {
             room: None,
             invite: None,
             limits: None,
+            features: crate::cloud_talk::RoomFeatures::default(),
         }
     }
 
@@ -7870,6 +7876,45 @@ mod tests {
                 crate::cloud_talk::CameraHandover::Return
             ]
         );
+    }
+
+    /// Plan 267 G2 (review): a room opens with the switch already offered
+    /// when the create answer says the web takes guest channels, and an
+    /// older web's answer (no `features`) opens it with nothing offered.
+    #[tokio::test(start_paused = true)]
+    async fn a_room_opens_with_guest_channels_offered_when_the_web_says_so() {
+        for (offered, features) in [(true, true), (false, false)] {
+            let harness = harness(true);
+            lock(&harness.context.slot).entitlement = talk_entitlement();
+            let mut created = created_talk();
+            created.features = crate::cloud_talk::RoomFeatures {
+                guest_channels: features,
+            };
+            *harness.context.web.create.lock().unwrap() = Some(Ok(created));
+            let context = harness.context.clone();
+            let open = tokio::spawn(async move {
+                context
+                    .open_room(Some("bearer".to_string()), room_open_params(), false)
+                    .await
+            });
+            let mut server = harness.context.connector.accept().await;
+            let _hello = server.next_frame().await;
+            server.send(welcome_talk(false));
+            let status = open.await.unwrap().unwrap();
+            let room = status.room.expect("an open room");
+            assert_eq!(room.guest_channels_available, offered);
+            assert!(!room.guest_channels, "the switch starts off (D3)");
+        }
+        // A PATCH answer (the door) keeps the offer in step with the web.
+        let harness = harness(true);
+        let _control =
+            crate::cloud_talk::open_talk_show_for_tests(&harness.context.slot, "sh_door", true);
+        let status = harness
+            .context
+            .set_door(Some("bearer".to_string()), true)
+            .await
+            .unwrap();
+        assert!(status.room.unwrap().guest_channels_available);
     }
 
     /// Plan 267 G2: the host's switch is its own PATCH (an older web that

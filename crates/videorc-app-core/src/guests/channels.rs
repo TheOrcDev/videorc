@@ -48,12 +48,21 @@ pub fn guest_channel_chip(room: &RoomStatus, guest_id: &str) -> Option<String> {
     Some(format!("{platform} · {}", state_word(&leg.state)))
 }
 
+/// The guest's channel failed: its chip takes the warning tone, with or
+/// without the platform's words.
+pub fn guest_channel_failed(room: &RoomStatus, guest_id: &str) -> bool {
+    leg_of(room, guest_id).is_some_and(|leg| leg.state == "failed")
+}
+
 /// Why the chip's channel needs a look: the platform's own words for a
-/// failed leg, shown as the chip's tooltip.
+/// failed leg, shown as the chip's tooltip. Blank words are none.
 pub fn guest_channel_problem(room: &RoomStatus, guest_id: &str) -> Option<String> {
     leg_of(room, guest_id)
         .filter(|leg| leg.state == "failed")
-        .and_then(|leg| leg.error.clone())
+        .and_then(|leg| leg.error.as_deref())
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+        .map(str::to_string)
 }
 
 /// "Stop their channel" is offered while their channel is on its way or on
@@ -119,6 +128,16 @@ mod tests {
             Some("Kick refused the stream key.")
         );
         assert_eq!(guest_channel_problem(&room, "g_bo"), None);
+        assert!(guest_channel_failed(&room, "g_cy"));
+        assert!(!guest_channel_failed(&room, "g_bo"));
+        // A failed leg with blank words still warns, with no tooltip.
+        let blank = RoomStatus::from_value(&json!({
+            "phase": "open",
+            "guestLegs": [{ "guestId": "g_z", "platform": "kick", "state": "failed", "error": "  " }]
+        }))
+        .unwrap();
+        assert!(guest_channel_failed(&blank, "g_z"));
+        assert_eq!(guest_channel_problem(&blank, "g_z"), None);
         assert_eq!(guest_channel_chip(&room, "g_nobody"), None);
         let odd = RoomStatus::from_value(&json!({
             "phase": "open",

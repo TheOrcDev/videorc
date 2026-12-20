@@ -1834,7 +1834,9 @@ export async function startFakeCloudWeb({
                 name: showId
               },
               invite: talkRoom.invite,
-              limits: talkRoom.limits
+              limits: talkRoom.limits,
+              // Plan 267 G2: the room opens with the switch offered.
+              ...(talk.guestChannels ? { features: { guestChannels: true } } : {})
             }
           : {})
       })

@@ -325,6 +325,7 @@ describe('fake cloud web: the talk-show routes against a fake agent', () => {
       // Plan 267 G2: a web that doesn't offer guest channels answers neither
       // the switch nor the feature, as an older web.
       assert.equal(patched.room.features, undefined)
+      assert.equal(answer.features, undefined, 'no offer on create either')
       const ignored = await (
         await fetch(`${web.httpOrigin}/api/cloud/shows/${showId}/room`, {
           method: 'PATCH',
