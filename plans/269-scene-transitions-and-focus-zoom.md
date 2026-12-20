@@ -97,12 +97,12 @@ speed.
 
 ### Move transitions
 
-- **Scene page → Layout → Scene transition** (replaces "Animate scene
-  changes"): a segmented control **Cut | Move**, and under Move a **Speed**
-  toggle group: Quick, Smooth, Slow (200, 320, 500 ms; default Smooth). The
-  row's line: "Move glides the camera and screen to their new places on
-  stream and in recordings." Settings → General keeps its link row, named
-  "Scene transition".
+- **Scene page → Layout**: "Animate scene changes" stays the switch (Move
+  on, Cut off; its name and role are what the parity proof and Settings →
+  General's link use), and while it is on a **Speed** row sits under it: a
+  segmented control Quick, Smooth, Slow (200, 320, 500 ms; default Smooth),
+  "How long a scene change takes to glide into place." (Changed while
+  building S5 from a Cut | Move picker: same behaviour, nothing renamed.)
 - Boxes glide to their new place on **both** the horizontal and the
   vertical stream (S4). A box matches its predecessor by its source first,
   then by kind (camera to camera, screen to screen), so with two cameras
@@ -143,8 +143,9 @@ speed.
   - macOS: `CGEventCreate(NULL)` + `CGEventGetLocation` (global points, no
     permission); the display's `CGDisplayBounds(display_id)` from the
     selected source; a window's bounds from `CGWindowListCopyWindowInfo`
-    (`kCGWindowBounds`), cached and refreshed at most 4× a second off the
-    render thread. Normalized to the captured content.
+    (`kCGWindowBounds`), looked up at most 4× a second (cached between),
+    so a window lookup costs a fraction of a millisecond a few times a
+    second. Normalized to the captured content.
   - Windows (S6): `GetCursorPos` against the DXGI output's desktop rect or
     `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`, both physical
     pixels (per-monitor DPI aware).
@@ -217,9 +218,9 @@ compositor tick at 1080p60 and 4K30) and `pnpm smoke:recording-matrix`.
 ## Risks and unknowns
 
 - **Preview smoothness.** Focus zoom adds one syscall and a few float ops
-  per tick, no allocation. The pointer read must never block: the window
-  bounds lookup is off the render thread. Measure with `pnpm perf:gpui` in
-  S8.
+  per tick, only while zoomed or easing; nothing at all otherwise. The
+  window bounds lookup runs at most 4× a second. Measure with `pnpm
+perf:gpui` in S8.
 - **Soft zoom until S3.** S1 upscales the captured area; S3 is the fix.
 - **Sharp zoom cost (S3).** A 4K capture of a 5K display raises GPU and
   memory bandwidth for every session that has Sharp zoom on, zoomed or not.
@@ -365,13 +366,12 @@ forward; the existing transition tests stay green.
 
 ## Slice S5 — Scene transition picker and speed
 
-**Goal:** Cut | Move with Quick, Smooth, Slow, on the Scene page, sent with
-every scene commit.
+**Goal:** a Speed (Quick, Smooth, Slow) under Animate scene changes on the
+Scene page, sent with every scene commit and every vertical-leg request.
 **Depends on:** S4.
 **Touches:** `crates/videorc-app-core/src/studio/settings.rs`
 (`sceneTransitionMs`), `scene_switch.rs` (send it), the Scene page Layout
-section (`apps/videorc/src/screens/scene/layout.rs`, `model.rs`), Settings
-→ General link name, `settings_page` copy.
+section (`apps/videorc/src/screens/scene/layout.rs`, `model.rs`).
 **Done when:** app-core tests: Cut sends no `transitionMs`, Move sends the
 chosen speed, an unknown stored speed falls back to 320; the Scene page
 model test shows the row; clippy clean.
