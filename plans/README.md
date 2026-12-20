@@ -1,5 +1,21 @@
 # Implementation Plans
 
+- 2026-12-20: [Plan 278](278-camera-vision-foundation.md), Camera vision
+  foundation: the pieces plans 274-277 (and 258 S10/S11) each planned on
+  their own, owned once, after Neon's cross-plan reviews. PLANNED, no
+  code. F1 a frame reader: its camera side (CPU BGRA or the macOS
+  zero-copy pixel buffer, post-effect; a pre-effect grey tap on all three
+  camera publish points, NV12 and UYVY included, only if D2 allows) and its
+  screen side (one frame on demand from macOS zero-copy, the Windows D3D11
+  store or Linux bytes, refused while hidden); F2/F4 one shared
+  `camera_face` (Vision landmarks on macOS, YuNet on Windows and Linux);
+  F3a one ONNX Runtime for Windows and Linux (static CRT, signed by us,
+  loaded only by path, glibc-checked; none on macOS) and F3b a model store
+  with checksummed first-use downloads; F5 `local_stt` behind `captions.rs`
+  (SpeechAnalyzer on macOS 26+ with the 12.0 floor kept; a streaming
+  Zipformer and Silero in sherpa-onnx on the same runtime elsewhere); F6
+  one build and smoke per platform. D1-D4 taken as the recommended
+  defaults (the owner closed the page without choosing).
 - 2026-12-20: [Plan 268](268-video-takeovers-and-countdown.md), the
   owner's pick (Q374): play MP4/WebM intro, sponsor or B-roll videos with
   their sound on stream and in recordings, and a "Starting soon" countdown
