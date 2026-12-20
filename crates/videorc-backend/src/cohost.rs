@@ -11033,7 +11033,8 @@ pub async fn set_cohost_settings(
     save_session_report(state, report);
     if !next.enabled || !next.listen {
         crate::captions::retire_marker_voice(state).await;
-        if running.is_none() {
+        // Plan 274 S1: Point may still hold the listen-only stream.
+        if running.is_none() && !crate::captions::point_holds_listen(state).await {
             crate::captions::stop_listen(state).await;
         }
     }

@@ -8569,6 +8569,19 @@ async fn start_session_with_timeline(
         let listen_state = state.clone();
         tokio::spawn(async move {
             crate::captions::resume_listen_for_capture(&listen_state).await;
+            // Plan 274 S1: Point on opens the listen-only stream for this
+            // capture too, even with no Sidekick session.
+            if crate::captions::point_holds_listen(&listen_state).await
+                || listen_state
+                    .compositor
+                    .lock()
+                    .await
+                    .point
+                    .settings()
+                    .enabled
+            {
+                crate::captions::sync_listen_for_point(&listen_state).await;
+            }
         });
     }
     let initial_stream_targets_snapshot = stream_targets_snapshot_value(&stream_targets_snapshot);

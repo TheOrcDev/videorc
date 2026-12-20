@@ -85,6 +85,10 @@ pub fn supported(action: &str) -> bool {
         // until S6), so the key is never taken from every app for nothing.
         || (action == videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE
             && cfg!(target_os = "macos"))
+        // Plan 274 S1: Point here reads the pointer the same way, so the
+        // same platforms (Windows and Linux X11 with plan 269 S6).
+        || (action == videorc_app_core::desktop::global_shortcuts::POINT_HERE
+            && cfg!(target_os = "macos"))
         || videorc_app_core::desktop::global_shortcuts::scene_slot_position(action).is_some()
 }
 impl ShortcutActions for StudioActions {
@@ -104,6 +108,17 @@ impl ShortcutActions for StudioActions {
             self.runtime.spawn(async move {
                 if let Err(error) = studio.toggle_focus_zoom().await {
                     eprintln!("[videorc-app] Focus zoom key: {error}");
+                }
+            });
+            return;
+        }
+        // Plan 274 S1: Point here is the backend's; the key only asks it.
+        // A refusal (Hide screen, no screen in the scene) draws nothing.
+        if action == videorc_app_core::desktop::global_shortcuts::POINT_HERE {
+            let studio = self.studio.clone();
+            self.runtime.spawn(async move {
+                if let Err(error) = studio.point_here().await {
+                    eprintln!("[videorc-app] Point here key: {error}");
                 }
             });
             return;
@@ -820,6 +835,15 @@ mod tests {
             videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
         ));
         assert!(!super::supported("ring-light"));
+    }
+
+    /// Plan 274 S1: Point here, where the pointer can be read.
+    #[test]
+    fn point_here_is_supported_on_macos() {
+        assert_eq!(
+            super::supported(videorc_app_core::desktop::global_shortcuts::POINT_HERE),
+            cfg!(target_os = "macos")
+        );
     }
 
     /// Plan 269 S1: so is Focus zoom's, where the pointer can be read.

@@ -259,6 +259,7 @@ mod repair;
 mod repair_service;
 mod replay_buffer;
 mod resource_authority;
+mod say_point;
 mod scene;
 mod scene_geometry;
 mod scheduled_streams;
@@ -6596,6 +6597,12 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         // Plan 269 S1: Focus zoom in and out, and the debug pointer.
         | "compositor.focusZoom.set"
         | "test.focusZoom.pointer"
+        // Plan 274 S1: Point's settings, the Point here key, the clear, and
+        // the debug utterance.
+        | "point.set"
+        | "point.mark"
+        | "point.clear"
+        | "test.point.utterance"
         | "sessions.rename"
         | "sessions.duplicate"
         | "liveChat.start"
@@ -6951,6 +6958,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "compositor.status"
         // Plan 269 S1: Focus zoom as the backend holds it.
         | "compositor.focusZoom.get"
+        // Plan 274 S1: Point as the backend holds it.
+        | "point.get"
         | "preview.debug.sample"
         | "preview.camera.status"
         | "preview.screen.status"
@@ -16294,6 +16303,64 @@ async fn handle_text_message_with_role(
                 )
             } else {
                 ServerResponse::ok(command.id, compositor::focus_zoom_status(state).await)
+            }
+        }
+        "point.set" => match serde_json::from_value::<protocol::PointSetParams>(command.params) {
+            Ok(params) => {
+                ServerResponse::ok(command.id, compositor::set_point(state, params).await)
+            }
+            Err(error) => ServerResponse::error(command.id, "invalid-params", error.to_string()),
+        },
+        "point.get" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "point.get does not accept parameters.",
+                )
+            } else {
+                ServerResponse::ok(command.id, compositor::point_status(state).await)
+            }
+        }
+        "point.mark" => {
+            let params = if rpc_params_are_empty(&command.params) {
+                Ok(protocol::PointMarkParams::default())
+            } else {
+                serde_json::from_value::<protocol::PointMarkParams>(command.params)
+            };
+            match params {
+                Ok(params) => match compositor::point_mark(state, params).await {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err(refusal) => {
+                        ServerResponse::error(command.id, refusal.code, refusal.message)
+                    }
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "point.clear" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "point.clear does not accept parameters.",
+                )
+            } else {
+                ServerResponse::ok(command.id, compositor::point_clear(state).await)
+            }
+        }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.point.utterance" => {
+            match serde_json::from_value::<protocol::PointUtteranceParams>(command.params) {
+                Ok(params) => ServerResponse::ok(
+                    command.id,
+                    compositor::test_point_utterance(state, params).await,
+                ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
             }
         }
         // Debug builds with the smoke switch only (`smoke_or_test_method`).

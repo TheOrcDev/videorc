@@ -1,0 +1,1538 @@
+//! Point (plan 274 S1): "look at this" draws a ring where the pointer was
+//! when the word was said, on every output; the Point here key does the same
+//! without a word.
+//!
+//! Everything here is pure except [`PointControl`], the one mutex that the
+//! RPCs, Sidekick's listening (`captions.rs`) and the render loop share:
+//!
+//! - The grammar ([`parse`]) finds pointing phrases ("look at this", "right
+//!   here"), look words ("circle this", "zoom in on that") and clears ("never
+//!   mind", "clear that") in a transcript part, each with the byte offset of
+//!   the word that points. It is a fixed list, never a model: it never
+//!   guesses, and a bare "okay" never clears (creators say it mid-sentence).
+//! - The pointer history ([`PointerHistory`]) keeps 4 s of where the pointer
+//!   was, sampled at 30 Hz by the render loop while Point is on. A phrase is
+//!   placed where the pointer was when its pointing word was spoken, not
+//!   where it drifted to by the time the text arrived (0.3 to 1 s later).
+//! - The mark ([`PointMark`]) eases in over 150 ms, holds (3 s by default)
+//!   and fades over 300 ms; with Reduce Motion it appears and disappears.
+//!   There is never more than one: a second mark replaces the first.
+//!
+//! The mark lives in the base capture source's own fractions (the same
+//! space as Focus zoom's [`SourcePoint`]), so it rides a scene glide and a
+//! zoom. The compositor draws it after the scene on the primary, stream and
+//! program legs; the ISO legs never get it (plan 274 D6). Hide screen, a
+//! takeover on air, a performance check or a scene with no screen removes
+//! it in the same tick.
+//!
+//! Privacy: pointer samples stay in this process for 4 s and are dropped
+//! when Point turns off; transcript text is matched and dropped, never
+//! stored or logged here.
+
+use std::collections::VecDeque;
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
+
+use crate::focus_zoom::{SourcePoint, base_source_index};
+use crate::protocol::{
+    PointHearing, PointLook, PointSetParams, PointStatus, Scene, SourceSelection,
+};
+
+/// The event every change of Point's status goes out as.
+pub const CHANGED_EVENT: &str = "point.changed";
+
+/// How long a mark eases in.
+pub const EASE_IN: Duration = Duration::from_millis(150);
+/// How long a mark fades out after its hold.
+pub const FADE_OUT: Duration = Duration::from_millis(300);
+/// The default hold (plan 274: 3 s; the app offers 2, 3 and 5).
+pub const DEFAULT_HOLD: Duration = Duration::from_secs(3);
+pub const MIN_HOLD: Duration = Duration::from_secs(1);
+pub const MAX_HOLD: Duration = Duration::from_secs(10);
+
+/// How far back the pointer history reaches. A phrase whose pointing word is
+/// older than this is dropped: it is too late to mean anything.
+pub const HISTORY_SPAN: Duration = Duration::from_secs(4);
+/// The history's sampling interval (30 Hz).
+pub const SAMPLE_EVERY: Duration = Duration::from_millis(33);
+/// A sample this close to the spoken moment answers it.
+pub const MATCH_WINDOW: Duration = Duration::from_millis(100);
+const HISTORY_CAPACITY: usize = 128;
+
+pub const NO_SCREEN_REASON: &str = "Point needs a screen or window in the scene.";
+pub const HIDDEN_REASON: &str = "Point is off while the screen is hidden.";
+pub const TAKEOVER_REASON: &str = "Point is off while a takeover screen is on air.";
+pub const BENCHMARK_REASON: &str = "Point is off during a performance check.";
+pub const PLATFORM_REASON: &str =
+    "Point here needs the pointer, and Videorc can't read it on this computer yet.";
+
+// ---------------------------------------------------------------------------
+// Grammar
+// ---------------------------------------------------------------------------
+
+/// What a phrase asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointCommand {
+    /// Mark where the pointer was; `Some` when a look word chose the look
+    /// ("zoom in on this"), `None` for the default look.
+    Point(Option<PointLook>),
+    /// Remove the mark now.
+    Clear,
+}
+
+/// One command found in a transcript part. `anchor` is the byte offset of
+/// the word that points ("this", "here"), or of the clear phrase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointPhrase {
+    pub command: PointCommand,
+    pub anchor: usize,
+}
+
+struct Token {
+    word: String,
+    start: usize,
+}
+
+fn tokens(text: &str) -> Vec<Token> {
+    let mut result = Vec::new();
+    let mut start = None;
+    for (index, c) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        if c.is_alphanumeric() || c == '\'' || c == '’' {
+            start.get_or_insert(index);
+        } else if let Some(start) = start.take() {
+            result.push(Token {
+                word: text[start..index].to_lowercase().replace('’', "'"),
+                start,
+            });
+        }
+    }
+    result
+}
+
+fn is_target(word: &str) -> bool {
+    matches!(word, "this" | "that" | "here")
+}
+
+/// "that" used as a conjunction, not as a pointer: "highlight that this
+/// matters", "circle that we…".
+fn conjunction_follows(next: Option<&str>) -> bool {
+    matches!(
+        next,
+        Some(
+            "this"
+                | "the"
+                | "it"
+                | "we"
+                | "you"
+                | "i"
+                | "they"
+                | "he"
+                | "she"
+                | "there"
+                | "a"
+                | "an"
+                | "is"
+                | "was"
+                | "if"
+        )
+    )
+}
+
+fn negated(words: &[Token], at: usize) -> bool {
+    at > 0
+        && matches!(
+            words[at - 1].word.as_str(),
+            "don't" | "dont" | "not" | "never" | "didn't" | "doesn't"
+        )
+}
+
+/// Every Point command in `text`, in the order spoken.
+pub fn parse(text: &str) -> Vec<PointPhrase> {
+    let words = tokens(text);
+    let word = |index: usize| words.get(index).map(|token| token.word.as_str());
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let here = words[i].word.as_str();
+        // Clears first: "never mind" must not read as a negation.
+        match (here, word(i + 1)) {
+            ("never", Some("mind")) | ("nevermind", _) => {
+                found.push(PointPhrase {
+                    command: PointCommand::Clear,
+                    anchor: words[i].start,
+                });
+                i += if here == "never" { 2 } else { 1 };
+                continue;
+            }
+            ("clear", Some("that")) => {
+                found.push(PointPhrase {
+                    command: PointCommand::Clear,
+                    anchor: words[i].start,
+                });
+                i += 2;
+                continue;
+            }
+            ("clear", Some("the"))
+                if matches!(word(i + 2), Some("circle" | "highlight" | "mark" | "zoom")) =>
+            {
+                found.push(PointPhrase {
+                    command: PointCommand::Clear,
+                    anchor: words[i].start,
+                });
+                i += 3;
+                continue;
+            }
+            _ => {}
+        }
+        if negated(&words, i) {
+            i += 1;
+            continue;
+        }
+        // Look words: circle|highlight|zoom (in|into) (on) this|that|here.
+        let look = match here {
+            "circle" => Some(PointLook::Circle),
+            "highlight" => Some(PointLook::Highlight),
+            "zoom" => Some(PointLook::Zoom),
+            _ => None,
+        };
+        if let Some(look) = look {
+            let mut j = i + 1;
+            if look == PointLook::Zoom && matches!(word(j), Some("in" | "into")) {
+                j += 1;
+            }
+            if matches!(word(j), Some("on")) {
+                j += 1;
+            }
+            if let Some(target) = word(j)
+                && is_target(target)
+                && !(target == "that" && conjunction_follows(word(j + 1)))
+            {
+                found.push(PointPhrase {
+                    command: PointCommand::Point(Some(look)),
+                    anchor: words[j].start,
+                });
+                i = j + 1;
+                continue;
+            }
+        }
+        // look at this|that
+        if here == "look"
+            && word(i + 1) == Some("at")
+            && matches!(word(i + 2), Some("this" | "that"))
+        {
+            found.push(PointPhrase {
+                command: PointCommand::Point(None),
+                anchor: words[i + 2].start,
+            });
+            i += 3;
+            continue;
+        }
+        // see this | check this|that out
+        if here == "see"
+            && word(i + 1) == Some("this")
+            && !matches!(word(i + 2), Some("is" | "was" | "isn't" | "means"))
+        {
+            found.push(PointPhrase {
+                command: PointCommand::Point(None),
+                anchor: words[i + 1].start,
+            });
+            i += 2;
+            continue;
+        }
+        if here == "check"
+            && matches!(word(i + 1), Some("this" | "that"))
+            && word(i + 2) == Some("out")
+        {
+            found.push(PointPhrase {
+                command: PointCommand::Point(None),
+                anchor: words[i + 1].start,
+            });
+            i += 3;
+            continue;
+        }
+        // right here | over here
+        if matches!(here, "right" | "over") && word(i + 1) == Some("here") {
+            found.push(PointPhrase {
+                command: PointCommand::Point(None),
+                anchor: words[i + 1].start,
+            });
+            i += 2;
+            continue;
+        }
+        // this one|button|line|error|thing
+        if here == "this"
+            && matches!(
+                word(i + 1),
+                Some("one" | "button" | "line" | "error" | "thing")
+            )
+        {
+            found.push(PointPhrase {
+                command: PointCommand::Point(None),
+                anchor: words[i].start,
+            });
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Where in an utterance a word was said, as seconds on the utterance's
+/// timeline: the gateway stream gives a start per utterance, not per word,
+/// so the word's time is estimated by its position in the text (characters
+/// over duration). `end` before `start` is read as a zero-length utterance.
+pub fn estimate_word_offset(start: f64, end: f64, text: &str, anchor: usize) -> f64 {
+    let total = text.chars().count();
+    if total == 0 || !(end > start) {
+        return start;
+    }
+    let before = text
+        .get(..anchor.min(text.len()))
+        .map_or(0, |head| head.chars().count());
+    start + (end - start) * (before as f64 / total as f64)
+}
+
+// ---------------------------------------------------------------------------
+// Pointer history
+// ---------------------------------------------------------------------------
+
+/// Where the pointer was at a spoken moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PointerAt {
+    Found(SourcePoint),
+    /// The moment is older than the history: too late to mean anything.
+    TooLate,
+    /// No sample near it (the pointer was off the screen, or no history).
+    Unknown,
+}
+
+/// The last [`HISTORY_SPAN`] of pointer samples, oldest first.
+#[derive(Debug, Default, Clone)]
+pub struct PointerHistory {
+    samples: VecDeque<(Instant, SourcePoint)>,
+}
+
+fn distance(a: Instant, b: Instant) -> Duration {
+    if a > b { a - b } else { b - a }
+}
+
+impl PointerHistory {
+    /// Add a sample, at most one per [`SAMPLE_EVERY`], dropping what is
+    /// older than the span.
+    pub fn push(&mut self, at: Instant, point: SourcePoint) {
+        if let Some((last, _)) = self.samples.back()
+            && at.saturating_duration_since(*last) < SAMPLE_EVERY
+        {
+            return;
+        }
+        self.samples.push_back((at, point));
+        while self.samples.len() > HISTORY_CAPACITY
+            || self
+                .samples
+                .front()
+                .is_some_and(|(first, _)| at.saturating_duration_since(*first) > HISTORY_SPAN)
+        {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Whether the history wants a sample at `at` (the render loop asks
+    /// before reading the pointer, so most ticks at 60 fps read nothing).
+    pub fn wants_sample(&self, at: Instant) -> bool {
+        self.samples
+            .back()
+            .is_none_or(|(last, _)| at.saturating_duration_since(*last) >= SAMPLE_EVERY)
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    #[cfg(test)]
+    pub fn sample_count(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// The pointer at `when`, judged at `now`.
+    pub fn at(&self, when: Instant, now: Instant) -> PointerAt {
+        if now.saturating_duration_since(when) > HISTORY_SPAN {
+            return PointerAt::TooLate;
+        }
+        self.samples
+            .iter()
+            .map(|(at, point)| (distance(*at, when), *point))
+            .min_by_key(|(gap, _)| *gap)
+            .filter(|(gap, _)| *gap <= MATCH_WINDOW)
+            .map_or(PointerAt::Unknown, |(_, point)| PointerAt::Found(point))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The mark
+// ---------------------------------------------------------------------------
+
+/// One mark on the picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointMark {
+    pub id: u64,
+    pub point: SourcePoint,
+    pub look: PointLook,
+    pub hold: Duration,
+    pub started_at: Instant,
+    /// Reduce Motion: no ease in, no fade.
+    pub instant: bool,
+}
+
+impl PointMark {
+    /// The mark's opacity at `now`: 0 to 1, eased in, held, faded out.
+    /// `None` once it has gone.
+    pub fn opacity_at(&self, now: Instant) -> Option<f32> {
+        let t = now.saturating_duration_since(self.started_at);
+        if self.instant {
+            return (t < self.hold).then_some(1.0);
+        }
+        if t < EASE_IN {
+            return Some(ease_out(t.as_secs_f64() / EASE_IN.as_secs_f64()) as f32);
+        }
+        let held = EASE_IN + self.hold;
+        if t < held {
+            return Some(1.0);
+        }
+        let fading = t - held;
+        (fading < FADE_OUT).then(|| (1.0 - fading.as_secs_f64() / FADE_OUT.as_secs_f64()) as f32)
+    }
+
+    /// When the mark is gone.
+    #[cfg(test)]
+    pub fn ends_at(&self) -> Instant {
+        if self.instant {
+            self.started_at + self.hold
+        } else {
+            self.started_at + EASE_IN + self.hold + FADE_OUT
+        }
+    }
+}
+
+/// `ease_out_cubic`: a quick start and a soft landing.
+fn ease_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Clamp a requested hold; a zero or missing one is the default.
+pub fn clamp_hold(hold_ms: u32) -> Duration {
+    if hold_ms == 0 {
+        return DEFAULT_HOLD;
+    }
+    Duration::from_millis(u64::from(hold_ms)).clamp(MIN_HOLD, MAX_HOLD)
+}
+
+// ---------------------------------------------------------------------------
+// The control
+// ---------------------------------------------------------------------------
+
+/// What the creator chose.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointSettings {
+    pub enabled: bool,
+    pub look: PointLook,
+    pub hold: Duration,
+    pub reduce_motion: bool,
+    /// The cloud AI consent the app last sent (voice only).
+    pub consent: bool,
+}
+
+impl Default for PointSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            look: PointLook::Circle,
+            hold: DEFAULT_HOLD,
+            reduce_motion: false,
+            consent: false,
+        }
+    }
+}
+
+impl PointSettings {
+    /// `params` applied over these settings.
+    pub fn with(self, params: &PointSetParams) -> Self {
+        Self {
+            enabled: params.enabled.unwrap_or(self.enabled),
+            look: params.look.unwrap_or(self.look),
+            hold: params.hold_ms.map_or(self.hold, clamp_hold),
+            reduce_motion: params.reduce_motion.unwrap_or(self.reduce_motion),
+            consent: params.consent.unwrap_or(self.consent),
+        }
+    }
+}
+
+/// What decides whether a mark can show: the program scene, Hide screen, a
+/// takeover on air, a performance check, and whether the pointer can be
+/// read (macOS, or the debug pointer).
+#[derive(Debug, Clone, Copy)]
+pub struct PointWorld<'a> {
+    pub scene: Option<&'a Scene>,
+    pub hidden: bool,
+    pub takeover: bool,
+    pub benchmark: bool,
+    pub pointer_readable: bool,
+}
+
+/// Why a mark can't show right now, if it can't.
+pub fn unavailable_reason(world: PointWorld<'_>) -> Option<&'static str> {
+    if world.benchmark {
+        Some(BENCHMARK_REASON)
+    } else if world.hidden {
+        Some(HIDDEN_REASON)
+    } else if world.takeover {
+        Some(TAKEOVER_REASON)
+    } else if world.scene.and_then(base_source_index).is_none() {
+        Some(NO_SCREEN_REASON)
+    } else if !world.pointer_readable {
+        Some(PLATFORM_REASON)
+    } else {
+        None
+    }
+}
+
+/// What happened to a heard phrase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    Marked,
+    Cleared,
+    /// The pointing word is older than the history.
+    TooLate,
+    /// No pointer sample near the spoken moment.
+    NoPointer,
+    /// Point is off, or nothing to clear.
+    Ignored,
+}
+
+#[derive(Debug, Default)]
+struct PointState {
+    settings: PointSettings,
+    mark: Option<PointMark>,
+    next_id: u64,
+    history: PointerHistory,
+    /// The Point here key, waiting for the next tick to read the pointer.
+    pending_key: Option<Option<PointLook>>,
+    hearing: PointHearing,
+    /// Whether the last status clients heard said a mark was up.
+    reported_marking: bool,
+}
+
+/// Point's settings, its one mark and the pointer history, shared by the
+/// RPCs, the listening and the render loop.
+#[derive(Debug, Default)]
+pub struct PointControl {
+    state: StdMutex<PointState>,
+}
+
+/// What one render tick asks of the control.
+pub struct PointTick<'a> {
+    pub world: PointWorld<'a>,
+    pub selection: Option<&'a SourceSelection>,
+    /// The debug pointer (`test.focusZoom.pointer`), which replaces the
+    /// real one.
+    pub pointer_override: Option<SourcePoint>,
+    pub now: Instant,
+}
+
+/// One tick's mark, as the compositor draws it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointFrame {
+    pub id: u64,
+    pub point: SourcePoint,
+    pub look: PointLook,
+    pub opacity: f32,
+}
+
+/// The tick's answer: the mark to draw, and whether a mark came or went
+/// (so the caller tells the app for its "Pointing" chip).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PointTickResult {
+    pub frame: Option<PointFrame>,
+    pub marking_changed: bool,
+}
+
+impl PointControl {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PointState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn settings(&self) -> PointSettings {
+        self.lock().settings
+    }
+
+    /// Store new settings; turning Point off drops the history (and any
+    /// mark a voice placed stays until it fades).
+    pub fn set(&self, params: &PointSetParams) -> PointSettings {
+        let mut state = self.lock();
+        state.settings = state.settings.with(params);
+        if !state.settings.enabled {
+            state.history.clear();
+        }
+        state.settings
+    }
+
+    pub fn set_hearing(&self, hearing: PointHearing) -> bool {
+        let mut state = self.lock();
+        let changed = state.hearing != hearing;
+        state.hearing = hearing;
+        changed
+    }
+
+    /// The Point here key: the next tick marks where the pointer is then.
+    pub fn press(&self, look: Option<PointLook>) {
+        self.lock().pending_key = Some(look);
+    }
+
+    /// Remove the mark now. Whether there was one.
+    pub fn clear(&self) -> bool {
+        let mut state = self.lock();
+        state.pending_key = None;
+        state.mark.take().is_some()
+    }
+
+    fn place(state: &mut PointState, point: SourcePoint, look: Option<PointLook>, now: Instant) {
+        state.next_id = state.next_id.wrapping_add(1);
+        state.mark = Some(PointMark {
+            id: state.next_id,
+            point,
+            look: look.unwrap_or(state.settings.look),
+            hold: state.settings.hold,
+            started_at: now,
+            instant: state.settings.reduce_motion,
+        });
+    }
+
+    /// A phrase heard by the listening, its pointing word said at `said_at`.
+    /// The caller has already checked the voice gates.
+    pub fn hear(&self, command: PointCommand, said_at: Instant, now: Instant) -> Heard {
+        let mut state = self.lock();
+        if !state.settings.enabled {
+            return Heard::Ignored;
+        }
+        match command {
+            PointCommand::Clear => {
+                if state
+                    .mark
+                    .is_some_and(|mark| mark.opacity_at(now).is_some())
+                {
+                    state.mark = None;
+                    Heard::Cleared
+                } else {
+                    Heard::Ignored
+                }
+            }
+            PointCommand::Point(look) => match state.history.at(said_at, now) {
+                PointerAt::Found(point) => {
+                    Self::place(&mut state, point, look, now);
+                    Heard::Marked
+                }
+                PointerAt::TooLate => Heard::TooLate,
+                PointerAt::Unknown => Heard::NoPointer,
+            },
+        }
+    }
+
+    /// Advance one tick. `read_pointer` is called only while Point is on and
+    /// the history wants a sample, or while the key waits; never while the
+    /// debug pointer is set, and never while a mark can't show.
+    pub fn tick(
+        &self,
+        tick: PointTick<'_>,
+        read_pointer: impl FnOnce(&SourceSelection) -> Option<SourcePoint>,
+    ) -> PointTickResult {
+        let mut state = self.lock();
+        let was_marking = state.reported_marking;
+        let now = tick.now;
+        if unavailable_reason(PointWorld {
+            // The pointer check is the key's alone; the rest end a mark.
+            pointer_readable: true,
+            ..tick.world
+        })
+        .is_some()
+        {
+            // Hide screen, a takeover, a check or a scene with no screen:
+            // the mark goes in this tick, the key is dropped, and nothing
+            // is sampled (the hidden screen is never pointed at).
+            state.mark = None;
+            state.pending_key = None;
+            state.history.clear();
+            state.reported_marking = false;
+            return PointTickResult {
+                frame: None,
+                marking_changed: was_marking,
+            };
+        }
+        let wants = state.pending_key.is_some()
+            || (state.settings.enabled && state.history.wants_sample(now));
+        if wants {
+            let pointer = match tick.pointer_override {
+                Some(point) => Some(point),
+                None => tick.selection.and_then(read_pointer),
+            };
+            if let Some(point) = pointer
+                && state.settings.enabled
+            {
+                state.history.push(now, point);
+            }
+            if let Some(look) = state.pending_key.take()
+                && let Some(point) = pointer
+            {
+                Self::place(&mut state, point, look, now);
+            }
+        }
+        let frame = state.mark.and_then(|mark| {
+            mark.opacity_at(now).map(|opacity| PointFrame {
+                id: mark.id,
+                point: mark.point,
+                look: mark.look,
+                opacity,
+            })
+        });
+        if frame.is_none() {
+            state.mark = None;
+        }
+        state.reported_marking = frame.is_some();
+        PointTickResult {
+            frame,
+            marking_changed: was_marking != frame.is_some(),
+        }
+    }
+
+    /// Whether a mark is up now.
+    #[cfg(test)]
+    pub fn marking(&self, now: Instant) -> bool {
+        self.lock()
+            .mark
+            .is_some_and(|mark| mark.opacity_at(now).is_some())
+    }
+
+    /// The status as clients see it.
+    pub fn status(&self, world: PointWorld<'_>, now: Instant) -> PointStatus {
+        let state = self.lock();
+        let reason = unavailable_reason(world);
+        PointStatus {
+            enabled: state.settings.enabled,
+            look: state.settings.look,
+            hold_ms: state.settings.hold.as_millis() as u32,
+            reduce_motion: state.settings.reduce_motion,
+            available: reason.is_none(),
+            unavailable_reason: reason.map(str::to_string),
+            marking: state
+                .mark
+                .is_some_and(|mark| mark.opacity_at(now).is_some()),
+            hearing: state.hearing.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn history_len(&self) -> usize {
+        self.lock().history.sample_count()
+    }
+}
+
+/// When a phrase's pointing word was said, as an `Instant`: the word's
+/// offset and the audio timeline's position now are on the same timeline,
+/// so the word was said `now_offset - word_offset` seconds ago.
+pub fn said_at(now: Instant, now_offset: f64, word_offset: f64) -> Instant {
+    let ago = (now_offset - word_offset).max(0.0);
+    if !ago.is_finite() {
+        return now;
+    }
+    now.checked_sub(Duration::from_secs_f64(ago.min(3_600.0)))
+        .unwrap_or(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{SceneSource, SceneSourceKind, SceneTransform};
+
+    fn fired(text: &str) -> Vec<(PointCommand, String)> {
+        parse(text)
+            .into_iter()
+            .map(|phrase| {
+                let word: String = text[phrase.anchor..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '\'')
+                    .collect();
+                (phrase.command, word.to_lowercase())
+            })
+            .collect()
+    }
+
+    const P: PointCommand = PointCommand::Point(None);
+    const CIRCLE: PointCommand = PointCommand::Point(Some(PointLook::Circle));
+    const HIGHLIGHT: PointCommand = PointCommand::Point(Some(PointLook::Highlight));
+    const ZOOM: PointCommand = PointCommand::Point(Some(PointLook::Zoom));
+    const CLEAR: PointCommand = PointCommand::Clear;
+
+    /// The grammar table: each phrase and the one command it gives (with
+    /// the word it anchors on), or none.
+    #[test]
+    fn the_grammar_table() {
+        let table: &[(&str, Option<(PointCommand, &str)>)] = &[
+            // Pointing phrases.
+            ("look at this", Some((P, "this"))),
+            ("Look at this.", Some((P, "this"))),
+            ("okay, look at this error", Some((P, "this"))),
+            ("look at that", Some((P, "that"))),
+            ("Look at that!", Some((P, "that"))),
+            ("so look at this one here", Some((P, "this"))),
+            ("this one", Some((P, "this"))),
+            ("click this button", Some((P, "this"))),
+            ("this line is the bug", Some((P, "this"))),
+            ("see this error", Some((P, "this"))),
+            ("this thing keeps failing", Some((P, "this"))),
+            ("right here", Some((P, "here"))),
+            ("it's right here.", Some((P, "here"))),
+            ("over here", Some((P, "here"))),
+            ("and over here we have the logs", Some((P, "here"))),
+            ("see this", Some((P, "this"))),
+            ("do you see this?", Some((P, "this"))),
+            ("check this out", Some((P, "this"))),
+            ("Check that out.", Some((P, "that"))),
+            ("Sidekick, look at this", Some((P, "this"))),
+            ("sidekick look at that", Some((P, "that"))),
+            ("LOOK AT THIS", Some((P, "this"))),
+            ("look   at\tthis", Some((P, "this"))),
+            // Look words.
+            ("circle this", Some((CIRCLE, "this"))),
+            ("circle that", Some((CIRCLE, "that"))),
+            ("circle here", Some((CIRCLE, "here"))),
+            ("highlight this", Some((HIGHLIGHT, "this"))),
+            ("highlight that one", Some((HIGHLIGHT, "that"))),
+            ("zoom in on this", Some((ZOOM, "this"))),
+            ("zoom in on that", Some((ZOOM, "that"))),
+            ("zoom on this", Some((ZOOM, "this"))),
+            ("zoom into this", Some((ZOOM, "this"))),
+            ("zoom in here", Some((ZOOM, "here"))),
+            ("let's zoom in on this function", Some((ZOOM, "this"))),
+            ("Sidekick, circle this", Some((CIRCLE, "this"))),
+            // Clears.
+            ("never mind", Some((CLEAR, "never"))),
+            ("Never mind.", Some((CLEAR, "never"))),
+            ("nevermind", Some((CLEAR, "nevermind"))),
+            ("clear that", Some((CLEAR, "clear"))),
+            ("clear the circle", Some((CLEAR, "clear"))),
+            ("clear the highlight", Some((CLEAR, "clear"))),
+            ("clear the mark", Some((CLEAR, "clear"))),
+            ("oh never mind, it's fine", Some((CLEAR, "never"))),
+            // Near misses that must not fire.
+            ("this is fine", None),
+            ("here we go", None),
+            ("look at the time", None),
+            ("okay", None),
+            ("okay, notice how it builds", None),
+            ("ok so", None),
+            ("I think this works", None),
+            ("that's it", None),
+            ("we're here today", None),
+            ("look here", None),
+            ("looking at this", None),
+            ("I'll circle back to this", None),
+            ("highlight that this matters", None),
+            ("highlight that the build failed", None),
+            ("zoom out", None),
+            ("zoom in", None),
+            ("don't look at this", None),
+            ("never look at that", None),
+            ("you see this is why", None),
+            ("check this", None),
+            ("clear the cache", None),
+            ("clear it", None),
+            ("mind the gap", None),
+            ("these ones", None),
+            ("", None),
+        ];
+        assert!(table.len() >= 60, "{} phrases", table.len());
+        for (text, expected) in table {
+            let got = fired(text);
+            let expected: Vec<(PointCommand, String)> = expected
+                .iter()
+                .map(|(command, word)| (*command, (*word).to_string()))
+                .collect();
+            assert_eq!(got, expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn two_commands_in_one_utterance_come_in_order() {
+        let got = fired("look at this, no wait, never mind, over here");
+        assert_eq!(
+            got,
+            vec![
+                (P, "this".to_string()),
+                (CLEAR, "never".to_string()),
+                (P, "here".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_marker_command_is_not_a_point() {
+        // "Sidekick, mark this" belongs to the voice markers.
+        assert!(parse("sidekick mark this").is_empty());
+        assert!(parse("sidekick, mark here").is_empty());
+    }
+
+    #[test]
+    fn the_word_time_is_its_place_in_the_utterance() {
+        let text = "okay look at this";
+        let anchor = text.find("this").unwrap();
+        let offset = estimate_word_offset(10.0, 12.0, text, anchor);
+        assert!(
+            (offset - (10.0 + 2.0 * 13.0 / 17.0)).abs() < 1e-9,
+            "{offset}"
+        );
+        assert_eq!(estimate_word_offset(5.0, 5.0, text, anchor), 5.0);
+        assert_eq!(estimate_word_offset(5.0, 4.0, text, anchor), 5.0);
+        assert_eq!(estimate_word_offset(5.0, 6.0, "", 0), 5.0);
+    }
+
+    #[test]
+    fn said_at_maps_the_timeline_onto_now() {
+        let now = Instant::now() + Duration::from_secs(10);
+        assert_eq!(said_at(now, 20.0, 19.0), now - Duration::from_secs(1));
+        // A word "after" now (an estimate past the audio sent) is now.
+        assert_eq!(said_at(now, 20.0, 21.0), now);
+        assert_eq!(said_at(now, f64::NAN, 1.0), now);
+    }
+
+    fn pt(x: f64, y: f64) -> SourcePoint {
+        SourcePoint { x, y }
+    }
+
+    #[test]
+    fn the_history_answers_with_the_nearest_sample() {
+        let start = Instant::now();
+        let mut history = PointerHistory::default();
+        for i in 0..60_u32 {
+            history.push(
+                start + Duration::from_millis(u64::from(i) * 50),
+                pt(f64::from(i) / 100.0, 0.5),
+            );
+        }
+        let now = start + Duration::from_millis(3_000);
+        assert_eq!(
+            history.at(start + Duration::from_millis(1_010), now),
+            PointerAt::Found(pt(0.2, 0.5))
+        );
+        assert_eq!(
+            history.at(start + Duration::from_millis(1_030), now),
+            PointerAt::Found(pt(0.21, 0.5))
+        );
+    }
+
+    #[test]
+    fn a_phrase_older_than_the_history_is_too_late() {
+        let start = Instant::now();
+        let mut history = PointerHistory::default();
+        let mut at = start;
+        while at < start + Duration::from_secs(10) {
+            history.push(at, pt(0.5, 0.5));
+            at += Duration::from_millis(33);
+        }
+        let now = at;
+        assert_eq!(
+            history.at(now - Duration::from_millis(4_100), now),
+            PointerAt::TooLate
+        );
+        assert!(matches!(
+            history.at(now - Duration::from_millis(3_900), now),
+            PointerAt::Found(_)
+        ));
+        // Never more than 4 s of samples.
+        assert!(
+            history.sample_count() <= 4_000 / 33 + 2,
+            "{}",
+            history.sample_count()
+        );
+    }
+
+    #[test]
+    fn no_sample_near_the_moment_is_unknown() {
+        let start = Instant::now();
+        let mut history = PointerHistory::default();
+        history.push(start, pt(0.1, 0.1));
+        assert_eq!(
+            history.at(
+                start + Duration::from_millis(500),
+                start + Duration::from_secs(1)
+            ),
+            PointerAt::Unknown
+        );
+        assert_eq!(
+            PointerHistory::default().at(start, start),
+            PointerAt::Unknown
+        );
+    }
+
+    #[test]
+    fn the_history_samples_at_thirty_hertz() {
+        let start = Instant::now();
+        let mut history = PointerHistory::default();
+        for i in 0..60_u64 {
+            // 60 fps ticks for one second.
+            history.push(start + Duration::from_micros(i * 16_667), pt(0.5, 0.5));
+        }
+        assert!(
+            (29..=31).contains(&history.sample_count()),
+            "{}",
+            history.sample_count()
+        );
+    }
+
+    fn mark(instant: bool) -> PointMark {
+        PointMark {
+            id: 1,
+            point: pt(0.5, 0.5),
+            look: PointLook::Circle,
+            hold: DEFAULT_HOLD,
+            started_at: Instant::now(),
+            instant,
+        }
+    }
+
+    #[test]
+    fn a_mark_eases_in_holds_and_fades() {
+        let mark = mark(false);
+        let at = |ms: u64| mark.opacity_at(mark.started_at + Duration::from_millis(ms));
+        assert_eq!(at(0), Some(0.0));
+        let early = at(75).unwrap();
+        assert!(early > 0.5 && early < 1.0, "{early}");
+        assert_eq!(at(150), Some(1.0));
+        assert_eq!(at(3_149), Some(1.0));
+        let fading = at(3_300).unwrap();
+        assert!(fading > 0.4 && fading < 0.6, "{fading}");
+        assert_eq!(at(3_450), None);
+        assert_eq!(
+            mark.ends_at(),
+            mark.started_at + Duration::from_millis(3_450)
+        );
+    }
+
+    #[test]
+    fn reduce_motion_appears_and_disappears() {
+        let mark = mark(true);
+        let at = |ms: u64| mark.opacity_at(mark.started_at + Duration::from_millis(ms));
+        assert_eq!(at(0), Some(1.0));
+        assert_eq!(at(2_999), Some(1.0));
+        assert_eq!(at(3_000), None);
+    }
+
+    #[test]
+    fn holds_are_clamped() {
+        assert_eq!(clamp_hold(0), DEFAULT_HOLD);
+        assert_eq!(clamp_hold(2_000), Duration::from_secs(2));
+        assert_eq!(clamp_hold(60_000), MAX_HOLD);
+        assert_eq!(clamp_hold(10), MIN_HOLD);
+    }
+
+    fn transform() -> SceneTransform {
+        SceneTransform {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            crop_left: 0.0,
+            crop_top: 0.0,
+            crop_right: 0.0,
+            crop_bottom: 0.0,
+        }
+    }
+
+    fn scene(kind: SceneSourceKind) -> Scene {
+        Scene {
+            id: "scene".into(),
+            name: "Scene".into(),
+            sources: vec![SceneSource {
+                id: "s".into(),
+                name: "s".into(),
+                kind,
+                device_id: None,
+                transform: transform(),
+                default_transform: transform(),
+                visible: true,
+                locked: false,
+            }],
+            outputs: Vec::new(),
+            background: None,
+        }
+    }
+
+    fn world(scene: &Scene) -> PointWorld<'_> {
+        PointWorld {
+            scene: Some(scene),
+            hidden: false,
+            takeover: false,
+            benchmark: false,
+            pointer_readable: true,
+        }
+    }
+
+    fn on() -> PointSetParams {
+        PointSetParams {
+            enabled: Some(true),
+            ..PointSetParams::default()
+        }
+    }
+
+    fn selection() -> SourceSelection {
+        SourceSelection {
+            screen_id: Some("screen:screencapturekit:1".into()),
+            window_id: None,
+            camera_id: None,
+            microphone_id: None,
+            test_pattern: false,
+        }
+    }
+
+    /// Tick the control every 16 ms from `from` to `to` with the pointer at
+    /// `point`.
+    fn run(
+        control: &PointControl,
+        scene: &Scene,
+        from: Instant,
+        to: Instant,
+        point: SourcePoint,
+    ) -> Instant {
+        let mut now = from;
+        let sel = selection();
+        while now < to {
+            control.tick(
+                PointTick {
+                    world: world(scene),
+                    selection: Some(&sel),
+                    pointer_override: None,
+                    now,
+                },
+                |_| Some(point),
+            );
+            now += Duration::from_millis(16);
+        }
+        now
+    }
+
+    #[test]
+    fn a_phrase_marks_where_the_pointer_was_when_the_word_was_said() {
+        let control = PointControl::default();
+        control.set(&on());
+        let s = scene(SceneSourceKind::Screen);
+        let start = Instant::now();
+        // The pointer sits at (0.25, 0.75) for a second, then drifts away.
+        let mid = run(
+            &control,
+            &s,
+            start,
+            start + Duration::from_secs(1),
+            pt(0.25, 0.75),
+        );
+        let now = run(
+            &control,
+            &s,
+            mid,
+            mid + Duration::from_millis(800),
+            pt(0.9, 0.1),
+        );
+        // "this" was said 1.2 s ago, while the pointer was still at rest.
+        let heard = control.hear(P, now - Duration::from_millis(1_200), now);
+        assert_eq!(heard, Heard::Marked);
+        let frame = control
+            .tick(
+                PointTick {
+                    world: world(&s),
+                    selection: None,
+                    pointer_override: None,
+                    now: now + Duration::from_millis(500),
+                },
+                |_| None,
+            )
+            .frame
+            .expect("a mark");
+        assert_eq!(frame.point, pt(0.25, 0.75));
+        assert_eq!(frame.look, PointLook::Circle);
+        assert_eq!(frame.opacity, 1.0);
+    }
+
+    #[test]
+    fn a_phrase_that_arrives_too_late_is_dropped() {
+        let control = PointControl::default();
+        control.set(&on());
+        let s = scene(SceneSourceKind::Screen);
+        let start = Instant::now();
+        let now = run(
+            &control,
+            &s,
+            start,
+            start + Duration::from_secs(6),
+            pt(0.3, 0.3),
+        );
+        assert_eq!(
+            control.hear(P, now - Duration::from_millis(4_500), now),
+            Heard::TooLate
+        );
+        assert!(!control.marking(now));
+    }
+
+    #[test]
+    fn point_off_hears_nothing_and_keeps_no_history() {
+        let control = PointControl::default();
+        let s = scene(SceneSourceKind::Screen);
+        let start = Instant::now();
+        let sel = selection();
+        let result = control.tick(
+            PointTick {
+                world: world(&s),
+                selection: Some(&sel),
+                pointer_override: None,
+                now: start,
+            },
+            |_| panic!("no pointer read while Point is off and no key waits"),
+        );
+        assert_eq!(result, PointTickResult::default());
+        assert_eq!(control.hear(P, start, start), Heard::Ignored);
+        control.set(&on());
+        run(
+            &control,
+            &s,
+            start,
+            start + Duration::from_secs(1),
+            pt(0.5, 0.5),
+        );
+        assert!(control.history_len() > 0);
+        control.set(&PointSetParams {
+            enabled: Some(false),
+            ..PointSetParams::default()
+        });
+        assert_eq!(control.history_len(), 0);
+    }
+
+    #[test]
+    fn the_key_marks_without_point_on() {
+        let control = PointControl::default();
+        let s = scene(SceneSourceKind::Window);
+        let now = Instant::now();
+        control.press(None);
+        let sel = selection();
+        let result = control.tick(
+            PointTick {
+                world: world(&s),
+                selection: Some(&sel),
+                pointer_override: None,
+                now,
+            },
+            |_| Some(pt(0.6, 0.4)),
+        );
+        let frame = result.frame.expect("marked");
+        assert_eq!(frame.point, pt(0.6, 0.4));
+        assert!(result.marking_changed);
+        // The key keeps no history while Point is off.
+        assert_eq!(control.history_len(), 0);
+    }
+
+    #[test]
+    fn the_debug_pointer_replaces_the_real_one() {
+        let control = PointControl::default();
+        let s = scene(SceneSourceKind::TestPattern);
+        control.press(Some(PointLook::Zoom));
+        let frame = control
+            .tick(
+                PointTick {
+                    world: world(&s),
+                    selection: None,
+                    pointer_override: Some(pt(0.25, 0.75)),
+                    now: Instant::now(),
+                },
+                |_| panic!("the override wins"),
+            )
+            .frame
+            .expect("marked");
+        assert_eq!(frame.point, pt(0.25, 0.75));
+        assert_eq!(frame.look, PointLook::Zoom);
+    }
+
+    #[test]
+    fn a_second_mark_replaces_the_first() {
+        let control = PointControl::default();
+        control.set(&on());
+        let s = scene(SceneSourceKind::Screen);
+        let start = Instant::now();
+        let a = run(
+            &control,
+            &s,
+            start,
+            start + Duration::from_millis(500),
+            pt(0.1, 0.1),
+        );
+        control.hear(P, a, a);
+        let b = run(
+            &control,
+            &s,
+            a,
+            a + Duration::from_millis(500),
+            pt(0.8, 0.8),
+        );
+        control.hear(P, b, b);
+        let frame = control
+            .tick(
+                PointTick {
+                    world: world(&s),
+                    selection: None,
+                    pointer_override: Some(pt(0.8, 0.8)),
+                    now: b + Duration::from_millis(200),
+                },
+                |_| None,
+            )
+            .frame
+            .unwrap();
+        assert_eq!(frame.point, pt(0.8, 0.8));
+        assert_eq!(frame.id, 2);
+    }
+
+    #[test]
+    fn never_mind_clears_at_once_and_okay_does_not() {
+        let control = PointControl::default();
+        control.set(&on());
+        let s = scene(SceneSourceKind::Screen);
+        let start = Instant::now();
+        let now = run(
+            &control,
+            &s,
+            start,
+            start + Duration::from_millis(500),
+            pt(0.4, 0.4),
+        );
+        assert_eq!(control.hear(P, now, now), Heard::Marked);
+        // "look at this, okay, notice how…": "okay" is no command at all.
+        assert!(
+            parse("look at this, okay, notice how")
+                .iter()
+                .all(|phrase| phrase.command == P)
+        );
+        assert!(control.marking(now + Duration::from_millis(100)));
+        let later = now + Duration::from_millis(400);
+        assert_eq!(control.hear(CLEAR, later, later), Heard::Cleared);
+        assert!(!control.marking(later));
+        // Nothing to clear.
+        assert_eq!(control.hear(CLEAR, later, later), Heard::Ignored);
+    }
+
+    #[test]
+    fn hide_screen_removes_the_mark_in_the_same_tick() {
+        let control = PointControl::default();
+        control.set(&on());
+        let s = scene(SceneSourceKind::Screen);
+        let start = Instant::now();
+        let now = run(
+            &control,
+            &s,
+            start,
+            start + Duration::from_millis(300),
+            pt(0.4, 0.4),
+        );
+        control.hear(P, now, now);
+        let showing = control.tick(
+            PointTick {
+                world: world(&s),
+                selection: None,
+                pointer_override: None,
+                now: now + Duration::from_millis(8),
+            },
+            |_| None,
+        );
+        assert!(showing.frame.is_some() && showing.marking_changed);
+        let hidden = control.tick(
+            PointTick {
+                world: PointWorld {
+                    hidden: true,
+                    ..world(&s)
+                },
+                selection: None,
+                pointer_override: None,
+                now: now + Duration::from_millis(16),
+            },
+            |_| panic!("the hidden screen is never sampled"),
+        );
+        assert_eq!(hidden.frame, None);
+        assert!(hidden.marking_changed);
+        assert_eq!(control.history_len(), 0);
+        // Show: the mark does not come back.
+        let shown = control.tick(
+            PointTick {
+                world: world(&s),
+                selection: None,
+                pointer_override: None,
+                now: now + Duration::from_millis(32),
+            },
+            |_| None,
+        );
+        assert_eq!(shown.frame, None);
+        // A key pressed while hidden is dropped.
+        control.press(None);
+        control.tick(
+            PointTick {
+                world: PointWorld {
+                    hidden: true,
+                    ..world(&s)
+                },
+                selection: None,
+                pointer_override: Some(pt(0.5, 0.5)),
+                now: now + Duration::from_millis(48),
+            },
+            |_| None,
+        );
+        let after = control.tick(
+            PointTick {
+                world: world(&s),
+                selection: None,
+                pointer_override: Some(pt(0.5, 0.5)),
+                now: now + Duration::from_millis(64),
+            },
+            |_| None,
+        );
+        assert_eq!(after.frame, None);
+    }
+
+    #[test]
+    fn a_takeover_a_check_or_a_camera_only_scene_ends_the_mark() {
+        let s = scene(SceneSourceKind::Screen);
+        let camera = scene(SceneSourceKind::Camera);
+        for blocked in [
+            PointWorld {
+                takeover: true,
+                ..world(&s)
+            },
+            PointWorld {
+                benchmark: true,
+                ..world(&s)
+            },
+            world(&camera),
+        ] {
+            let control = PointControl::default();
+            control.press(None);
+            let result = control.tick(
+                PointTick {
+                    world: blocked,
+                    selection: None,
+                    pointer_override: Some(pt(0.5, 0.5)),
+                    now: Instant::now(),
+                },
+                |_| None,
+            );
+            assert_eq!(result.frame, None);
+        }
+    }
+
+    #[test]
+    fn the_mark_ends_by_itself_and_says_so() {
+        let control = PointControl::default();
+        let s = scene(SceneSourceKind::Screen);
+        let now = Instant::now();
+        control.press(None);
+        let tick = |at: Instant| {
+            control.tick(
+                PointTick {
+                    world: world(&s),
+                    selection: None,
+                    pointer_override: Some(pt(0.5, 0.5)),
+                    now: at,
+                },
+                |_| None,
+            )
+        };
+        assert!(tick(now).marking_changed);
+        assert!(!tick(now + Duration::from_secs(1)).marking_changed);
+        let gone = tick(now + Duration::from_secs(4));
+        assert_eq!(gone.frame, None);
+        assert!(gone.marking_changed);
+    }
+
+    #[test]
+    fn reduce_motion_and_hold_reach_the_mark() {
+        let control = PointControl::default();
+        control.set(&PointSetParams {
+            reduce_motion: Some(true),
+            hold_ms: Some(2_000),
+            look: Some(PointLook::Highlight),
+            ..PointSetParams::default()
+        });
+        let s = scene(SceneSourceKind::Screen);
+        let now = Instant::now();
+        control.press(None);
+        let tick = |at: Instant| {
+            control
+                .tick(
+                    PointTick {
+                        world: world(&s),
+                        selection: None,
+                        pointer_override: Some(pt(0.5, 0.5)),
+                        now: at,
+                    },
+                    |_| None,
+                )
+                .frame
+        };
+        let first = tick(now).unwrap();
+        assert_eq!(first.opacity, 1.0);
+        assert_eq!(first.look, PointLook::Highlight);
+        assert!(tick(now + Duration::from_millis(1_990)).is_some());
+        assert!(tick(now + Duration::from_millis(2_000)).is_none());
+    }
+
+    #[test]
+    fn status_names_why_the_key_cannot_mark() {
+        let control = PointControl::default();
+        let s = scene(SceneSourceKind::Screen);
+        let camera = scene(SceneSourceKind::Camera);
+        let now = Instant::now();
+        let reason = |w| control.status(w, now).unavailable_reason;
+        assert_eq!(reason(world(&camera)).as_deref(), Some(NO_SCREEN_REASON));
+        assert_eq!(
+            reason(PointWorld {
+                hidden: true,
+                ..world(&s)
+            })
+            .as_deref(),
+            Some(HIDDEN_REASON)
+        );
+        assert_eq!(
+            reason(PointWorld {
+                takeover: true,
+                ..world(&s)
+            })
+            .as_deref(),
+            Some(TAKEOVER_REASON)
+        );
+        assert_eq!(
+            reason(PointWorld {
+                benchmark: true,
+                ..world(&s)
+            })
+            .as_deref(),
+            Some(BENCHMARK_REASON)
+        );
+        assert_eq!(
+            reason(PointWorld {
+                pointer_readable: false,
+                ..world(&s)
+            })
+            .as_deref(),
+            Some(PLATFORM_REASON)
+        );
+        let ready = control.status(world(&s), now);
+        assert!(ready.available && !ready.enabled && !ready.marking);
+        assert_eq!(ready.look, PointLook::Circle);
+        assert_eq!(ready.hold_ms, 3_000);
+    }
+}

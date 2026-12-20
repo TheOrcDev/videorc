@@ -204,8 +204,13 @@ fn the_entries_put_scenes_first_then_hide_screen_the_actions_and_the_nine_positi
     assert_eq!(entries[1], entry("screen-hide-toggle", "Control+Alt+H"));
     assert_eq!(entries[2], entry("record-toggle", "Cmd+Shift+R"));
     assert_eq!(entries.len(), 1 + 9 + 9 + GPUI_ACTIONS.len());
-    // Plan 263 R5: the ring light's key, unset by default, comes last.
-    assert_eq!(entries.last(), Some(&(RING_LIGHT_TOGGLE.to_string(), None)));
+    // Plan 263 R5 and plan 274 S1: the ring light's key and Point here,
+    // both unset by default, come last.
+    assert_eq!(
+        entries[entries.len() - 2],
+        (RING_LIGHT_TOGGLE.to_string(), None)
+    );
+    assert_eq!(entries.last(), Some(&(POINT_HERE.to_string(), None)));
     // Layout keys are migration input only: never registered.
     assert!(
         entries
@@ -466,10 +471,31 @@ fn the_ring_light_toggle_is_a_gpui_action_unset_by_default() {
         RING_LIGHT_TOGGLE.to_string(),
         Some("Control+Alt+L".to_string())
     )));
-    assert_eq!(
-        global_shortcut_rows(false, false).last(),
-        Some(&RING_LIGHT_TOGGLE)
+    assert!(global_shortcut_rows(false, false).contains(&RING_LIGHT_TOGGLE));
+}
+
+/// Plan 274 S1: Point here is the GPUI app's own key, unset by default,
+/// listed in Settings → Shortcuts as "Point here" (D1).
+#[test]
+fn point_here_is_a_gpui_action_unset_by_default() {
+    assert!(is_global_shortcut_action(POINT_HERE));
+    assert!(!FIXED_ACTIONS.contains(&POINT_HERE));
+    assert_eq!(global_shortcut_label(POINT_HERE), "Point here");
+    assert_eq!(GlobalShortcutsConfig::default().point_here, None);
+    assert!(
+        global_shortcut_entries(&GlobalShortcutsConfig::default(), Some("darwin"))
+            .contains(&(POINT_HERE.to_string(), None))
     );
+    let config: GlobalShortcutsConfig =
+        serde_json::from_value(json!({ "pointHere": "Control+Alt+P" })).unwrap();
+    assert_eq!(config.point_here.as_deref(), Some("Control+Alt+P"));
+    assert!(
+        global_shortcut_entries(&config, Some("darwin"))
+            .contains(&(POINT_HERE.to_string(), Some("Control+Alt+P".to_string())))
+    );
+    let chosen = with_global_shortcut(&GlobalShortcutsConfig::default(), POINT_HERE, "F15");
+    assert_eq!(chosen.point_here.as_deref(), Some("F15"));
+    assert_eq!(global_shortcut_rows(false, false).last(), Some(&POINT_HERE));
 }
 
 /// Plan 269 S1: Focus zoom's key is the GPUI app's own, on ⌃⌥Z unless the
