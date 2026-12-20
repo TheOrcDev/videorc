@@ -6,6 +6,8 @@
 //! Both live apart from the snapshot (`DetailsState` on its own watch): a
 //! keystroke in the title redraws the page, never the Studio.
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use super::{Studio, StudioBackend};
@@ -15,6 +17,9 @@ use crate::livestream::discord::{self, Preview, Snapshot};
 use crate::livestream::ready::Topology;
 use crate::livestream::{DetailsState, copy, methods};
 use crate::notices::{NoticeAction, NoticeCommand, ToastRequest};
+use crate::process::BackendBootstrap;
+use crate::resources::capability::{IssueOptions, ResourceKind};
+use crate::resources::issue_capability;
 use crate::user_error::UserErrorContext;
 
 /// `streamTargets.metadata.changed`.
@@ -292,6 +297,33 @@ impl<B: StudioBackend> Studio<B> {
                 Err(thumbnail_import_error_message(&error))
             }
         }
+    }
+
+    /// Choose thumbnail… (Stream details and Schedule): the picked file's
+    /// single-use `input-file` capability, issued on `bootstrap`'s admin
+    /// credential, then [`Self::import_scheduled_thumbnail_result`] with it,
+    /// as Images, Sounds and the Library import theirs. Answers the stored
+    /// asset id, or the words the field shows under Thumbnail.
+    pub async fn import_scheduled_thumbnail_file(
+        &self,
+        bootstrap: &BackendBootstrap,
+        path: &Path,
+    ) -> Result<String, String> {
+        let (_, issued) = issue_capability(
+            bootstrap,
+            path,
+            ResourceKind::InputFile,
+            IssueOptions::default(),
+        )
+        .await
+        .map_err(|error| {
+            self.config.logger.warn(format!(
+                "Studio: Choose thumbnail has no file capability ({error})."
+            ));
+            copy::THUMBNAIL_IMPORT_FAILED.to_string()
+        })?;
+        self.import_scheduled_thumbnail_result(&issued.capability_id)
+            .await
     }
 
     /// `searchTwitchCategories` / `searchKickCategories`.
