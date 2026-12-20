@@ -44,15 +44,46 @@ pub fn normalize_pointer(x: f64, y: f64, rect: PointerRect) -> Option<SourcePoin
     ((0.0..=1.0).contains(&point.x) && (0.0..=1.0).contains(&point.y)).then_some(point)
 }
 
-/// This tick's pointer over the selection's screen or window.
-pub fn read_pointer(selection: &SourceSelection) -> Option<SourcePoint> {
+/// A point of a window's own area as a point of the captured frame. A
+/// window capture keeps the window's aspect and fits it into a buffer sized
+/// when the capture started (`scales_to_fit`, `preserves_aspect_ratio`), so
+/// a window resized since sits centred between bars; without the frame's
+/// size (no frame yet) the window fills the frame. Plan 269, Neon review
+/// on #3254.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // read by macOS until S6
+pub fn fit_into_frame(
+    point: SourcePoint,
+    window: (f64, f64),
+    frame: Option<(u32, u32)>,
+) -> SourcePoint {
+    let Some((frame_width, frame_height)) =
+        frame.filter(|(width, height)| *width > 0 && *height > 0)
+    else {
+        return point;
+    };
+    let (window_width, window_height) = window;
+    if !(window_width > 0.0 && window_height > 0.0) {
+        return point;
+    }
+    let (frame_width, frame_height) = (f64::from(frame_width), f64::from(frame_height));
+    let scale = (frame_width / window_width).min(frame_height / window_height);
+    let (content_width, content_height) = (window_width * scale, window_height * scale);
+    SourcePoint {
+        x: ((frame_width - content_width) / 2.0 + point.x * content_width) / frame_width,
+        y: ((frame_height - content_height) / 2.0 + point.y * content_height) / frame_height,
+    }
+}
+
+/// This tick's pointer over the selection's screen or window, as a point of
+/// the captured frame (`frame`: the last frame's size, for a window's bars).
+pub fn read_pointer(selection: &SourceSelection, frame: Option<(u32, u32)>) -> Option<SourcePoint> {
     #[cfg(target_os = "macos")]
     {
-        macos::read_pointer(selection)
+        macos::read_pointer(selection, frame)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = selection;
+        let _ = (selection, frame);
         None
     }
 }
@@ -69,7 +100,7 @@ mod macos {
     use objc2_core_graphics::CGDisplayBounds;
     use objc2_foundation::NSString;
 
-    use super::{PointerRect, WINDOW_BOUNDS_REFRESH, normalize_pointer};
+    use super::{PointerRect, WINDOW_BOUNDS_REFRESH, fit_into_frame, normalize_pointer};
     use crate::focus_zoom::SourcePoint;
     use crate::protocol::SourceSelection;
     use crate::screen_capture::{
@@ -177,14 +208,21 @@ mod macos {
         })
     }
 
-    pub(super) fn read_pointer(selection: &SourceSelection) -> Option<SourcePoint> {
-        let rect = if let Some(window_id) = selection
+    pub(super) fn read_pointer(
+        selection: &SourceSelection,
+        frame: Option<(u32, u32)>,
+    ) -> Option<SourcePoint> {
+        if let Some(window_id) = selection
             .window_id
             .as_deref()
             .and_then(parse_screencapturekit_window_id)
         {
-            window_rect(window_id)?
-        } else {
+            let rect = window_rect(window_id)?;
+            let (x, y) = pointer_location()?;
+            let point = normalize_pointer(x, y, rect)?;
+            return Some(fit_into_frame(point, (rect.width, rect.height), frame));
+        }
+        let rect = {
             let display_id = selection
                 .screen_id
                 .as_deref()
@@ -242,5 +280,67 @@ mod tests {
             normalize_pointer(-720.0, 450.0, left),
             Some(SourcePoint { x: 0.5, y: 0.5 })
         );
+    }
+
+    fn close(a: SourcePoint, b: SourcePoint) -> bool {
+        (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9
+    }
+
+    #[test]
+    fn a_window_of_the_frames_shape_fills_it() {
+        let point = SourcePoint { x: 0.25, y: 0.75 };
+        assert!(close(
+            fit_into_frame(point, (800.0, 450.0), Some((1600, 900))),
+            point
+        ));
+        // No frame yet: the window is the frame.
+        assert!(close(fit_into_frame(point, (1000.0, 1000.0), None), point));
+    }
+
+    #[test]
+    fn a_window_made_wider_sits_between_bars_top_and_bottom() {
+        // 2:1 into 16:9: 1600 x 800 with 50 px bars above and below.
+        let window = (2000.0, 1000.0);
+        let frame = Some((1600, 900));
+        assert!(close(
+            fit_into_frame(SourcePoint { x: 0.5, y: 0.0 }, window, frame),
+            SourcePoint {
+                x: 0.5,
+                y: 50.0 / 900.0
+            }
+        ));
+        assert!(close(
+            fit_into_frame(SourcePoint { x: 0.0, y: 1.0 }, window, frame),
+            SourcePoint {
+                x: 0.0,
+                y: 850.0 / 900.0
+            }
+        ));
+    }
+
+    #[test]
+    fn a_window_made_narrower_sits_between_bars_left_and_right() {
+        // Square into 16:9: 900 x 900 with 350 px bars at the sides.
+        let window = (1000.0, 1000.0);
+        let frame = Some((1600, 900));
+        assert!(close(
+            fit_into_frame(SourcePoint { x: 0.0, y: 0.5 }, window, frame),
+            SourcePoint {
+                x: 350.0 / 1600.0,
+                y: 0.5
+            }
+        ));
+        assert!(close(
+            fit_into_frame(SourcePoint { x: 1.0, y: 0.0 }, window, frame),
+            SourcePoint {
+                x: 1250.0 / 1600.0,
+                y: 0.0
+            }
+        ));
+        // The window's middle stays the frame's middle.
+        assert!(close(
+            fit_into_frame(SourcePoint::CENTRE, window, frame),
+            SourcePoint::CENTRE
+        ));
     }
 }

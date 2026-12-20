@@ -18428,6 +18428,8 @@ async fn handle_text_message_with_role(
                     // in between frosts itself; this covers a static screen.
                     state.emit_event("screen.privacy.changed", privacy.clone());
                     preview_screen::hold_screen_now(state).await;
+                    // Plan 269: a zoom ends with the hide, ticking or not.
+                    compositor::settle_focus_zoom(state).await;
                     ServerResponse::ok(command.id, privacy)
                 }
             }
@@ -18444,6 +18446,8 @@ async fn handle_text_message_with_role(
                 let privacy = state.screen_privacy.show();
                 preview_screen::release_screen_now(state).await;
                 state.emit_event("screen.privacy.changed", privacy.clone());
+                // Plan 269: a zoom can run again (it stays off until asked).
+                compositor::settle_focus_zoom(state).await;
                 ServerResponse::ok(command.id, privacy)
             }
         }

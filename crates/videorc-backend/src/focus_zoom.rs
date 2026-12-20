@@ -33,6 +33,8 @@ pub const CHANGED_EVENT: &str = "focusZoom.changed";
 pub const NO_SCREEN_REASON: &str = "Focus zoom needs a screen or window in the scene.";
 /// Shown while the screen is hidden.
 pub const HIDDEN_REASON: &str = "Focus zoom is off while the screen is hidden.";
+/// Shown while a performance check composes its own scene.
+pub const BENCHMARK_REASON: &str = "Focus zoom is off during a performance check.";
 /// Shown where the backend cannot read the pointer yet (plan 269 S6).
 pub const PLATFORM_REASON: &str = "Focus zoom isn't available on this computer yet.";
 
@@ -291,8 +293,12 @@ impl FocusZoomAnimator {
         }
         let level = self.level_at(now);
         if level <= 1.0 + 1e-6 && target <= 1.0 {
+            // All the way out: forget where it was, so the next press starts
+            // from the pointer it reads then (or the middle), never from a
+            // pointer the last zoom saw (Neon review, #3254).
             self.started_at = None;
             self.centre = None;
+            self.pointer = None;
             return None;
         }
         let pointer = self.pointer.unwrap_or(SourcePoint::CENTRE);
@@ -328,14 +334,28 @@ impl FocusZoomAnimator {
     }
 }
 
+/// What decides whether a zoom can run: the program scene, Hide screen and
+/// a performance check, on a platform that can read the pointer.
+#[derive(Debug, Clone, Copy)]
+pub struct FocusZoomWorld<'a> {
+    pub scene: Option<&'a Scene>,
+    pub hidden: bool,
+    pub benchmark: bool,
+    pub platform_supported: bool,
+}
+
 /// Why the zoom can't run right now, if it can't.
-pub fn unavailable_reason(
-    scene: Option<&Scene>,
-    hidden: bool,
-    platform_supported: bool,
-) -> Option<&'static str> {
+pub fn unavailable_reason(world: FocusZoomWorld<'_>) -> Option<&'static str> {
+    let FocusZoomWorld {
+        scene,
+        hidden,
+        benchmark,
+        platform_supported,
+    } = world;
     if !platform_supported {
         Some(PLATFORM_REASON)
+    } else if benchmark {
+        Some(BENCHMARK_REASON)
     } else if hidden {
         Some(HIDDEN_REASON)
     } else if scene.and_then(base_source_index).is_none() {
@@ -357,6 +377,9 @@ struct FocusZoomState {
     animator: FocusZoomAnimator,
     /// A debug-only pointer that replaces the real one (`test.focusZoom.pointer`).
     pointer_override: Option<SourcePoint>,
+    /// The status clients last heard (`focusZoom.changed`), so a change the
+    /// backend makes itself is told once and an unchanged one never.
+    last_reported: Option<FocusZoomStatus>,
 }
 
 /// What one render tick asks of the control.
@@ -447,21 +470,47 @@ impl FocusZoomControl {
         }
     }
 
-    pub fn status(
-        &self,
-        scene: Option<&Scene>,
-        hidden: bool,
-        platform_supported: bool,
-    ) -> FocusZoomStatus {
-        let request = self.request();
-        let reason = unavailable_reason(scene, hidden, platform_supported);
-        FocusZoomStatus {
-            on: request.on,
-            level: request.level,
-            follow: request.follow,
-            available: reason.is_none(),
-            unavailable_reason: reason.map(str::to_string),
+    /// The status as clients see it. `on` is never true while the zoom
+    /// can't run.
+    pub fn status(&self, world: FocusZoomWorld<'_>) -> FocusZoomStatus {
+        status_of(self.request(), world)
+    }
+
+    /// Bring the request in line with `world` right away (Hide screen, a
+    /// scene without a screen, a performance check): a zoom that can't run
+    /// is turned off now, not on the next tick, which may never come while
+    /// no run draws. Returns the status when clients have not heard it yet.
+    pub fn settle(&self, world: FocusZoomWorld<'_>) -> Option<FocusZoomStatus> {
+        let mut state = self.lock();
+        if unavailable_reason(world).is_some() && state.request.on {
+            state.request.on = false;
+            state.animator.reset();
         }
+        let status = status_of(state.request, world);
+        // No client has asked or been told yet (they ask with `.get` when
+        // they connect): nothing to correct.
+        let heard = state.last_reported.as_ref()?;
+        if heard == &status {
+            return None;
+        }
+        state.last_reported = Some(status.clone());
+        Some(status)
+    }
+
+    /// Note a status clients were just told (the RPC's own answer).
+    pub fn reported(&self, status: &FocusZoomStatus) {
+        self.lock().last_reported = Some(status.clone());
+    }
+}
+
+fn status_of(request: FocusZoomRequest, world: FocusZoomWorld<'_>) -> FocusZoomStatus {
+    let reason = unavailable_reason(world);
+    FocusZoomStatus {
+        on: request.on && reason.is_none(),
+        level: request.level,
+        follow: request.follow,
+        available: reason.is_none(),
+        unavailable_reason: reason.map(str::to_string),
     }
 }
 
@@ -866,34 +915,149 @@ mod tests {
         );
     }
 
+    fn world(
+        scene: Option<&Scene>,
+        hidden: bool,
+        benchmark: bool,
+        platform: bool,
+    ) -> FocusZoomWorld<'_> {
+        FocusZoomWorld {
+            scene,
+            hidden,
+            benchmark,
+            platform_supported: platform,
+        }
+    }
+
     #[test]
     fn status_names_why_it_cannot_run() {
         let control = FocusZoomControl::default();
         let camera_only = scene(vec![source("camera", SceneSourceKind::Camera)]);
         let with_screen = scene(vec![source("screen", SceneSourceKind::Screen)]);
+        let reason = |world| control.status(world).unavailable_reason;
         assert_eq!(
-            control
-                .status(Some(&camera_only), false, true)
-                .unavailable_reason
-                .as_deref(),
+            reason(world(Some(&camera_only), false, false, true)).as_deref(),
             Some(NO_SCREEN_REASON)
         );
         assert_eq!(
-            control
-                .status(Some(&with_screen), true, true)
-                .unavailable_reason
-                .as_deref(),
+            reason(world(Some(&with_screen), true, false, true)).as_deref(),
             Some(HIDDEN_REASON)
         );
         assert_eq!(
-            control
-                .status(Some(&with_screen), false, false)
-                .unavailable_reason
-                .as_deref(),
+            reason(world(Some(&with_screen), false, true, true)).as_deref(),
+            Some(BENCHMARK_REASON)
+        );
+        assert_eq!(
+            reason(world(Some(&with_screen), false, false, false)).as_deref(),
             Some(PLATFORM_REASON)
         );
-        let ready = control.status(Some(&with_screen), false, true);
+        let ready = control.status(world(Some(&with_screen), false, false, true));
         assert!(ready.available);
         assert_eq!(ready.level, DEFAULT_LEVEL);
+    }
+
+    #[test]
+    fn a_zoom_that_cannot_run_is_never_reported_on() {
+        let control = FocusZoomControl::default();
+        control.set(FocusZoomRequest {
+            on: true,
+            ..FocusZoomRequest::default()
+        });
+        let with_screen = scene(vec![source("screen", SceneSourceKind::Screen)]);
+        let status = control.status(world(Some(&with_screen), true, false, true));
+        assert!(!status.on && !status.available);
+    }
+
+    #[test]
+    fn settling_turns_the_zoom_off_without_a_tick_and_tells_once() {
+        let control = FocusZoomControl::default();
+        let with_screen = scene(vec![source("screen", SceneSourceKind::Screen)]);
+        let camera_only = scene(vec![source("camera", SceneSourceKind::Camera)]);
+        let on = control.set(FocusZoomRequest {
+            on: true,
+            ..FocusZoomRequest::default()
+        });
+        control.reported(&status_of(
+            on,
+            world(Some(&with_screen), false, false, true),
+        ));
+        // Nothing changed: nothing to tell.
+        assert_eq!(
+            control.settle(world(Some(&with_screen), false, false, true)),
+            None
+        );
+        // Hide screen while no run ticks: off now, said once.
+        let hidden = control
+            .settle(world(Some(&with_screen), true, false, true))
+            .expect("told");
+        assert!(!hidden.on && !hidden.available);
+        assert!(!control.request().on);
+        assert_eq!(
+            control.settle(world(Some(&with_screen), true, false, true)),
+            None
+        );
+        // Show: available again, still off (Show never re-engages a zoom).
+        let shown = control
+            .settle(world(Some(&with_screen), false, false, true))
+            .expect("told");
+        assert!(shown.available && !shown.on);
+        // A camera-only scene and a performance check do the same.
+        control.set(FocusZoomRequest {
+            on: true,
+            ..FocusZoomRequest::default()
+        });
+        let camera = control
+            .settle(world(Some(&camera_only), false, false, true))
+            .expect("told");
+        assert_eq!(camera.unavailable_reason.as_deref(), Some(NO_SCREEN_REASON));
+        assert!(!control.request().on);
+        control.set(FocusZoomRequest {
+            on: true,
+            ..FocusZoomRequest::default()
+        });
+        let check = control
+            .settle(world(Some(&with_screen), false, true, true))
+            .expect("told");
+        assert_eq!(check.unavailable_reason.as_deref(), Some(BENCHMARK_REASON));
+        assert!(!control.request().on);
+    }
+
+    #[test]
+    fn settling_is_silent_until_a_client_has_heard_a_status() {
+        let control = FocusZoomControl::default();
+        let with_screen = scene(vec![source("screen", SceneSourceKind::Screen)]);
+        assert_eq!(
+            control.settle(world(Some(&with_screen), true, false, true)),
+            None
+        );
+        let heard = control.status(world(Some(&with_screen), false, false, true));
+        control.reported(&heard);
+        assert!(
+            control
+                .settle(world(Some(&with_screen), true, false, true))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_new_zoom_never_starts_from_the_last_zooms_pointer() {
+        let mut animator = FocusZoomAnimator::default();
+        let start = Instant::now();
+        let on = FocusZoomRequest {
+            on: true,
+            instant: true,
+            ..FocusZoomRequest::default()
+        };
+        animator.tick(&on, Some(SourcePoint { x: 0.9, y: 0.9 }), whole(), start);
+        let off = FocusZoomRequest {
+            instant: true,
+            ..FocusZoomRequest::default()
+        };
+        assert!(animator.tick(&off, None, whole(), start).is_none());
+        // Pressed again with the pointer off the screen: the middle.
+        let again = animator
+            .tick(&on, None, whole(), start + Duration::from_secs(1))
+            .expect("zoomed");
+        assert_eq!(again.centre, SourcePoint::CENTRE);
     }
 }

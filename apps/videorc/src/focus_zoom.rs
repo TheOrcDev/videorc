@@ -367,7 +367,8 @@ struct FocusZoomGlobal {
 impl Global for FocusZoomGlobal {}
 
 /// What ⌘K reads (its rows are built without a GPUI context).
-static PALETTE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Unavailable until the backend says otherwise.
+static PALETTE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteState {
@@ -392,6 +393,20 @@ pub fn palette_state() -> PaletteState {
         1 => PaletteState::On,
         0 => PaletteState::Off,
         _ => PaletteState::Unavailable,
+    }
+}
+
+/// Events after which the control asks the backend again: a (re)connect or
+/// a lag, after which it may hold anything (Neon review, #3254: the control
+/// stayed off after a backend restart), and Hide screen or Show, which
+/// change whether a zoom can run.
+fn wants_fresh_status(event: &BackendEvent) -> bool {
+    match event {
+        BackendEvent::Ready(_)
+        | BackendEvent::EventsLagged(_)
+        | BackendEvent::ClientLagged { .. } => true,
+        BackendEvent::Untyped { event, .. } => event == SCREEN_PRIVACY_CHANGED,
+        _ => false,
     }
 }
 
@@ -429,9 +444,7 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
                         let _ = status_send.send(Change::Status(Some(status)));
                     }
                 }
-                // Hide screen ends a zoom (the backend says so); Show makes
-                // one possible again, which only a fresh answer tells.
-                Ok(BackendEvent::Untyped { event, .. }) if event == SCREEN_PRIVACY_CHANGED => {
+                Ok(event) if wants_fresh_status(&event) => {
                     if let Ok(status) = events_studio.focus_zoom_status().await {
                         let _ = status_send.send(Change::Status(Some(status)));
                     }
@@ -529,6 +542,24 @@ pub fn request_settings(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lag_or_hide_screen_asks_again_and_other_events_do_not() {
+        assert!(wants_fresh_status(&BackendEvent::ClientLagged {
+            skipped: 3
+        }));
+        assert!(wants_fresh_status(&BackendEvent::Untyped {
+            event: SCREEN_PRIVACY_CHANGED.into(),
+            payload: serde_json::json!({}),
+        }));
+        assert!(!wants_fresh_status(&BackendEvent::Untyped {
+            event: "session.log".into(),
+            payload: serde_json::json!({}),
+        }));
+        assert!(!wants_fresh_status(&BackendEvent::ConnectionClosed {
+            reason: "gone".into(),
+        }));
+    }
 
     #[test]
     fn level_values_round_trip() {
