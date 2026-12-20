@@ -649,6 +649,7 @@ mod tests {
             entries: Vec::new(),
             pulse: false,
             stop_target: None,
+            recording_run: None,
             offers_stop: false,
         });
         remove();

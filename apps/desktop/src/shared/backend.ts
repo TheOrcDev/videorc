@@ -6667,6 +6667,15 @@ export interface CloudRecordingStatus {
   bytes: number
   orientations?: string[]
   problem?: string
+  /** Which recording runs (plan 265). */
+  run?: CloudRecordingRun
+}
+
+/** A cloud recording as one backend process numbered it: each counts from 1,
+ *  so two numbers compare only when `backend` is the same. */
+export interface CloudRecordingRun {
+  backend: number
+  number: number
 }
 
 /** `cloud.room.open`: the outputs a Go Live would create the show with. */

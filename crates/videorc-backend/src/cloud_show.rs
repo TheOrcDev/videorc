@@ -2017,6 +2017,8 @@ pub struct CloudShowRuntime {
     last_discovery: Option<tokio::time::Instant>,
     pub(crate) show: Option<ActiveShow>,
     pub(crate) runner: Option<RunnerState>,
+    /// Which cloud recording runs (plan 265).
+    recording_runs: crate::cloud_talk::RecordingRuns,
     pub(crate) failed: Option<FailedShow>,
     pub(crate) fallback: Option<CloudFallback>,
     pub(crate) end_reason: Option<String>,
@@ -2205,6 +2207,7 @@ impl CloudShowRuntime {
         if self.allowance_live_mark.is_none() {
             self.allowance_live_mark = Some(state.live_seconds);
         }
+        self.recording_runs.note(state.recording.as_ref());
         self.runner = Some(state);
     }
 
@@ -2352,7 +2355,7 @@ impl CloudShowRuntime {
                 .map(|talk| talk.status(runner.and_then(|runner| runner.room.as_ref()))),
             recording: runner
                 .and_then(|runner| runner.recording.as_ref())
-                .map(CloudRecordingStatus::from_runner),
+                .map(|recording| CloudRecordingStatus::from_runner(recording, self.recording_runs)),
             command_times: self.show.as_ref().and_then(|show| {
                 self.command_times
                     .as_ref()
@@ -15984,7 +15987,7 @@ mod tests {
         harness.context.recording_start().await.unwrap();
         let status = harness
             .context
-            .recording_stop_of(Some("sh_other"))
+            .recording_stop_of(Some("sh_other"), None)
             .await
             .unwrap();
         assert_eq!(web.managed.lock().unwrap().recordings, vec![true]);
@@ -15994,7 +15997,7 @@ mod tests {
         );
         harness
             .context
-            .recording_stop_of(Some("sh_abc"))
+            .recording_stop_of(Some("sh_abc"), None)
             .await
             .unwrap();
         assert_eq!(web.managed.lock().unwrap().recordings, vec![true, false]);
@@ -16008,7 +16011,7 @@ mod tests {
             .unwrap();
         let status = harness
             .context
-            .recording_stop_of(Some("sh_abc"))
+            .recording_stop_of(Some("sh_abc"), None)
             .await
             .unwrap();
         assert!(status.show.is_none());
@@ -16017,12 +16020,50 @@ mod tests {
         assert_eq!(
             harness
                 .context
-                .recording_stop_of(None)
+                .recording_stop_of(None, None)
                 .await
                 .unwrap_err()
                 .to_string(),
             "The room is closed."
         );
+    }
+
+    // Plan 265: the room records again by the time a stop for its earlier
+    // recording arrives. Nothing is sent; the running one's own stop works.
+    #[tokio::test(start_paused = true)]
+    async fn a_recording_stop_for_an_earlier_recording_sends_nothing() {
+        let harness = harness(true);
+        managed_room(&harness).await;
+        let web = harness.context.web.clone();
+        let run = || {
+            lock(&harness.context.slot)
+                .status()
+                .recording
+                .and_then(|recording| recording.run)
+        };
+        let heard = async |active: bool, expected: Option<u64>| {
+            let mut state = managed_talk_state(json!([]), false, 0);
+            state["recording"] = json!({ "active": active, "seconds": 1 });
+            web.set_state(state);
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while run().map(|run| run.number) != expected {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the room's recording is read");
+        };
+        heard(true, Some(1)).await;
+        let earlier = run();
+        heard(false, None).await;
+        heard(true, Some(2)).await;
+
+        let stop = |run| harness.context.recording_stop_of(Some("sh_abc"), run);
+        let status = stop(earlier).await.unwrap();
+        assert_eq!(status.recording.and_then(|recording| recording.run), run());
+        assert!(web.managed.lock().unwrap().recordings.is_empty());
+        stop(run()).await.unwrap();
+        assert_eq!(web.managed.lock().unwrap().recordings, vec![false]);
     }
 
     /// A managed room on air to two platforms.
@@ -16141,7 +16182,7 @@ mod tests {
         managed_room(&harness).await;
         let web = harness.context.web.clone();
         harness.context.recording_start().await.unwrap();
-        harness.context.recording_stop_of(None).await.unwrap();
+        harness.context.recording_stop_of(None, None).await.unwrap();
         assert_eq!(web.managed.lock().unwrap().recordings, vec![true, false]);
 
         let refuse =
@@ -16170,7 +16211,7 @@ mod tests {
         assert_eq!(
             harness
                 .context
-                .recording_stop_of(None)
+                .recording_stop_of(None, None)
                 .await
                 .unwrap_err()
                 .to_string(),

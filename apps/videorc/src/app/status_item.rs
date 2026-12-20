@@ -173,14 +173,14 @@ fn follow<H: ItemHost + 'static>(studio: Arc<AppStudio>, host: H, cx: &mut App) 
             let (reading, started_at) = {
                 let snapshot = snapshots.borrow_and_update();
                 let cloud_state = cloud.borrow_and_update();
-                let talk_show = talk_show_of(&cloud_state).transport_outputs();
+                let room = talk_show_of(&cloud_state);
+                let talk_show = room.transport_outputs();
                 let show_id = cloud_state
                     .status
                     .as_ref()
                     .and_then(|status| status.show.as_ref())
                     .map(|show| show.id.clone())
                     .filter(|id| !id.is_empty());
-                drop(cloud_state);
                 let go_live_pending = go_live.borrow_and_update().pending;
                 (
                     Reading {
@@ -188,11 +188,12 @@ fn follow<H: ItemHost + 'static>(studio: Arc<AppStudio>, host: H, cx: &mut App) 
                         show: snapshot.settings.studio.show_menu_bar_item(),
                         model: StatusItemModel::from_snapshot(
                             &snapshot,
+                            &cloud_state,
                             talk_show.as_ref(),
                             go_live_pending,
                             now,
                         )
-                        .with_room_show(show_id),
+                        .with_room_recording(show_id, room.recording_run),
                     },
                     snapshot.session.status.started_at.clone(),
                 )
@@ -341,10 +342,11 @@ fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
                 Some(StopTarget::Show(show)) => Some(show),
                 _ => None,
             };
+            let run = opened.recording_run;
             let studio = setup.studio.clone();
             setup.runtime.spawn(async move {
-                // Only the show the menu showed: never one begun since.
-                let stopped = studio.stop_cloud_recording_of(show).await;
+                // Only the recording the menu showed: never one begun since.
+                let stopped = studio.stop_cloud_recording_of(show, run).await;
                 eprintln!(
                     "[videorc-app] Stop cloud recording: stopped={stopped} (from the menu bar)"
                 );
@@ -416,6 +418,7 @@ mod tests {
             }],
             pulse: false,
             stop_target: None,
+            recording_run: None,
             offers_stop: false,
         }
     }
@@ -551,6 +554,7 @@ mod tests {
         let show = StopTarget::Show("show-a".into());
         let opened = |target: Option<&StopTarget>, offered| OpenedStop {
             target: target.cloned(),
+            recording_run: None,
             offered,
         };
         let targets = [None, Some(&session), Some(&start), Some(&show)];

@@ -14,6 +14,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use videorc_protocol::cloud_recording_run::CloudRecordingRun;
 
 use super::StudioSnapshot;
 use super::cloud::CloudState;
@@ -365,6 +366,7 @@ struct RoomFacts {
 struct RecordingFacts {
     active: bool,
     since: Option<String>,
+    run: Option<CloudRecordingRun>,
     seconds: u64,
     problem: Option<String>,
 }
@@ -407,6 +409,8 @@ pub struct TalkShowRoomView {
     /// The cloud recording of the program runs.
     pub recording: bool,
     pub recording_since: Option<String>,
+    /// Which recording it is, as the backend numbers them (plan 265).
+    pub recording_run: Option<CloudRecordingRun>,
     pub recording_seconds: u64,
     pub recording_problem: Option<String>,
     /// `Studio::stop_cloud_recording` is waiting on the backend.
@@ -475,6 +479,7 @@ pub fn talk_show_room(status: Option<&CloudStatus>) -> TalkShowRoomView {
         message: room.message,
         recording: recording.active,
         recording_since: recording.since,
+        recording_run: recording.run,
         recording_seconds: recording.seconds,
         recording_problem: recording.problem,
         recording_stopping: false,

@@ -87,8 +87,17 @@
   (the Studio's button, a hotkey, a remote) names nothing to the backend. A click whose row changed kind under the pointer (Stop recording
   became Start recording, or the room's became the local session's) does
   nothing (`click_means_its_row`). The room's
-  Stop recording is held to its show the same way (`with_room_show`,
-  `stop_cloud_recording_of`). The menu offers no End livestream for a talk
+  Stop recording is held to its show and to that one of its recordings the
+  same way (`with_room_recording`, `stop_cloud_recording_of`,
+  `recordingRun`), since one show can record more than once. The backend
+  numbers the recordings it sees (`RecordingRuns`): the cloud's `since` is its
+  oldest output still recording, so it moves within one recording. A number
+  counts only within the backend process that gave it (`CloudRecordingRun`):
+  after a backend restart an open menu's Stop recording goes by its show
+  alone. A recording that ends and another that begins between two cloud
+  states can't be told apart. The room's "Starting…" row is already for its show, so the Stop
+  recording that takes its place works in an open menu. In an open room Start recording follows the
+  room's reasons, as the Studio's Record does. The menu offers no End livestream for a talk
   show, but a Stop that runs after another one's can end one, so that is held
   to its show too (`end_talk_show_livestream`),
   and the backend checks `showId` under the lock it takes the show's control
@@ -98,9 +107,10 @@
   show that did end, so its YouTube broadcast completes though the status has
   moved on. A show that ends by itself while any stop runs waits for that stop
   (`ended_show`), which completes it however it ends, also when the request
-  failed after the legs went down. The app assumes the backend it ships
-  with; `--backend` with an older build ignores both names, as it would any
-  newer parameter.
+  failed after the legs went down; when a Go Live that waited for that stop
+  has settled the show already, its run goes on (`claim_ended`). The
+  app assumes the backend it ships with; `--backend` with an older build
+  ignores these names, as it would any newer parameter.
 - **D5. SF Symbols, red only while recording or on air.** A stream-only
   start or stop writes no file, so it shows the idle picture beside its
   words ("Starting…", "Stopping…"), never the recording one. Idle is

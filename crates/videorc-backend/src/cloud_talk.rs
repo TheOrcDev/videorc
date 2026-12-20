@@ -28,12 +28,13 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use videorc_protocol::cloud_recording_run::CloudRecordingRun;
 
 use crate::cloud_show::{
     ACK_TIMEOUT, ActiveShow, CloudApiError, CloudShowContext, CloudShowRuntime, CloudStatus,
@@ -818,11 +819,47 @@ pub struct CloudRecordingStatus {
     pub orientations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Which of the recordings this backend has seen runs now
+    /// ([`RecordingRuns`]), while one does. `cloud.recording.stop` takes it
+    /// back as `recordingRun` (plan 265).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<CloudRecordingRun>,
+}
+
+/// This process's half of a [`CloudRecordingRun`].
+static RECORDING_RUNS_BACKEND: LazyLock<u32> = LazyLock::new(|| uuid::Uuid::new_v4().as_fields().0);
+
+/// Numbers the cloud recordings this backend sees. One show can record more
+/// than once, and the runner's own facts don't name a recording: `since` is
+/// the oldest output still recording, so it moves when one of two ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecordingRuns {
+    run: u64,
+    running: bool,
+}
+
+impl RecordingRuns {
+    /// A runner state says whether it records; one without the block (the
+    /// control just attached) says nothing, so the recording before it and
+    /// the one after it are the same.
+    pub fn note(&mut self, recording: Option<&RunnerRecordingState>) {
+        let Some(recording) = recording else {
+            return;
+        };
+        if recording.active && !self.running {
+            self.run += 1;
+        }
+        self.running = recording.active;
+    }
 }
 
 impl CloudRecordingStatus {
-    pub fn from_runner(recording: &RunnerRecordingState) -> Self {
+    pub fn from_runner(recording: &RunnerRecordingState, runs: RecordingRuns) -> Self {
         Self {
+            run: (recording.active && runs.running).then(|| CloudRecordingRun {
+                backend: *RECORDING_RUNS_BACKEND,
+                number: runs.run,
+            }),
             active: recording.active,
             since: recording.since.clone(),
             seconds: recording.seconds,
@@ -2773,7 +2810,15 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
     /// goes out on the control of the show it was checked against, never a
     /// show a resume installed in between. A named show with no room open
     /// (it ended first) is gone too: the status, not an error.
-    pub async fn recording_stop_of(&self, show_id: Option<&str>) -> Result<CloudStatus> {
+    ///
+    /// `run` names the recording itself ([`CloudRecordingStatus::run`]): a
+    /// later one of the same show is left alone too. It is read from the
+    /// runner's last state, so one that began since is not told apart.
+    pub async fn recording_stop_of(
+        &self,
+        show_id: Option<&str>,
+        run: Option<CloudRecordingRun>,
+    ) -> Result<CloudStatus> {
         let tx = {
             let runtime = lock(&self.slot);
             let current = if runtime.talk_show_open() {
@@ -2787,7 +2832,12 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
                 Some(current) if !stop_reaches_show(&current, show_id) => {
                     return Ok(runtime.status());
                 }
-                Some(_) => {}
+                Some(_) => {
+                    let status = runtime.status();
+                    if !stop_reaches_recording(status.recording.as_ref(), run) {
+                        return Ok(status);
+                    }
+                }
             }
             runtime
                 .control_tx
@@ -3667,6 +3717,19 @@ fn stop_reaches_show(current: &str, expected: Option<&str>) -> bool {
     expected.is_none_or(|expected| expected == current)
 }
 
+/// Whether a recording stop meant for the run `expected` (none named:
+/// whichever runs) reaches the recording `current` names. One that isn't
+/// known to be another is taken as meant. Pure.
+fn stop_reaches_recording(
+    current: Option<&CloudRecordingStatus>,
+    expected: Option<CloudRecordingRun>,
+) -> bool {
+    let runs = current.and_then(|recording| recording.run);
+    !expected
+        .zip(runs)
+        .is_some_and(|(meant, runs)| runs.is_another_than(meant))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3750,6 +3813,51 @@ mod tests {
         assert!(stop_reaches_show("show-7", None), "unnamed: the open show");
         assert!(stop_reaches_show("show-7", Some("show-7")));
         assert!(!stop_reaches_show("show-7", Some("show-1")));
+    }
+
+    #[test]
+    fn a_recording_keeps_its_run_until_it_ends() {
+        let state = |active: bool, since: &str| RunnerRecordingState {
+            active,
+            since: Some(since.to_string()),
+            ..RunnerRecordingState::default()
+        };
+        let mut runs = RecordingRuns::default();
+        let mut seen = |recording: Option<RunnerRecordingState>| {
+            runs.note(recording.as_ref());
+            recording
+                .map(|recording| CloudRecordingStatus::from_runner(&recording, runs))
+                .and_then(|status| status.run)
+                .map(|run| run.number)
+        };
+        assert_eq!(seen(Some(state(false, "t0"))), None);
+        assert_eq!(seen(Some(state(true, "t1"))), Some(1));
+        // One of its two outputs ended: the oldest left began later.
+        assert_eq!(seen(Some(state(true, "t2"))), Some(1));
+        // The control attached again, with nothing said yet.
+        assert_eq!(seen(None), None);
+        assert_eq!(seen(Some(state(true, "t2"))), Some(1));
+        assert_eq!(seen(Some(state(false, "t2"))), None);
+        assert_eq!(seen(Some(state(true, "t3"))), Some(2));
+    }
+
+    #[test]
+    fn a_recording_stop_for_an_earlier_recording_reaches_nothing() {
+        let run = |backend, number| Some(CloudRecordingRun { backend, number });
+        let recording = |run: Option<CloudRecordingRun>| CloudRecordingStatus {
+            active: true,
+            run,
+            ..CloudRecordingStatus::default()
+        };
+        let runs = recording(run(7, 2));
+        assert!(stop_reaches_recording(Some(&runs), None), "unnamed");
+        assert!(stop_reaches_recording(Some(&runs), run(7, 2)));
+        assert!(!stop_reaches_recording(Some(&runs), run(7, 1)));
+        // Not known to be another one: the runner decides.
+        assert!(stop_reaches_recording(None, run(7, 1)));
+        assert!(stop_reaches_recording(Some(&recording(None)), run(7, 1)));
+        // Numbered by the process before this one: it may be the same.
+        assert!(stop_reaches_recording(Some(&runs), run(6, 1)));
     }
 
     fn room_output(

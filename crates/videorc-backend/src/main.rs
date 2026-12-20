@@ -14829,10 +14829,13 @@ async fn handle_text_message_with_role(
                 let result = if command.method == "cloud.recording.start" {
                     context.recording_start().await
                 } else {
-                    // `showId`, when given, holds the stop to that show
-                    // (plan 265: a queued menu bar click).
-                    match named_show(&command.params) {
-                        Ok(show_id) => context.recording_stop_of(show_id).await,
+                    // `showId` and `recordingRun`, when given, hold the stop
+                    // to that recording of that show (plan 265: a queued
+                    // menu bar click).
+                    match named_show(&command.params)
+                        .and_then(|show_id| Ok((show_id, named_recording(&command.params)?)))
+                    {
+                        Ok((show_id, run)) => context.recording_stop_of(show_id, run).await,
                         Err(problem) => {
                             return ServerResponse::error(command.id, "invalid-params", problem);
                         }
@@ -19440,6 +19443,19 @@ fn named_show(params: &serde_json::Value) -> Result<Option<&str>, &'static str> 
     }
 }
 
+/// The recording a room's recording stop is held to (`recordingRun`), read
+/// as [`named_show`] reads the show.
+fn named_recording(
+    params: &serde_json::Value,
+) -> Result<Option<videorc_protocol::cloud_recording_run::CloudRecordingRun>, &'static str> {
+    match params.get("recordingRun") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(run) => serde_json::from_value(run.clone())
+            .map(Some)
+            .map_err(|_| "recordingRun must be a cloud recording's run."),
+    }
+}
+
 /// The live interval ended here (End livestream, Close): its identity goes.
 /// An empty `show_id` forgets whatever is held. A takeover keeps it: if this
 /// computer takes the show back within the same interval, it reattaches.
@@ -22646,6 +22662,18 @@ mod tests {
         assert_eq!(named_show(&json!({ "showId": null })), Ok(None));
         assert_eq!(named_show(&json!({ "showId": "sh_a" })), Ok(Some("sh_a")));
         assert!(named_show(&json!({ "showId": 7 })).is_err());
+        assert_eq!(named_recording(&json!({ "showId": "sh_a" })), Ok(None));
+        assert_eq!(
+            named_recording(&json!({ "recordingRun": { "backend": 7, "number": 2 } })),
+            Ok(Some(
+                videorc_protocol::cloud_recording_run::CloudRecordingRun {
+                    backend: 7,
+                    number: 2
+                }
+            ))
+        );
+        assert!(named_recording(&json!({ "recordingRun": 2 })).is_err());
+        assert!(named_recording(&json!({ "recordingRun": { "number": 2 } })).is_err());
     }
 
     #[tokio::test]

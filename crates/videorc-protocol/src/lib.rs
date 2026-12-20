@@ -14,6 +14,7 @@
 pub mod backend_proof;
 pub mod buddy_pet;
 pub mod captions;
+pub mod cloud_recording_run;
 pub mod cloud_source_iso;
 pub mod cohost;
 pub mod community;

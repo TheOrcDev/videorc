@@ -16,6 +16,7 @@
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use videorc_protocol::cloud_recording_run::CloudRecordingRun;
 
 use super::screen_views::{cloud_recording_active, talk_show_room};
 use super::{Studio, StudioBackend};
@@ -312,6 +313,7 @@ impl<B: StudioBackend> Studio<B> {
             .map(|show| show.id.clone())
             .filter(|id| !id.is_empty() && room_open(&next));
         let mut latched = None;
+        let mut ends_now = false;
         self.edit_cloud(|state| {
             let previous = state.status.take();
             let stopped_before = previous
@@ -333,6 +335,7 @@ impl<B: StudioBackend> Studio<B> {
             }
             if let Some(ended) = cloud_terminal_owner(previous.as_ref(), &next) {
                 state.ended_show = Some(ended);
+                ends_now = true;
             } else if state.ended_show.is_some()
                 && state.ended_show == talk_show_live_session_id(Some(&next))
             {
@@ -371,19 +374,24 @@ impl<B: StudioBackend> Studio<B> {
         if self.lock().session.stop_pending() {
             return None;
         }
+        if ends_now {
+            // The show's end moves the run on, whoever owns it by now.
+            self.platform.next_run();
+        }
         self.claim_ended_show()
     }
 
-    /// The owner of the show a status ended, for whoever settles it.
+    /// The owner of the show a status ended, for whoever settles it. It can
+    /// be taken up late (after a stop), when a Go Live that waited for the
+    /// stop has settled that owner itself: then nothing is due, and that Go
+    /// Live's run goes on.
     fn claim_ended_show(&self) -> Option<Owner> {
         let mut ended = None;
         self.edit_cloud(|state| {
             ended = state.ended_show.take();
             false
         });
-        let ended = ended?;
-        self.platform.next_run();
-        self.platform.claim(&ended)
+        self.platform.claim_ended(&ended?)
     }
 
     /// The end of a stop: the platform cleanup of a show that ended while it
@@ -790,15 +798,21 @@ impl<B: StudioBackend> Studio<B> {
     /// toast under the cloud's id: "Couldn't stop the cloud recording". A
     /// click while the request is out does nothing.
     pub async fn stop_cloud_recording(&self) -> bool {
-        self.stop_cloud_recording_of(None).await
+        self.stop_cloud_recording_of(None, None).await
     }
 
-    /// [`Self::stop_cloud_recording`] for the show `expected` names, when the
-    /// caller saw one (the menu bar item's click): another show's recording
-    /// is left alone, with no toast (the click was for one that ended).
-    pub async fn stop_cloud_recording_of(&self, expected: Option<String>) -> bool {
+    /// [`Self::stop_cloud_recording`] for the show `expected` names and its
+    /// recording `run` (`CloudStatus.recording.run`), when the caller saw
+    /// them (the menu bar item's click): another show's recording, or a later one of the
+    /// same show, is left alone, with no toast (the click was for one that
+    /// ended).
+    pub async fn stop_cloud_recording_of(
+        &self,
+        expected: Option<String>,
+        run: Option<CloudRecordingRun>,
+    ) -> bool {
         let mut waiting = false;
-        let mut other_show = false;
+        let mut other = false;
         let mut began = false;
         let mut show_id = None;
         self.edit_cloud(|state| {
@@ -812,8 +826,10 @@ impl<B: StudioBackend> Studio<B> {
                 .and_then(|status| status.show.as_ref())
                 .map(|show| show.id.clone())
                 .filter(|id| !id.is_empty());
-            if expected.is_some() && show_id != expected {
-                other_show = true;
+            if expected.is_some() && show_id != expected
+                || recording_replaced(state.status.as_ref(), run)
+            {
+                other = true;
                 return false;
             }
             began = cloud_recording_active(state.status.as_ref())
@@ -823,7 +839,7 @@ impl<B: StudioBackend> Studio<B> {
             state.recording_stop_pending = began;
             began
         });
-        if waiting || other_show {
+        if waiting || other {
             return false;
         }
         if !began {
@@ -831,22 +847,26 @@ impl<B: StudioBackend> Studio<B> {
             return false;
         }
         let _pending = RecordingStopPending(&self.cloud_tx);
-        // A named show goes with the request, so the backend stops only it:
-        // our status can lag a show the backend has already moved on from.
-        let params = expected
-            .as_ref()
-            .map_or(Value::Null, |show| json!({ "showId": show }));
+        // A named recording goes with the request, so the backend stops only
+        // it: our status can lag one the backend has already moved on from.
+        let params = match (&expected, run) {
+            (Some(show), Some(run)) => json!({ "showId": show, "recordingRun": run }),
+            (Some(show), None) => json!({ "showId": show }),
+            (None, _) => Value::Null,
+        };
         let stopped = match self.cloud_request(RECORDING_STOP, params).await {
             Ok(status) => {
                 let answered_show = status.show.as_ref().map(|show| show.id.clone());
                 let stopped = answered_show == show_id && !cloud_recording_active(Some(&status));
                 let gone = expected
                     .as_deref()
-                    .is_some_and(|expected| show_gone(Some(&status), expected));
+                    .is_some_and(|expected| show_gone(Some(&status), expected))
+                    || recording_replaced(Some(&status), run);
                 self.commit_cloud(status).await;
-                // The backend sent nothing because the click's show is gone
-                // (another show, or its room closed while the cloud ended
-                // it, the status still naming it): not a failed stop.
+                // The backend sent nothing because the click's recording is
+                // gone (another show or recording, or its room closed while
+                // the cloud ended it, the status still naming it): not a
+                // failed stop.
                 if !stopped && gone {
                     return false;
                 }
@@ -858,10 +878,13 @@ impl<B: StudioBackend> Studio<B> {
                     error.message
                 ));
                 // Nothing was stopped either way, but when the show ended while
-                // the stop was out the request failed with it: no toast.
+                // the stop was out, or another recording runs by now, the
+                // request failed with it: no toast.
+                let now = self.cloud_now().status;
                 let gone = expected
                     .as_deref()
-                    .is_some_and(|expected| show_gone(self.cloud_now().status.as_ref(), expected));
+                    .is_some_and(|expected| show_gone(now.as_ref(), expected))
+                    || recording_replaced(now.as_ref(), run);
                 if !gone {
                     self.toast_recording_not_stopped();
                 }
@@ -1072,6 +1095,17 @@ fn show_gone(status: Option<&CloudStatus>, expected: &str) -> bool {
     }
     talk_show_room(status).phase == "closed"
         && status.is_some_and(|status| status.stopped_by.is_none())
+}
+
+/// Whether the recording running in `status` is known to be another than
+/// `run` ([`CloudRecordingRun::is_another_than`]). Unknown on either side is
+/// not. Pure.
+fn recording_replaced(status: Option<&CloudStatus>, run: Option<CloudRecordingRun>) -> bool {
+    let room = talk_show_room(status);
+    room.recording
+        && run
+            .zip(room.recording_run)
+            .is_some_and(|(meant, runs)| runs.is_another_than(meant))
 }
 
 /// Whether `now` says the show `show`, on air in `before`, ended, so its
@@ -1626,6 +1660,30 @@ mod tests {
             );
             assert!(studio.platform.claim("show-a").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn an_ended_show_settled_by_the_next_go_live_leaves_its_run_alone() {
+        let (_backend, studio) = show_a_on_air(Err(RpcError::not_connected("unused"))).await;
+        let ends = |studio: &Studio<_>| {
+            studio.edit_cloud(|state| {
+                state.ended_show = Some("show-a".to_string());
+                false
+            });
+        };
+        // The stop's own late cleanup takes the owner, and the run with it.
+        let run = studio.platform.run();
+        ends(&studio);
+        let owner = studio.claim_ended_show().expect("show-a's owner");
+        assert_eq!(studio.platform.run(), run + 1);
+        // A Go Live that waited for the stop has settled it already, and is
+        // activating its own broadcasts.
+        drop(owner);
+        let run = studio.platform.run();
+        ends(&studio);
+        studio.settle_show_ended_meanwhile().await;
+        assert_eq!(studio.platform.run(), run);
+        assert!(studio.platform.begin_mutation(Some("next"), run).is_some());
     }
 
     #[tokio::test]

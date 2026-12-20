@@ -1106,6 +1106,30 @@ describe('backend RPC contract', () => {
     }
   )
 
+  it('holds cloud.recording.stop to one recording, and End livestream never', () => {
+    const params = { showId: 'sh_a', recordingRun: { backend: 7, number: 2 } }
+    expect(validateBackendRpcParams('cloud.recording.stop', params)).toEqual(params)
+    expect(() =>
+      validateBackendRpcParams('cloud.recording.stop', { ...params, recordingRun: 2 })
+    ).toThrow()
+    expect(() => validateBackendRpcParams('cloud.show.legs.end', params)).toThrow()
+  })
+
+  it('reads which cloud recording runs', () => {
+    const status = (run: unknown) => ({
+      phase: 'live',
+      entitled: true,
+      settings: { enabled: true, holdMaxSeconds: 300, holdMaxChoices: [300] },
+      connected: true,
+      directFallbackAvailable: true,
+      recording: { active: true, seconds: 1, bytes: 0, run }
+    })
+    const read = (value: unknown) => validateBackendRpcResult('cloud.status', value)
+    const run = { backend: 4294967295, number: 2 }
+    expect(read(status(run))).toEqual(status(run))
+    expect(() => read(status(2))).toThrow()
+  })
+
   it('reads the show End livestream ended beside the cloud status', () => {
     const status = {
       phase: 'live',

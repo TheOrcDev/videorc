@@ -25,9 +25,11 @@
 use chrono::{DateTime, Utc};
 
 use videorc_protocol::RecordingState;
+use videorc_protocol::cloud_recording_run::CloudRecordingRun;
 
 use crate::livestream::go_live_copy::START_RECORDING_COMMAND;
 use crate::studio::StudioSnapshot;
+use crate::studio::cloud::CloudState;
 use crate::studio::inspector::StartGates;
 use crate::studio::screen_views::{STOP_CLOUD_RECORDING_LABEL, STOPPING_LABEL, TalkShowOutputs};
 use crate::studio::session::{StopTarget, session_is_live};
@@ -227,11 +229,15 @@ pub struct StatusItemModel {
     pub pulse: bool,
     /// What the stop entry acts on, as the menu showed it: the local session
     /// (or the start that becomes it) for Stop, the talk show for the room's
-    /// Stop recording ([`Self::with_room_show`]). A click queued before that
+    /// Stop recording ([`Self::with_room_recording`]). A click queued before that
     /// one ended never stops the next (`Studio::request_stop_of`). A dimmed
     /// "Starting…" names its start too: the Stop that takes its place is that
     /// start's. None while neither shows.
     pub stop_target: Option<StopTarget>,
+    /// Which of the show's recordings the room's Stop recording is for
+    /// (`CloudStatus.recording.run`): one show can record more than once.
+    /// None otherwise, or while the cloud has not said.
+    pub recording_run: Option<CloudRecordingRun>,
     /// The primary row offers a stop. False while it is a dimmed "Starting…"
     /// or "Stopping…", which nobody opens the menu to pick.
     pub offers_stop: bool,
@@ -254,6 +260,8 @@ pub struct StatusItemClick {
 pub struct OpenedStop {
     /// What its Stop row is for.
     pub target: Option<StopTarget>,
+    /// [`StatusItemModel::recording_run`] as it opened.
+    pub recording_run: Option<CloudRecordingRun>,
     /// [`StatusItemModel::offers_stop`] as it opened: a Start recording that
     /// takes that row's place is not what the person came for, nor is a
     /// Force stop that takes a dimmed row's.
@@ -265,26 +273,31 @@ impl OpenedStop {
     pub fn on(model: &StatusItemModel) -> Self {
         Self {
             target: model.stop_target.clone(),
+            recording_run: model.recording_run,
             offered: model.offers_stop,
         }
     }
 }
 
 impl StatusItemModel {
-    /// The item for the Studio as it stands at `now`. `talk_show` is the
-    /// room's transport outputs while it is open
+    /// The item for the Studio as it stands at `now`. `cloud` is the
+    /// Studio's cloud state: in an open room the room's reasons gate Start
+    /// recording, as they do the Studio's Record. `talk_show` is the room's
+    /// transport outputs while it is open
     /// (`TalkShowRoomView::transport_outputs`); `go_live_pending` is Go
     /// Live's checks running, as the Studio's transport reads it.
     pub fn from_snapshot(
         snapshot: &StudioSnapshot,
+        cloud: &CloudState,
         talk_show: Option<&TalkShowOutputs>,
         go_live_pending: bool,
         now: DateTime<Utc>,
     ) -> Self {
-        let mut transport = TransportView::from_snapshot(
+        let mut transport = TransportView::from_snapshot_in_room(
             snapshot,
             &StartGates::of_snapshot(snapshot),
             go_live_pending,
+            cloud,
         );
         // A Go Live taking over from the Clips buffer shows the buffer's last
         // statuses. The Studio has its Go Live button for that; the menu has
@@ -294,12 +307,20 @@ impl StatusItemModel {
         {
             transport.record_state = RecordButtonState::Starting;
         }
+        // Record or Go Live on its way to the room: the Studio dims both
+        // buttons, the menu says what it waits for. Which of the two it is
+        // isn't known here, so the picture waits for the room's status.
+        let room_starts =
+            transport.record_state == RecordButtonState::Idle && cloud.room_start_pending;
+        if room_starts {
+            transport.record_state = RecordButtonState::Starting;
+        }
         let status = StatusBarView::from_snapshot(snapshot, now);
         let mut model = Self::compose(
             &transport,
             &status,
             snapshot_on_air(snapshot),
-            snapshot_records(snapshot),
+            !room_starts && snapshot_records(snapshot),
             talk_show,
         );
         let starting = transport.record_state == RecordButtonState::Starting;
@@ -308,9 +329,20 @@ impl StatusItemModel {
                 if *command == StatusItemCommand::Stop
                     || (starting && *command == StatusItemCommand::Record))
         });
-        model.stop_target = shows_session
-            .then(|| snapshot.session.stop_target.clone())
-            .flatten();
+        model.stop_target = if room_starts {
+            // The Stop recording that takes this row's place is the room's.
+            cloud
+                .status
+                .as_ref()
+                .and_then(|status| status.show.as_ref())
+                .map(|show| show.id.clone())
+                .filter(|id| !id.is_empty())
+                .map(StopTarget::Show)
+        } else {
+            shows_session
+                .then(|| snapshot.session.stop_target.clone())
+                .flatten()
+        };
         model
     }
 
@@ -440,6 +472,7 @@ impl StatusItemModel {
             entries,
             pulse: status.pulse,
             stop_target: None,
+            recording_run: None,
             offers_stop: match room_recording {
                 Some(outputs) => !outputs.stopping,
                 None => transport.record_state == RecordButtonState::Running,
@@ -447,10 +480,15 @@ impl StatusItemModel {
         }
     }
 
-    /// Names the talk show whose cloud recording the room's Stop recording
-    /// stops (`show_id`, the cloud status's show), so a queued click never
-    /// stops another show's. Leaves a model without that entry alone.
-    pub fn with_room_show(mut self, show_id: Option<String>) -> Self {
+    /// Names the cloud recording the room's Stop recording stops: its talk
+    /// show (`show_id`, the cloud status's show) and which one it is (`run`),
+    /// so a queued click never stops another show's, nor a later one of the
+    /// same show. Leaves a model without that entry alone.
+    pub fn with_room_recording(
+        mut self,
+        show_id: Option<String>,
+        run: Option<CloudRecordingRun>,
+    ) -> Self {
         let stops_room = self.entries.iter().any(|entry| {
             matches!(
                 entry,
@@ -462,6 +500,7 @@ impl StatusItemModel {
         });
         if stops_room {
             self.stop_target = show_id.map(StopTarget::Show);
+            self.recording_run = run;
         }
         self
     }
@@ -577,6 +616,11 @@ mod tests {
         }
     }
 
+    const THIRD_RUN: CloudRecordingRun = CloudRecordingRun {
+        backend: 7,
+        number: 3,
+    };
+
     /// Running since 11:57:55, so the clock reads 2:05 at [`now`].
     fn running(state: RecordingState, stream: bool) -> StudioSnapshot {
         let mut status = status(state, stream);
@@ -587,7 +631,7 @@ mod tests {
     }
 
     fn model(snapshot: &StudioSnapshot) -> StatusItemModel {
-        StatusItemModel::from_snapshot(snapshot, None, false, now())
+        StatusItemModel::from_snapshot(snapshot, &CloudState::default(), None, false, now())
     }
 
     fn room(recording: bool, live: bool, stopping: bool) -> TalkShowOutputs {
@@ -753,6 +797,7 @@ mod tests {
         // A second later the line reads a second more.
         let later = StatusItemModel::from_snapshot(
             &running(RecordingState::Recording, false),
+            &CloudState::default(),
             None,
             false,
             now() + chrono::Duration::seconds(1),
@@ -951,13 +996,15 @@ mod tests {
         // The room's the same.
         let item = StatusItemModel::from_snapshot(
             &ready_snapshot(),
+            &CloudState::default(),
             Some(&room(true, false, true)),
             false,
             now(),
         )
-        .with_room_show(Some("show-a".into()));
+        .with_room_recording(Some("show-a".into()), Some(THIRD_RUN));
         let opened = OpenedStop::on(&item);
         assert_eq!(opened.target, Some(StopTarget::Show("show-a".into())));
+        assert_eq!(opened.recording_run, Some(THIRD_RUN));
         assert!(!opened.offered);
         // A Force stop the person did see is on offer.
         let item = model(&running(RecordingState::Stopping, false));
@@ -1000,6 +1047,7 @@ mod tests {
         // The room's recording is not the local session.
         let item = StatusItemModel::from_snapshot(
             &ready_snapshot(),
+            &CloudState::default(),
             Some(&room(true, false, false)),
             false,
             now(),
@@ -1010,13 +1058,19 @@ mod tests {
     #[test]
     fn the_room_s_stop_recording_names_its_show() {
         let recording = room(true, false, false);
-        let item =
-            StatusItemModel::from_snapshot(&ready_snapshot(), Some(&recording), false, now())
-                .with_room_show(Some("show-a".into()));
+        let item = StatusItemModel::from_snapshot(
+            &ready_snapshot(),
+            &CloudState::default(),
+            Some(&recording),
+            false,
+            now(),
+        )
+        .with_room_recording(Some("show-a".into()), Some(THIRD_RUN));
         assert_eq!(item.stop_target, Some(StopTarget::Show("show-a".into())));
+        assert_eq!(item.recording_run, Some(THIRD_RUN));
         // No room recording: the show is not the stop's.
-        let item =
-            model(&running(RecordingState::Recording, false)).with_room_show(Some("show-a".into()));
+        let item = model(&running(RecordingState::Recording, false))
+            .with_room_recording(Some("show-a".into()), Some(THIRD_RUN));
         assert_eq!(item.stop_target, Some(StopTarget::Session("s".into())));
     }
 
@@ -1042,7 +1096,13 @@ mod tests {
     fn the_talk_show_room_s_cloud_recording_takes_record_s_place() {
         let snapshot = ready_snapshot();
         let recording = room(true, false, false);
-        let item = StatusItemModel::from_snapshot(&snapshot, Some(&recording), false, now());
+        let item = StatusItemModel::from_snapshot(
+            &snapshot,
+            &CloudState::default(),
+            Some(&recording),
+            false,
+            now(),
+        );
         assert_eq!(shape(&item), with_tail(&["[Recording]", "Stop recording"]));
         assert_eq!(
             primary(&item),
@@ -1056,7 +1116,13 @@ mod tests {
         assert_eq!(item.label, "Videorc, Recording");
 
         let stopping = room(true, false, true);
-        let item = StatusItemModel::from_snapshot(&snapshot, Some(&stopping), false, now());
+        let item = StatusItemModel::from_snapshot(
+            &snapshot,
+            &CloudState::default(),
+            Some(&stopping),
+            false,
+            now(),
+        );
         assert_eq!(
             primary(&item),
             ("Stopping…", StatusItemCommand::StopCloudRecording, false)
@@ -1064,14 +1130,26 @@ mod tests {
 
         // The room's legs on air: the On air picture and word.
         let live = room(true, true, false);
-        let item = StatusItemModel::from_snapshot(&snapshot, Some(&live), false, now());
+        let item = StatusItemModel::from_snapshot(
+            &snapshot,
+            &CloudState::default(),
+            Some(&live),
+            false,
+            now(),
+        );
         assert_eq!(item.icon, StatusItemIcon::OnAir);
         assert_eq!(item.entries[0].title(), Some("On air"));
         assert_eq!(item.label, "Videorc, On air");
 
         // An open room that records nothing leaves Record's place alone.
         let open = room(false, false, false);
-        let item = StatusItemModel::from_snapshot(&snapshot, Some(&open), false, now());
+        let item = StatusItemModel::from_snapshot(
+            &snapshot,
+            &CloudState::default(),
+            Some(&open),
+            false,
+            now(),
+        );
         assert_eq!(shape(&item), with_tail(&["[Ready]", "Start recording"]));
         assert_eq!(item.icon, StatusItemIcon::Idle);
     }
@@ -1085,7 +1163,13 @@ mod tests {
         assert_eq!(primary(&item).1, StatusItemCommand::Record);
 
         let live = room(false, true, false);
-        let item = StatusItemModel::from_snapshot(&failed, Some(&live), false, now());
+        let item = StatusItemModel::from_snapshot(
+            &failed,
+            &CloudState::default(),
+            Some(&live),
+            false,
+            now(),
+        );
         assert_eq!(item.icon, StatusItemIcon::OnAir);
         assert_eq!(item.entries[0].title(), Some("On air"));
         assert_eq!(item.label, "Videorc, On air");
@@ -1093,15 +1177,76 @@ mod tests {
         assert_eq!(primary(&item).1, StatusItemCommand::Record);
 
         let recording = room(true, false, false);
-        let item = StatusItemModel::from_snapshot(&failed, Some(&recording), false, now());
+        let item = StatusItemModel::from_snapshot(
+            &failed,
+            &CloudState::default(),
+            Some(&recording),
+            false,
+            now(),
+        );
         assert_eq!(item.icon, StatusItemIcon::Recording);
         assert_eq!(item.entries[0].title(), Some("Recording"));
         assert_eq!(item.label, "Videorc, Recording");
     }
 
     #[test]
+    fn an_open_room_s_reasons_gate_start_recording_never_this_computer_s() {
+        let cloud = |starting: bool| {
+            let mut cloud = CloudState::default();
+            cloud.status = serde_json::from_value(serde_json::json!({
+                "phase": "live", "show": { "id": "show-a", "kind": "talk" },
+                "room": { "phase": "open", "connected": true, "live": false }
+            }))
+            .ok();
+            assert!(cloud.status.is_some());
+            cloud.room_start_pending = starting;
+            cloud
+        };
+        let item = |snapshot: &StudioSnapshot, cloud: &CloudState| {
+            StatusItemModel::from_snapshot(
+                snapshot,
+                cloud,
+                Some(&room(false, false, false)),
+                false,
+                now(),
+            )
+        };
+        // No FFmpeg here: the room records in the cloud, so Record works.
+        let mut snapshot = ready_snapshot();
+        snapshot.health = health(false);
+        assert!(!primary(&model(&snapshot)).2, "closed, it can't record");
+        let open = item(&snapshot, &cloud(false));
+        assert_eq!(
+            primary(&open),
+            (START_RECORDING_COMMAND, StatusItemCommand::Record, true)
+        );
+        assert_eq!(note_after_primary(&open), None);
+        // A Record or Go Live on its way to the room holds it, and says so.
+        let starting = item(&snapshot, &cloud(true));
+        assert_eq!(
+            primary(&starting),
+            (STARTING_LABEL, StatusItemCommand::Record, false)
+        );
+        assert_eq!(starting.entries[0].title(), Some(STARTING_LABEL));
+        assert_eq!(note_after_primary(&starting), None);
+        assert_eq!(starting.icon, StatusItemIcon::Idle);
+        assert!(!starting.offers_stop);
+        assert_eq!(
+            starting.stop_target,
+            Some(StopTarget::Show("show-a".into())),
+            "the Stop recording that takes its place is this start's"
+        );
+    }
+
+    #[test]
     fn go_live_s_checks_make_start_wait() {
-        let item = StatusItemModel::from_snapshot(&ready_snapshot(), None, true, now());
+        let item = StatusItemModel::from_snapshot(
+            &ready_snapshot(),
+            &CloudState::default(),
+            None,
+            true,
+            now(),
+        );
         assert!(!primary(&item).2);
         assert_eq!(
             note_after_primary(&item),
@@ -1191,6 +1336,7 @@ mod tests {
         let live = model(&running(RecordingState::Recording, true));
         let room_recording = StatusItemModel::from_snapshot(
             &ready_snapshot(),
+            &CloudState::default(),
             Some(&room(true, false, false)),
             false,
             now(),
