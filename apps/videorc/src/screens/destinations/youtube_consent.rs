@@ -205,7 +205,7 @@ impl DestinationsPanel {
         let _ = window;
         Dialog::new("dest-disconnect", &self.disconnect_confirm, words.title)
             .description(words.description)
-            .close_button(false)
+            .alert()
             .on_open_change({
                 let entity = entity.clone();
                 move |open, _, window, cx| {

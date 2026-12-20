@@ -1541,9 +1541,9 @@ impl GoLiveDialog {
     /// "Go live unlisted?" (`ConfirmDialog` nested in the Go Live dialog,
     /// P840): names each YouTube destination that isn't Public and what its
     /// privacy means. "Change privacy" (or "Go back" when only scheduled
-    /// events ask) and Escape return to the dialog; a plain Enter is the
-    /// kit's close, so it is the safe answer too. Up only while the primary
-    /// would take a click.
+    /// events ask) and Escape return to the dialog; a plain Enter presses
+    /// the focused button, and a backdrop press does nothing (an
+    /// AlertDialog). Up only while the primary would take a click.
     fn privacy_step_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(step) = self
             .privacy_step
@@ -1556,7 +1556,7 @@ impl GoLiveDialog {
         let owner = entity.downgrade();
         Dialog::new("go-live-privacy", &self.privacy_dialog, step.title)
             .layer(1)
-            .close_button(false)
+            .alert()
             .description(step.description)
             .on_open_change(move |open, _, window, cx| {
                 if !open {
@@ -1609,7 +1609,7 @@ impl GoLiveDialog {
             srt_input::copy::NO_SIGNAL_TITLE,
         )
         .layer(1)
-        .close_button(false)
+        .alert()
         .description(srt_input::copy::NO_SIGNAL)
         .on_open_change(move |open, _, window, cx| {
             if !open {

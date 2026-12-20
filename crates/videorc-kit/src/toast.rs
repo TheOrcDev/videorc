@@ -14,7 +14,9 @@
 //! icon row, description near-title strength, close as a 20 px circle on the
 //! top-left corner, inverted action chip, optional cancel before the action.
 //!
-//! A window hosts one `Toaster` entity as its top layer and calls `show`.
+//! A window hosts one `Toaster` entity and calls `show`. The toasts draw
+//! over everything in the window, an open dialog and its scrim included
+//! (Sonner's z-index over the dialog's), and stay clickable there.
 
 use std::{
     collections::BTreeSet,
@@ -24,9 +26,11 @@ use std::{
 
 use gpui::{
     Anchor, AnyElement, App, Context, FocusHandle, FontWeight, IntoElement, Render, Role,
-    SharedString, Window, div, prelude::*, px,
+    SharedString, Window, anchored, deferred, div, point, prelude::*, px,
 };
-use gpui_base::{ToastManager, ToastMotion, ToastOptions, ToastStack, ToastStackState};
+use gpui_base::{
+    POPUP_PRIORITY, ToastManager, ToastMotion, ToastOptions, ToastStack, ToastStackState,
+};
 
 use crate::{
     icon::{IconName, icon},
@@ -130,6 +134,19 @@ impl ToastData {
 const TICK: Duration = Duration::from_millis(50);
 /// Each window shows at most three.
 const VISIBLE: usize = 3;
+
+/// Sonner's `--width`.
+const WIDTH: f32 = 356.0;
+
+/// Above every dialog (`10 + layer`) and every popup (`POPUP_PRIORITY`).
+pub const TOAST_PRIORITY: usize = POPUP_PRIORITY + 10;
+
+/// The stack's width in a window this wide: Sonner's 356 px, 16 px clear of
+/// each side in a narrow window (Stream Manager down to 320 px cut off the
+/// close button and the icon), and never under 200 px.
+fn stack_width(viewport_width: f32) -> f32 {
+    (viewport_width - 32.0).clamp(200.0, WIDTH)
+}
 
 /// Sonner's `[data-button]` radius for the action and cancel chips: 4 px,
 /// below the stylesheet's radius tiers, so it lives here rather than in the
@@ -313,10 +330,13 @@ fn toast_cancel_chip(
     } else {
         with_alpha(0x000000ff, 0.08)
     };
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
+    let ring = gpui::BoxShadow {
+        inset: false,
+        ..crate::chrome::focus_ring(t)
+    };
+    // A Tab stop, as the action is (it was a bare clickable box).
+    gpui_base::Button::new(id)
+        .accessibility_label(label.clone())
         .flex_none()
         .h(px(24.0))
         .px(px(8.0))
@@ -330,6 +350,8 @@ fn toast_cancel_chip(
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .cursor_pointer()
+        .capture_any_mouse_down(|_, window, _| window.prevent_default())
+        .focus_visible(move |style| style.shadow(vec![ring]))
         .on_click(move |_, window, cx| handler(window, cx))
         .child(label)
         .into_any_element()
@@ -358,9 +380,13 @@ fn toast_close(id: SharedString, on_close: ActionHandler, t: &Theme) -> AnyEleme
     } else {
         CLOSE_HOVER_BORDER_LIGHT
     };
-    div()
-        .id(id)
-        .role(Role::Button)
+    let ring = gpui::BoxShadow {
+        inset: false,
+        ..crate::chrome::focus_ring(t)
+    };
+    // A Tab stop, as the action is (it was a bare clickable box).
+    gpui_base::Button::new(id)
+        .accessibility_label("Dismiss notification")
         .absolute()
         .top(px(-7.0))
         .left(px(-7.0))
@@ -374,7 +400,11 @@ fn toast_close(id: SharedString, on_close: ActionHandler, t: &Theme) -> AnyEleme
         .justify_center()
         .cursor_pointer()
         .hover(|style| style.bg(hsla(hover_bg)).border_color(hsla(hover_border)))
-        .aria_label("Dismiss notification")
+        // Half of it stands outside the card, past the card's own block: a
+        // press there also reached an open dialog's backdrop and closed it.
+        .occlude()
+        .capture_any_mouse_down(|_, window, _| window.prevent_default())
+        .focus_visible(move |style| style.shadow(vec![ring]))
         .on_click(move |_, window, cx| on_close(window, cx))
         .child(icon(IconName::X, 14.0, hsla(glyph)))
         .into_any_element()
@@ -467,6 +497,19 @@ pub fn toast_card(
         .into_any_element()
 }
 
+/// Moves the focus out of the toasts before one leaves: a pressed Tab stop
+/// (action, cancel, close) dismissed with its toast held the focus on
+/// nothing. Steps back past the toast's other stops too: Close comes after
+/// Cancel and the action.
+fn leave_toasts(focus: &FocusHandle, window: &mut Window, cx: &mut App) {
+    for _ in 0..8 {
+        if !focus.contains_focused(window, cx) {
+            return;
+        }
+        window.focus_prev(cx);
+    }
+}
+
 impl Render for Toaster {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current(window, cx).theme();
@@ -478,7 +521,9 @@ impl Render for Toaster {
                 let close_id = id.clone();
                 let this = this.clone();
                 let closed = toast.on_close.clone();
+                let focus = self.focus.clone();
                 let on_close: ActionHandler = Rc::new(move |window, cx| {
+                    leave_toasts(&focus, window, cx);
                     if let Some(closed) = &closed {
                         closed(window, cx);
                     }
@@ -495,9 +540,7 @@ impl Render for Toaster {
                         Rc::new(move |window, cx| {
                             // Leave the toast's tab stop before it is dismissed.
                             // The action can still move focus to its own control.
-                            if focus.contains_focused(window, cx) {
-                                window.focus_prev(cx);
-                            }
+                            leave_toasts(&focus, window, cx);
                             let _ = entity
                                 .update(cx, |toaster, cx| toaster.dismiss(&action_id, window, cx));
                             action(window, cx);
@@ -507,9 +550,11 @@ impl Render for Toaster {
                 if let Some((label, cancel)) = data.cancel.take() {
                     let entity = cx.entity().downgrade();
                     let cancel_id = id.clone();
+                    let focus = self.focus.clone();
                     data.cancel = Some((
                         label,
                         Rc::new(move |window, cx| {
+                            leave_toasts(&focus, window, cx);
                             let _ = entity
                                 .update(cx, |toaster, cx| toaster.dismiss(&cancel_id, window, cx));
                             cancel(window, cx);
@@ -521,6 +566,7 @@ impl Render for Toaster {
                 let _ = status;
                 let card = div()
                     .id(id.clone())
+                    .debug_selector(|| "toast-card".into())
                     .role(toast_live_role())
                     .occlude()
                     .w_full()
@@ -529,7 +575,8 @@ impl Render for Toaster {
             })
             .collect();
         let stack_motion = toast_stack_motion(items.len(), motion(cx));
-        items
+        let viewport = window.viewport_size();
+        let stack = items
             .into_iter()
             .fold(
                 ToastStack::new("toasts", self.stack.clone()).motion(stack_motion),
@@ -539,10 +586,23 @@ impl Render for Toaster {
             .focus_handle(self.focus.clone())
             .flex()
             .flex_col()
-            .w(px(356.0))
+            .w(px(stack_width(f32::from(viewport.width))))
             .absolute()
             .right(px(16.0))
-            .bottom(px(size::STATUS_BAR + 12.0))
+            .bottom(px(size::STATUS_BAR + 12.0));
+        // Deferred over the window's other layers: a dialog is deferred, and
+        // a deferred layer draws and takes the pointer over everything that
+        // is not, so a toast fired under an open dialog sat behind its scrim,
+        // dimmed, its Retry and close unclickable. The window-sized box
+        // takes no pointer itself; each card blocks it.
+        div().child(
+            deferred(
+                anchored()
+                    .position(point(px(0.0), px(0.0)))
+                    .child(div().w(viewport.width).h(viewport.height).child(stack)),
+            )
+            .with_priority(TOAST_PRIORITY),
+        )
     }
 }
 
@@ -571,6 +631,199 @@ pub fn toast_live_role() -> Role {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page with an open modal dialog (gpui-base's, which the kit's
+    /// Dialog hosts: a deferred, pointer-eating scrim) and the toaster.
+    struct Page {
+        toaster: gpui::Entity<Toaster>,
+        /// An open dialog under the toasts, or none.
+        dialog: bool,
+        /// How often the dialog asked to close.
+        dialog_closes: Rc<std::cell::Cell<usize>>,
+        /// A Tab stop on the page, before the toasts.
+        before: FocusHandle,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let closes = self.dialog_closes.clone();
+            div()
+                .size_full()
+                .child(
+                    gpui_base::Button::new("before")
+                        .track_focus(&self.before)
+                        .child("Before"),
+                )
+                .when(self.dialog, |page| {
+                    page.child(
+                        gpui_base::Dialog::new(cx)
+                            .backdrop(div().size_full())
+                            .popup(div().w(px(200.0)).h(px(100.0)))
+                            .on_open_change(move |open, _, _, _| {
+                                if !open {
+                                    closes.set(closes.get() + 1);
+                                }
+                            }),
+                    )
+                })
+                .child(self.toaster.clone())
+        }
+    }
+
+    fn page(
+        cx: &mut gpui::TestAppContext,
+        dialog: bool,
+    ) -> (gpui::Entity<Page>, &mut gpui::VisualTestContext) {
+        use gpui::size;
+
+        cx.update(gpui_base::init);
+        let (page, window) = cx.add_window_view(|_, cx| Page {
+            toaster: cx.new(Toaster::new),
+            dialog,
+            dialog_closes: Rc::new(std::cell::Cell::new(0)),
+            before: cx.focus_handle(),
+        });
+        window.simulate_resize(size(px(800.0), px(600.0)));
+        window.run_until_parked();
+        (page, window)
+    }
+
+    fn show(page: &gpui::Entity<Page>, window: &mut gpui::VisualTestContext, toast: ToastData) {
+        let toaster = page.read_with(window, |page, _| page.toaster.clone());
+        window.update(|window, cx| {
+            toaster.update(cx, |toaster, cx| toaster.show("toast", toast, window, cx));
+        });
+        window.run_until_parked();
+    }
+
+    fn showing(page: &gpui::Entity<Page>, window: &mut gpui::VisualTestContext) -> bool {
+        page.read_with(window, |page, cx| {
+            page.toaster.read(cx).contains(&"toast".into())
+        })
+    }
+
+    /// Tabs from the page's stop to the toast's first button, and presses
+    /// it with Enter (key down, then the key up its click fires on).
+    fn tab_in_and_press(page: &gpui::Entity<Page>, window: &mut gpui::VisualTestContext) {
+        let (before, toasts) = page.read_with(window, |page, cx| {
+            (page.before.clone(), page.toaster.read(cx).focus.clone())
+        });
+        window.update(|window, cx| before.focus(window, cx));
+        window.run_until_parked();
+        for _ in 0..4 {
+            window.update(|window, cx| window.focus_next(cx));
+            window.run_until_parked();
+            let on_a_button = window.update(|window, cx| {
+                toasts.contains_focused(window, cx) && !toasts.is_focused(window)
+            });
+            if on_a_button {
+                break;
+            }
+        }
+        window.simulate_keystrokes("enter");
+        window.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        window.run_until_parked();
+    }
+
+    fn focus_on_the_page(page: &gpui::Entity<Page>, window: &mut gpui::VisualTestContext) -> bool {
+        let before = page.read_with(window, |page, _| page.before.clone());
+        window.update(|window, _| before.is_focused(window))
+    }
+
+    /// Review of #3250: half of the close button stands outside the card,
+    /// and a press there closed the dialog under the toast as well.
+    #[gpui::test]
+    fn closing_a_toast_over_a_dialog_leaves_the_dialog(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, point};
+
+        let (page, window) = page(cx, true);
+        show(&page, window, ToastData::new(ToastKind::Info, "Copied"));
+        let card = window.debug_bounds("toast-card").expect("the toast");
+        // The close button's half outside the card's top-left corner.
+        window.simulate_click(
+            point(card.left() - px(4.0), card.top() - px(4.0)),
+            Modifiers::none(),
+        );
+        window.run_until_parked();
+        assert!(!showing(&page, window), "the toast closed");
+        let closes = page.read_with(window, |page, _| page.dialog_closes.get());
+        assert_eq!(closes, 0, "the dialog stayed");
+    }
+
+    /// Review of #3250: Enter on Cancel dismissed the toast with the focus
+    /// still on its button, on nothing.
+    #[gpui::test]
+    fn cancel_by_keyboard_hands_the_focus_back(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+
+        let (page, window) = page(cx, false);
+        let cancelled = Rc::new(Cell::new(0));
+        let count = cancelled.clone();
+        show(
+            &page,
+            window,
+            ToastData::new(ToastKind::Error, "Upload failed")
+                .cancel("Copy", move |_, _| count.set(count.get() + 1)),
+        );
+        tab_in_and_press(&page, window);
+        assert_eq!(cancelled.get(), 1, "Enter pressed Cancel");
+        assert!(!showing(&page, window));
+        assert!(
+            focus_on_the_page(&page, window),
+            "the focus is back on the page"
+        );
+    }
+
+    /// Review of #3250: the same for the close button.
+    #[gpui::test]
+    fn close_by_keyboard_hands_the_focus_back(cx: &mut gpui::TestAppContext) {
+        let (page, window) = page(cx, false);
+        show(&page, window, ToastData::new(ToastKind::Info, "Copied"));
+        tab_in_and_press(&page, window);
+        assert!(!showing(&page, window), "Enter pressed Close");
+        assert!(
+            focus_on_the_page(&page, window),
+            "the focus is back on the page"
+        );
+    }
+
+    /// The bug hunt (visual #4): a toast fired under an open dialog drew
+    /// behind its scrim, and its Retry did nothing.
+    #[gpui::test]
+    fn a_toast_over_an_open_dialog_takes_its_press(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+
+        use gpui::{Modifiers, point};
+
+        let (page, window) = page(cx, true);
+        let retried = Rc::new(Cell::new(0));
+        let toaster = page.read_with(window, |page, _| page.toaster.clone());
+        window.update(|window, cx| {
+            let retried = retried.clone();
+            let toast = ToastData::new(ToastKind::Error, "Upload failed")
+                .action("Retry", move |_, _| retried.set(retried.get() + 1));
+            toaster.update(cx, |toaster, cx| toaster.show("upload", toast, window, cx));
+        });
+        window.run_until_parked();
+        let card = window.debug_bounds("toast-card").expect("the toast");
+        // The Retry chip ends 17 px in from the card's right edge.
+        window.simulate_click(
+            point(card.right() - px(30.0), card.center().y),
+            Modifiers::none(),
+        );
+        window.run_until_parked();
+        assert_eq!(retried.get(), 1, "Retry ran over the dialog");
+    }
+
+    #[test]
+    fn the_stack_fits_a_narrow_window() {
+        assert_eq!(stack_width(1280.0), WIDTH);
+        // Stream Manager at its 320 px minimum: 16 px each side.
+        assert_eq!(stack_width(320.0), 288.0);
+        assert_eq!(stack_width(100.0), 200.0);
+    }
 
     #[test]
     fn toasts_use_polite_status_role_like_sonner() {

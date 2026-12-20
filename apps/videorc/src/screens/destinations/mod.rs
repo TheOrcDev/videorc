@@ -1069,7 +1069,7 @@ impl DestinationsPanel {
         let entity = cx.entity();
         videorc_kit::dialog::Dialog::new("dest-clear-key", &self.clear_key_confirm, words.title)
             .description(words.description)
-            .close_button(false)
+            .alert()
             .on_open_change({
                 let entity = entity.clone();
                 move |open, _, window, cx| {

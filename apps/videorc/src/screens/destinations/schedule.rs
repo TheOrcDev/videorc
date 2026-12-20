@@ -1467,7 +1467,7 @@ impl DestinationsPanel {
         )
         .layer(1)
         .size(DialogSize::Sm)
-        .close_button(false)
+        .alert()
         .description(copy::DISCARD_DESCRIPTION)
         .on_open_change({
             let entity = entity.clone();

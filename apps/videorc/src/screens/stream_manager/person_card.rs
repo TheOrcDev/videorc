@@ -1188,7 +1188,7 @@ impl Render for PersonCardHost {
                 .map(|c| c.description.clone())
                 .unwrap_or_default(),
         )
-        .close_button(false)
+        .alert()
         .footer(
             Button::new("person-forget-cancel")
                 .label(CANCEL)
@@ -1241,7 +1241,7 @@ impl Render for PersonCardHost {
                 .map(|c| c.description.clone())
                 .unwrap_or_default(),
         )
-        .close_button(false)
+        .alert()
         .footer(
             Button::new("person-memory-forget-cancel")
                 .label(CANCEL)

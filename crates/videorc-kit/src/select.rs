@@ -13,18 +13,18 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, ElementId, Entity, FocusHandle, FontWeight, IntoElement, Pixels, Role,
-    SharedString, Subscription, Window, deferred, div, prelude::*, px,
+    ScrollHandle, SharedString, Size, Subscription, Window, deferred, div, prelude::*, px,
 };
 use gpui_base::{
     Align, DeferredPopover, ElementExt, GlobalState, POPUP_PRIORITY, Placement, Positioner,
     actions::{SelectDown, SelectUp},
-    input::{InputEvent, InputState},
+    input::{InputEvent, InputState, MoveDown, MoveUp},
 };
 
 use crate::{
     icon::{IconName, icon},
     input::Input,
-    motion::{floating, presence},
+    motion::{floating, presence, reveal_row},
     popover::popup_glass,
     theme::{Appearance, FONT, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, Theme, radius, size},
@@ -296,6 +296,11 @@ struct SelectOpen {
     search: Entity<InputState>,
     query: SharedString,
     _search_sub: Option<Subscription>,
+    /// The list's rows scroll here.
+    scroll: ScrollHandle,
+    /// The highlighted row scrolls into view as it next draws: it opened, or
+    /// an arrow moved the highlight.
+    reveal: bool,
     #[cfg(test)]
     _live: tests::Live,
 }
@@ -304,6 +309,7 @@ impl SelectOpen {
     fn set_open(&mut self, open: bool, highlighted: usize, cx: &mut App) {
         self.open = open;
         self.highlighted = highlighted;
+        self.reveal = open;
         self.popup = open.then(|| GlobalState::register_deferred_popover(cx));
     }
 }
@@ -346,6 +352,8 @@ impl RenderOnce for Select {
                 search,
                 query: SharedString::default(),
                 _search_sub: None,
+                scroll: ScrollHandle::new(),
+                reveal: false,
                 #[cfg(test)]
                 _live: tests::Live::new(),
             }
@@ -363,6 +371,8 @@ impl RenderOnce for Select {
                     let _ = listen.update(cx, |s, cx| {
                         s.query = s.search.read(cx).value();
                         s.highlighted = 0;
+                        // The first match shows, though the list was scrolled.
+                        s.reveal = true;
                         cx.notify();
                     });
                 }
@@ -483,12 +493,30 @@ impl RenderOnce for Select {
                 if disabled {
                     return;
                 }
-                let trigger_focus = state.read(cx).trigger_focus.clone();
+                let (trigger_focus, content_focus) = {
+                    let s = state.read(cx);
+                    (s.trigger_focus.clone(), s.content_focus.clone())
+                };
                 state.update(cx, |s, cx| s.set_open(false, index, cx));
+                // Focus is on the trigger while the owner hears the pick, so
+                // a dialog it opens returns focus there as it closes.
                 trigger_focus.focus(window, cx);
                 if let Some(on_change) = on_change.as_ref() {
                     on_change(value, window, cx);
                 }
+                // gpui-base's Confirm focuses the list once `on_confirm`
+                // returns: focus went back into the closing list, and Tab,
+                // the arrows and Escape went nowhere. Undo only that, to
+                // wherever the pick left focus (the trigger, or what the
+                // owner focused: a dialog, a field).
+                let after_pick = window.focused(cx);
+                window.defer(cx, move |window, cx| {
+                    if content_focus.is_focused(window)
+                        && let Some(after_pick) = after_pick
+                    {
+                        after_pick.focus(window, cx);
+                    }
+                });
             })
         };
         let fade = |color: Color| {
@@ -603,6 +631,8 @@ impl RenderOnce for Select {
                 search: search.clone(),
                 appearance,
                 inline,
+                viewport: window.viewport_size(),
+                scroll: state.read(cx).scroll.clone(),
                 t,
             })
         });
@@ -629,7 +659,12 @@ impl RenderOnce for Select {
                     });
                     if now_open {
                         if searchable {
-                            search.update(cx, |search, cx| search.focus(window, cx));
+                            // After gpui-base's open key (Enter, Space, the
+                            // arrows), which focuses the list once this
+                            // returns: typing went nowhere.
+                            window.defer(cx, move |window, cx| {
+                                search.update(cx, |search, cx| search.focus(window, cx))
+                            });
                         } else {
                             content_focus.focus(window, cx);
                         }
@@ -687,7 +722,21 @@ struct PopupList<'a> {
     appearance: Option<Appearance>,
     /// INLINE_POPUP: 288 px wide, aligned to the trigger's end.
     inline: bool,
+    /// The window's size: the list never runs past it.
+    viewport: Size<Pixels>,
+    scroll: ScrollHandle,
     t: &'static Theme,
+}
+
+/// The list's width cap in a window this wide: 8 px clear of each side, and
+/// never under the 144 px a list has at least.
+fn list_max_width(viewport: Size<Pixels>) -> f32 {
+    (f32::from(viewport.width) - 16.0).max(144.0)
+}
+
+/// The list's height cap: 320 px, or the window less 8 px each side.
+fn list_max_height(viewport: Size<Pixels>) -> f32 {
+    320.0_f32.min((f32::from(viewport.height) - 16.0).max(120.0))
 }
 
 /// The search field's placeholder when the caller gives none.
@@ -701,7 +750,9 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
     let mut last_group: Option<SharedString> = None;
     let mut rows: Vec<AnyElement> = Vec::new();
 
-    if p.searchable {
+    // The search field stays above the rows as they scroll (it scrolled
+    // away with them). The same 8 px sides and gaps as when it was a row.
+    let search_field = p.searchable.then(|| {
         let mut search_field = Input::new("select-search", &p.search).plain(true);
         if let Some(label) = p.search_label.clone() {
             search_field = search_field.accessibility_label(label);
@@ -709,24 +760,17 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
         if let Some(appearance) = p.appearance {
             search_field = search_field.appearance(appearance);
         }
-        rows.push(
+        div().flex_none().pt(px(4.0)).px(px(8.0)).child(
             div()
-                .flex_none()
-                .mb(px(4.0))
-                .px(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(size::CONTROL))
-                        .px(px(6.0))
-                        .rounded(px(radius::CHIP))
-                        .bg(hsla(with_alpha(p.t.input, 0.5)))
-                        .child(search_field),
-                )
-                .into_any_element(),
-        );
-    }
+                .flex()
+                .items_center()
+                .h(px(size::CONTROL))
+                .px(px(6.0))
+                .rounded(px(radius::CHIP))
+                .bg(hsla(with_alpha(p.t.input, 0.5)))
+                .child(search_field),
+        )
+    });
 
     for (filter_i, &index) in p.visible.iter().enumerate() {
         let group = p.options[index].group.clone();
@@ -762,16 +806,31 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
         let option_disabled = p.options[index].disabled;
         let label = p.options[index].label.clone();
         let name = label.clone();
-        let body = p.options[index]
-            .child
-            .take()
-            .unwrap_or_else(|| label.into_any_element());
+        // A plain label ends in an ellipsis in a list the window caps (a
+        // long window title in Sources ran past the window's edge).
+        let body = p.options[index].child.take().unwrap_or_else(|| {
+            div()
+                .min_w(px(0.0))
+                .truncate()
+                .child(label)
+                .into_any_element()
+        });
         let choose = p.choose.clone();
         let hover_state = p.state.clone();
+        let reveal_state = p.state.clone();
         let open = p.open;
         rows.push(
             div()
                 .id(index)
+                .when(filter_i == highlight, |row| {
+                    row.on_prepaint(move |bounds, window, cx| {
+                        let (reveal, scroll) = reveal_state
+                            .update(cx, |s, _| (std::mem::take(&mut s.reveal), s.scroll.clone()));
+                        if reveal {
+                            reveal_row(&scroll, bounds, px(4.0), window);
+                        }
+                    })
+                })
                 // An option is a named node: GPUI names no node from its
                 // child text, so without the role and the name a screen
                 // reader (and the UI driver) found an open list empty.
@@ -850,6 +909,7 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
                             break;
                         }
                     }
+                    s.reveal = true;
                     cx.notify();
                 });
             }
@@ -857,8 +917,17 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
     };
     let down = step(1);
     let up = step(-1);
+    // The search field's own Up and Down (the Input's bindings are deeper
+    // than the list's): a single-line field ends them without handing them
+    // on, so the highlight never moved while it held focus. Caught on the
+    // way down to the field, they move the highlight instead.
+    let field_down = down.clone();
+    let field_up = up.clone();
     let close = p.toggle.clone();
     let open = p.open;
+    let scroll = p.scroll.clone();
+    let max_width = list_max_width(p.viewport);
+    let max_height = list_max_height(p.viewport);
 
     deferred(
         Positioner::side(p.bounds)
@@ -870,20 +939,30 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
                 floating(
                     popup_glass(p.t),
                     p.progress,
-                    // The rows scroll here, inside the glass: a scrolling
-                    // box moves all its children, so had the box itself
-                    // scrolled, the fill would scroll away with the rows and
-                    // a long list would draw see-through. The scrolling box
-                    // is a block, not a flex column, so a long list never
-                    // shrinks its rows to fit; it holds the 4 px inset, so
-                    // the rows clip at the rim as they always did.
                     div()
-                        .id("select-scroll")
                         .flex_1()
                         .min_h(px(0.0))
-                        .overflow_y_scroll()
-                        .p(px(4.0))
-                        .child(div().flex().flex_col().children(rows)),
+                        .flex()
+                        .flex_col()
+                        .children(search_field)
+                        // The rows scroll here, inside the glass: a scrolling
+                        // box moves all its children, so had the box itself
+                        // scrolled, the fill would scroll away with the rows
+                        // and a long list would draw see-through. The
+                        // scrolling box is a block, not a flex column, so a
+                        // long list never shrinks its rows to fit; it holds
+                        // the 4 px inset, so the rows clip at the rim as they
+                        // always did.
+                        .child(
+                            div()
+                                .id("select-scroll")
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .p(px(4.0))
+                                .child(div().flex().flex_col().children(rows)),
+                        ),
                 )
                 .id("select-content")
                 .debug_selector(|| "select-content".into())
@@ -896,12 +975,13 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
                 .track_focus(&p.content_focus)
                 .map(|list| {
                     if p.inline {
-                        list.w(px(288.0))
+                        list.w(px(288.0_f32.min(max_width)))
                     } else {
-                        list.min_w(px(f32::from(p.bounds.size.width).max(144.0)))
+                        list.min_w(px(f32::from(p.bounds.size.width).max(144.0).min(max_width)))
+                            .max_w(px(max_width))
                     }
                 })
-                .max_h(px(320.0))
+                .max_h(px(max_height))
                 .flex()
                 .flex_col()
                 .font_family(FONT)
@@ -909,6 +989,14 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
                 .text_color(hsla(p.t.popover_foreground))
                 .on_action(move |_: &SelectDown, window, cx| down(window, cx))
                 .on_action(move |_: &SelectUp, window, cx| up(window, cx))
+                .capture_action(move |_: &MoveDown, window, cx| {
+                    field_down(window, cx);
+                    cx.stop_propagation();
+                })
+                .capture_action(move |_: &MoveUp, window, cx| {
+                    field_up(window, cx);
+                    cx.stop_propagation();
+                })
                 .on_mouse_down_out(move |_, window, cx| {
                     if open {
                         close(window, cx);
@@ -1107,5 +1195,241 @@ mod tests {
         // Leave no Select alive for the leak count.
         window.update(|window, _| window.remove_window());
         cx.run_until_parked();
+    }
+
+    /// A Select of `count` options ("Option 0"…, each row marked `row-<i>`),
+    /// searchable or not, its trigger on the page's handle, recording what
+    /// it picks.
+    struct Picker {
+        count: usize,
+        searchable: bool,
+        label: &'static str,
+        trigger: gpui::FocusHandle,
+        picked: Option<gpui::SharedString>,
+        /// The owner moves focus to its own field as it hears the pick (a
+        /// dialog it opens does the same).
+        steal: bool,
+        field: gpui::FocusHandle,
+        /// Whether the trigger held focus while the owner heard the pick.
+        trigger_focused_at_change: Option<bool>,
+    }
+
+    impl Render for Picker {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let page = cx.entity().downgrade();
+            let mut select = Select::new("picker")
+                .searchable(self.searchable)
+                .track_focus(&self.trigger)
+                .on_change(move |value, window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        page.picked = Some(value);
+                        page.trigger_focused_at_change = Some(page.trigger.is_focused(window));
+                        if page.steal {
+                            page.field.focus(window, cx);
+                        }
+                        cx.notify();
+                    });
+                });
+            for i in 0..self.count {
+                let label = format!("{} {i}", self.label);
+                select = select.option_item(
+                    super::SelectOption::new(format!("v{i}"), label.clone()).child(
+                        div()
+                            .debug_selector(move || format!("row-{i}"))
+                            .child(label),
+                    ),
+                );
+            }
+            div()
+                .size_full()
+                .p(px(8.0))
+                .child(div().w(px(200.0)).child(select))
+                .child(div().track_focus(&self.field).size(px(10.0)))
+        }
+    }
+
+    fn picker<'a>(
+        cx: &'a mut TestAppContext,
+        count: usize,
+        searchable: bool,
+        label: &'static str,
+        window_size: (f32, f32),
+    ) -> (gpui::Entity<Picker>, &'a mut gpui::VisualTestContext) {
+        use gpui::size;
+
+        cx.update(gpui_base::init);
+        let (page, window) = cx.add_window_view(|_, cx| Picker {
+            count,
+            searchable,
+            label,
+            trigger: cx.focus_handle(),
+            picked: None,
+            steal: false,
+            field: cx.focus_handle(),
+            trigger_focused_at_change: None,
+        });
+        window.simulate_resize(size(px(window_size.0), px(window_size.1)));
+        window.run_until_parked();
+        (page, window)
+    }
+
+    fn open_by_click(window: &mut gpui::VisualTestContext) {
+        use gpui::{Modifiers, point};
+
+        // The trigger is 28 px tall at 8, 8.
+        window.simulate_click(point(px(40.0), px(22.0)), Modifiers::none());
+        window.run_until_parked();
+    }
+
+    fn picked(page: &gpui::Entity<Picker>, window: &mut gpui::VisualTestContext) -> Option<String> {
+        page.read_with(window, |page, _| {
+            page.picked.as_ref().map(|v| v.to_string())
+        })
+    }
+
+    fn close(window: &mut gpui::VisualTestContext) {
+        // Leave no Select alive for the leak count.
+        window.update(|window, _| window.remove_window());
+        window.run_until_parked();
+    }
+
+    /// The bug hunt (visual #6, #7): in a searchable Select (Sources' Screen
+    /// / Window) Down and Up never moved the highlight while the search held
+    /// focus, and after Enter picked, focus stayed in the closed list.
+    #[gpui::test]
+    fn arrows_move_the_highlight_from_the_search_field(cx: &mut TestAppContext) {
+        let _serial = one_at_a_time();
+        let (page, window) = picker(cx, 5, true, "Window", (600.0, 600.0));
+        open_by_click(window);
+        window.simulate_keystrokes("down down down up");
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        assert_eq!(picked(&page, window).as_deref(), Some("v2"));
+        let trigger = page.read_with(window, |page, _| page.trigger.clone());
+        assert!(
+            window.update(|window, _| trigger.is_focused(window)),
+            "focus came back to the trigger"
+        );
+        close(window);
+    }
+
+    fn focus_state(
+        page: &gpui::Entity<Picker>,
+        window: &mut gpui::VisualTestContext,
+    ) -> (Option<bool>, bool) {
+        let (field, at_change) = page.read_with(window, |page, _| {
+            (page.field.clone(), page.trigger_focused_at_change)
+        });
+        (
+            at_change,
+            window.update(|window, _| field.is_focused(window)),
+        )
+    }
+
+    /// Review of #3250: a keyboard pick heard by an owner that moves focus
+    /// (opens a dialog, focuses a field): the trigger held focus while it
+    /// heard it (a dialog returns focus there), and the move stood.
+    #[gpui::test]
+    fn a_keyboard_pick_keeps_the_owners_focus_move(cx: &mut TestAppContext) {
+        let _serial = one_at_a_time();
+        let (page, window) = picker(cx, 5, false, "Layout", (600.0, 600.0));
+        page.update(window, |page, _| page.steal = true);
+        let trigger = page.read_with(window, |page, _| page.trigger.clone());
+        window.update(|window, cx| trigger.focus(window, cx));
+        window.run_until_parked();
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        window.simulate_keystrokes("down enter");
+        window.run_until_parked();
+        assert_eq!(picked(&page, window).as_deref(), Some("v1"));
+        assert_eq!(
+            focus_state(&page, window),
+            (Some(true), true),
+            "(trigger focused as the owner heard it, the owner's field focused after)"
+        );
+        close(window);
+    }
+
+    /// Review of #3250: a pointer pick whose owner moves focus lost it to
+    /// the trigger a moment later.
+    #[gpui::test]
+    fn a_pointer_pick_keeps_the_owners_focus_move(cx: &mut TestAppContext) {
+        let _serial = one_at_a_time();
+        let (page, window) = picker(cx, 5, false, "Layout", (600.0, 600.0));
+        page.update(window, |page, _| page.steal = true);
+        open_by_click(window);
+        let row = window.debug_bounds("row-2").expect("the third option");
+        window.simulate_click(row.center(), gpui::Modifiers::none());
+        window.run_until_parked();
+        assert_eq!(picked(&page, window).as_deref(), Some("v2"));
+        assert_eq!(focus_state(&page, window), (Some(true), true));
+        close(window);
+    }
+
+    /// The bug hunt (visual #6): opened from the keyboard, focus landed on
+    /// the list, not the search, and typing went nowhere.
+    #[gpui::test]
+    fn a_keyboard_open_types_into_the_search(cx: &mut TestAppContext) {
+        let _serial = one_at_a_time();
+        let (page, window) = picker(cx, 5, true, "Window", (600.0, 600.0));
+        let trigger = page.read_with(window, |page, _| page.trigger.clone());
+        window.update(|window, cx| trigger.focus(window, cx));
+        window.run_until_parked();
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        window.simulate_input("3");
+        window.run_until_parked();
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        assert_eq!(picked(&page, window).as_deref(), Some("v3"));
+        close(window);
+    }
+
+    /// The bug hunt (visual #8): Down past the rows a list shows moved the
+    /// highlight out of sight.
+    #[gpui::test]
+    fn the_highlight_scrolls_into_view(cx: &mut TestAppContext) {
+        let _serial = one_at_a_time();
+        let (page, window) = picker(cx, 40, false, "Category", (600.0, 800.0));
+        open_by_click(window);
+        for _ in 0..15 {
+            window.simulate_keystrokes("down");
+        }
+        window.run_until_parked();
+        // The reveal asks for one animation frame, which a test window never
+        // draws on its own: draw it.
+        page.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+        let list = window
+            .debug_bounds("select-content")
+            .expect("the open list");
+        let row = window.debug_bounds("row-15").expect("the highlighted row");
+        assert!(
+            row.top() >= list.top() && row.bottom() <= list.bottom(),
+            "the highlighted row shows: row {row:?}, list {list:?}"
+        );
+        close(window);
+    }
+
+    /// The bug hunt (visual #8): a long label stretched the list past a
+    /// narrow window, and 320 px of rows ran past a short one.
+    #[gpui::test]
+    fn the_list_stays_inside_a_small_window(cx: &mut TestAppContext) {
+        let _serial = one_at_a_time();
+        let label = "A browser window with a very long title that runs on and on — Videorc";
+        let (_, window) = picker(cx, 12, false, label, (300.0, 240.0));
+        open_by_click(window);
+        let list = window
+            .debug_bounds("select-content")
+            .expect("the open list");
+        assert!(
+            list.right() <= px(300.0) && list.left() >= px(0.0),
+            "the list fits the window's width: {list:?}"
+        );
+        assert!(
+            list.top() >= px(0.0) && list.bottom() <= px(240.0),
+            "the list fits the window's height: {list:?}"
+        );
+        close(window);
     }
 }
