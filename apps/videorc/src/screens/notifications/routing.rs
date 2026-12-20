@@ -207,6 +207,15 @@ impl Hub {
                 videorc_app_core::studio::performance_check::COMPLETED_EVENT => {
                     self.output_too_heavy(payload);
                 }
+                // Plan 083: a Broadcast info thumbnail YouTube didn't take
+                // (bug hunt 2026-12-19 #12). The stream isn't affected, so it
+                // waits behind the bell, with Retry while one can help.
+                sources::platforms::YOUTUBE_THUMBNAIL_EVENT => {
+                    if let Some(input) = sources::platforms::youtube_thumbnail_failure_of(&payload)
+                    {
+                        self.store.publish(input, now());
+                    }
+                }
                 // P1443 (`AgentsWatcher`): an agent's on-air action, named.
                 sources::app::AGENTS_ACTIVITY_EVENT => {
                     if let Some(input) = sources::app::agent_activity_notice(&payload) {

@@ -25,7 +25,7 @@ use chrono::{DateTime, Utc};
 use videorc_protocol::RecordingState;
 
 use super::inspector::{self, BlockedJump, StartGates};
-use super::session::{RECORDING_STOPS_TOO, session_is_live};
+use super::session::{RECORDING_STOPS_TOO, SessionStartIntent, session_is_live};
 use super::timecode::format_timecode;
 use super::{Connection, SessionView, StudioSnapshot};
 
@@ -299,6 +299,9 @@ pub struct TransportView {
     pub blocked_jump: Option<BlockedJump>,
     /// A stop that overran its finalize window: [`stop_overrun_copy`].
     pub stop_overrun: bool,
+    /// `startsBusy`: a start on its way (a local one, or Record or Go Live
+    /// in the open room) or Go Live's checks.
+    pub starts_busy: bool,
 }
 
 impl TransportView {
@@ -310,15 +313,68 @@ impl TransportView {
         gates: &StartGates,
         go_live_pending: bool,
     ) -> Self {
+        Self::of(snapshot, gates, go_live_pending, None, false)
+    }
+
+    /// [`Self::from_snapshot`] with the Studio's cloud state (plan 224
+    /// C-G6). While the talk-show room is open the room composes the
+    /// program, so Record and Go Live wait only for the room's own reasons
+    /// ([`inspector::room_start_blocked_reason`]), never for the local
+    /// scene's sources, recorder or destination checks, and a Record or Go
+    /// Live on its way to the room holds both starts. Without a status the
+    /// room is taken as closed.
+    pub fn from_snapshot_in_room(
+        snapshot: &StudioSnapshot,
+        gates: &StartGates,
+        go_live_pending: bool,
+        cloud: &super::cloud::CloudState,
+    ) -> Self {
+        let room = cloud
+            .status
+            .as_ref()
+            .filter(|status| super::cloud::room_open(status));
+        Self::of(
+            snapshot,
+            gates,
+            go_live_pending,
+            room,
+            cloud.room_start_pending,
+        )
+    }
+
+    fn of(
+        snapshot: &StudioSnapshot,
+        gates: &StartGates,
+        go_live_pending: bool,
+        room: Option<&crate::livestream::cloud_status::CloudStatus>,
+        room_start_pending: bool,
+    ) -> Self {
         let session = &snapshot.session;
         let connected = matches!(snapshot.connection, Connection::Connected { .. });
         let ready = connected && snapshot.bootstrapped;
-        let record_blocked = inspector::record_blocked_reason(snapshot, gates);
-        let go_live_blocked = inspector::live_stream_blocked_reason(snapshot, gates);
+        let (record_blocked, go_live_blocked) = match room {
+            Some(cloud) => (
+                inspector::room_start_blocked_reason(
+                    snapshot,
+                    Some(cloud),
+                    SessionStartIntent::RECORD,
+                ),
+                inspector::room_start_blocked_reason(
+                    snapshot,
+                    Some(cloud),
+                    SessionStartIntent::livestream(snapshot.settings.capture.record_enabled),
+                ),
+            ),
+            None => (
+                inspector::record_blocked_reason(snapshot, gates),
+                inspector::live_stream_blocked_reason(snapshot, gates),
+            ),
+        };
         let active = transport_active(session);
         let starting_livestream = session.intent.is_some_and(|intent| intent.stream);
-        // `startsBusy`: a start in flight or Go Live's checks.
-        let starts_busy = session.start_pending || go_live_pending;
+        // `startsBusy`: a start in flight (the room's included) or Go
+        // Live's checks.
+        let starts_busy = session.start_pending || go_live_pending || room_start_pending;
         // As Electron (`session-panel.tsx` ~136-143): a session that holds
         // the transport is tested first, so the optimistic `starting` status
         // of a Record start shows an enabled "Stop recording" in Record's
@@ -344,6 +400,18 @@ impl TransportView {
             RecordButtonState::Idle
         };
         let (stop_label, stop_note) = stop_control_of(snapshot);
+        // `visibleStartBlockedReason` over the room's reasons, while nothing
+        // runs or is on its way: the room's recording or legs on air hold
+        // the transport as a session does (Record reads Stop recording, Go
+        // Live End livestream), so no start reason shows under them.
+        let room_holds = room.is_some_and(|cloud| {
+            let talk = super::screen_views::talk_show_room(Some(cloud));
+            talk.recording || talk.live
+        });
+        let room_line =
+            (room.is_some() && !room_holds && !session.start_pending && !session.stop_pending)
+                .then(|| record_blocked.clone().or_else(|| go_live_blocked.clone()))
+                .flatten();
         let record_enabled = if record_starting {
             false
         } else if active {
@@ -380,16 +448,34 @@ impl TransportView {
             },
             blocked_reason: if active {
                 None
+            } else if room.is_some() {
+                room_line
             } else {
                 inspector::visible_start_blocked_reason(snapshot, gates)
             },
-            blocked_jump: if active {
+            // The room's reasons are fixed in the room, not on a page.
+            blocked_jump: if active || room.is_some() {
                 None
             } else {
                 inspector::blocked_jump(snapshot, gates)
             },
             stop_overrun: active && session.stop_overrun,
+            starts_busy,
         }
+    }
+
+    /// ⌘K's "Go live…" (`command-palette.tsx`: `disabled={busy}`): on Go
+    /// Live's own state, never Record's. It is offered while nothing holds
+    /// the transport, and waits only while Go Live's checks run or a start
+    /// is on its way. A Go Live that can't run answers the press itself
+    /// (`refuse_go_live`'s toast). Record's blockers (a scene source off,
+    /// the recorder, a cloud recording already running in an open room) say
+    /// nothing about Go Live.
+    pub fn go_live_command_enabled(&self) -> bool {
+        self.go_live_shown
+            && !self.starts_busy
+            && self.go_live_state == GoLiveButtonState::Idle
+            && self.record_state == RecordButtonState::Idle
     }
 }
 

@@ -21,6 +21,7 @@ use videorc_app_core::notices::{
     self as n, ActionKind, Effect, Entry, Notice, NoticeAction, NoticeCommand, NoticeKind,
     NoticeLifetime, Store, Tone, sources,
 };
+use videorc_app_core::studio::go_live::ThumbnailRetry;
 use videorc_app_core::studio::session::{SessionEffect, session_is_replay_only};
 use videorc_app_core::{BackendClient, BackendEvent, BackendState, Studio};
 use videorc_kit::toast::{ToastData, ToastKind, Toaster};
@@ -55,21 +56,25 @@ pub enum Navigate {
 impl EventEmitter<Delivery> for Hub {}
 impl EventEmitter<Navigate> for Hub {}
 
-/// The backend's own events the notices read (the rest come typed).
+/// The backend's own events the notices read (the rest come typed). The
+/// socket's include filter takes every one of them (`backend_events`): an
+/// event left out there never reaches the bell.
+pub const HUB_EVENTS: [&str; 11] = [
+    "cloud.state",
+    "stream.targets",
+    "replay.saved",
+    "replay.saveFailed",
+    "replay.state",
+    sources::platforms::YOUTUBE_THUMBNAIL_EVENT,
+    sources::app::AGENTS_ACTIVITY_EVENT,
+    sources::app::AGENT_CONFIRM_EVENT,
+    sources::app::AGENT_CONFIRM_CLOSED_EVENT,
+    videorc_app_core::library::CLEAN_CUT_STATUS_EVENT,
+    videorc_app_core::studio::performance_check::COMPLETED_EVENT,
+];
+
 fn hub_reads(event: &str) -> bool {
-    matches!(
-        event,
-        "cloud.state"
-            | "stream.targets"
-            | "replay.saved"
-            | "replay.saveFailed"
-            | "replay.state"
-            | sources::app::AGENTS_ACTIVITY_EVENT
-            | sources::app::AGENT_CONFIRM_EVENT
-            | sources::app::AGENT_CONFIRM_CLOSED_EVENT
-            | videorc_app_core::library::CLEAN_CUT_STATUS_EVENT
-            | videorc_app_core::studio::performance_check::COMPLETED_EVENT
-    )
+    HUB_EVENTS.contains(&event)
 }
 
 pub struct Hub {
@@ -563,6 +568,7 @@ impl Hub {
         matches!(id, "open-permissions" | "open-shortcuts" | "open-settings")
             || (id == "reveal" && self.clip_paths.contains_key(key))
             || (self.too_heavy_press(key, id) && self.too_heavy.offer.is_some())
+            || thumbnail_retry(key, id).is_some()
             || self.watchdog_job(key, id).is_some()
             || self.action(key, id).as_ref().is_some_and(Self::supported)
     }
@@ -608,6 +614,11 @@ impl Hub {
                 }
             }
             _ if self.too_heavy_press(key, id) => self.use_lighter_preset(key, cx),
+            _ if thumbnail_retry(key, id).is_some() => {
+                if let Some(retry) = thumbnail_retry(key, id) {
+                    self.retry_thumbnail(key, retry, cx);
+                }
+            }
             "open-permissions" => cx.emit(Navigate::Settings(
                 videorc_app_core::settings_page::SettingsTab::Permissions,
             )),
@@ -646,6 +657,41 @@ impl Hub {
         }
         self.flush(cx);
         Some(kind)
+    }
+    /// "Thumbnail not set on YouTube"'s Retry (plan 083): the upload again;
+    /// one that works resolves the entry, one that doesn't says it again
+    /// with the answer's words. The entry waits while the request is out.
+    fn retry_thumbnail(&mut self, key: &str, retry: ThumbnailRetryPress, cx: &mut Context<Self>) {
+        self.busy.insert(key.to_owned());
+        cx.notify();
+        let studio = self.studio.clone();
+        let task = self.runtime.spawn(async move {
+            studio
+                .retry_youtube_thumbnail(
+                    &retry.broadcast_id,
+                    retry.account_id.as_deref(),
+                    retry.target_id.as_deref(),
+                )
+                .await
+        });
+        let key = key.to_owned();
+        cx.spawn(async move |entity, cx| {
+            let outcome = task.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.busy.remove(&key);
+                match outcome {
+                    Ok(ThumbnailRetry::Set) => {
+                        this.store
+                            .resolve(&key, sources::platforms::youtube_thumbnail_set(), now())
+                    }
+                    Ok(ThumbnailRetry::Failed(again)) => this.store.publish(again, now()),
+                    Err(_) => {}
+                }
+                this.flush(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
     /// The "too heavy" entry's "Use …" (`AppPress::UseLighterPreset`).
     fn too_heavy_press(&self, key: &str, id: &str) -> bool {
@@ -1005,6 +1051,28 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+/// A thumbnail entry's Retry press (`PlatformPress::RetryThumbnail`).
+struct ThumbnailRetryPress {
+    broadcast_id: String,
+    account_id: Option<String>,
+    target_id: Option<String>,
+}
+
+fn thumbnail_retry(key: &str, id: &str) -> Option<ThumbnailRetryPress> {
+    match sources::platforms::platform_press(key, id)? {
+        sources::platforms::PlatformPress::RetryThumbnail {
+            broadcast_id,
+            account_id,
+            target_id,
+        } => Some(ThumbnailRetryPress {
+            broadcast_id,
+            account_id,
+            target_id,
+        }),
+        _ => None,
+    }
+}
+
 /// The bell's Open Audio (a device, health or watchdog `fix:` press) goes to
 /// the Microphone strip, not only the Studio (`use-section-focus.ts`).
 fn opens_studio_audio(id: &str, action: &NoticeAction) -> bool {
@@ -1017,11 +1085,35 @@ fn opens_studio_audio(id: &str, action: &NoticeAction) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{opens_studio_audio, with_error_copy};
+    use super::{hub_reads, opens_studio_audio, thumbnail_retry, with_error_copy};
     use std::time::Duration;
     use videorc_app_core::nav::PageId;
     use videorc_app_core::notices::NoticeAction;
     use videorc_kit::toast::{ToastData, ToastKind};
+
+    /// Bug hunt 2026-12-19 #12: the bell hears a failed thumbnail upload,
+    /// and its entry's Retry is a press the bell runs.
+    #[test]
+    fn a_failed_thumbnail_reaches_the_bell_with_a_retry_it_runs() {
+        use videorc_app_core::notices::sources::platforms::{
+            YOUTUBE_THUMBNAIL_EVENT, youtube_thumbnail_failure_of,
+        };
+        assert!(hub_reads(YOUTUBE_THUMBNAIL_EVENT));
+        let input = youtube_thumbnail_failure_of(&serde_json::json!({
+            "accountId": "acct-1",
+            "broadcastId": "bc-9",
+            "targetId": "youtube",
+            "state": "error",
+            "message": "YouTube didn't take the thumbnail.",
+            "retryable": true
+        }))
+        .expect("a failure");
+        let retry = thumbnail_retry(&input.key, &input.actions[0].id).expect("its Retry");
+        assert_eq!(retry.broadcast_id, "bc-9");
+        assert_eq!(retry.account_id.as_deref(), Some("acct-1"));
+        assert_eq!(retry.target_id.as_deref(), Some("youtube"));
+        assert!(thumbnail_retry(&input.key, "open-destinations").is_none());
+    }
 
     fn action_label(toast: &ToastData) -> Option<&str> {
         toast.action.as_ref().map(|(label, _)| &**label)

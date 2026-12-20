@@ -365,6 +365,35 @@ pub fn youtube_thumbnail_failure(
     }
 }
 
+/// The backend's push of a Broadcast info thumbnail's outcome (plan 083).
+pub const YOUTUBE_THUMBNAIL_EVENT: &str = "streamTargets.youtube.thumbnail";
+
+/// `youtubeThumbnailFailure(payload)` then `publishYouTubeThumbnailFailure`:
+/// a thumbnail result (`streamTargets.youtube.thumbnail`'s payload, or a
+/// retry's answer) that failed, as its entry; `None` for one that was set or
+/// doesn't read.
+pub fn youtube_thumbnail_failure_of(payload: &serde_json::Value) -> Option<Input> {
+    let text = |name: &str| payload.get(name).and_then(serde_json::Value::as_str);
+    if text("state") != Some("error") {
+        return None;
+    }
+    let broadcast_id = text("broadcastId").filter(|id| !id.is_empty())?;
+    let account_id = text("accountId")?;
+    let message = text("message")
+        .filter(|message| !message.is_empty())
+        .unwrap_or("The thumbnail wasn't set. The stream isn't affected.");
+    Some(youtube_thumbnail_failure(
+        broadcast_id,
+        Some(account_id),
+        text("targetId"),
+        message,
+        payload
+            .get("retryable")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true),
+    ))
+}
+
 /// A retry that worked: pass to `Store::resolve(&youtube_thumbnail_key(…), …)`.
 pub fn youtube_thumbnail_set() -> Resolution {
     Resolution {
@@ -494,6 +523,54 @@ mod tests {
             .iter()
             .filter(|effect| matches!(effect, Effect::Show { .. }))
             .count()
+    }
+
+    /// Bug hunt 2026-12-19 #12: a failed thumbnail upload is an entry with
+    /// Retry, and its Retry press carries the ids the retry request needs.
+    #[test]
+    fn a_failed_thumbnail_event_is_an_entry_whose_retry_names_the_broadcast() {
+        let payload = serde_json::json!({
+            "platform": "youtube",
+            "accountId": "acct-1",
+            "broadcastId": "bc-9",
+            "targetId": "youtube",
+            "state": "error",
+            "code": "forbidden",
+            "message": "This channel can't use custom thumbnails yet.",
+            "retryable": true
+        });
+        let input = youtube_thumbnail_failure_of(&payload).expect("a failure");
+        assert_eq!(input.key, "youtube-thumbnail:bc-9");
+        assert_eq!(input.title, "Thumbnail not set on YouTube");
+        assert_eq!(
+            input.detail.as_deref(),
+            Some("This channel can't use custom thumbnails yet.")
+        );
+        let retry = &input.actions[0];
+        assert_eq!(retry.label, "Retry");
+        assert_eq!(
+            platform_press(&input.key, &retry.id),
+            Some(PlatformPress::RetryThumbnail {
+                broadcast_id: "bc-9".into(),
+                account_id: Some("acct-1".into()),
+                target_id: Some("youtube".into()),
+            })
+        );
+
+        // Not retryable: no button. Set, or unreadable: no entry.
+        let mut final_failure = payload.clone();
+        final_failure["retryable"] = serde_json::json!(false);
+        final_failure["message"] = serde_json::json!("");
+        let input = youtube_thumbnail_failure_of(&final_failure).expect("a failure");
+        assert!(input.actions.is_empty());
+        assert_eq!(
+            input.detail.as_deref(),
+            Some("The thumbnail wasn't set. The stream isn't affected.")
+        );
+        let mut set = payload.clone();
+        set["state"] = serde_json::json!("set");
+        assert!(youtube_thumbnail_failure_of(&set).is_none());
+        assert!(youtube_thumbnail_failure_of(&serde_json::json!({ "state": "error" })).is_none());
     }
 
     #[test]

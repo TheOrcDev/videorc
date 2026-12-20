@@ -67,6 +67,12 @@ pub struct CloudState {
     /// Stop recording's `cloud.recording.stop` is out (`stopRequestPending`
     /// in a talk show): Record reads "Stopping…" and a second click waits.
     pub recording_stop_pending: bool,
+    /// Record or Go Live in the open room is on its way
+    /// (`startRequestPending` in a talk show): `cloud.recording.start` or
+    /// `cloud.show.goLive` is out, or about to be. Every other start waits,
+    /// so a second press never prepares broadcasts again or sends the room
+    /// a second Go Live.
+    pub room_start_pending: bool,
     /// `talkShow.rejoining`: the Studio is going back into its talk show's
     /// room by itself after a backend restart. The Resume notice reads
     /// "Reconnecting to your show…" and its Resume waits.
@@ -451,13 +457,18 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// `toastUserError(error, context, { id: CLOUD_TOAST_ID })`.
-    fn toast_cloud_error(&self, error: &RpcError, action: &'static str, object: &'static str) {
+    pub(super) fn toast_cloud_error(
+        &self,
+        error: &RpcError,
+        action: &'static str,
+        object: &'static str,
+    ) {
         let connected = self.is_connected();
         if let Some(NoticeCommand::Show(mut notice)) =
             backend_error_toast(error, connected, UserErrorContext { action, object })
         {
             notice.id = Some(CLOUD_TOAST_ID.to_string());
-            self.post(vec![NoticeCommand::Show(notice)]);
+            self.post_press_answers(vec![NoticeCommand::Show(notice)]);
         }
     }
 
@@ -523,7 +534,7 @@ impl<B: StudioBackend> Studio<B> {
         self.platform.next_run();
         self.end_x_for_talk_show(&session_id).await;
         if self.cloud_now().handed_off.contains(&session_id) {
-            self.post(vec![NoticeCommand::Show(
+            self.post_press_answers(vec![NoticeCommand::Show(
                 ToastRequest::error("Couldn't end the livestream")
                     .description("The show continues on another device.")
                     .id(CLOUD_TOAST_ID)
@@ -555,7 +566,7 @@ impl<B: StudioBackend> Studio<B> {
             if let Some(owner) = terminal {
                 self.platform.retain(owner);
             }
-            self.post(vec![NoticeCommand::Show(
+            self.post_press_answers(vec![NoticeCommand::Show(
                 ToastRequest::error("Couldn't end the livestream")
                     .description("The cloud livestream has not stopped.")
                     .id(CLOUD_TOAST_ID)
@@ -584,7 +595,7 @@ impl<B: StudioBackend> Studio<B> {
         {
             Ok(answer) => {
                 if !answer["confirmed"].as_bool().unwrap_or(false) {
-                    self.post(vec![NoticeCommand::Show(
+                    self.post_press_answers(vec![NoticeCommand::Show(
                         ToastRequest::info(HAND_OFF_UNCONFIRMED)
                             .id(CLOUD_TOAST_ID)
                             .finish(),

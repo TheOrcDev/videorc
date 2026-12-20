@@ -106,7 +106,19 @@ impl ShortcutActions for StudioActions {
             let replay_only = snapshot.session.status.replay_only;
             match action.as_str() {
                 "record-toggle" => {
-                    if replay_only {
+                    // In an open talk-show room Record is the cloud
+                    // recording (plan 224 D10): the toggle stops it while it
+                    // runs, and starts it otherwise.
+                    let room = videorc_app_core::studio::screen_views::talk_show_room_in(
+                        &studio.cloud_now(),
+                    );
+                    if room.open {
+                        if room.recording {
+                            studio.stop_cloud_recording().await;
+                        } else {
+                            studio.start_recording().await;
+                        }
+                    } else if replay_only {
                         studio.start_recording().await;
                     } else {
                         match snapshot.session.phase {

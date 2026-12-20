@@ -264,15 +264,22 @@ impl Transport {
     }
 
     pub fn view(&self, cx: &gpui::App) -> TransportView {
-        // The mirrored view knows nothing of Go Live's checks; while they run
-        // the view is read again with them (as the Destinations page does).
-        if *self.go_live_pending.read(cx).value() {
+        // The mirrored view knows nothing of Go Live's checks or the
+        // talk-show room; while either applies the view is read again with
+        // them (as the Destinations page does). In an open room the room's
+        // reasons gate Record and Go Live, never the local scene's sources
+        // (plan 224 C-G6).
+        let pending = *self.go_live_pending.read(cx).value();
+        let room_open = self.talk_show.read(cx).value().open;
+        if pending || room_open {
             let snapshot = self.studio.snapshot();
-            return TransportView::from_snapshot(
-                &snapshot,
-                &StartGates::of_snapshot(&snapshot),
-                true,
-            );
+            let gates = StartGates::of_snapshot(&snapshot);
+            if room_open {
+                return self.studio.with_cloud(|cloud| {
+                    TransportView::from_snapshot_in_room(&snapshot, &gates, pending, cloud)
+                });
+            }
+            return TransportView::from_snapshot(&snapshot, &gates, true);
         }
         self.controls.read(cx).value().transport.clone()
     }
@@ -624,6 +631,7 @@ mod tests {
             blocked_reason: None,
             blocked_jump: None,
             stop_overrun: false,
+            starts_busy: false,
         }
     }
 

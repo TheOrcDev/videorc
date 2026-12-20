@@ -1729,6 +1729,9 @@ fn backend_events() -> Vec<&'static str> {
         .chain(["screen.privacy.changed"])
         // The Videorc account and its plan (S1.6f).
         .chain(videorc_app_core::accounts::EVENTS)
+        // The notification bell's own reads (a failed YouTube thumbnail,
+        // Clips, agents, Clean cut, the performance check).
+        .chain(screens::notifications::HUB_EVENTS)
         .collect()
 }
 
@@ -1750,6 +1753,22 @@ mod backend_event_filter_tests {
             // Library -> Cloud -> Separate files' progress (bug hunt 3.1).
             "cloud.iso.import",
         ] {
+            assert!(
+                events.contains(&wanted),
+                "{wanted} is not in the event filter"
+            );
+        }
+    }
+
+    /// Bug hunt 2026-12-19 #12 (#3248 review): the bell read
+    /// `streamTargets.youtube.thumbnail`, but the filter left it out, so
+    /// "Thumbnail not set on YouTube" never arrived. Every event the bell
+    /// reads is in the filter.
+    #[test]
+    fn the_filter_takes_every_event_the_bell_reads() {
+        let events = super::backend_events();
+        assert!(events.contains(&"streamTargets.youtube.thumbnail"));
+        for wanted in crate::screens::notifications::HUB_EVENTS {
             assert!(
                 events.contains(&wanted),
                 "{wanted} is not in the event filter"
