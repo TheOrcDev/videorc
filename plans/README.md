@@ -68,6 +68,17 @@
   frame reader and, in R1, the `ort` runtime and model downloader. Neon's
   review folded in. D1 to D8 DEFAULTED to the recommendations (the owner
   closed the page without choosing).
+- 2026-12-20: [Plan 276](276-calm-light.md), the owner's pick (round 2
+  idea 8, W44): Calm light. Before Go Live the Ring light breathes slowly
+  (4 s in, 6 s out) with a pacer in the Studio, and the camera may read the
+  creator's pulse from the face (POS rPPG, on the computer, never saved or
+  sent) to say "You've settled". C1 the breathing guide with no camera (the
+  week-one slice), C2 the pulse reader on macOS, C3 the pulse in the card
+  and Go Live, C4 Windows and Linux, C5 under the countdown and the pacer
+  while live, C6 one build and smoke. C2 and C4 depend on plan 278 (Camera
+  vision foundation) for the face landmarks, the ort runtime and the
+  zero-copy frame reader. STOP gates: the POS patent question and the
+  health-data wording. PLANNED, no code; Neon's review folded in.
 - 2026-12-20: [Plan 268](268-video-takeovers-and-countdown.md), the
   owner's pick (Q374): play MP4/WebM intro, sponsor or B-roll videos with
   their sound on stream and in recordings, and a "Starting soon" countdown
