@@ -31,6 +31,25 @@ pub(super) struct CategoryPicker {
 /// popover instead of running off the window (Electron `max-h-72`-ish).
 const CATEGORY_LIST_MAX_HEIGHT: f32 = 240.;
 
+/// The results' scrolling box, capped at [`CATEGORY_LIST_MAX_HEIGHT`]. The
+/// list scrolls inside the popover's content, never the popover box itself
+/// (its glass fill would scroll away, #3230). The scroller is a block around
+/// a flex column of rows, as the kit Select's (#3236): a flex column scroller
+/// shrinks its rows to fit once they overflow, so a long result list would
+/// squash its rows instead of scrolling.
+fn category_results_list(
+    platform: &str,
+    rows: impl IntoIterator<Item = AnyElement>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!("category-list-{platform}")))
+        .max_h(px(CATEGORY_LIST_MAX_HEIGHT))
+        .overflow_y_scroll()
+        .block()
+        .p(px(4.))
+        .child(div().flex().flex_col().children(rows))
+}
+
 impl DestinationsPanel {
     /// Makes `platform`'s picker once. Twitch and Kick each keep their own,
     /// so both rows can be open in "Details for each destination" at once
@@ -206,23 +225,14 @@ impl DestinationsPanel {
                         );
                     }
                     if !results.is_empty() {
-                        // The list scrolls inside the popover's content, never
-                        // the popover box itself (its glass fill would scroll
-                        // away, #3230).
-                        let mut list = div()
-                            .id(SharedString::from(format!("category-list-{platform}")))
-                            .max_h(px(CATEGORY_LIST_MAX_HEIGHT))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .p(px(4.));
+                        let mut rows = Vec::with_capacity(results.len());
                         for (id, name) in &results {
                             let selected = selected_id.as_deref() == Some(id.as_str());
                             let id = id.clone();
                             let name = name.clone();
                             let entity = entity.clone();
                             let platform = platform.clone();
-                            list = list.child(
+                            rows.push(
                                 ListRow::new(
                                     SharedString::from(format!("category-pick-{platform}-{id}")),
                                     name.clone(),
@@ -243,10 +253,11 @@ impl DestinationsPanel {
                                         }
                                         cx.notify();
                                     });
-                                }),
+                                })
+                                .into_any_element(),
                             );
                         }
-                        body = body.child(list);
+                        body = body.child(category_results_list(&platform, rows));
                     }
                     if has_selected {
                         let entity = entity.clone();
@@ -307,5 +318,103 @@ impl DestinationsPanel {
             }
         });
         self.details_dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Context, Render, ScrollDelta, ScrollEvent, TestAppContext, point, size};
+
+    const RESULTS: usize = 20;
+    /// A compact `ListRow`'s height (`list_row.rs`: 28 px compact).
+    const COMPACT_ROW: f32 = 28.;
+
+    /// `debug_bounds` takes a 'static name: one per row, once per test.
+    fn marker(i: usize) -> &'static str {
+        Box::leak(format!("row-{i}").into_boxed_str())
+    }
+
+    /// The category popover's results as the picker draws them: clickable
+    /// compact `ListRow`s straight in the results' scrolling box. Each row
+    /// holds a 1 px marker in its end cluster, so the markers' spacing is
+    /// the rows' pitch (a squashed row pulls the next one up).
+    struct Results;
+
+    impl Render for Results {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let rows = (0..RESULTS).map(|i| {
+                ListRow::new(
+                    SharedString::from(format!("category-pick-twitch-{i}")),
+                    format!("Category {i}"),
+                )
+                .compact(true)
+                .on_click(|_, _, _| {})
+                .child(
+                    div()
+                        .debug_selector(move || format!("row-{i}"))
+                        .size(px(1.)),
+                )
+                .into_any_element()
+            });
+            div().size_full().p(px(8.)).child(div().w(px(288.)).child(
+                category_results_list("twitch", rows).debug_selector(|| "category-list".into()),
+            ))
+        }
+    }
+
+    /// Review of #3239: the results' scroller was a flex column, which may
+    /// shrink its rows to fit once there are more than it shows (as #3236
+    /// found in the kit Select). Twenty results keep a whole compact row
+    /// each, inside the 240 px cap, and scroll.
+    #[gpui::test]
+    fn twenty_results_keep_their_row_height_and_scroll(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| Results);
+        window.simulate_resize(size(px(600.), px(800.)));
+        window.run_until_parked();
+
+        let list = window
+            .debug_bounds("category-list")
+            .expect("the results list");
+        assert!(
+            list.size.height <= px(CATEGORY_LIST_MAX_HEIGHT),
+            "the list holds its {CATEGORY_LIST_MAX_HEIGHT} px cap: {list:?}"
+        );
+        let rows: Vec<_> = (0..RESULTS)
+            .map(|i| {
+                window
+                    .debug_bounds(marker(i))
+                    .unwrap_or_else(|| panic!("row {i}"))
+            })
+            .collect();
+        for (i, pair) in rows.windows(2).enumerate() {
+            assert_eq!(
+                pair[1].top() - pair[0].top(),
+                px(COMPACT_ROW),
+                "row {i} keeps the compact row's height: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        // Twenty whole rows are taller than the cap: the last one is below it.
+        assert!(
+            rows[RESULTS - 1].top() > list.bottom(),
+            "the last row waits below the cap: {:?}, list {list:?}",
+            rows[RESULTS - 1]
+        );
+
+        window.simulate_event(ScrollEvent {
+            position: list.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
+            ..Default::default()
+        });
+        window.run_until_parked();
+        let first_after = window.debug_bounds(marker(0)).expect("the first row");
+        assert!(
+            first_after.top() < rows[0].top() - px(100.),
+            "the rows scrolled: {:?} -> {first_after:?}",
+            rows[0]
+        );
     }
 }
