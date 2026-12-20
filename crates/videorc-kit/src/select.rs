@@ -873,15 +873,17 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
                     // The rows scroll here, inside the glass: a scrolling
                     // box moves all its children, so had the box itself
                     // scrolled, the fill would scroll away with the rows and
-                    // a long list would draw see-through.
+                    // a long list would draw see-through. The scrolling box
+                    // is a block, not a flex column, so a long list never
+                    // shrinks its rows to fit; it holds the 4 px inset, so
+                    // the rows clip at the rim as they always did.
                     div()
                         .id("select-scroll")
                         .flex_1()
                         .min_h(px(0.0))
                         .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .children(rows),
+                        .p(px(4.0))
+                        .child(div().flex().flex_col().children(rows)),
                 )
                 .id("select-content")
                 .debug_selector(|| "select-content".into())
@@ -902,7 +904,6 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
                 .max_h(px(320.0))
                 .flex()
                 .flex_col()
-                .p(px(4.0))
                 .font_family(FONT)
                 .text_size(px(14.0))
                 .text_color(hsla(p.t.popover_foreground))
@@ -1024,6 +1025,17 @@ mod tests {
                 if i == 0 {
                     option =
                         option.child(div().debug_selector(|| "first-option".into()).child(label));
+                } else if i == 2 {
+                    // A two-line option (a rich child taller than a row).
+                    option = option.child(
+                        div()
+                            .debug_selector(|| "tall-option".into())
+                            .h(px(48.0))
+                            .child(label),
+                    );
+                } else if i == 3 {
+                    option =
+                        option.child(div().debug_selector(|| "after-tall".into()).child(label));
                 }
                 select = select.option_item(option);
             }
@@ -1054,6 +1066,18 @@ mod tests {
             .debug_bounds("select-content")
             .expect("the open list");
         let first_before = window.debug_bounds("first-option").expect("the first row");
+        // Review of #3230: a long list's flex scroller shrank a tall option
+        // to a 28 px row, so it ran into the next one.
+        let tall = window.debug_bounds("tall-option").expect("the tall option");
+        let next = window.debug_bounds("after-tall").expect("the row after it");
+        assert!(
+            next.top() >= tall.bottom(),
+            "a tall option keeps its height: tall {tall:?}, next {next:?}"
+        );
+        assert!(
+            list.size.height <= px(320.0),
+            "the list holds its 320 px cap: {list:?}"
+        );
 
         window.simulate_event(ScrollEvent {
             position: list.center(),

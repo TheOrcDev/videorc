@@ -54,10 +54,13 @@ pub struct Glass {
 /// the returned box; the glass covers it, padding included. `content` stands
 /// on the glass's fill: a disabled control in it fades over that fill.
 ///
-/// Scroll inside `content` (`flex_1`, `min_h(0)`, `overflow_y_scroll`, with
-/// the returned box a flex column), never the returned box: a scrolling box
-/// moves every child, so the glass would scroll away with the rows and leave
-/// them see-through.
+/// Scroll inside `content`, never the returned box: a scrolling box moves
+/// every child, so the glass would scroll away with the rows and leave them
+/// see-through. Make the returned box a flex column with the height cap, and
+/// `content` a block (not a flex column) with `flex_1`, `min_h(0)`,
+/// `overflow_y_scroll` and the inset as its padding, around a flex column of
+/// rows: a flex scroller shrinks its rows to fit, and its clip cuts anything
+/// that reaches past it into the padding.
 pub fn floating(glass: Glass, progress: f32, content: impl IntoElement) -> Div {
     let p = progress.clamp(0.0, 1.0);
     // zoom-in-[0.98]: one per cent in from each side at the start.
