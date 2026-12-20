@@ -241,6 +241,23 @@ pub struct RoomStatus {
     pub live: bool,
     pub live_since: Option<String>,
     pub message: Option<String>,
+    /// Plan 267 G2: the host's switch, and whether the web offers it.
+    pub guest_channels: bool,
+    pub guest_channels_available: bool,
+    /// Plan 267 G1: guests' own channels streaming the show.
+    pub guest_legs: Vec<GuestLeg>,
+}
+
+/// Plan 267 G1: a guest's own channel streaming the show (`CloudGuestLeg`).
+/// Never one of the host's destinations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GuestLeg {
+    pub guest_id: String,
+    pub platform: String,
+    /// `connecting`, `live`, `reconnecting`, `failed` or `ended`.
+    pub state: String,
+    pub error: Option<String>,
 }
 
 /// `CloudRecordingStatus` (D10): the cloud recording of the program.

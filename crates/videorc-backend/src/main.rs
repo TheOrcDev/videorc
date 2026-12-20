@@ -6660,6 +6660,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         "cloud.allowance.refresh"
         | "cloud.room.invite.rotate"
         | "cloud.room.door.set"
+        | "cloud.room.guestChannels.set"
         | "cloud.room.token.refresh"
         | "cloud.guest.decide"
         | "cloud.guest.act"
@@ -7119,6 +7120,7 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         "cloud.allowance.refresh"
         | "cloud.room.invite.rotate"
         | "cloud.room.door.set"
+        | "cloud.room.guestChannels.set"
         | "cloud.room.token.refresh"
         | "cloud.guest.decide"
         | "cloud.guest.act"
@@ -14359,6 +14361,27 @@ async fn handle_text_message_with_role(
                         Err(error) => ServerResponse::error(
                             command.id,
                             "cloud-room-door-failed",
+                            format!("{error:#}"),
+                        ),
+                    },
+                    None => cloud_unavailable(command.id),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "cloud.room.guestChannels.set" => {
+            match serde_json::from_value::<cloud_talk::RoomGuestChannelsParams>(command.params) {
+                Ok(params) => match cloud_context(state) {
+                    Some(context) => match context
+                        .set_guest_channels(account::stored_session_token(), params.enabled)
+                        .await
+                    {
+                        Ok(status) => ServerResponse::ok(command.id, status),
+                        Err(error) => ServerResponse::error(
+                            command.id,
+                            "cloud-room-guest-channels-failed",
                             format!("{error:#}"),
                         ),
                     },
@@ -24380,6 +24403,7 @@ mod tests {
                 "cloud.recordings.list",
                 "cloud.return.set",
                 "cloud.room.door.set",
+                "cloud.room.guestChannels.set",
                 "cloud.room.invite.rotate",
                 "cloud.room.token.refresh",
                 "cloud.show.reconnectDestination",
