@@ -51,6 +51,23 @@
   cloud and free once on-device, Screen file clean, Linux OCR models
   downloaded (matches plan 278 D1), and a research spike only for things
   with no words.
+- 2026-12-20: [Plan 275](275-paper-deck.md), the owner's pick (one of
+  four from "10 crazier things only Videorc could invent"): Paper deck, a
+  sheet of printed squares Videorc generates, read by a camera like a
+  Stream Deck. Cover a square for about half a second to switch scene,
+  record, mute, save a clip or run a takeover. Four AprilTag corner
+  markers find the sheet; a square is pressed when it stops looking like
+  itself (occlusion, as Vuforia's virtual buttons), pure Rust and
+  on-device; a press runs through the remote intents' debounce and
+  `execute_remote_intent` under a paper allowlist (never Go Live, End
+  livestream or Show screen). PLANNED, not built: S1 a six-square wall
+  strip on the scene camera (about a week), S2 remapping and 12 squares,
+  S3 an analysis-only desk camera (Desk View on a Mac), S4 draw your own,
+  R1 a fingertip check (research go/no-go), P1 a build and smoke per
+  platform. Depends on plan 278 (Camera vision foundation) for the camera
+  frame reader and, in R1, the `ort` runtime and model downloader. Neon's
+  review folded in. D1 to D8 DEFAULTED to the recommendations (the owner
+  closed the page without choosing).
 - 2026-12-20: [Plan 268](268-video-takeovers-and-countdown.md), the
   owner's pick (Q374): play MP4/WebM intro, sponsor or B-roll videos with
   their sound on stream and in recordings, and a "Starting soon" countdown
