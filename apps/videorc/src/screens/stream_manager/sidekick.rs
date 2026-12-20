@@ -647,15 +647,21 @@ impl SidekickPane {
         .detach();
     }
 
+    /// `cohost.settings.set` replaces `autoChat` whole, so read the block the
+    /// backend holds now and send it back with only `talk` changed: Greetings,
+    /// Answers and Banter stay as the Sidekick page left them.
     fn apply_talk(&mut self, talk: CohostTalkMode, cx: &mut Context<Self>) {
         let backend = self.studio.backend().clone();
         let job = self.runtime.spawn(async move {
-            backend
-                .request(
-                    "cohost.settings.set",
-                    json!({ "autoChat": { "talk": talk } }),
-                )
-                .await
+            let current = backend.request("cohost.settings.get", json!({})).await?;
+            let Some(patch) = buddy::talk_settings_patch(&current, talk) else {
+                return Err(videorc_app_core::client::RpcError::new(
+                    "cohost.settings.get",
+                    "invalid-settings",
+                    "the autoChat block does not read; Talk left unchanged",
+                ));
+            };
+            backend.request("cohost.settings.set", patch).await
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
