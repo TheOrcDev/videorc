@@ -1,5 +1,15 @@
 # Implementation Plans
 
+- 2026-12-20: [Plan 268](268-video-takeovers-and-countdown.md), the
+  owner's pick (Q374): play MP4/WebM intro, sponsor or B-roll videos with
+  their sound on stream and in recordings, and a "Starting soon" countdown
+  that switches to the main scene at 0:00. Built as **video takeovers**
+  ("clip" is the replay buffer's word): a takeover whose first frame is its
+  still, decoded by the bundled FFmpeg into the takeover layer per tick on
+  all four render paths, its sound placed on the session bus at the press
+  sample like the soundboard. The countdown draws title and time on the
+  same layer; the Studio switches the scene at the end. Slices V1-V4, C1-C3,
+  P1 (one build and smoke on main after merge).
 - 2026-12-20: [Plan 267](267-guest-co-streaming-and-producer.md), the
   owner's pick (Q374): talk-show guests stream the show to their own
   channels, and an off-camera Producer runs the stage. Desktop first: stage
