@@ -6226,6 +6226,26 @@ pub struct ImportScreenImageParams {
     pub ffmpeg_path: Option<String>,
 }
 
+/// Plan 268: a video takeover import's refusals, word for word. The backend
+/// refuses with them; the Images page finds them in the error and says them
+/// as written.
+pub mod takeover_video {
+    pub const REFUSAL_TOO_LONG: &str =
+        "This video is longer than 10 minutes. Trim it and try again.";
+    pub const REFUSAL_FORMAT: &str =
+        "Videorc can't play this video's format. Export it as MP4 (H.264) and try again.";
+    pub const REFUSAL_TOO_BIG: &str = "This video is bigger than 2 GB.";
+    pub const REFUSAL_NOT_VIDEO: &str =
+        "Only MP4, MOV or WebM video files can become video takeovers.";
+    /// Every refusal, for matching.
+    pub const REFUSALS: [&str; 4] = [
+        REFUSAL_TOO_LONG,
+        REFUSAL_FORMAT,
+        REFUSAL_TOO_BIG,
+        REFUSAL_NOT_VIDEO,
+    ];
+}
+
 /// `screens.setVideoOptions` (plan 268 V4).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -1093,16 +1093,14 @@ impl ImagesPanel {
             let _ = this.update(cx, |panel, cx| {
                 panel.takeover_importing = false;
                 log_handover_failures(&failures, "takeover import");
+                // Plan 268: a video refusal (too long, too big, a format
+                // that can't play) is said as written.
                 if let Some(notice) = import_failure_notice(
                     &failures,
-                    no_refusal,
+                    videorc_app_core::assets::takeover_refusal,
                     UserErrorContext {
                         action: "import",
-                        object: if picked == 1 {
-                            "the image"
-                        } else {
-                            "the images"
-                        },
+                        object: videorc_app_core::assets::takeover_import_object(picked),
                     },
                     TAKEOVER_IMPORT_TOAST_ID,
                 ) {

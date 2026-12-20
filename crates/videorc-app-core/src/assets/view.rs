@@ -353,6 +353,25 @@ pub fn is_takeover_video(path: &std::path::Path) -> bool {
     extension_in(path, &TAKEOVER_VIDEO_EXTENSIONS)
 }
 
+/// Plan 268: a takeover import refusal the backend words for the streamer
+/// (a video too long, too big, or in a format that can't play), found in
+/// the error so the toast says it as written.
+pub fn takeover_refusal(message: &str) -> Option<&'static str> {
+    videorc_protocol::takeover_video::REFUSALS
+        .iter()
+        .copied()
+        .find(|sentence| message.contains(sentence))
+}
+
+/// What a takeover import toast names: "the takeover" or "the takeovers".
+pub fn takeover_import_object(picked: usize) -> &'static str {
+    if picked == 1 {
+        "the takeover"
+    } else {
+        "the takeovers"
+    }
+}
+
 /// The backend method that imports this file as a takeover.
 pub fn takeover_import_method(path: &std::path::Path) -> &'static str {
     if is_takeover_video(path) {
@@ -405,6 +424,20 @@ pub fn dropped_takeover_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_refusals_are_found_in_the_error() {
+        use videorc_protocol::takeover_video::*;
+        for sentence in REFUSALS {
+            assert_eq!(
+                takeover_refusal(&format!("screens.importVideo: {sentence}")),
+                Some(sentence)
+            );
+        }
+        assert_eq!(takeover_refusal("Could not optimize Screen image."), None);
+        assert_eq!(takeover_import_object(1), "the takeover");
+        assert_eq!(takeover_import_object(3), "the takeovers");
+    }
 
     #[test]
     fn a_video_file_imports_as_a_video_takeover() {

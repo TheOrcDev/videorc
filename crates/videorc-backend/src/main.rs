@@ -10985,8 +10985,7 @@ async fn sync_video_takeover(state: &AppState, active: Option<&protocol::StreamS
                     // Asked again after the WAV loads, under the sound
                     // player's lock: a takeover that came off meanwhile
                     // starts no sound.
-                    let still_playing =
-                        || state.video_takeover.playing().map(|(_, g)| g) == Some(generation);
+                    let still_playing = || state.video_takeover.sound_may_start(generation);
                     if !still_playing() {
                         return;
                     }
@@ -11243,7 +11242,10 @@ async fn take_countdown_off(state: &AppState) {
 /// video's length, but its sound ramps out and `screens.playback` says
 /// `null` at once, if this play is still the one on air.
 fn video_takeover_failed(state: &AppState, screen_id: &str, generation: u64) {
-    if state.video_takeover.playing() != Some((screen_id.to_string(), generation)) {
+    // Marked first: a sound still loading for this play then never starts
+    // (its check runs under the sound player's lock, after this mark), and
+    // one already started is stopped just below.
+    if !state.video_takeover.mark_failed(generation) {
         return;
     }
     state.soundboard.stop_takeover_sound(state, screen_id);
@@ -29210,6 +29212,12 @@ mod tests {
 
         video_takeover_failed(&state, "intro", generation);
         assert!(!state.soundboard.takeover_sound_playing("intro"));
+        // The takeover stays on air (the still holds) but is failed.
+        assert_eq!(
+            state.video_takeover.playing().map(|(_, g)| g),
+            Some(generation)
+        );
+        assert!(!state.video_takeover.sound_may_start(generation));
         let mut saw_null = false;
         while let Ok(event) = events.try_recv() {
             if event.event == SCREENS_PLAYBACK_EVENT && event.payload.is_null() {
@@ -29217,6 +29225,54 @@ mod tests {
             }
         }
         assert!(saw_null, "screens.playback = null");
+        state.video_takeover.stop();
+    }
+
+    /// Plan 268 re-review fix: a failure that lands before the pass's WAV
+    /// has loaded wins. The sound's check (the one the PassStarted handler
+    /// hands it) then says no, so no sound starts over the frozen still.
+    #[tokio::test]
+    async fn a_failure_before_the_sound_loads_keeps_the_sound_off() {
+        let state = test_state();
+        let wav_dir = crate::test_temp_dir::TestTempDir::new("video-takeover-failed-first");
+        let wav = wav_dir.join("intro.wav");
+        std::fs::write(
+            &wav,
+            crate::sound_store::write_wav_s16_stereo_48k(&vec![500; 48_000 * 2]),
+        )
+        .unwrap();
+        let generation = state.video_takeover.start(
+            video_takeover_player::PlayRequest {
+                screen_id: "intro".to_string(),
+                file_path: "/nonexistent/intro.mp4".to_string(),
+                ffmpeg_path: "/nonexistent/ffmpeg".to_string(),
+                source_size: (160, 90),
+                canvas: (1920, 1080),
+                fps_milli: 30_000,
+                duration_ms: 1_000,
+                loop_playback: false,
+                started_at: std::time::Instant::now(),
+            },
+            std::sync::Arc::new(|_| {}),
+        );
+        assert!(state.video_takeover.sound_may_start(generation));
+        // The failure first, then the pass's sound finishes loading.
+        video_takeover_failed(&state, "intro", generation);
+        let started = state
+            .soundboard
+            .play_takeover_sound(
+                &state,
+                "intro",
+                wav.to_str().unwrap(),
+                0.0,
+                0,
+                std::time::Instant::now(),
+                || state.video_takeover.sound_may_start(generation),
+            )
+            .await
+            .unwrap();
+        assert!(!started);
+        assert!(!state.soundboard.takeover_sound_playing("intro"));
         state.video_takeover.stop();
     }
 

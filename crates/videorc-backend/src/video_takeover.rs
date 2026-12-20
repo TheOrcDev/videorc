@@ -34,13 +34,11 @@ pub(crate) const MAX_VOLUME_DB: f64 = 12.0;
 /// The picture's rate is capped here (×1000).
 pub(crate) const MAX_FPS_MILLI: u32 = 60_000;
 
-pub(crate) const REFUSAL_TOO_LONG: &str =
-    "This video is longer than 10 minutes. Trim it and try again.";
-pub(crate) const REFUSAL_FORMAT: &str =
-    "Videorc can't play this video's format. Export it as MP4 (H.264) and try again.";
-pub(crate) const REFUSAL_TOO_BIG: &str = "This video is bigger than 2 GB.";
-pub(crate) const REFUSAL_NOT_VIDEO: &str =
-    "Only MP4, MOV or WebM video files can become video takeovers.";
+// The refusal sentences live in the protocol crate, so the Images page
+// recognises each one and says it as written.
+pub(crate) use crate::protocol::takeover_video::{
+    REFUSAL_FORMAT, REFUSAL_NOT_VIDEO, REFUSAL_TOO_BIG, REFUSAL_TOO_LONG,
+};
 
 /// How long the sound extraction may take (a 10-minute video's sound is
 /// decoded far faster than real time).

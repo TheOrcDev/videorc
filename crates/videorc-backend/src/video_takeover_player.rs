@@ -271,6 +271,9 @@ struct Running {
     generation: u64,
     stop: Arc<AtomicBool>,
     decoder: Arc<DecoderSlot>,
+    /// The decoder failed: the still holds until the video's length, but
+    /// this play's sound must never start (review fix).
+    failed: bool,
 }
 
 impl Running {
@@ -323,6 +326,26 @@ impl VideoTakeoverPlayer {
             .map(|running| (running.screen_id.clone(), running.generation))
     }
 
+    /// Whether play `generation` is on and its sound may still start: false
+    /// once it stopped, was replaced, or failed.
+    pub(crate) fn sound_may_start(&self, generation: u64) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|running| running.generation == generation && !running.failed)
+    }
+
+    /// Marks play `generation` failed (its takeover stays on air until the
+    /// video's length). False when it is no longer the play on air.
+    pub(crate) fn mark_failed(&self, generation: u64) -> bool {
+        match self.lock().as_mut() {
+            Some(running) if running.generation == generation => {
+                running.failed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Starts a play (stopping any other). Returns its generation.
     pub(crate) fn start(&self, request: PlayRequest, sink: PlayerSink) -> u64 {
         let mut running = self.lock();
@@ -337,6 +360,7 @@ impl VideoTakeoverPlayer {
             generation,
             stop: stop.clone(),
             decoder: decoder.clone(),
+            failed: false,
         });
         drop(running);
         let frames = self.frames.clone();
