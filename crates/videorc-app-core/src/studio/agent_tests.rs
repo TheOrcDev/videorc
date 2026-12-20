@@ -41,6 +41,8 @@ struct Recorded {
     settings: serde_json::Map<String, Value>,
     revision: u64,
     session_starts: usize,
+    vcam_calls: Vec<(String, Value)>,
+    vcam_set_error: Option<RpcError>,
 }
 
 struct AgentFakeBackend {
@@ -299,6 +301,36 @@ impl StudioBackend for AgentFakeBackend {
             return Ok(json!({ "hidden": true, "reason": "you" }));
         }
         Err(RpcError::not_connected(method))
+    }
+
+    /// The backend's Videorc Camera methods: `virtualCamera.status` and
+    /// `virtualCamera.set { on }`; any other name is unknown, as there.
+    async fn virtual_camera_request(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let mut state = self.lock();
+        state.vcam_calls.push((method.to_string(), params.clone()));
+        match method {
+            "virtualCamera.status" => Ok(json!({ "on": false, "available": true, "state": "off" })),
+            "virtualCamera.set" => {
+                if let Some(error) = state.vcam_set_error.clone() {
+                    return Err(error);
+                }
+                let on = params["on"]
+                    .as_bool()
+                    .expect("virtualCamera.set takes { on }");
+                Ok(
+                    json!({ "on": on, "available": true, "state": if on { "ready" } else { "off" } }),
+                )
+            }
+            _ => Err(RpcError::new(
+                method,
+                "unknown-method",
+                format!("Unknown method: {method}"),
+            )),
+        }
     }
 }
 
@@ -1476,4 +1508,51 @@ fn room_media_share_puts_the_host_screen_on_stage_and_stop_takes_it_off() {
     let stopped = room_media_stage_for(&shared, "host:s1", false).expect("a new stage");
     assert!(screens_of(&stopped).is_empty());
     assert_eq!(room_media_stage_for(&stage, "host:s1", false), None);
+}
+
+/// Bug hunt 2026-12-19 record 4.1: an agent's Videorc Camera switch sends
+/// the backend's real `virtualCamera.set { on }` (never the nonexistent
+/// `virtualCamera.enable` / `.disable`), and a refusal reads as plain words,
+/// never the backend's raw text.
+#[tokio::test]
+async fn update_settings_videorc_camera_sends_virtual_camera_set() {
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    studio.handle_event(ready_event()).await;
+
+    for on in [true, false] {
+        let ack = last_ack(
+            &studio,
+            &backend,
+            "update_settings",
+            json!({ "videorcCamera": on }),
+        )
+        .await;
+        assert!(ack.ok, "{:?}", ack.message);
+        let calls = backend.lock().vcam_calls.clone();
+        let (method, params) = calls.last().expect("a camera call");
+        assert_eq!(method, "virtualCamera.set");
+        assert_eq!(params, &json!({ "on": on }));
+    }
+
+    backend.lock().vcam_set_error = Some(RpcError::new(
+        "virtualCamera.set",
+        "virtual-camera-setting",
+        "Could not save the Videorc Camera setting: database is locked",
+    ));
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "update_settings",
+        json!({ "videorcCamera": true }),
+    )
+    .await;
+    assert!(!ack.ok);
+    let message = ack.message.unwrap_or_default();
+    assert!(
+        message.starts_with("Couldn't change Videorc Camera."),
+        "{message}"
+    );
+    assert!(!message.contains("database"), "{message}");
+    assert!(!message.contains("virtualCamera"), "{message}");
 }

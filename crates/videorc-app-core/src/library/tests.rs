@@ -975,7 +975,7 @@ async fn noise_cleanup_and_cloud_download_events_reach_the_page_and_the_bell() {
     });
     assert!(notices.try_recv().is_err());
     library.cloud_view_shown(false);
-    assert_eq!(LIBRARY_EVENTS.len(), 5);
+    assert_eq!(LIBRARY_EVENTS.len(), 6);
 }
 
 // ── The page as one value ───────────────────────────────────────────────
@@ -1806,4 +1806,85 @@ fn an_automatic_name_shows_once_and_renames_and_searches_by_what_is_stored_and_s
         "{shown_word}"
     );
     assert_eq!(found("weekly"), ["named"]);
+}
+
+/// Bug hunt 2026-12-19 record 3.1: Cloud -> Separate files reads each
+/// show and the journal, follows `cloud.iso.import` (a Library event), sends
+/// the import with its show, and cancels with the backend's real method.
+#[tokio::test]
+async fn cloud_separate_files_load_import_follow_and_cancel() {
+    let (library, fake, _) = library();
+    assert!(LIBRARY_EVENTS.contains(&cloud_iso::IMPORT_EVENT));
+    fake.answer(
+        cloud_iso::STATUS,
+        json!({ "availability": {}, "iso": { "takes": [] } }),
+    );
+    fake.answer(
+        cloud_iso::IMPORTS,
+        json!([{ "showId": "sh_1", "takeId": "tk_1", "programRecordingId": "rec_1", "records": [] }]),
+    );
+    fake.answer(cloud_iso::IMPORT, json!({ "jobId": "job_1" }));
+    fake.answer(cloud_iso::CANCEL_IMPORT, json!({ "ok": true }));
+
+    library.load_cloud_iso_shows(&["sh_1".into()], 42).await;
+    assert!(library.data().cloud_iso_by_show.contains_key("sh_1"));
+    assert_eq!(library.data().cloud_iso_checked_ms, 42);
+    library.reconcile_cloud_iso_imports().await;
+    assert_eq!(library.data().cloud_iso_journals.len(), 1);
+
+    library
+        .start_cloud_iso_import("sh_1", "tk_1", Some("cap-1"))
+        .await
+        .unwrap();
+    let sent: Value = fake
+        .calls()
+        .iter()
+        .find_map(|call| call.strip_prefix("cloud.iso.import "))
+        .map(|params| serde_json::from_str(params).unwrap())
+        .expect("cloud.iso.import was sent");
+    assert_eq!(
+        sent,
+        json!({ "showId": "sh_1", "takeId": "tk_1", "outputDirectoryCapability": "cap-1" })
+    );
+    assert_eq!(
+        library.data().cloud_iso_imports["tk_1"].job_id.as_deref(),
+        Some("job_1")
+    );
+
+    library.on_event(BackendEvent::Untyped {
+        event: cloud_iso::IMPORT_EVENT.into(),
+        payload: json!({
+            "jobId": "job_1", "showId": "sh_1", "takeId": "tk_1",
+            "entryId": "host/host-microphone/g1", "state": "downloading", "bytes": 5
+        }),
+    });
+    let file = &library.data().cloud_iso_imports["tk_1"].files["host/host-microphone/g1"];
+    assert_eq!(file.bytes, Some(5));
+
+    library.cancel_cloud_iso_import("job_1").await.unwrap();
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call == "cloud.iso.cancelImport {\"jobId\":\"job_1\"}")
+    );
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("cloud.iso.import.cancel"))
+    );
+
+    // A refused import gives the take its Import back.
+    fake.refuse(
+        cloud_iso::IMPORT,
+        RpcError::new(cloud_iso::IMPORT, "cloud-iso-import-failed", "boom"),
+    );
+    assert!(
+        library
+            .start_cloud_iso_import("sh_1", "tk_2", None)
+            .await
+            .is_err()
+    );
+    let take = &library.data().cloud_iso_imports["tk_2"];
+    assert!(take.failed && !take.starting);
 }

@@ -946,6 +946,7 @@ fn main() -> Result<()> {
             screens::avatar::AvatarScreen::new(
                 studio.clone(),
                 core_handle.clone(),
+                backend_state.clone(),
                 paths.user_data_dir.clone(),
                 cx,
             )
@@ -1746,6 +1747,8 @@ mod backend_event_filter_tests {
             "session.log",
             "cohost.act.result",
             "srtInput.changed",
+            // Library -> Cloud -> Separate files' progress (bug hunt 3.1).
+            "cloud.iso.import",
         ] {
             assert!(
                 events.contains(&wanted),

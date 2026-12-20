@@ -177,6 +177,9 @@ struct DeleteTarget {
 pub struct AvatarScreen {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
+    /// The backend that is ready now: Import moves… registers the copied
+    /// pack on its admin credential (`cohost.pet.import` is admin-only).
+    backend: tokio::sync::watch::Receiver<videorc_app_core::BackendState>,
     user_data_dir: PathBuf,
     tab: Tab,
     active: bool,
@@ -253,6 +256,7 @@ impl AvatarScreen {
     pub fn new(
         studio: Arc<AppStudio>,
         runtime: tokio::runtime::Handle,
+        backend: tokio::sync::watch::Receiver<videorc_app_core::BackendState>,
         user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -282,6 +286,7 @@ impl AvatarScreen {
         let mut screen = Self {
             studio,
             runtime,
+            backend,
             user_data_dir,
             tab,
             active: false,
@@ -1014,6 +1019,7 @@ mod tests {
             generation: 0,
             attempt: None,
         });
+        let backend_rx = backend.clone();
         let (client, _) = BackendClient::start(backend.clone(), ClientConfig::default());
         let client = Arc::new(client);
         let studio = Arc::new(Studio::new(client.clone(), StudioConfig::default()));
@@ -1033,7 +1039,8 @@ mod tests {
         });
         let user_data_dir =
             std::env::temp_dir().join(format!("videorc-{name}-{}", std::process::id()));
-        let avatar = cx.new(|cx| super::AvatarScreen::new(studio, handle, user_data_dir, cx));
+        let avatar =
+            cx.new(|cx| super::AvatarScreen::new(studio, handle, backend_rx, user_data_dir, cx));
         cx.run_until_parked();
         (backend_state, accounts, avatar)
     }
