@@ -606,6 +606,9 @@ export async function launchDevApp({
   timeoutMs = 120000,
   requiredMarkers = ['backend-ready'],
   onLine,
+  // Called with the app's PID as soon as it is spawned, before the handshake,
+  // so a caller interrupted in that window can stop the app it owns.
+  onSpawn,
   packagedSmokeCommandCapability,
   launchViaMacosLaunchServices = false,
   skipPrebuild = false,
@@ -681,6 +684,7 @@ export async function launchDevApp({
     const markerAt = {}
     const spawnedAt = performance.now()
     const child = spawn(spawnSpec.command, spawnSpec.args, spawnSpec.options)
+    if (child.pid) onSpawn?.(child.pid)
 
     const stop = async () => {
       stopping = true

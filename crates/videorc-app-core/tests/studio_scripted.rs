@@ -21,6 +21,7 @@ use videorc_app_core::studio::{
     SessionStartIntent, StartOutcome, StopExit, StopOrigin, StopOutcome, Studio, StudioBackend,
     StudioConfig, families, keys, settings_write_kept,
 };
+use videorc_protocol::cloud_recording_run::CloudRecordingRun;
 use videorc_protocol::ui_settings::{
     UI_SETTINGS_CHANGED_EVENT, UiSettingsChange, UiSettingsGetParams, UiSettingsSetParams,
     UiSettingsSnapshot,
@@ -6891,6 +6892,203 @@ async fn a_cloud_recording_stop_that_did_not_happen_says_so_once() {
     assert!(!studio.stop_cloud_recording().await);
     assert_eq!(stop_calls(&backend), 0);
     assert_eq!(said(&mut notices), expected);
+}
+
+#[tokio::test]
+async fn a_cloud_recording_stop_for_another_show_sends_nothing_and_says_nothing() {
+    // The menu bar's click was for "show-1", which closed; "show-7" records now.
+    let (backend, studio) = talk_show_studio(true).await;
+    let mut notices = studio.notices();
+    assert!(
+        !studio
+            .stop_cloud_recording_of(Some("show-1".to_string()), None)
+            .await
+    );
+    assert_eq!(stop_calls(&backend), 0);
+    assert_eq!(said(&mut notices), []);
+    assert!(cloud_outputs(&studio).unwrap().recording);
+    assert!(!studio.cloud_now().recording_stop_pending);
+
+    // The show it was for stops as any Stop recording does.
+    answer_livestream(
+        &backend,
+        "cloud.recording.stop",
+        talk_show_status("show-7", false),
+    );
+    assert!(
+        studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), None)
+            .await
+    );
+    assert_eq!(stop_calls(&backend), 1);
+    // The show goes with the request, so the backend stops only it.
+    let sent: Vec<Value> = backend
+        .script
+        .lock()
+        .unwrap()
+        .livestream_calls
+        .iter()
+        .filter(|(method, _)| method == "cloud.recording.stop")
+        .map(|(_, params)| params.clone())
+        .collect();
+    assert_eq!(sent, [json!({ "showId": "show-7" })]);
+}
+
+#[tokio::test]
+async fn a_cloud_recording_stop_the_backend_finds_for_another_show_says_nothing() {
+    // Our status still reads "show-7"; the backend has moved on to "show-9",
+    // sends nothing for the named show, and answers with its own status.
+    let (backend, studio) = talk_show_studio(true).await;
+    answer_livestream(
+        &backend,
+        "cloud.recording.stop",
+        talk_show_status("show-9", true),
+    );
+    let mut notices = studio.notices();
+    assert!(
+        !studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), None)
+            .await
+    );
+    assert_eq!(
+        said(&mut notices),
+        [],
+        "the click's show is gone, not a failed stop"
+    );
+    assert!(!studio.cloud_now().recording_stop_pending);
+}
+
+#[tokio::test]
+async fn a_cloud_recording_stop_for_an_earlier_recording_of_the_same_show_stops_nothing() {
+    let numbered = |number: u64| CloudRecordingRun { backend: 7, number };
+    let recording = |number: u64| {
+        let mut status = talk_show_status("show-7", true);
+        status["recording"]["run"] = json!(numbered(number));
+        status
+    };
+    let stop = |number: u64| (Some("show-7".to_string()), Some(numbered(number)));
+    let (backend, studio) = talk_show_studio(true).await;
+    studio.handle_event(cloud_state(recording(2))).await;
+    let mut notices = studio.notices();
+
+    // The menu opened on the recording numbered 1; 2 runs now.
+    let (show, run) = stop(1);
+    assert!(!studio.stop_cloud_recording_of(show, run).await);
+    assert_eq!(stop_calls(&backend), 0);
+    assert!(!studio.cloud_now().recording_stop_pending);
+
+    // Our status lags: the backend finds 3 and sends nothing.
+    answer_livestream(&backend, "cloud.recording.stop", recording(3));
+    let (show, run) = stop(2);
+    assert!(!studio.stop_cloud_recording_of(show, run).await);
+    assert_eq!(said(&mut notices), [], "not a failed stop");
+
+    // The one it was for stops, named to the backend.
+    answer_livestream(
+        &backend,
+        "cloud.recording.stop",
+        talk_show_status("show-7", false),
+    );
+    let (show, run) = stop(3);
+    assert!(studio.stop_cloud_recording_of(show, run).await);
+    assert_eq!(said(&mut notices), []);
+    let sent = backend.script.lock().unwrap().livestream_calls.clone();
+    assert_eq!(
+        sent.last().map(|(_, params)| params.clone()),
+        Some(json!({ "showId": "show-7", "recordingRun": { "backend": 7, "number": 3 } }))
+    );
+}
+
+#[tokio::test]
+async fn a_cloud_recording_stop_outlives_a_backend_restart() {
+    // The menu opened on the show's second recording; the backend restarted,
+    // the room was rejoined, and the same recording is its first.
+    let (backend, studio) = talk_show_studio(true).await;
+    let mut status = talk_show_status("show-7", true);
+    status["recording"]["run"] = json!({ "backend": 8, "number": 1 });
+    studio.handle_event(cloud_state(status)).await;
+    answer_livestream(
+        &backend,
+        "cloud.recording.stop",
+        talk_show_status("show-7", false),
+    );
+    let opened = CloudRecordingRun {
+        backend: 7,
+        number: 2,
+    };
+    assert!(
+        studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), Some(opened))
+            .await
+    );
+    assert_eq!(stop_calls(&backend), 1);
+}
+
+#[tokio::test]
+async fn a_cloud_recording_stop_answered_while_the_room_closes_says_nothing() {
+    // The cloud ended the show while the click was queued: the backend has
+    // taken the room down but still names the show and its last recording.
+    let (backend, studio) = talk_show_studio(true).await;
+    answer_livestream(
+        &backend,
+        "cloud.recording.stop",
+        json!({
+            "phase": "live",
+            "show": { "id": "show-7", "kind": "talk" },
+            "recording": { "active": true, "seconds": 12 }
+        }),
+    );
+    let mut notices = studio.notices();
+    assert!(
+        !studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), None)
+            .await
+    );
+    assert_eq!(
+        said(&mut notices),
+        [],
+        "the room is gone, not a failed stop"
+    );
+    assert!(!studio.cloud_now().recording_stop_pending);
+}
+
+#[tokio::test]
+async fn a_named_cloud_recording_stop_while_the_room_is_closing_is_judged_on_its_answer() {
+    // A Close is under way (it can fail and open the room again): a stop
+    // that worked is a stop, and one that did not is said.
+    let closing = |recording: bool| {
+        json!({
+            "phase": "live",
+            "show": { "id": "show-7", "kind": "talk" },
+            "room": { "phase": "closing", "live": false, "connected": true },
+            "recording": { "active": recording, "seconds": 12 }
+        })
+    };
+    let (backend, studio) = talk_show_studio(true).await;
+    answer_livestream(&backend, "cloud.recording.stop", closing(false));
+    let mut notices = studio.notices();
+    assert!(
+        studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), None)
+            .await
+    );
+    assert_eq!(said(&mut notices), []);
+
+    let (backend, studio) = talk_show_studio(true).await;
+    answer_livestream(&backend, "cloud.recording.stop", closing(true));
+    let mut notices = studio.notices();
+    assert!(
+        !studio
+            .stop_cloud_recording_of(Some("show-7".to_string()), None)
+            .await
+    );
+    assert_eq!(
+        said(&mut notices),
+        vec![(
+            COULD_NOT_STOP.0.to_string(),
+            Some(COULD_NOT_STOP.1.to_string())
+        )]
+    );
 }
 
 // --- The Resume notice's talk-show Resume (`cloud.room.resume`) ----------

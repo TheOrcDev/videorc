@@ -14,7 +14,7 @@ use videorc_protocol::{
     StartSessionParams, ToolStatus, VideoPreset, VideoSettings,
 };
 
-use super::session::SessionActivity;
+use super::session::{SessionActivity, StopTarget, is_active_state};
 use super::{
     Connection, HealthSummary, SessionPhase, Studio, StudioBackend, StudioConfig, StudioSnapshot,
 };
@@ -453,5 +453,10 @@ pub(crate) fn ready_snapshot() -> StudioSnapshot {
 pub(crate) fn set_status(snapshot: &mut StudioSnapshot, status: RecordingStatus) {
     snapshot.session.phase = SessionPhase::from_status(&status);
     snapshot.session.activity = SessionActivity::of(&status);
+    snapshot.session.stop_target =
+        is_active_state(&status.state).then(|| match &status.session_id {
+            Some(id) => StopTarget::Session(id.clone()),
+            None => StopTarget::Start(0),
+        });
     snapshot.session.status = status;
 }

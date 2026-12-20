@@ -2110,6 +2110,11 @@ export interface SimulcastParams {
 export interface SessionStopParams {
   /** Renderer Stop click timestamp (epoch ms) for stop-latency attribution. */
   requestedAtMs?: number
+  /**
+   * The only session this stop may end (plan 265; the GPUI app's menu bar item sends it). While
+   * another one runs nothing is stopped, and the answer is that one's status.
+   */
+  expectedSessionId?: string
 }
 
 /** One phase boundary of a start/stop latency timeline (ms since backend admission). */
@@ -6135,6 +6140,11 @@ export interface CloudStatus {
    */
   controller?: CloudControllerFacts
 }
+/** End livestream's answer: the status, and the show whose livestream it ended. */
+export interface CloudLegsEnd extends CloudStatus {
+  /** Absent when nothing was ended; the status can name another show by then. */
+  endedShowId?: string
+}
 
 /** Plan 249 S24: what a controller grant tells this computer. */
 export type CloudControllerFacts = {
@@ -6657,6 +6667,15 @@ export interface CloudRecordingStatus {
   bytes: number
   orientations?: string[]
   problem?: string
+  /** Which recording runs (plan 265). */
+  run?: CloudRecordingRun
+}
+
+/** A cloud recording as one backend process numbered it: each counts from 1,
+ *  so two numbers compare only when `backend` is the same. */
+export interface CloudRecordingRun {
+  backend: number
+  number: number
 }
 
 /** `cloud.room.open`: the outputs a Go Live would create the show with. */

@@ -9040,13 +9040,7 @@ pub async fn stop_recording_with_intent(
     state: AppState,
     params: SessionStopParams,
 ) -> Result<RecordingStatus> {
-    {
-        let mut timeline = RecordingStopTimeline::stop(params.requested_at_ms);
-        timeline.mark(RecordingStopPhase::Intent);
-        if let Ok(mut slot) = state.recording_stop_timeline.lock() {
-            *slot = Some(timeline);
-        }
-    }
+    park_stop_timeline(&state, stop_timeline(&params));
     // A direct stop caller must observe the same publication ordering as the
     // WebSocket stop lane. During startup, `state.recording` is intentionally
     // empty until FFmpeg has proven output progress; waiting on this fence
@@ -9060,6 +9054,68 @@ pub async fn stop_recording_with_intent(
         .await;
     let _stop_fence = state.recording_stop_fence.clone().lock_owned().await;
     stop_recording_serialized(state).await
+}
+
+fn stop_timeline(params: &SessionStopParams) -> RecordingStopTimeline {
+    let mut timeline = RecordingStopTimeline::stop(params.requested_at_ms);
+    timeline.mark(RecordingStopPhase::Intent);
+    timeline
+}
+
+fn park_stop_timeline(state: &AppState, timeline: RecordingStopTimeline) {
+    if let Ok(mut slot) = state.recording_stop_timeline.lock() {
+        *slot = Some(timeline);
+    }
+}
+
+/// How a stop held to one session ended ([`stop_recording_of`]).
+#[derive(Debug)]
+pub enum SessionStop {
+    Stopped(RecordingStatus),
+    /// Another session holds the slot. Nothing was stopped; this is that
+    /// one's status.
+    OtherSession(RecordingStatus),
+}
+
+/// [`stop_recording_with_intent`] for `session_id` alone (plan 265). The
+/// check runs under both fences, so no other session can be published or
+/// stopped between it and the stop; `before_stop` (what ends with the
+/// capture) runs after it, so a stop for a session that ended touches
+/// nothing of the next one's.
+pub async fn stop_recording_of(
+    state: AppState,
+    params: SessionStopParams,
+    session_id: &str,
+    before_stop: impl std::future::Future<Output = ()>,
+) -> Result<SessionStop> {
+    let timeline = stop_timeline(&params);
+    let _session_start_publication_fence = state
+        .session_start_publication_fence
+        .clone()
+        .lock_owned()
+        .await;
+    let _stop_fence = state.recording_stop_fence.clone().lock_owned().await;
+    let runs = state
+        .recording
+        .lock()
+        .await
+        .as_ref()
+        .map(|active| active.session_id == session_id);
+    match runs {
+        Some(false) => {
+            return Ok(SessionStop::OtherSession(
+                crate::current_recording_status(&state).await,
+            ));
+        }
+        Some(true) => park_stop_timeline(&state, timeline),
+        // It ended already: no stop to time, and a timeline left here would
+        // become the next session's.
+        None => {}
+    }
+    before_stop.await;
+    stop_recording_serialized(state)
+        .await
+        .map(SessionStop::Stopped)
 }
 
 /// Execute one operator stop/force-stop transaction while the caller owns the
@@ -13020,7 +13076,13 @@ async fn monitor_session(
     // RPC or to the much longer media-finalization tail. Retire it as soon as
     // this monitor has successfully removed its own recording slot. The
     // expected-session check preserves a replacement capture's chat/co-host.
-    let _ = crate::live_chat::stop_live_chat_for_session(&state, &session_id).await;
+    let _ = crate::live_chat::stop_live_chat_for_session(
+        &state,
+        &session_id,
+        // The listen task drains in `finish_captions_for_capture` below.
+        crate::captions::ListenStop::DrainWithCapture,
+    )
+    .await;
     let mut encoder_bridge_lifecycle = EncoderBridgeLifecycleSnapshot::default();
     let mut encoder_bridge_teardown_duration_ms = 0_u64;
     let mut encoder_bridge_detached_writers = 0_usize;

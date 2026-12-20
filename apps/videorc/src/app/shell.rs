@@ -303,7 +303,7 @@ impl SessionWords {
 /// How long until the session clock next turns over: the rest of the
 /// current elapsed second, so the clocks change on the second (a second when
 /// `startedAt` doesn't read).
-fn until_next_clock_tick(
+pub(crate) fn until_next_clock_tick(
     started_at: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> std::time::Duration {

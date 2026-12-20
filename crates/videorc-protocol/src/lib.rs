@@ -14,6 +14,7 @@
 pub mod backend_proof;
 pub mod buddy_pet;
 pub mod captions;
+pub mod cloud_recording_run;
 pub mod cloud_source_iso;
 pub mod cohost;
 pub mod community;
@@ -1900,6 +1901,11 @@ pub struct SessionStopParams {
     /// Renderer Stop click timestamp (epoch ms) for latency attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_at_ms: Option<u64>,
+    /// The only session this stop may end (plan 265). While another one runs
+    /// nothing is stopped, and the answer is that one's running status.
+    /// Absent: stops whatever runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_id: Option<String>,
 }
 
 /// Live-caption output intent for this session. Stream selection shapes the

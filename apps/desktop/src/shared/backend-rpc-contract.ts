@@ -151,6 +151,7 @@ import type {
   ClearBuddyOverlayParams,
   CloudSettingsPatch,
   CloudHandOffAnswer,
+  CloudLegsEnd,
   CloudStatus,
   CloudControllerFacts,
   CloudPresentationAccepted,
@@ -164,6 +165,7 @@ import type {
   CloudRecordingDownloadParams,
   CloudRecordingItem,
   CloudRecordingsList,
+  CloudRecordingRun,
   CloudRecordingStatus,
   CloudRoomOverlayEvent,
   CloudRoomPresentationEvent,
@@ -775,7 +777,14 @@ export interface BackendRpcMethodMap {
   'cloud.stage.set': BackendRpcDefinition<CloudStage, CloudStatus>
   /** Record in a talk show (D10). */
   'cloud.recording.start': BackendRpcDefinition<undefined, CloudStatus>
-  'cloud.recording.stop': BackendRpcDefinition<undefined, CloudStatus>
+  /**
+   * `showId`, when given, holds the stop to that show, and `recordingRun` to
+   * that one of its recordings (`CloudStatus.recording.run`, plan 265).
+   */
+  'cloud.recording.stop': BackendRpcDefinition<
+    { showId?: string; recordingRun?: CloudRecordingRun } | undefined,
+    CloudStatus
+  >
   /** Plan 234 T3: the account's cloud recordings, without URLs. */
   'cloud.recordings.list': BackendRpcDefinition<undefined, CloudRecordingsList>
   'cloud.clips.status': BackendRpcDefinition<{ showId: string }, CloudClipsStatus>
@@ -837,8 +846,11 @@ export interface BackendRpcMethodMap {
   'cloud.return.set': BackendRpcDefinition<{ open: boolean }, CloudStatus>
   /** Go Live in a talk show (C-G6): the destinations go to the runner; no local leg. */
   'cloud.show.goLive': BackendRpcDefinition<CloudTalkGoLiveParams, CloudStatus>
-  /** End livestream in a talk show (D17): the legs end, the room stays. */
-  'cloud.show.legs.end': BackendRpcDefinition<undefined, CloudStatus>
+  /**
+   * End livestream in a talk show (D17): the legs end, the room stays.
+   * `showId`, when given, holds it to that show (plan 265).
+   */
+  'cloud.show.legs.end': BackendRpcDefinition<{ showId?: string } | undefined, CloudLegsEnd>
   /**
    * Plan 243 C2: stop feeding the show and keep it live for another device
    * (D7). R2 A-M5: `confirmed` says whether videorc.com was told; the local
@@ -3865,8 +3877,35 @@ const sessionStartParamsSchema = objectSchema(
   { allowUnknown: false }
 )
 
+/** A room stop, held to a show when one is named. */
+const roomStopParamsSchema = optionalSchema(
+  objectSchema({ showId: optionalSchema(boundedString) }, { allowUnknown: false })
+)
+
+const cloudRecordingRunSchema = objectSchema(
+  { backend: nonNegativeInteger, number: nonNegativeInteger },
+  { allowUnknown: false }
+) as RuntimeSchema<CloudRecordingRun>
+
+/** A room's recording stop: also held to one of the show's recordings. */
+const roomRecordingStopParamsSchema = optionalSchema(
+  objectSchema(
+    {
+      showId: optionalSchema(boundedString),
+      recordingRun: optionalSchema(cloudRecordingRunSchema)
+    },
+    { allowUnknown: false }
+  )
+)
+
 const sessionStopParamsSchema = optionalSchema(
-  objectSchema({ requestedAtMs: optionalSchema(nonNegativeInteger) }, { allowUnknown: false })
+  objectSchema(
+    {
+      requestedAtMs: optionalSchema(nonNegativeInteger),
+      expectedSessionId: optionalSchema(boundedString)
+    },
+    { allowUnknown: false }
+  )
 )
 
 const undefinedOrFfmpegPathSchema = unionSchema([
@@ -7002,7 +7041,8 @@ const cloudRecordingStatusSchema = objectSchema(
     bytes: nonNegativeInteger,
     // The node runner says "h", the managed web "horizontal" (wire contract).
     orientations: optionalSchema(arraySchema(stringSchema({ maxLength: 10 }), { maxLength: 4 })),
-    problem: optionalSchema(stringSchema({ maxLength: 200 }))
+    problem: optionalSchema(stringSchema({ maxLength: 200 })),
+    run: optionalSchema(cloudRecordingRunSchema)
   },
   { allowUnknown: false }
 ) as RuntimeSchema<CloudRecordingStatus>
@@ -7251,6 +7291,17 @@ const cloudStatusSchema = objectSchema(
   },
   { allowUnknown: false }
 ) as RuntimeSchema<CloudStatus>
+
+/** The cloud status, with the show End livestream ended beside its fields. */
+const cloudLegsEndSchema = runtimeSchema<CloudLegsEnd>('a cloud status', (value, path) => {
+  if (typeof value !== 'object' || value === null) return cloudStatusSchema.parse(value, path)
+  const { endedShowId, ...status } = value as Record<string, unknown>
+  const ended = optionalSchema(boundedString).parse(endedShowId, `${path}.endedShowId`)
+  return {
+    ...cloudStatusSchema.parse(status, path),
+    ...(ended === undefined ? {} : { endedShowId: ended })
+  }
+})
 
 const cloudSettingsPatchSchema = objectSchema(
   {
@@ -8618,7 +8669,7 @@ const runtimeContracts = {
   'cloud.guest.act': { params: cloudGuestActParamsSchema, result: cloudStatusSchema },
   'cloud.stage.set': { params: cloudStageSchema, result: cloudStatusSchema },
   'cloud.recording.start': { params: undefinedSchema, result: cloudStatusSchema },
-  'cloud.recording.stop': { params: undefinedSchema, result: cloudStatusSchema },
+  'cloud.recording.stop': { params: roomRecordingStopParamsSchema, result: cloudStatusSchema },
   'cloud.recordings.list': { params: undefinedSchema, result: cloudRecordingsListSchema },
   'cloud.clips.status': {
     params: objectSchema({ showId: boundedString }, { allowUnknown: false }),
@@ -8713,7 +8764,7 @@ const runtimeContracts = {
   },
   'cloud.return.set': { params: cloudOpenFlagSchema, result: cloudStatusSchema },
   'cloud.show.goLive': { params: cloudTalkGoLiveParamsSchema, result: cloudStatusSchema },
-  'cloud.show.legs.end': { params: undefinedSchema, result: cloudStatusSchema },
+  'cloud.show.legs.end': { params: roomStopParamsSchema, result: cloudLegsEndSchema },
   'cloud.show.handOff': {
     params: undefinedSchema,
     result: objectSchema(

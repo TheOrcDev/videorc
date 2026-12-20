@@ -15230,7 +15230,17 @@ async fn handle_text_message_with_role(
                 let result = if command.method == "cloud.recording.start" {
                     context.recording_start().await
                 } else {
-                    context.recording_stop().await
+                    // `showId` and `recordingRun`, when given, hold the stop
+                    // to that recording of that show (plan 265: a queued
+                    // menu bar click).
+                    match named_show(&command.params)
+                        .and_then(|show_id| Ok((show_id, named_recording(&command.params)?)))
+                    {
+                        Ok((show_id, run)) => context.recording_stop_of(show_id, run).await,
+                        Err(problem) => {
+                            return ServerResponse::error(command.id, "invalid-params", problem);
+                        }
+                    }
                 };
                 match result {
                     Ok(status) => ServerResponse::ok(command.id, status),
@@ -15782,18 +15792,35 @@ async fn handle_text_message_with_role(
             }
         }
         "cloud.show.legs.end" => match cloud_context(state) {
-            Some(context) => match context.legs_end().await {
-                Ok(status) => {
-                    live_chat::stop_live_chat(state).await;
-                    if let Some(show) = status.show.as_ref() {
-                        forget_cloud_show_services(state, &show.id);
+            // `showId`, when given, holds it to that show (plan 265). Another
+            // show keeps its chat and services.
+            Some(context) => {
+                let show_id = match named_show(&command.params) {
+                    Ok(show_id) => show_id,
+                    Err(problem) => {
+                        return ServerResponse::error(command.id, "invalid-params", problem);
                     }
-                    ServerResponse::ok(command.id, status)
+                };
+                match context.legs_end_of(show_id).await {
+                    Ok(end) => {
+                        if let Some(ended) = end.ended.as_deref() {
+                            // Session-matched: a show that took the room since
+                            // keeps its chat. Listening ends at once, as on
+                            // any explicit stop.
+                            stop_talk_show_chat(state, ended, captions::ListenStop::Abort).await;
+                            if end.status.show.is_some() {
+                                forget_cloud_show_services(state, ended);
+                            }
+                        }
+                        ServerResponse::ok(command.id, end)
+                    }
+                    Err(error) => ServerResponse::error(
+                        command.id,
+                        "cloud-legs-end-failed",
+                        format!("{error:#}"),
+                    ),
                 }
-                Err(error) => {
-                    ServerResponse::error(command.id, "cloud-legs-end-failed", format!("{error:#}"))
-                }
-            },
+            }
             None => cloud_unavailable(command.id),
         },
         "remote.intent" => {
@@ -16537,21 +16564,59 @@ async fn handle_text_message_with_role(
             start_session_command(state, command, role, SessionStartKind::CloudResume).await
         }
         "session.stop" => {
-            // Buddy's listen task drains with this capture (plan 068 review).
-            stop_live_chat_for_session_stop(state).await;
+            let names_a_session = command
+                .params
+                .get("expectedSessionId")
+                .is_some_and(|id| !id.is_null());
             // Older renderers send no params; the click timestamp is telemetry
-            // only, so a malformed payload degrades to "no timestamp".
+            // only, so a malformed payload degrades to "no timestamp". One
+            // that names a session is refused instead: it must never become a
+            // stop for whatever runs.
             let stop_params = if command.params.is_null() {
                 protocol::SessionStopParams::default()
             } else {
-                serde_json::from_value::<protocol::SessionStopParams>(command.params)
-                    .unwrap_or_default()
+                match serde_json::from_value::<protocol::SessionStopParams>(command.params) {
+                    Ok(params) => params,
+                    Err(error) if names_a_session => {
+                        return ServerResponse::error(
+                            command.id,
+                            "invalid-params",
+                            error.to_string(),
+                        );
+                    }
+                    Err(_) => protocol::SessionStopParams::default(),
+                }
             };
-            match stop_recording_with_intent(state.clone(), stop_params).await {
-                Ok(status) => {
+            // Buddy's listen task drains with this capture (plan 068 review).
+            let stop_chat = stop_live_chat_for_session_stop(state);
+            let named = stop_params.expected_session_id.clone();
+            let stopped = match named.as_deref() {
+                Some(session_id) => {
+                    recording::stop_recording_of(state.clone(), stop_params, session_id, stop_chat)
+                        .await
+                }
+                None => {
+                    stop_chat.await;
+                    stop_recording_with_intent(state.clone(), stop_params)
+                        .await
+                        .map(recording::SessionStop::Stopped)
+                }
+            };
+            match stopped {
+                // Plan 265: the named session ended before this stop, and
+                // another runs. Its chat, its cloud show and it go on.
+                Ok(recording::SessionStop::OtherSession(status)) => {
+                    ServerResponse::ok(command.id, status)
+                }
+                Ok(recording::SessionStop::Stopped(status)) => {
                     // Plan 184 C4: the desktop's Stop ends the cloud show this
                     // session fed. YouTube's `complete` stays with the renderer.
-                    cloud_show_session_stopped(state, status.session_id.as_deref()).await;
+                    cloud_show_session_stopped(
+                        state,
+                        status.session_id.as_deref(),
+                        named.as_deref(),
+                    )
+                    .await;
                     ServerResponse::ok(command.id, status)
                 }
                 Err(error) => {
@@ -19580,7 +19645,7 @@ async fn handle_text_message_with_role(
         }
         "recording.stop" => match stop_recording(state.clone()).await {
             Ok(status) => {
-                cloud_show_session_stopped(state, status.session_id.as_deref()).await;
+                cloud_show_session_stopped(state, status.session_id.as_deref(), None).await;
                 ServerResponse::ok(command.id, status)
             }
             Err(error) => {
@@ -19704,8 +19769,9 @@ fn cloud_show_reattach_may_follow(skipped: Option<&'static str>) -> bool {
     matches!(skipped, Some("not-live" | "another-device-owns-the-show"))
 }
 
-async fn stop_talk_show_chat(state: &AppState, show_id: &str) {
-    if live_chat::stop_live_chat_for_session(state, show_id)
+/// Ends the chat and Sidekick of the talk show `show_id`, and no other's.
+async fn stop_talk_show_chat(state: &AppState, show_id: &str, listen_stop: captions::ListenStop) {
+    if live_chat::stop_live_chat_for_session(state, show_id, listen_stop)
         .await
         .is_none()
     {
@@ -19715,6 +19781,7 @@ async fn stop_talk_show_chat(state: &AppState, show_id: &str) {
             state,
             show_id,
             &delivery,
+            listen_stop,
             std::future::ready(()),
         )
         .await;
@@ -19854,7 +19921,7 @@ async fn release_cloud_show_services(state: &AppState) {
     };
     tracing::info!("Cloud show services released: {reason}.");
     // Session-matched: a successor show's chat is never stopped here.
-    stop_talk_show_chat(state, &show_id).await;
+    stop_talk_show_chat(state, &show_id, captions::ListenStop::DrainWithCapture).await;
     // Forget only the identity that was armed, not one a new Go Live wrote
     // while this ran.
     if load_cloud_show_services(state)
@@ -19876,6 +19943,29 @@ fn load_cloud_show_services(state: &AppState) -> Option<cloud_services::CloudSer
             tracing::warn!("Could not read the cloud show's service identity: {error:#}");
             None
         }
+    }
+}
+
+/// The show a room stop is held to (`showId`), when its caller named one. One
+/// that can't be read is refused, never taken for "whatever show is open".
+fn named_show(params: &serde_json::Value) -> Result<Option<&str>, &'static str> {
+    match params.get("showId") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(show)) => Ok(Some(show)),
+        Some(_) => Err("showId must be a string."),
+    }
+}
+
+/// The recording a room's recording stop is held to (`recordingRun`), read
+/// as [`named_show`] reads the show.
+fn named_recording(
+    params: &serde_json::Value,
+) -> Result<Option<videorc_protocol::cloud_recording_run::CloudRecordingRun>, &'static str> {
+    match params.get("recordingRun") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(run) => serde_json::from_value(run.clone())
+            .map(Some)
+            .map_err(|_| "recordingRun must be a cloud recording's run."),
     }
 }
 
@@ -20447,7 +20537,12 @@ async fn reattach_cloud_show_services(state: &AppState) -> Option<&'static str> 
             && status.room.as_ref().is_some_and(|room| room.live)
     };
     if !still_owned {
-        stop_talk_show_chat(state, &identity.show_id).await;
+        stop_talk_show_chat(
+            state,
+            &identity.show_id,
+            captions::ListenStop::DrainWithCapture,
+        )
+        .await;
     }
     None
 }
@@ -20571,7 +20666,12 @@ fn cloud_hooks(state: &AppState) -> cloud_show::CloudHooks {
                             .show
                             .map(|show| show.id);
                         if let Some(show_id) = show_id {
-                            stop_talk_show_chat(&state, &show_id).await;
+                            stop_talk_show_chat(
+                                &state,
+                                &show_id,
+                                captions::ListenStop::DrainWithCapture,
+                            )
+                            .await;
                         }
                         state
                             .cloud_live_hold
@@ -20905,15 +21005,33 @@ async fn cloud_show_announce_seen(state: &AppState) -> Result<cloud_show::CloudS
     Ok(status)
 }
 
-/// After a stop: end the show the stopped session fed. With no session id
-/// (an older status), the show with a feeding session is the one that stopped.
-async fn cloud_show_session_stopped(state: &AppState, session_id: Option<&str>) {
+/// The session whose cloud show a stop ends. `stopped` is the one the backend
+/// stopped; `named` the one the stop asked for, which answers with no id once
+/// it had already ended. That one counts only while it feeds the show: the
+/// name alone says nothing was stopped, so it settles no failure of another
+/// session's show. With neither (an older status), the feeding session is the
+/// one that stopped. Pure.
+fn session_whose_show_ends(
+    stopped: Option<&str>,
+    named: Option<&str>,
+    feeding: Option<String>,
+) -> Option<String> {
+    match (stopped, named) {
+        (Some(stopped), _) => Some(stopped.to_string()),
+        (None, Some(named)) => feeding.filter(|feeding| feeding == named),
+        (None, None) => feeding,
+    }
+}
+
+/// After a stop: end the show the stopped session fed
+/// ([`session_whose_show_ends`]).
+async fn cloud_show_session_stopped(state: &AppState, stopped: Option<&str>, named: Option<&str>) {
     let feeding = state
         .cloud_show
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .feeding_session();
-    let Some(session_id) = session_id.map(str::to_string).or(feeding) else {
+    let Some(session_id) = session_whose_show_ends(stopped, named, feeding) else {
         return;
     };
     let Some(context) = cloud_context(state) else {
@@ -21681,6 +21799,20 @@ mod tests {
                 "params": { "pid": pid },
             })
             .to_string()
+        }
+
+        #[test]
+        fn a_stop_settles_only_the_show_of_the_session_it_stopped() {
+            let feeding = |id: &str| Some(id.to_string());
+            let ends = session_whose_show_ends;
+            assert_eq!(ends(Some("a"), Some("a"), None), feeding("a"));
+            assert_eq!(ends(Some("a"), None, feeding("b")), feeding("a"));
+            // The named session had already ended: only a show it still feeds.
+            assert_eq!(ends(None, Some("a"), feeding("a")), feeding("a"));
+            assert_eq!(ends(None, Some("a"), feeding("b")), None);
+            assert_eq!(ends(None, Some("a"), None), None, "no failure is settled");
+            assert_eq!(ends(None, None, feeding("b")), feeding("b"));
+            assert_eq!(ends(None, None, None), None);
         }
 
         #[test]
@@ -23034,6 +23166,79 @@ mod tests {
     #[tokio::test]
     async fn screens_delete_active_output_failure_cannot_leave_database_ahead_of_output() {
         assert_active_screen_output_failure_prevents_persist("delete-active").await;
+    }
+
+    #[test]
+    fn a_room_stop_reads_its_show_or_is_refused() {
+        assert_eq!(named_show(&serde_json::Value::Null), Ok(None));
+        assert_eq!(named_show(&json!({})), Ok(None));
+        assert_eq!(named_show(&json!({ "showId": null })), Ok(None));
+        assert_eq!(named_show(&json!({ "showId": "sh_a" })), Ok(Some("sh_a")));
+        assert!(named_show(&json!({ "showId": 7 })).is_err());
+        assert_eq!(named_recording(&json!({ "showId": "sh_a" })), Ok(None));
+        assert_eq!(
+            named_recording(&json!({ "recordingRun": { "backend": 7, "number": 2 } })),
+            Ok(Some(
+                videorc_protocol::cloud_recording_run::CloudRecordingRun {
+                    backend: 7,
+                    number: 2
+                }
+            ))
+        );
+        assert!(named_recording(&json!({ "recordingRun": 2 })).is_err());
+        assert!(named_recording(&json!({ "recordingRun": { "number": 2 } })).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_names_another_session_touches_nothing_of_the_one_running() {
+        let state = test_state();
+        *state.recording.lock().await = Some(recording::test_active_recording_stub("b"));
+        state
+            .live_chat
+            .lock()
+            .await
+            .start_session("b".to_string(), Vec::new());
+        let stop = |params: serde_json::Value| {
+            json!({ "id": "stop", "method": "session.stop", "params": params }).to_string()
+        };
+
+        let response =
+            handle_text_message(&state, &stop(json!({ "expectedSessionId": "a" }))).await;
+        let status = response.payload.expect("b's status");
+        assert_eq!(status["sessionId"], "b");
+        assert_eq!(status["state"], "recording");
+
+        // A name that does not read never becomes a stop for whatever runs.
+        let response = handle_text_message(&state, &stop(json!({ "expectedSessionId": 7 }))).await;
+        assert_eq!(response.error.expect("a refusal").code, "invalid-params");
+
+        assert_eq!(state.live_chat.lock().await.session_id(), Some("b"));
+        assert!(state.recording_stop_timeline.lock().unwrap().is_none());
+        let running = state.recording.lock().await.take().expect("b still runs");
+        assert!(!running.stop_requested);
+    }
+
+    #[tokio::test]
+    async fn a_named_stop_with_nothing_running_still_ends_what_goes_with_the_capture() {
+        let state = test_state();
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        let stop = recording::stop_recording_of(
+            state.clone(),
+            protocol::SessionStopParams::default(),
+            "a",
+            async { ended.store(true, std::sync::atomic::Ordering::Release) },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            stop,
+            recording::SessionStop::Stopped(status) if status.state == RecordingState::Idle
+        ));
+        assert!(ended.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            state.recording_stop_timeline.lock().unwrap().is_none(),
+            "no timeline is left for the next session"
+        );
     }
 
     #[tokio::test]
@@ -32672,11 +32877,11 @@ mod tests {
     async fn externally_ended_show_stops_its_chat_without_stopping_a_replacement() {
         let state = test_state();
         live_chat::start_live_chat(&state, fake_live_chat_start_params("sh_ended", "target")).await;
-        stop_talk_show_chat(&state, "sh_ended").await;
+        stop_talk_show_chat(&state, "sh_ended", captions::ListenStop::DrainWithCapture).await;
         assert!(state.live_chat.lock().await.session_id().is_none());
         live_chat::start_live_chat(&state, fake_live_chat_start_params("replacement", "target"))
             .await;
-        stop_talk_show_chat(&state, "sh_ended").await;
+        stop_talk_show_chat(&state, "sh_ended", captions::ListenStop::DrainWithCapture).await;
         assert_eq!(
             state.live_chat.lock().await.session_id(),
             Some("replacement")
@@ -32807,7 +33012,7 @@ mod tests {
 
         // The room's own End still stops it, and without a room `session.stop`
         // ends the chat that came with its capture, as before.
-        stop_talk_show_chat(&state, SHOW).await;
+        stop_talk_show_chat(&state, SHOW, captions::ListenStop::DrainWithCapture).await;
         assert_eq!(chat_session().await, None);
         *state.cloud_show.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
         live_chat::start_live_chat(&state, fake_live_chat_start_params("local-1", "target")).await;
