@@ -390,8 +390,21 @@ const WINDOWS_D3D11_NV12_POOL_CEILING: usize = crate::windows_d3d11_device::D3D1
 /// through those spikes (0 credit refusals in 29 takes on 0.35.0); Videorc's
 /// own cap of 4 inputs refused 4–80 frames per spike and failed one take in
 /// nine at 2.7% short.
+///
+/// #3113: 200 ms was not enough on an Iris Xe laptop recording 1080p30
+/// Screen + Camera with Quick Sync. Holds averaged 160 ms and reached 651 ms,
+/// and the 6-input queue that 200 ms gives at 30 fps refused 77 frames in the
+/// take's last 36 s. 400 ms gives 12 inputs at 30 fps (about 19 MB more NV12
+/// at 1080p); at 60 fps the NV12 ceiling still bounds it.
 #[cfg(any(target_os = "windows", test))]
-const WINDOWS_D3D11_RECORD_HOLD_BUDGET_MS: u32 = 200;
+const WINDOWS_D3D11_RECORD_HOLD_BUDGET_MS: u32 = 400;
+
+/// The depth #1042 shipped, kept for a device that cannot allocate the
+/// deeper pool (#3113): at 4K30 the 400 ms queue adds six NV12 surfaces,
+/// about 71 MiB, and the pool allocates every surface before the session
+/// starts.
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_D3D11_RECORD_FALLBACK_HOLD_BUDGET_MS: u32 = 200;
 
 /// The Record leg never queues fewer inputs than #1362 shipped.
 #[cfg(any(target_os = "windows", test))]
@@ -425,7 +438,7 @@ struct WindowsD3d11PrimaryEncoderPlan {
 ///
 /// The Record queue is sized in time, not frames: enough inputs to cover
 /// `WINDOWS_D3D11_RECORD_HOLD_BUDGET_MS` at the leg's frame rate (12 at
-/// 60 fps, 6 at 30 fps), bounded by the NV12 ceiling left after an auxiliary
+/// 30 fps; 60 fps reaches the ceiling at 14), bounded by the NV12 ceiling left after an auxiliary
 /// leg's bucket. The NV12 bucket must hold the encoder's inputs plus the
 /// texture being composed and the newest published frame, hence
 /// `nv12_slots = in_flight + 2`.
@@ -434,6 +447,53 @@ fn windows_d3d11_primary_encoder_plan(
     record: bool,
     has_auxiliary: bool,
     fps: u32,
+) -> WindowsD3d11PrimaryEncoderPlan {
+    windows_d3d11_primary_encoder_plan_for_budget(
+        record,
+        has_auxiliary,
+        fps,
+        WINDOWS_D3D11_RECORD_HOLD_BUDGET_MS,
+    )
+}
+
+/// The plans a session start tries in order: the 400 ms Record queue, then,
+/// only when it is deeper, the 200 ms queue #1042 shipped, for a device
+/// whose texture allocation refuses the deeper pool (#3113).
+#[cfg(any(target_os = "windows", test))]
+fn windows_d3d11_primary_encoder_plans(
+    record: bool,
+    has_auxiliary: bool,
+    fps: u32,
+) -> Vec<WindowsD3d11PrimaryEncoderPlan> {
+    let preferred = windows_d3d11_primary_encoder_plan(record, has_auxiliary, fps);
+    let fallback = windows_d3d11_primary_encoder_plan_for_budget(
+        record,
+        has_auxiliary,
+        fps,
+        WINDOWS_D3D11_RECORD_FALLBACK_HOLD_BUDGET_MS,
+    );
+    let mut plans = vec![preferred];
+    if fallback.nv12_slots < preferred.nv12_slots {
+        plans.push(fallback);
+    }
+    plans
+}
+
+/// Whether a start that failed with `code` is retried with the next,
+/// shallower plan: only when creating the pool's textures failed.
+#[cfg(any(target_os = "windows", test))]
+fn windows_d3d11_retry_at_shallower_depth(
+    code: crate::windows_d3d11_device::WindowsD3d11ErrorCode,
+) -> bool {
+    code == crate::windows_d3d11_device::WindowsD3d11ErrorCode::TextureCreationFailed
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_d3d11_primary_encoder_plan_for_budget(
+    record: bool,
+    has_auxiliary: bool,
+    fps: u32,
+    hold_budget_ms: u32,
 ) -> WindowsD3d11PrimaryEncoderPlan {
     if !record {
         return WindowsD3d11PrimaryEncoderPlan {
@@ -449,7 +509,7 @@ fn windows_d3d11_primary_encoder_plan(
     };
     let budget_inputs = usize::try_from(
         u64::from(fps)
-            .saturating_mul(u64::from(WINDOWS_D3D11_RECORD_HOLD_BUDGET_MS))
+            .saturating_mul(u64::from(hold_budget_ms))
             .div_ceil(1000),
     )
     .unwrap_or(usize::MAX);
@@ -1873,6 +1933,38 @@ mod runtime {
     }
 
     impl WindowsD3d11SessionPump {
+        /// The session's texture pool with `primary_nv12_slots` encoder
+        /// surfaces on the primary leg.
+        fn texture_pool(
+            plan: &WindowsD3d11SessionPlan,
+            primary_nv12_slots: usize,
+        ) -> Result<WindowsD3d11TexturePoolConfig, String> {
+            WindowsD3d11TexturePoolConfig::dimension_keyed(
+                WindowsD3d11BgraTextureDescriptor::new(plan.source_width, plan.source_height)
+                    .map_err(|error| error.to_string())?,
+                super::WINDOWS_D3D11_RENDER_POOL_SLOTS,
+                WindowsD3d11BgraTextureDescriptor::new(plan.primary.width, plan.primary.height)
+                    .map_err(|error| error.to_string())?,
+                3,
+                WindowsD3d11Nv12TextureDescriptor::new(plan.primary.width, plan.primary.height)
+                    .map_err(|error| error.to_string())?,
+                primary_nv12_slots,
+                plan.auxiliary
+                    .map(|auxiliary| {
+                        Ok((
+                            WindowsD3d11Nv12TextureDescriptor::new(
+                                auxiliary.width,
+                                auxiliary.height,
+                            )?,
+                            super::WINDOWS_D3D11_AUXILIARY_NV12_SLOTS,
+                        ))
+                    })
+                    .transpose()
+                    .map_err(|error: WindowsD3d11Error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())
+        }
+
         pub(crate) fn start(
             coordinator: &WindowsD3d11MediaCoordinatorSlot,
             mut plan: WindowsD3d11SessionPlan,
@@ -1918,44 +2010,47 @@ mod runtime {
                         .to_string(),
                 );
             }
-            let encoder_plan = super::windows_d3d11_primary_encoder_plan(
+            let encoder_plans = super::windows_d3d11_primary_encoder_plans(
                 plan.primary_role == WindowsD3d11MediaRole::Record,
                 plan.auxiliary.is_some(),
                 plan.primary.fps,
             );
-            let pool = WindowsD3d11TexturePoolConfig::dimension_keyed(
-                WindowsD3d11BgraTextureDescriptor::new(plan.source_width, plan.source_height)
-                    .map_err(|error| error.to_string())?,
-                super::WINDOWS_D3D11_RENDER_POOL_SLOTS,
-                WindowsD3d11BgraTextureDescriptor::new(plan.primary.width, plan.primary.height)
-                    .map_err(|error| error.to_string())?,
-                3,
-                WindowsD3d11Nv12TextureDescriptor::new(plan.primary.width, plan.primary.height)
-                    .map_err(|error| error.to_string())?,
-                encoder_plan.nv12_slots,
-                plan.auxiliary
-                    .map(|auxiliary| {
-                        Ok((
-                            WindowsD3d11Nv12TextureDescriptor::new(
-                                auxiliary.width,
-                                auxiliary.height,
-                            )?,
-                            super::WINDOWS_D3D11_AUXILIARY_NV12_SLOTS,
-                        ))
-                    })
-                    .transpose()
-                    .map_err(|error: WindowsD3d11Error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
-            let mut roles = Vec::with_capacity(plan.roles.len());
-            for role in &plan.roles {
-                roles.push(
-                    acquire_windows_d3d11_media(coordinator, &plan.screen_id, *role, pool)
-                        .map_err(|error| {
-                            format!("could not acquire D3D11 {role:?} authority: {error}")
-                        })?,
-                );
-            }
+            let mut attempt = 0;
+            // #3113: a device that cannot allocate the deeper Record pool
+            // starts at the depth #1042 shipped instead of leaving the path.
+            let (encoder_plan, roles) = loop {
+                let encoder_plan = encoder_plans[attempt];
+                let pool = Self::texture_pool(&plan, encoder_plan.nv12_slots)?;
+                let mut roles = Vec::with_capacity(plan.roles.len());
+                let mut failure = None;
+                for role in &plan.roles {
+                    match acquire_windows_d3d11_media(coordinator, &plan.screen_id, *role, pool) {
+                        Ok(handle) => roles.push(handle),
+                        Err(error) => {
+                            failure = Some((*role, error));
+                            break;
+                        }
+                    }
+                }
+                let Some((role, error)) = failure else {
+                    break (encoder_plan, roles);
+                };
+                drop(roles);
+                if let Some(next) = encoder_plans.get(attempt + 1)
+                    && super::windows_d3d11_retry_at_shallower_depth(error.code)
+                {
+                    tracing::warn!(
+                        "D3D11 {role:?} pool of {} NV12 surfaces could not be created ({error}); retrying with {}",
+                        encoder_plan.nv12_slots,
+                        next.nv12_slots
+                    );
+                    attempt += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "could not acquire D3D11 {role:?} authority: {error}"
+                ));
+            };
             let client = roles
                 .first()
                 .ok_or_else(|| "D3D11 session plan acquired no roles".to_string())?
@@ -6262,17 +6357,18 @@ mod tests {
         assert_eq!(windows_d3d11_primary_encoder_plan(false, true, 60), live);
         assert_eq!(windows_d3d11_primary_encoder_plan(false, false, 30), live);
 
-        // A recording's queue covers a 200 ms Quick Sync stall at its rate.
-        let record_60 = windows_d3d11_primary_encoder_plan(true, false, 60);
-        assert!(!record_60.low_latency);
-        assert_eq!(record_60.in_flight, 12);
-        assert_eq!(record_60.nv12_slots, 14);
+        // A recording's queue covers a 400 ms Quick Sync stall at its rate
+        // (#3113), up to the NV12 ceiling.
         let record_30 = windows_d3d11_primary_encoder_plan(true, false, 30);
-        assert_eq!(record_30.in_flight, 6);
-        assert_eq!(record_30.nv12_slots, 8);
+        assert!(!record_30.low_latency);
+        assert_eq!(record_30.in_flight, 12);
+        assert_eq!(record_30.nv12_slots, 14);
+        let record_60 = windows_d3d11_primary_encoder_plan(true, false, 60);
+        assert_eq!(record_60.in_flight, 14);
+        assert_eq!(record_60.nv12_slots, WINDOWS_D3D11_NV12_POOL_CEILING);
         // Never shallower than the depth #1362 shipped.
-        let record_10 = windows_d3d11_primary_encoder_plan(true, false, 10);
-        assert_eq!(record_10.in_flight, WINDOWS_D3D11_RECORD_MIN_IN_FLIGHT);
+        let record_5 = windows_d3d11_primary_encoder_plan(true, false, 5);
+        assert_eq!(record_5.in_flight, WINDOWS_D3D11_RECORD_MIN_IN_FLIGHT);
 
         // With a Stream leg the Record queue gives up the auxiliary bucket.
         let record_and_stream_60 = windows_d3d11_primary_encoder_plan(true, true, 60);
@@ -6280,7 +6376,8 @@ mod tests {
         assert_eq!(record_and_stream_60.in_flight, 11);
         assert_eq!(record_and_stream_60.nv12_slots, 13);
         let record_and_stream_30 = windows_d3d11_primary_encoder_plan(true, true, 30);
-        assert_eq!(record_and_stream_30.in_flight, 6);
+        assert_eq!(record_and_stream_30.in_flight, 11);
+        assert_eq!(record_and_stream_30.nv12_slots, 13);
 
         // A rate past the ceiling is clamped, never overflowed.
         let record_max = windows_d3d11_primary_encoder_plan(true, false, u32::MAX);
@@ -6292,7 +6389,7 @@ mod tests {
             live,
             record_60,
             record_30,
-            record_10,
+            record_5,
             record_and_stream_60,
             record_and_stream_30,
             record_max,
@@ -6305,6 +6402,75 @@ mod tests {
                 plan.nv12_slots + WINDOWS_D3D11_AUXILIARY_NV12_SLOTS
                     <= WINDOWS_D3D11_NV12_POOL_CEILING
             );
+        }
+    }
+
+    #[test]
+    fn windows_d3d11_record_start_falls_back_to_the_shipped_depth_when_the_deeper_pool_fails() {
+        use crate::windows_d3d11_device::WindowsD3d11ErrorCode;
+
+        // #3113: at 4K30 the 400 ms Record queue holds 14 NV12 surfaces; a
+        // device that cannot create them retries with the 8 that #1042
+        // shipped before the session leaves the D3D11 path.
+        let record_30 = windows_d3d11_primary_encoder_plans(true, false, 30);
+        assert_eq!(
+            record_30
+                .iter()
+                .map(|plan| (plan.in_flight, plan.nv12_slots))
+                .collect::<Vec<_>>(),
+            [(12, 14), (6, 8)]
+        );
+        assert!(record_30.iter().all(|plan| !plan.low_latency));
+        let nv12_4k_bytes = 3840 * 2160 * 3 / 2;
+        let extra_mib =
+            (record_30[0].nv12_slots - record_30[1].nv12_slots) * nv12_4k_bytes / (1024 * 1024);
+        assert_eq!(extra_mib, 71);
+
+        let record_60 = windows_d3d11_primary_encoder_plans(true, false, 60);
+        assert_eq!(
+            record_60
+                .iter()
+                .map(|plan| (plan.in_flight, plan.nv12_slots))
+                .collect::<Vec<_>>(),
+            [(14, 16), (12, 14)]
+        );
+        let record_and_stream_30 = windows_d3d11_primary_encoder_plans(true, true, 30);
+        assert_eq!(
+            record_and_stream_30
+                .iter()
+                .map(|plan| (plan.in_flight, plan.nv12_slots))
+                .collect::<Vec<_>>(),
+            [(11, 13), (6, 8)]
+        );
+
+        // No shallower plan to retry: a live leg, or a rate both budgets
+        // clamp to the same depth.
+        assert_eq!(
+            windows_d3d11_primary_encoder_plans(false, false, 60),
+            [windows_d3d11_primary_encoder_plan(false, false, 60)]
+        );
+        assert_eq!(
+            windows_d3d11_primary_encoder_plans(true, false, 5),
+            [windows_d3d11_primary_encoder_plan(true, false, 5)]
+        );
+        assert_eq!(
+            windows_d3d11_primary_encoder_plans(true, false, 120).len(),
+            1
+        );
+
+        // Only a texture allocation failure retries; anything else is the
+        // same on a shallower pool.
+        assert!(windows_d3d11_retry_at_shallower_depth(
+            WindowsD3d11ErrorCode::TextureCreationFailed
+        ));
+        for code in [
+            WindowsD3d11ErrorCode::AdapterNotFound,
+            WindowsD3d11ErrorCode::DeviceCreationFailed,
+            WindowsD3d11ErrorCode::DeviceLost,
+            WindowsD3d11ErrorCode::AdapterMismatch,
+            WindowsD3d11ErrorCode::GenerationClosing,
+        ] {
+            assert!(!windows_d3d11_retry_at_shallower_depth(code), "{code:?}");
         }
     }
 

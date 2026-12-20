@@ -136,6 +136,9 @@ fn main() -> Result<()> {
     // bearer from the process env before spawning the backend or any helper.
     #[cfg(target_os = "windows")]
     {
+        // #3113: plain HWND swap chains instead of DirectComposition, so DWM
+        // does not blend opaque windows. First, before any thread.
+        platform::windows::prefer_hwnd_swap_chains();
         // P1522: below Windows 11, Electron's error dialog, then quit, before
         // any thread, window or backend.
         if platform::windows::enforce_windows_floor() {
