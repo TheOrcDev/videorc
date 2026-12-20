@@ -14,7 +14,8 @@
   with checksummed first-use downloads; F5 `local_stt` behind `captions.rs`
   (SpeechAnalyzer on macOS 26+ with the 12.0 floor kept; a streaming
   Zipformer and Silero in sherpa-onnx on the same runtime elsewhere); F6
-  one build and smoke per platform. D1-D4 open.
+  one build and smoke per platform. D1-D4 taken as the recommended
+  defaults (the owner closed the page without choosing).
 - 2026-12-20: [Plan 268](268-video-takeovers-and-countdown.md), the
   owner's pick (Q374): play MP4/WebM intro, sponsor or B-roll videos with
   their sound on stream and in recordings, and a "Starting soon" countdown

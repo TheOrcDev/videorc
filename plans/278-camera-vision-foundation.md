@@ -22,8 +22,10 @@
   (275 S1, 276 C2, 277 B2) and on-device speech (274 S6). This plan owns
   them once.
 - **State:** PLANNED 2026-12-20. Research and plan only; no product code.
-  D1-D4 are owner decisions (recommended answers marked); F1 needs none of
-  them. Revised 2026-12-20 after Neon's cross-model review (PR #3275):
+  D1-D4 are TAKEN AS DEFAULTS 2026-12-20: the owner closed the decision
+  page (Q404-Q407) without choosing, so each recommended answer stands
+  (see Owner decisions); any of them can still be changed before its
+  slice starts. Revised 2026-12-20 after Neon's cross-model review (PR #3275):
   the pre-effect tap covers the SRT camera and Y'CbCr pixel buffers; F1 gains a
   screen side that reads one screen frame on demand (macOS zero-copy,
   Windows D3D11, Linux) for plan 274; F3 is split into F3a (the runtime, with Windows static-CRT,
@@ -104,7 +106,7 @@ in the repo is the macOS camera extension (`apps/desktop/camera-extension`).
 2. **The camera's privacy promise is kept by construction.** F1's default
    mode reads `FrameStore::latest()`, which with a background effect on
    holds only processed frames or the cover (plan 258 D2). The one
-   exception, the pre-effect grey tap, exists only if D2 says yes.
+   exception, the pre-effect grey tap, exists because D2 (default yes) allows it.
 3. **No work while nobody listens.** No subscriber: no thread, no copy, no
    detection, no download.
 4. **One of each.** One face detector per camera, one ONNX Runtime
@@ -121,7 +123,7 @@ in the repo is the macOS camera extension (`apps/desktop/camera-extension`).
 
 ### F1's camera side: the camera frame reader (`camera_frames.rs`)
 
-- `CameraFrameReader::published(max_hz)` and, if D2 allows,
+- `CameraFrameReader::published(max_hz)` and (D2, default yes)
   `CameraFrameReader::pre_effect_grey(max_hz, max_side)`.
 - `next()` returns the newest frame not yet seen (by capture time), or
   waits; it never queues: latest wins.
@@ -367,7 +369,13 @@ estimated }`, times on the session timeline. A subscriber can ask for
 
 ## Owner decisions
 
-| #   | Question                                                   | Choices                                                                                 | Recommended                                                                        |
+Taken as defaults on 2026-12-20: the owner closed the decision page
+(Q404-Q407) without answering, so the recommended answer for each is what
+the slices build. **The owner did not choose these.** Each can be changed
+before the slice that uses it starts (D1 and D3 by F3a, D2 by F1's camera
+side, D4 by F5).
+
+| #   | Question                                                   | Choices                                                                                 | Default taken (recommended; owner did not choose)                                  |
 | --- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | D1  | How models reach the computer                              | Tiny ones in the app, large ones downloaded on first use / All downloaded / All bundled | **Tiny in the app, large on first use** (checksummed, from our release storage)    |
 | D2  | May analysis read the camera before the background effect? | Yes, a small grey copy that never leaves the worker / Never                             | **Yes, grey and small, derived data only** (Paper deck needs it; nothing is shown) |
@@ -398,7 +406,7 @@ Battle order:
 **Goal:** any backend feature can read the camera's newest frame at its
 own rate, in either pixel form, and knows whether it was processed or the
 cover.
-**Depends on:** none (the pre-effect tap waits for D2; the rest does not).
+**Depends on:** none (D2 taken as default yes, so the pre-effect tap is in).
 **Touches:** `crates/videorc-backend/src/camera_frames.rs` (new), the
 three publish points in `preview_camera.rs` (`copy_sample_buffer`,
 `publish_bgra_frame_at`, `publish_srt_frame`: only the pre-effect slot
