@@ -73,9 +73,34 @@ impl DestinationsPanel {
         self.connect_platform(&platform, cx);
     }
 
+    /// The permissions row's Reconnect (`permissionReconnectOptions`): asks
+    /// for every optional permission, the only place Kick's moderation
+    /// permission is asked for. Connect's scopes never include it, so the
+    /// row's warning could never clear (bug hunt 12-19 #7).
+    pub(super) fn begin_permission_reconnect(
+        &mut self,
+        platform: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if accounts::needs_consent(&platform) {
+            self.open_youtube_consent(window, cx);
+            return;
+        }
+        self.sign_in(
+            &platform,
+            sign_in_scopes(&platform, SignInAsk::Permissions),
+            cx,
+        );
+    }
+
     /// `connect_provider` with Destinations' own browser-wait card
     /// (`shows_browser_step: true`).
     pub(super) fn connect_platform(&mut self, platform: &str, cx: &mut Context<Self>) {
+        self.sign_in(platform, sign_in_scopes(platform, SignInAsk::Connect), cx);
+    }
+
+    fn sign_in(&mut self, platform: &str, scopes: Vec<&'static str>, cx: &mut Context<Self>) {
         let from = setup::account_version(self.studio.platforms_now().account(platform));
         self.memory.sign_in.insert(
             platform.to_string(),
@@ -88,7 +113,6 @@ impl DestinationsPanel {
         self.rebuild_from_studio();
         cx.notify();
 
-        let scopes = accounts::connect_scopes(platform);
         let platform_owned = platform.to_string();
         let entity = cx.entity();
         app_accounts::connect_provider(cx, platform, scopes, true, move |page, cx| {
@@ -346,4 +370,39 @@ fn link_button(id: &'static str, label: &'static str, url: impl Into<String>) ->
         .label(label)
         .variant(ButtonVariant::Ghost)
         .on_click(move |_, _, cx| cx.open_url(&url))
+}
+
+/// Why a Destinations sign-in opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignInAsk {
+    /// Connect (`platformConnectOptions`).
+    Connect,
+    /// The missing-permissions row's Reconnect (`permissionReconnectOptions`).
+    Permissions,
+}
+
+fn sign_in_scopes(platform: &str, ask: SignInAsk) -> Vec<&'static str> {
+    match ask {
+        SignInAsk::Connect => accounts::connect_scopes(platform),
+        SignInAsk::Permissions => {
+            videorc_app_core::livestream::accounts::permission_reconnect_scopes(platform)
+        }
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    #[test]
+    fn kick_permissions_reconnect_asks_for_the_moderation_scope_connect_never_does() {
+        let scope = videorc_app_core::livestream::accounts::KICK_MODERATION_SCOPE;
+        assert!(!sign_in_scopes("kick", SignInAsk::Connect).contains(&scope));
+        assert!(sign_in_scopes("kick", SignInAsk::Permissions).contains(&scope));
+        // Twitch's Connect already asks for everything the row needs.
+        assert_eq!(
+            sign_in_scopes("twitch", SignInAsk::Connect),
+            sign_in_scopes("twitch", SignInAsk::Permissions)
+        );
+    }
 }

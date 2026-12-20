@@ -194,7 +194,8 @@ pub struct DestinationsPanel {
     /// One of the three questions' answers runs: its button is off at once,
     /// before the request is spawned, so a double-click sends one.
     question_busy: bool,
-    category_picker: Option<category::CategoryPicker>,
+    /// One category picker per platform (Twitch, Kick).
+    category_pickers: std::collections::BTreeMap<String, category::CategoryPicker>,
     thumbnail_field: thumbnail::Field,
     thumbnail_probe: Option<thumbnail::ThumbnailProbe>,
     schedule: Option<schedule::ScheduleEditor>,
@@ -418,7 +419,7 @@ impl DestinationsPanel {
             youtube_consent_accepted: false,
             disconnect_confirm: DialogHandle::new(false),
             disconnect_platform: None,
-            category_picker: None,
+            category_pickers: std::collections::BTreeMap::new(),
             thumbnail_field: thumbnail::Field::default(),
             thumbnail_probe: None,
             schedule: None,
@@ -458,6 +459,14 @@ impl DestinationsPanel {
         }
         self.active = active;
         if active {
+            // `PageMemory::page_opened` (Electron's cards mounting): the URL
+            // boxes start from what is saved, and a saved bad server URL
+            // says so at once (D-19). The boxes are made again on the next
+            // draw from that.
+            let capture = self.studio.snapshot().settings.capture_doc;
+            self.memory.page_opened(&capture);
+            self.manual_url_drafts.clear();
+            self.manual_looks.clear();
             self.rebuild(cx);
         }
     }
@@ -1141,11 +1150,24 @@ impl DestinationsPanel {
                 manual.key_placeholder.clone(),
             );
             if self.manual_looks.get(&dest.id) != Some(&look) {
+                // URL mode switched: the box holds the other mode's text (a
+                // typed full URL carries the key, and blurring it in Server
+                // URL mode would save it as the server). It starts again from
+                // what that mode shows (bug hunt 12-19 #9).
+                let mode_switched =
+                    url_mode_switched(self.manual_looks.get(&dest.id).map(|l| l.1), look.1);
+                if mode_switched {
+                    self.memory.url_drafts.remove(&dest.id);
+                }
                 if let Some(input) = self.manual_url_drafts.get(&dest.id) {
                     let (placeholder, masked) = (look.0.clone(), look.1);
+                    let value = manual.server_value.clone();
                     input.update(cx, |state, cx| {
                         state.set_placeholder(placeholder, window, cx);
                         state.set_masked(masked, window, cx);
+                        if mode_switched {
+                            state.set_value(value, window, cx);
+                        }
                     });
                 }
                 if let Some(input) = self.manual_key_drafts.get(&dest.id) {
@@ -1634,7 +1656,7 @@ impl DestinationsPanel {
                                                     let entity = entity.clone();
                                                     move |_, window, cx| {
                                                         entity.update(cx, |this, cx| {
-                                                            this.begin_connect(
+                                                            this.begin_permission_reconnect(
                                                                 platform.clone(),
                                                                 window,
                                                                 cx,
@@ -2230,6 +2252,12 @@ fn destination_card_id(dest_id: &str) -> SharedString {
     SharedString::from(format!("dest-card-{dest_id}"))
 }
 
+/// A manual destination's URL mode changed since the box was last shaped
+/// (`None`: the box is new, so it already holds the right text).
+fn url_mode_switched(previous_full_url: Option<bool>, full_url: bool) -> bool {
+    previous_full_url.is_some_and(|was| was != full_url)
+}
+
 #[cfg(test)]
 mod cloud_focus_tests {
     use super::{CHAT_COMMANDS_REVEAL, cloud_reveal_offset, destination_card_id, take_reveal};
@@ -2322,6 +2350,18 @@ mod cloud_focus_tests {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn the_url_box_starts_again_only_when_the_url_mode_switches() {
+        assert!(
+            !url_mode_switched(None, true),
+            "a new box already holds its text"
+        );
+        assert!(!url_mode_switched(Some(false), false));
+        assert!(!url_mode_switched(Some(true), true));
+        assert!(url_mode_switched(Some(false), true));
+        assert!(url_mode_switched(Some(true), false));
+    }
 
     struct FailureBanner;
 
