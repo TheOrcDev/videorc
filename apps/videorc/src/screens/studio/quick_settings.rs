@@ -44,7 +44,7 @@ use videorc_kit::navigable_row::NavigableRow;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::popover::Popover;
 use videorc_kit::select::Select;
-use videorc_kit::shortcut_keys::{ShortcutKeys, label as shortcut_label, parse_accelerator};
+use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, size, text};
 
@@ -116,35 +116,46 @@ fn section_view(
 }
 
 /// The Chat row's value and its hint (plan 213 B1, `ChatDoorRow`): "3 new"
-/// while a livestream with chat is on air, with "Open Stream Manager" on
-/// hover; else where chat is, "In Stream Manager", with its key as a chip
-/// after the words (`chat_row`, the UI audit's U14: never the window's name
-/// and key glued as one value) and the whole sentence, key and all, on
-/// hover. The bool says whether the row shows the key chip. The accelerator
-/// is `door.accelerator`, as Electron prints it: the menu's binding sits
-/// behind the shell's modal gate, which the keymap only reports to a
-/// focused view.
-fn chat_door_value(
-    new_label: Option<&str>,
-    accelerator: &str,
-    mac: bool,
-) -> (String, String, bool) {
-    let open = section_copy::OPEN_STREAM_MANAGER;
-    if let Some(new_label) = new_label {
-        return (new_label.to_string(), open.to_string(), false);
+/// while a livestream with chat is on air; else where chat is, "In Stream
+/// Manager", with its key as a chip after the words (`chat_row`, the UI
+/// audit's U14: never the window's name and key glued as one value). The
+/// hint, on hover, says what a press does, "Open Stream Manager". It never
+/// repeats the chip's key: GPUI opens a tooltip at the pointer, so in the
+/// inspector's right-hand column it opened over the chip that already said
+/// it (the keycap sweep after the Scene section's Hide screen, 2026-12-20).
+/// The bool says whether the row shows the key chip.
+fn chat_door_value(new_label: Option<&str>) -> (String, String, bool) {
+    let open = section_copy::OPEN_STREAM_MANAGER.to_string();
+    match new_label {
+        Some(new_label) => (new_label.to_string(), open, false),
+        None => (section_copy::IN_STREAM_MANAGER.to_string(), open, true),
     }
-    let strokes = parse_accelerator(accelerator, mac);
-    let key = shortcut_label(
-        strokes
-            .iter()
-            .map(|stroke| (stroke.modifiers, stroke.key.as_str())),
-        mac,
-    );
-    (
-        section_copy::IN_STREAM_MANAGER.to_string(),
-        format!("{open} · {key}"),
-        true,
-    )
+}
+
+/// The Chat row (`ChatDoorRow`): a text value with the key as the row's own
+/// chip, so the row's rule holds: "Chat" and the chip keep their width and
+/// the words give way with an ellipsis (W200: as a composed control it kept
+/// its width and "Chat" read ".." beside Windows' longer "Ctrl+Shift+J" in
+/// the 320 px inspector). The accelerator is `door.accelerator`, as
+/// Electron prints it: the menu's binding sits behind the shell's modal
+/// gate, which the keymap only reports to a focused view.
+fn chat_door_row(
+    new_label: Option<&str>,
+    accelerator: &'static str,
+    ink: gpui::Hsla,
+) -> NavigableRow {
+    let (value, hint, keys) = chat_door_value(new_label);
+    NavigableRow::new("quick-settings-chat", section_copy::CHAT, value)
+        .when(keys, |row| {
+            row.keys(
+                div()
+                    .flex_none()
+                    .debug_selector(|| "quick-settings-chat-keys".into())
+                    .child(ShortcutKeys::accelerator(accelerator).id("quick-settings-chat-keys")),
+            )
+        })
+        .hint([hint])
+        .icon(icon(IconName::ChatCircle, 16., ink))
 }
 
 /// The polls between two checks that the popover is still drawn (about 2 s).
@@ -795,26 +806,14 @@ impl QuickSettingsSection {
     }
 
     fn chat_row(&self, t: &Theme, cx: &mut Context<Self>) -> NavigableRow {
-        let accelerator = self.view.chat.accelerator;
-        let (value, hint, keys) = chat_door_value(
+        chat_door_row(
             self.view.chat.new_label.as_deref(),
-            accelerator,
-            cfg!(target_os = "macos"),
-        );
-        // A text value with the key as the row's own chip, so the row's rule
-        // holds: "Chat" and the chip keep their width and the words give way
-        // with an ellipsis (W200: as a composed control it kept its width and
-        // "Chat" read ".." beside Windows' longer "Ctrl+Shift+J" in the 320 px
-        // inspector). The hint has every word.
-        NavigableRow::new("quick-settings-chat", section_copy::CHAT, value)
-            .when(keys, |row| {
-                row.keys(ShortcutKeys::accelerator(accelerator).id("quick-settings-chat-keys"))
-            })
-            .hint([hint])
-            .icon(icon(IconName::ChatCircle, 16., hsla(t.muted_foreground)))
-            .on_navigate(cx.listener(|section, _, _, cx| {
-                section.open_stream_manager(cx);
-            }))
+            self.view.chat.accelerator,
+            hsla(t.muted_foreground),
+        )
+        .on_navigate(cx.listener(|section, _, _, cx| {
+            section.open_stream_manager(cx);
+        }))
     }
 }
 
@@ -845,29 +844,27 @@ impl Render for QuickSettingsSection {
 
 #[cfg(test)]
 mod tests {
-    use super::chat_door_value;
+    use super::{chat_door_row, chat_door_value};
+    use gpui::{
+        Context, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, div,
+        point, prelude::*, px,
+    };
+    use videorc_app_core::smoke::{
+        gpui_tree::parse_gpui_tree,
+        ui_tree::{UiNode, UiSelector},
+    };
 
     /// W200: the door reads as one text value, so the row keeps "Chat" and
-    /// cuts the value with an ellipsis; the hint keeps every word.
-    /// U14: the value says where chat is, and the key is its own chip
-    /// (never "Stream Manager · ⇧⌘J" glued as one value); the hint keeps
-    /// every word.
+    /// cuts the value with an ellipsis. U14: the value says where chat is,
+    /// and the key is its own chip (never "Stream Manager · ⇧⌘J" glued as one
+    /// value). The hint says what a press does, without the chip's key.
     #[test]
     fn the_chat_door_says_where_chat_is_with_its_key_apart() {
-        let accelerator = "CommandOrControl+Shift+J";
         assert_eq!(
-            chat_door_value(None, accelerator, false),
+            chat_door_value(None),
             (
                 "In Stream Manager".to_string(),
-                "Open Stream Manager · Ctrl+Shift+J".to_string(),
-                true
-            )
-        );
-        assert_eq!(
-            chat_door_value(None, accelerator, true),
-            (
-                "In Stream Manager".to_string(),
-                "Open Stream Manager · ⇧⌘J".to_string(),
+                "Open Stream Manager".to_string(),
                 true
             )
         );
@@ -876,12 +873,99 @@ mod tests {
     #[test]
     fn new_messages_on_air_read_their_count() {
         assert_eq!(
-            chat_door_value(Some("3 new"), "CommandOrControl+Shift+J", false),
+            chat_door_value(Some("3 new")),
             (
                 "3 new".to_string(),
                 "Open Stream Manager".to_string(),
                 false
             )
         );
+    }
+
+    /// The row in the inspector's 320 px column at the window's right edge.
+    struct Inspector;
+
+    impl Render for Inspector {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().justify_end().child(
+                div().w(px(320.)).p(px(8.)).child(
+                    chat_door_row(
+                        None,
+                        "CommandOrControl+Shift+J",
+                        gpui::hsla(0., 0., 0.5, 1.),
+                    )
+                    .on_navigate(|_, _, _| {}),
+                ),
+            )
+        }
+    }
+
+    fn tree(window: &mut VisualTestContext) -> UiNode {
+        window.run_until_parked();
+        window.update(|window, _| parse_gpui_tree(&window.debug_a11y_tree_json().unwrap()).unwrap())
+    }
+
+    fn bounds(node: &UiNode) -> (f64, f64, f64, f64) {
+        let b = node.bounds.as_ref().expect("laid out");
+        (b.x, b.y, b.x + b.width, b.y + b.height)
+    }
+
+    /// Keycap sweep (2026-12-20): GPUI opens the row's hint at the pointer,
+    /// in this column to its left, over the ⇧⌘J chip. The hint said the key
+    /// again ("Open Stream Manager · ⇧⌘J"); now the key shows on the chip
+    /// alone, and hovering the chip or the words opens only what a press
+    /// does.
+    #[gpui::test]
+    fn the_chat_rows_hint_never_repeats_its_chips_key(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| Inspector);
+        window.update(|window, _| window.activate_a11y_in_process());
+        let root = tree(window);
+        let chip = window
+            .debug_bounds("quick-settings-chat-keys")
+            .map(|b| {
+                (
+                    f64::from(f32::from(b.left())),
+                    f64::from(f32::from(b.top())),
+                    f64::from(f32::from(b.right())),
+                    f64::from(f32::from(b.bottom())),
+                )
+            })
+            .expect("the key chip");
+        let row = UiSelector {
+            role: Some("button".to_string()),
+            label: Some("Chat, In Stream Manager".to_string()),
+            ..UiSelector::default()
+        }
+        .find(&root)
+        .map(bounds)
+        .expect("the Chat row");
+        assert!(
+            chip.0 > row.0 + (row.2 - row.0) / 2. && chip.2 <= row.2,
+            "the chip {chip:?} closes the row {row:?}"
+        );
+        for at in [
+            ((chip.0 + chip.2) / 2., (chip.1 + chip.3) / 2.),
+            (row.0 + (row.2 - row.0) / 3., (row.1 + row.3) / 2.),
+        ] {
+            window.simulate_mouse_move(
+                point(px(at.0 as f32), px(at.1 as f32)),
+                None,
+                Modifiers::none(),
+            );
+            window
+                .executor()
+                .advance_clock(std::time::Duration::from_secs(2));
+            let root = tree(window);
+            let tips: Vec<String> = UiSelector {
+                role: Some("tooltip".to_string()),
+                ..UiSelector::default()
+            }
+            .find_all(&root)
+            .into_iter()
+            .map(|tip| tip.label.clone())
+            .collect();
+            assert_eq!(tips, ["Open Stream Manager"], "hovering {at:?}");
+        }
     }
 }
