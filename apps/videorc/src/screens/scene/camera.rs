@@ -854,7 +854,7 @@ impl ScenePage {
             inspector_copy::CAMERA_RESET_TITLE,
         )
         .size(DialogSize::Sm)
-        .close_button(false)
+        .alert()
         .description(inspector_copy::CAMERA_RESET_DESCRIPTION)
         .footer(
             Button::new("scene-camera-reset-cancel")

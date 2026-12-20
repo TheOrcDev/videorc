@@ -221,7 +221,7 @@ impl SceneDialogs {
         let page = cx.entity().downgrade();
         Dialog::new("scene-delete-dialog", &self.delete, copy::DELETE_TITLE)
             .size(DialogSize::Sm)
-            .close_button(false)
+            .alert()
             .description(copy::delete_description(
                 &deleting.name,
                 deleting.next.as_deref(),

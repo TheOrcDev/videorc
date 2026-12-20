@@ -684,8 +684,10 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
             let items = state.ensure_items(menu.len(), cx);
             let keyboard_open = std::mem::take(&mut state.keyboard_open);
             if keyboard_open {
-                // `first` only lands on a row that `can_highlight`.
+                // `first` only lands on a row that `can_highlight`; it
+                // shows, though the menu was left scrolled.
                 state.highlighted = menu.first();
+                state.reveal = true;
             }
             (
                 state.focus.clone(),

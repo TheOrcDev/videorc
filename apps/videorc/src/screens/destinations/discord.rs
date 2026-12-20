@@ -729,7 +729,7 @@ impl DestinationsPanel {
         let entity = cx.entity();
         Dialog::new("discord-remove-dialog", &self.discord_remove_confirm, title)
             .description(page_copy::REMOVE_WEBHOOK_DESCRIPTION)
-            .close_button(false)
+            .alert()
             .on_open_change({
                 let entity = entity.clone();
                 move |open, _, window, cx| {

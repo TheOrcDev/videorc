@@ -335,7 +335,7 @@ mod open_change_guard {
         ),
         (
             "screens/scene/dialogs/picker.rs",
-            "a search: Enter closes the picker, as Escape",
+            "a search: Enter in it does nothing; Escape closes the picker",
         ),
     ];
 

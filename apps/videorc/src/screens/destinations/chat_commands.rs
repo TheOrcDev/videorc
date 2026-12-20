@@ -423,7 +423,7 @@ impl DestinationsPanel {
             chat_commands::delete_title(name),
         )
         .description(chat_commands::delete_description(name))
-        .close_button(false)
+        .alert()
         .on_open_change({
             let entity = entity.clone();
             move |open, _, window, cx| {

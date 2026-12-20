@@ -2625,7 +2625,7 @@ fn leave_dialog(review: &ReviewState, cx: &mut Context<SidekickScreen>) -> AnyEl
     };
     Dialog::new("clean-cut-leave", &review.leave, LEAVE_TITLE)
         .description(format!("Your {what} to this cut will be lost."))
-        .close_button(false)
+        .alert()
         .footer(
             Button::new("clean-cut-leave-keep")
                 .variant(ButtonVariant::Ghost)

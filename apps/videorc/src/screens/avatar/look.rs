@@ -1597,7 +1597,7 @@ pub(super) fn look_dialogs(screen: &AvatarScreen, cx: &mut Context<AvatarScreen>
                 format!("Remove {}?", pack.name),
             )
             .description(body)
-            .close_button(false)
+            .alert()
             .footer(
                 Button::new("avatar-pack-remove-keep")
                     .variant(ButtonVariant::Ghost)
@@ -1629,7 +1629,7 @@ pub(super) fn look_dialogs(screen: &AvatarScreen, cx: &mut Context<AvatarScreen>
         .description(format!(
             "Its pictures are removed from your Videorc account. {name} keeps the current look."
         ))
-        .close_button(false)
+        .alert()
         .footer(
             Button::new("avatar-look-delete-keep")
                 .variant(ButtonVariant::Ghost)

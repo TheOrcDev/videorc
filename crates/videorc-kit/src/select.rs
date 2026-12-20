@@ -371,6 +371,8 @@ impl RenderOnce for Select {
                     let _ = listen.update(cx, |s, cx| {
                         s.query = s.search.read(cx).value();
                         s.highlighted = 0;
+                        // The first match shows, though the list was scrolled.
+                        s.reveal = true;
                         cx.notify();
                     });
                 }
@@ -491,15 +493,30 @@ impl RenderOnce for Select {
                 if disabled {
                     return;
                 }
-                let trigger_focus = state.read(cx).trigger_focus.clone();
+                let (trigger_focus, content_focus) = {
+                    let s = state.read(cx);
+                    (s.trigger_focus.clone(), s.content_focus.clone())
+                };
                 state.update(cx, |s, cx| s.set_open(false, index, cx));
-                // After gpui-base's Confirm, which focuses the list after
-                // `on_confirm` returns: focus went back into the closing
-                // list, and Tab, the arrows and Escape went nowhere.
-                window.defer(cx, move |window, cx| trigger_focus.focus(window, cx));
+                // Focus is on the trigger while the owner hears the pick, so
+                // a dialog it opens returns focus there as it closes.
+                trigger_focus.focus(window, cx);
                 if let Some(on_change) = on_change.as_ref() {
                     on_change(value, window, cx);
                 }
+                // gpui-base's Confirm focuses the list once `on_confirm`
+                // returns: focus went back into the closing list, and Tab,
+                // the arrows and Escape went nowhere. Undo only that, to
+                // wherever the pick left focus (the trigger, or what the
+                // owner focused: a dialog, a field).
+                let after_pick = window.focused(cx);
+                window.defer(cx, move |window, cx| {
+                    if content_focus.is_focused(window)
+                        && let Some(after_pick) = after_pick
+                    {
+                        after_pick.focus(window, cx);
+                    }
+                });
             })
         };
         let fade = |color: Color| {
@@ -1189,6 +1206,12 @@ mod tests {
         label: &'static str,
         trigger: gpui::FocusHandle,
         picked: Option<gpui::SharedString>,
+        /// The owner moves focus to its own field as it hears the pick (a
+        /// dialog it opens does the same).
+        steal: bool,
+        field: gpui::FocusHandle,
+        /// Whether the trigger held focus while the owner heard the pick.
+        trigger_focused_at_change: Option<bool>,
     }
 
     impl Render for Picker {
@@ -1197,9 +1220,13 @@ mod tests {
             let mut select = Select::new("picker")
                 .searchable(self.searchable)
                 .track_focus(&self.trigger)
-                .on_change(move |value, _, cx| {
+                .on_change(move |value, window, cx| {
                     let _ = page.update(cx, |page, cx| {
                         page.picked = Some(value);
+                        page.trigger_focused_at_change = Some(page.trigger.is_focused(window));
+                        if page.steal {
+                            page.field.focus(window, cx);
+                        }
                         cx.notify();
                     });
                 });
@@ -1217,6 +1244,7 @@ mod tests {
                 .size_full()
                 .p(px(8.0))
                 .child(div().w(px(200.0)).child(select))
+                .child(div().track_focus(&self.field).size(px(10.0)))
         }
     }
 
@@ -1236,6 +1264,9 @@ mod tests {
             label,
             trigger: cx.focus_handle(),
             picked: None,
+            steal: false,
+            field: cx.focus_handle(),
+            trigger_focused_at_change: None,
         });
         window.simulate_resize(size(px(window_size.0), px(window_size.1)));
         window.run_until_parked();
@@ -1279,6 +1310,59 @@ mod tests {
             window.update(|window, _| trigger.is_focused(window)),
             "focus came back to the trigger"
         );
+        close(window);
+    }
+
+    fn focus_state(
+        page: &gpui::Entity<Picker>,
+        window: &mut gpui::VisualTestContext,
+    ) -> (Option<bool>, bool) {
+        let (field, at_change) = page.read_with(window, |page, _| {
+            (page.field.clone(), page.trigger_focused_at_change)
+        });
+        (
+            at_change,
+            window.update(|window, _| field.is_focused(window)),
+        )
+    }
+
+    /// Review of #3250: a keyboard pick heard by an owner that moves focus
+    /// (opens a dialog, focuses a field): the trigger held focus while it
+    /// heard it (a dialog returns focus there), and the move stood.
+    #[gpui::test]
+    fn a_keyboard_pick_keeps_the_owners_focus_move(cx: &mut TestAppContext) {
+        let _serial = one_at_a_time();
+        let (page, window) = picker(cx, 5, false, "Layout", (600.0, 600.0));
+        page.update(window, |page, _| page.steal = true);
+        let trigger = page.read_with(window, |page, _| page.trigger.clone());
+        window.update(|window, cx| trigger.focus(window, cx));
+        window.run_until_parked();
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        window.simulate_keystrokes("down enter");
+        window.run_until_parked();
+        assert_eq!(picked(&page, window).as_deref(), Some("v1"));
+        assert_eq!(
+            focus_state(&page, window),
+            (Some(true), true),
+            "(trigger focused as the owner heard it, the owner's field focused after)"
+        );
+        close(window);
+    }
+
+    /// Review of #3250: a pointer pick whose owner moves focus lost it to
+    /// the trigger a moment later.
+    #[gpui::test]
+    fn a_pointer_pick_keeps_the_owners_focus_move(cx: &mut TestAppContext) {
+        let _serial = one_at_a_time();
+        let (page, window) = picker(cx, 5, false, "Layout", (600.0, 600.0));
+        page.update(window, |page, _| page.steal = true);
+        open_by_click(window);
+        let row = window.debug_bounds("row-2").expect("the third option");
+        window.simulate_click(row.center(), gpui::Modifiers::none());
+        window.run_until_parked();
+        assert_eq!(picked(&page, window).as_deref(), Some("v2"));
+        assert_eq!(focus_state(&page, window), (Some(true), true));
         close(window);
     }
 
