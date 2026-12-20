@@ -260,7 +260,10 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     fn edit_cloud(&self, edit: impl FnOnce(&mut CloudState) -> bool) {
-        self.cloud_tx.send_if_modified(edit);
+        if self.cloud_tx.send_if_modified(edit) {
+            // Plan 267 P1: the remotes' `room` block follows the status.
+            self.note_remote_room();
+        }
     }
 
     /// `cloudUploadPlan(captureConfig)`: the section's upload line.

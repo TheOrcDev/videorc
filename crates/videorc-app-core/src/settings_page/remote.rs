@@ -69,6 +69,10 @@ pub struct RemoteLanDevice {
     #[serde(default)]
     pub last_seen_at: Option<String>,
     pub connected: bool,
+    /// Plan 267 P3: what the phone may do. An older backend sends none:
+    /// full control, as before.
+    #[serde(default)]
+    pub role: crate::settings_page::phone_role::PhoneRole,
 }
 
 /// `RemoteLanStatus`: the phone remote.
@@ -310,6 +314,7 @@ mod tests {
             created_at: NOW.into(),
             last_seen_at: seen.map(str::to_string),
             connected,
+            role: crate::settings_page::phone_role::PhoneRole::Full,
         }
     }
 

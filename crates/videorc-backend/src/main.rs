@@ -6556,6 +6556,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "remote.lan.pairing.cancel"
         | "remote.lan.devices.revoke"
         | "remote.lan.devices.rename"
+        | "remote.lan.devices.role"
         | "remote.intent.ack"
         | "agent.intent.ack"
         | "remote.intent"
@@ -10399,8 +10400,26 @@ async fn websocket_session_with_handler_role_and_redaction(
                 };
                 // Connection-local control messages never reach the shared
                 // dispatcher (the exclusion set is per socket).
+                // Plan 267 P3: a producer's phone never relays a key its
+                // role may not send (read live, so a role change applies at
+                // once). Answered here, before admission and the relay.
+                let producer_refusal = lan_session.as_ref().and_then(|session| {
+                    crate::remote_lan_server::producer_denial(
+                        &state,
+                        &session.device_id,
+                        text.as_str(),
+                    )
+                    .map(|id| {
+                        ServerResponse::error(
+                            id,
+                            "forbidden-intent",
+                            crate::remote_lan::PRODUCER_REFUSED,
+                        )
+                    })
+                });
                 if role == BackendRole::Remote
-                    && let Some(response) = deny_remote_connection_control(text.as_str())
+                    && let Some(response) =
+                        producer_refusal.or_else(|| deny_remote_connection_control(text.as_str()))
                 {
                     if !send_tracked_reliable_websocket_item(
                         &outgoing_tx,
@@ -14009,6 +14028,21 @@ async fn handle_text_message_with_role(
                         }
                     }
                 }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "remote.lan.devices.role" => {
+            match serde_json::from_value::<crate::remote_lan_server::DeviceRoleParams>(
+                command.params,
+            ) {
+                Ok(params) => match crate::remote_lan_server::set_device_role(state, params) {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err(error) => {
+                        ServerResponse::error(command.id, "remote-lan", error.to_string())
+                    }
+                },
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }
