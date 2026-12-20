@@ -330,6 +330,31 @@ pub fn start_scene_captures_at_launch(
 }
 
 impl Preview {
+    #[cfg(test)]
+    pub(crate) fn stub_for_test(cx: &mut App) -> Entity<Self> {
+        cx.new(|_| Self {
+            phase: Phase::Starting,
+            mode: WindowMode::Docked,
+            docked_shown: true,
+            logger: Logger::silent(),
+            native: None,
+            #[cfg(target_os = "linux")]
+            cpu: None,
+            #[cfg(target_os = "macos")]
+            floating: None,
+            #[cfg(target_os = "macos")]
+            opening: false,
+            frame: None,
+            output: (1920, 1080),
+            closed: false,
+            closed_from: WindowMode::Docked,
+            #[cfg(target_os = "linux")]
+            scrolled_away: false,
+            studio: None,
+            smoke_slots: [None, None],
+        })
+    }
+
     /// Starts the element in `window` (the main window, where the docked slot
     /// lives). A missing Metal device or a refused native view leaves the
     /// slot saying the preview failed, with the reason in the log, never a

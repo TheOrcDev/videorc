@@ -501,7 +501,8 @@ impl ScenePage {
         let mut section = PanelSection::new("scene-banners")
             .title(copy::BANNERS_TITLE)
             .icon(icon(IconName::ImageSquare, 16., hsla(t.muted_foreground)))
-            .description_text(copy::BANNERS_DESCRIPTION);
+            .description_text(copy::BANNERS_DESCRIPTION)
+            .last(true);
         if view.offline && view.offline_alert {
             section = section.child(
                 Alert::new("scene-banners-offline")

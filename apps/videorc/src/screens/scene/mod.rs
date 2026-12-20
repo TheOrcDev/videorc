@@ -9,9 +9,10 @@
 //! Every rule is the core's; [`model::SceneModel`] and
 //! [`editor::EditorModel`] map one snapshot (and what the page keeps) to
 //! what the page draws, and the clicks call the Studio on the core's
-//! runtime. The page scrolls as one: the scene list at full width, then the
-//! lead column (Layout, Canvas, Hide screen) with the inspector beside it
-//! from 940 px of page width (`@min-[940px]/page`), under it below that.
+//! runtime. From 940 px of page width (`@min-[940px]/page`), the lead column
+//! (Scenes, Layout, Canvas, Hide screen) and the inspector beside it scroll
+//! independently so adjusting fine details keeps the canvas in view; below
+//! 940 px the sections stack under one page scroll.
 
 mod banners;
 mod camera;
@@ -34,7 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, KeyBinding, ScrollHandle, Task, Window, actions,
-    div, prelude::*,
+    div, point, prelude::*, px,
 };
 use videorc_app_core::client::methods::CompositorStatusGet;
 use videorc_app_core::editor::inspector::{compositor_camera_frame, wants_camera_frame};
@@ -44,7 +45,9 @@ use videorc_app_core::studio::Connection;
 use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_app_core::{BackendClient, Studio, StudioSnapshot};
 use videorc_kit::input::InputState;
-use videorc_kit::page::{ConfigGrid, SCENE_GRID};
+use videorc_kit::page::{
+    CONFIG_GRID_TWO_COLUMNS, ConfigColumn, ConfigGrid, SCENE_GRID, page_width,
+};
 use videorc_kit::scroll_area::ScrollArea;
 
 use crate::preview::Preview;
@@ -98,9 +101,17 @@ pub struct ScenePage {
     /// The avatar's own idle picture, as Settings last said; None draws the
     /// golem (`buddyStateImageUrl`).
     avatar_picture: Option<PathBuf>,
-    /// The page's scroll, so Background settings can bring the camera's
-    /// Background into view (P575).
+    /// The stacked narrow page's scroll, so Background settings can bring
+    /// the camera's Background into view (P575).
     scroll: ScrollHandle,
+    /// In two-column mode, the lead column's own scroll (Scenes, Layout,
+    /// Canvas, Hide screen) so tall lead content stays reachable without
+    /// moving the inspector.
+    lead_scroll: ScrollHandle,
+    /// In two-column mode, the inspector column's own scroll so adjusting
+    /// fine camera/source details keeps the live canvas in view, and
+    /// Background settings can scroll only the inspector (P575).
+    inspector_scroll: ScrollHandle,
     /// The Background tile that takes focus (the chosen one, else the
     /// first), and a reveal waiting for the section's next paint.
     background_focus: FocusHandle,
@@ -262,6 +273,8 @@ impl ScenePage {
             user_data_dir,
             avatar_picture: None,
             scroll: ScrollHandle::new(),
+            lead_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
             background_focus: cx.focus_handle().tab_stop(true),
             background_reveal: Rc::new(Cell::new(false)),
             background_focus_pending: false,
@@ -324,6 +337,7 @@ impl ScenePage {
             self.editor_state.camera_frame = None;
         }
         let room_open = talk_show_room(self.studio.cloud_now().status.as_ref()).open;
+        let previous_selection = self.editor.selection.clone();
         let editor = EditorModel::of(snapshot, &self.editor_state, room_open, platform());
         // The default selection sticks (`layout-tab.tsx` 530-547); "Overlays
         // on" goes back to Horizontal once the vertical leg is gone.
@@ -332,7 +346,15 @@ impl ScenePage {
             self.editor_state.overlays_vertical = false;
         }
         if editor != self.editor {
+            let selection_changed = editor.selection != previous_selection;
             self.editor = editor;
+            // Selecting a different source, overlay or banner starts the
+            // right-hand inspector at its top (e.g. clicking a banner row at
+            // the foot of the column reveals BannerInspector), while editing
+            // controls on the same selection keeps its scroll offset.
+            if selection_changed && !self.background_reveal.get() {
+                self.inspector_scroll.set_offset(point(px(0.), px(0.)));
+            }
             cx.notify();
         }
     }
@@ -519,40 +541,66 @@ impl Render for ScenePage {
             self.refresh_editor(cx);
         }
         self.sync_controls(window, cx);
+        let two_columns = page_width(window) >= CONFIG_GRID_TWO_COLUMNS;
+        let inspector_scroll = if two_columns {
+            self.inspector_scroll.clone()
+        } else {
+            self.scroll.clone()
+        };
         let list = self.scenes_section(window, cx);
         let layout = self.layout_section(window, cx);
         let canvas = self.canvas_section(window, cx);
-        let hide = self.hide_screen_section(window, cx);
-        let inspector = self.inspector_column(window, cx);
+        let hide = self.hide_screen_section(two_columns, window, cx);
+        let inspector = self.inspector_column(inspector_scroll, window, cx);
 
-        // X1: the lead column (Layout, Canvas, Hide screen), and the
+        // X1: the lead column (Scenes, Layout, Canvas, Hide screen) and the
         // inspector beside it from 940 px of page (`SCENE_GRID`,
-        // `minmax(0,1.3fr) minmax(0,1fr)`, a hairline between), under it
-        // below.
+        // `minmax(0,1.3fr) minmax(0,1fr)`, a hairline between), each scrolling
+        // independently so fine inspector adjustments keep the live canvas in
+        // view while tall lead content (many scenes, portrait canvas, macOS
+        // password managers) remains reachable; below 940 px the sections stack
+        // under one page scroll.
         let lead = div()
             .id("scene-lead-column")
             .flex()
             .flex_col()
             .min_w_0()
+            .child(list)
             .child(layout)
             .child(canvas)
             .child(hide);
         let grid = ConfigGrid::new("scene-grid")
             .tracks(SCENE_GRID)
+            .two_columns(two_columns)
+            .scroll_column_with_handle(ConfigColumn::Lead, self.lead_scroll.clone())
+            .scroll_column_with_handle(ConfigColumn::Trail, self.inspector_scroll.clone())
             .child(lead)
             .child(div().min_w_0().child(inspector));
+        let body = if two_columns {
+            grid.into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .child(
+                    ScrollArea::new("scene-scroll")
+                        .handle(self.scroll.clone())
+                        .child(grid),
+                )
+                .into_any_element()
+        };
         div()
             .id("scene-page")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|page, _: &UndoLayout, _, cx| page.undo_key(cx)))
             .relative()
+            .flex()
+            .flex_col()
             .size_full()
-            .child(
-                ScrollArea::new("scene-scroll")
-                    .handle(self.scroll.clone())
-                    .child(div().flex().flex_col().w_full().child(list).child(grid)),
-            )
+            .min_h(px(0.))
+            .child(body)
             .child(self.camera_reset_dialog(cx))
             .child(self.choose_image_dialog(window, cx))
             .child(self.dialogs.clone())
@@ -717,6 +765,352 @@ mod camera_frame_tests {
         assert!(
             !crate::backend_events().contains(&"compositor.status"),
             "compositor.status joined the app's event list: the Scene, Health and Images pages poll it while they show instead"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+    use gpui::{
+        Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext,
+        TouchPhase, VisualTestContext, size,
+    };
+    use videorc_app_core::editor::inspector::InspectorSelection;
+    use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
+    use videorc_app_core::{BackendEvent, BackendState, ClientConfig, Logger, StudioConfig};
+    use videorc_protocol::{Scene, SceneSource, SceneSourceKind, SceneTransform};
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn full_frame() -> SceneTransform {
+        SceneTransform {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            crop_left: 0.0,
+            crop_top: 0.0,
+            crop_right: 0.0,
+            crop_bottom: 0.0,
+        }
+    }
+
+    fn camera_and_screen_scene() -> Scene {
+        let frame = full_frame();
+        Scene {
+            id: "scene-1".into(),
+            name: "Camera only".into(),
+            sources: vec![
+                SceneSource {
+                    id: "source:camera".into(),
+                    name: "FaceTime HD Camera".into(),
+                    kind: SceneSourceKind::Camera,
+                    device_id: Some("cam-1".into()),
+                    transform: frame.clone(),
+                    default_transform: frame.clone(),
+                    visible: true,
+                    locked: false,
+                },
+                SceneSource {
+                    id: "source:screen".into(),
+                    name: "Display 1".into(),
+                    kind: SceneSourceKind::Screen,
+                    device_id: Some("screen-1".into()),
+                    transform: frame.clone(),
+                    default_transform: frame,
+                    visible: true,
+                    locked: false,
+                },
+            ],
+            outputs: Vec::new(),
+            background: None,
+        }
+    }
+
+    fn mount_scene(
+        cx: &mut TestAppContext,
+        runtime: &tokio::runtime::Runtime,
+        width: f32,
+        height: f32,
+    ) -> (
+        tokio::sync::watch::Sender<BackendState>,
+        Entity<ScenePage>,
+        VisualTestContext,
+    ) {
+        cx.update(videorc_kit::init);
+        let (backend_state, backend) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(backend, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        runtime.block_on(studio.handle_event(BackendEvent::SceneChanged(Box::new(
+            camera_and_screen_scene(),
+        ))));
+        let handle = runtime.handle().clone();
+        let window_handle = cx.open_window(size(px(width), px(height)), move |window, cx| {
+            let preview = Preview::stub_for_test(cx);
+            let hotkeys = crate::app::hotkeys::Hotkeys::noop_for_test(Logger::silent());
+            let user_data_dir =
+                std::env::temp_dir().join(format!("videorc-scene-scroll-{}", std::process::id()));
+            ScenePage::new(studio, handle, hotkeys, preview, user_data_dir, window, cx)
+        });
+        let view = window_handle.root(cx).unwrap();
+        let mut window = VisualTestContext::from_window(window_handle.into(), cx);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        (backend_state, view, window)
+    }
+
+    fn wheel(window: &mut VisualTestContext, x: f32, y: f32, dy: f32) {
+        window.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(x), px(y)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-dy))),
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                }),
+                cx,
+            );
+        });
+        window.run_until_parked();
+    }
+
+    fn canvas_bounds(window: &mut VisualTestContext) -> [f64; 4] {
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        let node = UiSelector {
+            id: Some("scene-canvas-box".into()),
+            ..Default::default()
+        }
+        .find(&tree)
+        .expect("scene-canvas-box should be in the accessibility tree");
+        let rect = node.bounds.expect("scene-canvas-box should have bounds");
+        [rect.x, rect.y, rect.width, rect.height]
+    }
+
+    #[gpui::test]
+    fn wide_scene_scrolls_right_inspector_independently_of_left_canvas(cx: &mut TestAppContext) {
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+        // 1280 px window -> 1072 px page width (>= 940 px two-column breakpoint),
+        // 600 px tall so both the lead column and camera inspector overflow.
+        let (_backend, page, mut window) = mount_scene(cx, &runtime, 1280.0, 600.0);
+
+        let (lead_max, inspector_max, narrow_max) = page.read_with(&window, |page, _| {
+            (
+                page.lead_scroll.max_offset().y,
+                page.inspector_scroll.max_offset().y,
+                page.scroll.max_offset().y,
+            )
+        });
+        assert!(
+            inspector_max > px(200.0),
+            "camera inspector should overflow vertically in a 600 px window: {inspector_max:?}"
+        );
+        assert!(
+            lead_max > px(50.0),
+            "lead column (Scenes, Layout, Canvas, Hide screen) should overflow in a 600 px window: {lead_max:?}"
+        );
+        assert_eq!(
+            narrow_max,
+            px(0.0),
+            "outer narrow scroll must not be mounted in wide two-column mode"
+        );
+
+        let canvas_before = canvas_bounds(&mut window);
+
+        // Scroll on the right-hand inspector (~x = 1000 in 1280 px window).
+        wheel(&mut window, 1000.0, 300.0, 260.0);
+        let (lead_y, inspector_y) = page.read_with(&window, |page, _| {
+            (
+                page.lead_scroll.offset().y,
+                page.inspector_scroll.offset().y,
+            )
+        });
+        let canvas_after = canvas_bounds(&mut window);
+
+        assert!(
+            inspector_y < px(-100.0),
+            "scrolling over the right inspector must scroll the inspector down: {inspector_y:?}"
+        );
+        assert_eq!(
+            lead_y,
+            px(0.0),
+            "scrolling over the right inspector must not scroll the left lead column"
+        );
+        assert_eq!(
+            canvas_after, canvas_before,
+            "the canvas on the left must stay stationary while scrolling the right inspector"
+        );
+
+        // Scrolling over the left column moves only the left column so Scenes,
+        // Canvas, and Hide screen remain reachable without losing inspector scroll.
+        wheel(&mut window, 300.0, 300.0, 120.0);
+        let (lead_after_left, inspector_after_left) = page.read_with(&window, |page, _| {
+            (
+                page.lead_scroll.offset().y,
+                page.inspector_scroll.offset().y,
+            )
+        });
+        assert!(
+            lead_after_left < px(-40.0),
+            "left column must still scroll independently when hovered: {lead_after_left:?}"
+        );
+        assert_eq!(
+            inspector_after_left, inspector_y,
+            "scrolling the left column must not move the right inspector"
+        );
+    }
+
+    #[gpui::test]
+    fn wide_reveal_background_and_selection_change_target_inspector_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+        let (_backend, page, mut window) = mount_scene(cx, &runtime, 1280.0, 600.0);
+
+        // Scroll inspector way down (e.g. down toward Camera look / Banners).
+        let max_y = page.read_with(&window, |page, _| page.inspector_scroll.max_offset().y);
+        assert!(max_y > px(300.0), "inspector should overflow: {max_y:?}");
+        page.read_with(&window, |page, _| {
+            page.inspector_scroll.set_offset(point(px(0.), -max_y));
+        });
+        window.run_until_parked();
+
+        // Triggering Background settings (⌘K) brings Background back into view
+        // via inspector_scroll while leaving lead_scroll untouched.
+        page.update_in(&mut window, |page, window, cx| {
+            page.reveal_background(window, cx);
+        });
+        window.run_until_parked();
+        let (lead_y, inspector_y) = page.read_with(&window, |page, _| {
+            (
+                page.lead_scroll.offset().y,
+                page.inspector_scroll.offset().y,
+            )
+        });
+        assert_eq!(
+            lead_y,
+            px(0.0),
+            "reveal_background in wide mode must not scroll the lead column"
+        );
+        assert!(
+            inspector_y > -max_y + px(50.0),
+            "reveal_background must scroll inspector_scroll back up toward Background (was -{max_y:?}, now {inspector_y:?})"
+        );
+
+        // Editing controls while keeping the same selection preserves the
+        // inspector scroll position.
+        page.read_with(&window, |page, _| {
+            page.lead_scroll.set_offset(point(px(0.), px(-40.)));
+            page.inspector_scroll.set_offset(point(px(0.), px(-200.)));
+        });
+        page.update_in(&mut window, |page, _, cx| {
+            page.editor_state.stage_dragging = !page.editor_state.stage_dragging;
+            page.refresh_editor(cx);
+        });
+        window.run_until_parked();
+        let preserved = page.read_with(&window, |page, _| page.inspector_scroll.offset().y);
+        assert_eq!(
+            preserved,
+            px(-200.0),
+            "refreshing the same selection must preserve inspector scroll"
+        );
+
+        // Switching selection from Camera to Screen resets inspector_scroll
+        // to top while lead_scroll stays put.
+        page.update_in(&mut window, |page, _, cx| {
+            page.editor_state.stage_dragging = false;
+            page.editor_state.selection = Some(InspectorSelection::Source("source:screen".into()));
+            page.refresh_editor(cx);
+        });
+        window.run_until_parked();
+        let (lead_after, inspector_after) = page.read_with(&window, |page, _| {
+            (
+                page.lead_scroll.offset().y,
+                page.inspector_scroll.offset().y,
+            )
+        });
+        assert_eq!(
+            inspector_after,
+            px(0.0),
+            "changing the selected source must reset inspector scroll to top"
+        );
+        assert_eq!(
+            lead_after,
+            px(-40.0),
+            "changing the selected source must preserve lead scroll"
+        );
+    }
+
+    #[gpui::test]
+    fn narrow_scene_falls_back_to_single_page_scroll(cx: &mut TestAppContext) {
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+        // 1000 px window -> 792 px page width (< 940 px breakpoint): single stacked column.
+        let (_backend, page, mut window) = mount_scene(cx, &runtime, 1000.0, 600.0);
+
+        let (narrow_max, lead_max, inspector_max) = page.read_with(&window, |page, _| {
+            (
+                page.scroll.max_offset().y,
+                page.lead_scroll.max_offset().y,
+                page.inspector_scroll.max_offset().y,
+            )
+        });
+        assert!(
+            narrow_max > px(400.0),
+            "narrow stacked Scene page should scroll as one: {narrow_max:?}"
+        );
+        assert_eq!(
+            lead_max,
+            px(0.0),
+            "narrow stacked Scene page must not nest a lead scroll area"
+        );
+        assert_eq!(
+            inspector_max,
+            px(0.0),
+            "narrow stacked Scene page must not nest an inspector scroll area"
+        );
+
+        wheel(&mut window, 500.0, 300.0, 240.0);
+        let narrow_y = page.read_with(&window, |page, _| page.scroll.offset().y);
+        assert!(
+            narrow_y < px(-100.0),
+            "wheel scroll in narrow mode must scroll the whole-page ScrollArea: {narrow_y:?}"
+        );
+
+        // Background settings (⌘K) in narrow mode scrolls the whole-page scroll
+        // handle (where Background is mounted) rather than the unmounted wide
+        // inspector handle.
+        page.read_with(&window, |page, _| {
+            page.scroll.set_offset(point(px(0.), px(0.)));
+        });
+        window.run_until_parked();
+        page.update_in(&mut window, |page, window, cx| {
+            page.reveal_background(window, cx);
+        });
+        window.run_until_parked();
+        let (narrow_after_reveal, inspector_after_reveal) = page.read_with(&window, |page, _| {
+            (page.scroll.offset().y, page.inspector_scroll.offset().y)
+        });
+        assert!(
+            narrow_after_reveal < px(-100.0),
+            "reveal_background in narrow mode must scroll the whole-page scroll down to Background: {narrow_after_reveal:?}"
+        );
+        assert_eq!(
+            inspector_after_reveal,
+            px(0.0),
+            "narrow mode must not touch the unmounted wide inspector scroll"
         );
     }
 }

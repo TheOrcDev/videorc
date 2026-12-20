@@ -10,8 +10,8 @@ use crate::app::a11y_disabled::A11yDisabledExt as _;
 
 use crate::app::bundled_backgrounds::camera_images;
 use gpui::{
-    AnyElement, Context, KeyDownEvent, Role, SharedString, Toggled, Window, div, point, prelude::*,
-    px,
+    AnyElement, Context, KeyDownEvent, Role, ScrollHandle, SharedString, Toggled, Window, div,
+    point, prelude::*, px,
 };
 use serde_json::json;
 use videorc_app_core::editor::inspector::{
@@ -155,6 +155,7 @@ impl ScenePage {
     pub(super) fn camera_sections(
         &mut self,
         view: &InspectorView,
+        inspector_scroll: ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -183,7 +184,7 @@ impl ScenePage {
 
         // P574–P585.
         if let Some(background) = self.editor.background.clone() {
-            sections.push(self.background_section(&background, t, window, cx));
+            sections.push(self.background_section(&background, t, inspector_scroll, window, cx));
         }
 
         // P557–P566: Placement.
@@ -530,6 +531,7 @@ impl ScenePage {
         &self,
         view: &BackgroundSectionView,
         t: &Theme,
+        inspector_scroll: ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -680,7 +682,7 @@ impl ScenePage {
         div()
             .relative()
             .child(section)
-            .child(self.background_reveal_probe())
+            .child(self.background_reveal_probe(inspector_scroll))
             .into_any_element()
     }
 
@@ -710,9 +712,8 @@ impl ScenePage {
 
     /// Scrolls the least that brings the painted section into view, once
     /// per request (`scrollIntoView({ block: 'nearest' })`).
-    fn background_reveal_probe(&self) -> impl IntoElement {
+    fn background_reveal_probe(&self, scroll: ScrollHandle) -> impl IntoElement {
         let reveal = self.background_reveal.clone();
-        let scroll = self.scroll.clone();
         gpui::canvas(
             move |bounds, window, _| {
                 if !reveal.replace(false) {
