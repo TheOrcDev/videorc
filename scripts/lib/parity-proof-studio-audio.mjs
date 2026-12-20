@@ -250,7 +250,7 @@ export const ROWS = [
     '^\\+6\\.0 dB\\. Reset to 0\\.0 dB$',
     'button'
   ),
-  text('P206', 'The takeover chip', ['audio-takeover'], '^Muted for takeover$'),
+  text('P206', 'The takeover chip', ['audio-takeover'], '^Muted$'),
   text(
     'P206',
     'The takeover hint',

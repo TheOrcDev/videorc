@@ -94,6 +94,7 @@ mod community_service;
 mod community_store;
 mod compositor;
 mod compositor_synthetic;
+mod countdown;
 mod device_checkin;
 mod device_watch;
 mod devices;
@@ -313,6 +314,8 @@ mod twitch_chat;
 mod tzdb;
 mod ui_settings;
 mod usage_stats;
+mod video_takeover;
+mod video_takeover_player;
 #[cfg(target_os = "macos")]
 mod video_toolbox_encoder;
 mod videorc_api;
@@ -6618,6 +6621,10 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "streamTargets.manualKey.store"
         | "streamTargets.manualKey.restorePrevious"
         | "screens.rename"
+        | "screens.setVideoOptions"
+        | "countdown.start"
+        | "countdown.extend"
+        | "countdown.stop"
         | "screens.delete"
         | "screens.reorder"
         | "screens.activate"
@@ -6708,6 +6715,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         "sessions.delete"
         | "sessions.delete.complete"
         | "screens.importImage"
+        | "screens.importVideo"
         | "banners.importImage"
         | "banners.importHtml"
         | "sounds.import"
@@ -7001,6 +7009,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "streamTargets.x.liveCategories"
         | "streamTargets.x.capability"
         | "screens.list"
+        // Plan 268: the countdown's clock, read by the Studio on refresh.
+        | "countdown.status"
         | "banners.list"
         | "htmlOverlays.targets.get"
         | "htmlOverlays.status.get"
@@ -7092,6 +7102,7 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         // Plan 186: one image import process-wide, takeovers and banners
         // alike; plan 189: a sound decode shares the lane.
         "screens.importImage"
+        | "screens.importVideo"
         | "banners.importImage"
         | "banners.importHtml"
         | "sounds.import"
@@ -7152,6 +7163,9 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         | "screens.activate"
         | "screens.clear"
         | "screens.delete"
+        | "countdown.start"
+        | "countdown.extend"
+        | "countdown.stop"
         | "banners.show"
         | "banners.hide"
         | "sounds.play"
@@ -10855,6 +10869,18 @@ async fn apply_active_screen_output(
     state: &AppState,
     active_screen: Option<protocol::StreamScreen>,
 ) -> Result<()> {
+    // Plan 268 C1: one takeover at a time. Anything but the countdown's own
+    // takeover on the output ends a running countdown.
+    if active_screen
+        .as_ref()
+        .is_none_or(|screen| screen.id != countdown::COUNTDOWN_SCREEN_ID)
+        && state.countdown.stop().is_some()
+    {
+        state.emit_event(
+            countdown::COUNTDOWN_CHANGED_EVENT,
+            countdown::CountdownStatus::default(),
+        );
+    }
     let legacy_overlay_preparation = {
         let recording = state.recording.lock().await;
         recording
@@ -10892,7 +10918,11 @@ async fn apply_active_screen_output(
     // Standby preview uses the same compositor. Publish the takeover there
     // before changing the authoritative persisted pointer.
     let watched = active_screen.clone();
+    let playing = active_screen.clone();
     update_compositor_active_screen(state, active_screen).await;
+    // Plan 268: a video takeover plays from its first frame; anything else
+    // stops the one playing (its still is already the takeover's picture).
+    sync_video_takeover(state, playing.as_ref()).await;
     // Plan 223: the watchdog guards on this takeover from its cache, never
     // from a SQLite read on the tick (a rollback passes back through here).
     // The image's mean luma (the dark-takeover guard) is decoded here, on a
@@ -10904,6 +10934,377 @@ async fn apply_active_screen_output(
     };
     crate::watchdog::observe_takeover(state, watched.as_ref(), luma);
     Ok(())
+}
+
+/// Plan 268 V2/V3: start the video takeover on air, or stop the one
+/// playing. The picture's frames land in the compositor's takeover slot; the
+/// sound joins the bus through the soundboard's player at the instant each
+/// pass starts, so the two share one clock.
+async fn sync_video_takeover(state: &AppState, active: Option<&protocol::StreamScreen>) {
+    let previous = state.video_takeover.stop();
+    if let Some(previous) = previous.as_deref() {
+        state.soundboard.stop_takeover_sound(state, previous);
+        emit_screen_playback_stopped(state, previous);
+    }
+    let Some(screen) = active.filter(|screen| screen.status == protocol::StreamScreenStatus::Ready)
+    else {
+        return;
+    };
+    let Some(video) = screen.video.clone() else {
+        return;
+    };
+    let canvas = {
+        let compositor = state.compositor.lock().await;
+        let status = &compositor.status;
+        if status.width >= 2 && status.height >= 2 {
+            (status.width, status.height)
+        } else {
+            (1920, 1080)
+        }
+    };
+    let ffmpeg_path = resolve_ffmpeg_path_ref(None);
+    let Some(request) = video_takeover_player::PlayRequest::for_screen(
+        screen,
+        &ffmpeg_path,
+        canvas,
+        std::time::Instant::now(),
+    ) else {
+        return;
+    };
+    let runtime = tokio::runtime::Handle::current();
+    let sink_state = state.clone();
+    let screen_id = screen.id.clone();
+    let sink: video_takeover_player::PlayerSink = std::sync::Arc::new(move |event| {
+        let state = sink_state.clone();
+        let screen_id = screen_id.clone();
+        let video = video.clone();
+        match event {
+            video_takeover_player::PlayerEvent::PassStarted { generation, at } => {
+                let Some(audio_path) = video.audio_path.clone() else {
+                    return;
+                };
+                runtime.spawn(async move {
+                    // Asked again after the WAV loads, under the sound
+                    // player's lock: a takeover that came off meanwhile
+                    // starts no sound.
+                    let still_playing = || state.video_takeover.sound_may_start(generation);
+                    if !still_playing() {
+                        return;
+                    }
+                    if let Err(error) = state
+                        .soundboard
+                        .play_takeover_sound(
+                            &state,
+                            &screen_id,
+                            &audio_path,
+                            video.level_db + video.volume_db,
+                            video.audio_offset_ms,
+                            at,
+                            still_playing,
+                        )
+                        .await
+                    {
+                        tracing::warn!(%screen_id, "A video takeover's sound did not start: {error:#}");
+                    }
+                });
+            }
+            video_takeover_player::PlayerEvent::Position(position) => {
+                state.emit_event(SCREENS_PLAYBACK_EVENT, Some(position));
+            }
+            video_takeover_player::PlayerEvent::Ended { generation, .. } => {
+                runtime.spawn(async move {
+                    end_video_takeover(&state, &screen_id, generation).await;
+                });
+            }
+            video_takeover_player::PlayerEvent::Failed {
+                generation, reason, ..
+            } => {
+                // The still holds for the rest of the video's length, then
+                // the takeover comes off as if it had played: never black.
+                // The sound stops now and the Studio's bar goes away.
+                tracing::warn!(%screen_id, "A video takeover stopped playing: {reason}");
+                video_takeover_failed(&state, &screen_id, generation);
+                runtime.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(video.duration_ms)).await;
+                    end_video_takeover(&state, &screen_id, generation).await;
+                });
+            }
+        }
+    });
+    state.video_takeover.start(request, sink);
+}
+
+/// Plan 268 C1: start a countdown. Its background is drawn once at the
+/// canvas size (and saved as the synthetic takeover's still, so the startup
+/// barrier, the watchdog and a cloud room see a real picture); the clock is
+/// drawn on it once a second into the takeover slot.
+async fn start_countdown(
+    state: &AppState,
+    params: countdown::CountdownStartParams,
+) -> Result<countdown::CountdownStatus> {
+    let title = countdown::validate_start(&params)?;
+    let (width, height) = {
+        let compositor = state.compositor.lock().await;
+        let status = &compositor.status;
+        if status.width >= 2 && status.height >= 2 {
+            (status.width, status.height)
+        } else {
+            (1920, 1080)
+        }
+    };
+    let background_path = match params.background_screen_id.as_deref() {
+        Some(id) => {
+            let screen = state
+                .database
+                .list_stream_screens()?
+                .into_iter()
+                .find(|screen| screen.id == id)
+                .filter(|screen| {
+                    screen.status == protocol::StreamScreenStatus::Ready && !screen.is_video()
+                })
+                .ok_or_else(|| anyhow::anyhow!(countdown::REFUSAL_BACKGROUND))?;
+            Some(std::path::PathBuf::from(screen.image_path))
+        }
+        None => None,
+    };
+    let still_dir = state.database.screen_assets_dir();
+    let still_path = still_dir.join("countdown.png");
+    let still_for_write = still_path.clone();
+    let background = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let rgba = match background_path {
+            Some(path) => countdown::cover_background(&path, width, height)?,
+            None => countdown::starting_soon_still_rgba(width, height),
+        };
+        std::fs::create_dir_all(&still_dir)?;
+        image::save_buffer(
+            &still_for_write,
+            &rgba,
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        Ok(rgba)
+    })
+    .await
+    .context("The countdown's background worker stopped")??;
+    let screen = protocol::StreamScreen {
+        id: countdown::COUNTDOWN_SCREEN_ID.to_string(),
+        name: countdown::COUNTDOWN_SCREEN_NAME.to_string(),
+        image_path: still_path.display().to_string(),
+        thumbnail_path: None,
+        sort_order: -1,
+        status: protocol::StreamScreenStatus::Ready,
+        created_at: String::new(),
+        updated_at: String::new(),
+        video: None,
+    };
+    let started = {
+        let _transition = state.active_screen_transition.lock().await;
+        // A takeover on air comes off for the countdown (its microphone
+        // mute is given back by the Studio on this event).
+        if state.database.active_stream_screen()?.is_some() {
+            state.database.clear_active_stream_screen()?;
+            state.emit_event(
+                "screens.active.changed",
+                Option::<protocol::StreamScreen>::None,
+            );
+        }
+        state.countdown.stop();
+        apply_active_screen_output(state, Some(screen)).await?;
+        // Review fix: the countdown is running before the transition lock
+        // is released, so a `screens.activate` or `screens.clear` that
+        // follows always finds it and ends it.
+        let generation = state.takeover_frames.begin();
+        let book = countdown::CountdownBook {
+            title,
+            ends_at: std::time::Instant::now() + Duration::from_millis(params.duration_ms),
+            duration_ms: params.duration_ms,
+            background_screen_id: params.background_screen_id,
+            then_scene_id: params.then_scene_id.filter(|id| !id.trim().is_empty()),
+            generation,
+        };
+        let status = book.status(std::time::Instant::now());
+        state.countdown.start(book);
+        (generation, status)
+    };
+    let (generation, status) = started;
+    let timer_state = state.clone();
+    tokio::spawn(async move {
+        run_countdown(
+            timer_state,
+            generation,
+            std::sync::Arc::new(background),
+            width,
+            height,
+        )
+        .await;
+    });
+    Ok(status)
+}
+
+/// The countdown's clock: a new frame whenever the shown second changes,
+/// `countdown.changed` with it, and the end.
+async fn run_countdown(
+    state: AppState,
+    generation: u64,
+    background: std::sync::Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+) {
+    let mut shown: Option<u64> = None;
+    loop {
+        let Some(book) = state.countdown.current(generation) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let remaining = book.remaining(now);
+        let seconds = countdown::shown_seconds(remaining);
+        if shown != Some(seconds) {
+            let clock = countdown::format_clock(seconds);
+            let title = book.title.clone();
+            let background = background.clone();
+            let frame = tokio::task::spawn_blocking(move || {
+                countdown::render_frame(&background, width, height, &title, &clock)
+            })
+            .await
+            .ok()
+            .flatten();
+            let landed = frame.is_some_and(|bgra| {
+                state.takeover_frames.publish(
+                    generation,
+                    countdown::COUNTDOWN_SCREEN_ID,
+                    bgra,
+                    width,
+                    height,
+                )
+            });
+            if !landed {
+                // Another play took the slot: this countdown is over.
+                if state.countdown.current(generation).is_some() {
+                    state.countdown.stop();
+                    state.emit_event(
+                        countdown::COUNTDOWN_CHANGED_EVENT,
+                        countdown::CountdownStatus::default(),
+                    );
+                }
+                return;
+            }
+            shown = Some(seconds);
+            state.emit_event(countdown::COUNTDOWN_CHANGED_EVENT, book.status(now));
+        }
+        if remaining.is_zero() {
+            if let Some(scene_id) = book.then_scene_id.clone() {
+                finish_countdown(&state, generation, scene_id).await;
+                return;
+            }
+            // "Stay on the countdown": 0:00 holds until it is stopped.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        let to_next = remaining
+            .saturating_sub(Duration::from_secs(seconds.saturating_sub(1)))
+            .max(Duration::from_millis(1));
+        tokio::time::sleep(to_next.min(Duration::from_millis(250))).await;
+    }
+}
+
+/// 0:00 with a scene: the countdown comes off and the Studio puts the scene
+/// on stream (`countdown.finished`).
+async fn finish_countdown(state: &AppState, generation: u64, then_scene_id: String) {
+    if state.countdown.current(generation).is_none() {
+        return;
+    }
+    state.countdown.stop();
+    take_countdown_off(state).await;
+    state.emit_event(
+        countdown::COUNTDOWN_CHANGED_EVENT,
+        countdown::CountdownStatus::default(),
+    );
+    state.emit_event(
+        countdown::COUNTDOWN_FINISHED_EVENT,
+        countdown::CountdownFinished { then_scene_id },
+    );
+}
+
+/// The countdown's takeover leaves the output, if it is still there.
+async fn take_countdown_off(state: &AppState) {
+    let _transition = state.active_screen_transition.lock().await;
+    let on_output = state
+        .compositor
+        .lock()
+        .await
+        .active_screen()
+        .is_some_and(|screen| screen.id == countdown::COUNTDOWN_SCREEN_ID);
+    if on_output && let Err(error) = apply_active_screen_output(state, None).await {
+        tracing::warn!("The countdown did not come off the output: {error:#}");
+    }
+}
+
+/// Plan 268 (review fix): the decoder failed. The still stays up for the
+/// video's length, but its sound ramps out and `screens.playback` says
+/// `null` at once, if this play is still the one on air.
+fn video_takeover_failed(state: &AppState, screen_id: &str, generation: u64) {
+    // Marked first: a sound still loading for this play then never starts
+    // (its check runs under the sound player's lock, after this mark), and
+    // one already started is stopped just below.
+    if !state.video_takeover.mark_failed(generation) {
+        return;
+    }
+    state.soundboard.stop_takeover_sound(state, screen_id);
+    emit_screen_playback_stopped(state, screen_id);
+}
+
+/// `screens.playback`: where the video takeover on air is, or `null`.
+const SCREENS_PLAYBACK_EVENT: &str = "screens.playback";
+
+fn emit_screen_playback_stopped(state: &AppState, screen_id: &str) {
+    tracing::debug!(%screen_id, "video takeover stopped");
+    state.emit_event(
+        SCREENS_PLAYBACK_EVENT,
+        Option::<protocol::ScreenPlayback>::None,
+    );
+}
+
+/// A non-looping video takeover reached its end: it comes off, exactly as
+/// `screens.clear` takes it off (which also gives the microphone back), but
+/// only if this play is still the one on air.
+///
+/// Boxed: it re-enters `apply_active_screen_output`, which starts plays.
+fn end_video_takeover<'a>(
+    state: &'a AppState,
+    screen_id: &'a str,
+    generation: u64,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(end_video_takeover_now(state, screen_id, generation))
+}
+
+async fn end_video_takeover_now(state: &AppState, screen_id: &str, generation: u64) {
+    if state.video_takeover.playing() != Some((screen_id.to_string(), generation)) {
+        return;
+    }
+    let still_active = state
+        .database
+        .active_stream_screen()
+        .ok()
+        .flatten()
+        .is_some_and(|active| active.id == screen_id);
+    if !still_active {
+        state.video_takeover.finish(generation);
+        return;
+    }
+    match commit_active_screen_transition(state, None, || {
+        state.database.clear_active_stream_screen()
+    })
+    .await
+    {
+        Ok(()) => state.emit_event(
+            "screens.active.changed",
+            Option::<protocol::StreamScreen>::None,
+        ),
+        Err(error) => {
+            tracing::warn!(%screen_id, "A finished video takeover did not come off: {error:#}");
+        }
+    }
 }
 
 async fn apply_output_then_persist<T, ApplyOutput, Persist, RollbackOutput, RollbackFuture>(
@@ -18294,6 +18695,118 @@ async fn handle_text_message_with_role(
                 }
             }
         }
+        // Plan 268 V1: a video takeover, through the same capability and
+        // lane as a picture.
+        "screens.importVideo" => {
+            let mut params_value = command.params;
+            if let Err(error) = resolve_screen_import_resource(state, &mut params_value, role) {
+                return ServerResponse::error(
+                    command.id,
+                    "resource-capability-rejected",
+                    error.to_string(),
+                );
+            }
+            match serde_json::from_value::<protocol::ImportScreenImageParams>(params_value) {
+                Ok(params) => {
+                    let ffmpeg_path = resolve_ffmpeg_path_ref(params.ffmpeg_path.as_deref());
+                    let database = state.database.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        database.import_screen_video(&params.path, &ffmpeg_path)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(anyhow::anyhow!("Video import worker failed: {error}"))
+                    });
+                    match result {
+                        Ok(screen) => {
+                            let _ = publish_stream_screen_list(state);
+                            ServerResponse::ok(command.id, screen)
+                        }
+                        Err(error) => ServerResponse::error(
+                            command.id,
+                            "screen-import-failed",
+                            error.to_string(),
+                        ),
+                    }
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Plan 268 C1: the "Starting soon" countdown.
+        "countdown.start" => {
+            match serde_json::from_value::<countdown::CountdownStartParams>(command.params) {
+                Ok(params) => match start_countdown(state, params).await {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err(error) => ServerResponse::error(
+                        command.id,
+                        "countdown-start-failed",
+                        error.to_string(),
+                    ),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "countdown.extend" => {
+            match serde_json::from_value::<countdown::CountdownExtendParams>(command.params) {
+                Ok(params) => match state.countdown.extend(params.delta_ms) {
+                    Ok(status) => {
+                        state.emit_event(countdown::COUNTDOWN_CHANGED_EVENT, status.clone());
+                        ServerResponse::ok(command.id, status)
+                    }
+                    Err(error) => ServerResponse::error(
+                        command.id,
+                        "countdown-extend-failed",
+                        error.to_string(),
+                    ),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "countdown.stop" => {
+            if state.countdown.stop().is_some() {
+                take_countdown_off(state).await;
+                state.emit_event(
+                    countdown::COUNTDOWN_CHANGED_EVENT,
+                    countdown::CountdownStatus::default(),
+                );
+            }
+            ServerResponse::ok(command.id, countdown::CountdownStatus::default())
+        }
+        "countdown.status" => ServerResponse::ok(command.id, state.countdown.status()),
+        // Plan 268 V4: a video takeover's Loop and Volume.
+        "screens.setVideoOptions" => {
+            match serde_json::from_value::<protocol::SetScreenVideoOptionsParams>(command.params) {
+                Ok(params) => match state.database.set_stream_screen_video_options(
+                    &params.screen_id,
+                    params.loop_playback,
+                    params.volume_db,
+                ) {
+                    Ok(screen) => {
+                        let _ = publish_stream_screen_list(state);
+                        if let Ok(active) = state.database.active_stream_screen()
+                            && active.as_ref().map(|active| &active.id) == Some(&screen.id)
+                        {
+                            state.emit_event("screens.active.changed", active);
+                        }
+                        ServerResponse::ok(command.id, screen)
+                    }
+                    Err(error) => ServerResponse::error(
+                        command.id,
+                        "screen-video-options-failed",
+                        error.to_string(),
+                    ),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         "screens.rename" => {
             match serde_json::from_value::<protocol::RenameScreenParams>(command.params) {
                 Ok(params) => match state
@@ -22550,6 +23063,7 @@ mod tests {
             status: protocol::StreamScreenStatus::Ready,
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            video: None,
         };
         let apply_state = state.clone();
         let applying = tokio::spawn(async move {
@@ -24216,6 +24730,7 @@ mod tests {
 
         for method in [
             "screens.importImage",
+            "screens.importVideo",
             "banners.importImage",
             "banners.importHtml",
             "sounds.import",
@@ -24233,6 +24748,11 @@ mod tests {
                 "{method} must finish or become outcome-unknown before the renderer's 45-second envelope"
             );
         }
+        assert_eq!(
+            websocket_method_execution_policy("countdown.status"),
+            Some(WebSocketMethodExecutionPolicy::Observation),
+            "countdown.status only reads the countdown's clock"
+        );
         for method in ["sessions.delete.resolve", "sessions.delete.pending"] {
             assert_eq!(
                 websocket_method_execution_policy(method),
@@ -28647,6 +29167,146 @@ mod tests {
         }
     }
 
+    /// Plan 268 review fix: a decoder failure stops the takeover's sound
+    /// and says `screens.playback = null` at once; a stale play's failure
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_failed_video_takeover_stops_its_sound_and_its_bar() {
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        let wav_dir = crate::test_temp_dir::TestTempDir::new("video-takeover-failed");
+        let wav = wav_dir.join("intro.wav");
+        std::fs::write(
+            &wav,
+            crate::sound_store::write_wav_s16_stereo_48k(&vec![500; 48_000 * 2]),
+        )
+        .unwrap();
+        let request = video_takeover_player::PlayRequest {
+            screen_id: "intro".to_string(),
+            file_path: "/nonexistent/intro.mp4".to_string(),
+            ffmpeg_path: "/nonexistent/ffmpeg".to_string(),
+            source_size: (160, 90),
+            canvas: (1920, 1080),
+            fps_milli: 30_000,
+            duration_ms: 1_000,
+            loop_playback: false,
+            started_at: std::time::Instant::now(),
+        };
+        let generation = state
+            .video_takeover
+            .start(request, std::sync::Arc::new(|_| {}));
+        assert!(
+            state
+                .soundboard
+                .play_takeover_sound(
+                    &state,
+                    "intro",
+                    wav.to_str().unwrap(),
+                    0.0,
+                    0,
+                    std::time::Instant::now(),
+                    || true,
+                )
+                .await
+                .unwrap()
+        );
+
+        video_takeover_failed(&state, "intro", generation + 1);
+        assert!(
+            state.soundboard.takeover_sound_playing("intro"),
+            "a stale play changes nothing"
+        );
+
+        video_takeover_failed(&state, "intro", generation);
+        assert!(!state.soundboard.takeover_sound_playing("intro"));
+        // The takeover stays on air (the still holds) but is failed.
+        assert_eq!(
+            state.video_takeover.playing().map(|(_, g)| g),
+            Some(generation)
+        );
+        assert!(!state.video_takeover.sound_may_start(generation));
+        let mut saw_null = false;
+        while let Ok(event) = events.try_recv() {
+            if event.event == SCREENS_PLAYBACK_EVENT && event.payload.is_null() {
+                saw_null = true;
+            }
+        }
+        assert!(saw_null, "screens.playback = null");
+        state.video_takeover.stop();
+    }
+
+    /// Plan 268 re-review fix: a failure that lands before the pass's WAV
+    /// has loaded wins. The sound's check (the one the PassStarted handler
+    /// hands it) then says no, so no sound starts over the frozen still.
+    #[tokio::test]
+    async fn a_failure_before_the_sound_loads_keeps_the_sound_off() {
+        let state = test_state();
+        let wav_dir = crate::test_temp_dir::TestTempDir::new("video-takeover-failed-first");
+        let wav = wav_dir.join("intro.wav");
+        std::fs::write(
+            &wav,
+            crate::sound_store::write_wav_s16_stereo_48k(&vec![500; 48_000 * 2]),
+        )
+        .unwrap();
+        let generation = state.video_takeover.start(
+            video_takeover_player::PlayRequest {
+                screen_id: "intro".to_string(),
+                file_path: "/nonexistent/intro.mp4".to_string(),
+                ffmpeg_path: "/nonexistent/ffmpeg".to_string(),
+                source_size: (160, 90),
+                canvas: (1920, 1080),
+                fps_milli: 30_000,
+                duration_ms: 1_000,
+                loop_playback: false,
+                started_at: std::time::Instant::now(),
+            },
+            std::sync::Arc::new(|_| {}),
+        );
+        assert!(state.video_takeover.sound_may_start(generation));
+        // The failure first, then the pass's sound finishes loading.
+        video_takeover_failed(&state, "intro", generation);
+        let started = state
+            .soundboard
+            .play_takeover_sound(
+                &state,
+                "intro",
+                wav.to_str().unwrap(),
+                0.0,
+                0,
+                std::time::Instant::now(),
+                || state.video_takeover.sound_may_start(generation),
+            )
+            .await
+            .unwrap();
+        assert!(!started);
+        assert!(!state.soundboard.takeover_sound_playing("intro"));
+        state.video_takeover.stop();
+    }
+
+    /// Plan 268 review fix: a countdown is running by the time its start
+    /// answers, so a takeover clear right after always ends it.
+    #[tokio::test]
+    async fn a_clear_right_after_a_countdown_start_ends_it() {
+        let state = test_state();
+        let started = handle_text_message(
+            &state,
+            r#"{"id":"1","method":"countdown.start","params":{"durationMs":60000}}"#,
+        )
+        .await;
+        assert!(started.error.is_none(), "{:?}", started.error);
+        assert!(state.countdown.status().running);
+        let cleared =
+            handle_text_message(&state, r#"{"id":"2","method":"screens.clear","params":{}}"#).await;
+        assert!(cleared.error.is_none(), "{:?}", cleared.error);
+        assert!(!state.countdown.status().running);
+        let status = handle_text_message(
+            &state,
+            r#"{"id":"3","method":"countdown.status","params":{}}"#,
+        )
+        .await;
+        assert_eq!(status.payload.as_ref().unwrap()["running"], false);
+    }
+
     fn test_state() -> AppState {
         let (events, _) = broadcast::channel(16);
         AppState::new(
@@ -28838,6 +29498,7 @@ mod tests {
             status: protocol::StreamScreenStatus::Ready,
             created_at: "2026-11-09T10:00:00Z".to_string(),
             updated_at: "2026-11-09T10:00:00Z".to_string(),
+            video: None,
         };
         let leftover =
             |runner: &mut tokio::sync::mpsc::UnboundedReceiver<cloud_show::ControlRequest>| {
@@ -28933,6 +29594,7 @@ mod tests {
             status: protocol::StreamScreenStatus::Ready,
             created_at: "2026-11-16T10:00:00Z".to_string(),
             updated_at: "2026-11-16T10:00:00Z".to_string(),
+            video: None,
         };
 
         let (applied, frames) = tokio::join!(

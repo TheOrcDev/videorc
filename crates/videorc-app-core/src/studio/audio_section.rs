@@ -31,7 +31,7 @@ use super::source_selection::{
     PickerInput, PickerView, SourceKind, microphone_picker_devices, picker_view,
 };
 use super::takeover_microphone::{
-    TAKEOVER_MUTED_LABEL, TakeoverMicrophoneHold, takeover_microphone_hold, takeover_muted_hint,
+    TakeoverMicrophoneHold, takeover_microphone_hold, takeover_muted_hint,
 };
 use super::{Connection, StudioSnapshot};
 
@@ -155,12 +155,13 @@ pub fn takeover_hold_of(
     )
 }
 
-/// The microphone's header chip: the takeover's word while it holds the
-/// voice, else "Muted" while muted.
+/// The microphone's header chip: "Muted" while muted or while a takeover
+/// holds the voice. In the Studio's narrow inspector "Muted for takeover"
+/// squeezed the source's name to "Microp…" (smoke 2026-12-20); the line
+/// right under the header already says the takeover holds it
+/// (`takeover_hint`), and the Sources page keeps the long words.
 pub fn mute_chip(muted: bool, hold: Option<TakeoverMicrophoneHold>) -> Option<&'static str> {
-    if hold.is_some() {
-        Some(TAKEOVER_MUTED_LABEL)
-    } else if muted {
+    if hold.is_some() || muted {
         Some(words::MUTED)
     } else {
         None
@@ -513,18 +514,34 @@ mod tests {
         );
     }
 
+    /// Smoke 2026-12-20: with a takeover on, the chip is the short "Muted"
+    /// so "Microphone" fits the inspector; the takeover is named by the
+    /// hint line under the header, never lost.
     #[test]
-    fn the_chip_says_the_takeover_before_the_mute() {
+    fn the_chip_stays_short_and_the_hint_names_the_takeover() {
         assert_eq!(mute_chip(false, None), None);
         assert_eq!(mute_chip(true, None), Some("Muted"));
         assert_eq!(
             mute_chip(true, Some(TakeoverMicrophoneHold::Microphone)),
-            Some("Muted for takeover")
+            Some("Muted")
         );
         assert_eq!(
             mute_chip(false, Some(TakeoverMicrophoneHold::Stream)),
-            Some("Muted for takeover"),
+            Some("Muted"),
             "a room's hold leaves the microphone setting alone"
+        );
+        for hold in [
+            TakeoverMicrophoneHold::Microphone,
+            TakeoverMicrophoneHold::Stream,
+        ] {
+            assert!(takeover_muted_hint(hold).contains("takeover"));
+        }
+        // No longer than the chip a plain mute shows, which fits.
+        assert!(
+            mute_chip(true, Some(TakeoverMicrophoneHold::Microphone))
+                .unwrap()
+                .len()
+                <= "Muted".len()
         );
     }
 

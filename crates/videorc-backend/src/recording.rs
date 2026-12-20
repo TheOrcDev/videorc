@@ -48160,6 +48160,7 @@ mod tests {
             status: crate::protocol::StreamScreenStatus::Ready,
             created_at: String::new(),
             updated_at: String::new(),
+            video: None,
         };
         assert!(!stream_screen_image_usable(Some(&takeover)));
         let image_dir = std::env::temp_dir().join(format!("videorc-takeover-{}", Uuid::new_v4()));

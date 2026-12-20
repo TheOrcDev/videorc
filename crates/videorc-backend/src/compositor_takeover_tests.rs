@@ -304,3 +304,73 @@ fn the_linux_gles_plan_draws_only_the_takeover_over_the_whole_canvas() {
         }
     }
 }
+
+/// Plan 268 V2: a playing video takeover's newest frame stands in for its
+/// still on the takeover layer, with its own revision, and covers the whole
+/// frame like any takeover; a picture takeover never takes a frame.
+#[test]
+fn a_video_takeovers_frame_stands_in_for_its_still() {
+    let scene = staged_scene();
+    let red = solid(16, 9, [255, 0, 0]);
+    let still = solid(16, 9, [255, 255, 255]);
+    let frames = crate::video_takeover_player::TakeoverFrames::default();
+    let mut screen = StreamScreen {
+        id: "intro".into(),
+        name: "Intro".into(),
+        image_path: "/tmp/intro.png".into(),
+        thumbnail_path: None,
+        sort_order: 0,
+        status: crate::protocol::StreamScreenStatus::Ready,
+        created_at: String::new(),
+        updated_at: String::new(),
+        video: Some(crate::protocol::StreamScreenVideo {
+            file_path: "/tmp/intro.mp4".into(),
+            duration_ms: 1_000,
+            width: 16,
+            height: 9,
+            fps_milli: 30_000,
+            audio_path: None,
+            audio_offset_ms: 0,
+            level_db: 0.0,
+            volume_db: 0.0,
+            loop_playback: false,
+        }),
+    };
+
+    // Before the first frame: the still (the video's first frame).
+    let shown = takeover_frame_or_still(Some(&screen), Some(&still), &frames).unwrap();
+    assert_eq!(shown.content_revision, still.content_revision);
+
+    // A blue frame lands: it is drawn edge to edge in place of the still.
+    let blue_bgra: Vec<u8> = std::iter::repeat_n([255u8, 0, 0, 255], 16 * 9)
+        .flatten()
+        .collect();
+    frames.publish_for_test("intro", blue_bgra.clone(), 16, 9);
+    let shown = takeover_frame_or_still(Some(&screen), Some(&still), &frames).unwrap();
+    assert!(shown.content_revision > still.content_revision);
+    assert_eq!(
+        shown.image_path, still.image_path,
+        "the frame keeps the still's path"
+    );
+    for canvas in [LANDSCAPE, PORTRAIT] {
+        let frame = render(canvas, &scene, Some(&shown), &red);
+        assert_only(
+            &frame,
+            canvas,
+            [0, 0, 255],
+            &format!("video frame on {canvas:?}"),
+        );
+    }
+
+    // The next frame has a new revision, so every keyed path re-uploads.
+    frames.publish_for_test("intro", blue_bgra, 16, 9);
+    let next = takeover_frame_or_still(Some(&screen), Some(&still), &frames).unwrap();
+    assert!(next.content_revision > shown.content_revision);
+
+    // A picture takeover with the same id never takes a frame.
+    screen.video = None;
+    let picture = takeover_frame_or_still(Some(&screen), Some(&still), &frames).unwrap();
+    assert_eq!(picture.content_revision, still.content_revision);
+    // No takeover, nothing drawn.
+    assert!(takeover_frame_or_still(None, Some(&still), &frames).is_none());
+}

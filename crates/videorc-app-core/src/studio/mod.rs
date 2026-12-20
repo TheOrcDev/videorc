@@ -160,6 +160,7 @@ mod talk_show_start;
 pub mod warm_microphone;
 #[cfg(debug_assertions)]
 pub use stream_details::{SmokeDestinationsParitySeed, SmokeDiscordParitySeed};
+pub mod countdown;
 pub mod stream_report_store;
 pub mod takeover_microphone;
 pub mod takeover_mute;
@@ -170,6 +171,7 @@ pub mod transport;
 pub mod ui_local;
 mod vertical_leg;
 pub mod vertical_stream;
+pub mod video_takeover;
 pub mod virtual_camera;
 pub mod watchdog_alerts;
 pub mod watchdog_settings;
@@ -265,7 +267,7 @@ const NOTICE_CHANNEL_CAPACITY: usize = 64;
 /// The events the Studio reads: the include list for its client socket
 /// (`backend.ready` always arrives, before any filter). The other areas add
 /// theirs as they land (S1.6b to S1.6e).
-pub const STUDIO_EVENTS: [&str; 56] = [
+pub const STUDIO_EVENTS: [&str; 59] = [
     crate::client::names::RECORDING_STATUS,
     crate::client::names::SCENE_CHANGED,
     crate::client::names::DEVICES_CHANGED,
@@ -279,6 +281,11 @@ pub const STUDIO_EVENTS: [&str; 56] = [
     crate::chat::overlay::LAYOUT_EVENT,
     // The takeover on air mutes the microphone (`takeover_mute`).
     takeover_mute::ACTIVE_CHANGED_EVENT,
+    // Plan 268: where the video takeover on air is (the Takeover section).
+    video_takeover::PLAYBACK_EVENT,
+    // Plan 268: the countdown's clock, and the scene to show at 0:00.
+    countdown::CHANGED_EVENT,
+    countdown::FINISHED_EVENT,
     // The remotes' lists: the takeovers, the banners, the sounds and Hide
     // screen (`remote_lists`).
     remote_lists::TAKEOVERS_CHANGED_EVENT,
@@ -1354,6 +1361,9 @@ pub struct Studio<B: StudioBackend> {
     agent_publish_kick: Notify,
     /// An agent intent waits on the FIFO agents lane; the driver runs it.
     agent_intent_kick: Notify,
+    /// Plan 268: the scene to put on stream when the countdown ends.
+    countdown_scene: Mutex<Option<String>>,
+    countdown_kick: Notify,
     /// A new connection wants `agent.intent.listen` and `agents.status`.
     agent_connect_kick: Notify,
     /// The last `replay.state` the snapshot was published for: the backend
@@ -1542,6 +1552,8 @@ impl<B: StudioBackend> Studio<B> {
             agent: Mutex::new(agent::AgentLinkState::default()),
             agent_publish_kick: Notify::new(),
             agent_intent_kick: Notify::new(),
+            countdown_scene: Mutex::new(None),
+            countdown_kick: Notify::new(),
             agent_connect_kick: Notify::new(),
             last_replay_state: Mutex::new(None),
         }
@@ -1659,6 +1671,7 @@ impl<B: StudioBackend> Studio<B> {
             () = self.connect_agent_link_when_kicked() => {}
             () = self.publish_agent_surface_when_kicked() => {}
             () = self.run_agent_intents_when_kicked() => {}
+            () = self.switch_after_countdown_when_kicked() => {}
         }
     }
 
@@ -1995,6 +2008,10 @@ impl<B: StudioBackend> Studio<B> {
                 if event == crate::chat::overlay::LAYOUT_EVENT =>
             {
                 self.set_chat_overlay_layout(payload);
+            }
+            // Plan 268: the countdown ended on a scene; it goes on stream.
+            BackendEvent::Untyped { event, payload } if event == countdown::FINISHED_EVENT => {
+                self.countdown_finished(&payload);
             }
             // A takeover went on air or ended: its microphone mute follows.
             BackendEvent::Untyped { event, payload }

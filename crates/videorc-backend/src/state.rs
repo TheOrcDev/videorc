@@ -1229,6 +1229,14 @@ pub struct AppState {
     /// The soundboard player (plan 189): the decoded library, the playing
     /// voices and the session bus they go into.
     pub soundboard: Arc<crate::sound_player::SoundPlayer>,
+    /// Plan 268: the video takeover playing; its frames land in the
+    /// compositor runtime's takeover slot.
+    pub video_takeover: Arc<crate::video_takeover_player::VideoTakeoverPlayer>,
+    /// Plan 268 C1: the "Starting soon" countdown running, if any.
+    pub countdown: Arc<crate::countdown::CountdownService>,
+    /// Plan 268: the compositor's takeover slot (video frames and the
+    /// countdown's clock land here).
+    pub takeover_frames: Arc<crate::video_takeover_player::TakeoverFrames>,
     /// Chat commands (plan 226): the saved list chat delivery matches against
     /// in memory, and its publication order.
     pub chat_commands: Arc<crate::chat_commands::ChatCommandsRuntime>,
@@ -1501,6 +1509,8 @@ impl AppState {
                 .get(1)
                 .map(std::path::PathBuf::as_path),
         );
+        let compositor_runtime = initial_compositor_state();
+        let takeover_frames = compositor_runtime.takeover_frames();
         let buddy_sprite = crate::buddy_sprite::BuddySpriteSlot::new(
             &cohost_settings.persona,
             crate::overlay_layout::load_overlay_layout(&database).buddy,
@@ -1546,7 +1556,7 @@ impl AppState {
             preview_surface: Arc::new(tokio::sync::Mutex::new(initial_preview_surface_state())),
             preview_surface_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             windows_d3d11_media: Arc::new(StdMutex::new(WindowsD3d11MediaCoordinator::new())),
-            compositor: Arc::new(tokio::sync::Mutex::new(initial_compositor_state())),
+            compositor: Arc::new(tokio::sync::Mutex::new(compositor_runtime)),
             preview_cpu_ring: Arc::new(crate::preview_cpu_ring::PreviewCpuRingService::default()),
             playback_cpu_ring: Arc::new(crate::preview_cpu_ring::PreviewCpuRingService::default()),
             playback_frames: Arc::new(crate::playback_cpu_ring::PlaybackFrames::default()),
@@ -1581,6 +1591,13 @@ impl AppState {
             banner_timer_wake: Arc::new(tokio::sync::Notify::new()),
             sound_list_publication: Arc::new(StdMutex::new(())),
             soundboard: Arc::new(crate::sound_player::SoundPlayer::default()),
+            video_takeover: Arc::new(
+                crate::video_takeover_player::VideoTakeoverPlayer::with_frames(
+                    takeover_frames.clone(),
+                ),
+            ),
+            countdown: Arc::default(),
+            takeover_frames,
             chat_commands: Arc::new(crate::chat_commands::ChatCommandsRuntime::load(&database)),
             operator_command_fence: Arc::new(CommandCompletionFence::default()),
             source_transition_fence: Arc::new(CommandCompletionFence::default()),

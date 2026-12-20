@@ -504,6 +504,9 @@ pub struct CompositorRuntime {
     /// release exactly the draft it observed and never a newer gesture's.
     editor_draft_generation: u64,
     image_sources: CompositorImageCache,
+    /// Plan 268: the video takeover's latest frame, which stands in for the
+    /// takeover's still while it plays.
+    takeover_frames: Arc<crate::video_takeover_player::TakeoverFrames>,
     frame_store: CompositorFrameStore,
     stream_frame_store: Option<CompositorFrameStore>,
     /// Plan 205 S6: the Preview's own picture, the program leg ("twin"):
@@ -1634,6 +1637,10 @@ struct CompositorRenderCache {
     /// `preview.frameReady` goes out for the tick.
     benchmark: bool,
     active_image_source: Option<CompositorImageSource>,
+    /// Plan 268: the takeover's still while a video takeover plays, kept so
+    /// each tick can lay the newest frame over it.
+    active_still_source: Option<CompositorImageSource>,
+    takeover_frames: Arc<crate::video_takeover_player::TakeoverFrames>,
     background_image_source: Option<CompositorImageSource>,
     /// The banner set and the session shape it is planned against (plan 186
     /// S3): one `Arc` clone per tick, read by both legs.
@@ -1680,6 +1687,16 @@ impl CompositorRenderCache {
             compositor.reap_faded_banners(now);
             compositor.sync_live_background(now);
             *self = Self::from_runtime(&compositor);
+        } else {
+            // Plan 268: a playing video takeover moves on even when the
+            // runtime lock is contended; its slot has its own short mutex.
+            self.active_image_source = takeover_frame_or_still(
+                self.snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.active_screen.as_ref()),
+                self.active_still_source.as_ref(),
+                &self.takeover_frames,
+            );
         }
     }
 
@@ -1691,10 +1708,15 @@ impl CompositorRenderCache {
             .benchmark_scene
             .as_ref()
             .or(compositor.scene.as_ref());
-        let active_image_source = snapshot
+        let active_still_source = snapshot
             .and_then(|snapshot| snapshot.active_screen.as_ref())
             .and_then(|screen| compositor.image_sources.get(&screen.id))
             .cloned();
+        let active_image_source = takeover_frame_or_still(
+            snapshot.and_then(|snapshot| snapshot.active_screen.as_ref()),
+            active_still_source.as_ref(),
+            &compositor.takeover_frames,
+        );
         let background_image_source = snapshot
             .and_then(|snapshot| snapshot.scene.as_ref())
             .and_then(|scene| scene.background.as_ref())
@@ -1734,6 +1756,8 @@ impl CompositorRenderCache {
             capture_leased: compositor.buffer_only_run || compositor.capture_lease.is_some(),
             benchmark,
             active_image_source,
+            active_still_source,
+            takeover_frames: compositor.takeover_frames.clone(),
             background_image_source,
             banners: Arc::clone(&compositor.banners),
             banner_session_shape: compositor.banner_session_shape,
@@ -4216,6 +4240,7 @@ pub fn initial_compositor_state() -> CompositorRuntime {
             COMPOSITOR_IMAGE_CACHE_BUDGET_BYTES,
             COMPOSITOR_IMAGE_CACHE_ENTRY_BUDGET,
         ),
+        takeover_frames: Arc::default(),
         frame_store: Arc::new(StdMutex::new(FrameStore::new(2))),
         stream_frame_store: None,
         program_frame_store: Arc::new(StdMutex::new(FrameStore::new(2))),
@@ -7079,6 +7104,11 @@ impl CompositorRuntime {
         self.scene
             .as_ref()
             .and_then(|snapshot| snapshot.active_screen.clone())
+    }
+
+    /// Plan 268: the slot the video takeover player publishes into.
+    pub(crate) fn takeover_frames(&self) -> Arc<crate::video_takeover_player::TakeoverFrames> {
+        self.takeover_frames.clone()
     }
 
     fn cache_prepared_image(
@@ -14640,6 +14670,35 @@ fn takeover_rect_pixels(width: u32, height: u32) -> PixelRect {
 /// scene showing beside it.
 const TAKEOVER_CONTAIN: bool = false;
 
+/// Plan 268: what the takeover layer draws this tick: the video takeover's
+/// newest frame when one has landed, otherwise its still (the video's first
+/// frame, or a picture takeover's picture). A frame keeps the still's path,
+/// so every check that names the takeover by its file keeps working.
+fn takeover_frame_or_still(
+    active_screen: Option<&StreamScreen>,
+    still: Option<&CompositorImageSource>,
+    frames: &crate::video_takeover_player::TakeoverFrames,
+) -> Option<CompositorImageSource> {
+    let screen = active_screen?;
+    let moves = screen.video.is_some() || screen.id == crate::countdown::COUNTDOWN_SCREEN_ID;
+    if moves && let Some(frame) = frames.latest_for(&screen.id) {
+        return Some(CompositorImageSource {
+            image_path: still
+                .map(|still| still.image_path.clone())
+                .unwrap_or_else(|| screen.image_path.clone()),
+            file_revision: None,
+            width: Some(frame.width),
+            height: Some(frame.height),
+            rgba: None,
+            bgra: Some(frame.bgra.clone()),
+            content_revision: frame.revision,
+            state: "live".to_string(),
+            message: None,
+        });
+    }
+    still.cloned()
+}
+
 fn takeover_blit_options() -> SourceRenderOptions {
     image_blit_options(SceneCrop::none(), TAKEOVER_CONTAIN)
 }
@@ -17474,6 +17533,8 @@ mod tests {
                 simulcast_transition: None,
                 editor_draft: None,
                 active_image_source: None,
+                active_still_source: None,
+                takeover_frames: Arc::default(),
                 background_image_source: None,
                 banners: Arc::new(BannerSet::default()),
                 banner_session_shape: None,
@@ -30054,6 +30115,7 @@ mod tests {
             status: StreamScreenStatus::Ready,
             created_at: "2026-06-04T00:00:00Z".to_string(),
             updated_at: "2026-06-04T00:00:00Z".to_string(),
+            video: None,
         }
     }
 }
@@ -31101,6 +31163,7 @@ mod banner_tests {
                 status: StreamScreenStatus::Ready,
                 created_at: String::new(),
                 updated_at: String::new(),
+                video: None,
             }),
         };
         // A 16x9 white takeover (contained, so the aspect fills the canvas).
@@ -33641,6 +33704,7 @@ mod live_background_metal_tests {
             status: crate::protocol::StreamScreenStatus::Ready,
             created_at: String::new(),
             updated_at: String::new(),
+            video: None,
         }
     }
 

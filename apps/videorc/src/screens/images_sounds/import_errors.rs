@@ -112,6 +112,32 @@ mod tests {
         (notice.kind, notice.title, notice.description, notice.id)
     }
 
+    /// Plan 268 (review fix): a video takeover refusal reaches the toast as
+    /// written, as a warning, under takeover wording, not a generic
+    /// "Couldn't import the image".
+    #[test]
+    fn a_video_takeover_refusal_is_said_as_written() {
+        use videorc_app_core::assets::{takeover_import_object, takeover_refusal};
+        use videorc_protocol::takeover_video::REFUSAL_TOO_LONG;
+        let failures = [rpc(
+            "screens.importVideo",
+            "screen-import-failed",
+            &format!("screens.importVideo: {REFUSAL_TOO_LONG}"),
+        )];
+        let (kind, title, description, _) = shown(import_failure_notice(
+            &failures,
+            takeover_refusal,
+            UserErrorContext {
+                action: "import",
+                object: takeover_import_object(1),
+            },
+            "takeover-import",
+        ));
+        assert_eq!(kind, NoticeKind::Warning);
+        assert_eq!(title, "Couldn't import the takeover");
+        assert_eq!(description.as_deref(), Some(REFUSAL_TOO_LONG));
+    }
+
     #[test]
     fn nothing_failed_says_nothing() {
         assert!(import_failure_notice(&[], no_refusal, IMAGES, "takeover-import").is_none());
