@@ -218,11 +218,26 @@ const DSHOW_DROPOUT_FRAMES: i64 = DSHOW_STAMP_JITTER.as_millis() as i64 * 48;
 /// last pre-stall anchor, one packet plus the stall behind. Every anchor maps
 /// through the same graph clock, so that extrapolation is as exact as the
 /// anchor's own bracket; `max_capture_age`, not this window, decides what a
-/// stall loses (twice it, so the age check always judges first). It follows
+/// stall within it loses (twice it, so the age check judges first). It follows
 /// the DirectShow age limit: at 200 ms against a 250 ms limit, a 210 to 250 ms
 /// stall stopped the worker here before the age check could keep its burst.
+/// A longer stall's burst runs past the window: see
+/// [`DSHOW_STALL_BURST_LIMIT_FRAMES`].
 const DSHOW_STALL_ALLOWANCE: Duration =
     Duration::from_millis(2 * BUS_DEADLINE_MAX_CAPTURE_AGE.as_millis() as u64);
+/// How much PCM a delivery-stamped burst may drop past the stall allowance
+/// before the worker stops. With the backend paused for 2 s (#3214, a real
+/// USB microphone, 2026-12-20), the worker's stderr pipe filled, its capture
+/// thread blocked on its own clock line, and the held buffers came out in a
+/// burst whose PCM lay up to 0.8 s past the last pre-stall anchor: the
+/// window stopped the worker, and the session lost 4 s to the reopen. That
+/// audio is stale: inside the window the age check drops it too. So a packet
+/// past the window, or older than every anchor the ring still holds, is
+/// dropped as lost audio. Its count still
+/// advances, and the clock maps again once the count reaches the anchors the
+/// burst brought. A clock whose PCM never comes back inside the window is
+/// broken, and stops the worker after this much.
+const DSHOW_STALL_BURST_LIMIT_FRAMES: u64 = 5 * 48_000;
 
 /// The worker names the check a refused packet failed (`reason=wall-bracket
 /// sample_100ns=...`). A field stop 32 s into an idle session carried no
@@ -663,6 +678,9 @@ struct CaptureClock {
     last_end_pts: Option<i64>,
     /// Delivery-stamped packets mapped past the moment their PCM was read.
     ahead: AheadClamps,
+    /// PCM frames dropped in a row after a capture stall
+    /// ([`DSHOW_STALL_BURST_LIMIT_FRAMES`]).
+    stall_run_frames: u64,
 }
 
 /// Delivery-stamped packets whose mapped end lay past the moment their PCM
@@ -726,15 +744,30 @@ impl CaptureClock {
         self.interval_at(packet, packet.pts, now)
     }
 
-    /// `packet.pts` is the sample-count position; `clock_pts` (same 1/48000 s
-    /// scale) is the stamp matched against the capture clock anchors. They
-    /// differ only for DirectShow, whose stamps `PulseTimeline` smooths.
+    /// [`Self::map_at`] for a packet the clock must map: in a test, a dropped
+    /// packet is an error.
+    #[cfg(test)]
     fn interval_at(
         &mut self,
         packet: PcmDescription,
         clock_pts: i64,
         now: Instant,
     ) -> Result<(u64, Instant)> {
+        self.map_at(packet, clock_pts, now)?
+            .context("PCM was dropped after a capture stall")
+    }
+
+    /// `packet.pts` is the sample-count position; `clock_pts` (same 1/48000 s
+    /// scale) is the stamp matched against the capture clock anchors. They
+    /// differ only for DirectShow, whose stamps `PulseTimeline` smooths.
+    /// `None`: a delivery-stamped packet dropped after a capture stall
+    /// ([`DSHOW_STALL_BURST_LIMIT_FRAMES`]); its count and sequence advance.
+    fn map_at(
+        &mut self,
+        packet: PcmDescription,
+        clock_pts: i64,
+        now: Instant,
+    ) -> Result<Option<(u64, Instant)>> {
         if self.last_sequence.is_none() && packet.sequence != 0 {
             bail!("Initial PCM metadata is missing");
         }
@@ -749,12 +782,26 @@ impl CaptureClock {
         // so the microsecond product overflows i64 (release test 147).
         let pts_us = i64::try_from(i128::from(clock_pts) * 1_000_000 / 48000)
             .context("PCM timestamp overflow")?;
-        let anchor = *self
+        let Some(anchor) = self
             .anchors
             .iter()
             .rev()
             .find(|anchor| anchor.pts_us <= pts_us + 25)
-            .context("PCM has no exact capture clock anchor")?;
+            .copied()
+        else {
+            // Every anchor left is newer than this PCM: a delivery-stamped
+            // burst pushed its held buffers' late stamps past the last
+            // pre-stall anchor, and the ring has let that one go.
+            if self
+                .anchors
+                .front()
+                .is_some_and(|anchor| !anchor.stamp_jitter.is_zero())
+            {
+                return self
+                    .drop_after_stall(packet, "PCM has no exact capture clock anchor".into());
+            }
+            bail!("PCM has no exact capture clock anchor");
+        };
         // PCM may start up to one packet after its anchor (plus 25 µs of
         // resampler slack). A 500 ms DirectShow packet (plan 195 W2) is as
         // valid as a 10 ms one; only an anchor of unknown length keeps the
@@ -773,12 +820,18 @@ impl CaptureClock {
             + slack_us
             + stall_allowance_us;
         if delta_us < -slack_us || delta_us > max_delta_us {
-            bail!(
+            let reason = format!(
                 "PCM lies outside its captured packet clock interval (pcm at {pts_us} us is {delta_us} us past its anchor at {} us; allowed -{slack_us}..{max_delta_us} us for a {}-frame packet)",
-                anchor.pts_us,
-                packet.frames
+                anchor.pts_us, packet.frames
             );
+            // A delivery-stamped burst past the stall allowance is stale
+            // audio, not a broken clock (#3214).
+            if stall_allowance_us > 0 && delta_us > max_delta_us {
+                return self.drop_after_stall(packet, reason);
+            }
+            bail!("{reason}");
         }
+        self.stall_run_frames = 0;
         let start = if delta_us >= 0 {
             anchor
                 .captured_start
@@ -815,7 +868,37 @@ impl CaptureClock {
                 .context("PCM timestamp overflow")?,
         );
         let first = *self.first_pts.get_or_insert(packet.pts);
-        Ok((((packet.pts - first) as u64) * 1_000_000 / 48000, end))
+        Ok(Some((
+            ((packet.pts - first) as u64) * 1_000_000 / 48000,
+            end,
+        )))
+    }
+
+    /// Drops a delivery-stamped packet the clock cannot vouch for after a
+    /// capture stall, and keeps its sequence and count, so the next packet
+    /// follows it and the bus reads the gap as lost audio. Past
+    /// [`DSHOW_STALL_BURST_LIMIT_FRAMES`] in a row, `reason` stops the worker.
+    fn drop_after_stall(
+        &mut self,
+        packet: PcmDescription,
+        reason: String,
+    ) -> Result<Option<(u64, Instant)>> {
+        let run = self.stall_run_frames + packet.frames as u64;
+        if run > DSHOW_STALL_BURST_LIMIT_FRAMES {
+            bail!(
+                "{reason}, after {} ms of PCM dropped past it",
+                self.stall_run_frames * 1_000 / 48_000
+            );
+        }
+        self.stall_run_frames = run;
+        self.last_sequence = Some(packet.sequence);
+        self.last_end_pts = Some(
+            packet
+                .pts
+                .checked_add(packet.frames as i64)
+                .context("PCM timestamp overflow")?,
+        );
+        Ok(None)
     }
 }
 
@@ -1916,11 +1999,13 @@ struct CaptureDiagnostics {
     pcm_frames: u64,
     pcm_gap_frames: u64,
     max_pcm_gap_frames: u64,
-    /// Frames the worker dropped, by cause: older than `max_capture_age`, or
-    /// refused by a full queue to the session bus. The bus counts both as one
-    /// producer loss, so only this line tells them apart.
+    /// Frames the worker dropped, by cause: older than `max_capture_age`,
+    /// refused by a full queue to the session bus, or a burst past the clock's
+    /// stall allowance ([`DSHOW_STALL_BURST_LIMIT_FRAMES`]). The bus counts
+    /// them all as one producer loss, so only this line tells them apart.
     stale_dropped_frames: u64,
     queue_full_dropped_frames: u64,
+    after_stall_dropped_frames: u64,
     last_drop_logged: Option<Instant>,
     /// A packet reached the queue since the last drop line.
     delivered_since_drop_logged: bool,
@@ -1930,12 +2015,15 @@ struct CaptureDiagnostics {
 enum CaptureDrop {
     Stale,
     QueueFull,
+    /// A delivery-stamped burst past the stall allowance; it carries no age.
+    AfterStall,
 }
 impl CaptureDrop {
     fn label(self) -> &'static str {
         match self {
             Self::Stale => "stale",
             Self::QueueFull => "queue-full",
+            Self::AfterStall => "after-stall",
         }
     }
 }
@@ -1956,6 +2044,7 @@ impl CaptureDiagnostics {
         match cause {
             CaptureDrop::Stale => self.stale_dropped_frames += frames,
             CaptureDrop::QueueFull => self.queue_full_dropped_frames += frames,
+            CaptureDrop::AfterStall => self.after_stall_dropped_frames += frames,
         }
         if self
             .last_drop_logged
@@ -1977,6 +2066,7 @@ impl CaptureDiagnostics {
             age_ms = age.as_millis() as u64,
             stale_dropped_frames = self.stale_dropped_frames,
             queue_full_dropped_frames = self.queue_full_dropped_frames,
+            after_stall_dropped_frames = self.after_stall_dropped_frames,
             "Capture worker dropped a packet"
         );
     }
@@ -2114,6 +2204,7 @@ fn assemble_pcm_with(
         first_pts: None,
         last_end_pts: None,
         ahead: AheadClamps::default(),
+        stall_run_frames: 0,
     };
     let mut queued = VecDeque::<u8>::new();
     let mut diagnostics = CaptureDiagnostics::default();
@@ -2251,7 +2342,17 @@ fn assemble_pcm_with(
             bail!("Capture PCM contains a non-finite sample");
         }
         diagnostics.pcm(packet, clock.last_end_pts);
-        let (timestamp_micros, captured_at) = clock.interval_at(packet, clock_pts, time.now())?;
+        let Some((timestamp_micros, captured_at)) = clock.map_at(packet, clock_pts, time.now())?
+        else {
+            stats.record_dropped_frames(packet.frames as u64);
+            diagnostics.dropped(
+                CaptureDrop::AfterStall,
+                packet.frames as u64,
+                Duration::ZERO,
+                time.now(),
+            );
+            continue;
+        };
         if time.now().saturating_duration_since(last_diagnostic) >= Duration::from_secs(5) {
             tracing::info!(
                 packets = diagnostics.packets,
@@ -2265,6 +2366,7 @@ fn assemble_pcm_with(
                 max_pcm_gap_frames = diagnostics.max_pcm_gap_frames,
                 stale_dropped_frames = diagnostics.stale_dropped_frames,
                 queue_full_dropped_frames = diagnostics.queue_full_dropped_frames,
+                after_stall_dropped_frames = diagnostics.after_stall_dropped_frames,
                 held_late_packets = pulse.delivery.held_late,
                 lost_audio_events = pulse.delivery.lost,
                 clock_resyncs = pulse.delivery.resynced,
@@ -2338,6 +2440,7 @@ mod tests {
                 first_pts: None,
                 last_end_pts: None,
                 ahead: AheadClamps::default(),
+                stall_run_frames: 0,
             };
             let result = clock.interval(
                 PcmDescription {
@@ -2606,6 +2709,7 @@ mod tests {
             first_pts: None,
             last_end_pts: None,
             ahead: AheadClamps::default(),
+            stall_run_frames: 0,
         }
     }
     fn pcm(n: u64, pts: i64, frames: usize) -> String {
@@ -3022,6 +3126,7 @@ mod tests {
             first_pts: None,
             last_end_pts: None,
             ahead: AheadClamps::default(),
+            stall_run_frames: 0,
         };
         for (stamp, delay, callback) in records {
             clock
@@ -3076,6 +3181,7 @@ mod tests {
             first_pts: None,
             last_end_pts: None,
             ahead: AheadClamps::default(),
+            stall_run_frames: 0,
         };
         exact
             .push(anchor(2595, 50.0, 325.9, Duration::ZERO))
@@ -3104,6 +3210,7 @@ mod tests {
             first_pts: None,
             last_end_pts: None,
             ahead: AheadClamps::default(),
+            stall_run_frames: 0,
         };
         let count = late_ms.len() as i64;
         let mut timeline = PulseTimeline::default();
@@ -3311,15 +3418,34 @@ mod tests {
             .collect()
     }
 
-    /// Runs `run` through the production clock records, placement and
-    /// interval mapping. Each PCM record is mapped `latency` after its
-    /// buffer's callback, as the assembler reads it. Returns each packet's
-    /// sample position and its mapped end, in µs on the run's clock, and the
-    /// packets the clock had to pull back to their read.
+    /// [`map_deliveries_dropping`] for a run whose every packet must map.
     fn map_deliveries(
         run: &[Delivery],
         latency: Duration,
     ) -> Result<(Vec<(i64, i64)>, AheadClamps)> {
+        let (mapped, ahead) = map_deliveries_dropping(run, latency)?;
+        let mapped = mapped
+            .into_iter()
+            .enumerate()
+            .map(|(n, (position, end))| {
+                end.map(|end| (position, end))
+                    .with_context(|| format!("packet {n} was dropped"))
+            })
+            .collect::<Result<_>>()?;
+        Ok((mapped, ahead))
+    }
+
+    /// Each packet's sample position and mapped end (`None`: dropped), and the
+    /// packets the clock pulled back to their read.
+    type MappedRun = (Vec<(i64, Option<i64>)>, AheadClamps);
+
+    /// Runs `run` through the production clock records, placement and
+    /// interval mapping. Each PCM record is mapped `latency` after its
+    /// buffer's callback, as the assembler reads it. Returns each packet's
+    /// sample position and its mapped end (`None`: dropped after a capture
+    /// stall), in µs on the run's clock, and the packets the clock had to
+    /// pull back to their read.
+    fn map_deliveries_dropping(run: &[Delivery], latency: Duration) -> Result<MappedRun> {
         let pair = ClockPair::sample().unwrap();
         let wall_origin_100ns = pair.wall_ns as i64 / 100;
         let mut clock = CaptureClock {
@@ -3328,6 +3454,7 @@ mod tests {
             first_pts: None,
             last_end_pts: None,
             ahead: AheadClamps::default(),
+            stall_run_frames: 0,
         };
         let mut timeline = PulseTimeline::default();
         let mut mapped = Vec::new();
@@ -3343,20 +3470,23 @@ mod tests {
                 timeline.place_delivery_stamped(delivery.stamp_ms * 48, 960, DSHOW_DROPOUT_FRAMES);
             let now =
                 pair.monotonic + Duration::from_millis(delivery.delivered_ms as u64) + latency;
-            let (_, end) = clock.interval_at(
-                PcmDescription {
-                    sequence: n as u64,
-                    pts: position,
-                    frames: 960,
-                },
-                clock_pts,
-                now,
-            )?;
-            let end_us = if end >= pair.monotonic {
-                end.duration_since(pair.monotonic).as_micros() as i64
-            } else {
-                -(pair.monotonic.duration_since(end).as_micros() as i64)
-            };
+            let end_us = clock
+                .map_at(
+                    PcmDescription {
+                        sequence: n as u64,
+                        pts: position,
+                        frames: 960,
+                    },
+                    clock_pts,
+                    now,
+                )?
+                .map(|(_, end)| {
+                    if end >= pair.monotonic {
+                        end.duration_since(pair.monotonic).as_micros() as i64
+                    } else {
+                        -(pair.monotonic.duration_since(end).as_micros() as i64)
+                    }
+                });
             mapped.push((position, end_us));
         }
         Ok((mapped, clock.ahead))
@@ -3425,6 +3555,124 @@ mod tests {
         assert!(
             mapped.0.windows(2).all(|pair| pair[1].0 - pair[0].0 == 960),
             "a stall is not lost audio: {mapped:?}"
+        );
+    }
+
+    #[test]
+    fn a_stall_longer_than_its_window_drops_the_burst_and_keeps_the_worker() {
+        // #3214, a real USB microphone with the backend suspended for 2 s
+        // (2026-12-20): the worker's stderr pipe filled, its capture thread
+        // blocked on its own clock line, and the held buffers came out a
+        // millisecond apart. Each burst packet's PCM lay further past the
+        // last pre-stall anchor, and the first past the stall allowance
+        // stopped the worker ("PCM lies outside its captured packet clock
+        // interval (... 540000 us past its anchor ...)" here, 799645 us in
+        // the run); the session reopened the microphone and lost 4 s.
+        let burst = 1_000..3_000;
+        let run = deliveries(250, |k| {
+            let normal = 20 * k as i64 + 20;
+            if burst.contains(&normal) {
+                burst.end - normal
+            } else {
+                0
+            }
+        });
+        let (mapped, ahead) = map_deliveries_dropping(&run, Duration::from_millis(1)).unwrap();
+        // The held buffers: the stall's, and the burst's drain behind them.
+        let held = |k: usize| run[k].delivered_ms > 20 * k as i64 + 20;
+        let dropped: Vec<usize> = (0..run.len()).filter(|k| mapped[*k].1.is_none()).collect();
+        // Only held PCM is dropped, in one run from the first packet past the
+        // window to the burst's own stamps, and well inside the limit.
+        assert!(!dropped.is_empty(), "{mapped:?}");
+        assert!(dropped.iter().all(|k| held(*k)), "{dropped:?}");
+        assert_eq!(
+            dropped.last().unwrap() - dropped[0] + 1,
+            dropped.len(),
+            "{dropped:?}"
+        );
+        assert!(dropped.len() as u64 * 960 < DSHOW_STALL_BURST_LIMIT_FRAMES);
+        // A stall is still not lost audio: the count stays contiguous across
+        // the dropped packets.
+        assert!(
+            mapped.windows(2).all(|pair| pair[1].0 - pair[0].0 == 960),
+            "{mapped:?}"
+        );
+        // Once the burst has drained, every packet maps near its read again.
+        let after: Vec<usize> = (dropped.last().unwrap() + 1..run.len())
+            .filter(|k| !held(*k))
+            .collect();
+        assert!(after.len() > 80, "{after:?}");
+        for k in after {
+            let end_us = mapped[k]
+                .1
+                .unwrap_or_else(|| panic!("packet {k} after the burst dropped"));
+            let read_us = (run[k].delivered_ms + 1) * 1_000;
+            assert!(
+                end_us <= read_us + DSHOW_STAMP_JITTER.as_micros() as i64,
+                "packet {k} ends {end_us} us, past its read at {read_us} us"
+            );
+        }
+        assert_eq!(ahead, AheadClamps::default(), "{mapped:?}");
+    }
+
+    #[test]
+    fn a_delivery_stamped_clock_that_never_comes_back_still_stops_the_worker() {
+        // The drop is for a burst. A stamp stream that stops while its PCM
+        // runs on is a broken clock: it stops the worker once the run passes
+        // the limit, with the window's own reason. An exact clock still stops
+        // on its first packet past the window.
+        let now = Instant::now();
+        let clock_with = |stamp_jitter: Duration| CaptureClock {
+            anchors: VecDeque::from([CaptureAnchor {
+                pts_us: 0,
+                captured_start: now,
+                input_duration: Some(Duration::from_millis(20)),
+                uncertainty: Duration::from_millis(1),
+                stamp_jitter,
+            }]),
+            last_sequence: None,
+            first_pts: None,
+            last_end_pts: None,
+            ahead: AheadClamps::default(),
+            stall_run_frames: 0,
+        };
+        let packet = |n: u64| PcmDescription {
+            sequence: n,
+            pts: n as i64 * 960,
+            frames: 960,
+        };
+        let read = now + Duration::from_secs(60);
+        let mut stamped = clock_with(DSHOW_STAMP_JITTER);
+        let (mut mapped, mut dropped) = (0_u64, 0_u64);
+        let error = loop {
+            let n = mapped + dropped;
+            match stamped.map_at(packet(n), packet(n).pts, read) {
+                Ok(Some(_)) => {
+                    assert_eq!(dropped, 0, "packet {n} mapped after the drops began");
+                    mapped += 1;
+                }
+                Ok(None) => dropped += 1,
+                Err(error) => break error,
+            }
+        };
+        // One packet, its jitter and the allowance: 0.52 s maps, 0.54 s not.
+        assert_eq!(mapped, 27);
+        assert_eq!(dropped * 960, DSHOW_STALL_BURST_LIMIT_FRAMES);
+        let error = error.to_string();
+        assert!(
+            error.starts_with("PCM lies outside its captured packet clock interval")
+                && error.ends_with("after 5000 ms of PCM dropped past it"),
+            "{error}"
+        );
+
+        let error = clock_with(Duration::ZERO)
+            .map_at(packet(0), packet(30).pts, read)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("PCM lies outside its captured packet clock interval")
+                && !error.contains("dropped past it"),
+            "{error}"
         );
     }
 
@@ -3507,6 +3755,7 @@ mod tests {
                 first_pts: None,
                 last_end_pts: None,
                 ahead: AheadClamps::default(),
+                stall_run_frames: 0,
             };
             let result = clock.interval(
                 PcmDescription {
