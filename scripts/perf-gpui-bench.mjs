@@ -80,7 +80,10 @@ import {
   round,
   summarize,
   isCargoProfileBinary,
-  cargoBinaryLayout
+  cargoBinaryLayout,
+  binaryPredatesCheckoutHead,
+  ownedTreeKill,
+  pythonCommand
 } from './lib/perf-gpui-bench.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
@@ -277,30 +280,55 @@ async function launch({ args, runDir, label, env = {} }) {
   }
   const lines = []
   const loadAtLaunch = load1()
-  const app = await launchDevApp({
-    env: {
-      VIDEORC_APP: 'gpui',
-      VIDEORC_GPUI_APP_BINARY: args.binary,
-      VIDEORC_SMOKE_COMMAND_SERVER: '1',
-      VIDEORC_SMOKE_STATE_DIR: stateDir,
-      VIDEORC_APP_DATA_DIR: appDataDir,
-      VIDEORC_USER_DATA_DIR: join(stateDir, 'profile'),
-      // No real camera or microphone ever. `--camera fixture` lists the
-      // committed fixture camera (a dev backend only: a release backend
-      // refuses it, and refuses test-pattern frames to the Preview).
-      VIDEORC_FIXTURE_CAMERA: args.camera === 'fixture' ? SMOKE_FIXTURE_CAMERA_DIR : '',
-      // The smoke run's ring light is invisible unless this asks (plan 263).
-      ...(args.ringLight === 'visible' ? { VIDEORC_RING_LIGHT_VISIBLE: '1' } : {}),
-      ...env
-    },
-    timeoutMs: 120000,
-    requiredMarkers: ['backend-ready', 'preview-motion-ready'],
-    onLine: (line) => {
-      // The launcher consumes these handshakes. Never persist their tokens.
-      if (!line.includes('[smoke] backend-ready') && !line.includes('[smoke] preview-motion-ready'))
-        lines.push(`${(performance.now() / 1000).toFixed(3)} ${line}`)
+  // Ctrl-C between spawn and readiness: the app is not in `cleanups` yet, so
+  // stop its own tree here. Removed once the launch settles (`stop` takes over).
+  let spawnedPid = null
+  const stopBeforeReady = () => {
+    if (spawnedPid === null) return
+    const kill = ownedTreeKill(spawnedPid)
+    if (kill.command) spawnSync(kill.command, kill.args, { stdio: 'ignore' })
+    else {
+      try {
+        process.kill(kill.group, kill.signal)
+      } catch {}
     }
-  })
+  }
+  let app
+  try {
+    app = await launchDevApp({
+      onSpawn: (pid) => {
+        spawnedPid = pid
+        cleanups.add(stopBeforeReady)
+      },
+      env: {
+        VIDEORC_APP: 'gpui',
+        VIDEORC_GPUI_APP_BINARY: args.binary,
+        VIDEORC_SMOKE_COMMAND_SERVER: '1',
+        VIDEORC_SMOKE_STATE_DIR: stateDir,
+        VIDEORC_APP_DATA_DIR: appDataDir,
+        VIDEORC_USER_DATA_DIR: join(stateDir, 'profile'),
+        // No real camera or microphone ever. `--camera fixture` lists the
+        // committed fixture camera (a dev backend only: a release backend
+        // refuses it, and refuses test-pattern frames to the Preview).
+        VIDEORC_FIXTURE_CAMERA: args.camera === 'fixture' ? SMOKE_FIXTURE_CAMERA_DIR : '',
+        // The smoke run's ring light is invisible unless this asks (plan 263).
+        ...(args.ringLight === 'visible' ? { VIDEORC_RING_LIGHT_VISIBLE: '1' } : {}),
+        ...env
+      },
+      timeoutMs: 120000,
+      requiredMarkers: ['backend-ready', 'preview-motion-ready'],
+      onLine: (line) => {
+        // The launcher consumes these handshakes. Never persist their tokens.
+        if (
+          !line.includes('[smoke] backend-ready') &&
+          !line.includes('[smoke] preview-motion-ready')
+        )
+          lines.push(`${(performance.now() / 1000).toFixed(3)} ${line}`)
+      }
+    })
+  } finally {
+    cleanups.delete(stopBeforeReady)
+  }
   const smoke = app.connections['preview-motion-ready']
   const backend = app.connections['backend-ready']
   // The app is up: from here a Ctrl-C or a failed connect stops it.
@@ -1146,7 +1174,7 @@ async function libraryRun({ args, runDir, results }) {
   results.library.push(r)
 }
 
-/** Copies the newest recording's row N-1 times, with new ids (a python3 -I sqlite3 script). */
+/** Copies the newest recording's row N-1 times, with new ids (a Python -I sqlite3 script). */
 function cloneSessions(dbPath, n) {
   const script = `
 import sqlite3, sys, uuid
@@ -1163,10 +1191,19 @@ for i in range(int(sys.argv[2]) - 1):
 db.commit()
 print(db.execute("select count(*) from sessions").fetchone()[0])
 `
-  const result = spawnSync('python3', ['-I', '-c', script, dbPath, String(n)], {
-    encoding: 'utf8'
-  })
-  if (result.status !== 0) throw new Error(`library seed failed: ${result.stderr}`)
+  const python = pythonCommand()
+  const result = spawnSync(
+    python.command,
+    [...python.args, '-I', '-c', script, dbPath, String(n)],
+    { encoding: 'utf8' }
+  )
+  if (result.error || result.status !== 0) {
+    const detail = [result.error?.message, result.stderr].filter(Boolean).join(' ').trim()
+    throw new Error(
+      `library seed failed: could not run "${[python.command, ...python.args].join(' ')}" (${detail || `exit ${result.status}`}). ` +
+        'Install Python 3 (on Windows, the python.org launcher `py -3`) or set VIDEORC_SMOKE_PYTHON_PATH.'
+    )
+  }
   return Number(result.stdout.trim())
 }
 
@@ -1179,17 +1216,25 @@ async function main() {
     layout.checkout
       ? spawnSync('git', ['-C', layout.checkout, ...gitArgs], { encoding: 'utf8' }).stdout?.trim()
       : ''
+  const binaryModifiedAt = statSync(args.binary).mtime.toISOString()
+  const binaryCheckoutHeadCommittedAt = binaryGit('log', '-1', '--format=%cI') || null
   const meta = {
     binary: args.binary,
-    // The bench script's own revision. `binaryGit` names the checkout the
-    // binary was built in, which can be another worktree.
+    // The bench script's own revision. The `binaryCheckout*` fields are
+    // checkout metadata, not verified build provenance: they describe the
+    // checkout the binary sits in, which may have moved on since the build.
     git: spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
-    binaryGit: binaryGit('rev-parse', 'HEAD') || null,
+    binaryCheckoutHead: binaryGit('rev-parse', 'HEAD') || null,
+    binaryCheckoutHeadCommittedAt,
     // Tracked edits that may or may not be in the build.
     binaryCheckoutDirty: layout.checkout
       ? Boolean(binaryGit('status', '--porcelain', '--untracked-files=no'))
       : null,
-    binaryModifiedAt: statSync(args.binary).mtime.toISOString(),
+    binaryModifiedAt,
+    binaryPredatesCheckoutHead: binaryPredatesCheckoutHead({
+      binaryModifiedAt,
+      headCommittedAt: binaryCheckoutHeadCommittedAt
+    }),
     buildProfile: layout.profile,
     windowsHost: windows ? await windowsHostInfo() : null,
     startedAt: new Date().toISOString(),
@@ -1205,6 +1250,11 @@ async function main() {
         }).trim()
   }
   log(`out ${args.out}; load ${load1()}; ${meta.host}`)
+  if (meta.binaryPredatesCheckoutHead) {
+    log(
+      'warning: the binary is older than its checkout HEAD commit, so it may not match that HEAD. Rebuild before comparing.'
+    )
+  }
   for (let run = 0; run < args.runs; run += 1) {
     const runDir = join(args.out, `run-${run + 1}`)
     mkdirSync(runDir, { recursive: true })

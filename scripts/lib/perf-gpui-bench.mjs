@@ -362,3 +362,38 @@ export function cargoBinaryLayout(binary) {
   const checkout = parts.slice(0, -6).join('') || null
   return { checkout, profile: parts.at(-3) }
 }
+
+/**
+ * The Python used for the Library seed (`cloneSessions`). Windows has no
+ * `python3` on a stock install (often a Store stub), so it uses the python.org
+ * launcher; `VIDEORC_SMOKE_PYTHON_PATH` names any interpreter instead.
+ */
+export function pythonCommand({ platform = process.platform, env = process.env } = {}) {
+  const override = env.VIDEORC_SMOKE_PYTHON_PATH
+  if (override) return { command: override, args: [] }
+  if (platform === 'win32') return { command: 'py', args: ['-3'] }
+  return { command: 'python3', args: [] }
+}
+
+/**
+ * Whether the binary is older than the checkout's HEAD commit: true means the
+ * binary may not be built from that HEAD. Null when either time is missing.
+ */
+export function binaryPredatesCheckoutHead({ binaryModifiedAt, headCommittedAt }) {
+  const modified = Date.parse(binaryModifiedAt)
+  const committed = Date.parse(headCommittedAt)
+  if (!Number.isFinite(modified) || !Number.isFinite(committed)) return null
+  return modified < committed
+}
+
+/**
+ * How a pre-ready stop reaches the app's own tree. POSIX: the launcher starts
+ * the app detached, so it leads its own process group and `-pid` names the
+ * group. Windows: `taskkill /T` walks the recorded PID's tree (no name kills).
+ */
+export function ownedTreeKill(pid, { platform = process.platform } = {}) {
+  if (platform === 'win32') {
+    return { command: 'taskkill', args: ['/PID', String(pid), '/T', '/F'] }
+  }
+  return { group: -pid, signal: 'SIGTERM' }
+}

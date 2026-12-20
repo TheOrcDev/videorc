@@ -226,6 +226,37 @@ test('a stalled Windows preview says why and what the ring writer did', () => {
       windowsPreviewProgress({ ...start, ring: ring(9, 4) }, { ...stalled, ring: ring(1, 1) })
     )
   )
+  // Same handle: the delta is kept. A new handle or a falling ringsCreated: unknown.
+  const handled = (handle, created, written, idle) => ({
+    ...ring(written, idle),
+    ringsCreated: created,
+    ring: { handle }
+  })
+  assert.deepEqual(
+    windowsPreviewProgress(
+      { ...start, ring: handled('Local\\a', 1, 9, 4) },
+      { ...stalled, ring: handled('Local\\a', 1, 9, 34) }
+    ).ring,
+    { written: 0, idle: 30, withoutPixels: 0, skipped: 0 }
+  )
+  assert.ok(
+    !(
+      'ring' in
+      windowsPreviewProgress(
+        { ...start, ring: handled('Local\\a', 1, 9, 4) },
+        { ...stalled, ring: handled('Local\\b', 2, 39, 34) }
+      )
+    )
+  )
+  assert.ok(
+    !(
+      'ring' in
+      windowsPreviewProgress(
+        { ...start, ring: handled('Local\\a', 2, 9, 4) },
+        { ...stalled, ring: handled('Local\\a', 1, 39, 34) }
+      )
+    )
+  )
   // An advancing preview carries no stale reason.
   const live = { ...start, atMs: 1000, presented: 39, presentedFrameId: 39, message: 'old' }
   assert.ok(!('reason' in windowsPreviewProgress(start, live)))
@@ -247,8 +278,18 @@ test('a release backend holding the Preview off the test pattern is named, not c
   }
   const log =
     'WARN videorc_backend::compositor::preview_frame_lease: preview backstop: refusing a frame composed from a test-pattern scene to the Preview on run 1'
-  assert.equal(labelPreviewBackstop(held, log).state, 'held-by-backstop')
+  // The state stays `no-progress`: the log cannot say what held this interval.
+  const labelled = labelPreviewBackstop(held, log)
+  assert.equal(labelled.state, 'no-progress')
+  assert.equal(labelled.likelyCause, 'held-by-backstop')
+  assert.match(labelled.reason, /^Likely held/)
   assert.equal(labelPreviewBackstop(held, 'other lines').state, 'no-progress')
+  assert.ok(!('likelyCause' in labelPreviewBackstop(held, 'other lines')))
+  // An unavailable or not-live preview keeps its own state, whatever the log says.
+  const unavailable = { state: 'unavailable', commitsPerSecond: null, reason: 'no sample' }
+  assert.equal(labelPreviewBackstop(unavailable, log), unavailable)
+  const notLive = { state: 'not-live', commitsPerSecond: null }
+  assert.equal(labelPreviewBackstop(notLive, log), notLive)
   const advancing = { state: 'advancing', commitsPerSecond: 30 }
   assert.equal(labelPreviewBackstop(advancing, log), advancing)
   assert.equal(labelPreviewBackstop(null, log), null)
@@ -260,7 +301,7 @@ test('scene switches a held Preview never shows are named, not averaged as missi
     { ackMs: 1, presentedMs: null },
     { ackMs: 2, presentedMs: null }
   ]
-  assert.match(sceneSwitchHeldReason(none, log), /refuses test-pattern frames/)
+  assert.match(sceneSwitchHeldReason(none, log), /Likely held/)
   assert.equal(sceneSwitchHeldReason(none, 'no backstop here'), null)
   assert.equal(sceneSwitchHeldReason([{ ackMs: 1, presentedMs: 40 }, ...none], log), null)
   assert.equal(sceneSwitchHeldReason([], log), null)

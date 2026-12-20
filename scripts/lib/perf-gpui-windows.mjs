@@ -186,17 +186,19 @@ export function windowsPreviewProgress(before, after) {
 // window then measures no Preview work.
 const BACKSTOP_LINE = 'preview backstop: refusing a frame composed from a test-pattern scene'
 
+// The backend logs the refusal once per compositor run (`note_refusal`), so a
+// line anywhere in the log is not evidence about the measured interval. The
+// label is therefore a likely cause, and it never replaces the state.
 const BACKSTOP_REASON =
-  'This backend refuses test-pattern frames to the Preview, which keeps its last frame.'
+  'Likely held: this backend refused a test-pattern frame to the Preview earlier in this compositor run, and the Preview keeps its last frame.'
 
 export function previewHeldByBackstop(backendLog) {
   return String(backendLog ?? '').includes(BACKSTOP_LINE)
 }
 
 export function labelPreviewBackstop(progress, backendLog) {
-  if (!progress || progress.state === 'advancing' || !previewHeldByBackstop(backendLog))
-    return progress
-  return { ...progress, state: 'held-by-backstop', reason: BACKSTOP_REASON }
+  if (progress?.state !== 'no-progress' || !previewHeldByBackstop(backendLog)) return progress
+  return { ...progress, likelyCause: 'held-by-backstop', reason: BACKSTOP_REASON }
 }
 
 // A scene switch is timed to the Preview showing its revision, which a held
@@ -235,10 +237,14 @@ const RING_COUNTERS = {
   skipped: 'framesSkipped'
 }
 
-// `preview.cpu.status` counts since the ring was opened. A reopen resets
-// them, so a falling counter makes the interval unknown.
+// `preview.cpu.status` counts since the ring was opened. A reopen (a Preview
+// watchdog reset) starts the counters at zero, possibly on a new mapping, so a
+// different handle or a falling `ringsCreated` or counter makes the interval
+// unknown rather than a bogus delta.
 function ringProgress(before, after) {
   if (!before?.open || !after?.open) return null
+  if (before.ring && after.ring && before.ring.handle !== after.ring.handle) return null
+  if (after.ringsCreated < before.ringsCreated) return null
   const delta = {}
   for (const [name, field] of Object.entries(RING_COUNTERS)) {
     const change = after[field] - before[field]
