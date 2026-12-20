@@ -2235,6 +2235,33 @@ mod cloud_focus_tests {
     use super::{CHAT_COMMANDS_REVEAL, cloud_reveal_offset, destination_card_id, take_reveal};
     use std::cell::RefCell;
 
+    /// The Destinations list has no empty state because it is never empty:
+    /// it is the built-in cards (`STREAM_TARGET_DEFS`), which have a switch
+    /// but no Remove, and the loader rebuilds every card from them, even
+    /// over a stored list with none (a new profile, a hand-edited or damaged
+    /// config). Only the debug `studio-capture-configure` fixture can hold
+    /// an empty list in memory. If this ever fails, the list needs an
+    /// `Empty` with an add action, and Stream details a hint that fits.
+    #[test]
+    fn the_destinations_list_is_never_empty_after_a_load() {
+        use videorc_app_core::livestream::targets::targets;
+        use videorc_app_core::studio::capture_config::{STREAM_TARGET_DEFS, load_capture_config};
+        let now = "2026-12-19T00:00:00.000Z";
+        for stored in [
+            None,
+            Some(serde_json::json!({ "streaming": { "targets": [] } })),
+            Some(serde_json::json!({ "streaming": { "enabled": true } })),
+            Some(serde_json::json!({ "streaming": null })),
+        ] {
+            let loaded = load_capture_config(stored.as_ref(), now);
+            assert_eq!(
+                targets(&loaded).len(),
+                STREAM_TARGET_DEFS.len(),
+                "{stored:?} loaded without every built-in destination"
+            );
+        }
+    }
+
     /// P691/P807: a reveal runs once, and only for the element it names.
     #[test]
     fn a_reveal_is_taken_once_by_the_element_it_names() {
