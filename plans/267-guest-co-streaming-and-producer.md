@@ -148,8 +148,9 @@ device, guest-owned legs in the cloud status, the guest-channels UI, and
 ### P3: a Producer role per paired device
 
 - `LanDevice` gains `role: "full" | "producer"` (serde default `full`, so
-  every paired phone keeps working). `remote.lan.pairing.begin` takes an
-  optional role; `remote.lan.devices.role` changes it.
+  every paired phone keeps working). A phone pairs with full control;
+  `remote.lan.devices.role` changes it, and closes the device's sockets so
+  its page learns the role from `ready` (`role`).
 - The backend refuses a producer's intent **before relay** with
   `producer_allows(intent)`: allowed are the room intents, `sceneApply`,
   `takeoverShow/Hide`, `bannerShow/Hide/Toggle`, `commentHighlight`,
@@ -340,15 +341,16 @@ end or touch the mic.
 **Depends on:** P1.
 **Touches:** `crates/videorc-backend/src/remote_lan.rs` (`LanDevice.role`,
 `producer_allows`), `remote_lan_server.rs` (refuse before relay; role in
-describe), `main.rs` (`remote.lan.devices.role`, the pairing role);
-`apps/videorc/src/screens/settings/phone.rs` (the choice in the pair
-dialog, the chip, the ⋯ items); `remote_web/app.js` (hide refused keys).
+`ready`), `main.rs` (`remote.lan.devices.role`, the socket check);
+`apps/videorc/src/screens/settings/remote.rs` (the row's button and line),
+`crates/videorc-app-core/src/settings_page/phone_role.rs` (its words);
+`remote_web/app.js`, `stage.js` (hide refused keys).
 **Steps:**
 1. `role` with a `full` default; persisted devices without it load as full.
 2. `producer_allows` table and the refusal before relay; tests for each
    intent kind.
-3. The RPCs and the Settings UI (kit `Badge`, `KebabMenuItem`, a
-   `RadioGroup` or segmented choice in the existing pair dialog).
+3. The RPC and the Settings row (a kit `Button`, "Make producer" / "Give
+   full control", and "Producer · Connected").
 4. The page hides keys the role refuses.
 **Done when:** backend tests prove an old persisted device loads as full,
 a producer's `streamStop`, `recordStart` and `micMute` are refused before
