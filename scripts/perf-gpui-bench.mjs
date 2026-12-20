@@ -751,8 +751,11 @@ async function quietRun({ args, runDir, results }) {
           if (windows) r.record.after = await recordingSample(session, started.sessionId)
         } catch (error) {
           // A failed sample can arrive after the session ended. Space would
-          // start another take in that case.
-          await session.rpc('session.stop', {}, 60000).catch(() => undefined)
+          // start another take in that case, and a bare stop would end one
+          // that started since: name this take (plan 265).
+          await session
+            .rpc('session.stop', { expectedSessionId: started.sessionId }, 60000)
+            .catch(() => undefined)
           throw error
         }
         const tStop = performance.now()

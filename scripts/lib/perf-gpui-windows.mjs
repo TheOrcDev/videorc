@@ -237,10 +237,14 @@ const RING_COUNTERS = {
   skipped: 'framesSkipped'
 }
 
-// `preview.cpu.status` counts since the ring was opened. A reopen (a Preview
-// watchdog reset) starts the counters at zero, possibly on a new mapping, so a
-// different handle or a falling `ringsCreated` or counter makes the interval
-// unknown rather than a bogus delta.
+// `preview.cpu.status` counts since the writer opened. The Preview's own reset
+// (reset-native-path) asks again on the same lease, and the backend hands back
+// the writer it has, counters and all (`open_with`). Only a lease that closes
+// and reopens makes a new writer, and on Windows its mapping name repeats
+// (`<pid>-<generation>`, the generation restarting), so a changed handle is a
+// new frame size, not a reopen. A changed handle, a falling ring count or a
+// falling counter makes the interval unknown. A reconnect whose new counts
+// outgrow the old ones is not visible here.
 function ringProgress(before, after) {
   if (!before?.open || !after?.open) return null
   if (before.ring && after.ring && before.ring.handle !== after.ring.handle) return null
