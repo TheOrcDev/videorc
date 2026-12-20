@@ -9186,13 +9186,9 @@ async fn an_open_room_gates_record_and_go_live_on_the_room_alone() {
     studio
         .handle_event(cloud_state(talk_show_status("show-7", false)))
         .await;
-    let room = studio.cloud_now().status;
-    let view = TransportView::from_snapshot_in_room(
-        &snapshot,
-        &StartGates::default(),
-        false,
-        room.as_ref(),
-    );
+    let room = studio.cloud_now();
+    let view =
+        TransportView::from_snapshot_in_room(&snapshot, &StartGates::default(), false, &room);
     assert_eq!(view.record_blocked, None);
     assert!(view.record_enabled);
     assert_eq!(view.go_live_blocked, None);
@@ -9203,13 +9199,9 @@ async fn an_open_room_gates_record_and_go_live_on_the_room_alone() {
     studio
         .handle_event(cloud_state(talk_show_live_status("show-7", false)))
         .await;
-    let room = studio.cloud_now().status;
-    let view = TransportView::from_snapshot_in_room(
-        &snapshot,
-        &StartGates::default(),
-        false,
-        room.as_ref(),
-    );
+    let room = studio.cloud_now();
+    let view =
+        TransportView::from_snapshot_in_room(&snapshot, &StartGates::default(), false, &room);
     assert_eq!(
         view.go_live_blocked.as_deref(),
         Some("This show is already live.")
@@ -9217,8 +9209,12 @@ async fn an_open_room_gates_record_and_go_live_on_the_room_alone() {
     assert!(!view.go_live_enabled);
 
     // A closed room reads as the local transport.
-    let closed =
-        TransportView::from_snapshot_in_room(&snapshot, &StartGates::default(), false, None);
+    let closed = TransportView::from_snapshot_in_room(
+        &snapshot,
+        &StartGates::default(),
+        false,
+        &videorc_app_core::studio::cloud::CloudState::default(),
+    );
     assert_eq!(closed, local);
 }
 
@@ -9328,23 +9324,15 @@ async fn the_palettes_go_live_follows_go_live_not_record() {
     // An open room with its cloud recording running.
     let (_backend, studio) = talk_show_studio(true).await;
     let snapshot = studio.snapshot();
-    let room = studio.cloud_now().status;
-    let view = TransportView::from_snapshot_in_room(
-        &snapshot,
-        &StartGates::default(),
-        false,
-        room.as_ref(),
-    );
+    let room = studio.cloud_now();
+    let view =
+        TransportView::from_snapshot_in_room(&snapshot, &StartGates::default(), false, &room);
     assert!(!view.record_enabled, "Record answers: already recording");
     assert!(view.go_live_command_enabled());
 
     // Go Live's checks running: both starts wait.
-    let checking = TransportView::from_snapshot_in_room(
-        &snapshot,
-        &StartGates::default(),
-        true,
-        room.as_ref(),
-    );
+    let checking =
+        TransportView::from_snapshot_in_room(&snapshot, &StartGates::default(), true, &room);
     assert!(!checking.go_live_command_enabled());
 
     // No room, no recorder: Record is blocked, Go Live is still offered (its
@@ -9356,4 +9344,159 @@ async fn the_palettes_go_live_follows_go_live_not_record() {
     let view = transport(&studio);
     assert!(!view.record_enabled);
     assert!(view.go_live_command_enabled());
+}
+
+/// Waits until a held livestream method is asked.
+async fn until_held(backend: &Scripted) {
+    let asked = async {
+        while !backend.script.lock().unwrap().held_reached {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), asked)
+        .await
+        .expect("the held request is sent");
+}
+
+/// #3248 review: while Go Live's `cloud.show.goLive` is out, the room's
+/// start holds every other one. A second Go Live opens nothing and
+/// prepares nothing, a second start sends the room nothing, Record waits,
+/// and the transport and ⌘K read busy. One `cloud.show.goLive` only.
+#[tokio::test]
+async fn a_second_go_live_while_the_room_starts_sends_nothing() {
+    let mut config = capture_config_with_twitch();
+    config["recordEnabled"] = json!(false);
+    let streaming = config["streaming"].clone();
+    let (backend, studio) = scenes_studio(config).await;
+    studio
+        .handle_event(cloud_state(talk_show_status("show-7", false)))
+        .await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.livestream_held = Some(("cloud.show.goLive".to_string(), gate.clone()));
+    });
+    answer_livestream(
+        &backend,
+        "cloud.show.goLive",
+        talk_show_live_status("show-7", false),
+    );
+    let first = tokio::spawn({
+        let studio = studio.clone();
+        let streaming = streaming.clone();
+        async move { studio.start_prepared_for_tests(streaming).await }
+    });
+    until_held(&backend).await;
+    let from = livestream_methods(&backend).len();
+
+    // Busy everywhere while it is out.
+    assert!(studio.cloud_now().room_start_pending);
+    let view = TransportView::from_snapshot_in_room(
+        &studio.snapshot(),
+        &StartGates::default(),
+        false,
+        &studio.cloud_now(),
+    );
+    assert!(!view.go_live_enabled && !view.record_enabled);
+    assert!(!view.go_live_command_enabled());
+    // A second Go Live press: no dialog, no preflight, nothing prepared.
+    studio.open_go_live().await;
+    assert!(!studio.go_live_now().open && !studio.go_live_now().pending);
+    // A second confirmed start: nothing sent to the room.
+    studio.start_prepared_for_tests(streaming.clone()).await;
+    // Record waits too.
+    assert_eq!(studio.start_recording().await, StartOutcome::Busy);
+    assert_eq!(
+        livestream_methods(&backend)[from..].to_vec(),
+        Vec::<String>::new(),
+        "nothing asked while the first start is out"
+    );
+
+    gate.add_permits(1);
+    first.await.unwrap();
+    assert!(!studio.cloud_now().room_start_pending, "released");
+    assert_eq!(
+        livestream_methods(&backend)
+            .iter()
+            .filter(|method| *method == "cloud.show.goLive")
+            .count(),
+        1
+    );
+    assert!(cloud_outputs(&studio).unwrap().live);
+}
+
+/// #3248 review: while Record's `cloud.recording.start` is out, a second
+/// Record and a Go Live wait; one request only.
+#[tokio::test]
+async fn a_second_record_while_the_cloud_recording_starts_sends_nothing() {
+    let (backend, studio) = talk_show_studio(false).await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.livestream_held = Some(("cloud.recording.start".to_string(), gate.clone()));
+    });
+    answer_livestream(
+        &backend,
+        "cloud.recording.start",
+        talk_show_status("show-7", true),
+    );
+    let first = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    until_held(&backend).await;
+    let from = livestream_methods(&backend).len();
+
+    assert_eq!(studio.start_recording().await, StartOutcome::Busy);
+    studio.open_go_live().await;
+    assert!(!studio.go_live_now().open && !studio.go_live_now().pending);
+    assert_eq!(
+        livestream_methods(&backend)[from..].to_vec(),
+        Vec::<String>::new()
+    );
+    let view = TransportView::from_snapshot_in_room(
+        &studio.snapshot(),
+        &StartGates::default(),
+        false,
+        &studio.cloud_now(),
+    );
+    assert!(!view.record_enabled && !view.go_live_command_enabled());
+
+    gate.add_permits(1);
+    assert_eq!(first.await.unwrap(), StartOutcome::Started);
+    assert!(!studio.cloud_now().room_start_pending);
+    assert_eq!(
+        livestream_methods(&backend)
+            .iter()
+            .filter(|method| *method == "cloud.recording.start")
+            .count(),
+        1
+    );
+}
+
+/// #3248 review: the room's reasons are asked again when the start runs,
+/// not only when the dialog opened. A show that went live meanwhile
+/// refuses the start before anything is sent to the room.
+#[tokio::test]
+async fn a_room_start_asks_the_rooms_reasons_again_before_it_sends() {
+    let mut config = capture_config_with_twitch();
+    config["recordEnabled"] = json!(false);
+    let streaming = config["streaming"].clone();
+    let (backend, studio) = scenes_studio(config).await;
+    studio
+        .handle_event(cloud_state(talk_show_live_status("show-7", false)))
+        .await;
+    let from = livestream_methods(&backend).len();
+
+    studio.start_prepared_for_tests(streaming).await;
+
+    assert_eq!(cloud_actions(&backend, from), Vec::<String>::new());
+    assert_eq!(
+        studio
+            .snapshot()
+            .session
+            .start_failure
+            .expect("refused")
+            .message,
+        "This show is already live."
+    );
+    assert!(!studio.cloud_now().room_start_pending);
 }

@@ -276,12 +276,7 @@ impl Transport {
             let gates = StartGates::of_snapshot(&snapshot);
             if room_open {
                 return self.studio.with_cloud(|cloud| {
-                    TransportView::from_snapshot_in_room(
-                        &snapshot,
-                        &gates,
-                        pending,
-                        cloud.status.as_ref(),
-                    )
+                    TransportView::from_snapshot_in_room(&snapshot, &gates, pending, cloud)
                 });
             }
             return TransportView::from_snapshot(&snapshot, &gates, true);
@@ -636,6 +631,7 @@ mod tests {
             blocked_reason: None,
             blocked_jump: None,
             stop_overrun: false,
+            starts_busy: false,
         }
     }
 

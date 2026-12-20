@@ -487,7 +487,11 @@ impl<B: StudioBackend> Studio<B> {
     /// refused start asks again (plan 255 D15).
     pub(super) async fn open_go_live_with(&self, excluded: Vec<String>, without_captions: bool) {
         let state = self.go_live_now();
-        if state.open || state.pending || self.session_owns_transport() {
+        if state.open
+            || state.pending
+            || self.session_owns_transport()
+            || self.room_start_in_flight()
+        {
             return;
         }
         if let Some(reason) = self.live_start_blocked_reason() {
@@ -810,6 +814,24 @@ impl<B: StudioBackend> Studio<B> {
         if let Some(output) = &output {
             self.note_session_output(output);
         }
+        // Plan 224 C-G6: in an open talk-show room the runner takes the
+        // destinations; no local session starts (the backend refuses one).
+        // The room's start is claimed before the dialog lets go of the
+        // transport, so no second Go Live or Record slips in between.
+        let room_start = if self.talk_show_room_open() {
+            match self.claim_room_start() {
+                Some(room_start) => Some(room_start),
+                None => {
+                    // Another start is on its way to the room: this one
+                    // leaves nothing prepared behind.
+                    self.edit_go_live(|state| *state = GoLiveState::default());
+                    self.settle_prepared_platforms(streaming).await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         // The dialog closes as the start goes (`setGoLiveConfirmationOpen(false)`).
         self.edit_go_live(|state| *state = GoLiveState::default());
         let record = self.snapshot().settings.capture.record_enabled;
@@ -818,10 +840,8 @@ impl<B: StudioBackend> Studio<B> {
         // the owner it installed and moves the run on, and no activation
         // starts after it.
         let run = self.platform.run();
-        // Plan 224 C-G6: in an open talk-show room the runner takes the
-        // destinations; no local session starts (the backend refuses one).
-        if self.talk_show_room_open() {
-            self.start_talk_show_livestream(streaming, record, run)
+        if let Some(room_start) = room_start {
+            self.start_talk_show_livestream(room_start, streaming, record, run)
                 .await;
             return;
         }
@@ -926,7 +946,7 @@ impl<B: StudioBackend> Studio<B> {
     /// True when the session runs.
     pub async fn resume_cloud_show(&self) -> bool {
         let state = self.go_live_now();
-        if state.open || state.pending || self.start_in_flight() {
+        if state.open || state.pending || self.start_in_flight() || self.room_start_in_flight() {
             return false;
         }
         if let Some(reason) = self.live_start_blocked_reason() {

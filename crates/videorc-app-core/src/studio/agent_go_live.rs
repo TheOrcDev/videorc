@@ -306,7 +306,7 @@ impl<B: StudioBackend> Studio<B> {
         if go_live_state.open {
             return AgentIntentOutcome::refused(copy::DIALOG_OPEN);
         }
-        if go_live_state.pending || self.start_in_flight() {
+        if go_live_state.pending || self.start_in_flight() || self.room_start_in_flight() {
             return AgentIntentOutcome::refused(copy::IN_FLIGHT);
         }
         // The dialog's preflight refuses first with the one fix (a scene
@@ -540,6 +540,20 @@ impl<B: StudioBackend> Studio<B> {
             }
         };
 
+        // Plan 224 C-G6: the room's start is claimed before the transport is
+        // let go of, so no second Go Live or Record slips in between.
+        let room_start = if self.talk_show_room_open() {
+            match self.claim_room_start() {
+                Some(room_start) => Some(room_start),
+                None => {
+                    self.edit_go_live_state(|state| *state = GoLiveState::default());
+                    self.settle_prepared_platforms(streaming).await;
+                    return AgentIntentOutcome::refused(copy::IN_FLIGHT);
+                }
+            }
+        } else {
+            None
+        };
         let record = self.snapshot().settings.capture.record_enabled;
         let run = self.platform.run();
         self.note_session_output(&output);
@@ -548,8 +562,11 @@ impl<B: StudioBackend> Studio<B> {
         });
         // Plan 224 C-G6: in an open talk-show room the runner takes the
         // destinations; no local session starts (the backend refuses one).
-        if self.talk_show_room_open() {
-            if let Err(message) = self.go_live_in_room(streaming.clone(), record, run).await {
+        if let Some(room_start) = room_start {
+            if let Err(message) = self
+                .go_live_in_room(room_start, streaming.clone(), record, run)
+                .await
+            {
                 return AgentIntentOutcome::refused(message);
             }
             return go_live_answer(&streaming, record);

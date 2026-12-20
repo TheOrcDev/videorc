@@ -56,22 +56,25 @@ pub enum Navigate {
 impl EventEmitter<Delivery> for Hub {}
 impl EventEmitter<Navigate> for Hub {}
 
-/// The backend's own events the notices read (the rest come typed).
+/// The backend's own events the notices read (the rest come typed). The
+/// socket's include filter takes every one of them (`backend_events`): an
+/// event left out there never reaches the bell.
+pub const HUB_EVENTS: [&str; 11] = [
+    "cloud.state",
+    "stream.targets",
+    "replay.saved",
+    "replay.saveFailed",
+    "replay.state",
+    sources::platforms::YOUTUBE_THUMBNAIL_EVENT,
+    sources::app::AGENTS_ACTIVITY_EVENT,
+    sources::app::AGENT_CONFIRM_EVENT,
+    sources::app::AGENT_CONFIRM_CLOSED_EVENT,
+    videorc_app_core::library::CLEAN_CUT_STATUS_EVENT,
+    videorc_app_core::studio::performance_check::COMPLETED_EVENT,
+];
+
 fn hub_reads(event: &str) -> bool {
-    matches!(
-        event,
-        "cloud.state"
-            | "stream.targets"
-            | "replay.saved"
-            | "replay.saveFailed"
-            | "replay.state"
-            | sources::platforms::YOUTUBE_THUMBNAIL_EVENT
-            | sources::app::AGENTS_ACTIVITY_EVENT
-            | sources::app::AGENT_CONFIRM_EVENT
-            | sources::app::AGENT_CONFIRM_CLOSED_EVENT
-            | videorc_app_core::library::CLEAN_CUT_STATUS_EVENT
-            | videorc_app_core::studio::performance_check::COMPLETED_EVENT
-    )
+    HUB_EVENTS.contains(&event)
 }
 
 pub struct Hub {

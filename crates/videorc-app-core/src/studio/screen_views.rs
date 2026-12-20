@@ -411,6 +411,9 @@ pub struct TalkShowRoomView {
     pub recording_problem: Option<String>,
     /// `Studio::stop_cloud_recording` is waiting on the backend.
     pub recording_stopping: bool,
+    /// Record or Go Live in the room is on its way
+    /// ([`CloudState::room_start_pending`]).
+    pub start_pending: bool,
     /// Plan 224 D7 (C-G5): the Show stage replaces the Preview while the
     /// room is open.
     pub preview_replaced: bool,
@@ -436,6 +439,7 @@ impl TalkShowRoomView {
 pub fn talk_show_room_in(state: &CloudState) -> TalkShowRoomView {
     TalkShowRoomView {
         recording_stopping: state.recording_stop_pending,
+        start_pending: state.room_start_pending,
         ..talk_show_room(state.status.as_ref())
     }
 }
@@ -474,6 +478,7 @@ pub fn talk_show_room(status: Option<&CloudStatus>) -> TalkShowRoomView {
         recording_seconds: recording.seconds,
         recording_problem: recording.problem,
         recording_stopping: false,
+        start_pending: false,
         preview_replaced: open,
         host_identity: show_id.filter(|_| open).map(|id| format!("host:{id}")),
         guests_row: open,

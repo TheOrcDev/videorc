@@ -67,6 +67,12 @@ pub struct CloudState {
     /// Stop recording's `cloud.recording.stop` is out (`stopRequestPending`
     /// in a talk show): Record reads "Stopping…" and a second click waits.
     pub recording_stop_pending: bool,
+    /// Record or Go Live in the open room is on its way
+    /// (`startRequestPending` in a talk show): `cloud.recording.start` or
+    /// `cloud.show.goLive` is out, or about to be. Every other start waits,
+    /// so a second press never prepares broadcasts again or sends the room
+    /// a second Go Live.
+    pub room_start_pending: bool,
     /// `talkShow.rejoining`: the Studio is going back into its talk show's
     /// room by itself after a backend restart. The Resume notice reads
     /// "Reconnecting to your show…" and its Resume waits.

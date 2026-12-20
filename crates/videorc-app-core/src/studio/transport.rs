@@ -299,6 +299,9 @@ pub struct TransportView {
     pub blocked_jump: Option<BlockedJump>,
     /// A stop that overran its finalize window: [`stop_overrun_copy`].
     pub stop_overrun: bool,
+    /// `startsBusy`: a start on its way (a local one, or Record or Go Live
+    /// in the open room) or Go Live's checks.
+    pub starts_busy: bool,
 }
 
 impl TransportView {
@@ -310,23 +313,33 @@ impl TransportView {
         gates: &StartGates,
         go_live_pending: bool,
     ) -> Self {
-        Self::of(snapshot, gates, go_live_pending, None)
+        Self::of(snapshot, gates, go_live_pending, None, false)
     }
 
-    /// [`Self::from_snapshot`] while the talk-show room is open (plan 224
-    /// C-G6): `cloud` is the Studio's cloud status. The room composes the
+    /// [`Self::from_snapshot`] with the Studio's cloud state (plan 224
+    /// C-G6). While the talk-show room is open the room composes the
     /// program, so Record and Go Live wait only for the room's own reasons
     /// ([`inspector::room_start_blocked_reason`]), never for the local
-    /// scene's sources, recorder or destination checks. Without a status
-    /// the room is taken as closed.
+    /// scene's sources, recorder or destination checks, and a Record or Go
+    /// Live on its way to the room holds both starts. Without a status the
+    /// room is taken as closed.
     pub fn from_snapshot_in_room(
         snapshot: &StudioSnapshot,
         gates: &StartGates,
         go_live_pending: bool,
-        cloud: Option<&crate::livestream::cloud_status::CloudStatus>,
+        cloud: &super::cloud::CloudState,
     ) -> Self {
-        let open = cloud.is_some_and(super::cloud::room_open);
-        Self::of(snapshot, gates, go_live_pending, cloud.filter(|_| open))
+        let room = cloud
+            .status
+            .as_ref()
+            .filter(|status| super::cloud::room_open(status));
+        Self::of(
+            snapshot,
+            gates,
+            go_live_pending,
+            room,
+            cloud.room_start_pending,
+        )
     }
 
     fn of(
@@ -334,6 +347,7 @@ impl TransportView {
         gates: &StartGates,
         go_live_pending: bool,
         room: Option<&crate::livestream::cloud_status::CloudStatus>,
+        room_start_pending: bool,
     ) -> Self {
         let session = &snapshot.session;
         let connected = matches!(snapshot.connection, Connection::Connected { .. });
@@ -358,8 +372,9 @@ impl TransportView {
         };
         let active = transport_active(session);
         let starting_livestream = session.intent.is_some_and(|intent| intent.stream);
-        // `startsBusy`: a start in flight or Go Live's checks.
-        let starts_busy = session.start_pending || go_live_pending;
+        // `startsBusy`: a start in flight (the room's included) or Go
+        // Live's checks.
+        let starts_busy = session.start_pending || go_live_pending || room_start_pending;
         // As Electron (`session-panel.tsx` ~136-143): a session that holds
         // the transport is tested first, so the optimistic `starting` status
         // of a Record start shows an enabled "Stop recording" in Record's
@@ -445,6 +460,7 @@ impl TransportView {
                 inspector::blocked_jump(snapshot, gates)
             },
             stop_overrun: active && session.stop_overrun,
+            starts_busy,
         }
     }
 
@@ -457,6 +473,7 @@ impl TransportView {
     /// nothing about Go Live.
     pub fn go_live_command_enabled(&self) -> bool {
         self.go_live_shown
+            && !self.starts_busy
             && self.go_live_state == GoLiveButtonState::Idle
             && self.record_state == RecordButtonState::Idle
     }

@@ -731,7 +731,7 @@ impl CommandPalette {
                 &s,
                 &StartGates::of_snapshot(&s),
                 go_live_pending,
-                cloud.status.as_ref(),
+                cloud,
             )
         });
         let globals = s.settings.studio.global_shortcuts();
