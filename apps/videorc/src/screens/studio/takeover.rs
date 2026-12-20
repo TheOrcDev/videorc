@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, Context, EventEmitter, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, EventEmitter, FontWeight, Hsla, SharedString, TextRun, Window, div,
+    prelude::*, px,
+};
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::countdown as countdown_view;
 use videorc_app_core::studio::video_takeover;
@@ -41,6 +44,66 @@ pub struct TakeoverButton {
     pub active: bool,
     /// Plan 268: a video takeover (the play icon).
     pub video: bool,
+    /// The words on the button: the name, cut with "…" to fit the panel
+    /// (smoke 2026-12-20); the full name is its tooltip and its label for
+    /// screen readers.
+    pub label: String,
+}
+
+/// The widest a takeover button's words may be: the inspector's widest
+/// (320) less the panel's padding (32) and the button's own pads, icon and
+/// gap (48).
+pub const TAKEOVER_LABEL_MAX_PX: f32 = super::layout::INSPECTOR_MAX_PX - 80.;
+
+/// `words`, or the longest start of it that fits `max` with "…" after it.
+pub fn fit_label(words: &str, max: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(words) <= max {
+        return words.to_string();
+    }
+    let ends: Vec<usize> = words
+        .char_indices()
+        .map(|(index, _)| index)
+        .skip(1)
+        .chain(std::iter::once(words.len()))
+        .collect();
+    // The longest prefix (by characters) whose cut form fits.
+    let (mut low, mut high) = (0usize, ends.len());
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let cut = format!("{}…", words[..ends[mid - 1]].trim_end());
+        if measure(&cut) <= max {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    if low == 0 {
+        return "…".to_string();
+    }
+    format!("{}…", words[..ends[low - 1]].trim_end())
+}
+
+/// The width `words` take on a default Button (14 px, medium).
+fn button_text_width(window: &Window, words: &str, ink: Hsla) -> f32 {
+    if words.is_empty() {
+        return 0.;
+    }
+    let mut font = gpui::font(videorc_kit::FONT);
+    font.weight = FontWeight::MEDIUM;
+    let run = TextRun {
+        len: words.len(),
+        font,
+        color: ink,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(
+        window
+            .text_system()
+            .shape_line(SharedString::from(words.to_string()), px(14.), &[run], None)
+            .width(),
+    )
 }
 
 /// `useTakeovers`: the takeovers that can go on air, and the line that says
@@ -70,6 +133,7 @@ impl TakeoverView {
                 name: screen.name.clone(),
                 active: active.is_some_and(|on| on.id == screen.id),
                 video: screen.is_video(),
+                label: screen.name.clone(),
             })
             .collect();
         let playing = active.and_then(|on| video_takeover::playback_for(on, playback));
@@ -386,7 +450,9 @@ impl TakeoverSection {
                 name,
                 active,
                 video,
+                label,
             } = button;
+            let cut = label != name;
             let ink: Hsla = if active { default_ink } else { outline_ink };
             row = row.child(
                 Button::new(("takeover", index))
@@ -405,8 +471,11 @@ impl TakeoverSection {
                         16.,
                         ink,
                     ))
-                    .child(name)
+                    .child(label)
                     .disabled(disconnected.is_some())
+                    .when(cut && disconnected.is_none(), |button| {
+                        button.tooltip(name.clone())
+                    })
                     .when_some(disconnected.clone(), |button, reason| {
                         button.tooltip(reason)
                     })
@@ -731,6 +800,13 @@ impl Render for TakeoverSection {
             link.disconnected,
             self.playback.as_ref(),
         );
+        let mut view = view;
+        let ink = hsla(theme.foreground);
+        for button in &mut view.buttons {
+            button.label = fit_label(&button.name, TAKEOVER_LABEL_MAX_PX, |words| {
+                button_text_width(window, words, ink)
+            });
+        }
         self.render_default(theme, view, cx)
     }
 }
@@ -898,5 +974,31 @@ mod tests {
             view.hint,
             "Intro is covering the output. Click it to return."
         );
+    }
+
+    /// Smoke 2026-12-20: a long takeover name is cut with "…" to the panel's
+    /// width; a short one is left alone; the cut never splits a character.
+    #[test]
+    fn a_long_takeover_name_is_cut_to_fit_the_panel() {
+        // 7 px a character, like the system font at 14 px on average.
+        let measure = |words: &str| words.chars().count() as f32 * 7.;
+        let short = "Be Right Back";
+        assert_eq!(fit_label(short, TAKEOVER_LABEL_MAX_PX, measure), short);
+        let long = "Technical Difficulties Please Stand By While We Fix The Stream";
+        let cut = fit_label(long, TAKEOVER_LABEL_MAX_PX, measure);
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(measure(&cut) <= TAKEOVER_LABEL_MAX_PX, "{cut}");
+        assert!(long.starts_with(cut.trim_end_matches('…')));
+        // As long as fits: within two characters of the limit.
+        assert!(measure(&cut) > TAKEOVER_LABEL_MAX_PX - 14., "{cut}");
+        // Multi-byte names cut on character boundaries.
+        let emoji = "🎬".repeat(60);
+        let cut = fit_label(&emoji, TAKEOVER_LABEL_MAX_PX, measure);
+        assert!(cut.ends_with('…'));
+        assert_eq!(fit_label("Anything", 1., measure), "…");
+        // The view carries the full name for the tooltip and screen readers.
+        let screens = [screen("a", long, StreamScreenStatus::Ready)];
+        let view = TakeoverView::of(&screens, None, None, None);
+        assert_eq!(view.buttons[0].name, long);
     }
 }

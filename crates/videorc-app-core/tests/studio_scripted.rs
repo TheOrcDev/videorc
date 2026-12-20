@@ -4195,7 +4195,9 @@ async fn the_microphone_row_says_muted_and_muted_for_takeover() {
         takeover_active: true,
         room_open: false,
     });
-    assert_eq!(held.microphone.mute_chip, Some("Muted for takeover"));
+    // Smoke 2026-12-20: the short chip, so "Microphone" fits; the hint
+    // line names the takeover.
+    assert_eq!(held.microphone.mute_chip, Some("Muted"));
     assert_eq!(
         held.microphone.takeover_hint,
         Some("Your microphone comes back on when the takeover ends.")
