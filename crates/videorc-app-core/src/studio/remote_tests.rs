@@ -167,8 +167,11 @@ fn the_apps_extras_reach_the_surface() {
         }],
         screen_moves: ScreenMoves::Wayland,
         ring_light: true,
+        room: None,
     };
     let surface = wire(&surface_of(&ready_snapshot(), &extras));
+    // Plan 267 P1: no room open, no `room` on the wire.
+    assert!(surface["state"].get("room").is_none());
     assert_eq!(surface["state"]["screenHidden"], json!(true));
     assert_eq!(surface["state"]["activeTakeoverId"], json!("t1"));
     assert_eq!(surface["state"]["buddyLive"], json!(true));

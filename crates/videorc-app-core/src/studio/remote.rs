@@ -41,6 +41,7 @@ use videorc_protocol::{DeviceKind, DeviceStatus, RecordingState};
 use super::audio_mixer;
 use super::remote_actions::{BannerVerb, PrivacyMode, SoundVerb};
 use super::remote_app::{BuddyLiveVerb, RingLightVerb};
+use super::remote_room::{RemoteRoom, RoomKey};
 use super::session::{SessionActivity, SessionStartIntent};
 use super::{Connection, MicrophoneMode, StartOutcome, Studio, StudioBackend, StudioSnapshot};
 use crate::client::RemoteIntentEnvelope;
@@ -145,6 +146,10 @@ pub struct RemoteState {
     /// One boolean; no screen, name or setting.
     pub ring_light: bool,
     pub stream_manager: RemoteStreamManager,
+    /// Plan 267 P1: the open talk show's stage (`remote_room.rs`); absent
+    /// while no room is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<RemoteRoom>,
 }
 
 /// `outputSession`: booleans from the output's owner. The GPUI app has no
@@ -241,6 +246,8 @@ pub struct RemoteExtras {
     pub screens: Vec<RemoteNamed>,
     pub screen_moves: ScreenMoves,
     pub ring_light: bool,
+    /// Plan 267 P1: the open talk show, from the cloud status.
+    pub room: Option<RemoteRoom>,
 }
 
 /// What only the app can tell the surface: which of its windows are open,
@@ -408,6 +415,7 @@ pub fn surface_of(snapshot: &StudioSnapshot, extras: &RemoteExtras) -> RemoteSur
             buddy_live: extras.buddy_live,
             ring_light: extras.ring_light,
             stream_manager: extras.stream_manager.clone(),
+            room: extras.room.clone(),
         },
         describe: RemoteDescribe {
             layout_presets: presets,
@@ -905,6 +913,13 @@ impl<B: StudioBackend> Studio<B> {
             "ringLightOn" => self.remote_ring_light(RingLightVerb::On).await,
             "ringLightOff" => self.remote_ring_light(RingLightVerb::Off).await,
             "ringLightToggle" => self.remote_ring_light(RingLightVerb::Toggle).await,
+            // Plan 267 P1: the talk-show stage.
+            "roomLayout" | "roomPersonOn" | "roomPersonOff" | "roomSpotlight" => {
+                match RoomKey::of(kind, intent) {
+                    Some(key) => self.remote_room_key(key).await,
+                    None => refused(copy::UNSUPPORTED),
+                }
+            }
             _ => refused(copy::UNSUPPORTED),
         }
     }

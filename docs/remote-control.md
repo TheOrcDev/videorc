@@ -205,6 +205,27 @@ Intent params (`kind` + fields):
 | `commentHighlight`                                       | `messageId`                              | put that live-chat comment on stream (explicit show, idempotent — never a toggle)                                                                                                                                                                                                 |
 | `commentHighlightClear`                                  | —                                        | take the on-stream comment down                                                                                                                                                                                                                                                   |
 | `clipMark`                                               | `seconds?`: `30`\|`60`                   | save a clip: the last 30 seconds (no `seconds`) or the last minute (`60`) whenever the ring holds frames, and a mark while recording; any other length is refused (plans 068, 181, 199)                                                                                           |
+| `roomLayout`                                             | `layout`: `solo`\|`side-by-side`\|`screen-people`\|`spotlight` | set the open talk show's layout (plan 267), with the Show stage's rules: a layout the Show stage disables is refused with its reason; no room open is refused ("No talk show is open.") |
+| `roomPersonOn` / `roomPersonOff`                         | `identity`                               | bring someone in the room on stage (the host stays first) or send them backstage (their spotlight and screens go with them); a full stage refuses with the Show stage's words, and the host is never sent off |
+| `roomSpotlight`                                          | `identity?`                              | spotlight someone on stage (the Spotlight layout); without `identity`, clear the spotlight |
+
+### The talk-show stage (plan 267)
+
+While a talk-show room is open, `remote.state` carries `room`:
+`{ layout, layouts[{id,label,enabled,reason?}], people[{identity,name,host,
+onStage,spotlight}], bringOnBlocked? }`. It is absent while no room is open.
+The Studio applies each room intent to the stage it holds and sends it whole
+(`cloud.stage.set`), exactly as the Show stage does, so the Show stage and
+every remote see the same stage. The four intents share one debounce bucket.
+
+**Leak argument:** the names are the ones on the program already (the
+host's row reads "Host"), identities are LiveKit identities and not
+secrets, and no invite link, token, join request, device, connection
+quality or screen appears. `remote.state` is already a LAN event, so no new
+event reaches a phone.
+
+The phone page shows a Stage group (the layouts, then People: tap to bring
+on or send backstage, hold to spotlight) while `room` is present.
 
 ### Starting and stopping
 
@@ -531,11 +552,24 @@ Chat text is attacker-controlled — render it as text, never as markup.
 
 `remote.lan.status | enable | disable`, `remote.lan.pairing.begin {address?}` →
 `{ url, address, addresses, expiresAt }`, `remote.lan.pairing.cancel`,
-`remote.lan.devices.revoke {id}`, `remote.lan.devices.rename {id,name}`.
+`remote.lan.devices.revoke {id}`, `remote.lan.devices.rename {id,name}`,
+`remote.lan.devices.role {id, role: "full"|"producer"}` (plan 267).
 Pushed: `remote.lan.status` `{ enabled, port?, addresses, devices[{id,name,
-createdAt,lastSeenAt?,connected}], bindError?, pairingExpiresAt? }` (never any
+createdAt,lastSeenAt?,connected,role}], bindError?, pairingExpiresAt? }` (never any
 key material) and `remote.lan.paired {deviceId, deviceName}` (the renderer
 toasts it — a new device on the control surface is never silent).
+
+A **producer** phone (plan 267 P3) runs the show's picture and never the
+session or the host's devices. Its `remote.intent` frames are checked on the
+socket, before admission and the relay, against `PRODUCER_INTENT_KINDS` in
+`remote_lan.rs`: the room intents, `sceneApply`, takeovers, banners, comment
+highlights, sounds, `screenHide` (hide only; only the host shows the screen
+again) and `clipMark`. Anything else answers `forbidden-intent` with "A
+producer can't do that. Ask the host." The role is read live, frame by
+frame; a role change also closes the device's sockets so its page reconnects
+and learns the role from `ready` (`role`), and hides the keys it would be
+refused. A device paired before roles, or with no role stored, is full
+control. Loopback clients (the Stream Deck) are always full control.
 
 Revoking a device closes that device's sockets only. `addresses` are private
 IPv4 addresses on physical interfaces; VPN tunnels, bridges and virtual

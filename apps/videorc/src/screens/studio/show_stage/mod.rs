@@ -31,8 +31,8 @@ use videorc_app_core::guests::program::{
 };
 use videorc_app_core::guests::session::PROGRAM_MONITOR_EMPTY;
 use videorc_app_core::guests::stage_screens::{
-    STAGE_MAX_SCREENS, add_screen, one_screen_stage, prune_stage_screens, remove_screen,
-    screens_of, stage_sharers, two_screens_chosen, two_screens_stage,
+    STAGE_MAX_SCREENS, add_screen, remove_screen, screens_of, stage_for_layout, stage_sharers,
+    stage_with, two_screens_chosen,
 };
 use videorc_app_core::guests::tile::{host_circle, host_circle_rect, shows_away};
 use videorc_app_core::guests::view::{
@@ -173,69 +173,6 @@ fn more_want_to_join(n: usize) -> String {
         "1 more wants to join".into()
     } else {
         format!("{n} more want to join")
-    }
-}
-
-/// Bring on / Send backstage: the host leads the list (Electron `stageWith`).
-fn stage_with(stage: &Stage, identity: &str, on_stage: bool, host_identity: Option<&str>) -> Stage {
-    let without: Vec<String> = stage
-        .on_stage
-        .iter()
-        .filter(|entry| entry.as_str() != identity)
-        .cloned()
-        .collect();
-    let next = if on_stage {
-        let mut next = without;
-        next.push(identity.to_string());
-        next
-    } else {
-        without
-    };
-    let ordered = match host_identity {
-        Some(host) => {
-            let mut ordered = vec![host.to_string()];
-            ordered.extend(next.into_iter().filter(|entry| entry != host));
-            ordered
-        }
-        None => next,
-    };
-    let spotlight = stage
-        .spotlight
-        .as_ref()
-        .filter(|spot| ordered.contains(spot))
-        .cloned();
-    prune_stage_screens(&Stage {
-        on_stage: ordered,
-        spotlight,
-        ..stage.clone()
-    })
-}
-
-fn stage_for_layout(
-    stage: &Stage,
-    layout: DrawnStageLayout,
-    room: Option<&RoomStatus>,
-    host_identity: Option<&str>,
-    host_sharing: bool,
-) -> Option<Stage> {
-    match layout {
-        DrawnStageLayout::TwoScreens => {
-            let sharers = stage_sharers(room, host_identity, host_sharing);
-            two_screens_stage(stage, &sharers)
-        }
-        DrawnStageLayout::ScreenPeople => Some(one_screen_stage(stage)),
-        DrawnStageLayout::Solo => Some(Stage {
-            layout: StageLayout::Solo,
-            ..stage.clone()
-        }),
-        DrawnStageLayout::SideBySide => Some(Stage {
-            layout: StageLayout::SideBySide,
-            ..stage.clone()
-        }),
-        DrawnStageLayout::Spotlight => Some(Stage {
-            layout: StageLayout::Spotlight,
-            ..stage.clone()
-        }),
     }
 }
 

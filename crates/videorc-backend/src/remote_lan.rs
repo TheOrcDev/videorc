@@ -142,6 +142,83 @@ pub struct LanDevice {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
+    /// Plan 267 P3: what this device may do. Absent (every device paired
+    /// before it) is full control.
+    #[serde(default, skip_serializing_if = "LanRole::is_full")]
+    pub role: LanRole,
+}
+
+/// Plan 267 P3: a paired device's role. A producer runs the show's picture
+/// (the stage, scenes, banners, comments, takeovers, sounds, Hide screen and
+/// clips) and never the session or the host's devices.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LanRole {
+    #[default]
+    Full,
+    Producer,
+}
+
+impl LanRole {
+    pub fn is_full(&self) -> bool {
+        *self == Self::Full
+    }
+}
+
+/// The intents a producer may send (plan 267 D2). Everything else (record,
+/// go live, end, the microphone, system audio, Sidekick, the ring light,
+/// windows, Show screen) is the host's.
+pub const PRODUCER_INTENT_KINDS: &[&str] = &[
+    "roomLayout",
+    "roomPersonOn",
+    "roomPersonOff",
+    "roomSpotlight",
+    "sceneApply",
+    "takeoverShow",
+    "takeoverHide",
+    "bannerShow",
+    "bannerHide",
+    "bannerToggle",
+    "commentHighlight",
+    "commentHighlightClear",
+    "soundPlay",
+    "soundStop",
+    // Hide only: agents and Sidekick hide and never show (privacy rule).
+    "screenHide",
+    "clipMark",
+];
+
+/// What a producer's phone reads when it sends a key it may not.
+pub const PRODUCER_REFUSED: &str = "A producer can't do that. Ask the host.";
+
+pub fn producer_allows(kind: &str) -> bool {
+    PRODUCER_INTENT_KINDS.contains(&kind)
+}
+
+/// A producer's frame that must not reach the dispatcher: a `remote.intent`
+/// whose kind is not a producer's. Returns the command id to answer.
+/// Every other method (describe, the chat snapshot) passes, and so does a
+/// frame that doesn't parse (the dispatcher refuses it as it always has).
+pub fn producer_denial(text: &str) -> Option<String> {
+    let command: serde_json::Value = serde_json::from_str(text).ok()?;
+    if command.get("method").and_then(serde_json::Value::as_str) != Some("remote.intent") {
+        return None;
+    }
+    let kind = command
+        .get("params")
+        .and_then(|params| params.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if producer_allows(kind) {
+        return None;
+    }
+    Some(
+        command
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    )
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -237,6 +314,8 @@ pub enum ClientHello {
 pub struct HandshakeSuccess {
     pub device_id: String,
     pub device_name: String,
+    /// Plan 267 P3: told to the page in `ready`, so it draws only its keys.
+    pub role: LanRole,
     pub newly_paired: bool,
     pub ready_mac: String,
     pub session_key: [u8; 32],
@@ -400,10 +479,12 @@ impl LanRuntime {
                     key: b64(&device_key),
                     created_at: wall.clone(),
                     last_seen_at: Some(wall),
+                    role: LanRole::Full,
                 };
                 let success = HandshakeSuccess {
                     device_id: device.id.clone(),
                     device_name: device.name.clone(),
+                    role: device.role,
                     newly_paired: true,
                     ready_mac: ready_mac(&device_key, server_nonce, client_nonce),
                     session_key: derive_session_key(&device_key, server_nonce, client_nonce),
@@ -433,6 +514,7 @@ impl LanRuntime {
                 Ok(HandshakeSuccess {
                     device_id: device.id.clone(),
                     device_name: device.name.clone(),
+                    role: device.role,
                     newly_paired: false,
                     ready_mac: ready_mac(&device_key, server_nonce, client_nonce),
                     session_key: derive_session_key(&device_key, server_nonce, client_nonce),
@@ -447,6 +529,32 @@ impl LanRuntime {
             .devices
             .retain(|device| device.id != device_id);
         self.persisted.devices.len() != before
+    }
+
+    /// The role a paired device has now (an unknown device reads as a
+    /// producer, the narrower one: it can't be on a live socket anyway).
+    pub fn device_role(&self, device_id: &str) -> LanRole {
+        self.persisted
+            .devices
+            .iter()
+            .find(|device| device.id == device_id)
+            .map_or(LanRole::Producer, |device| device.role)
+    }
+
+    /// True when the device exists and its role changed.
+    pub fn set_device_role(&mut self, device_id: &str, role: LanRole) -> bool {
+        match self
+            .persisted
+            .devices
+            .iter_mut()
+            .find(|device| device.id == device_id)
+        {
+            Some(device) if device.role != role => {
+                device.role = role;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn rename_device(&mut self, device_id: &str, name: &str) -> bool {
@@ -1172,5 +1280,94 @@ mod tests {
             "lo0",
             Ipv4Addr::new(127, 0, 0, 1)
         ));
+    }
+
+    /// Plan 267 P3: a device persisted before roles loads as full control,
+    /// and a full device writes no role (the stored shape is unchanged).
+    #[test]
+    fn a_device_without_a_role_is_full_control_and_stores_none() {
+        let old: LanDevice = serde_json::from_value(serde_json::json!({
+            "id": "d1", "name": "Pixel", "key": "k", "createdAt": "t"
+        }))
+        .unwrap();
+        assert_eq!(old.role, LanRole::Full);
+        assert!(serde_json::to_value(&old).unwrap().get("role").is_none());
+        let producer = LanDevice {
+            role: LanRole::Producer,
+            ..old
+        };
+        assert_eq!(
+            serde_json::to_value(&producer).unwrap()["role"],
+            serde_json::json!("producer")
+        );
+    }
+
+    #[test]
+    fn a_producer_is_refused_the_session_and_the_host_s_devices_before_relay() {
+        let frame = |kind: &str| {
+            serde_json::json!({
+                "id": "c-1", "method": "remote.intent", "params": { "kind": kind }
+            })
+            .to_string()
+        };
+        for kind in [
+            "recordStart",
+            "recordStop",
+            "streamStart",
+            "streamStop",
+            "micMute",
+            "micToggle",
+            "systemAudioOn",
+            "buddyLiveOn",
+            "ringLightToggle",
+            "screenShow",
+            "screenHideToggle",
+            "windowFront",
+            "",
+        ] {
+            assert_eq!(
+                producer_denial(&frame(kind)),
+                Some("c-1".to_string()),
+                "{kind}"
+            );
+        }
+        for kind in [
+            "roomLayout",
+            "roomPersonOn",
+            "roomSpotlight",
+            "sceneApply",
+            "bannerShow",
+            "commentHighlight",
+            "takeoverShow",
+            "soundPlay",
+            "screenHide",
+            "clipMark",
+        ] {
+            assert_eq!(producer_denial(&frame(kind)), None, "{kind}");
+        }
+        // Other methods pass: the page still reads describe and the chat.
+        let describe = r#"{"id":"c-2","method":"remote.describe","params":{}}"#;
+        assert_eq!(producer_denial(describe), None);
+        assert_eq!(producer_denial("not json"), None);
+    }
+
+    #[test]
+    fn a_role_change_reports_only_a_real_change() {
+        let mut runtime = LanRuntime::default();
+        runtime.persisted.devices.push(LanDevice {
+            id: "d1".into(),
+            name: "Pixel".into(),
+            key: "k".into(),
+            created_at: "t".into(),
+            last_seen_at: None,
+            role: LanRole::Full,
+        });
+        assert_eq!(runtime.device_role("d1"), LanRole::Full);
+        assert!(runtime.set_device_role("d1", LanRole::Producer));
+        assert!(!runtime.set_device_role("d1", LanRole::Producer));
+        assert_eq!(runtime.device_role("d1"), LanRole::Producer);
+        assert!(!runtime.set_device_role("gone", LanRole::Full));
+        // An unknown device reads as the narrower role.
+        assert_eq!(runtime.device_role("gone"), LanRole::Producer);
     }
 }

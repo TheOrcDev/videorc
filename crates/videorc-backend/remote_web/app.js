@@ -4,6 +4,7 @@
 // textContent only, never as markup.
 
 import { RemoteClient, deviceFragment, parseFragment } from './remote-client.js'
+import { phoneRole, roleAllows, stageKeys } from './stage.js'
 
 const STORAGE_KEY = 'videorc.remote.device'
 const MAX_ROWS = 300
@@ -375,6 +376,8 @@ function paintHighlight() {
 
 let describe = null
 let state = null
+// Plan 267 P3: `producer` hides the keys the desktop would refuse.
+let role = 'full'
 let sessionControl = null
 const holdOwners = new Map()
 
@@ -464,7 +467,12 @@ function key({ name, hint, on = false, toggle = false, accent, disabled = false,
   for (const type of ['pointerup', 'pointerleave', 'pointercancel']) {
     node.addEventListener(type, (event) => {
       if (event.pointerId !== pointerId) return
-      if (timer !== null && type === 'pointerup') snack('Hold to stop.')
+      // A key that also taps (a person on the Stage, plan 267) takes a short
+      // press as its tap; a hold-only key (Stop) says how to use it.
+      if (timer !== null && type === 'pointerup') {
+        if (onTap) onTap()
+        else snack('Hold to stop.')
+      }
       cancel()
     })
   }
@@ -540,9 +548,45 @@ function renderDeck() {
     disabled: highlight.phase !== 'live',
     onTap: () => send({ kind: 'commentHighlightClear' })
   })
+  // A producer runs the picture, never the session or the host's devices.
+  const producer = role === 'producer'
   updateKeys(
     $('deck-main'),
-    [session, mic, systemAudio, comments].filter((node) => node !== null)
+    (producer ? [comments] : [session, mic, systemAudio, comments]).filter((node) => node !== null)
+  )
+
+  // Plan 267 P2: the talk-show stage while a room is open. The desktop
+  // applies each key with the Show stage's rules and says why it refuses.
+  const stage = stageKeys(state.room)
+  for (const id of ['stage-label', 'deck-layouts', 'people-label', 'deck-people']) {
+    $(id).hidden = stage === null
+  }
+  updateKeys(
+    $('deck-layouts'),
+    (stage?.layouts ?? []).map((layout) =>
+      key({
+        name: layout.name,
+        hint: layout.hint,
+        on: layout.on,
+        toggle: true,
+        disabled: layout.disabled,
+        onTap: () => send(layout.intent)
+      })
+    )
+  )
+  updateKeys(
+    $('deck-people'),
+    (stage?.people ?? []).map((person) =>
+      key({
+        name: person.name,
+        hint: person.hint,
+        on: person.on,
+        toggle: true,
+        disabled: person.disabled,
+        onTap: person.tap ? () => send(person.tap) : undefined,
+        onHold: person.hold ? () => send(person.hold) : undefined
+      })
+    )
   )
 
   const savedScenes = state.savedScenes ?? []
@@ -565,7 +609,10 @@ function renderDeck() {
       name: state.screenHidden ? 'Screen hidden' : 'Hide screen',
       on: Boolean(state.screenHidden),
       toggle: true,
-      onTap: () => send({ kind: 'screenHideToggle' })
+      // A producer hides and never shows: only the host puts it back.
+      disabled: !roleAllows(role, 'screenHideToggle') && Boolean(state.screenHidden),
+      onTap: () =>
+        send({ kind: roleAllows(role, 'screenHideToggle') ? 'screenHideToggle' : 'screenHide' })
     }),
     ...takeovers.map((takeover) => {
       const on = state.activeTakeoverId === takeover.id
@@ -733,7 +780,10 @@ function start() {
     'status',
     own(({ status, detail }) => {
       if (status !== 'connected') retireSessionControl()
-      if (status === 'connected') everConnected = true
+      if (status === 'connected') {
+        everConnected = true
+        role = phoneRole(detail)
+      }
       paintConnection(status)
       renderDeck()
       if (status === 'connected') {
