@@ -195,6 +195,8 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_cpu_readback::tests::a_frame_comes_back_at_a_later_step_as_tight_bgra_rows',
     'windows_d3d11_cpu_readback::tests::a_slow_gpu_maps_the_newest_finished_copy_and_never_overwrites_an_unread_one',
     'windows_d3d11_cpu_readback::tests::copies_are_paced_to_the_previews_rate',
+    'windows_d3d11_cpu_readback::tests::the_copy_pace_drops_every_other_frame_when_jitter_straddles_its_interval',
+    'windows_d3d11_cpu_readback::tests::the_copy_pace_starts_fresh_and_never_catches_up_after_a_stall',
     'windows_d3d11_cpu_readback::tests::the_copy_and_the_step_name_the_parts_they_ran',
     'windows_d3d11_cpu_readback::tests::a_replaced_frames_copy_is_dropped_and_its_texture_freed',
     'windows_d3d11_cpu_readback::tests::a_large_preview_is_halved_on_the_gpu_into_the_bytes_the_cpu_would_make',
