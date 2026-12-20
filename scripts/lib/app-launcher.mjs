@@ -734,7 +734,7 @@ export async function launchDevApp({
 
     const handleLine = (line) => {
       if (!line.trim()) return
-      rememberRecentOutput(recentOutput, line)
+      rememberRecentOutput(recentOutput, redactMarkerPayload(line))
       if (onLine && !stopping) onLine(line)
       const idx = line.indexOf(MARKER_PREFIX)
       if (idx === -1) return
@@ -1542,6 +1542,22 @@ export function devAppFailureMessage(message, recentOutput = []) {
     return message
   }
   return `${message}\n\nLast dev app output:\n${output.join('\n')}`
+}
+
+/**
+ * A `[smoke] <marker> {json}` line with its payload replaced: handshake
+ * payloads carry credentials, and recent output goes into launch errors.
+ * Lines without a JSON payload are kept as they are.
+ */
+export function redactMarkerPayload(line) {
+  const idx = line.indexOf(MARKER_PREFIX)
+  if (idx === -1) return line
+  const start = idx + MARKER_PREFIX.length
+  const spaceIdx = line.indexOf(' ', start)
+  if (spaceIdx === -1) return line
+  const tail = line.slice(spaceIdx + 1).trimStart()
+  if (!tail.startsWith('{')) return line
+  return `${line.slice(0, spaceIdx)} {redacted}`
 }
 
 function rememberRecentOutput(output, line, limit = 40) {

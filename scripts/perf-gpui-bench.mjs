@@ -1218,6 +1218,8 @@ async function main() {
     // The bench script's own revision. The `binaryCheckout*` fields are
     // checkout metadata, not verified build provenance: they describe the
     // checkout the binary sits in, which may have moved on since the build.
+    // binaryPathProfile is the Cargo profile folder the binary sits in (e.g.
+    // `release`), path-derived, not a verified property of the build.
     git: spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
     binaryCheckoutHead: binaryGit('rev-parse', 'HEAD') || null,
     binaryCheckoutHeadCommittedAt,
@@ -1230,7 +1232,7 @@ async function main() {
       binaryModifiedAt,
       headCommittedAt: binaryCheckoutHeadCommittedAt
     }),
-    buildProfile: layout.profile,
+    binaryPathProfile: layout.profile,
     windowsHost: windows ? await windowsHostInfo() : null,
     startedAt: new Date().toISOString(),
     args: { ...args, binary: undefined },
