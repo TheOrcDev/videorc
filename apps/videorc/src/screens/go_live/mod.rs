@@ -299,7 +299,7 @@ impl GoLiveDialog {
             // Only the ready destinations, as the "N of M ready" chip counts.
             golive::ready_confirm_label(&gate.view)
         };
-        let blocked_reason = golive::blocked_reason(&gate.view);
+        let blocked_reason = golive::blocked_reason(&gate.view, !excluded.is_empty());
         // What YouTube gets: its customised override, else the draft's
         // privacy (`effectiveInstantYouTubePrivacy`), while an instant
         // YouTube destination goes live.

@@ -92,6 +92,99 @@ impl StudioBackend for Silent {
     }
 }
 
+/// A backend that answers nothing but the overlay layout
+/// (`overlays.layout.get`) and the highlight on stream
+/// (`comments.highlight.status`), each as set now (review of #3238).
+pub(crate) struct ListsBackend {
+    pub layout: std::sync::Mutex<Value>,
+    pub highlight: std::sync::Mutex<Value>,
+}
+
+impl ListsBackend {
+    pub(crate) fn new(layout: Value, highlight: Value) -> Self {
+        Self {
+            layout: std::sync::Mutex::new(layout),
+            highlight: std::sync::Mutex::new(highlight),
+        }
+    }
+}
+
+impl StudioBackend for ListsBackend {
+    async fn health(&self) -> Result<BackendHealth, RpcError> {
+        Silent.health().await
+    }
+
+    async fn devices(&self) -> Result<DeviceList, RpcError> {
+        Silent.devices().await
+    }
+
+    async fn recording_status(&self) -> Result<RecordingStatus, RpcError> {
+        Silent.recording_status().await
+    }
+
+    async fn scene(&self) -> Result<Scene, RpcError> {
+        Silent.scene().await
+    }
+
+    async fn settings_get(
+        &self,
+        params: UiSettingsGetParams,
+    ) -> Result<UiSettingsSnapshot, RpcError> {
+        Silent.settings_get(params).await
+    }
+
+    async fn settings_set(
+        &self,
+        params: UiSettingsSetParams,
+    ) -> Result<UiSettingsChange, RpcError> {
+        Silent.settings_set(params).await
+    }
+
+    async fn session_start(&self, params: StartSessionParams) -> Result<RecordingStatus, RpcError> {
+        Silent.session_start(params).await
+    }
+
+    async fn session_stop(&self, params: SessionStopParams) -> Result<RecordingStatus, RpcError> {
+        Silent.session_stop(params).await
+    }
+
+    async fn audio_processing_update(
+        &self,
+        params: AudioProcessingUpdateParams,
+    ) -> Result<AudioProcessingUpdateResult, RpcError> {
+        Silent.audio_processing_update(params).await
+    }
+
+    async fn remote_intent_ack(&self, params: RemoteIntentAckParams) -> Result<(), RpcError> {
+        Silent.remote_intent_ack(params).await
+    }
+
+    async fn remote_surface_publish(&self, snapshot: Value) -> Result<(), RpcError> {
+        Silent.remote_surface_publish(snapshot).await
+    }
+
+    async fn preview_screen_start(
+        &self,
+        params: PreviewScreenStartParams,
+    ) -> Result<PreviewScreenStatus, RpcError> {
+        Silent.preview_screen_start(params).await
+    }
+
+    async fn scene_request(&self, method: &'static str, _params: Value) -> Result<Value, RpcError> {
+        if method == "overlays.layout.get" {
+            return Ok(self.layout.lock().unwrap().clone());
+        }
+        Err(RpcError::not_connected(method))
+    }
+
+    async fn chat_request(&self, method: &'static str, _params: Value) -> Result<Value, RpcError> {
+        if method == crate::chat::highlight_driver::STATUS_METHOD {
+            return Ok(self.highlight.lock().unwrap().clone());
+        }
+        Err(RpcError::not_connected(method))
+    }
+}
+
 /// A backend that answers nothing but `livestream_request`, which fails
 /// `fails_left` times and then answers `answer` (counting every call).
 pub(crate) struct ScriptedLivestream {

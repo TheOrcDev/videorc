@@ -79,6 +79,10 @@ pub const GO_LIVE_BLOCKED_REASON: &str = "Fix the items above, then go live.";
 pub const NONE_READY_REASON: &str = "No destination is ready. Fix one above, then go live.";
 /// The primary's reason when no destination is on.
 pub const NO_DESTINATION_REASON: &str = "Turn on a destination in Destinations, then go live.";
+/// The primary's reason when every destination on was left out of this
+/// livestream ("Go live without …"): the fix is Add back, in the dialog.
+pub const ALL_LEFT_OUT_REASON: &str =
+    "Every destination is left out. Add one back above, then go live.";
 
 /// A destination row's one state word (audit U22): what it needs, or that
 /// it is ready. Chat words show only when chat can't do its job.

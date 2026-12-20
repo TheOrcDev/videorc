@@ -453,34 +453,103 @@ pub(super) struct RemotePublisher {
     /// (answered or failed), or its wait ran out: the driver's first publish
     /// may go. A new connection starts unsettled.
     pub(super) lists_settled: bool,
+    /// Review of #3227: the overlay layout's switches for the items the idle
+    /// run draws, once read or heard on this connection.
+    pub(super) idle_items: Option<IdleProgramItems>,
+    /// The Studio's chat box is on stream (`chat_overlay`).
+    pub(super) chat_box_on_stream: bool,
+    /// The backend's highlight card is on stream (`comments.highlight.status`
+    /// says `live`), read with the lists on each connection and after a lag,
+    /// then followed by its push. Unread is none: the backend only sets a card
+    /// inside a session and clears it when one starts or ends.
+    pub(super) highlight_live: bool,
+}
+
+/// Review of #3227: which of the items the compositor's idle run draws
+/// (`OverlayItem::IDLE_PROGRAM`) the overlay layout switches on, by the
+/// backend's own idle rule (`idle_program_shows`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdleProgramItems {
+    pub highlight: bool,
+    pub buddy: bool,
+    pub chat: bool,
+    /// An idle item the app has no fact for: drawn whenever it is on.
+    pub other: bool,
+}
+
+impl IdleProgramItems {
+    /// From `overlays.layout` (its answer or its push). `None` when it is no
+    /// layout, which keeps the program unknown.
+    pub fn of_layout(layout: &Value) -> Option<Self> {
+        use videorc_protocol::overlay_layout::{OverlayItem, idle_program_shows};
+        if !layout.is_object() {
+            return None;
+        }
+        let mut items = Self::default();
+        for item in OverlayItem::IDLE_PROGRAM {
+            let switch = |name: &str| {
+                layout
+                    .get(item.layout_key())
+                    .and_then(|switches| switches.get(name))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
+            let on = idle_program_shows(switch("showOnStream"), switch("showInRecording"));
+            match item {
+                OverlayItem::Highlight => items.highlight = on,
+                OverlayItem::Buddy => items.buddy = on,
+                OverlayItem::Chat => items.chat = on,
+                OverlayItem::Captions => items.other |= on,
+            }
+        }
+        Some(items)
+    }
 }
 
 /// Audit U20: what the program draws past the scene's own sources and
-/// background, from the lists the Studio follows for the remotes.
+/// background, from the lists the Studio follows for the remotes and the
+/// overlay items the compositor's idle run draws.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProgramOverlays {
-    /// Both the takeover on air and the banners were read (or heard) on this
-    /// connection. Until then nothing below can be trusted to be false.
+    /// The takeover on air, the banners and the overlay layout were read (or
+    /// heard) on this connection. Until then nothing below can be trusted to
+    /// be false.
     pub known: bool,
     /// A takeover is on air: it covers the scene.
     pub takeover_on_air: bool,
     /// A banner shows on the program.
     pub banner_shown: bool,
+    /// Review of #3227: the avatar is on an output, so the idle run draws
+    /// the pet (as it does any idle item the app has no fact for).
+    pub avatar_shown: bool,
+    /// The chat box is on an output and the Studio put a box on stream.
+    pub chat_box_shown: bool,
+    /// The highlight is on an output and a message is highlighted.
+    pub highlight_shown: bool,
 }
 
 impl ProgramOverlays {
     /// The program may draw something the user put there, past the scene's
     /// sources and background: unknown counts as drawn.
     pub fn may_draw(&self) -> bool {
-        !self.known || self.takeover_on_air || self.banner_shown
+        !self.known
+            || self.takeover_on_air
+            || self.banner_shown
+            || self.avatar_shown
+            || self.chat_box_shown
+            || self.highlight_shown
     }
 }
 
-fn program_overlays_of(remote: &RemotePublisher) -> ProgramOverlays {
+pub(super) fn program_overlays_of(remote: &RemotePublisher) -> ProgramOverlays {
+    let items = remote.idle_items;
     ProgramOverlays {
-        known: remote.read.active_takeover && remote.read.banners,
+        known: remote.read.active_takeover && remote.read.banners && items.is_some(),
         takeover_on_air: remote.extras.active_takeover_id.is_some(),
         banner_shown: remote.extras.banners.iter().any(|banner| banner.shown),
+        avatar_shown: items.is_some_and(|items| items.buddy || items.other),
+        chat_box_shown: items.is_some_and(|items| items.chat) && remote.chat_box_on_stream,
+        highlight_shown: items.is_some_and(|items| items.highlight) && remote.highlight_live,
     }
 }
 
@@ -494,6 +563,10 @@ impl RemotePublisher {
         self.lists_settled = false;
         self.heard = super::remote_lists::ListsHeard::default();
         self.read = super::remote_lists::ListsRead::default();
+        // The layout is read again; a new backend holds no box and no card.
+        self.idle_items = None;
+        self.chat_box_on_stream = false;
+        self.highlight_live = false;
         // No sound plays on a backend that is gone (`disconnect`).
         self.playing.clear();
         self.extras.sounds = super::remote_lists::sounds_of(&self.board, &self.playing);

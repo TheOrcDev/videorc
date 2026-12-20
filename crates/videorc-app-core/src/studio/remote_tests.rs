@@ -6,7 +6,7 @@ use videorc_protocol::{RecordingState, RecordingStatus};
 use super::*;
 use crate::studio::StudioConfig;
 use crate::studio::session::initial_status;
-use crate::studio::test_support::{Silent, ready_snapshot, set_status};
+use crate::studio::test_support::{ListsBackend, Silent, ready_snapshot, set_status};
 
 fn status(state: RecordingState, stream: bool) -> RecordingStatus {
     RecordingStatus {
@@ -236,6 +236,11 @@ fn program_overlays_are_unknown_until_both_lists_are_read() {
         "banners still unread"
     );
     publisher.read.banners = true;
+    assert!(
+        program_overlays_of(&publisher).may_draw(),
+        "the overlay layout still unread"
+    );
+    publisher.idle_items = IdleProgramItems::of_layout(&layout_with(&[]));
     assert!(!program_overlays_of(&publisher).may_draw());
 
     publisher.extras.banners = vec![RemoteBanner {
@@ -260,6 +265,146 @@ fn program_overlays_are_unknown_until_both_lists_are_read() {
     // A new connection reads its lists afresh.
     publisher.forget_connection();
     assert!(!program_overlays_of(&publisher).known);
+    assert_eq!(publisher.idle_items, None);
+}
+
+/// An overlay layout with only `on` switched on (either switch), the rest
+/// off: the shape `overlays.layout.get` answers.
+fn layout_with(on: &[(&str, bool, bool)]) -> Value {
+    let mut layout = json!({});
+    for item in ["highlight", "captions", "buddy", "chat"] {
+        layout[item] = json!({ "showOnStream": false, "showInRecording": false });
+    }
+    for (item, on_stream, in_recording) in on {
+        layout[*item] = json!({ "showOnStream": on_stream, "showInRecording": in_recording });
+    }
+    layout
+}
+
+/// Review of #3227: the compositor's idle run draws the avatar, the chat box
+/// and a highlighted message with every source off, so each one, on either
+/// switch, keeps the empty Preview away; switched on with nothing to draw
+/// (no box pushed, no message highlighted) it doesn't.
+#[test]
+fn program_overlays_count_what_the_idle_run_draws() {
+    let mut publisher = RemotePublisher::default();
+    publisher.read.active_takeover = true;
+    publisher.read.banners = true;
+    let with = |publisher: &mut RemotePublisher, on: &[(&str, bool, bool)]| {
+        publisher.idle_items = IdleProgramItems::of_layout(&layout_with(on));
+        program_overlays_of(publisher)
+    };
+
+    // Nothing at all draws.
+    assert!(!with(&mut publisher, &[]).may_draw());
+    // Captions are not an idle item: Live captions alone puts them on air.
+    assert!(!with(&mut publisher, &[("captions", true, true)]).may_draw());
+
+    // The avatar draws whenever it is on an output.
+    for (on_stream, in_recording) in [(true, false), (false, true)] {
+        let overlays = with(&mut publisher, &[("buddy", on_stream, in_recording)]);
+        assert!(overlays.avatar_shown && overlays.may_draw());
+    }
+
+    // The chat box: on an output, and a box on stream.
+    let overlays = with(&mut publisher, &[("chat", true, false)]);
+    assert!(!overlays.may_draw(), "no box pushed draws nothing");
+    publisher.chat_box_on_stream = true;
+    let overlays = with(&mut publisher, &[("chat", false, true)]);
+    assert!(overlays.chat_box_shown && overlays.may_draw());
+    assert!(
+        !with(&mut publisher, &[]).may_draw(),
+        "a box with both switches off is on no leg"
+    );
+    publisher.chat_box_on_stream = false;
+
+    // The highlight: on an output, and a message highlighted.
+    let overlays = with(&mut publisher, &[("highlight", true, true)]);
+    assert!(!overlays.may_draw(), "no message highlighted draws nothing");
+    publisher.highlight_live = true;
+    let overlays = with(&mut publisher, &[("highlight", true, false)]);
+    assert!(overlays.highlight_shown && overlays.may_draw());
+    assert!(!with(&mut publisher, &[]).may_draw());
+
+    // A layout that doesn't read keeps the program unknown.
+    assert_eq!(IdleProgramItems::of_layout(&Value::Null), None);
+}
+
+fn lists_studio(layout: Value, highlight: Value) -> (Arc<ListsBackend>, Arc<Studio<ListsBackend>>) {
+    let backend = Arc::new(ListsBackend::new(layout, highlight));
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    (backend, studio)
+}
+
+/// Review of #3238: after a lag (`kick_remote_lists(true)`), the list read's
+/// overlay layout replaces the one held, since the lag may have dropped the
+/// push that changed it; a stale layout must not keep the avatar hidden (or
+/// shown).
+#[tokio::test]
+async fn a_list_read_after_a_lag_replaces_a_stale_overlay_layout() {
+    let avatar_on = layout_with(&[("buddy", true, false)]);
+    let (backend, studio) = lists_studio(avatar_on.clone(), json!({ "phase": "idle" }));
+    // The push the Studio last heard: the avatar off.
+    studio.set_chat_overlay_layout(layout_with(&[]));
+    assert!(!studio.program_overlays().borrow().avatar_shown);
+    // The push that turned it on was lost in a lag; the read after it says so.
+    studio.kick_remote_lists(true);
+    studio.read_remote_lists().await;
+    assert!(studio.program_overlays().borrow().avatar_shown);
+    // And back off, the same way.
+    *backend.layout.lock().unwrap() = layout_with(&[]);
+    studio.kick_remote_lists(true);
+    studio.read_remote_lists().await;
+    assert!(!studio.program_overlays().borrow().avatar_shown);
+}
+
+/// Review of #3238: the highlight on stream is read with the lists, so a
+/// lag that dropped the push clearing it, or a reconnect, resyncs it; a
+/// push heard during the read stays.
+#[tokio::test]
+async fn a_list_read_resyncs_the_highlight_a_lag_dropped() {
+    let (backend, studio) = lists_studio(layout_with(&[]), json!({ "phase": "idle" }));
+    studio.follow_remote_list(
+        crate::studio::remote_lists::HIGHLIGHT_STATUS_EVENT,
+        &json!({ "phase": "live", "messageId": "m1" }),
+    );
+    assert!(studio.remote_lock().highlight_live);
+    // The idle push was lost in a lag: the read after it clears the card.
+    studio.kick_remote_lists(true);
+    studio.read_remote_lists().await;
+    assert!(!studio.remote_lock().highlight_live);
+
+    // A new connection reads the backend's card afresh.
+    *backend.highlight.lock().unwrap() = json!({ "phase": "live", "messageId": "m2" });
+    studio.forget_remote_connection();
+    studio.read_remote_lists().await;
+    assert!(studio.remote_lock().highlight_live);
+
+    // A push heard on this connection is newer than a read that answers
+    // after it.
+    studio.follow_remote_list(
+        crate::studio::remote_lists::HIGHLIGHT_STATUS_EVENT,
+        &json!({ "phase": "idle" }),
+    );
+    studio.read_remote_lists().await;
+    assert!(!studio.remote_lock().highlight_live);
+}
+
+/// `comments.highlight.status`: only a `live` card is on stream; a payload
+/// that doesn't read counts as one.
+#[test]
+fn a_highlight_is_on_stream_only_while_live() {
+    use crate::studio::remote_lists::highlight_live_of;
+    assert!(highlight_live_of(
+        &json!({ "phase": "live", "messageId": "m1", "generation": 3 })
+    ));
+    assert!(!highlight_live_of(
+        &json!({ "phase": "idle", "generation": 4 })
+    ));
+    assert!(!highlight_live_of(
+        &json!({ "phase": "failed", "reason": "gone" })
+    ));
+    assert!(highlight_live_of(&json!("nonsense")));
 }
 
 fn intent(kind: &str) -> RemoteIntentEnvelope {
