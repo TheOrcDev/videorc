@@ -6768,6 +6768,7 @@ mod tests {
                         room_size: 10,
                         recording_retention_days: 30,
                     },
+                    ..crate::cloud_talk::RoomSettingsRecord::default()
                 },
                 invite: Some(ShowInvite {
                     slug: "k7m2k7m2k7m2k7m2".to_string(),
@@ -6797,6 +6798,11 @@ mod tests {
                         guests_on_stage: 5,
                         room_size: 10,
                         recording_retention_days: 30,
+                    },
+                    // Plan 267 G2: this fake web offers guest channels.
+                    guest_channels: patch.guest_channels.unwrap_or(false),
+                    features: crate::cloud_talk::RoomFeatures {
+                        guest_channels: true,
                     },
                 },
                 invite: None,
@@ -7864,6 +7870,41 @@ mod tests {
                 crate::cloud_talk::CameraHandover::Return
             ]
         );
+    }
+
+    /// Plan 267 G2: the host's switch is its own PATCH (an older web that
+    /// refuses the field leaves the door alone), and the answer lands in the
+    /// room's status with the web's offer.
+    #[tokio::test]
+    async fn guest_channels_are_their_own_patch_and_reach_the_room_status() {
+        let harness = harness(true);
+        let _control =
+            crate::cloud_talk::open_talk_show_for_tests(&harness.context.slot, "sh_gc", true);
+        let before = lock(&harness.context.slot).status();
+        let room = before.room.expect("a room");
+        assert!(!room.guest_channels && !room.guest_channels_available);
+        let status = harness
+            .context
+            .set_guest_channels(Some("bearer".to_string()), true)
+            .await
+            .expect("the fake web takes it");
+        let room = status.room.expect("a room");
+        assert!(room.guest_channels);
+        assert!(room.guest_channels_available);
+        let patches = harness.context.web.room_patches.lock().unwrap().clone();
+        assert_eq!(
+            serde_json::to_value(patches.last().unwrap()).unwrap(),
+            json!({ "guestChannels": true })
+        );
+        // No bearer: refused before anything reaches the web.
+        assert!(
+            harness
+                .context
+                .set_guest_channels(None, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(harness.context.web.room_patches.lock().unwrap().len(), 1);
     }
 
     /// Plan 224 D6: a take that records the camera refuses the lend, and

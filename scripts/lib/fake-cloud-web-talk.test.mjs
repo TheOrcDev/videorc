@@ -322,6 +322,18 @@ describe('fake cloud web: the talk-show routes against a fake agent', () => {
         })
       ).json()
       assert.deepEqual(patched.room.platforms, ['youtube', 'twitch'])
+      // Plan 267 G2: a web that doesn't offer guest channels answers neither
+      // the switch nor the feature, as an older web.
+      assert.equal(patched.room.features, undefined)
+      const ignored = await (
+        await fetch(`${web.httpOrigin}/api/cloud/shows/${showId}/room`, {
+          method: 'PATCH',
+          headers: bearer,
+          body: JSON.stringify({ guestChannels: true })
+        })
+      ).json()
+      assert.equal(ignored.room.guestChannels, undefined)
+      assert.equal(ignored.room.openDoor, false)
 
       // The guest page and the public routes.
       const page = await fetch(`${web.httpOrigin}/guest/${answer.invite.slug}`)

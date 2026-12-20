@@ -151,6 +151,46 @@ pub struct RoomSettingsRecord {
     pub open_door: bool,
     #[serde(default)]
     pub limits: TalkLimits,
+    /// Plan 267 G2: guests may stream the show to their own channels. The
+    /// host's switch, off by default (D3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_channels: bool,
+    /// What this show can do, as the web says. Absent from an older web:
+    /// nothing new is offered.
+    #[serde(default, skip_serializing_if = "RoomFeatures::is_empty")]
+    pub features: RoomFeatures,
+}
+
+/// Plan 267 G2: the room's optional features, as the web reports them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomFeatures {
+    /// The web can take guests' own destinations (plan 267 W1 to W3).
+    #[serde(default)]
+    pub guest_channels: bool,
+}
+
+impl RoomFeatures {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Plan 267 G1: a guest's own channel, streaming the show (W2). It travels
+/// in the runner's room block, never in `legs`: an older desktop ignores it,
+/// and none of the host's leg logic (replace, resend, on air) can touch it.
+/// Secret-free by construction: no address, no key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudGuestLeg {
+    pub guest_id: String,
+    #[serde(default)]
+    pub platform: String,
+    /// `connecting`, `live`, `reconnecting`, `failed` or `ended`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// `PATCH /api/cloud/shows/:id/room`'s body; every field optional.
@@ -163,6 +203,10 @@ pub struct RoomPatch {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platforms: Option<Vec<String>>,
+    /// Plan 267 G2: sent in its own PATCH, so an older web that refuses the
+    /// field never breaks the door switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_channels: Option<bool>,
 }
 
 /// `GET /api/cloud/shows/:id/guests?since=` (the web's `HostGuestsView`).
@@ -198,6 +242,9 @@ pub enum GuestAction {
     Rename,
     AllowScreenShare,
     DisallowScreenShare,
+    /// Plan 267 G2: end this guest's own channel (W3). The room and the
+    /// guest stay; the runner's state drops their leg.
+    StopChannel,
 }
 
 /// Whether a failed guest action was an explicit refusal by the web (a 4xx
@@ -298,6 +345,10 @@ pub struct RunnerRoomState {
     /// until the current stage is composed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown: Option<CloudRoomShown>,
+    /// Plan 267 G1: guests' own channels streaming the show (W2). Absent
+    /// from an older runner or web.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_legs: Vec<CloudGuestLeg>,
     /// Plan 234 (web control, wire sections 6.2 and 6.3): how many times a
     /// program page has joined the room. A page that joins later saw none
     /// of the overlays sent before it, so a rise sends the untimed ones
@@ -741,6 +792,15 @@ pub struct CloudRoomStatus {
     pub live_since: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Plan 267 G2: the host's switch, and whether the web offers it.
+    #[serde(default)]
+    pub guest_channels: bool,
+    #[serde(default)]
+    pub guest_channels_available: bool,
+    /// Plan 267 G1: each guest's own channel, from the runner. Never the
+    /// host's destinations: on air and every leg row read `legs` only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_legs: Vec<CloudGuestLeg>,
 }
 
 /// `CloudStatus.recording` (D10): the cloud recording of the program.
@@ -790,6 +850,13 @@ pub struct RoomOpenParams {
 #[serde(rename_all = "camelCase")]
 pub struct RoomDoorParams {
     pub open: bool,
+}
+
+/// `cloud.room.guestChannels.set` (plan 267 G2).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomGuestChannelsParams {
+    pub enabled: bool,
 }
 
 /// `cloud.show.goLive` (C-G6): the destinations as the Go Live dialog
@@ -1630,6 +1697,9 @@ pub(crate) struct TalkShowState {
     pub phase: CloudRoomPhase,
     pub invite: Option<ShowInvite>,
     pub door_open: bool,
+    /// Plan 267 G2: the host's switch and the web's offer.
+    pub guest_channels: bool,
+    pub guest_channels_available: bool,
     pub title: Option<String>,
     pub platforms: Vec<String>,
     pub limits: Option<TalkLimits>,
@@ -1689,6 +1759,8 @@ impl TalkShowState {
             phase: CloudRoomPhase::Open,
             invite,
             door_open: settings.open_door,
+            guest_channels: settings.guest_channels,
+            guest_channels_available: settings.features.guest_channels,
             title: (!settings.title.is_empty()).then_some(settings.title),
             platforms: settings.platforms,
             limits: Some(settings.limits),
@@ -1787,6 +1859,11 @@ impl TalkShowState {
             live: self.live,
             live_since: self.live_since.clone(),
             message: self.message.clone(),
+            guest_channels: self.guest_channels,
+            guest_channels_available: self.guest_channels_available,
+            guest_legs: runner_room
+                .map(|room| room.guest_legs.clone())
+                .unwrap_or_default(),
         }
     }
 }
@@ -2309,6 +2386,7 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
                     platforms,
                     open_door: false,
                     limits: created.limits.unwrap_or_default(),
+                    ..RoomSettingsRecord::default()
                 },
                 Some(invite),
                 &show_id,
@@ -2440,6 +2518,36 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
         Ok(lock(&self.slot).status())
     }
 
+    /// Plan 267 G2: "Guests can stream the show to their channels", off by
+    /// default (D3). Its own PATCH: an older web that refuses the field
+    /// leaves the door and the rest of the room as they were.
+    pub async fn set_guest_channels(
+        &self,
+        bearer: Option<String>,
+        enabled: bool,
+    ) -> Result<CloudStatus> {
+        let bearer = bearer_or_bail(bearer)?;
+        let show_id = self.open_room_show_id()?;
+        let answer = self
+            .web
+            .patch_room(
+                &bearer,
+                &show_id,
+                &RoomPatch {
+                    guest_channels: Some(enabled),
+                    ..RoomPatch::default()
+                },
+            )
+            .await
+            .map_err(anyhow::Error::new)?;
+        if let Some(talk) = lock(&self.slot).talk.as_mut() {
+            talk.guest_channels = answer.room.guest_channels;
+            talk.guest_channels_available = answer.room.features.guest_channels;
+        }
+        self.hooks.emit_from(&self.slot);
+        Ok(lock(&self.slot).status())
+    }
+
     /// The platform names for the consent line (D13), sent when Go Live
     /// knows them; best effort, the room is open either way.
     pub async fn set_room_platforms(&self, bearer: &str, platforms: Vec<String>) {
@@ -2554,6 +2662,8 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
                         guest.name = name.trim().to_string();
                     }
                 }
+                // The runner's next state drops the leg; nothing to keep here.
+                GuestAction::StopChannel => {}
                 GuestAction::AllowScreenShare | GuestAction::DisallowScreenShare => {
                     if let Some(guest) = talk
                         .guests
@@ -3428,6 +3538,7 @@ pub(crate) fn open_talk_show_for_tests(
             platforms: Vec::new(),
             open_door: false,
             limits: TalkLimits::default(),
+            ..RoomSettingsRecord::default()
         },
         None,
         show_id,
@@ -3451,6 +3562,80 @@ fn avatar_observation_visible(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan 267 G1: guests' channels travel in the room block, never in the
+    /// runner's `legs`, so on air and every host leg row ignore them; the
+    /// room's status carries them, with no address or key.
+    #[test]
+    fn guest_legs_reach_the_room_status_and_never_the_host_s_legs() {
+        let state: crate::cloud_show::RunnerState = serde_json::from_value(json!({
+            "phase": "live",
+            "legs": [],
+            "room": {
+                "connected": true,
+                "guestLegs": [
+                    { "guestId": "g_bo", "platform": "twitch", "state": "live" },
+                    { "guestId": "g_cy", "platform": "kick", "state": "failed",
+                      "error": "Kick refused the stream key." }
+                ]
+            }
+        }))
+        .unwrap();
+        assert!(
+            state.legs.is_empty(),
+            "a guest's channel is never a host leg"
+        );
+        let room = state.room.as_ref().unwrap();
+        assert_eq!(room.guest_legs.len(), 2);
+        let talk = TalkShowState::new(
+            RoomSettingsRecord {
+                guest_channels: true,
+                features: RoomFeatures {
+                    guest_channels: true,
+                },
+                ..RoomSettingsRecord::default()
+            },
+            None,
+            "sh_1",
+        );
+        let status = talk.status(Some(room));
+        assert!(status.guest_channels && status.guest_channels_available);
+        assert_eq!(status.guest_legs[0].platform, "twitch");
+        assert_eq!(
+            status.guest_legs[1].error.as_deref(),
+            Some("Kick refused the stream key.")
+        );
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["guestLegs"][0]["guestId"], json!("g_bo"));
+        assert!(!wire.to_string().contains("rtmp"));
+    }
+
+    /// Plan 267 G2: an older web's room record parses with nothing offered,
+    /// and a patch that only sets the switch names only it.
+    #[test]
+    fn guest_channels_are_off_and_unoffered_from_an_older_web() {
+        let old: RoomSettingsRecord = serde_json::from_value(json!({
+            "title": "Tuesday", "platforms": [], "openDoor": true,
+            "limits": { "guestsOnStage": 5, "roomSize": 10 }
+        }))
+        .unwrap();
+        assert!(!old.guest_channels && !old.features.guest_channels);
+        // Serialized back, an old record keeps its old shape.
+        let wire = serde_json::to_value(&old).unwrap();
+        assert!(wire.get("guestChannels").is_none() && wire.get("features").is_none());
+        let patch = RoomPatch {
+            guest_channels: Some(false),
+            ..RoomPatch::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            json!({ "guestChannels": false })
+        );
+        assert_eq!(
+            serde_json::to_value(GuestAction::StopChannel).unwrap(),
+            json!("stop-channel")
+        );
+    }
 
     fn room_output(
         orientation: crate::streaming::StreamOutputOrientation,

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, Context, Entity, Focusable, SharedString, Window, div, prelude::*, px,
 };
+use videorc_app_core::guests::channels;
 use videorc_app_core::guests::view::{
     self as guests, CloudRoomFacts, GUEST_NAME_MAX_CHARS, GuestsAccess, ManagedOutputProfile,
     NEW_LINK_AFTER_BAN, RoomPerson, ScreenShareAction, Tone, ban_guest_copy, close_room_asks_first,
@@ -146,6 +147,32 @@ enum Pending {
         guest_id: String,
         name: String,
     },
+    /// Plan 267 G2: end a guest's own channel.
+    StopChannel {
+        guest_id: String,
+        name: String,
+    },
+}
+
+/// Plan 267 G2: a guest's own channel on their row.
+struct ChannelView {
+    chip: String,
+    failed: bool,
+    problem: Option<String>,
+    can_stop: bool,
+}
+
+fn channel_view(room: Option<&RoomStatus>, person: &RoomPerson) -> Option<ChannelView> {
+    let room = room?;
+    let guest_id = person.guest_id.as_deref()?;
+    let chip = channels::guest_channel_chip(room, guest_id)?;
+    let problem = channels::guest_channel_problem(room, guest_id);
+    Some(ChannelView {
+        chip,
+        failed: problem.is_some(),
+        problem,
+        can_stop: channels::guest_channel_can_stop(room, guest_id),
+    })
 }
 
 pub struct GuestsPanel {
@@ -408,6 +435,30 @@ impl GuestsPanel {
             .spawn(async move { studio.set_talk_door(open).await });
     }
 
+    /// Plan 267 G2: the host's "Guests can stream the show to their channels".
+    fn set_guest_channels(&self, enabled: bool) {
+        let studio = self.studio.clone();
+        self.runtime
+            .spawn(async move { studio.set_talk_guest_channels(enabled).await });
+    }
+
+    fn open_stop_channel(
+        &mut self,
+        person: &RoomPerson,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(guest_id) = person.guest_id.clone() else {
+            return;
+        };
+        self.pending = Some(Pending::StopChannel {
+            guest_id,
+            name: person.name.clone(),
+        });
+        self.confirm.open(window, cx);
+        cx.notify();
+    }
+
     fn rotate_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.rotating {
             return;
@@ -616,6 +667,9 @@ impl GuestsPanel {
                     Some((NEW_LINK_TOAST_ID, NEW_LINK_AFTER_BAN.into())),
                     cx,
                 );
+            }
+            Pending::StopChannel { guest_id, .. } => {
+                self.act_guest(guest_id, "stop-channel", None, None, cx);
             }
         }
         cx.notify();
@@ -906,8 +960,8 @@ impl Render for GuestsPanel {
                         )),
                 )
             })
-            .child(
-                SettingsGroup::new().row(
+            .child({
+                let mut group = SettingsGroup::new().row(
                     SettingsRow::new("guests-door", guests::DOOR_SWITCH_LABEL)
                         .description_balanced(guests::DOOR_SWITCH_DESCRIPTION)
                         .child(
@@ -922,8 +976,30 @@ impl Render for GuestsPanel {
                                     }
                                 }),
                         ),
-                ),
-            )
+                );
+                // Plan 267 G2: only while the web offers guest channels.
+                if let Some(on) = room.as_ref().and_then(channels::guest_channels_switch) {
+                    group = group.row(
+                        SettingsRow::new("guests-channels", channels::SWITCH_LABEL)
+                            .description_balanced(channels::SWITCH_DESCRIPTION)
+                            .child(
+                                Switch::new("guests-channels-switch")
+                                    .accessibility_label(channels::SWITCH_LABEL)
+                                    .checked(on)
+                                    .disabled(disabled || !room_open)
+                                    .on_change({
+                                        let entity = entity.clone();
+                                        move |enabled, _, cx| {
+                                            entity.update(cx, |this, _| {
+                                                this.set_guest_channels(enabled)
+                                            })
+                                        }
+                                    }),
+                            ),
+                    );
+                }
+                group
+            })
             .child(
                 div()
                     .type_scale(text::META)
@@ -988,7 +1064,14 @@ impl Render for GuestsPanel {
                 let mut list = GroupedList::new().label(format!("{ON_STAGE} · {}", on_stage.len()));
                 for person in on_stage {
                     let thumb = self.person_thumb(person, t, cx);
-                    list = list.item(person_row(person, disabled || self.busy, &entity, thumb));
+                    let channel = channel_view(room.as_ref(), person);
+                    list = list.item(person_row(
+                        person,
+                        disabled || self.busy,
+                        &entity,
+                        thumb,
+                        channel,
+                    ));
                 }
                 people_section = people_section.child(list);
             }
@@ -997,7 +1080,14 @@ impl Render for GuestsPanel {
                     GroupedList::new().label(format!("{BACKSTAGE} · {}", backstage.len()));
                 for person in backstage {
                     let thumb = self.person_thumb(person, t, cx);
-                    list = list.item(person_row(person, disabled || self.busy, &entity, thumb));
+                    let channel = channel_view(room.as_ref(), person);
+                    list = list.item(person_row(
+                        person,
+                        disabled || self.busy,
+                        &entity,
+                        thumb,
+                        channel,
+                    ));
                 }
                 people_section = people_section.child(list);
             }
@@ -1228,6 +1318,40 @@ fn moderation_dialogs(
                     .into_any_element(),
             );
         }
+        Some(Pending::StopChannel { name, .. }) => {
+            let copy = channels::stop_channel_copy(name);
+            let entity = entity.clone();
+            out.push(
+                Dialog::new("guest-stop-channel", &panel.confirm, copy.title.clone())
+                    .size(DialogSize::Sm)
+                    .description(copy.description.clone())
+                    .footer(
+                        Button::new("guest-stop-channel-cancel")
+                            .label(CANCEL)
+                            .variant(ButtonVariant::Ghost)
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |this, cx| this.clear_pending(window, cx))
+                                }
+                            }),
+                    )
+                    .footer(
+                        Button::new("guest-stop-channel-confirm")
+                            .label(if panel.busy {
+                                channels::STOPPING.into()
+                            } else {
+                                copy.confirm.clone()
+                            })
+                            .variant(ButtonVariant::Destructive)
+                            .disabled(panel.busy)
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |this, cx| this.run_pending(window, cx))
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
         None => {}
     }
     out
@@ -1280,6 +1404,7 @@ fn person_row(
     disabled: bool,
     entity: &Entity<GuestsPanel>,
     thumb: AnyElement,
+    channel: Option<ChannelView>,
 ) -> impl IntoElement {
     let (tone, quality_label) = quality_status(person.quality);
     let mut trailing = div().flex().items_center().gap(px(8.));
@@ -1297,6 +1422,27 @@ fn person_row(
     if let Some((label, _)) = guests::guest_mic_status(person.mic, &person.name) {
         trailing = trailing.child(Badge::new(label).variant(BadgeVariant::Outline));
     }
+    // Plan 267 G2: the guest's own channel, never one of the host's
+    // destinations. A failed one says why in its tooltip.
+    let can_stop_channel = channel.as_ref().is_some_and(|channel| channel.can_stop);
+    if let Some(channel) = channel {
+        let badge = Badge::new(channel.chip).variant(if channel.failed {
+            BadgeVariant::Warning
+        } else {
+            BadgeVariant::Outline
+        });
+        trailing = trailing.child(match channel.problem {
+            Some(problem) => div()
+                .id(SharedString::from(format!(
+                    "guests-channel-{}",
+                    person.identity
+                )))
+                .tooltip(tooltip(problem))
+                .child(badge)
+                .into_any_element(),
+            None => badge.into_any_element(),
+        });
+    }
     if let Some(guest_id) = person.guest_id.clone() {
         let _ = guest_id;
         let mute_label = mic_toggle_label(person, false);
@@ -1306,6 +1452,7 @@ fn person_row(
         let person_rename = person.clone();
         let person_remove = person.clone();
         let person_ban = person.clone();
+        let person_channel = person.clone();
         let entity_mute = entity.clone();
         let entity_share = entity.clone();
         trailing = trailing
@@ -1365,7 +1512,22 @@ fn person_row(
                             })
                             .destructive(true)
                         },
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(can_stop_channel.then(|| {
+                        let entity = entity.clone();
+                        KebabMenuItem::new(
+                            "stop-channel",
+                            format!("{}…", channels::STOP_CHANNEL),
+                            move |window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.open_stop_channel(&person_channel, window, cx)
+                                })
+                            },
+                        )
+                        .destructive(true)
+                    }))
+                    .collect(),
                 )
                 .label(format!("More for {}", person.name))
                 .reveal(KebabReveal::Hover)

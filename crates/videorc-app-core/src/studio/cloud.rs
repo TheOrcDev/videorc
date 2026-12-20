@@ -829,6 +829,18 @@ impl<B: StudioBackend> Studio<B> {
         .await;
     }
 
+    /// Plan 267 G2: `cloud.room.guestChannels.set`, the host's "Guests can
+    /// stream the show to their channels".
+    pub async fn set_talk_guest_channels(&self, enabled: bool) {
+        self.cloud_action(
+            "cloud.room.guestChannels.set",
+            json!({ "enabled": enabled }),
+            "change",
+            "guest channels",
+        )
+        .await;
+    }
+
     /// `cloud.guest.decide` (`let-in` / `decline`).
     pub async fn decide_talk_guest(&self, request_id: &str, decision: &str) {
         let action = if decision == "let-in" {
@@ -861,6 +873,8 @@ impl<B: StudioBackend> Studio<B> {
             "rename" => ("rename", "the guest"),
             "allow-screen-share" => ("allow", "screen sharing"),
             "disallow-screen-share" => ("stop", "screen sharing"),
+            // Plan 267 G2: end a guest's own channel.
+            "stop-channel" => ("stop", "their channel"),
             _ => ("change", "the guest"),
         };
         match self.cloud_request("cloud.guest.act", params).await {
