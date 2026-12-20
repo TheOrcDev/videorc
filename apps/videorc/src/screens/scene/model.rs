@@ -231,7 +231,13 @@ fn needs_sources(scene: &SavedScene, snapshot: &StudioSnapshot) -> bool {
 }
 
 impl SceneModel {
-    pub fn of(snapshot: &StudioSnapshot, platform: Option<&'static str>, wayland: bool) -> Self {
+    /// `global_shortcuts_unavailable`: Hide screen's key can't be heard here
+    /// (a Wayland session without a working portal).
+    pub fn of(
+        snapshot: &StudioSnapshot,
+        platform: Option<&'static str>,
+        global_shortcuts_unavailable: bool,
+    ) -> Self {
         let view = &snapshot.scenes;
         let devices = &snapshot.sources.devices.devices;
         let session_active = transport_active(&snapshot.session);
@@ -361,7 +367,7 @@ impl SceneModel {
             Some(hide_accelerator.clone()),
             platform == Some("darwin"),
             &snapshot.settings.families.privacy,
-            wayland,
+            global_shortcuts_unavailable,
         );
 
         Self {

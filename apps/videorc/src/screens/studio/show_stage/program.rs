@@ -251,11 +251,11 @@ impl ShowStage {
         cx: &gpui::App,
     ) -> Option<AnyElement> {
         let raw = self.takeover_image.as_ref()?;
-        let user_data_dir = self
+        let screens_dir = self
             .room_host
             .as_ref()
-            .map(|host| host.read(cx).user_data_dir().to_path_buf())?;
-        let image = takeover_file(&raw.to_string_lossy(), &user_data_dir)?;
+            .map(|host| host.read(cx).screens_dir())?;
+        let image = takeover_file(&raw.to_string_lossy(), &screens_dir)?;
         takeover_mutes_program(view, true).then(|| {
             div()
                 .id("show-stage-program-takeover")
@@ -422,10 +422,11 @@ fn takeover_image(payload: &Value) -> Option<PathBuf> {
 
 /// The takeover's picture on disk. The backend names it as Electron's
 /// renderer reads it, `videorc-asset://screen/<file>` (never the absolute
-/// path, `redact_managed_screen_paths`); the file lives in the managed
-/// `Screens` folder beside `Banners` under the app's data folder (the
-/// backend's `screen_assets_dir`). Only a bare file name is taken.
-fn takeover_file(image_path: &str, user_data_dir: &std::path::Path) -> Option<PathBuf> {
+/// path, `redact_managed_screen_paths`); the file lives in the backend's
+/// managed `Screens` folder (its `screen_assets_dir`, beside its database:
+/// `~/.videorc/Screens` on Linux, never the app's data folder). Only a bare
+/// file name is taken.
+fn takeover_file(image_path: &str, screens_dir: &std::path::Path) -> Option<PathBuf> {
     const SCREEN_ASSET: &str = "videorc-asset://screen/";
     if let Some(name) = image_path.strip_prefix(SCREEN_ASSET) {
         let bare = !name.is_empty()
@@ -433,7 +434,7 @@ fn takeover_file(image_path: &str, user_data_dir: &std::path::Path) -> Option<Pa
             && !name.starts_with('.')
             && !name.contains(['/', '\\', '\0', '?', '#'])
             && !name.contains("..");
-        return bare.then(|| user_data_dir.join("Screens").join(name));
+        return bare.then(|| screens_dir.join(name));
     }
     let path = PathBuf::from(image_path);
     path.is_absolute().then_some(path)
@@ -502,10 +503,11 @@ mod tests {
 
     #[test]
     fn the_takeover_file_is_the_managed_screens_file_by_its_bare_name() {
-        let data = std::path::Path::new("/data");
+        // The backend's Screens folder as it gave it (Linux: ~/.videorc).
+        let data = std::path::Path::new("/home/streamer/.videorc/Screens");
         assert_eq!(
             takeover_file("videorc-asset://screen/239f.png", data),
-            Some(PathBuf::from("/data/Screens/239f.png"))
+            Some(PathBuf::from("/home/streamer/.videorc/Screens/239f.png"))
         );
         assert_eq!(takeover_file("videorc-asset://screen/../x.png", data), None);
         assert_eq!(takeover_file("videorc-asset://screen/a/b.png", data), None);

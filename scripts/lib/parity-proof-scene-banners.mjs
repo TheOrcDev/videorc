@@ -1029,17 +1029,8 @@ export const ROWS = [
     label: '^Import image…$',
     role: 'button'
   },
-  {
-    row: 'P611',
-    title: 'Images "Import HTML…" banner button (disabled with reason)',
-    kind: 'text',
-    states: ['images-banners-empty'],
-    id: 'banner-import-html',
-    label: '^Import HTML…$',
-    role: 'button',
-    disabled: true,
-    description: 'HTML banners come in a later update\\.'
-  },
+  // P611's "Import HTML…" is hidden until the app has an HTML page host
+  // (OFFERED_BANNER_IMPORTS in videorc-app-core assets/view.rs).
   {
     row: 'P612',
     title: 'Images row menu: Show/Hide',

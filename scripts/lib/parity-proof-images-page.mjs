@@ -210,10 +210,8 @@ export const ROWS = [
   ),
   control('P1294', '"Replace …"', ['img-replace'], '^Replace ', 'button'),
   control('P1295', 'Banners "Import image…"', TOP, '^Import image…$', 'button'),
-  text('P1295', '"Import HTML…" (HTML banners come later)', TOP, '^Import HTML…$', 'button', {
-    disabled: true,
-    description: '^HTML banners come in a later update\\.$'
-  }),
+  // "Import HTML…" is hidden until the app has an HTML page host
+  // (OFFERED_BANNER_IMPORTS in videorc-app-core assets/view.rs).
   control('P1296', `Banner tile "${BANNER}"`, TOP, `^${BANNER}$`, 'list-item'),
   text('P1296', 'Chip "Showing"', TOP, '^Showing$'),
   menu('P1297', '"Hide"', ['img-banner-menu'], '^(Show|Hide)$'),

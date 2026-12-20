@@ -580,7 +580,7 @@ impl ScenePage {
             .iter()
             .find(|banner| banner.id == id)
             .and_then(|banner| {
-                super::stage::banner_file(&self.user_data_dir, &banner.thumbnail_file)
+                super::stage::banner_file(&self.folders.banners(), &banner.thumbnail_file)
             });
         // `CHECKERBOARD` at the row's `bg-size-[8px_8px]`: 4 px squares of
         // the foreground at 9 %, so a banner's transparency shows the same

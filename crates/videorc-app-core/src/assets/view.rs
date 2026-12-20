@@ -96,6 +96,14 @@ pub fn banner_import_blocked_reason(
     None
 }
 
+/// The banner imports this app offers, in order. An HTML banner has no page
+/// host in this app yet (`videorc-page-host` is empty until plan 260 S1.7),
+/// so "Import HTML…" is hidden rather than offered as a dead end; HTML
+/// banners already in the library keep their note
+/// ([`copy::HTML_BANNERS_LATER`]). Add [`BannerImportKind::Html`] back here
+/// once the host draws them.
+pub const OFFERED_BANNER_IMPORTS: &[BannerImportKind] = &[BannerImportKind::Image];
+
 /// Why banner Import is off for `kind`: an HTML banner has no page host in
 /// this app yet, so its import says so first, whatever else holds
 /// ([`copy::HTML_BANNERS_LATER`]); an image follows [`banner_import_blocked_reason`].
@@ -507,6 +515,12 @@ mod tests {
             "Showing a still frame: your graphics card is too busy to animate it."
         );
         assert_eq!(live_background_still_line(None), "Showing a still frame.");
+    }
+
+    #[test]
+    fn only_the_image_import_is_offered_until_html_banners_draw() {
+        assert_eq!(OFFERED_BANNER_IMPORTS, &[BannerImportKind::Image]);
+        assert!(!OFFERED_BANNER_IMPORTS.contains(&BannerImportKind::Html));
     }
 
     #[test]

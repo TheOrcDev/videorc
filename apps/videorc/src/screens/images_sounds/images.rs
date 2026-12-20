@@ -35,7 +35,7 @@ use videorc_app_core::scenes::background::{
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::camera_background_view;
 use videorc_app_core::studio::scene_editor::{
-    BACKGROUND_NOT_APPLIED, BACKGROUND_NOT_APPLIED_CODE, BACKGROUND_TRY_AGAIN,
+    BACKGROUND_NOT_APPLIED, BACKGROUND_NOT_APPLIED_CODE, BACKGROUND_TRY_AGAIN, banner_refusal,
 };
 use videorc_app_core::studio::scene_switch::SwitchRefusal;
 use videorc_app_core::user_error::{Failure, UserErrorContext, toast_user_error};
@@ -66,9 +66,17 @@ use super::backgrounds::{
     remove_background_confirm_copy, replace_background_dialog, replace_with_camera_line,
     strip_control_chip,
 };
+use super::import_errors::{
+    ImportFailure, import_failure_notice, log_handover_failures, no_refusal,
+};
 use crate::app::shell::Shell;
 
 pub type AppStudio = Studio<BackendClient>;
+
+/// One toast per importer, replaced by its next (`toastUserError`'s ids).
+const BANNER_IMPORT_TOAST_ID: &str = "banner-import";
+const TAKEOVER_IMPORT_TOAST_ID: &str = "takeover-import";
+const BACKGROUND_IMPORT_TOAST_ID: &str = "background-import";
 
 /// Maximum banner name length (`BANNER_NAME_MAX_CHARS` in Electron & backend).
 const BANNER_NAME_MAX_CHARS: usize = 40;
@@ -930,24 +938,43 @@ impl ImagesPanel {
                     .borrow()
                     .bootstrap()
                     .cloned()
-                    .ok_or_else(|| "Videorc is reconnecting.".to_string())?;
+                    .ok_or(ImportFailure::Offline)?;
                 let (_, issued) = issue_capability(
                     &bootstrap,
                     &path,
                     ResourceKind::InputFile,
                     IssueOptions::default(),
                 )
-                .await?;
-                let _ = studio
+                .await
+                .map_err(ImportFailure::Handover)?;
+                studio
                     .backend()
                     .scene_request(method, json!({ "sourceCapability": issued.capability_id }))
                     .await
-                    .map_err(|error| error.message)?;
-                Ok::<(), String>(())
+                    .map_err(ImportFailure::Rpc)?;
+                Ok::<(), ImportFailure>(())
             });
-            let _ = job.await;
+            let failures = match job.await {
+                Ok(Ok(())) => Vec::new(),
+                Ok(Err(failure)) => vec![failure],
+                Err(_) => vec![ImportFailure::Handover("the import task stopped".into())],
+            };
             let _ = this.update(cx, |panel, cx| {
                 panel.banner_import = ImportPhase::Idle;
+                log_handover_failures(&failures, "banner import");
+                // `reportBannerError`: a refusal is a warning with its
+                // sentence, anything else the usual failure.
+                if let Some(notice) = import_failure_notice(
+                    &failures,
+                    banner_refusal,
+                    UserErrorContext {
+                        action: "import",
+                        object: "the banner",
+                    },
+                    BANNER_IMPORT_TOAST_ID,
+                ) {
+                    panel.studio.post_press_answers(vec![notice]);
+                }
                 panel.refresh(cx);
                 cx.notify();
             });
@@ -1013,40 +1040,73 @@ impl ImagesPanel {
         self.run_takeover_import(paths, cx);
     }
 
-    /// Imports `paths` one by one; `takeover_importing` is already on.
+    /// Imports `paths` one by one; `takeover_importing` is already on. A
+    /// file that fails doesn't stop the rest (`runTakeoverBatch`); the batch
+    /// raises one toast, the first failure's.
     fn run_takeover_import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let studio = self.studio.clone();
         let runtime = self.runtime.clone();
         let backend = self.backend.clone();
+        let picked = paths.len();
         cx.spawn(async move |this, cx| {
             let job = runtime.spawn(async move {
-                let bootstrap = backend
-                    .borrow()
-                    .bootstrap()
-                    .cloned()
-                    .ok_or_else(|| "Videorc is reconnecting.".to_string())?;
+                let mut failures = Vec::new();
                 for path in paths {
-                    let (_, issued) = issue_capability(
-                        &bootstrap,
-                        &path,
-                        ResourceKind::InputFile,
-                        IssueOptions::default(),
-                    )
-                    .await?;
-                    let _ = studio
-                        .backend()
-                        .sources_request(
-                            "screens.importImage",
-                            json!({ "sourceCapability": issued.capability_id }),
+                    let one = async {
+                        let bootstrap = backend
+                            .borrow()
+                            .bootstrap()
+                            .cloned()
+                            .ok_or(ImportFailure::Offline)?;
+                        let (_, issued) = issue_capability(
+                            &bootstrap,
+                            &path,
+                            ResourceKind::InputFile,
+                            IssueOptions::default(),
                         )
                         .await
-                        .map_err(|error| error.message)?;
+                        .map_err(ImportFailure::Handover)?;
+                        studio
+                            .backend()
+                            .sources_request(
+                                "screens.importImage",
+                                json!({ "sourceCapability": issued.capability_id }),
+                            )
+                            .await
+                            .map_err(ImportFailure::Rpc)?;
+                        Ok::<(), ImportFailure>(())
+                    };
+                    if let Err(failure) = one.await {
+                        let stop = failure.stops_batch(no_refusal);
+                        failures.push(failure);
+                        if stop {
+                            break;
+                        }
+                    }
                 }
-                Ok::<(), String>(())
+                failures
             });
-            let _ = job.await;
+            let failures = job.await.unwrap_or_else(|_| {
+                vec![ImportFailure::Handover("the import task stopped".into())]
+            });
             let _ = this.update(cx, |panel, cx| {
                 panel.takeover_importing = false;
+                log_handover_failures(&failures, "takeover import");
+                if let Some(notice) = import_failure_notice(
+                    &failures,
+                    no_refusal,
+                    UserErrorContext {
+                        action: "import",
+                        object: if picked == 1 {
+                            "the image"
+                        } else {
+                            "the images"
+                        },
+                    },
+                    TAKEOVER_IMPORT_TOAST_ID,
+                ) {
+                    panel.studio.post_press_answers(vec![notice]);
+                }
                 panel.refresh(cx);
                 cx.notify();
             });
@@ -1541,14 +1601,15 @@ impl ImagesPanel {
                     .borrow()
                     .bootstrap()
                     .cloned()
-                    .ok_or_else(|| "Videorc is reconnecting.".to_string())?;
+                    .ok_or(ImportFailure::Offline)?;
                 let (_, issued) = issue_capability(
                     &bootstrap,
                     &path,
                     ResourceKind::InputFile,
                     IssueOptions::default(),
                 )
-                .await?;
+                .await
+                .map_err(ImportFailure::Handover)?;
                 let value = studio_import
                     .backend()
                     .sources_request(
@@ -1556,9 +1617,9 @@ impl ImagesPanel {
                         json!({ "sourceCapability": issued.capability_id }),
                     )
                     .await
-                    .map_err(|error| error.message)?;
-                let imported: BackgroundImportAnswer =
-                    serde_json::from_value(value).map_err(|error| error.to_string())?;
+                    .map_err(ImportFailure::Rpc)?;
+                let imported: BackgroundImportAnswer = serde_json::from_value(value)
+                    .map_err(|error| ImportFailure::Handover(format!("answer: {error}")))?;
                 let asset_url = format!(
                     "{MANAGED_BACKGROUND_ROOT}{}",
                     encode_uri_component(&imported.asset_file_name)
@@ -1572,7 +1633,7 @@ impl ImagesPanel {
                     encode_uri_component(thumb_file)
                 );
                 let now = chrono::Utc::now().to_rfc3339();
-                Ok::<BackgroundAsset, String>(create_imported_asset(
+                Ok::<BackgroundAsset, ImportFailure>(create_imported_asset(
                     imported.id,
                     name,
                     asset_url,
@@ -1580,34 +1641,55 @@ impl ImagesPanel {
                     now,
                 ))
             });
-            let result = job.await;
+            let result = job
+                .await
+                .unwrap_or_else(|_| Err(ImportFailure::Handover("the import task stopped".into())));
             let _ = this.update_in(cx, |panel, window, cx| {
                 panel.background_importing = false;
-                if let Ok(Ok(asset)) = result {
-                    match target {
-                        BackgroundImportTarget::Replace {
-                            preselected_slot_id,
-                        } => {
-                            panel.pending_replace = Some(PendingBackgroundReplace {
-                                asset,
-                                chosen_slot_id: preselected_slot_id,
-                            });
-                            panel.replace_dialog.open(window, cx);
+                // `toastUserError(error, {import, the image}, {id:
+                // 'background-import'})`: a failed import says so.
+                let asset = match result {
+                    Ok(asset) => asset,
+                    Err(failure) => {
+                        let failures = [failure];
+                        log_handover_failures(&failures, "background import");
+                        if let Some(notice) = import_failure_notice(
+                            &failures,
+                            no_refusal,
+                            UserErrorContext {
+                                action: "import",
+                                object: "the image",
+                            },
+                            BACKGROUND_IMPORT_TOAST_ID,
+                        ) {
+                            panel.studio.post_press_answers(vec![notice]);
                         }
-                        BackgroundImportTarget::Slot { slot_id } => {
-                            let studio = panel.studio.clone();
-                            let runtime = panel.runtime.clone();
-                            cx.spawn(async move |_, _| {
-                                let _ = runtime
-                                    .spawn(async move {
-                                        let _ = studio
-                                            .import_background_into_slot(&slot_id, asset)
-                                            .await;
-                                    })
-                                    .await;
-                            })
-                            .detach();
-                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+                match target {
+                    BackgroundImportTarget::Replace {
+                        preselected_slot_id,
+                    } => {
+                        panel.pending_replace = Some(PendingBackgroundReplace {
+                            asset,
+                            chosen_slot_id: preselected_slot_id,
+                        });
+                        panel.replace_dialog.open(window, cx);
+                    }
+                    BackgroundImportTarget::Slot { slot_id } => {
+                        let studio = panel.studio.clone();
+                        let runtime = panel.runtime.clone();
+                        cx.spawn(async move |_, _| {
+                            let _ = runtime
+                                .spawn(async move {
+                                    let _ =
+                                        studio.import_background_into_slot(&slot_id, asset).await;
+                                })
+                                .await;
+                        })
+                        .detach();
                     }
                 }
                 cx.notify();
@@ -2084,17 +2166,25 @@ impl Render for ImagesPanel {
                 }
             })
         };
+        // Only the imports this app offers: "Import HTML…" stays hidden
+        // until HTML banners draw (`OFFERED_BANNER_IMPORTS`).
+        let banner_import_id = |kind: BannerImportKind, empty: bool| match (kind, empty) {
+            (BannerImportKind::Image, false) => "banner-import-image",
+            (BannerImportKind::Html, false) => "banner-import-html",
+            (BannerImportKind::Image, true) => "banner-import-empty",
+            (BannerImportKind::Html, true) => "banner-import-html-empty",
+        };
         let banner_actions = div()
             .flex()
             .flex_wrap()
             .items_center()
             .justify_end()
             .gap(px(8.))
-            .child(banner_import(
-                "banner-import-image",
-                BannerImportKind::Image,
-            ))
-            .child(banner_import("banner-import-html", BannerImportKind::Html));
+            .children(
+                assets::OFFERED_BANNER_IMPORTS
+                    .iter()
+                    .map(|&kind| banner_import(banner_import_id(kind, false), kind)),
+            );
 
         let mut banners_section = PanelSection::new("images-banners")
             .icon(icon(IconName::ImageSquare, 16., hsla(t.muted_foreground)))
@@ -2404,7 +2494,7 @@ impl Render for ImagesPanel {
                     );
                 }
                 LoadState::Ready => {
-                    // Both imports, as in the section's header.
+                    // The section header's imports.
                     banners_section = banners_section.child(
                         div()
                             .id("images-banners-empty")
@@ -2418,13 +2508,10 @@ impl Render for ImagesPanel {
                                         .items_center()
                                         .justify_center()
                                         .gap(px(8.))
-                                        .child(banner_import(
-                                            "banner-import-empty",
-                                            BannerImportKind::Image,
-                                        ))
-                                        .child(banner_import(
-                                            "banner-import-html-empty",
-                                            BannerImportKind::Html,
+                                        .children(assets::OFFERED_BANNER_IMPORTS.iter().map(
+                                            |&kind| {
+                                                banner_import(banner_import_id(kind, true), kind)
+                                            },
                                         )),
                                 ),
                             ),

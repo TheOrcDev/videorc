@@ -95,9 +95,12 @@ pub struct ScenePage {
     stage: stage::Stage,
     /// The layout undo slot holds an entry (Undo shows, ⌘Z works).
     undo_available: bool,
-    /// Where the banner images and the avatar's pictures are (the stage
-    /// draws them on the schematic).
+    /// Where the avatar's pictures are (the stage draws them on the
+    /// schematic).
     user_data_dir: PathBuf,
+    /// Where the backend keeps the banner images (not the app's data folder
+    /// on Linux).
+    folders: crate::app::managed_folders::ManagedFolders,
     /// The avatar's own idle picture, as Settings last said; None draws the
     /// golem (`buddyStateImageUrl`).
     avatar_picture: Option<PathBuf>,
@@ -160,9 +163,23 @@ fn platform() -> Option<&'static str> {
     videorc_app_core::studio::scenes::host_platform()
 }
 
-/// A Wayland session hears no global key (`globalShortcutsUnavailable`).
+/// A Wayland session.
 fn wayland() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// Hide screen's hint says its key won't work here (`globalShortcutsUnavailable`)
+/// only in a Wayland session whose live registration hears no keys: with the
+/// GlobalShortcuts portal running, Wayland hears them, as Settings →
+/// Shortcuts and Set key… read it. The hint's words are Wayland's, so another
+/// platform's refusal never borrows them.
+fn hide_key_unavailable(wayland: bool, registration_unavailable: Option<&str>) -> bool {
+    wayland && registration_unavailable.is_some()
+}
+
+/// [`hide_key_unavailable`] for this session, from the app's shortcuts.
+fn hide_key_unavailable_now(hotkeys: &crate::app::hotkeys::Hotkeys) -> bool {
+    hide_key_unavailable(wayland(), hotkeys.registration().unavailable.as_deref())
 }
 
 fn epoch_ms() -> u64 {
@@ -183,13 +200,17 @@ impl ScenePage {
         runtime: tokio::runtime::Handle,
         hotkeys: crate::app::hotkeys::Hotkeys,
         preview: Entity<Preview>,
-        user_data_dir: PathBuf,
+        folders: crate::app::managed_folders::ManagedFolders,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         // The canvas follows the preview between docked and its own window.
         cx.observe(&preview, |_, _, cx| cx.notify()).detach();
-        let model = SceneModel::of(&studio.watch().borrow(), platform(), wayland());
+        let model = SceneModel::of(
+            &studio.watch().borrow(),
+            platform(),
+            hide_key_unavailable_now(&hotkeys),
+        );
         let dialogs = cx.new(|cx| {
             SceneDialogs::new(studio.clone(), runtime.clone(), hotkeys.clone(), window, cx)
         });
@@ -270,7 +291,8 @@ impl ScenePage {
             preview,
             stage: stage::Stage::new(),
             undo_available: false,
-            user_data_dir,
+            user_data_dir: folders.user_data_dir().to_path_buf(),
+            folders,
             avatar_picture: None,
             scroll: ScrollHandle::new(),
             lead_scroll: ScrollHandle::new(),
@@ -303,7 +325,11 @@ impl ScenePage {
     }
 
     fn rebuild(&mut self, snapshot: &StudioSnapshot, cx: &mut Context<Self>) {
-        let model = SceneModel::of(snapshot, platform(), wayland());
+        let model = SceneModel::of(
+            snapshot,
+            platform(),
+            hide_key_unavailable_now(&self.hotkeys),
+        );
         self.schedule_status_line(snapshot, cx);
         if model != self.model {
             self.model = model;
@@ -859,7 +885,8 @@ mod scroll_tests {
             let hotkeys = crate::app::hotkeys::Hotkeys::noop_for_test(Logger::silent());
             let user_data_dir =
                 std::env::temp_dir().join(format!("videorc-scene-scroll-{}", std::process::id()));
-            ScenePage::new(studio, handle, hotkeys, preview, user_data_dir, window, cx)
+            let folders = crate::app::managed_folders::ManagedFolders::fixed(user_data_dir);
+            ScenePage::new(studio, handle, hotkeys, preview, folders, window, cx)
         });
         let view = window_handle.root(cx).unwrap();
         let mut window = VisualTestContext::from_window(window_handle.into(), cx);
@@ -1112,5 +1139,35 @@ mod scroll_tests {
             px(0.0),
             "narrow mode must not touch the unmounted wide inspector scroll"
         );
+    }
+}
+
+#[cfg(test)]
+mod hide_key_tests {
+    use super::hide_key_unavailable;
+
+    /// A Wayland session with the GlobalShortcuts portal running hears the
+    /// Hide screen key, so its hint promises it works from any app.
+    #[test]
+    fn a_working_wayland_portal_does_not_warn() {
+        assert!(!hide_key_unavailable(true, None));
+    }
+
+    #[test]
+    fn a_wayland_session_without_a_portal_warns() {
+        assert!(hide_key_unavailable(
+            true,
+            Some("Global shortcuts can't work in this Wayland session")
+        ));
+    }
+
+    /// The warning's words are Wayland's: a refusal elsewhere never borrows them.
+    #[test]
+    fn another_platforms_refusal_never_says_wayland() {
+        assert!(!hide_key_unavailable(
+            false,
+            Some("A key couldn't be registered")
+        ));
+        assert!(!hide_key_unavailable(false, None));
     }
 }

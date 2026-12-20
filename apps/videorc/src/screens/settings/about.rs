@@ -41,34 +41,37 @@ impl SettingsScreen {
             &crate::app::updater::status(cx),
             crate::app::updater::capture_active(cx),
         );
-        let updates: AnyElement = match update_view {
-            UpdateRowView::Error { title, description } => Alert::new("update-error")
-                .variant(AlertVariant::Warning)
-                .title(title)
-                // A text node, so a screen reader hears why the check failed.
-                .description(videorc_kit::label::static_text_with_id(
-                    "update-error-description",
+        let updates: AnyElement =
+            match update_view {
+                UpdateRowView::Error { title, description } => Alert::new("update-error")
+                    .variant(AlertVariant::Warning)
+                    .title(title)
+                    // A text node, so a screen reader hears why the check failed.
+                    .description(videorc_kit::label::static_text_with_id(
+                        "update-error-description",
+                        description,
+                    ))
+                    .action(
+                        Button::new("update-try-again")
+                            .label(u::copy::TRY_AGAIN)
+                            .size(ButtonSize::Xs)
+                            .variant(ButtonVariant::Outline)
+                            .on_click(|_, _, cx| crate::app::updater::check(cx)),
+                    )
+                    .into_any_element(),
+                UpdateRowView::Row {
                     description,
-                ))
-                .action(
-                    Button::new("update-try-again")
-                        .label(u::copy::TRY_AGAIN)
-                        .size(ButtonSize::Xs)
-                        .variant(ButtonVariant::Outline)
-                        .on_click(|_, _, cx| crate::app::updater::check(cx)),
-                )
-                .into_any_element(),
-            UpdateRowView::Row {
-                description,
-                control,
-            } => GroupedList::new()
-                .item(
-                    SettingsRow::new("updates", u::copy::UPDATES)
-                        .description_balanced(description)
-                        .children(control.map(|control| update_control(control, ink))),
-                )
-                .into_any_element(),
-        };
+                    control,
+                } => GroupedList::new()
+                    .item(
+                        SettingsRow::new("updates", u::copy::UPDATES)
+                            .description_balanced(description)
+                            .children(control.map(|control| {
+                                update_control(control, ink, hsla(t.chrome_fill_ink))
+                            })),
+                    )
+                    .into_any_element(),
+            };
         // The app's identity, like a macOS About panel: the mark, the name,
         // and the version with its release track; What's new… beside them.
         let identity = div()
@@ -175,7 +178,9 @@ impl SettingsScreen {
 }
 
 /// The update row's one control (`UpdateControl` in `about-settings.tsx`).
-fn update_control(control: UpdateRowControl, ink: Hsla) -> AnyElement {
+/// `ink` draws on the page's Outline buttons; `fill_ink` on the default
+/// (chrome fill) Restart & install, whose words the kit already draws in it.
+fn update_control(control: UpdateRowControl, ink: Hsla, fill_ink: Hsla) -> AnyElement {
     match control {
         // Leading RefreshIcon, then the words.
         UpdateRowControl::Check { label } => Button::new("update-check")
@@ -202,7 +207,7 @@ fn update_control(control: UpdateRowControl, ink: Hsla) -> AnyElement {
         } => {
             let mut button = Button::new("update-install")
                 .accessibility_label(label.clone())
-                .child(icon(IconName::ArrowsClockwise, 16., ink))
+                .child(icon(IconName::ArrowsClockwise, 16., fill_ink))
                 .child(label)
                 .disabled(disabled_reason.is_some())
                 .on_click(|_, _, cx| crate::app::updater::install_update(cx));
