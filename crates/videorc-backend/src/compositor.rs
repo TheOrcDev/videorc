@@ -31,8 +31,8 @@ use crate::color::{
 };
 #[cfg(target_os = "linux")]
 use crate::linux_gl_compositor::{
-    GpuCameraLook, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason, GpuLayer,
-    GpuLayerMask, GpuTextureSource, LinuxGlCompositor,
+    GpuCameraLook, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
+    GpuLayer, GpuLayerMask, GpuTextureSource, LinuxGlCompositor,
 };
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
@@ -12558,7 +12558,7 @@ fn linux_layer(
     let len = u64::from(source.width)
         .checked_mul(u64::from(source.height))?
         .checked_mul(4)?;
-    if source.pixels.as_ref().as_ref().len() as u64 != len || options.chroma_key.is_some() {
+    if source.pixels.as_ref().as_ref().len() as u64 != len {
         return None;
     }
     let fit = source_fit(
@@ -12576,6 +12576,15 @@ fn linux_layer(
     {
         return None;
     }
+    let chroma_key = options.chroma_key.as_ref().map(|spec| {
+        let level = chroma_key_reduction_level(
+            fit.source_width,
+            fit.source_height,
+            f64::from(fit.width),
+            f64::from(fit.height),
+        );
+        GpuChromaKey::from_spec(spec, level)
+    });
     Some(GpuLayer {
         source,
         dest_rect: [
@@ -12591,7 +12600,7 @@ fn linux_layer(
             fit.source_height as f32,
         ],
         mirror_x: options.mirror_x,
-        bilinear: options.linear && cpu_fit_is_scaled(&fit),
+        bilinear: chroma_key.is_some() || (options.linear && cpu_fit_is_scaled(&fit)),
         mask: match options.mask {
             SceneMask::None => GpuLayerMask::None,
             SceneMask::Circle => GpuLayerMask::Circle,
@@ -12604,7 +12613,8 @@ fn linux_layer(
             contrast: options.camera_look.contrast as f32,
             saturation: options.camera_look.saturation as f32,
         }),
-        opaque: true,
+        chroma_key,
+        opaque: chroma_key.is_none(),
         premultiplied_alpha: false,
     })
 }
@@ -19869,8 +19879,6 @@ mod tests {
                 assert!(slot.worker.is_none());
                 assert_eq!(bytes, [0xee; 37]);
             };
-            let mut keyed = scene.clone();
-            keyed.layout.camera_chroma_key_enabled = true;
             let mut pattern = scene.clone();
             pattern.scene.as_mut().unwrap().sources[0].kind = SceneSourceKind::TestPattern;
             let overlay = test_caption_overlay(
@@ -19889,10 +19897,6 @@ mod tests {
             for inputs in [
                 CompositorRenderInputs {
                     snapshot: None,
-                    ..base
-                },
-                CompositorRenderInputs {
-                    snapshot: Some(&keyed),
                     ..base
                 },
                 CompositorRenderInputs {
@@ -20051,6 +20055,165 @@ mod tests {
                         "I420 byte {index}: GPU {gpu}, CPU {cpu}"
                     );
                 }
+            }
+            drop(slot);
+            drop(hardware_guard);
+        }
+
+        #[test]
+        fn screen_camera_chroma_key_matches_cpu_i420() {
+            let mut scene = test_scene_snapshot(
+                LayoutPreset::ScreenCamera,
+                Some("screen-1"),
+                Some("camera-1"),
+            );
+            scene.layout.camera_chroma_key_enabled = true;
+            scene.layout.camera_chroma_key_similarity_pct = 40;
+            scene.layout.camera_chroma_key_smoothness_pct = 8;
+            scene.layout.camera_chroma_key_spill_pct = 25;
+            scene.layout.camera_chroma_key_edges = crate::protocol::CameraKeyEdges {
+                left_pct: 5,
+                top_pct: 0,
+                right_pct: 5,
+                bottom_pct: 0,
+            };
+            scene.layout.camera_mirror = true;
+            scene.layout.camera_look.brightness = 0.04;
+            scene.layout.camera_look.contrast = 1.1;
+            scene.layout.camera_look.saturation = 0.85;
+
+            let (cw, ch) = (128u32, 72u32);
+            let screen = screen_frame(Instant::now());
+            let mut slot = LinuxGlCompositorSlot::default();
+            let hardware_guard = crate::linux_gl_compositor::hardware_test_guard();
+
+            for (idx, (key_color, screen_bgra, subject_bgra)) in [
+                ("#0000FF", [235u8, 25, 15, 255], [45u8, 120, 210, 255]),
+                ("#00FF00", [25u8, 230, 20, 255], [60u8, 95, 205, 255]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                scene.layout.camera_chroma_key_color = key_color.to_string();
+                let mut cam_pixels = Vec::with_capacity((cw * ch * 4) as usize);
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let in_subject = x >= cw / 4 && x < 3 * cw / 4 && y >= ch / 4;
+                        let px = if in_subject {
+                            subject_bgra
+                        } else {
+                            screen_bgra
+                        };
+                        cam_pixels.extend(px);
+                    }
+                }
+                let camera = FrameStore::new(0).publish(
+                    (idx + 1) as u64,
+                    cw,
+                    ch,
+                    PreviewCameraPixelFormat::Bgra8,
+                    sustained_camera_fixture_time(),
+                    cam_pixels,
+                );
+                let inputs = CompositorRenderInputs {
+                    camera_frame: Some(&camera),
+                    ..screen_crop_inputs(&scene, &screen, 128, 72)
+                };
+                let layers = linux_scene_layers(inputs, &[]).unwrap();
+                assert_eq!(layers.len(), 2);
+                assert!(layers[1].chroma_key.is_some());
+                assert!(!layers[1].opaque);
+
+                let mut reference = vec![0xee; raw_yuv420p_len(inputs.width, inputs.height)];
+                render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut reference);
+                if hardware_guard.is_none() {
+                    continue;
+                }
+                let mut bytes = vec![0; reference.len()];
+                let Some(output) = hardware_output(&mut slot, inputs, &mut bytes) else {
+                    return;
+                };
+                assert_eq!(output.i420.len(), reference.len());
+                for (index, (gpu, cpu)) in output.i420.iter().zip(reference).enumerate() {
+                    assert!(
+                        gpu.abs_diff(cpu) <= 3,
+                        "key {key_color} I420 byte {index}: GPU {gpu}, CPU {cpu}"
+                    );
+                }
+            }
+
+            // Full-HD 1920x1080 camera exercises the guided luma matte path
+            // (`matte_cell == 1`) and verifies parity + speed against CPU.
+            if hardware_guard.is_some() {
+                scene.layout.camera_chroma_key_color = "#0000FF".to_string();
+                let (fw, fh) = (1920u32, 1080u32);
+                let mut hd_screen_px = vec![0u8; (fw * fh * 4) as usize];
+                for chunk in hd_screen_px.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&[30, 80, 180, 255]);
+                }
+                let hd_screen = FrameStore::new(0).publish(
+                    10,
+                    fw,
+                    fh,
+                    PreviewScreenPixelFormat::Bgra8,
+                    Instant::now(),
+                    hd_screen_px,
+                );
+                let mut hd_cam_px = vec![0u8; (fw * fh * 4) as usize];
+                for y in 0..fh as usize {
+                    let row = &mut hd_cam_px[y * fw as usize * 4..(y + 1) * fw as usize * 4];
+                    for x in 0..fw as usize {
+                        let px = if (600..1320).contains(&x) && y >= 220 {
+                            [55u8, 125, 200, 255]
+                        } else {
+                            [235u8, 25, 15, 255]
+                        };
+                        row[x * 4..x * 4 + 4].copy_from_slice(&px);
+                    }
+                }
+                let hd_camera = FrameStore::new(0).publish(
+                    11,
+                    fw,
+                    fh,
+                    PreviewCameraPixelFormat::Bgra8,
+                    sustained_camera_fixture_time(),
+                    hd_cam_px,
+                );
+                let inputs = CompositorRenderInputs {
+                    camera_frame: Some(&hd_camera),
+                    ..screen_crop_inputs(&scene, &hd_screen, fw, fh)
+                };
+                let layers = linux_scene_layers(inputs, &[]).unwrap();
+                assert!(layers[1].chroma_key.is_some());
+                let cpu_started = Instant::now();
+                let mut reference = vec![0u8; raw_yuv420p_len(fw, fh)];
+                render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut reference);
+                let cpu_ms = cpu_started.elapsed().as_secs_f64() * 1000.0;
+
+                let mut bytes = vec![0u8; reference.len()];
+                let gpu_started = Instant::now();
+                let Some(output) = hardware_output(&mut slot, inputs, &mut bytes) else {
+                    return;
+                };
+                let gpu_ms = gpu_started.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "1080p chroma-key compose: CPU={cpu_ms:.1}ms GPU={gpu_ms:.1}ms (upload={}us render={}us readback={}us)",
+                    output.upload_us, output.render_us, output.readback_us
+                );
+                let mut max_diff = 0u8;
+                let mut mismatch_over_3 = 0usize;
+                for (gpu, cpu) in output.i420.iter().zip(&reference) {
+                    let diff = gpu.abs_diff(*cpu);
+                    max_diff = max_diff.max(diff);
+                    if diff > 3 {
+                        mismatch_over_3 += 1;
+                    }
+                }
+                let allowed = reference.len() / 2000; // <= 0.05% edge tie-breaks
+                assert!(
+                    mismatch_over_3 <= allowed,
+                    "1080p guided-matte chroma key parity: {mismatch_over_3} bytes > 3 (max_diff={max_diff}, allowed={allowed})"
+                );
             }
             drop(slot);
             drop(hardware_guard);
