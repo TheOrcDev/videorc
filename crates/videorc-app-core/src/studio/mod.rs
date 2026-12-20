@@ -756,6 +756,9 @@ pub(crate) struct StartVia {
     /// when the SRT Camera it streams has no signal right before the
     /// request. `None` skips the check ("Go live anyway").
     pub(crate) srt_refusal: Option<&'static str>,
+    /// The caller shows a refusal itself (the menu bar's start-blocked
+    /// dialog): the Studio adds no "Couldn't start" card or toast for it.
+    pub(crate) caller_shows_refusal: bool,
 }
 
 /// "Go live without captions this time": for the next start, then for the
@@ -792,6 +795,33 @@ impl StopAnswer {
         ok: true,
         stopped: None,
     };
+}
+
+/// What one caller of [`Studio::stop_of`] heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopHeard {
+    /// The stop answered (false when it failed, or was dropped unanswered).
+    Answered(bool),
+    /// What it named had ended: it stopped nothing.
+    StoodDown,
+}
+
+impl StopHeard {
+    fn of(answer: &StopAnswer) -> Self {
+        match answer {
+            StopAnswer::Answered { ok, .. } => Self::Answered(*ok),
+            StopAnswer::StoodDown => Self::StoodDown,
+        }
+    }
+
+    /// [`Studio::stop_of`]'s answer: a stop that stood down did what it was
+    /// asked, as nothing it named still ran.
+    fn ok(self) -> bool {
+        match self {
+            Self::Answered(ok) => ok,
+            Self::StoodDown => true,
+        }
+    }
 }
 
 /// A stop on its way ([`Studio::stop_of`]), and how a second caller hears
@@ -889,6 +919,10 @@ impl<B: StudioBackend> Drop for FlushDropped<'_, B> {
 pub enum StopOutcome {
     /// `session.stop` ran; true when it answered.
     Stopped(bool),
+    /// The session or show the caller named had already ended: nothing was
+    /// stopped or asked about, and whatever runs now is left alone
+    /// ([`Studio::request_stop_of`]).
+    Stale,
     /// The hotkey is armed for a second press.
     Armed,
     /// The End livestream question waits in the snapshot.
@@ -2787,10 +2821,30 @@ impl<B: StudioBackend> Studio<B> {
     /// open, the cloud recording instead (plan 224 D10): the backend refuses
     /// a local session then.
     pub async fn start_recording(&self) -> StartOutcome {
+        self.start_recording_shown(false).await
+    }
+
+    /// [`Self::start_recording`] for a caller that shows a refusal in its
+    /// own dialog (the menu bar item): the refusal reads once, there, never
+    /// also as the Studio's "Couldn't start" card and toast. A start this
+    /// one joins was asked for by another caller, which shows its own.
+    pub async fn start_recording_for_dialog(&self) -> StartOutcome {
+        self.start_recording_shown(true).await
+    }
+
+    async fn start_recording_shown(&self, caller_shows_refusal: bool) -> StartOutcome {
         if self.talk_show_room_open() {
-            return self.start_cloud_recording().await;
+            return self.start_cloud_recording(caller_shows_refusal).await;
         }
-        self.start(SessionStartIntent::RECORD, None).await
+        self.start_via(
+            SessionStartIntent::RECORD,
+            None,
+            StartVia {
+                caller_shows_refusal,
+                ..StartVia::default()
+            },
+        )
+        .await
     }
 
     /// Go Live to `streaming`'s enabled destinations (or the saved ones),
@@ -2814,7 +2868,7 @@ impl<B: StudioBackend> Studio<B> {
                 self.open_go_live().await;
                 return StartOutcome::Busy;
             }
-            return self.start_cloud_recording().await;
+            return self.start_cloud_recording(false).await;
         }
         // `runStartSession`'s retry re-runs the exact start: Go Live to the
         // destinations it went to, and the cloud's Resume as a resume again
@@ -3042,6 +3096,7 @@ impl<B: StudioBackend> Studio<B> {
             };
         }
         let resuming = via.rpc == StartRpc::CloudShowResume;
+        let shown = via.caller_shows_refusal;
         let output_video = via.output_video.clone();
         let (params, attempted, start_sources) = {
             let mut guard = self.lock();
@@ -3142,13 +3197,13 @@ impl<B: StudioBackend> Studio<B> {
         self.post(attempted);
         let mut params = match params {
             Ok(params) => params,
-            Err(message) => return self.refuse_start(message),
+            Err(message) => return self.refuse_start(message, shown),
         };
         // S1.6a part 6b: the chosen folder's capability
         // (`authorizeOutputDirectory`), or the start is refused by name.
         let folder = match self.recordings_folder_capability().await {
             Ok(folder) => folder,
-            Err(message) => return self.refuse_start(message),
+            Err(message) => return self.refuse_start(message, shown),
         };
         // S1.6b part 5e (plan 219 S3): a picked window that is not already
         // live may have been closed and reopened under a new id. One
@@ -3260,7 +3315,7 @@ impl<B: StudioBackend> Studio<B> {
                         inner.session.adopt_started_session();
                     }
                 }
-                self.refuse_start(start_failure_message(&error))
+                self.refuse_start(start_failure_message(&error), shown)
             }
         }
     }
@@ -3421,11 +3476,20 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
     }
 
-    fn refuse_start(&self, message: String) -> StartOutcome {
+    /// A start refused once it ran: back to Idle, and the "Couldn't start"
+    /// card and toast, unless `caller_shows_refusal` (its caller's dialog
+    /// says it instead, [`Self::start_recording_for_dialog`]).
+    fn refuse_start(&self, message: String, caller_shows_refusal: bool) -> StartOutcome {
         let effects = {
             let mut inner = self.lock();
             inner.last_error = Some(message.clone());
-            inner.session.fail_start(message.clone(), Instant::now())
+            let effects = inner.session.fail_start(message.clone(), Instant::now());
+            if caller_shows_refusal {
+                inner.session.dismiss_start_failure();
+                Vec::new()
+            } else {
+                effects
+            }
         };
         self.publish();
         self.emit_all(effects);
@@ -3458,7 +3522,7 @@ impl<B: StudioBackend> Studio<B> {
                     .as_ref()
                     .is_some_and(|target| !inner.session.reaches(target))
             {
-                return StopOutcome::Stopped(true);
+                return StopOutcome::Stale;
             }
             // `requestStopSession` names the saved destinations that are on
             // (`captureConfigRef.current.streaming`), as the question shows.
@@ -3483,7 +3547,10 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
         self.post(SessionNotices::stop_requested(&request));
         match request {
-            StopRequest::Stop => StopOutcome::Stopped(self.stop_of(target).await),
+            StopRequest::Stop => match self.stop_heard_of(target).await {
+                StopHeard::Answered(ok) => StopOutcome::Stopped(ok),
+                StopHeard::StoodDown => StopOutcome::Stale,
+            },
             StopRequest::Armed => StopOutcome::Armed,
             StopRequest::Confirm(confirmation) => StopOutcome::Confirm(confirmation),
         }
@@ -3565,6 +3632,12 @@ impl<B: StudioBackend> Studio<B> {
     /// any start in flight, and by the backend as it stops. A stop for one
     /// that ended answers true.
     pub async fn stop_of(&self, target: Option<StopTarget>) -> bool {
+        self.stop_heard_of(target).await.ok()
+    }
+
+    /// [`Self::stop_of`], telling a stop that stood down (what it named had
+    /// ended) from one that answered.
+    async fn stop_heard_of(&self, target: Option<StopTarget>) -> StopHeard {
         let mut target = target;
         // What this stop is for, named or not: a stop on its way answers for
         // it only when it was sent for the same one.
@@ -3596,14 +3669,11 @@ impl<B: StudioBackend> Studio<B> {
                 Err(_) => None,
             };
             let Some(heard) = heard else {
-                return false;
+                return StopHeard::Answered(false);
             };
             let Some(meant) = &meant else {
                 // Nothing ran when this one was asked for.
-                return match heard {
-                    StopAnswer::Answered { ok, .. } => ok,
-                    StopAnswer::StoodDown => true,
-                };
+                return StopHeard::of(&heard);
             };
             if let StopAnswer::Answered {
                 ok,
@@ -3614,7 +3684,7 @@ impl<B: StudioBackend> Studio<B> {
                 if inner.session.resolve_stop_target(meant)
                     == inner.session.resolve_stop_target(stopped)
                 {
-                    return *ok;
+                    return StopHeard::Answered(*ok);
                 }
             }
             // That stop was for another one, or stood down: this one runs
@@ -3629,7 +3699,7 @@ impl<B: StudioBackend> Studio<B> {
         &self,
         target: Option<&StopTarget>,
         answer: watch::Sender<Option<StopAnswer>>,
-    ) -> bool {
+    ) -> StopHeard {
         // Cleared however this stop ends, a dropped future included.
         let clear = ClearInFlight(&self.stop_in_flight);
         let ends_show = self.talk_show_stop_ends(target).is_some();
@@ -3673,12 +3743,9 @@ impl<B: StudioBackend> Studio<B> {
             }
         };
         drop(clear);
-        let ok = match &outcome {
-            StopAnswer::Answered { ok, .. } => *ok,
-            StopAnswer::StoodDown => true,
-        };
+        let heard = StopHeard::of(&outcome);
         answer.send_replace(Some(outcome));
-        ok
+        heard
     }
 
     async fn stop_once(&self, target: Option<&StopTarget>) -> StopAnswer {

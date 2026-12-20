@@ -116,8 +116,10 @@
   words ("Starting…", "Stopping…"), never the recording one. Idle is
   `record.circle` as a template image (no colour at idle: colour is
   information). Recording is `record.circle.fill` and on air
-  `dot.radiowaves.left.and.right`, both in `systemRedColor` through a
-  palette symbol configuration (macOS 12, the app's floor). Steady, never
+  `dot.radiowaves.left.and.right`, both in `systemRedColor` (macOS 12
+  symbol configurations, the app's floor): on air through a palette
+  configuration, recording through a hierarchical one, so its disc and
+  inner dot read apart (one palette red paints a solid dot). Steady, never
   blinking. If a symbol can't be made, the button shows a text title and
   logs once, so the item is never invisible. The accessibility name is
   "Videorc, {state word}", with no clock; state is never colour alone.

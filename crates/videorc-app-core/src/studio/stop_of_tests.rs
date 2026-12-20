@@ -166,7 +166,8 @@ async fn a_stop_for_an_ended_session_leaves_the_next_one_running() {
     let outcome = studio
         .request_stop_of(StopOrigin::MenuBar, session("a"))
         .await;
-    assert_eq!(outcome, StopOutcome::Stopped(true));
+    // Stale, never `Stopped(true)`: it stopped nothing.
+    assert_eq!(outcome, StopOutcome::Stale);
     assert_eq!(backend.stops.load(Ordering::SeqCst), 0, "no session.stop");
     let snapshot = studio.snapshot();
     assert!(snapshot.session.phase.is_active(), "b still records");
@@ -210,7 +211,8 @@ async fn the_check_runs_after_a_start_in_flight_has_answered() {
     until_stop_pending(&studio).await;
     studio.handle_event(recording_event("b")).await;
     drop(start);
-    assert_eq!(stop.await.unwrap(), StopOutcome::Stopped(true));
+    // Stood down once the start let go: stale too.
+    assert_eq!(stop.await.unwrap(), StopOutcome::Stale);
     assert_eq!(
         backend.stops.load(Ordering::SeqCst),
         0,
@@ -277,7 +279,7 @@ async fn a_stop_for_an_ended_livestream_asks_nothing_about_the_next() {
     let outcome = studio
         .request_stop_of(StopOrigin::MenuBar, session("a"))
         .await;
-    assert_eq!(outcome, StopOutcome::Stopped(true));
+    assert_eq!(outcome, StopOutcome::Stale);
     assert!(studio.snapshot().session.stop_confirmation.is_none());
     assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
 }
@@ -471,12 +473,12 @@ async fn a_cancel_clicked_for_one_start_never_stops_a_later_session() {
     // Another session runs since; and then another start.
     studio.handle_event(recording_event("b")).await;
     let cancel = || studio.request_stop_of(StopOrigin::MenuBar, clicked.clone());
-    assert_eq!(cancel().await, StopOutcome::Stopped(true));
+    assert_eq!(cancel().await, StopOutcome::Stale);
     studio
         .handle_event(BackendEvent::RecordingStatus(Box::new(initial_status())))
         .await;
     begin(&studio);
-    assert_eq!(cancel().await, StopOutcome::Stopped(true));
+    assert_eq!(cancel().await, StopOutcome::Stale);
     assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
     let snapshot = studio.snapshot();
     assert!(snapshot.session.start_pending, "the new start goes on");
@@ -539,7 +541,7 @@ async fn cancel_of_a_start_that_failed(adopts: bool) -> Vec<Option<String>> {
     if adopts {
         studio.lock().session.adopt_started_session();
     }
-    studio.refuse_start("No answer.".to_string());
+    studio.refuse_start("No answer.".to_string(), false);
     drop(start);
     assert!(stop.await.unwrap());
     backend.named.lock().unwrap().clone()
