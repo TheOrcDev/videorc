@@ -793,9 +793,11 @@ pub struct CloudRoomStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// Plan 267 G2: the host's switch, and whether the web offers it.
-    #[serde(default)]
+    /// Written only when true, so the status keeps its shape (the shared
+    /// contract fixture) until the web offers guest channels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest_channels: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest_channels_available: bool,
     /// Plan 267 G1: each guest's own channel, from the runner. Never the
     /// host's destinations: on air and every leg row read `legs` only.
