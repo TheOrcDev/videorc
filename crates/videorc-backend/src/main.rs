@@ -32588,7 +32588,11 @@ mod agent_role_tests {
     /// Re-pinned for RingLightOn / RingLightOff / RingLightToggle (plan 263
     /// R7, the Stream Deck's Ring light key), with their leak argument in
     /// docs/remote-control.md ("Ring light on the Stream Deck and the
-    /// phone").
+    /// phone"). Re-pinned for RoomLayout / RoomPersonOn / RoomPersonOff /
+    /// RoomSpotlight (plan 267 P1, a producer runs the talk-show stage from
+    /// the phone, #3252), with their leak argument in
+    /// plans/267-guest-co-streaming-and-producer.md (P1) and
+    /// docs/remote-control.md ("The talk-show stage (plan 267)").
     #[test]
     fn remote_surface_is_pinned_to_dc1309cb() {
         assert_eq!(
@@ -32617,8 +32621,8 @@ mod agent_role_tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(
-            hash, "97a78212d5899a150deb795c1b1db7b3a9e8b4d69c4efc63ad0fc9328f285626",
-            "RemoteIntent is not byte-identical to its Stream Manager Screen pin"
+            hash, "cdd349c92e25872fdf4a7a4180cb424b7a83769b6f3b875676f62b8c506717a8",
+            "RemoteIntent is not byte-identical to its plan 267 (talk-show stage) pin"
         );
     }
 

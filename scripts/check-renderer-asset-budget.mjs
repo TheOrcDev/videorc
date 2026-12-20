@@ -194,9 +194,12 @@ const htmlPath = resolve(
 // 339,124: fewer raw bytes, but the new keys code gzips worse. Cuts tried
 // (flatMap shape -5, renderer-local guestsVisible -39, prop-drilling +23)
 // could not free the 124 bytes. Raw and the entry ceilings hold.
+// Raised 2026-12-20 (coordinator, main red): eager gzip 340,000 -> 340,500 for
+// #3120's D3D11 rung verdicts (+228 gzip, synchronous in eager performance-check.ts);
+// Electron is retired and GPUI is the shipping app, so no cut is worth the risk.
 const budget = {
   maxTotalRawBytes: Number(process.env.VIDEORC_RENDERER_MAX_EAGER_RAW_BYTES ?? 1_060_000),
-  maxTotalGzipBytes: Number(process.env.VIDEORC_RENDERER_MAX_EAGER_GZIP_BYTES ?? 340_000),
+  maxTotalGzipBytes: Number(process.env.VIDEORC_RENDERER_MAX_EAGER_GZIP_BYTES ?? 340_500),
   maxEntryRawBytes: Number(process.env.VIDEORC_RENDERER_MAX_ENTRY_RAW_BYTES ?? 549_000),
   maxEntryGzipBytes: Number(process.env.VIDEORC_RENDERER_MAX_ENTRY_GZIP_BYTES ?? 169_000)
 }
