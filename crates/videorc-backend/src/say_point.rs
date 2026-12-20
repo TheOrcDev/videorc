@@ -287,7 +287,7 @@ pub fn parse(text: &str) -> Vec<PointPhrase> {
 /// over duration). `end` before `start` is read as a zero-length utterance.
 pub fn estimate_word_offset(start: f64, end: f64, text: &str, anchor: usize) -> f64 {
     let total = text.chars().count();
-    if total == 0 || !(end > start) {
+    if total == 0 || end.partial_cmp(&start) != Some(std::cmp::Ordering::Greater) {
         return start;
     }
     let before = text

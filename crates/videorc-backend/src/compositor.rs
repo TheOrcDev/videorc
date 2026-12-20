@@ -2796,8 +2796,8 @@ fn point_mark_metal_slot() -> u64 {
 
 /// The Point ring for a canvas, drawn once per ring size and kept.
 fn point_ring_bitmap(canvas: (u32, u32)) -> Option<Arc<BannerBitmap>> {
-    static RINGS: std::sync::LazyLock<StdMutex<Vec<(u32, Arc<BannerBitmap>)>>> =
-        std::sync::LazyLock::new(StdMutex::default);
+    type Rings = StdMutex<Vec<(u32, Arc<BannerBitmap>)>>;
+    static RINGS: std::sync::LazyLock<Rings> = std::sync::LazyLock::new(StdMutex::default);
     let side = crate::overlay_raster::point_ring::point_ring_size(canvas.0, canvas.1).side;
     let mut rings = RINGS.lock().unwrap_or_else(|poison| poison.into_inner());
     if let Some((_, bitmap)) = rings.iter().find(|(cached, _)| *cached == side) {
