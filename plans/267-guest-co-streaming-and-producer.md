@@ -16,8 +16,9 @@
   idea: Talk Show guests simulcast the show to their own channels (growth:
   each guest's audience sees it), plus an off-camera Producer who changes
   layouts, banners and highlights during the show.
-- **State:** PLANNED. P1 to P3 and G1 to G2 are desktop work, built in draft
-  PRs from this plan. W1 to W6 need new cloud work and wait for an owner go.
+- **State:** P1 to P3 built in draft PR A (`feat/plan-267-producer`), G1
+  to G2 in draft PR B (`feat/plan-267-guest-channels`). W1 to W6 need new
+  cloud work and wait for an owner go.
 - **Base:** `origin/main` `578f12c3a` (2026-12-20).
 - **Route:** Orchestrator, then Implementation with UI/Product Design, fit 8,
   Claude Hub Opus. A Neon thread reviews each PR (cross-model rule).
@@ -66,14 +67,16 @@ device, guest-owned legs in the cloud status, the guest-channels UI, and
 
 ### Producer, on the same network (P1 to P3, desktop only)
 
-- **Settings → Phone remote** pairs a phone or a laptop as today. The pair
-  dialog gains one choice, **"What can this device do?"**: **Everything**
-  (today's remote, the default) or **Producer** ("Layouts, guests, banners,
-  comments and takeovers. It can't record, go live, end the show or touch
-  your microphone."). Each paired device's row shows a `Producer` chip and
-  its ⋯ gains "Make producer" / "Give full control".
-- **The phone page** (`remote_web`) gains a **Stage** group at the top of
-  Controls while a talk-show room is open: the layouts as keys (Solo, Side
+- **Settings → Phone remote** pairs a phone or a laptop as today (full
+  control). Each paired device's row gains one button, **Make producer** /
+  **Give full control**, whose tooltip says what a producer can do
+  ("Layouts, guests, banners, comments and takeovers. It can't record, go
+  live, end the show or touch your microphone."), and a producer's line
+  reads "Producer · Connected". (Built without a pairing-time choice: a
+  phone is paired once and made a producer from its row, one control fewer.)
+- **The phone page** (`remote_web`) gains a **Stage** group in Controls,
+  right under the session keys (the first group for a producer, who has no
+  session keys), while a talk-show room is open: the layouts as keys (Solo, Side
   by side, Screen + people, Spotlight; a layout the room can't show is
   disabled with its reason, the same words as the Show stage), then **People**:
   one key per person in the room (the host first), lit while on stage, with
@@ -157,14 +160,16 @@ device, guest-owned legs in the cloud status, the guest-channels UI, and
 
 ### Guest channels (G1, G2 desktop; W1 to W3 cloud)
 
-- **Wire (G1):** a leg in the runner state and in the managed state may
-  carry `owner: { guestId, name }`. A leg with an owner is a guest leg.
-  `CloudStatus` splits them: `legs` stays the host's, new `guestLegs`
-  carries the rest. On air, the dashboard, destination health and the
-  reconnect watchdog read `legs` only. Additive: an old web sends no owner,
-  so nothing changes.
+- **Wire (G1):** guest legs travel in the runner state's (and the managed
+  state's) **room block**, `room.guestLegs: [{ guestId, platform, state,
+  error? }]`, never in `legs`. `CloudRoomStatus.guestLegs` carries them to
+  the Guests page. On air, the dashboard, destination health, Go Live and
+  the reconnect, resend and replace logic read `legs` only, so they never
+  see a guest leg, and an older desktop ignores the field. No address or
+  key is ever in it.
 - **Room settings (G2):** `RoomSettingsRecord` gains `features.guestChannels`
-  (the web says the show can do it) and `guestChannels: bool`. `RoomPatch`
+  (the web says the show can do it) and `guestChannels: bool`; the RPC is
+  `cloud.room.guestChannels.set { enabled }`. `RoomPatch`
   gains `guestChannels`, sent in its own PATCH so an old web refusing the
   field never breaks the door switch. The switch is hidden until
   `features.guestChannels` is true.
@@ -177,7 +182,8 @@ device, guest-owned legs in the cloud status, the guest-channels UI, and
     and `guestChannels` on the room. A guest without a key never sees the
     section; a host with the switch off hides it.
   - W2 web + runner: when the host goes live (and only then), the web adds
-    each saved guest destination as a leg with `owner`. Managed shows: one
+    each saved guest destination as a leg, reported in `room.guestLegs`
+    (never in `legs`). Managed shows: one
     more `StreamOutput` on the orientation's egress. Node shows: the
     runner's `destinations.set` must learn **owner-scoped replace**: a host
     `replace: true` ends only host legs, never guest legs (today it would end
@@ -355,18 +361,14 @@ clippy clean.
 
 **Goal:** a leg owned by a guest is never read as the host's.
 **Depends on:** none.
-**Touches:** `crates/videorc-backend/src/cloud_show.rs` (`RunnerLeg.owner`,
-the split in the status), `cloud_control_web.rs` (the managed state's legs),
-`cloud_talk.rs` (on air from host legs only);
-`crates/videorc-app-core/src/livestream/cloud_status.rs` and
-`studio/dashboard.rs` (read host legs only); the guests wire for
-`guestLegs`.
+**Touches:** `crates/videorc-backend/src/cloud_talk.rs`
+(`RunnerRoomState.guest_legs`, `CloudGuestLeg`, `CloudRoomStatus.guest_legs`);
+`crates/videorc-app-core/src/guests/wire.rs` (`GuestLeg`).
 **Steps:**
-1. `owner: Option<LegOwner { guest_id, name }>` on the leg, serde default.
-2. `CloudStatus.guest_legs`; `legs` keeps host legs only; on air reads
-   host legs.
-3. Tests: a guest leg alone is not on air; the dashboard and the watchdog
-   ignore it; an old state with no owner is unchanged.
+1. `guestLegs` in the runner's room block, serde default.
+2. `CloudRoomStatus.guest_legs` from it; `legs` is untouched.
+3. Tests: a state with guest legs keeps `legs` empty and the room status
+   carries them with no address.
 **Done when:** the backend and app-core tests above pass; fmt and clippy
 clean.
 **Out of scope:** UI.
