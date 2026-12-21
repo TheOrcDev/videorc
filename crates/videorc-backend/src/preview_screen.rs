@@ -6841,8 +6841,10 @@ mod linux {
             "portal screen capture: granted"
         );
         // Plan 269 S6: Focus zoom and Point place the X11 pointer on the
-        // shared monitor; a shared window has no place.
-        let monitor_token = (source_type == PortalSourceType::Monitor)
+        // shared monitor; a shared window has no place. Held until the read
+        // ends: dropping it (also when unwinding) forgets the monitor (Neon
+        // review, #3286).
+        let monitor_share = (source_type == PortalSourceType::Monitor)
             .then(|| crate::focus_zoom_pointer::portal_monitor_shared(grant.position, grant.size));
         let _ = startup_tx.send(NativeScreenStartup::ConsentGranted);
 
@@ -6896,9 +6898,7 @@ mod linux {
         // Keep the session alive until the read ends, then close it so the
         // compositor stops the share.
         let was_revoked = grant.revoked.load(Ordering::SeqCst);
-        if let Some(token) = monitor_token {
-            crate::focus_zoom_pointer::portal_monitor_ended(token);
-        }
+        drop(monitor_share);
         runtime.block_on(grant.close());
         match result {
             Ok(()) if was_revoked => {

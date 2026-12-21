@@ -1318,13 +1318,19 @@ mod runtime {
             }) {
                 return None;
             }
-            Self::snapshot_locked(
+            let mut snapshot = Self::snapshot_locked(
                 &camera,
                 &capture,
                 &mut compositor,
                 confirmed.confirmed,
                 confirmed.source_revision,
-            )
+            )?;
+            // Plan 269 S6 (Neon review, #3286): this is the session's tick,
+            // so Point and Focus zoom tick here and the legs are drawn
+            // zoomed, as the CPU tick draws them.
+            snapshot.render_edit =
+                compositor.focus_zoomed_render_edit(&self.state, snapshot.render_edit);
+            Some(snapshot)
         }
         fn snapshot_locked(
             camera: &crate::preview_camera::PreviewCameraRuntime,

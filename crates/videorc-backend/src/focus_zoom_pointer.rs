@@ -32,6 +32,9 @@ pub enum PointerPlatform {
     Wayland,
     /// No way to read it here (a Linux box with no X display, another OS).
     Unsupported,
+    /// Linux X11 with a window shared through the portal, which says
+    /// nothing of where the window is, so the pointer can't be placed on it.
+    SharedWindow,
 }
 
 /// This computer's [`PointerPlatform`], decided once per process: the
@@ -54,6 +57,28 @@ pub fn availability() -> PointerPlatform {
 /// Whether this computer can read the pointer.
 pub fn platform_supported() -> bool {
     availability() == PointerPlatform::Readable
+}
+
+/// Whether the pointer can be placed on what `selection` captures: as
+/// [`availability`], except a window the Linux portal shared, which has no
+/// place (Neon review, #3286: Focus zoom would zoom on its middle).
+pub fn availability_for(selection: Option<&SourceSelection>) -> PointerPlatform {
+    placed(availability(), cfg!(target_os = "linux"), selection)
+}
+
+fn placed(
+    platform: PointerPlatform,
+    linux: bool,
+    selection: Option<&SourceSelection>,
+) -> PointerPlatform {
+    if platform == PointerPlatform::Readable
+        && linux
+        && selection.is_some_and(|selection| selection.window_id.is_some())
+    {
+        PointerPlatform::SharedWindow
+    } else {
+        platform
+    }
 }
 
 /// Which kind of Linux session the environment names. Wayland wins: under
@@ -178,17 +203,28 @@ pub fn read_pointer(selection: &SourceSelection, frame: Option<(u32, u32)>) -> O
 }
 
 /// The portal granted a monitor stream (Linux): where it sits, for the
-/// pointer. Returns a token for [`portal_monitor_ended`], so an older
-/// capture ending late never forgets a newer one's monitor.
+/// pointer, for as long as the returned share lives. Dropping it (the
+/// capture ending, or unwinding from a panic) forgets the monitor, and an
+/// older capture ending late never forgets a newer one's.
 #[cfg(target_os = "linux")]
-pub fn portal_monitor_shared(position: Option<(i32, i32)>, size: Option<(u32, u32)>) -> u64 {
-    linux::monitor_shared(position, size)
+pub fn portal_monitor_shared(
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+) -> PortalMonitorShare {
+    PortalMonitorShare(linux::monitor_shared(position, size))
 }
 
-/// The capture that shared `token`'s monitor ended.
+/// A shared monitor's place, held by its capture (see
+/// [`portal_monitor_shared`]).
 #[cfg(target_os = "linux")]
-pub fn portal_monitor_ended(token: u64) {
-    linux::monitor_ended(token)
+#[must_use = "the monitor is forgotten when the share drops"]
+pub struct PortalMonitorShare(u64);
+
+#[cfg(target_os = "linux")]
+impl Drop for PortalMonitorShare {
+    fn drop(&mut self) {
+        linux::monitor_ended(self.0);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -343,7 +379,7 @@ mod windows_pointer {
     use std::time::Instant;
 
     use windows::Win32::Foundation::{POINT, RECT};
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         SetThreadDpiAwarenessContext,
@@ -360,9 +396,22 @@ mod windows_pointer {
         is_windows_gdigrab_desktop_screen_id, parse_windows_dxgi_source_id,
     };
 
+    /// A screen's monitor handle, found through DXGI at most
+    /// [`MONITOR_REFIND`] apart (a display change can hand a handle to
+    /// another monitor), and its rectangle, read again at most
+    /// [`WINDOW_BOUNDS_REFRESH`] apart (Neon review, #3286).
+    struct Monitor {
+        screen_id: String,
+        handle: Option<HMONITOR>,
+        found_at: Instant,
+        read_at: Instant,
+        rect: Option<PointerRect>,
+    }
+
+    const MONITOR_REFIND: std::time::Duration = std::time::Duration::from_secs(5);
+
     thread_local! {
-        static MONITOR_BOUNDS: RefCell<Option<(String, Instant, Option<PointerRect>)>> =
-            const { RefCell::new(None) };
+        static MONITOR: RefCell<Option<Monitor>> = const { RefCell::new(None) };
     }
 
     /// The calling thread reads physical pixels while this lives: the
@@ -398,52 +447,91 @@ mod windows_pointer {
         }
     }
 
-    fn lookup_screen_rect(screen_id: &str) -> Option<PointerRect> {
-        if is_windows_gdigrab_desktop_screen_id(screen_id) {
-            // SAFETY: plain metrics reads.
-            let (x, y, width, height) = unsafe {
-                (
-                    GetSystemMetrics(SM_XVIRTUALSCREEN),
-                    GetSystemMetrics(SM_YVIRTUALSCREEN),
-                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                )
-            };
-            return Some(PointerRect {
-                x: f64::from(x),
-                y: f64::from(y),
-                width: f64::from(width),
-                height: f64::from(height),
-            });
+    fn desktop_rect() -> PointerRect {
+        // SAFETY: plain metrics reads.
+        let (x, y, width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        PointerRect {
+            x: f64::from(x),
+            y: f64::from(y),
+            width: f64::from(width),
+            height: f64::from(height),
         }
+    }
+
+    fn find_monitor(screen_id: &str) -> Option<HMONITOR> {
         let source = parse_windows_dxgi_source_id(screen_id)?;
-        let (_, monitor) = crate::windows_graphics_capture::find_dxgi_output(source).ok()?;
+        crate::windows_graphics_capture::find_dxgi_output(source)
+            .ok()
+            .map(|(_, monitor)| monitor)
+    }
+
+    fn monitor_rect(monitor: HMONITOR) -> Option<PointerRect> {
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        // SAFETY: `info` is sized as the call requires.
+        // SAFETY: `info` is sized as the call requires; a stale handle
+        // fails the call rather than reading another monitor.
         unsafe { GetMonitorInfoW(monitor, &mut info) }
             .as_bool()
             .then(|| rect(info.rcMonitor))
     }
 
+    /// The screen's rectangle in physical pixels: the GDI desktop is the
+    /// virtual screen; a DXGI output is its monitor, whose handle is found
+    /// once and kept while it reads (a stale one is looked up again).
     fn screen_rect(screen_id: &str) -> Option<PointerRect> {
+        if is_windows_gdigrab_desktop_screen_id(screen_id) {
+            return Some(desktop_rect());
+        }
         let now = Instant::now();
-        MONITOR_BOUNDS.with_borrow_mut(|cache| {
-            if let Some((id, at, rect)) = cache.as_ref()
-                && id == screen_id
-                && now.saturating_duration_since(*at) < WINDOW_BOUNDS_REFRESH
-            {
-                return *rect;
+        MONITOR.with_borrow_mut(|cache| {
+            let fresh = cache.as_ref().is_some_and(|monitor| {
+                monitor.screen_id == screen_id
+                    && now.saturating_duration_since(monitor.read_at) < WINDOW_BOUNDS_REFRESH
+            });
+            if fresh {
+                return cache.as_ref().and_then(|monitor| monitor.rect);
             }
-            let rect = lookup_screen_rect(screen_id);
-            *cache = Some((screen_id.to_string(), now, rect));
+            let known = cache
+                .as_ref()
+                .filter(|monitor| {
+                    monitor.screen_id == screen_id
+                        && now.saturating_duration_since(monitor.found_at) < MONITOR_REFIND
+                })
+                .and_then(|monitor| Some((monitor.handle?, monitor.found_at)));
+            let (handle, found_at, rect) = match known
+                .and_then(|(handle, found_at)| Some((handle, found_at, monitor_rect(handle)?)))
+            {
+                Some((handle, found_at, rect)) => (Some(handle), found_at, Some(rect)),
+                None => {
+                    let handle = find_monitor(screen_id);
+                    (handle, now, handle.and_then(monitor_rect))
+                }
+            };
+            *cache = Some(Monitor {
+                screen_id: screen_id.to_string(),
+                handle,
+                found_at,
+                read_at: now,
+                rect,
+            });
             rect
         })
     }
 
     pub(super) fn read_pointer(selection: &SourceSelection) -> Option<SourcePoint> {
+        // Windows captures no single window natively: nothing to place.
+        if selection.window_id.is_some() {
+            return None;
+        }
         let screen_id = selection.screen_id.as_deref()?;
         let _physical = PhysicalPixels::enter();
         let rect = screen_rect(screen_id)?;
@@ -742,6 +830,42 @@ mod tests {
         assert_eq!(
             linux_session(&env(&[("DISPLAY", "")])),
             PointerPlatform::Unsupported
+        );
+    }
+
+    /// Neon review (#3286): a window shared through the Linux portal has no
+    /// place, so the pointer is never read over it (Focus zoom would zoom on
+    /// its middle); a screen is placed, and other systems keep their answer.
+    #[test]
+    fn a_shared_window_on_linux_has_no_pointer() {
+        let selection = |screen: Option<&str>, window: Option<&str>| SourceSelection {
+            screen_id: screen.map(str::to_string),
+            window_id: window.map(str::to_string),
+            camera_id: None,
+            microphone_id: None,
+            test_pattern: false,
+        };
+        let window = selection(None, Some("window:portal:window"));
+        let screen = selection(Some("screen:portal:monitor"), None);
+        assert_eq!(
+            placed(PointerPlatform::Readable, true, Some(&window)),
+            PointerPlatform::SharedWindow
+        );
+        assert_eq!(
+            placed(PointerPlatform::Readable, true, Some(&screen)),
+            PointerPlatform::Readable
+        );
+        assert_eq!(
+            placed(PointerPlatform::Readable, false, Some(&window)),
+            PointerPlatform::Readable
+        );
+        assert_eq!(
+            placed(PointerPlatform::Wayland, true, Some(&window)),
+            PointerPlatform::Wayland
+        );
+        assert_eq!(
+            placed(PointerPlatform::Readable, true, None),
+            PointerPlatform::Readable
         );
     }
 

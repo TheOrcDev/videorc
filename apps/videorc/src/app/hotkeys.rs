@@ -81,16 +81,34 @@ pub fn supported(action: &str) -> bool {
             | "layout-previous"
             | videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
     ) || action.starts_with("scene:")
-        // Plan 269 S1: only where the backend can read the pointer (macOS
-        // until S6), so the key is never taken from every app for nothing.
-        || (action == videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE
-            && cfg!(target_os = "macos"))
-        // Plan 274 S1: Point here reads the pointer the same way, so the
-        // same platforms (Windows and Linux X11 with plan 269 S6).
-        || (action == videorc_app_core::desktop::global_shortcuts::POINT_HERE
-            && cfg!(target_os = "macos"))
+        // Plan 269 S1/S6: only where the backend can read the pointer, so
+        // the key is never taken from every app for nothing. Point here
+        // (plan 274 S1) reads it the same way.
+        || ((action == videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE
+            || action == videorc_app_core::desktop::global_shortcuts::POINT_HERE)
+            && pointer_readable())
         || videorc_app_core::desktop::global_shortcuts::scene_slot_position(action).is_some()
 }
+/// Plan 269 S6: where the backend can read the pointer: macOS, Windows and
+/// a Linux X11 session (Wayland shares none, even with Xwayland's DISPLAY).
+fn pointer_readable() -> bool {
+    pointer_readable_on(std::env::consts::OS, &|key| {
+        std::env::var(key).ok().filter(|value| !value.is_empty())
+    })
+}
+
+fn pointer_readable_on(os: &str, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    match os {
+        "macos" | "windows" => true,
+        "linux" => {
+            env("WAYLAND_DISPLAY").is_none()
+                && !env("XDG_SESSION_TYPE").is_some_and(|kind| kind.eq_ignore_ascii_case("wayland"))
+                && env("DISPLAY").is_some()
+        }
+        _ => false,
+    }
+}
+
 impl ShortcutActions for StudioActions {
     fn supported(&self, action: &str) -> bool {
         supported(action)
@@ -837,22 +855,47 @@ mod tests {
         assert!(!super::supported("ring-light"));
     }
 
-    /// Plan 274 S1: Point here, where the pointer can be read.
+    /// Plan 274 S1 and plan 269 S6: Point here and Focus zoom's key, where
+    /// the pointer can be read.
     #[test]
-    fn point_here_is_supported_on_macos() {
-        assert_eq!(
-            super::supported(videorc_app_core::desktop::global_shortcuts::POINT_HERE),
-            cfg!(target_os = "macos")
-        );
-    }
-
-    /// Plan 269 S1: so is Focus zoom's, where the pointer can be read.
-    #[test]
-    fn the_focus_zoom_toggle_is_supported_on_macos() {
-        assert_eq!(
-            super::supported(videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE),
-            cfg!(target_os = "macos")
-        );
+    fn the_pointer_keys_are_supported_where_the_pointer_is_read() {
+        for action in [
+            videorc_app_core::desktop::global_shortcuts::POINT_HERE,
+            videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE,
+        ] {
+            assert_eq!(
+                super::supported(action),
+                super::pointer_readable(),
+                "{action}"
+            );
+        }
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, value)| *name == key && !value.is_empty())
+                    .map(|(_, value)| value.to_string())
+            }
+        };
+        assert!(super::pointer_readable_on("macos", &env(&[])));
+        assert!(super::pointer_readable_on("windows", &env(&[])));
+        assert!(super::pointer_readable_on(
+            "linux",
+            &env(&[("DISPLAY", ":0")])
+        ));
+        assert!(!super::pointer_readable_on(
+            "linux",
+            &env(&[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-1")])
+        ));
+        assert!(!super::pointer_readable_on(
+            "linux",
+            &env(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "wayland")])
+        ));
+        assert!(!super::pointer_readable_on("linux", &env(&[])));
+        assert!(!super::pointer_readable_on(
+            "freebsd",
+            &env(&[("DISPLAY", ":0")])
+        ));
     }
 
     use std::collections::BTreeMap;

@@ -40,11 +40,16 @@ pub const PLATFORM_REASON: &str = "Focus zoom isn't available on this computer y
 /// Shown on a Linux Wayland session, which shares no pointer (plan 269 S6).
 pub const WAYLAND_REASON: &str =
     "Focus zoom follows the pointer, and Wayland doesn't share where it is.";
+/// Shown for a window shared through the Linux desktop portal, which says
+/// nothing of where the window is (plan 269 S6, Neon review #3286).
+pub const SHARED_WINDOW_REASON: &str =
+    "Focus zoom can't find the pointer over a shared window here. Share the screen to zoom.";
 
-/// Why this computer can't read the pointer.
+/// Why the pointer can't be read for the scene.
 pub fn platform_reason(platform: crate::focus_zoom_pointer::PointerPlatform) -> &'static str {
     match platform {
         crate::focus_zoom_pointer::PointerPlatform::Wayland => WAYLAND_REASON,
+        crate::focus_zoom_pointer::PointerPlatform::SharedWindow => SHARED_WINDOW_REASON,
         _ => PLATFORM_REASON,
     }
 }
@@ -371,7 +376,8 @@ pub struct FocusZoomWorld<'a> {
     pub scene: Option<&'a Scene>,
     pub hidden: bool,
     pub benchmark: bool,
-    pub platform_supported: bool,
+    /// Whether the pointer can be read over the scene's capture.
+    pub pointer: crate::focus_zoom_pointer::PointerPlatform,
 }
 
 /// Why the zoom can't run right now, if it can't.
@@ -380,10 +386,10 @@ pub fn unavailable_reason(world: FocusZoomWorld<'_>) -> Option<&'static str> {
         scene,
         hidden,
         benchmark,
-        platform_supported,
+        pointer,
     } = world;
-    if !platform_supported {
-        Some(platform_reason(crate::focus_zoom_pointer::availability()))
+    if pointer != crate::focus_zoom_pointer::PointerPlatform::Readable {
+        Some(platform_reason(pointer))
     } else if benchmark {
         Some(BENCHMARK_REASON)
     } else if hidden {
@@ -1049,7 +1055,11 @@ mod tests {
             scene,
             hidden,
             benchmark,
-            platform_supported: platform,
+            pointer: if platform {
+                crate::focus_zoom_pointer::PointerPlatform::Readable
+            } else {
+                crate::focus_zoom_pointer::PointerPlatform::Unsupported
+            },
         }
     }
 
@@ -1073,7 +1083,11 @@ mod tests {
         );
         assert_eq!(
             reason(world(Some(&with_screen), false, false, false)).as_deref(),
-            Some(platform_reason(crate::focus_zoom_pointer::availability()))
+            Some(PLATFORM_REASON)
+        );
+        assert_eq!(
+            platform_reason(crate::focus_zoom_pointer::PointerPlatform::SharedWindow),
+            SHARED_WINDOW_REASON
         );
         assert_eq!(
             platform_reason(crate::focus_zoom_pointer::PointerPlatform::Wayland),
