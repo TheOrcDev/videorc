@@ -506,7 +506,9 @@ fn candidates(query: &NameQuery, lines: &[OcrLine]) -> Vec<Candidate> {
 /// matches well enough or no match is clearly the best. `pointer`, in the
 /// same fractions, breaks ties.
 pub fn find(query: &NameQuery, lines: &[OcrLine], pointer: Option<(f64, f64)>) -> Option<FracRect> {
-    let mut scored: Vec<(f64, FracRect)> = Vec::new();
+    // Each place once: its words' quality, and that quality weighed by the
+    // pointer's nearness.
+    let mut scored: Vec<(f64, f64, FracRect)> = Vec::new();
     for candidate in candidates(query, lines) {
         if query
             .place
@@ -522,20 +524,34 @@ pub fn find(query: &NameQuery, lines: &[OcrLine], pointer: Option<(f64, f64)>) -
         // One place found two ways (a run and a joined word): keep its best.
         if let Some(same) = scored
             .iter_mut()
-            .find(|(_, rect)| rect.same_place(&candidate.rect))
+            .find(|(_, _, rect)| rect.same_place(&candidate.rect))
         {
-            if score > same.0 {
-                *same = (score, candidate.rect);
+            if score > same.1 {
+                *same = (candidate.quality.max(same.0), score, candidate.rect);
+            } else {
+                same.0 = same.0.max(candidate.quality);
             }
             continue;
         }
-        scored.push((score, candidate.rect));
+        scored.push((candidate.quality, score, candidate.rect));
     }
+    // A name clear on its words alone marks wherever the pointer is: the
+    // pointer only breaks what the words leave open (Mac check, #3282: the
+    // Deploy button lost to "Last deploy failed" nearer the pointer).
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let (best, rect) = *scored.first()?;
+    let (quality, _, rect) = *scored.first()?;
+    if quality >= SCORE_FLOOR
+        && scored
+            .get(1)
+            .is_none_or(|(runner_up, _, _)| quality >= CLEAR_WINNER * runner_up)
+    {
+        return Some(rect);
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let (_, best, rect) = *scored.first()?;
     let clear = scored
         .get(1)
-        .is_none_or(|(runner_up, _)| best >= CLEAR_WINNER * runner_up);
+        .is_none_or(|(_, runner_up, _)| best >= CLEAR_WINNER * runner_up);
     (best >= SCORE_FLOOR && clear).then_some(rect)
 }
 
@@ -752,6 +768,17 @@ mod tests {
         assert_eq!(find(&button, &lines, None), Some(lines[1].words[2].rect));
         // Without the kind word both are words that say deploy.
         assert_eq!(find(&named(&["deploy"], None, None), &lines, None), None);
+        // Clear on its words, the button marks wherever the pointer is,
+        // even right on the sentence's "deploy" (Mac check, #3282).
+        let on_the_sentence = lines[0].words[1].rect.centre();
+        assert_eq!(
+            find(&button, &lines, Some(on_the_sentence)),
+            Some(lines[1].words[2].rect)
+        );
+        assert_eq!(
+            find(&button, &lines, Some((0.5, 0.5))),
+            Some(lines[1].words[2].rect)
+        );
         // A button named only in a sentence is under the floor.
         assert_eq!(find(&button, &lines[..1], None), None);
         // A label alone on its line stands apart.

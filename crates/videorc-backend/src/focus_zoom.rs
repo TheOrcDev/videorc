@@ -407,6 +407,9 @@ struct FocusZoomState {
     /// Point's Zoom look holds the zoom, with its own Reduce Motion, so
     /// the zoom it began cuts out as it cut in.
     point_instant: Option<bool>,
+    /// A zoom only Point asked for is easing out: it eases out around its
+    /// spot, never recentring on the pointer on the way (Mac check, #3282).
+    point_easing_out: bool,
 }
 
 /// Plan 274 S3: a spot Point's Zoom look holds the zoom on, in place of
@@ -489,6 +492,11 @@ impl FocusZoomControl {
                 .take()
                 .map(|instant| instant || tick.cut_out),
         };
+        if tick.target.is_some() || state.request.on {
+            state.point_easing_out = false;
+        } else if point_ending_instant.is_some() {
+            state.point_easing_out = true;
+        }
         match tick.target {
             None => state.pinned = None,
             Some(target) if state.pinned != Some(target.point) => {
@@ -499,6 +507,7 @@ impl FocusZoomControl {
             Some(_) => {}
         }
         if tick.target.is_none() && !state.request.on && !state.animator.is_active(tick.now) {
+            state.point_easing_out = false;
             return FocusZoomTickResult::default();
         }
         let Some((scene, index)) = tick
@@ -542,7 +551,10 @@ impl FocusZoomControl {
                         || (!state.request.on && point_ending_instant == Some(true)),
                     ..state.request
                 },
+                // Easing out of Point's zoom: no pointer, so the view holds
+                // on the spot it last centred.
                 match state.pointer_override {
+                    _ if state.point_easing_out => None,
                     Some(pointer) => Some(pointer),
                     None => tick.selection.and_then(read_pointer),
                 },
@@ -551,6 +563,9 @@ impl FocusZoomControl {
         let view = VisibleArea::of(&scene.sources[index].transform);
         state.animator.centring = tick.target.is_some();
         let frame = state.animator.tick(&request, pointer, view, tick.now);
+        if frame.is_none() {
+            state.point_easing_out = false;
+        }
         FocusZoomTickResult {
             frame,
             turned_off: false,
@@ -1241,6 +1256,72 @@ mod tests {
         assert!((cut.level - DEFAULT_LEVEL).abs() < 1e-9);
         // …and straight out when it goes (Neon review, #3280).
         assert_eq!(tick(None, EASE * 5 + Duration::from_millis(16)).frame, None);
+    }
+
+    /// Mac check (#3282): a zoom only Point asked for eases out from its
+    /// spot, never recentring on the pointer, which is read again only once
+    /// the zoom is all the way out.
+    #[test]
+    fn a_point_zoom_eases_out_from_its_spot_not_the_pointer() {
+        let control = FocusZoomControl::default();
+        let s = scene(vec![source("screen", SceneSourceKind::Screen)]);
+        let selection = SourceSelection {
+            screen_id: Some("screen:test:1".to_string()),
+            window_id: None,
+            camera_id: None,
+            microphone_id: None,
+            test_pattern: false,
+        };
+        let spot = SourcePoint { x: 0.7, y: 0.6 };
+        let far = SourcePoint { x: 0.1, y: 0.1 };
+        let reads = std::cell::Cell::new(0);
+        let start = Instant::now();
+        let tick = |target: Option<FocusZoomTarget>, at: Duration| {
+            control.tick(
+                FocusZoomTick {
+                    scene: Some(&s),
+                    selection: Some(&selection),
+                    hidden: false,
+                    target,
+                    cut_out: false,
+                    now: start + at,
+                },
+                |_| {
+                    reads.set(reads.get() + 1);
+                    Some(far)
+                },
+            )
+        };
+        let target = Some(FocusZoomTarget {
+            point: spot,
+            instant: false,
+        });
+        tick(target, Duration::ZERO);
+        let held = tick(target, EASE * 2).frame.expect("zoomed");
+        assert_eq!(held.centre, spot);
+        // The mark goes; the pointer is far away.
+        let out = EASE * 2 + Duration::from_millis(16);
+        let mut at = out;
+        while at < out + EASE {
+            let frame = tick(None, at).frame.expect("easing out");
+            // Only the picture's edge moves it (towards the middle as the
+            // view widens), never towards the pointer.
+            assert!(
+                frame.centre.x >= 0.5 - 1e-9 && frame.centre.y >= 0.5 - 1e-9,
+                "{:?} at {at:?}",
+                frame.centre
+            );
+            at += Duration::from_millis(33);
+        }
+        assert_eq!(reads.get(), 0, "the pointer is not read on the way out");
+        assert_eq!(tick(None, out + EASE * 2).frame, None);
+        // All the way out: the user's own zoom reads the pointer again.
+        control.set(FocusZoomRequest {
+            on: true,
+            ..FocusZoomRequest::default()
+        });
+        tick(None, out + EASE * 3);
+        assert!(reads.get() > 0);
     }
 
     /// A second Zoom mark elsewhere, while the first still holds, glides
