@@ -22,6 +22,9 @@
 //! Design rule 1: nothing here logs or returns a model's input or output
 //! beyond the debug probe's identity check; reasons carry no paths.
 
+// macOS never loads a runtime, so there only the tests use most of this.
+#![cfg_attr(target_os = "macos", allow(dead_code))]
+
 use std::path::{Path, PathBuf};
 
 /// Where the app names the bundled library (`videorc_app_core::bundled`).
