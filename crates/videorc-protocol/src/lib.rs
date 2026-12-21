@@ -1539,6 +1539,36 @@ pub struct PointUtteranceParams {
     pub duration_seconds: Option<f64>,
 }
 
+/// `test.screenFrames.probe` (debug builds with the smoke switch only, plan
+/// 278 F1's screen side): read the screen's newest frame once, as Point
+/// does, and answer only coarse numbers: a `columns`×`rows` grid (default
+/// 16×9) of mean luma, row by row. Never a picture.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScreenFramesProbeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenFramesProbeResult {
+    /// Why nothing was read: `no-screen`, `hidden`, `no-frame` or
+    /// `unreadable`. The other fields are then zero or empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    /// The frame had no CPU bytes (macOS zero-copy) and was read from the
+    /// capture's own buffer.
+    pub zero_copy: bool,
+    pub columns: u32,
+    pub rows: u32,
+    pub luma: Vec<u8>,
+}
+
 /// One frame of the Scene editor's live drag: the ghost rect of the dragged
 /// source plus the chrome to draw. Applied by the compositor at its snapshot
 /// choke point; never committed, never recorded. Without a `transform` the

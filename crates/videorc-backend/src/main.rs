@@ -267,6 +267,7 @@ mod scheduled_streams_service;
 mod scheduled_x;
 mod scheduled_youtube;
 mod screen_capture;
+mod screen_frames;
 mod screen_privacy;
 mod secrets;
 #[cfg(test)]
@@ -6603,6 +6604,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "point.mark"
         | "point.clear"
         | "test.point.utterance"
+        // Plan 278 F1's screen side: the debug one-frame probe.
+        | "test.screenFrames.probe"
         | "sessions.rename"
         | "sessions.duplicate"
         | "liveChat.start"
@@ -16358,6 +16361,22 @@ async fn handle_text_message_with_role(
                     command.id,
                     compositor::test_point_utterance(state, params).await,
                 ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.screenFrames.probe" => {
+            let params = if command.params.is_null() {
+                serde_json::json!({})
+            } else {
+                command.params
+            };
+            match serde_json::from_value::<protocol::ScreenFramesProbeParams>(params) {
+                Ok(params) => {
+                    ServerResponse::ok(command.id, screen_frames::probe(state, params).await)
+                }
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }
