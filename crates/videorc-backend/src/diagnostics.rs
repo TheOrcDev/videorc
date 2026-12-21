@@ -2717,8 +2717,9 @@ fn collect_runtime_resource_snapshot() -> RuntimeResourceSnapshot {
     // the fallback for any sample libproc cannot take. Windows has no `ps` (every
     // sample read zero FFmpeg processes and no memory, and a 0.36.0 tester's support
     // bundle carried exactly that), so it reads Toolhelp instead and never forks.
-    // Linux keeps `ps`.
-    #[cfg(target_os = "macos")]
+    // Linux reads `/proc` for the same tree (plan 280): `ps` cost ~7 ms of CPU a
+    // second there with 700 processes, and stays the fallback.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if let Some(rows) = collect_native_process_rows() {
             return runtime_resource_snapshot_from_rows(&rows, backend_pid);
@@ -3121,6 +3122,89 @@ fn collect_native_process_rows() -> Option<Vec<ProcessSampleRow>> {
     Some(rows)
 }
 
+/// This process and its live descendants on Linux, as the rows the `ps` collector
+/// parses. The kernel lists a process's children per thread
+/// (`/proc/<pid>/task/<tid>/children`), so only this tree is read, never the whole
+/// machine. `None` when this process or its children cannot be read (a kernel
+/// without `CONFIG_PROC_CHILDREN`), so the sample falls back to `ps`.
+#[cfg(target_os = "linux")]
+fn collect_native_process_rows() -> Option<Vec<ProcessSampleRow>> {
+    // SAFETY: sysconf has no preconditions.
+    let page_kib = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()? / 1024;
+    let row = |pid: u32| {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        parse_proc_stat_row(&String::from_utf8_lossy(&stat), page_kib)
+    };
+    let backend_pid = std::process::id();
+    let mut rows = vec![row(backend_pid)?];
+    let mut visited = std::collections::HashSet::from([backend_pid]);
+    let mut parents = std::collections::VecDeque::from([backend_pid]);
+    while let Some(parent) = parents.pop_front() {
+        let children = match proc_child_pids(parent) {
+            Some(children) => children,
+            // Without our own children every count would read zero: use `ps`.
+            None if parent == backend_pid => return None,
+            None => continue,
+        };
+        for child in children {
+            if !visited.insert(child) {
+                continue;
+            }
+            // Exited since it was listed, or a zombie (`ps` shows it as `<defunct>`).
+            let Some(row) = row(child) else {
+                continue;
+            };
+            rows.push(row);
+            parents.push_back(child);
+        }
+    }
+    Some(rows)
+}
+
+/// The direct children of every thread of `parent`; `None` when no thread's list
+/// can be read.
+#[cfg(target_os = "linux")]
+fn proc_child_pids(parent: u32) -> Option<Vec<u32>> {
+    let mut read_one = false;
+    let mut children = Vec::new();
+    for thread in std::fs::read_dir(format!("/proc/{parent}/task"))
+        .ok()?
+        .flatten()
+    {
+        if let Ok(listed) = std::fs::read_to_string(thread.path().join("children")) {
+            read_one = true;
+            children.extend(
+                listed
+                    .split_ascii_whitespace()
+                    .filter_map(|pid| pid.parse::<u32>().ok()),
+            );
+        }
+    }
+    read_one.then_some(children)
+}
+
+/// One `/proc/<pid>/stat` line as a row; `None` for a zombie or a dead process.
+/// The name is in parentheses and may hold spaces and parentheses itself, so the
+/// fields are counted from its last closing one.
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_row(stat: &str, page_kib: u64) -> Option<ProcessSampleRow> {
+    let (head, fields) = stat.rsplit_once(')')?;
+    let (pid, command) = head.split_once('(')?;
+    // From the state on: ppid is the next field, rss (in pages) the 22nd.
+    let mut fields = fields.split_ascii_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    let parent_pid = fields.next()?.parse().ok()?;
+    let rss_pages: u64 = fields.nth(19)?.parse().ok()?;
+    Some(ProcessSampleRow {
+        pid: pid.trim().parse().ok()?,
+        parent_pid,
+        rss_kib: rss_pages.saturating_mul(page_kib),
+        command: command.to_string(),
+    })
+}
+
 /// Resident size in bytes. `ps` prints the same field, in KiB.
 #[cfg(target_os = "macos")]
 fn native_resident_size_bytes(pid: libc::pid_t) -> Option<u64> {
@@ -3359,7 +3443,6 @@ mod tests {
 
     /// Kills and reaps a test's child (and removes its scratch directory) even when an
     /// assertion fails first.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     struct OwnedTestChild {
         child: std::process::Child,
         scratch_dir: Option<std::path::PathBuf>,
@@ -3383,7 +3466,23 @@ mod tests {
             .and_then(|name| name.to_str())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_stat_line_reads_as_a_row_and_a_zombie_as_none() {
+        let stat = |state: &str| {
+            format!(
+                "42 (a (b) c) {state} 7 42 42 0 -1 4194304 1 0 0 0 5 6 0 0 20 0 9 0 777 123456 250 \
+                 18446744073709551615 1 1"
+            )
+        };
+        let row = parse_proc_stat_row(&stat("S"), 4).expect("a live process");
+        assert_eq!((row.pid, row.parent_pid, row.rss_kib), (42, 7, 1000));
+        assert_eq!(row.command, "a (b) c");
+        assert!(parse_proc_stat_row(&stat("Z"), 4).is_none());
+        assert!(parse_proc_stat_row("42 (cut", 4).is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn native_process_rows_read_own_rss_and_a_spawned_child() {
         // spawn() returns once the child has exec'd, so it is listed by name at once.
@@ -3396,7 +3495,7 @@ mod tests {
         };
         let own_pid = std::process::id();
 
-        let rows = collect_native_process_rows().expect("libproc samples this process");
+        let rows = collect_native_process_rows().expect("the native sampler reads this process");
 
         let own = rows.iter().find(|row| row.pid == own_pid).expect("own row");
         assert!(own.rss_kib > 0, "own resident size is sampled");
@@ -3409,7 +3508,6 @@ mod tests {
     }
 
     /// Stands in for a bundled `ffmpeg` child: blocks until its parent test kills it.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     #[ignore = "ffmpeg-named child fixture launched explicitly by the native sampler test"]
     fn ffmpeg_named_child_fixture() {
@@ -3419,7 +3517,7 @@ mod tests {
         let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn native_process_rows_count_an_ffmpeg_named_child() {
         // A copied /bin/sleep is killed at launch (platform binaries carry launch
@@ -3448,7 +3546,7 @@ mod tests {
         let own_pid = std::process::id();
         let fixture_pid = fixture.child.id();
 
-        let rows = collect_native_process_rows().expect("libproc samples this process");
+        let rows = collect_native_process_rows().expect("the native sampler reads this process");
 
         let row = rows
             .iter()
