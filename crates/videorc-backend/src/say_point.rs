@@ -385,9 +385,24 @@ pub struct PointMark {
     pub started_at: Instant,
     /// Reduce Motion: no ease in, no fade.
     pub instant: bool,
+    /// Which capture the mark was made on (plan 274 S3): the scene's base
+    /// source, noted on the first tick after it is placed. A scene that
+    /// shows another screen ends the mark; one that shows the same screen
+    /// keeps it.
+    pub source: Option<u64>,
 }
 
 impl PointMark {
+    /// Whether the mark is still holding at `now` (before its fade).
+    pub fn holding_at(&self, now: Instant) -> bool {
+        let t = now.saturating_duration_since(self.started_at);
+        if self.instant {
+            t < self.hold
+        } else {
+            t < EASE_IN + self.hold
+        }
+    }
+
     /// The mark's opacity at `now`: 0 to 1, eased in, held, faded out.
     /// `None` once it has gone.
     pub fn opacity_at(&self, now: Instant) -> Option<f32> {
@@ -512,6 +527,18 @@ pub fn unavailable_reason(world: PointWorld<'_>) -> Option<&'static str> {
     }
 }
 
+/// Which capture a scene's base source is: its kind and device, so two
+/// scenes that show the same screen (each with its own source id) match.
+fn mark_source_key(scene: Option<&Scene>) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let scene = scene?;
+    let source = &scene.sources[base_source_index(scene)?];
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{:?}", source.kind).hash(&mut hasher);
+    source.device_id.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 /// What happened to a heard phrase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Heard {
@@ -633,7 +660,20 @@ impl PointControl {
             hold: state.settings.hold,
             started_at: now,
             instant: state.settings.reduce_motion,
+            source: None,
         });
+    }
+
+    /// Plan 274 S3: the spot Focus zoom holds while a Zoom-look mark holds
+    /// (the compositor asks before the zoom's tick). Nothing once it fades.
+    pub fn zoom_target(&self, now: Instant) -> Option<crate::focus_zoom::FocusZoomTarget> {
+        let mark = self.lock().mark?;
+        (mark.look == PointLook::Zoom && mark.holding_at(now)).then_some(
+            crate::focus_zoom::FocusZoomTarget {
+                point: mark.point,
+                instant: mark.instant,
+            },
+        )
     }
 
     /// A phrase heard by the listening, its pointing word said at `said_at`.
@@ -703,6 +743,16 @@ impl PointControl {
                 available_changed,
             };
         }
+        // Plan 274 S3: a mark belongs to the capture it was made on. A
+        // scene that shows the same screen keeps it (and a zoom on it); one
+        // that shows another screen ends it.
+        let source = mark_source_key(tick.world.scene);
+        if state
+            .mark
+            .is_some_and(|mark| mark.source.is_some() && mark.source != source)
+        {
+            state.mark = None;
+        }
         if !tick.capturing {
             // Nothing can be said into a session: keep no pointer history.
             state.history.clear();
@@ -724,6 +774,13 @@ impl PointControl {
             {
                 Self::place(&mut state, point, look, now);
             }
+        }
+        // A mark placed since the last tick (the key just now, or a phrase
+        // heard between ticks) belongs to the screen on air now.
+        if let Some(mark) = state.mark.as_mut()
+            && mark.source.is_none()
+        {
+            mark.source = source;
         }
         let frame = state.mark.and_then(|mark| {
             mark.opacity_at(now).map(|opacity| PointFrame {
@@ -1053,6 +1110,7 @@ mod tests {
             hold: DEFAULT_HOLD,
             started_at: Instant::now(),
             instant,
+            source: None,
         }
     }
 
@@ -1271,6 +1329,75 @@ mod tests {
             ..PointSetParams::default()
         });
         assert_eq!(control.history_len(), 0);
+    }
+
+    fn scene_on(id: &str, kind: SceneSourceKind, device: &str) -> Scene {
+        let mut scene = scene(kind);
+        scene.id = id.into();
+        scene.sources[0].id = format!("{id}-source");
+        scene.sources[0].device_id = Some(device.into());
+        scene
+    }
+
+    /// Plan 274 S3: a Zoom-look mark asks Focus zoom for its spot while it
+    /// holds, and nothing once it fades. A scene change keeps the mark (and
+    /// its zoom) only when the new scene shows the same screen.
+    #[test]
+    fn a_zoom_mark_holds_its_spot_and_a_new_screen_ends_it() {
+        let control = PointControl::default();
+        let first = scene_on("a", SceneSourceKind::Screen, "display-1");
+        let same = scene_on("b", SceneSourceKind::Screen, "display-1");
+        let other = scene_on("c", SceneSourceKind::Screen, "display-2");
+        let start = Instant::now();
+        let tick = |scene: &Scene, at: Duration| {
+            control.tick(
+                PointTick {
+                    world: world(scene),
+                    selection: None,
+                    pointer_override: Some(pt(0.3, 0.6)),
+                    capturing: true,
+                    now: start + at,
+                },
+                |_| None,
+            )
+        };
+        control.press(Some(PointLook::Zoom));
+        assert_eq!(
+            tick(&first, Duration::ZERO).frame.unwrap().look,
+            PointLook::Zoom
+        );
+        let target = control.zoom_target(start).expect("zooming");
+        assert_eq!(target.point, pt(0.3, 0.6));
+        assert!(!target.instant);
+        // Another scene of the same screen: the mark and its zoom stay.
+        assert!(tick(&same, Duration::from_millis(500)).frame.is_some());
+        assert!(
+            control
+                .zoom_target(start + Duration::from_millis(500))
+                .is_some()
+        );
+        // After the hold, while it fades, the zoom is let go.
+        let fading = EASE_IN + DEFAULT_HOLD + Duration::from_millis(100);
+        assert!(control.zoom_target(start + fading).is_none());
+        // A scene of another screen ends the mark, and with it the zoom.
+        control.press(Some(PointLook::Zoom));
+        assert!(tick(&first, Duration::from_secs(10)).frame.is_some());
+        let result = tick(&other, Duration::from_millis(10_100));
+        assert!(result.frame.is_none());
+        assert!(result.marking_changed);
+        assert!(
+            control
+                .zoom_target(start + Duration::from_millis(10_100))
+                .is_none()
+        );
+        // Circle and Highlight marks never zoom.
+        control.press(Some(PointLook::Highlight));
+        assert!(tick(&other, Duration::from_secs(11)).frame.is_some());
+        assert!(
+            control
+                .zoom_target(start + Duration::from_secs(11))
+                .is_none()
+        );
     }
 
     #[test]

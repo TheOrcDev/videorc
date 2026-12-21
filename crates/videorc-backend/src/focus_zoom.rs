@@ -328,6 +328,14 @@ impl FocusZoomAnimator {
         Some(FocusZoomFrame { level, centre })
     }
 
+    /// Plan 274 S3: hold the view's centre on `point` (Point's Zoom look
+    /// started from no zoom), so it eases in on the spot itself rather
+    /// than drifting to it from the middle.
+    fn pin(&mut self, point: SourcePoint) {
+        self.centre = Some(point);
+        self.pointer = Some(point);
+    }
+
     /// Drop the zoom at once (a scene without a screen).
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -380,6 +388,20 @@ struct FocusZoomState {
     /// The status clients last heard (`focusZoom.changed`), so a change the
     /// backend makes itself is told once and an unchanged one never.
     last_reported: Option<FocusZoomStatus>,
+    /// Point's Zoom look began with no zoom showing: its spot is the view's
+    /// centre for as long as it holds (plan 274 S3).
+    pinned: bool,
+}
+
+/// Plan 274 S3: a spot Point's Zoom look holds the zoom on, in place of
+/// the pointer, while its mark holds. When it goes the user's own request
+/// takes over again: a zoom that was on follows the pointer from the spot,
+/// one that was off eases out around it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FocusZoomTarget {
+    pub point: SourcePoint,
+    /// Reduce Motion (Point's): cut in and out.
+    pub instant: bool,
 }
 
 /// What one render tick asks of the control.
@@ -387,6 +409,8 @@ pub struct FocusZoomTick<'a> {
     pub scene: Option<&'a Scene>,
     pub selection: Option<&'a SourceSelection>,
     pub hidden: bool,
+    /// Point's Zoom look (plan 274 S3), while its mark holds.
+    pub target: Option<FocusZoomTarget>,
     pub now: Instant,
 }
 
@@ -429,14 +453,20 @@ impl FocusZoomControl {
     }
 
     /// Advance one tick. `read_pointer` is called only while a zoom shows
-    /// or eases, and never while the debug override is set.
+    /// or eases, and never while the debug override is set or Point's Zoom
+    /// look holds the spot.
     pub fn tick(
         &self,
         tick: FocusZoomTick<'_>,
         read_pointer: impl FnOnce(&SourceSelection) -> Option<SourcePoint>,
     ) -> FocusZoomTickResult {
         let mut state = self.lock();
-        if !state.request.on && !state.animator.is_active(tick.now) {
+        if tick.target.is_none() {
+            state.pinned = false;
+        } else if !state.animator.is_active(tick.now) {
+            state.pinned = true;
+        }
+        if tick.target.is_none() && !state.request.on && !state.animator.is_active(tick.now) {
             return FocusZoomTickResult::default();
         }
         let Some((scene, index)) = tick
@@ -462,12 +492,25 @@ impl FocusZoomControl {
                 turned_off,
             };
         }
-        let pointer = match state.pointer_override {
-            Some(pointer) => Some(pointer),
-            None => tick.selection.and_then(read_pointer),
+        let (request, pointer) = match tick.target {
+            // Point's Zoom look: in on the spot, at the user's level when
+            // their zoom is on and 2× otherwise. The request is not changed,
+            // so it is what clients see and what comes back after.
+            Some(target) => {
+                if state.pinned {
+                    state.animator.pin(target.point);
+                }
+                (effective_request(state.request, target), Some(target.point))
+            }
+            None => (
+                state.request,
+                match state.pointer_override {
+                    Some(pointer) => Some(pointer),
+                    None => tick.selection.and_then(read_pointer),
+                },
+            ),
         };
         let view = VisibleArea::of(&scene.sources[index].transform);
-        let request = state.request;
         let frame = state.animator.tick(&request, pointer, view, tick.now);
         FocusZoomTickResult {
             frame,
@@ -505,6 +548,22 @@ impl FocusZoomControl {
     /// Note a status clients were just told (the RPC's own answer).
     pub fn reported(&self, status: &FocusZoomStatus) {
         self.lock().last_reported = Some(status.clone());
+    }
+}
+
+/// The zoom a Point target asks for: on, at the user's own level when their
+/// zoom is on (else the default 2×), cutting when either asks for Reduce
+/// Motion.
+fn effective_request(request: FocusZoomRequest, target: FocusZoomTarget) -> FocusZoomRequest {
+    FocusZoomRequest {
+        on: true,
+        level: if request.on {
+            request.level
+        } else {
+            DEFAULT_LEVEL
+        },
+        follow: request.follow,
+        instant: request.instant || target.instant,
     }
 }
 
@@ -812,6 +871,7 @@ mod tests {
                 scene: Some(&s),
                 selection: None,
                 hidden: true,
+                target: None,
                 now: Instant::now(),
             },
             |_| None,
@@ -833,6 +893,7 @@ mod tests {
                 scene: Some(&s),
                 selection: None,
                 hidden: false,
+                target: None,
                 now: Instant::now(),
             },
             |_| panic!("no pointer read without a screen"),
@@ -858,6 +919,7 @@ mod tests {
                 scene: Some(&s),
                 selection: Some(&selection),
                 hidden: false,
+                target: None,
                 now: Instant::now(),
             },
             |_| panic!("idle ticks never read the pointer"),
@@ -874,6 +936,7 @@ mod tests {
                 scene: Some(&s),
                 selection: Some(&selection),
                 hidden: false,
+                target: None,
                 now: Instant::now(),
             },
             |_| {
@@ -910,6 +973,7 @@ mod tests {
                 scene: Some(&s),
                 selection: Some(&selection),
                 hidden: false,
+                target: None,
                 now: Instant::now(),
             },
             |_| panic!("the override wins"),
@@ -1064,5 +1128,119 @@ mod tests {
             .tick(&on, None, whole(), start + Duration::from_secs(1))
             .expect("zoomed");
         assert_eq!(again.centre, SourcePoint::CENTRE);
+    }
+
+    /// Plan 274 S3: Point's Zoom look holds the zoom on its spot while the
+    /// mark holds, then hands back. With the user's zoom off it eases in to
+    /// 2× on the spot (never reading the pointer) and back out after; the
+    /// request clients see never changes.
+    #[test]
+    fn a_point_target_zooms_in_on_its_spot_and_hands_back_off() {
+        let control = FocusZoomControl::default();
+        let s = scene(vec![source("screen", SceneSourceKind::Screen)]);
+        let spot = SourcePoint { x: 0.7, y: 0.6 };
+        let start = Instant::now();
+        let tick = |target: Option<FocusZoomTarget>, at: Duration| {
+            control.tick(
+                FocusZoomTick {
+                    scene: Some(&s),
+                    selection: None,
+                    hidden: false,
+                    target,
+                    now: start + at,
+                },
+                |_| panic!("the spot, not the pointer"),
+            )
+        };
+        let target = Some(FocusZoomTarget {
+            point: spot,
+            instant: false,
+        });
+        let first = tick(target, Duration::ZERO).frame.expect("easing in");
+        assert!((first.level - 1.0).abs() < 1e-9);
+        // Half way in, the view is already on the spot (as far as the
+        // picture's edge allows at that level).
+        let half = tick(target, EASE / 2).frame.expect("easing in");
+        assert!(half.level > 1.0 && half.level < DEFAULT_LEVEL);
+        assert!(
+            half.centre.x > 0.6 && half.centre.y > 0.55,
+            "{:?}",
+            half.centre
+        );
+        let held = tick(target, EASE * 2).frame.expect("zoomed");
+        assert!((held.level - DEFAULT_LEVEL).abs() < 1e-9);
+        assert_eq!(held.centre, spot);
+        assert!(!control.request().on, "the user's request is untouched");
+        // The mark is gone: back out around the spot, then nothing.
+        let handed = Duration::from_millis(50);
+        tick(None, EASE * 2 + handed).frame.expect("starting out");
+        let easing = tick(None, EASE * 2 + handed + EASE / 2)
+            .frame
+            .expect("easing out");
+        assert!(easing.level > 1.0 && easing.level < DEFAULT_LEVEL);
+        assert!(
+            easing.centre.x > 0.6 && easing.centre.y > 0.55,
+            "around the spot"
+        );
+        assert_eq!(tick(None, EASE * 4).frame, None);
+        // Reduce Motion cuts straight in.
+        let cut = tick(
+            Some(FocusZoomTarget {
+                point: spot,
+                instant: true,
+            }),
+            EASE * 5,
+        )
+        .frame
+        .expect("cut in");
+        assert!((cut.level - DEFAULT_LEVEL).abs() < 1e-9);
+    }
+
+    /// With the user's zoom on, the target keeps their level and glides the
+    /// view to the spot; after it the zoom stays on and follows the pointer
+    /// again.
+    #[test]
+    fn a_point_target_hands_a_zoom_that_was_on_back_to_the_pointer() {
+        let control = FocusZoomControl::default();
+        control.set(FocusZoomRequest {
+            on: true,
+            level: 3.0,
+            instant: true,
+            ..FocusZoomRequest::default()
+        });
+        let s = scene(vec![source("screen", SceneSourceKind::Screen)]);
+        let pointer = SourcePoint { x: 0.3, y: 0.3 };
+        let spot = SourcePoint { x: 0.7, y: 0.6 };
+        control.set_pointer_override(Some(pointer));
+        let start = Instant::now();
+        let tick = |target: Option<FocusZoomTarget>, at: Duration| {
+            control
+                .tick(
+                    FocusZoomTick {
+                        scene: Some(&s),
+                        selection: None,
+                        hidden: false,
+                        target,
+                        now: start + at,
+                    },
+                    |_| None,
+                )
+                .frame
+                .expect("zoomed")
+        };
+        assert_eq!(tick(None, Duration::ZERO).centre, pointer);
+        let on_spot = tick(
+            Some(FocusZoomTarget {
+                point: spot,
+                instant: false,
+            }),
+            Duration::from_millis(16),
+        );
+        assert!((on_spot.level - 3.0).abs() < 1e-9, "the user's level");
+        assert_eq!(on_spot.centre, spot);
+        let back = tick(None, Duration::from_millis(32));
+        assert!((back.level - 3.0).abs() < 1e-9, "still on");
+        assert_eq!(back.centre, pointer, "following the pointer again");
+        assert!(control.request().on);
     }
 }

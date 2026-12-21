@@ -216,14 +216,14 @@ setting's in `settings_page/mod.rs`.
   is **Point here** (in Settings → Shortcuts and ⌘K), and the chip
   while a mark shows is **Pointing** (clicking it clears the mark). ⌘K reads
   "Turn Point on", "Turn Point off", "Point here" and "Point settings". The
-  popover's rows are "Look", "Hold", "Listen for" ("Pointing phrases only",
-  "Pointing and names") and "What you can say", which lists only phrases
-  that work today. Saying it is Premium and the key is not, so the Premium
-  line adds one sentence: "Saying “look at this” is part of Videorc Premium.
-  The Point here key works without it.", with "View Premium". Every line
-  that says saying it can't work ends by saying the key still does. Looks
-  and choices not built yet are shown off with "… comes in a later update."
-  The words live in `crates/videorc-app-core/src/studio/point.rs`, and its
+  popover's rows are "Look" ("Circle", "Highlight", "Zoom"), "Hold",
+  "Listen for" ("Pointing phrases only", "Pointing and names") and "What
+  you can say", which lists only phrases that work today. Saying it is
+  Premium and the key is not, so the Premium line adds one sentence:
+  "Saying “look at this” is part of Videorc Premium. The Point here key
+  works without it.", with "View Premium". Every line that says saying it
+  can't work ends by saying the key still does. A choice not built yet is
+  shown off with "… comes in a later update." The words live in `crates/videorc-app-core/src/studio/point.rs`, and its
   tests pin them. Never "laser", "pointer mode", "annotate" or "wake word".
 - Premium, always the same sentence and action: "{Feature} is part of
   Videorc Premium." with one "View Premium" button.

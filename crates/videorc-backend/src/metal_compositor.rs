@@ -1050,9 +1050,10 @@ fn effective_quad_sampler(
 /// least recently drawn evicted first. The compositor asserts both at compile
 /// time.
 pub const KEYED_TEXTURE_NAMESPACES: [u64; 2] = [7, 9];
-/// The banners showing at once (D7) plus the Point ring (plan 274 S1), so
-/// none of them ever evicts another.
-pub const BANNER_KEYED_TEXTURE_SLOTS: usize = 5;
+/// The banners showing at once (D7) plus the Point mark's two (plan 274:
+/// the ring or the highlight's box, and the highlight's dim), so none of
+/// them ever evicts another.
+pub const BANNER_KEYED_TEXTURE_SLOTS: usize = 6;
 
 /// Which key-addressed slot a source draws from: `(namespace, slot)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
