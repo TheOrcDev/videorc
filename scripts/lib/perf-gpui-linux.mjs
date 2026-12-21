@@ -6,6 +6,9 @@
 //   `processTree` and `cpuBetween` take.
 // - Wakeups: voluntary context switches summed over a process's threads. An
 //   idle app that polls shows here before it shows in CPU.
+// - Reaped children: the CPU of children that started and ended in between
+//   (cutime + cstime), which no pair of process lists can see. FFmpeg's whole
+//   run lands here in the window it ends in, so read it on steady windows.
 // - Threads: CPU by thread name, so a window names what it spent its time on.
 // - Memory: PSS (shared pages split between their users) and anonymous
 //   memory from `smaps_rollup`.
@@ -31,16 +34,19 @@ export function parseProcStat(text) {
     .trim()
     .split(/\s+/)
   // After the name: state, ppid, … utime is field 14 and stime 15 of the
-  // line, starttime 22 (proc_pid_stat(5)), so 11, 12 and 19 here.
+  // line, cutime 16, cstime 17, starttime 22 (proc_pid_stat(5)), so 11, 12,
+  // 13, 14 and 19 here.
   const ppid = Number(fields[1])
   const ticks = Number(fields[11]) + Number(fields[12])
+  const reapedTicks = Number(fields[13]) + Number(fields[14])
   const startTicks = Number(fields[19])
-  if (![pid, ppid, ticks, startTicks].every(Number.isFinite)) return null
+  if (![pid, ppid, ticks, reapedTicks, startTicks].every(Number.isFinite)) return null
   return {
     pid,
     ppid,
     comm: raw.slice(open + 1, close),
     cpuSeconds: ticks / TICKS_PER_SECOND,
+    reapedSeconds: reapedTicks / TICKS_PER_SECOND,
     startTicks
   }
 }
@@ -137,6 +143,13 @@ export function threadsBetween(before, after, seconds, top = 12) {
   return { wakeupsPerSecond: round(switches / seconds, 1), threads }
 }
 
+/** CPU of the children `pid` reaped between two row lists, as % of one core. */
+export function reapedPct(before, after, pid, seconds) {
+  const reaped = (rows) => rows.find((row) => row.pid === pid)?.reapedSeconds
+  const used = reaped(after) - reaped(before)
+  return Number.isFinite(used) ? round((used / seconds) * 100, 2) : null
+}
+
 /** One window's measurement, in the bench's shape. */
 export function linuxMeasurement(before, after, seconds, { appPid, backendPid }) {
   const tree = processTree(after.rows, [appPid, backendPid])
@@ -144,6 +157,7 @@ export function linuxMeasurement(before, after, seconds, { appPid, backendPid })
   const memoryMb = {}
   const anonymousMb = {}
   const wakeupsPerSecond = {}
+  const reapedChildrenPct = {}
   const threads = {}
   for (const [role, pid] of Object.entries(roles)) {
     const memory = parseSmapsRollup(read(`/proc/${pid}/smaps_rollup`))
@@ -152,6 +166,7 @@ export function linuxMeasurement(before, after, seconds, { appPid, backendPid })
     const seen = threadsBetween(before.threads[pid] ?? [], after.threads[pid] ?? [], seconds)
     wakeupsPerSecond[role] = seen.wakeupsPerSecond
     threads[role] = seen.threads
+    reapedChildrenPct[role] = reapedPct(before.rows, after.rows, pid, seconds)
   }
   return {
     seconds,
@@ -159,6 +174,7 @@ export function linuxMeasurement(before, after, seconds, { appPid, backendPid })
     memoryMb,
     anonymousMb,
     wakeupsPerSecond,
+    reapedChildrenPct,
     threads
   }
 }

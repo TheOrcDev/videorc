@@ -6,6 +6,7 @@ import {
   parseProcStat,
   parseSmapsRollup,
   parseVoluntarySwitches,
+  reapedPct,
   threadsBetween
 } from './perf-gpui-linux.mjs'
 
@@ -19,6 +20,7 @@ test('a stat line gives the pid, the parent, the name and the CPU seconds', () =
     ppid: 7,
     comm: 'videorc-backend',
     cpuSeconds: 2,
+    reapedSeconds: 0,
     startTicks: 500
   })
 })
@@ -47,6 +49,12 @@ test('the rows feed the bench arithmetic', () => {
   const tree = processTree(after, [10, 11])
   const cpu = cpuBetween(before, after, 60, { appPid: 10, backendPid: 11, tree })
   assert.deepEqual(cpu, { totalPct: 15, byRolePct: { app: 5, backend: 10, ffmpeg: 0 } })
+})
+
+test('children that came and went are counted for their parent', () => {
+  const rows = (reaped) => [{ pid: 5, reapedSeconds: reaped }]
+  assert.equal(reapedPct(rows(1), rows(1.6), 5, 60), 1)
+  assert.equal(reapedPct(rows(1), [], 5, 60), null)
 })
 
 test('voluntary switches and memory are read by name', () => {
