@@ -1,5 +1,20 @@
 # Implementation Plans
 
+- 2026-12-21: [Plan 279](279-multi-camera.md), the owner's ask (W48):
+  "plan out multi camera for videorc". PLANNED, no code. Two to four local
+  cameras open at once on macOS, Windows and Linux (today: one camera per
+  scene, a singleton `AppState.preview_camera`, one compositor camera slot,
+  one Camera ISO, and no live camera switch on Linux). M1 twin cameras get
+  their own ids (Windows dshow monikers, Linux by-path; the smallest
+  slice), M2 a camera pool (risky), M3 a hot cut by key on every output in
+  the same frame, M4 USB topology read and modes planned and stepped down
+  before the bus fails (risky), M5 Dual split and Picture in picture, M6
+  freeform cameras in the scene editor, M7 per-camera ISO files on macOS
+  and Windows (risky), M8 cameras aligned to the slowest with a clap sync
+  check (risky), M9 effects and plan 278's readers per camera within a
+  budget, M10 the Windows D3D11 path drawing every camera (risky), M11
+  crop angles (plan 277 B1 folded in), M12 Linux ISO files (risky), M13
+  one build and smoke per platform. Six owner decisions open (Q414-Q419).
 - 2026-12-20: [Plan 278](278-camera-vision-foundation.md), Camera vision
   foundation: the pieces plans 274-277 (and 258 S10/S11) each planned on
   their own, owned once, after Neon's cross-plan reviews. PLANNED, no
