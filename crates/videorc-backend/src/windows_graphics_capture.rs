@@ -648,7 +648,7 @@ fn capture_next_frame(
     }))
 }
 
-fn find_dxgi_output(
+pub(crate) fn find_dxgi_output(
     source: WindowsDxgiSourceId,
 ) -> Result<(IDXGIAdapter1, windows::Win32::Graphics::Gdi::HMONITOR)> {
     let factory: IDXGIFactory1 =

@@ -2659,7 +2659,7 @@ fn apply_focus_zoom_for_tick(
         scene,
         hidden,
         benchmark,
-        platform_supported: crate::focus_zoom_pointer::PLATFORM_SUPPORTED,
+        platform_supported: crate::focus_zoom_pointer::platform_supported(),
     };
     if benchmark {
         // A performance check composes its own scene: a zoom that was on
@@ -2761,10 +2761,10 @@ fn focus_zoom_legs(
     }
 }
 
-/// Plan 274 S1: whether Point can read a pointer here: macOS, or the debug
-/// pointer (`test.focusZoom.pointer`) on any platform.
+/// Plan 274 S1: whether Point can read a pointer here (macOS, Windows,
+/// Linux X11; plan 269 S6), or the debug pointer (`test.focusZoom.pointer`) on any platform.
 fn point_pointer_readable(focus_zoom: &crate::focus_zoom::FocusZoomControl) -> bool {
-    crate::focus_zoom_pointer::PLATFORM_SUPPORTED || focus_zoom.pointer_override().is_some()
+    crate::focus_zoom_pointer::platform_supported() || focus_zoom.pointer_override().is_some()
 }
 
 /// Plan 274 S1: advance Point one tick against the program scene (before
@@ -3485,7 +3485,7 @@ impl CompositorRuntime {
             scene: self.composed_program_scene(),
             hidden,
             benchmark: self.benchmark_scene.is_some(),
-            platform_supported: crate::focus_zoom_pointer::PLATFORM_SUPPORTED,
+            platform_supported: crate::focus_zoom_pointer::platform_supported(),
         }
     }
 
@@ -27243,7 +27243,7 @@ mod tests {
 
         // Plan 269 (Neon review): Focus zoom on the user's scene (its test
         // pattern is a base source) before the check.
-        let supported = crate::focus_zoom_pointer::PLATFORM_SUPPORTED;
+        let supported = crate::focus_zoom_pointer::platform_supported();
         let zoom = set_focus_zoom(
             &state,
             crate::protocol::FocusZoomParams {

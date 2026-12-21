@@ -35,8 +35,19 @@ pub const NO_SCREEN_REASON: &str = "Focus zoom needs a screen or window in the s
 pub const HIDDEN_REASON: &str = "Focus zoom is off while the screen is hidden.";
 /// Shown while a performance check composes its own scene.
 pub const BENCHMARK_REASON: &str = "Focus zoom is off during a performance check.";
-/// Shown where the backend cannot read the pointer yet (plan 269 S6).
+/// Shown where the backend cannot read the pointer.
 pub const PLATFORM_REASON: &str = "Focus zoom isn't available on this computer yet.";
+/// Shown on a Linux Wayland session, which shares no pointer (plan 269 S6).
+pub const WAYLAND_REASON: &str =
+    "Focus zoom follows the pointer, and Wayland doesn't share where it is.";
+
+/// Why this computer can't read the pointer.
+pub fn platform_reason(platform: crate::focus_zoom_pointer::PointerPlatform) -> &'static str {
+    match platform {
+        crate::focus_zoom_pointer::PointerPlatform::Wayland => WAYLAND_REASON,
+        _ => PLATFORM_REASON,
+    }
+}
 
 /// A point in the base source's own picture: 0 to 1 across its full width
 /// and height, before any crop.
@@ -372,7 +383,7 @@ pub fn unavailable_reason(world: FocusZoomWorld<'_>) -> Option<&'static str> {
         platform_supported,
     } = world;
     if !platform_supported {
-        Some(PLATFORM_REASON)
+        Some(platform_reason(crate::focus_zoom_pointer::availability()))
     } else if benchmark {
         Some(BENCHMARK_REASON)
     } else if hidden {
@@ -1062,7 +1073,15 @@ mod tests {
         );
         assert_eq!(
             reason(world(Some(&with_screen), false, false, false)).as_deref(),
-            Some(PLATFORM_REASON)
+            Some(platform_reason(crate::focus_zoom_pointer::availability()))
+        );
+        assert_eq!(
+            platform_reason(crate::focus_zoom_pointer::PointerPlatform::Wayland),
+            WAYLAND_REASON
+        );
+        assert_eq!(
+            platform_reason(crate::focus_zoom_pointer::PointerPlatform::Unsupported),
+            PLATFORM_REASON
         );
         let ready = control.status(world(Some(&with_screen), false, false, true));
         assert!(ready.available);
