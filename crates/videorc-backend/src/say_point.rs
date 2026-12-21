@@ -471,6 +471,18 @@ impl PointSettings {
     }
 }
 
+/// The consent `point.set` keeps: none while signed out (Neon review,
+/// #3279). Consent is the signed-in account's; a client that hands its
+/// settings over again after a sign-out must not give it back before the
+/// next sign-in, which syncs again.
+pub fn consent_to_store(consent: Option<bool>, signed_in: bool) -> Option<bool> {
+    if signed_in {
+        consent
+    } else {
+        consent.map(|_| false)
+    }
+}
+
 /// What decides whether a mark can show: the program scene, Hide screen, a
 /// takeover on air, a performance check, and whether the pointer can be
 /// read (macOS, or the debug pointer).
@@ -1624,6 +1636,17 @@ mod tests {
         );
         assert!(pressed.frame.is_some());
         assert_eq!(control.history_len(), 0, "the key keeps no history");
+    }
+
+    /// Neon review (#3279): signed out, `point.set` keeps no consent, so a
+    /// client's re-sync never gives back what sign-out took.
+    #[test]
+    fn no_consent_is_kept_while_signed_out() {
+        assert_eq!(consent_to_store(Some(true), true), Some(true));
+        assert_eq!(consent_to_store(Some(false), true), Some(false));
+        assert_eq!(consent_to_store(Some(true), false), Some(false));
+        assert_eq!(consent_to_store(None, false), None);
+        assert_eq!(consent_to_store(None, true), None);
     }
 
     /// Neon review (#3278): sign-out takes the signed-out account's consent,

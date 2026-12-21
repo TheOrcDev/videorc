@@ -437,8 +437,13 @@ impl Render for PointPanel {
                     .child(group)
                     .child(self.popover(caret, cx))
                     .children(not_found.map(|words| {
+                        // A long phrase never crowds the foot row (Neon
+                        // review, #3279).
                         div()
                             .id("point-not-found")
+                            .max_w(px(240.))
+                            .min_w(px(0.))
+                            .truncate()
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
                             .child(words)
@@ -482,12 +487,19 @@ pub fn palette_state() -> PaletteState {
 
 /// Events after which the control asks the backend again. A (re)connect
 /// hands the backend the Studio's prefs, since a restarted backend starts
-/// with Point off.
+/// with Point off. A sign-in, a sign-out or a plan change hands them over
+/// too (Neon review, #3279): whether saying it works follows the account,
+/// and the backend keeps no consent while signed out.
 fn wants_fresh_status(event: &BackendEvent) -> Option<Fresh> {
     match event {
         BackendEvent::Ready(_) => Some(Fresh::Sync),
         BackendEvent::EventsLagged(_) | BackendEvent::ClientLagged { .. } => Some(Fresh::Ask),
         BackendEvent::Untyped { event, .. } if event == SCREEN_PRIVACY_CHANGED => Some(Fresh::Ask),
+        BackendEvent::Untyped { event, .. }
+            if videorc_app_core::accounts::EVENTS.contains(&event.as_str()) =>
+        {
+            Some(Fresh::Sync)
+        }
         _ => None,
     }
 }
@@ -575,12 +587,14 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         let mut last_prefs = None;
         let mut last_scene = None;
         let mut last_consent = None;
+        let mut was_hydrated = false;
         loop {
-            let (prefs, scene) = {
+            let (prefs, scene, hydrated) = {
                 let snapshot = snapshots.borrow_and_update();
                 (
                     PointPrefs::from_studio(&snapshot.settings.studio),
                     snapshot.scenes.on_stream_id.clone(),
+                    snapshot.settings.hydrated,
                 )
             };
             let consent =
@@ -591,7 +605,11 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
                     break;
                 }
             }
-            let how = if last_consent.is_some_and(|last| last != consent) {
+            // Neon review (#3279): the saved settings just came in, so the
+            // backend gets them now, not the defaults an earlier sync saw.
+            let just_hydrated = hydrated && !was_hydrated;
+            was_hydrated = hydrated;
+            let how = if just_hydrated || last_consent.is_some_and(|last| last != consent) {
                 Some(Fresh::Sync)
             } else if last_scene.as_ref() != Some(&scene) {
                 Some(Fresh::Ask)
@@ -678,6 +696,19 @@ mod tests {
             }),
             Some(Fresh::Ask)
         );
+        // Neon review (#3279): a sign-in, sign-out or plan change hands the
+        // prefs over again, so the popover never stays on "Sign in" or
+        // "Premium" after one.
+        for event in ["account.changed", "entitlements.updated"] {
+            assert_eq!(
+                wants_fresh_status(&BackendEvent::Untyped {
+                    event: event.into(),
+                    payload: serde_json::json!({}),
+                }),
+                Some(Fresh::Sync),
+                "{event}"
+            );
+        }
         assert_eq!(
             wants_fresh_status(&BackendEvent::Untyped {
                 event: "session.log".into(),

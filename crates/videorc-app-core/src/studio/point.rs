@@ -227,7 +227,9 @@ pub fn status_lines(status: Option<&PointStatus>, wayland: bool) -> Vec<String> 
 pub const PLATFORM_REASON: &str =
     "Point here needs the pointer, and Videorc can't read it on this computer yet.";
 /// Plan 274 §2: Wayland's honest line.
-pub const WAYLAND_LINE: &str = "Wayland doesn't share where the pointer is, so \u{201c}look at this\u{201d} can't find it here. Naming things works.";
+/// Naming things (S4, S5) will work there; the line says so once it does
+/// (Neon review, #3279: not before).
+pub const WAYLAND_LINE: &str = "Wayland doesn't share where the pointer is, so \u{201c}look at this\u{201d} can't find it here.";
 /// Saying it is Premium while it goes through Sidekick's listening (D5).
 pub const PREMIUM_LINE: &str = "Saying \u{201c}look at this\u{201d} is part of Videorc Premium. The Point here key works without it.";
 pub const VIEW_PREMIUM: &str = "View Premium";
@@ -318,9 +320,15 @@ impl<B: StudioBackend> Studio<B> {
             .ok_or_else(|| RpcError::new(method, "invalid-response", "Point answered no status."))
     }
 
-    /// Hand the backend what the Studio keeps (at start, after a reconnect,
-    /// and when the cloud AI consent changes).
+    /// Hand the backend what the Studio keeps (once the saved settings are
+    /// in, after a reconnect, when the cloud AI consent changes, and after
+    /// a sign-in or a plan change). Before the settings are in, the prefs
+    /// are only defaults, so it only asks (Neon review, #3279): the
+    /// hydration that follows syncs.
     pub async fn sync_point(&self) -> Result<PointStatus, RpcError> {
+        if !self.watch().borrow().settings.hydrated {
+            return self.point_status().await;
+        }
         let params = self.point_prefs().params(self.point_consent());
         self.send_point(SET_METHOD, params).await
     }
