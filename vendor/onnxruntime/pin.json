@@ -1,0 +1,9 @@
+{
+  "version": "1.31.1",
+  "linux-x64": {
+    "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-linux-x64-1.31.1.tgz",
+    "sha256": "c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9",
+    "root": "onnxruntime-linux-x64-1.31.1",
+    "library": "lib/libonnxruntime.so.1.31.1"
+  }
+}

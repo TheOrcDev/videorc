@@ -7,7 +7,7 @@
 // workflow: those are the owner's.
 //
 //   pnpm package:gpui:linux [-- --binaries DIR] [--out DIR] [--version X.Y.Z]
-//                              [--bridge FILE] [--ffmpeg DIR]
+//                              [--bridge FILE] [--ffmpeg DIR] [--onnxruntime DIR]
 //                              [--appimage] [--appimage-tools DIR]
 //
 // --binaries  the folder with Linux ELF `Videorc` and `videorc-backend`
@@ -21,6 +21,10 @@
 //             left out with a warning when missing (the backend then uses
 //             the ffmpeg on PATH); --appimage requires it and the bridge, as
 //             Electron's AppImage always carries FFmpeg
+// --onnxruntime  the staged ONNX Runtime folder (default
+//             vendor/onnxruntime/linux-x64, `pnpm onnxruntime:fetch`); left
+//             out with a warning when missing (on-device models are then
+//             unavailable); --appimage requires it (plan 278 F3a)
 // --appimage  also pack <out>/Videorc-<version>-linux-x64.AppImage (Linux
 //             x64 only) and its .sha256; read it back with
 //             `pnpm check:gpui-packaged-app` (the command is printed)
@@ -82,6 +86,7 @@ function parseArgs(argv) {
       case '--version':
       case '--bridge':
       case '--ffmpeg':
+      case '--onnxruntime':
       case '--appimage-tools':
         options[flag.slice(2)] = value()
         break
@@ -230,7 +235,7 @@ async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
     console.log(
-      'pnpm package:gpui:linux [-- --binaries DIR] [--out DIR] [--version X.Y.Z] [--bridge FILE] [--ffmpeg DIR]'
+      'pnpm package:gpui:linux [-- --binaries DIR] [--out DIR] [--version X.Y.Z] [--bridge FILE] [--ffmpeg DIR] [--onnxruntime DIR]'
     )
     return
   }
@@ -255,6 +260,9 @@ async function main() {
   const ffmpeg = path.resolve(
     expandHome(options.ffmpeg ?? path.join(root, 'vendor/ffmpeg/linux-x64'))
   )
+  const onnxruntime = path.resolve(
+    expandHome(options.onnxruntime ?? path.join(root, 'vendor/onnxruntime/linux-x64'))
+  )
 
   const packageRoot = path.join(out, PACKAGE_DIR)
   const partial = path.join(out, `${PACKAGE_DIR}.partial`)
@@ -262,7 +270,7 @@ async function main() {
   fs.mkdirSync(partial, { recursive: true })
 
   const warnings = []
-  for (const copy of packageCopies({ root, binaries, bridge, ffmpeg })) {
+  for (const copy of packageCopies({ root, binaries, bridge, ffmpeg, onnxruntime })) {
     if (!fs.existsSync(copy.from)) {
       if (copy.required || options.appimage) {
         throw new Error(`missing ${copy.from} (for ${copy.to})`)

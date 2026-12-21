@@ -46,6 +46,7 @@ import { bridgeHandoffProblems } from './lib/gpui-bridge-version.mjs'
 import {
   DEBUG_BUILD_MARKER,
   ELF_PROGRAMS,
+  SHARED_LIBRARIES,
   GLIBC_FLOOR,
   appImageFileProblems,
   appRunProblems,
@@ -54,6 +55,7 @@ import {
   extractRefusal,
   glibcProblems,
   glibcVersions,
+  sharedLibraryProblems,
   layoutProblems,
   linuxReleaseProblems,
   packageDesktopEntryProblems,
@@ -263,6 +265,20 @@ function checkLinuxPackage(given, options = {}) {
       problems.push(
         `${EXECUTABLE} is a debug build (it carries the "${DEBUG_BUILD_MARKER}" smoke seams)`
       )
+    }
+  }
+  // Plan 278 F3a: shipped libraries (ONNX Runtime) under the same floors,
+  // plus libstdc++'s, searching only their own folder.
+  for (const library of SHARED_LIBRARIES) {
+    const file = path.join(appDir, ...library.split('/'))
+    if (!fs.existsSync(file)) continue
+    const bytes = fs.readFileSync(file)
+    const versions = glibcVersions(bytes)
+    const newest = versions.at(-1)
+    glibc[library] = newest ? newest.slice(0, newest[2] ? 3 : 2).join('.') : 'none'
+    for (const problem of sharedLibraryProblems(library, bytes, { glibcFloor: floor })) {
+      if (problem.includes(' needs GLIBC_')) glibcOver.push(problem)
+      else problems.push(problem)
     }
   }
   if (options.allowNewerGlibc && !options.release) {

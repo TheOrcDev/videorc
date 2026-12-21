@@ -1590,6 +1590,25 @@ pub struct ScreenFramesProbeResult {
     pub luma: Vec<u8>,
 }
 
+/// `test.mlRuntime.probe` (debug builds with the smoke switch only, plan 278
+/// F3a): load the bundled ONNX Runtime and run the committed identity model.
+/// `version` and the identity's `input`/`output` when it ran; otherwise
+/// `unavailable` (a code) and the app's `reason`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MlRuntimeProbeResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// One frame of the Scene editor's live drag: the ghost rect of the dragged
 /// source plus the chrome to draw. Applied by the compositor at its snapshot
 /// choke point; never committed, never recorded. Without a `transform` the

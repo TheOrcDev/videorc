@@ -70,3 +70,16 @@ Transport library by Haivision, https://github.com/Haivision/srt.
 - The library links OpenSSL 3 (Apache License 2.0) statically for SRT
   encryption, as the bundled FFmpeg does; the app's `libsrt/licenses/`
   carries OpenSSL's licence.
+
+## ONNX Runtime
+
+The Linux app runs its on-device models (plan 278 F3a) with ONNX Runtime by
+Microsoft, https://github.com/microsoft/onnxruntime.
+
+- Files: the Linux package's `resources/onnxruntime/`, Microsoft's unmodified
+  1.31.1 `onnxruntime-linux-x64` release library, fetched and checked against
+  its SHA-256 by `scripts/fetch-onnxruntime.mjs` (pin in
+  `vendor/onnxruntime/pin.json`).
+- Licence: MIT, in `resources/onnxruntime/LICENSE`; the libraries it includes
+  are listed with their licences in `resources/onnxruntime/ThirdPartyNotices.txt`,
+  and the archive and its SHA-256 are in `resources/onnxruntime/SOURCE.txt`.

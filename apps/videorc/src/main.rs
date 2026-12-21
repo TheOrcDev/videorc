@@ -367,6 +367,17 @@ fn main() -> Result<()> {
             libsrt.to_string_lossy().into_owned(),
         ));
     }
+    // Plan 278 F3a: the package's ONNX Runtime, by its exact path (the
+    // backend never loads one by name); a debug backend finds the checkout's.
+    if let Some(library) = resources
+        .as_deref()
+        .and_then(videorc_app_core::bundled::bundled_onnxruntime)
+    {
+        launch.extra_env.push((
+            videorc_app_core::bundled::BUNDLED_ONNXRUNTIME_PATH_ENV.to_string(),
+            library.to_string_lossy().into_owned(),
+        ));
+    }
     launch.path_prepend = bundled_ffmpeg
         .as_deref()
         .and_then(std::path::Path::parent)

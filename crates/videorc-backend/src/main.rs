@@ -213,6 +213,7 @@ mod metrics_journal;
 mod microphone_denoise;
 mod microphone_identity;
 mod microphone_reference;
+mod ml_runtime;
 mod moments;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod mpeg_ts;
@@ -6608,6 +6609,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "test.point.utterance"
         // Plan 278 F1's screen side: the debug one-frame probe.
         | "test.screenFrames.probe"
+        // Plan 278 F3a: the debug ONNX Runtime probe.
+        | "test.mlRuntime.probe"
         | "sessions.rename"
         | "sessions.duplicate"
         | "liveChat.start"
@@ -16368,6 +16371,8 @@ async fn handle_text_message_with_role(
                 }
             }
         }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.mlRuntime.probe" => ServerResponse::ok(command.id, ml_runtime::probe().await),
         // Debug builds with the smoke switch only (`smoke_or_test_method`).
         "test.screenFrames.probe" => {
             let params = if command.params.is_null() {
