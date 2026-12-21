@@ -2645,7 +2645,7 @@ fn snapshot_with_transition(
 fn apply_focus_zoom_for_tick(
     state: &AppState,
     control: &crate::focus_zoom::FocusZoomControl,
-    point: &crate::say_point::PointControl,
+    point: PointZoom,
     benchmark: bool,
     last_screen_frame_size: Option<(u32, u32)>,
     snapshot: Option<CompositorSceneSnapshot>,
@@ -2675,11 +2675,10 @@ fn apply_focus_zoom_for_tick(
     // buffer, so the pointer is placed by the last frame's size.
     let frame_size = last_screen_frame_size;
     let now = Instant::now();
-    // Plan 274 S3: a Zoom-look mark holds the zoom on its spot.
     let legs = focus_zoom_legs(
         control,
         hidden,
-        point.zoom_target(now),
+        point,
         snapshot,
         simulcast,
         now,
@@ -2697,6 +2696,16 @@ fn apply_focus_zoom_for_tick(
     (legs.primary, legs.simulcast)
 }
 
+/// Plan 274 S3: what Point asks of this tick's zoom. Point ticked first, so
+/// this is this tick's mark (Neon review, #3280).
+#[derive(Debug, Clone, Copy, Default)]
+struct PointZoom {
+    /// A Zoom-look mark holds the zoom on its spot.
+    target: Option<crate::focus_zoom::FocusZoomTarget>,
+    /// A Zoom-look mark went with its screen: the zoom it began cuts out.
+    cut_out: bool,
+}
+
 struct FocusZoomLegs {
     primary: Option<CompositorSceneSnapshot>,
     simulcast: Option<CompositorSceneSnapshot>,
@@ -2709,7 +2718,7 @@ struct FocusZoomLegs {
 fn focus_zoom_legs(
     control: &crate::focus_zoom::FocusZoomControl,
     hidden: bool,
-    target: Option<crate::focus_zoom::FocusZoomTarget>,
+    point: PointZoom,
     snapshot: Option<CompositorSceneSnapshot>,
     simulcast: Option<CompositorSceneSnapshot>,
     now: Instant,
@@ -2726,7 +2735,8 @@ fn focus_zoom_legs(
                 .as_ref()
                 .and_then(|snapshot| snapshot.selected_sources.as_ref()),
             hidden,
-            target,
+            target: point.target,
+            cut_out: point.cut_out,
             now,
         },
         read_pointer,
@@ -2757,11 +2767,12 @@ fn point_pointer_readable(focus_zoom: &crate::focus_zoom::FocusZoomControl) -> b
     crate::focus_zoom_pointer::PLATFORM_SUPPORTED || focus_zoom.pointer_override().is_some()
 }
 
-/// Plan 274 S1: advance Point one tick against the program scene (after
-/// Focus zoom) and return the mark to draw. Hide screen, a takeover on air,
-/// a performance check or a scene without a screen removes it now. When a
-/// mark comes or goes the app hears it (`point.changed`, the "Pointing"
-/// chip).
+/// Plan 274 S1: advance Point one tick against the program scene (before
+/// Focus zoom, which reads this tick's Zoom-look mark) and return the mark to
+/// draw, and whether a Zoom-look mark went with its screen (the zoom cuts).
+/// Hide screen, a takeover on air, a performance check or a scene without a
+/// screen removes it now. When a mark comes or goes the app hears it
+/// (`point.changed`, the "Pointing" chip).
 // Render-loop plumbing: the tick's working set, not an API.
 #[allow(clippy::too_many_arguments)]
 fn point_frame_for_tick(
@@ -2773,7 +2784,7 @@ fn point_frame_for_tick(
     capturing: bool,
     last_screen_frame_size: Option<(u32, u32)>,
     snapshot: Option<&CompositorSceneSnapshot>,
-) -> Option<crate::say_point::PointFrame> {
+) -> (Option<crate::say_point::PointFrame>, bool) {
     let now = Instant::now();
     let world = crate::say_point::PointWorld {
         scene: snapshot.and_then(|snapshot| snapshot.scene.as_ref()),
@@ -2795,7 +2806,7 @@ fn point_frame_for_tick(
     if result.marking_changed || result.available_changed {
         state.emit_event(crate::say_point::CHANGED_EVENT, control.status(world, now));
     }
-    result.frame
+    (result.frame, result.zoom_cut)
 }
 
 /// The Metal slot the Point ring draws from, beside the banners' (namespace
@@ -3060,10 +3071,18 @@ fn point_highlight_draws(
     if hole_width >= canvas_width || hole_height >= canvas_height {
         return Vec::new();
     }
-    let x =
-        ((centre_x - hole_width as f64 / 2.0).round() as i64).clamp(0, canvas_width - hole_width);
-    let y = ((centre_y - hole_height as f64 / 2.0).round() as i64)
-        .clamp(0, canvas_height - hole_height);
+    // Even pixels, as the box's size is: on the CPU path's 4:2:0 canvas an
+    // odd edge would share chroma blocks with the bands and blend them twice
+    // (Neon review, #3280).
+    let even = |value: f64, max: i64| ((value.round() as i64) & !1).clamp(0, max & !1);
+    let x = even(
+        centre_x - hole_width as f64 / 2.0,
+        canvas_width - hole_width,
+    );
+    let y = even(
+        centre_y - hole_height as f64 / 2.0,
+        canvas_height - hole_height,
+    );
     let rect = |left: i64, top: i64, width: i64, height: i64| {
         OverlayRect::new(
             left as f64 / canvas_width as f64,
@@ -12020,25 +12039,14 @@ fn publish_compositor_frame(
     let iso_camera_snapshot = source_iso_frame_stores
         .as_ref()
         .and_then(|_| source_iso_snapshot(snapshot.as_ref(), SourceIsoRole::Camera));
-    // Plan 269 S1: Focus zoom crops the base capture source of both legs,
-    // after scene motion and the editor draft, and after the ISO legs took
-    // their full-frame copies above (the Screen file stays the whole screen).
-    let (snapshot, simulcast_snapshot) = apply_focus_zoom_for_tick(
-        state,
-        &render_cache.focus_zoom,
-        &render_cache.point,
-        render_cache.benchmark,
-        live_sources
-            .last_screen_frame
-            .as_ref()
-            .map(|frame| (frame.width, frame.height)),
-        snapshot,
-        simulcast_snapshot,
-    );
-    // Plan 274 S1: Point's mark for this tick, read against the zoomed
-    // program scene so it rides Focus zoom and a glide. The ISO legs took
-    // their copies above and never carry it (D6).
-    let point_frame = point_frame_for_tick(
+    // Plan 274 S1: Point's mark for this tick. It ticks before Focus zoom
+    // so a Zoom-look mark placed, moved or ended this tick (the key, a
+    // scene switch, a takeover) steers this tick's zoom, never the next
+    // (Neon review, #3280). Its tick reads only the scene's base source and
+    // the pointer, which the zoom's crop does not change; the mark is drawn
+    // later against the zoomed snapshot, so it rides Focus zoom and a glide.
+    // The ISO legs took their copies above and never carry it (D6).
+    let (point_frame, point_cut) = point_frame_for_tick(
         state,
         &render_cache.point,
         &render_cache.focus_zoom,
@@ -12050,6 +12058,24 @@ fn publish_compositor_frame(
             .as_ref()
             .map(|frame| (frame.width, frame.height)),
         snapshot.as_ref(),
+    );
+    // Plan 269 S1: Focus zoom crops the base capture source of both legs,
+    // after scene motion and the editor draft, and after the ISO legs took
+    // their full-frame copies above (the Screen file stays the whole screen).
+    let (snapshot, simulcast_snapshot) = apply_focus_zoom_for_tick(
+        state,
+        &render_cache.focus_zoom,
+        PointZoom {
+            target: render_cache.point.zoom_target(Instant::now()),
+            cut_out: point_cut,
+        },
+        render_cache.benchmark,
+        live_sources
+            .last_screen_frame
+            .as_ref()
+            .map(|frame| (frame.width, frame.height)),
+        snapshot,
+        simulcast_snapshot,
     );
     let scene_snapshot_ms = scene_snapshot_started_at.elapsed().as_secs_f64() * 1000.0;
     let draws_camera =
@@ -18291,7 +18317,7 @@ mod tests {
         let idle = focus_zoom_legs(
             &control,
             false,
-            None,
+            PointZoom::default(),
             Some(primary.clone()),
             Some(vertical.clone()),
             Instant::now(),
@@ -18307,7 +18333,7 @@ mod tests {
         let zoomed = focus_zoom_legs(
             &control,
             false,
-            None,
+            PointZoom::default(),
             Some(primary.clone()),
             Some(vertical.clone()),
             Instant::now(),
@@ -18346,7 +18372,7 @@ mod tests {
         let hidden = focus_zoom_legs(
             &control,
             true,
-            None,
+            PointZoom::default(),
             Some(primary.clone()),
             None,
             Instant::now(),
@@ -18453,9 +18479,15 @@ mod tests {
             .expect("ring");
             let (hx, hy) = centre(hole, canvas);
             let (rx, ry) = centre(&ring, canvas);
+            // Within the even snap (and the ring's own rounding).
             assert!(
-                (hx - rx).abs() <= 1.0 && (hy - ry).abs() <= 1.0,
+                (hx - rx).abs() <= 2.0 && (hy - ry).abs() <= 2.0,
                 "{canvas:?}"
+            );
+            let (hole_x, hole_y, _, _) = hole.draw_rect(canvas.0, canvas.1);
+            assert!(
+                hole_x % 2 == 0 && hole_y % 2 == 0,
+                "even, for 4:2:0: {canvas:?}"
             );
             assert_eq!(hole.slot, point_mark_metal_slot());
             assert!(hole.is_exact_on(canvas.0, canvas.1));

@@ -534,7 +534,8 @@ fn mark_source_key(scene: Option<&Scene>) -> Option<u64> {
     let scene = scene?;
     let source = &scene.sources[base_source_index(scene)?];
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    format!("{:?}", source.kind).hash(&mut hasher);
+    // No allocation per tick (Neon review, #3280).
+    std::mem::discriminant(&source.kind).hash(&mut hasher);
     source.device_id.hash(&mut hasher);
     Some(hasher.finish())
 }
@@ -608,6 +609,10 @@ pub struct PointTickResult {
     /// takeover, a scene with or without a screen), so the app's honest
     /// line follows.
     pub available_changed: bool,
+    /// A Zoom-look mark went with the screen it was on (another screen, Hide
+    /// screen, a takeover, a check): the zoom it began ends at once rather
+    /// than easing out over the new picture (Neon review, #3280).
+    pub zoom_cut: bool,
 }
 
 impl PointControl {
@@ -733,7 +738,10 @@ impl PointControl {
             // Hide screen, a takeover, a check or a scene with no screen:
             // the mark goes in this tick, the key is dropped, and nothing
             // is sampled (the hidden screen is never pointed at).
-            state.mark = None;
+            let zoom_cut = state
+                .mark
+                .take()
+                .is_some_and(|mark| mark.look == PointLook::Zoom);
             state.pending_key = None;
             state.history.clear();
             state.reported_marking = false;
@@ -741,16 +749,19 @@ impl PointControl {
                 frame: None,
                 marking_changed: was_marking,
                 available_changed,
+                zoom_cut,
             };
         }
         // Plan 274 S3: a mark belongs to the capture it was made on. A
         // scene that shows the same screen keeps it (and a zoom on it); one
         // that shows another screen ends it.
         let source = mark_source_key(tick.world.scene);
-        if state
-            .mark
-            .is_some_and(|mark| mark.source.is_some() && mark.source != source)
+        let mut zoom_cut = false;
+        if let Some(mark) = state.mark
+            && mark.source.is_some()
+            && mark.source != source
         {
+            zoom_cut = mark.look == PointLook::Zoom;
             state.mark = None;
         }
         if !tick.capturing {
@@ -798,6 +809,7 @@ impl PointControl {
             frame,
             marking_changed: was_marking != frame.is_some(),
             available_changed,
+            zoom_cut,
         }
     }
 
@@ -1385,19 +1397,52 @@ mod tests {
         let result = tick(&other, Duration::from_millis(10_100));
         assert!(result.frame.is_none());
         assert!(result.marking_changed);
+        assert!(result.zoom_cut, "the zoom goes with its screen at once");
         assert!(
             control
                 .zoom_target(start + Duration::from_millis(10_100))
                 .is_none()
         );
-        // Circle and Highlight marks never zoom.
+        // The key with the Zoom look steers the zoom in the tick it is
+        // placed (the compositor asks after Point's tick).
+        control.press(Some(PointLook::Zoom));
+        assert!(
+            control
+                .zoom_target(start + Duration::from_millis(10_200))
+                .is_none()
+        );
+        assert!(tick(&other, Duration::from_millis(10_200)).frame.is_some());
+        assert!(
+            control
+                .zoom_target(start + Duration::from_millis(10_200))
+                .is_some()
+        );
+        // Hide screen (any world that ends a mark) cuts it too.
+        let hidden = control.tick(
+            PointTick {
+                world: PointWorld {
+                    hidden: true,
+                    ..world(&other)
+                },
+                selection: None,
+                pointer_override: Some(pt(0.3, 0.6)),
+                capturing: true,
+                now: start + Duration::from_millis(10_300),
+            },
+            |_| None,
+        );
+        assert!(hidden.zoom_cut);
+        // Circle and Highlight marks never zoom, and never cut one.
         control.press(Some(PointLook::Highlight));
-        assert!(tick(&other, Duration::from_secs(11)).frame.is_some());
+        assert!(tick(&first, Duration::from_secs(11)).frame.is_some());
         assert!(
             control
                 .zoom_target(start + Duration::from_secs(11))
                 .is_none()
         );
+        let switched = tick(&other, Duration::from_millis(11_100));
+        assert!(switched.frame.is_none());
+        assert!(!switched.zoom_cut);
     }
 
     #[test]

@@ -227,6 +227,9 @@ pub struct FocusZoomAnimator {
     centre: Option<SourcePoint>,
     pointer: Option<SourcePoint>,
     last_tick: Option<Instant>,
+    /// Point's Zoom look holds a spot: the view centres on it rather than
+    /// only keeping it inside the still zone (plan 274 S3).
+    centring: bool,
 }
 
 impl FocusZoomAnimator {
@@ -305,6 +308,14 @@ impl FocusZoomAnimator {
         let centre = match self.centre {
             None => pointer,
             Some(_) if request.instant => pointer,
+            Some(centre) if self.centring => {
+                let tau = time_constant(request.follow).as_secs_f64();
+                let alpha = 1.0 - (-dt.as_secs_f64() / tau).exp();
+                SourcePoint {
+                    x: centre.x + (pointer.x - centre.x) * alpha,
+                    y: centre.y + (pointer.y - centre.y) * alpha,
+                }
+            }
             Some(centre) => SourcePoint {
                 x: follow_axis(centre.x, pointer.x, view.width / level, request.follow, dt),
                 y: follow_axis(centre.y, pointer.y, view.height / level, request.follow, dt),
@@ -389,8 +400,13 @@ struct FocusZoomState {
     /// backend makes itself is told once and an unchanged one never.
     last_reported: Option<FocusZoomStatus>,
     /// Point's Zoom look began with no zoom showing: its spot is the view's
-    /// centre for as long as it holds (plan 274 S3).
-    pinned: bool,
+    /// centre for as long as it holds (plan 274 S3). Only that spot: a
+    /// second mark elsewhere glides there rather than jumping (Neon review,
+    /// #3280).
+    pinned: Option<SourcePoint>,
+    /// Point's Zoom look holds the zoom, with its own Reduce Motion, so
+    /// the zoom it began cuts out as it cut in.
+    point_instant: Option<bool>,
 }
 
 /// Plan 274 S3: a spot Point's Zoom look holds the zoom on, in place of
@@ -411,6 +427,9 @@ pub struct FocusZoomTick<'a> {
     pub hidden: bool,
     /// Point's Zoom look (plan 274 S3), while its mark holds.
     pub target: Option<FocusZoomTarget>,
+    /// Point's Zoom mark went with its screen this tick: the zoom it began
+    /// ends at once, not eased out over another picture.
+    pub cut_out: bool,
     pub now: Instant,
 }
 
@@ -461,10 +480,23 @@ impl FocusZoomControl {
         read_pointer: impl FnOnce(&SourceSelection) -> Option<SourcePoint>,
     ) -> FocusZoomTickResult {
         let mut state = self.lock();
-        if tick.target.is_none() {
-            state.pinned = false;
-        } else if !state.animator.is_active(tick.now) {
-            state.pinned = true;
+        // The zoom a Point mark began, ending this tick: it cuts out when
+        // the mark asked for Reduce Motion or went with its screen.
+        let point_ending_instant = match tick.target {
+            Some(_) => None,
+            None => state
+                .point_instant
+                .take()
+                .map(|instant| instant || tick.cut_out),
+        };
+        match tick.target {
+            None => state.pinned = None,
+            Some(target) if state.pinned != Some(target.point) => {
+                // A new spot pins only when no zoom shows yet; one that
+                // replaces a showing zoom glides there.
+                state.pinned = (!state.animator.is_active(tick.now)).then_some(target.point);
+            }
+            Some(_) => {}
         }
         if tick.target.is_none() && !state.request.on && !state.animator.is_active(tick.now) {
             return FocusZoomTickResult::default();
@@ -497,13 +529,19 @@ impl FocusZoomControl {
             // their zoom is on and 2× otherwise. The request is not changed,
             // so it is what clients see and what comes back after.
             Some(target) => {
-                if state.pinned {
+                if state.pinned.is_some() {
                     state.animator.pin(target.point);
                 }
+                state.point_instant = Some(target.instant);
                 (effective_request(state.request, target), Some(target.point))
             }
             None => (
-                state.request,
+                FocusZoomRequest {
+                    // A zoom only Point asked for leaves the way it came.
+                    instant: state.request.instant
+                        || (!state.request.on && point_ending_instant == Some(true)),
+                    ..state.request
+                },
                 match state.pointer_override {
                     Some(pointer) => Some(pointer),
                     None => tick.selection.and_then(read_pointer),
@@ -511,6 +549,7 @@ impl FocusZoomControl {
             ),
         };
         let view = VisibleArea::of(&scene.sources[index].transform);
+        state.animator.centring = tick.target.is_some();
         let frame = state.animator.tick(&request, pointer, view, tick.now);
         FocusZoomTickResult {
             frame,
@@ -872,6 +911,7 @@ mod tests {
                 selection: None,
                 hidden: true,
                 target: None,
+                cut_out: false,
                 now: Instant::now(),
             },
             |_| None,
@@ -894,6 +934,7 @@ mod tests {
                 selection: None,
                 hidden: false,
                 target: None,
+                cut_out: false,
                 now: Instant::now(),
             },
             |_| panic!("no pointer read without a screen"),
@@ -920,6 +961,7 @@ mod tests {
                 selection: Some(&selection),
                 hidden: false,
                 target: None,
+                cut_out: false,
                 now: Instant::now(),
             },
             |_| panic!("idle ticks never read the pointer"),
@@ -937,6 +979,7 @@ mod tests {
                 selection: Some(&selection),
                 hidden: false,
                 target: None,
+                cut_out: false,
                 now: Instant::now(),
             },
             |_| {
@@ -974,6 +1017,7 @@ mod tests {
                 selection: Some(&selection),
                 hidden: false,
                 target: None,
+                cut_out: false,
                 now: Instant::now(),
             },
             |_| panic!("the override wins"),
@@ -1147,6 +1191,7 @@ mod tests {
                     selection: None,
                     hidden: false,
                     target,
+                    cut_out: false,
                     now: start + at,
                 },
                 |_| panic!("the spot, not the pointer"),
@@ -1194,6 +1239,67 @@ mod tests {
         .frame
         .expect("cut in");
         assert!((cut.level - DEFAULT_LEVEL).abs() < 1e-9);
+        // …and straight out when it goes (Neon review, #3280).
+        assert_eq!(tick(None, EASE * 5 + Duration::from_millis(16)).frame, None);
+    }
+
+    /// A second Zoom mark elsewhere, while the first still holds, glides
+    /// the view there rather than jumping; a mark that goes with its screen
+    /// cuts the zoom out even without Reduce Motion (Neon review, #3280).
+    #[test]
+    fn a_second_spot_glides_and_a_mark_gone_with_its_screen_cuts_out() {
+        let control = FocusZoomControl::default();
+        let s = scene(vec![source("screen", SceneSourceKind::Screen)]);
+        let first = SourcePoint { x: 0.3, y: 0.3 };
+        let second = SourcePoint { x: 0.7, y: 0.7 };
+        let start = Instant::now();
+        let tick = |target: Option<SourcePoint>, cut_out: bool, at: Duration| {
+            control.tick(
+                FocusZoomTick {
+                    scene: Some(&s),
+                    selection: None,
+                    hidden: false,
+                    target: target.map(|point| FocusZoomTarget {
+                        point,
+                        instant: false,
+                    }),
+                    cut_out,
+                    now: start + at,
+                },
+                |_| panic!("the spot, not the pointer"),
+            )
+        };
+        tick(Some(first), false, Duration::ZERO);
+        let held = tick(Some(first), false, EASE * 2).frame.expect("zoomed");
+        assert_eq!(held.centre, first);
+        let moving = tick(Some(second), false, EASE * 2 + Duration::from_millis(16))
+            .frame
+            .expect("zoomed");
+        assert!(
+            moving.centre.x < second.x - 0.05 && moving.centre.y < second.y - 0.05,
+            "glides, never jumps: {:?}",
+            moving.centre
+        );
+        let mut settled = moving;
+        for step in 2..=300_u32 {
+            settled = tick(
+                Some(second),
+                false,
+                EASE * 2 + Duration::from_millis(16) * step,
+            )
+            .frame
+            .expect("zoomed");
+        }
+        // …and centres on it, as the first spot was.
+        assert!(
+            (settled.centre.x - second.x).abs() < 0.01
+                && (settled.centre.y - second.y).abs() < 0.01,
+            "{:?}",
+            settled.centre
+        );
+        // The screen changed and the mark went with it: out at once.
+        let gone = EASE * 2 + Duration::from_millis(16) * 301;
+        assert_eq!(tick(None, true, gone).frame, None);
     }
 
     /// With the user's zoom on, the target keeps their level and glides the
@@ -1221,6 +1327,7 @@ mod tests {
                         selection: None,
                         hidden: false,
                         target,
+                        cut_out: false,
                         now: start + at,
                     },
                     |_| None,
