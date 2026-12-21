@@ -102,7 +102,7 @@ test('the layout is where the app looks', () => {
   }
   assert.equal(to['resources/ffmpeg'].required, false)
   // Plan 278 F3a: the fetched ONNX Runtime, its library and notices.
-  assert.equal(to['resources/onnxruntime'].from, '/repo/vendor/onnxruntime/linux-x64')
+  assert.equal(to['resources/onnxruntime'].from, path.join('/repo', 'vendor/onnxruntime/linux-x64'))
   assert.equal(to['resources/onnxruntime'].required, false)
   assert.deepEqual(to['resources/onnxruntime'].files, LINUX_STAGED_FILES)
   assert.equal(
