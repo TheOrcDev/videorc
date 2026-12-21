@@ -20,7 +20,13 @@
 //! timer). So does any run that feeds something with a cadence of its own:
 //! an encoder, a stream or ISO leg, a capture lease (Clips' ring included),
 //! a performance check, Videorc Camera's pixel demand, or an agent waiting
-//! for a picture. Off macOS the hold is off (unmeasured there).
+//! for a picture.
+//!
+//! Linux and Windows hold only while the Preview's ring is open (plan 280,
+//! plan 272): the ring needs pixels, but only when the picture changes, and
+//! its writer already keeps the newest one. A ring that opens is a new input
+//! ([`UnchangedTickKey::display_epoch`]), so its first tick composes. With no
+//! ring there (Electron's proof surface) every tick publishes, as before.
 //!
 //! `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` turns the hold off (A/B, diagnosis).
 
@@ -58,12 +64,15 @@ pub(super) struct HoldEligibility {
     pub capture_leased: bool,
     pub benchmark: bool,
     pub pixel_demanded: bool,
+    /// The Preview's ring is open: a reader that shows the newest picture
+    /// and needs no cadence.
+    pub display_reader: bool,
     pub picture_waiters: bool,
 }
 
 impl HoldEligibility {
     pub(super) fn allows_hold(self) -> bool {
-        cfg!(target_os = "macos")
+        (cfg!(target_os = "macos") || self.display_reader)
             && self.native_preview_only
             && !self.capture_leased
             && !self.benchmark
@@ -238,6 +247,9 @@ pub(super) struct UnchangedTickKey {
     pub banners: Vec<Vec<BannerIdentity>>,
     pub program_leg_planned: bool,
     pub presenting: bool,
+    /// Which opening of the Preview's ring the picture was composed for:
+    /// before it, a frame may carry no pixels.
+    pub display_epoch: u64,
 }
 
 /// What a held tick reports in place of a compose: the last published
@@ -270,9 +282,8 @@ impl UnchangedTicks {
         }
     }
 
-    /// A run's memory with the hold on, whatever the environment says. Only
-    /// the macOS compositor tests use it (Linux `--all-targets` clippy).
-    #[cfg(all(test, target_os = "macos"))]
+    /// A run's memory with the hold on, whatever the environment says.
+    #[cfg(test)]
     pub(super) fn enabled_for_test() -> Self {
         Self {
             enabled: true,
@@ -348,6 +359,7 @@ mod tests {
             capture_leased: false,
             benchmark: false,
             pixel_demanded: false,
+            display_reader: true,
             picture_waiters: false,
         }
     }
@@ -381,6 +393,7 @@ mod tests {
             banners: Vec::new(),
             program_leg_planned: false,
             presenting: true,
+            display_epoch: 1,
         }
     }
 
@@ -443,6 +456,10 @@ mod tests {
         let mut resized = key(1);
         resized.canvas = (1280, 720);
         assert!(ticks.hold(Some(&resized), t0).is_none(), "a new canvas");
+
+        let mut reopened = key(1);
+        reopened.display_epoch = 2;
+        assert!(ticks.hold(Some(&reopened), t0).is_none(), "a new ring");
     }
 
     #[test]
@@ -536,8 +553,15 @@ mod tests {
                 "{reader:?}"
             );
         }
+        assert!(tick_key(eligible(), TickMotion::default(), || key(1)).is_some());
+        // With no ring open, only macOS (which presents the target itself)
+        // holds: elsewhere every tick publishes.
+        let no_ring = HoldEligibility {
+            display_reader: false,
+            ..eligible()
+        };
         assert_eq!(
-            tick_key(eligible(), TickMotion::default(), || key(1)).is_some(),
+            tick_key(no_ring, TickMotion::default(), || key(1)).is_some(),
             cfg!(target_os = "macos")
         );
     }

@@ -794,8 +794,20 @@ pub fn platform_sink() -> Result<Box<dyn VirtualCameraSink>, VirtualCameraUnavai
 /// A2: the compositor composes CPU pixels for the metadata-only preview
 /// while this is held (one count per holder). The camera holds it only
 /// while a viewer holds the camera (D13).
+///
+/// The compositor keeps two of these: one for readers with a cadence of
+/// their own (Videorc Camera), whose every tick composes, and one for the
+/// Preview's ring, which only needs the picture when it changes (plan 280).
 #[derive(Debug, Clone, Default)]
-pub struct PixelDemand(Arc<AtomicU32>);
+pub struct PixelDemand(Arc<PixelDemandCount>);
+
+#[derive(Debug, Default)]
+struct PixelDemandCount {
+    holders: AtomicU32,
+    /// Goes up with every new holder, so a picture composed for an earlier
+    /// one (or for none, without pixels) is never taken for its own.
+    epoch: AtomicU64,
+}
 
 #[allow(dead_code)] // `new`, `demanded` and `count` serve tests and Health.
 impl PixelDemand {
@@ -803,30 +815,33 @@ impl PixelDemand {
         Self::default()
     }
 
-    pub(crate) fn from_counter(counter: Arc<AtomicU32>) -> Self {
-        Self(counter)
-    }
-
     pub fn hold(&self) -> PixelDemandGuard {
-        self.0.fetch_add(1, Ordering::AcqRel);
+        // The epoch first: whoever sees the holder sees its epoch.
+        self.0.epoch.fetch_add(1, Ordering::AcqRel);
+        self.0.holders.fetch_add(1, Ordering::AcqRel);
         PixelDemandGuard(self.0.clone())
     }
 
     pub fn demanded(&self) -> bool {
-        self.0.load(Ordering::Acquire) > 0
+        self.count() > 0
     }
 
     pub fn count(&self) -> u32 {
-        self.0.load(Ordering::Acquire)
+        self.0.holders.load(Ordering::Acquire)
+    }
+
+    /// How many holders there have ever been.
+    pub fn epoch(&self) -> u64 {
+        self.0.epoch.load(Ordering::Acquire)
     }
 }
 
 #[derive(Debug)]
-pub struct PixelDemandGuard(Arc<AtomicU32>);
+pub struct PixelDemandGuard(Arc<PixelDemandCount>);
 
 impl Drop for PixelDemandGuard {
     fn drop(&mut self) {
-        let previous = self.0.fetch_sub(1, Ordering::AcqRel);
+        let previous = self.0.holders.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous > 0, "pixel demand underflow");
     }
 }
