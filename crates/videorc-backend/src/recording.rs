@@ -4794,7 +4794,11 @@ fn voice_take_refusal(
     replay_only: bool,
     takeover_image_usable: bool,
 ) -> Option<&'static str> {
-    if replay_only || params.purpose.is_performance_check() || takeover_image_usable {
+    if replay_only
+        || params.purpose.is_performance_check()
+        || params.purpose.resumes_cloud_show()
+        || takeover_image_usable
+    {
         return None;
     }
     let scene = requested_session_scene(params);
@@ -4808,13 +4812,15 @@ fn voice_take_refusal(
     if !shows_a_source_turned_off || !scene_is_voice_take(&scene) {
         return None;
     }
-    if params.output.stream_enabled && !params.purpose.resumes_cloud_show() {
+    if params.output.stream_enabled {
         return Some(VOICE_TAKE_STREAM_REFUSAL);
     }
-    if params.output.record_enabled
-        && params.sources.microphone_id.is_none()
-        && !params.audio.system_audio_enabled
-    {
+    let microphone_chosen = params
+        .sources
+        .microphone_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty());
+    if params.output.record_enabled && !microphone_chosen && !params.audio.system_audio_enabled {
         return Some(VOICE_TAKE_NO_AUDIO_REFUSAL);
     }
     None
@@ -50563,6 +50569,13 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             voice_take_refusal(&silent, false, false),
             Some(VOICE_TAKE_NO_AUDIO_REFUSAL)
         );
+        // A blank id is no microphone, as in the Studio's gate.
+        let mut blank = silent.clone();
+        blank.sources.microphone_id = Some("  ".to_string());
+        assert_eq!(
+            voice_take_refusal(&blank, false, false),
+            Some(VOICE_TAKE_NO_AUDIO_REFUSAL)
+        );
         let mut system_audio = silent.clone();
         system_audio.audio.system_audio_enabled = true;
         assert_eq!(voice_take_refusal(&system_audio, false, false), None);
@@ -50580,6 +50593,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let mut resume = voice(false, true);
         resume.purpose = SessionPurpose::CloudResume;
         assert_eq!(voice_take_refusal(&resume, false, false), None);
+        // A resume that also records, with nothing to hear.
+        let mut recorded_resume = voice(true, true);
+        recorded_resume.purpose = SessionPurpose::CloudResume;
+        recorded_resume.sources.microphone_id = None;
+        assert_eq!(voice_take_refusal(&recorded_resume, false, false), None);
 
         // A screen, a test pattern or a camera on is not a voice take.
         let mut screen = voice(false, true);
