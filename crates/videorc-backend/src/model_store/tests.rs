@@ -744,3 +744,59 @@ async fn a_model_for_another_system_is_not_known_here() {
     assert!(store.state().models.is_empty());
     assert!(store.ensure("reader").await.is_none());
 }
+
+/// The files on videorc.com are the manifest's, and a cut download goes on
+/// there too. Run it after an upload:
+/// `cargo test -p videorc-backend --bin videorc-backend -- --ignored --exact
+/// model_store::tests::the_live_storage_has_every_file`
+#[tokio::test]
+#[ignore = "downloads the real files from videorc.com"]
+async fn the_live_storage_has_every_file() {
+    // Only its folder is used.
+    let lab = Lab::new(&[], &[Mode::Serve]).await;
+    let mut models = parse_manifest(MANIFEST).unwrap();
+    for spec in &mut models {
+        spec.platforms = vec![std::env::consts::OS.to_string()];
+        // The largest first: it is the one that is cut.
+        spec.files.sort_by_key(|file| std::cmp::Reverse(file.bytes));
+    }
+    assert!(!models.is_empty());
+    let store = ModelStore::new(
+        lab.root.clone(),
+        None,
+        models.clone(),
+        |_| None,
+        FIRST_RETRY_DELAY,
+        Box::new(|_| {}),
+    );
+    for spec in &models {
+        let folder = store.0.folder(spec);
+        let part = part_path(&folder, &spec.files[0]);
+        store.ensure(&spec.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while size_of(&part).unwrap_or(0) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("nothing came");
+        let mut ended = {
+            let jobs = lock(&store.0.jobs);
+            let job = &jobs[&spec.id];
+            let _ = job.cancel.send(true);
+            job.ended.clone()
+        };
+        while ended.changed().await.is_ok() {}
+        let had = size_of(&part).expect("the part stays");
+        assert!(had < spec.files[0].bytes, "it was not cut");
+        store.ensure(&spec.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(300), async {
+            let mut ended = lock(&store.0.jobs)[&spec.id].ended.clone();
+            while ended.changed().await.is_ok() {}
+        })
+        .await
+        .expect("the download never ended");
+        assert_eq!(store.0.status(spec), ModelStatus::Ready);
+        println!("{} {}: cut at {had}, then ready", spec.id, spec.version);
+    }
+}
