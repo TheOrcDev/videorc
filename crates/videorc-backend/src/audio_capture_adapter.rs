@@ -526,6 +526,13 @@ struct PulseTimeline {
     /// The last delivery-stamped packet's stamp and lateness, for
     /// [`Self::place_delivery_stamped`].
     previous_late: Option<(i64, i64)>,
+    /// Frames the delivery-stamped count jumped for lost audio and has not
+    /// yet given back, by dropping a packet or slewing the clock back: all
+    /// that may be realigned ([`DSHOW_REALIGN_LIMIT_FRAMES`]). A first stamp
+    /// a little late, with no loss behind it, re-anchors the clock as before
+    /// instead of dropping audio 3 s into a take (USB microphone,
+    /// 2026-12-21).
+    lead: i64,
     /// What [`Self::place_delivery_stamped`] decided, for the worker's
     /// interval diagnostics line.
     delivery: DeliveryPlacementCounts,
@@ -608,7 +615,9 @@ impl PulseTimeline {
     ///   late for a while reads as lost audio at the device's own cadence,
     ///   and the count moves on. When the thread catches up, the packet is
     ///   dropped (`None`) and the count stays where it was, until the stamps
-    ///   are back within the allowance ([`DSHOW_REALIGN_LIMIT_FRAMES`]).
+    ///   are back within the allowance or the jump is given back
+    ///   ([`DSHOW_REALIGN_LIMIT_FRAMES`]); with no jump to give back, the
+    ///   clock re-anchors on the stamp.
     ///   Slewing back 1 ms a packet put each packet's end past the moment its
     ///   PCM was read, and the worker stopped ("PCM is ahead of its capture
     ///   clock"); the microphone was silent for 7–9 s until the session
@@ -633,6 +642,7 @@ impl PulseTimeline {
             });
             if confirmed {
                 self.delivery.lost += 1;
+                self.lead += late;
                 return Some(self.place_within(stamp, frames, dropout_frames));
             }
             self.delivery.held_late += 1;
@@ -640,16 +650,22 @@ impl PulseTimeline {
             return Some((next, next + offset));
         }
         if late < -dropout_frames {
-            if -late <= DSHOW_REALIGN_LIMIT_FRAMES {
+            if -late <= DSHOW_REALIGN_LIMIT_FRAMES && 2 * self.lead >= frames as i64 {
                 self.delivery.realigned += 1;
+                self.lead -= frames as i64;
                 return None;
             }
             self.delivery.resynced += 1;
+            self.lead = 0;
             self.offset = Some(stamp - next);
             self.next = Some(next + frames as i64);
             return Some((next, stamp));
         }
-        let offset = offset + late.clamp(-DSHOW_SLEW_BACK_FRAMES, PULSE_SLEW_FRAMES);
+        let slew = late.clamp(-DSHOW_SLEW_BACK_FRAMES, PULSE_SLEW_FRAMES);
+        if slew < 0 && self.lead > 0 {
+            self.lead = (self.lead + slew).max(0);
+        }
+        let offset = offset + slew;
         self.offset = Some(offset);
         self.next = Some(next + frames as i64);
         Some((next, next + offset))
@@ -3895,6 +3911,30 @@ mod tests {
                 resynced: 1,
             }
         );
+        // A first stamp 15 ms late, with no lost audio behind the count:
+        // the next stamps re-anchor the clock, and nothing is dropped.
+        let mut timeline = PulseTimeline::default();
+        place(&mut timeline, 720);
+        assert_eq!(place(&mut timeline, 960), Some((1_680, 960)));
+        assert_eq!(timeline.delivery.realigned, 0);
+        assert_eq!(timeline.delivery.resynced, 1);
+        // A jump for lost audio that the clock slewed back has nothing left
+        // to give: a later early stamp re-anchors instead of dropping.
+        let mut timeline = PulseTimeline::default();
+        for stamp in [0, 960, 2_880, 3_840] {
+            place(&mut timeline, stamp);
+        }
+        assert_eq!(timeline.delivery.lost, 1);
+        assert_eq!(timeline.lead, 960);
+        for _ in 0..480 {
+            let early = timeline.next.unwrap() + timeline.offset.unwrap() - 400;
+            assert!(place(&mut timeline, early).is_some());
+        }
+        assert_eq!(timeline.lead, 0);
+        let early = timeline.next.unwrap() + timeline.offset.unwrap() - 720;
+        assert!(place(&mut timeline, early).is_some());
+        assert_eq!(timeline.delivery.realigned, 0);
+        assert_eq!(timeline.delivery.resynced, 1);
     }
 
     #[test]
