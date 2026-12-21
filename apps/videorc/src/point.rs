@@ -1,0 +1,769 @@
+//! Point's control (plan 274 S2): one controller, drawn in two places like
+//! Focus zoom's (`focus_zoom.rs`).
+//!
+//! - **Under the Preview** ([`Placement::Studio`]): the Point toggle (on the
+//!   chrome plate while on) and a caret, "Point settings", that opens a
+//!   320 px popover: the honest lines (why a mark can't show, why saying it
+//!   can't work, with "View Premium" for Premium), Look, Hold, Listen for and
+//!   "What you can say". Beside it, for 3 s, the private "Didn't find
+//!   ‘Save’" line (never on stream).
+//! - **In the status bar** ([`Placement::StatusBar`]): "Pointing", only while
+//!   a mark is up; a click takes the mark away.
+//!
+//! The backend holds the state; the controller shows what its
+//! `point.changed` events say. The Preview is the confirmation, so nothing
+//! toasts.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render,
+    Styled, Subscription, Window, div, prelude::*, px,
+};
+use videorc_app_core::client::BackendEvent;
+use videorc_app_core::studio::point::{
+    CHANGED_EVENT, CHIP_LABEL, HOLD_LABEL, HOLDS_MS, LISTEN_LABEL, LOOK_LABEL, LOOKS,
+    LOOKS_LATER_LINE, LOOKS_READY, NAME, NAMES_LATER_LINE, NOT_FOUND_EVENT, NOT_FOUND_SECONDS,
+    PointListen, PointLook, PointPrefs, PointStatus, SAY_EXAMPLES, SAY_LABEL, SETTINGS_LABEL,
+    TOGGLE_LABEL, VIEW_PREMIUM, hold_label, look_label, needs_premium, not_found_line,
+    parse_not_found, parse_status, status_lines, tooltip_words,
+};
+use videorc_app_core::{BackendClient, Studio};
+use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
+use videorc_kit::icon::{IconName, icon};
+use videorc_kit::popover::Popover;
+use videorc_kit::status_bar_action::StatusBarAction;
+use videorc_kit::theme::{self, TypeScale, hsla};
+use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
+use videorc_kit::tokens::text;
+
+type AppStudio = Studio<BackendClient>;
+
+/// The events this control listens to; `main.rs`'s include list takes them.
+pub const EVENTS: [&str; 2] = [CHANGED_EVENT, NOT_FOUND_EVENT];
+/// Already on the include list for the Studio's Hide screen.
+const SCREEN_PRIVACY_CHANGED: &str = "screen.privacy.changed";
+/// Where "View Premium" goes (as the Avatar page's gate).
+const PREMIUM_URL: &str = "https://videorc.com/premium";
+
+/// What the controller hears from the core's runtime.
+enum Change {
+    Status(Option<PointStatus>),
+    Prefs(PointPrefs),
+    NotFound(String),
+}
+
+pub struct PointController {
+    studio: Arc<AppStudio>,
+    runtime: tokio::runtime::Handle,
+    status: Option<PointStatus>,
+    prefs: PointPrefs,
+    /// The private "Didn't find" line and when it goes.
+    not_found: Option<(String, Instant)>,
+    /// ⌘K's "Point settings" asks the Studio's control to open.
+    settings_requested: bool,
+}
+
+impl PointController {
+    pub fn status(&self) -> Option<&PointStatus> {
+        self.status.as_ref()
+    }
+
+    pub fn prefs(&self) -> PointPrefs {
+        self.prefs
+    }
+
+    fn marking(&self) -> bool {
+        self.status.as_ref().is_some_and(|status| status.marking)
+    }
+
+    fn available(&self) -> bool {
+        self.status.as_ref().is_some_and(|status| status.available)
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let prefs = PointPrefs {
+            enabled,
+            ..self.prefs
+        };
+        self.set_prefs(prefs, cx);
+    }
+
+    pub fn set_prefs(&mut self, prefs: PointPrefs, cx: &mut Context<Self>) {
+        self.prefs = prefs;
+        mirror_for_palette(self);
+        cx.notify();
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            if let Err(error) = studio.set_point_prefs(prefs).await {
+                eprintln!("[videorc-app] Point settings: {error}");
+            }
+        });
+    }
+
+    fn clear(&self) {
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            if let Err(error) = studio.clear_point().await {
+                eprintln!("[videorc-app] Point clear: {error}");
+            }
+        });
+    }
+
+    fn point_here(&self) {
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            if let Err(error) = studio.point_here().await {
+                eprintln!("[videorc-app] Point here: {error}");
+            }
+        });
+    }
+
+    fn take_settings_request(&mut self) -> bool {
+        std::mem::take(&mut self.settings_requested)
+    }
+
+    fn not_found_now(&self, now: Instant) -> Option<&str> {
+        self.not_found
+            .as_ref()
+            .filter(|(_, until)| now < *until)
+            .map(|(words, _)| words.as_str())
+    }
+
+    fn changed(&mut self, change: Change, cx: &mut Context<Self>) {
+        match change {
+            Change::Status(status) => self.status = status,
+            Change::Prefs(prefs) => self.prefs = prefs,
+            Change::NotFound(words) => {
+                let shown_for = Duration::from_secs(NOT_FOUND_SECONDS);
+                self.not_found = Some((not_found_line(&words), Instant::now() + shown_for));
+                // Redraw once it has gone.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(shown_for + Duration::from_millis(20))
+                        .await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+        }
+        mirror_for_palette(self);
+        cx.notify();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    Studio,
+    StatusBar,
+}
+
+pub struct PointPanel {
+    controller: Entity<PointController>,
+    placement: Placement,
+    open: bool,
+    _observe: Subscription,
+}
+
+/// A Linux Wayland session never shares where the pointer is.
+fn wayland_session() -> bool {
+    cfg!(target_os = "linux")
+        && (std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland")
+            || std::env::var_os("WAYLAND_DISPLAY").is_some())
+}
+
+/// A look as a toggle value ("circle", "highlight", "zoom").
+fn look_value(look: PointLook) -> &'static str {
+    match look {
+        PointLook::Circle => "circle",
+        PointLook::Highlight => "highlight",
+        PointLook::Zoom => "zoom",
+    }
+}
+
+fn parse_look(value: &str) -> Option<PointLook> {
+    LOOKS
+        .into_iter()
+        .find(|look| look_value(*look) == value)
+        .filter(|look| LOOKS_READY.contains(look))
+}
+
+fn parse_hold(value: &str) -> Option<u32> {
+    let hold: u32 = value.parse().ok()?;
+    HOLDS_MS.contains(&hold).then_some(hold)
+}
+
+impl PointPanel {
+    fn new(
+        controller: Entity<PointController>,
+        placement: Placement,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let observe = cx.observe(&controller, |this, controller, cx| {
+            if this.placement == Placement::Studio
+                && controller.update(cx, |controller, _| controller.take_settings_request())
+            {
+                this.open = true;
+            }
+            cx.notify();
+        });
+        Self {
+            controller,
+            placement,
+            open: false,
+            _observe: observe,
+        }
+    }
+
+    fn popover(&self, caret: Button, cx: &mut Context<Self>) -> Popover {
+        let entity = cx.entity().downgrade();
+        let content = cx.entity().downgrade();
+        Popover::new("point-settings-popover")
+            .open(self.open)
+            .width(320.)
+            .on_open_change(move |open, _, cx| {
+                let _ = entity.update(cx, |panel, cx| {
+                    panel.open = open;
+                    cx.notify();
+                });
+            })
+            .content(move |window, cx| {
+                content
+                    .update(cx, |panel, cx| panel.content(window, cx))
+                    .unwrap_or_else(|_| div().into_any_element())
+            })
+            .trigger(caret)
+    }
+
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme::resolve(None, window, cx);
+        let muted = hsla(t.muted_foreground);
+        let foreground = hsla(t.foreground);
+        let controller = self.controller.read(cx);
+        let prefs = controller.prefs();
+        let lines = status_lines(controller.status(), wayland_session());
+        let premium = needs_premium(controller.status());
+        let line = move |id: gpui::ElementId, words: String| {
+            div()
+                .id(id)
+                .type_scale(text::META)
+                .text_color(muted)
+                .child(words)
+        };
+        let label = move |words: &'static str| {
+            div()
+                .type_scale(text::LABEL)
+                .text_color(foreground)
+                .child(words)
+        };
+        let section = |children: Vec<AnyElement>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(children)
+                .into_any_element()
+        };
+
+        let mut looks = ToggleGroup::new("point-look")
+            .xs(true)
+            .accessibility_label(LOOK_LABEL)
+            .value([look_value(prefs.look)]);
+        for look in LOOKS {
+            looks = looks.item(
+                ToggleItem::new(look_value(look), look_label(look))
+                    .disabled(!LOOKS_READY.contains(&look)),
+            );
+        }
+        let look_writer = self.controller.clone();
+        let looks = looks.on_change(move |values, _, cx| {
+            let Some(look) = values.first().and_then(|value| parse_look(value)) else {
+                return;
+            };
+            look_writer.update(cx, |controller, cx| {
+                let prefs = PointPrefs {
+                    look,
+                    ..controller.prefs()
+                };
+                controller.set_prefs(prefs, cx);
+            });
+        });
+
+        let mut holds = ToggleGroup::new("point-hold")
+            .xs(true)
+            .accessibility_label(HOLD_LABEL)
+            .value([prefs.hold_ms.to_string()]);
+        for hold in HOLDS_MS {
+            holds = holds.item(ToggleItem::new(hold.to_string(), hold_label(hold)));
+        }
+        let hold_writer = self.controller.clone();
+        let holds = holds.on_change(move |values, _, cx| {
+            let Some(hold_ms) = values.first().and_then(|value| parse_hold(value)) else {
+                return;
+            };
+            hold_writer.update(cx, |controller, cx| {
+                let prefs = PointPrefs {
+                    hold_ms,
+                    ..controller.prefs()
+                };
+                controller.set_prefs(prefs, cx);
+            });
+        });
+
+        // Names arrive in S4: "Pointing and names" is shown, not offered.
+        let listen = ToggleGroup::new("point-listen")
+            .xs(true)
+            .accessibility_label(LISTEN_LABEL)
+            .value([PointListen::Pointing.value()])
+            .item(ToggleItem::new(
+                PointListen::Pointing.value(),
+                PointListen::Pointing.label(),
+            ))
+            .item(
+                ToggleItem::new(
+                    PointListen::PointingAndNames.value(),
+                    PointListen::PointingAndNames.label(),
+                )
+                .disabled(true)
+                .tooltip(NAMES_LATER_LINE),
+            );
+
+        let say = SAY_EXAMPLES
+            .iter()
+            .enumerate()
+            .map(|(index, (phrase, what))| {
+                div()
+                    .id(("point-say", index))
+                    .flex()
+                    .gap(px(6.))
+                    .type_scale(text::META)
+                    .child(div().text_color(foreground).child(*phrase))
+                    .child(div().text_color(muted).child(*what))
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+
+        div()
+            .id("point-settings")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(12.))
+            .child(
+                div()
+                    .type_scale(text::SECTION)
+                    .text_color(foreground)
+                    .child(NAME),
+            )
+            .children(
+                lines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, words)| line(("point-line", index).into(), words)),
+            )
+            .children(premium.then(|| {
+                Button::new("point-view-premium")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Xs)
+                    .label(VIEW_PREMIUM)
+                    .on_click(|_, _, cx| cx.open_url(PREMIUM_URL))
+            }))
+            .child(section(vec![
+                label(LOOK_LABEL).into_any_element(),
+                looks.into_any_element(),
+                line("point-look-later".into(), LOOKS_LATER_LINE.into()).into_any_element(),
+            ]))
+            .child(section(vec![
+                label(HOLD_LABEL).into_any_element(),
+                holds.into_any_element(),
+            ]))
+            .child(section(vec![
+                label(LISTEN_LABEL).into_any_element(),
+                listen.into_any_element(),
+            ]))
+            .child(section(
+                std::iter::once(label(SAY_LABEL).into_any_element())
+                    .chain(say)
+                    .collect(),
+            ))
+            .into_any_element()
+    }
+}
+
+impl Render for PointPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::resolve(None, window, cx);
+        let controller = self.controller.read(cx);
+        let enabled = controller.prefs().enabled;
+        match self.placement {
+            Placement::StatusBar => {
+                if !controller.marking() {
+                    return div().into_any_element();
+                }
+                let clear = self.controller.clone();
+                StatusBarAction::new("point-chip", NAME)
+                    .icon(icon(IconName::Crosshair, 14., hsla(t.muted_foreground)))
+                    .text(CHIP_LABEL)
+                    .tooltip("Take the mark away", None)
+                    .on_click(move |_, _, cx| clear.read(cx).clear())
+                    .into_any_element()
+            }
+            Placement::Studio => {
+                let not_found = controller.not_found_now(Instant::now()).map(str::to_string);
+                let toggle = self.controller.clone();
+                let item = ToggleItem::new("on", TOGGLE_LABEL)
+                    .child(icon(IconName::Crosshair, 16., hsla(t.foreground)))
+                    .tooltip(tooltip_words(controller.prefs()));
+                let group = ToggleGroup::new("point-toggle")
+                    .accessibility_label(NAME)
+                    .value(if enabled { vec!["on"] } else { Vec::new() })
+                    .item(item)
+                    .on_change(move |values, _, cx| {
+                        let want = !values.is_empty();
+                        toggle.update(cx, |controller, cx| controller.set_enabled(want, cx));
+                    });
+                let caret = Button::new("point-settings-button")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::IconXs)
+                    .icon(IconName::CaretDown)
+                    .accessibility_label(SETTINGS_LABEL)
+                    .tooltip(SETTINGS_LABEL);
+                div()
+                    .id("point-control")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(group)
+                    .child(self.popover(caret, cx))
+                    .children(not_found.map(|words| {
+                        // A long phrase never crowds the foot row (Neon
+                        // review, #3279).
+                        div()
+                            .id("point-not-found")
+                            .max_w(px(240.))
+                            .min_w(px(0.))
+                            .truncate()
+                            .type_scale(text::META)
+                            .text_color(hsla(t.muted_foreground))
+                            .child(words)
+                    }))
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+struct PointGlobal {
+    controller: Entity<PointController>,
+    studio: Entity<PointPanel>,
+    status_bar: Entity<PointPanel>,
+}
+
+impl Global for PointGlobal {}
+
+/// What ⌘K reads (its rows are built without a GPUI context): bit 0 Point
+/// on, bit 1 a mark could show now (the Point here row).
+static PALETTE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteState {
+    pub on: bool,
+    pub can_mark: bool,
+}
+
+fn mirror_for_palette(controller: &PointController) {
+    let value = u8::from(controller.prefs.enabled) | (u8::from(controller.available()) << 1);
+    PALETTE_STATE.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn palette_state() -> PaletteState {
+    let value = PALETTE_STATE.load(std::sync::atomic::Ordering::Relaxed);
+    PaletteState {
+        on: value & 1 != 0,
+        can_mark: value & 2 != 0,
+    }
+}
+
+/// Events after which the control asks the backend again. A (re)connect
+/// hands the backend the Studio's prefs, since a restarted backend starts
+/// with Point off. A sign-in, a sign-out or a plan change hands them over
+/// too (Neon review, #3279): whether saying it works follows the account,
+/// and the backend keeps no consent while signed out.
+fn wants_fresh_status(event: &BackendEvent) -> Option<Fresh> {
+    match event {
+        BackendEvent::Ready(_) => Some(Fresh::Sync),
+        BackendEvent::EventsLagged(_) | BackendEvent::ClientLagged { .. } => Some(Fresh::Ask),
+        BackendEvent::Untyped { event, .. } if event == SCREEN_PRIVACY_CHANGED => Some(Fresh::Ask),
+        BackendEvent::Untyped { event, .. }
+            if videorc_app_core::accounts::EVENTS.contains(&event.as_str()) =>
+        {
+            Some(Fresh::Sync)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fresh {
+    /// Hand over the prefs (the answer is the status).
+    Sync,
+    /// Only ask.
+    Ask,
+}
+
+async fn fresh(studio: &AppStudio, how: Fresh) -> Option<PointStatus> {
+    match how {
+        Fresh::Sync => studio.sync_point().await.ok(),
+        Fresh::Ask => studio.point_status().await.ok(),
+    }
+}
+
+/// Sets Point's control up for the app's life and follows the backend.
+pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mut App) {
+    PALETTE_STATE.store(0, std::sync::atomic::Ordering::Relaxed);
+    let prefs = studio.point_prefs();
+    let controller = cx.new(|_| PointController {
+        studio: studio.clone(),
+        runtime: runtime.clone(),
+        status: None,
+        prefs,
+        not_found: None,
+        settings_requested: false,
+    });
+    let studio_panel = cx.new(|cx| PointPanel::new(controller.clone(), Placement::Studio, cx));
+    let status_bar = cx.new(|cx| PointPanel::new(controller.clone(), Placement::StatusBar, cx));
+    cx.set_global(PointGlobal {
+        controller: controller.clone(),
+        studio: studio_panel,
+        status_bar,
+    });
+
+    let (send, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let events_studio = studio.clone();
+    let event_send = send.clone();
+    runtime.spawn(async move {
+        let mut events = events_studio.backend().subscribe();
+        if let Some(status) = fresh(&events_studio, Fresh::Sync).await {
+            let _ = event_send.send(Change::Status(Some(status)));
+        }
+        loop {
+            match events.recv().await {
+                Ok(BackendEvent::Untyped { event, payload }) if event == CHANGED_EVENT => {
+                    if let Some(status) = parse_status(&payload) {
+                        let _ = event_send.send(Change::Status(Some(status)));
+                    }
+                }
+                Ok(BackendEvent::Untyped { event, payload }) if event == NOT_FOUND_EVENT => {
+                    if let Some(words) = parse_not_found(&payload) {
+                        let _ = event_send.send(Change::NotFound(words));
+                    }
+                }
+                Ok(BackendEvent::ConnectionClosed { .. }) => {
+                    let _ = event_send.send(Change::Status(None));
+                }
+                Ok(event) => {
+                    if let Some(how) = wants_fresh_status(&event)
+                        && let Some(status) = fresh(&events_studio, how).await
+                    {
+                        let _ = event_send.send(Change::Status(Some(status)));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(status) = fresh(&events_studio, Fresh::Ask).await {
+                        let _ = event_send.send(Change::Status(Some(status)));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    // The scene on stream decides whether a mark can show, and the cloud AI
+    // consent whether saying it can work: hand them over again when they
+    // change (cheap, one small answer).
+    let watch_studio = studio.clone();
+    runtime.spawn(async move {
+        let mut snapshots = watch_studio.watch();
+        let mut last_prefs = None;
+        let mut last_scene = None;
+        let mut last_consent = None;
+        let mut was_hydrated = false;
+        loop {
+            let (prefs, scene, hydrated) = {
+                let snapshot = snapshots.borrow_and_update();
+                (
+                    PointPrefs::from_studio(&snapshot.settings.studio),
+                    snapshot.scenes.on_stream_id.clone(),
+                    snapshot.settings.hydrated,
+                )
+            };
+            let consent =
+                watch_studio.read_ui_settings(videorc_app_core::studio::families::ai_consent);
+            if last_prefs != Some(prefs) {
+                last_prefs = Some(prefs);
+                if send.send(Change::Prefs(prefs)).is_err() {
+                    break;
+                }
+            }
+            // Neon review (#3279): the saved settings just came in, so the
+            // backend gets them now, not the defaults an earlier sync saw.
+            let just_hydrated = hydrated && !was_hydrated;
+            was_hydrated = hydrated;
+            let how = if just_hydrated || last_consent.is_some_and(|last| last != consent) {
+                Some(Fresh::Sync)
+            } else if last_scene.as_ref() != Some(&scene) {
+                Some(Fresh::Ask)
+            } else {
+                None
+            };
+            last_consent = Some(consent);
+            last_scene = Some(scene);
+            if let Some(how) = how
+                && let Some(status) = fresh(&watch_studio, how).await
+                && send.send(Change::Status(Some(status))).is_err()
+            {
+                break;
+            }
+            if snapshots.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+    let controller = controller.downgrade();
+    cx.spawn(async move |cx| {
+        while let Some(change) = changes.recv().await {
+            if controller
+                .update(cx, |this, cx| this.changed(change, cx))
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// The control under the Preview.
+pub fn studio_control(cx: &App) -> Option<Entity<PointPanel>> {
+    cx.try_global::<PointGlobal>().map(|g| g.studio.clone())
+}
+
+/// The status bar chip (it draws nothing while no mark is up).
+pub fn status_chip(cx: &App) -> Option<Entity<PointPanel>> {
+    cx.try_global::<PointGlobal>().map(|g| g.status_bar.clone())
+}
+
+/// ⌘K's "Turn Point on" / "Turn Point off".
+pub fn set_enabled(enabled: bool, cx: &mut App) {
+    if let Some(global) = cx.try_global::<PointGlobal>() {
+        let controller = global.controller.clone();
+        controller.update(cx, |controller, cx| controller.set_enabled(enabled, cx));
+    }
+}
+
+/// ⌘K's "Point here".
+pub fn point_here(cx: &mut App) {
+    if let Some(global) = cx.try_global::<PointGlobal>() {
+        global.controller.read(cx).point_here();
+    }
+}
+
+/// ⌘K's "Point settings": the Studio's control opens its popover.
+pub fn request_settings(cx: &mut App) {
+    if let Some(global) = cx.try_global::<PointGlobal>() {
+        let controller = global.controller.clone();
+        controller.update(cx, |controller, cx| {
+            controller.settings_requested = true;
+            cx.notify();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reconnect_hands_the_prefs_over_and_a_lag_or_hide_screen_asks() {
+        assert_eq!(
+            wants_fresh_status(&BackendEvent::ClientLagged { skipped: 3 }),
+            Some(Fresh::Ask)
+        );
+        assert_eq!(
+            wants_fresh_status(&BackendEvent::Untyped {
+                event: SCREEN_PRIVACY_CHANGED.into(),
+                payload: serde_json::json!({}),
+            }),
+            Some(Fresh::Ask)
+        );
+        // Neon review (#3279): a sign-in, sign-out or plan change hands the
+        // prefs over again, so the popover never stays on "Sign in" or
+        // "Premium" after one.
+        for event in ["account.changed", "entitlements.updated"] {
+            assert_eq!(
+                wants_fresh_status(&BackendEvent::Untyped {
+                    event: event.into(),
+                    payload: serde_json::json!({}),
+                }),
+                Some(Fresh::Sync),
+                "{event}"
+            );
+        }
+        assert_eq!(
+            wants_fresh_status(&BackendEvent::Untyped {
+                event: "session.log".into(),
+                payload: serde_json::json!({}),
+            }),
+            None
+        );
+        assert_eq!(
+            wants_fresh_status(&BackendEvent::ConnectionClosed {
+                reason: "gone".into(),
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn look_values_are_the_wire_names_and_only_ready_looks_are_taken() {
+        for look in LOOKS {
+            assert_eq!(
+                serde_json::to_value(look).unwrap(),
+                serde_json::json!(look_value(look))
+            );
+        }
+        assert_eq!(parse_look("circle"), Some(PointLook::Circle));
+        // S3 brings these.
+        assert_eq!(parse_look("highlight"), None);
+        assert_eq!(parse_look("sparkle"), None);
+    }
+
+    #[test]
+    fn hold_values_round_trip() {
+        for hold in HOLDS_MS {
+            assert_eq!(parse_hold(&hold.to_string()), Some(hold));
+        }
+        assert_eq!(parse_hold("4000"), None);
+        assert_eq!(parse_hold("soon"), None);
+    }
+
+    #[test]
+    fn the_palette_mirror_reads_back() {
+        PALETTE_STATE.store(3, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            palette_state(),
+            PaletteState {
+                on: true,
+                can_mark: true
+            }
+        );
+        PALETTE_STATE.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            palette_state(),
+            PaletteState {
+                on: false,
+                can_mark: false
+            }
+        );
+    }
+}

@@ -108,6 +108,12 @@ pub enum Command {
     FocusZoom(bool),
     /// Plan 269 S2: the Studio, with Focus zoom's popover open.
     FocusZoomSettings,
+    /// Plan 274 S2: Point, to this state.
+    Point(bool),
+    /// Plan 274 S2: a Point mark at the pointer now.
+    PointHere,
+    /// Plan 274 S2: the Studio, with Point's popover open.
+    PointSettings,
     /// Plan 258 S5 (P089, P090): the camera's Background, as the Studio's
     /// Camera row picks it (`background.choose`).
     CameraBackground(ChoiceId),
@@ -297,6 +303,49 @@ fn focus_zoom_rows(state: crate::focus_zoom::PaletteState) -> Vec<Row> {
     ]
 }
 
+/// Plan 274 S2: "Turn Point on" or "Turn Point off", "Point here" (off
+/// while a mark can't show) and "Point settings".
+fn point_rows(state: crate::point::PaletteState) -> Vec<Row> {
+    use videorc_app_core::studio::point::{KEY_LABEL, PALETTE_OFF, PALETTE_ON, SETTINGS_LABEL};
+    const KEYWORDS: [&str; 6] = [
+        "point",
+        "circle",
+        "pointer",
+        "look at this",
+        "mark",
+        "highlight",
+    ];
+    vec![
+        Row::new(
+            "point",
+            "Session",
+            if state.on { PALETTE_OFF } else { PALETTE_ON },
+            Command::Point(!state.on),
+            true,
+        )
+        .keywords(&KEYWORDS)
+        .context("Studio"),
+        Row::new(
+            "point-here",
+            "Session",
+            KEY_LABEL,
+            Command::PointHere,
+            state.can_mark,
+        )
+        .keywords(&KEYWORDS)
+        .context("Studio"),
+        Row::new(
+            "point-settings",
+            "Session",
+            SETTINGS_LABEL,
+            Command::PointSettings,
+            true,
+        )
+        .keywords(&KEYWORDS)
+        .context("Studio"),
+    ]
+}
+
 const RING_LIGHT_TURN_ON: &str = "Turn on ring light";
 const RING_LIGHT_TURN_OFF: &str = "Turn off ring light";
 
@@ -452,6 +501,7 @@ fn command_icon(command: &Command) -> Option<IconName> {
         Command::VideorcCamera(_) | Command::CameraBackground(_) => IconName::VideoCamera,
         Command::RingLight(_) | Command::RingLightSettings => IconName::Lightbulb,
         Command::FocusZoom(_) | Command::FocusZoomSettings => IconName::MagnifyingGlassPlus,
+        Command::Point(_) | Command::PointHere | Command::PointSettings => IconName::Crosshair,
         Command::StopAgents => IconName::Stop,
         // `HiddenFromStreamIcon` (Phosphor's EyeClosed).
         Command::StreamManagerHidden(_) => IconName::EyeClosed,
@@ -889,6 +939,8 @@ impl CommandPalette {
         // Plan 269 S2: Focus zoom in or out (off while nothing can be
         // zoomed), and its settings.
         rows.extend(focus_zoom_rows(crate::focus_zoom::palette_state()));
+        // Plan 274 S2: Point on or off, Point here and its settings.
+        rows.extend(point_rows(crate::point::palette_state()));
         // Plan 214 E2 (`command-palette.tsx:356-380`): a mirror of Output →
         // Videorc Camera, never where the camera is hidden, off while it
         // can't run.
@@ -1489,6 +1541,12 @@ impl CommandPalette {
             Command::FocusZoomSettings => {
                 cx.emit(Command::Page(PageId::Studio));
                 crate::focus_zoom::request_settings(cx);
+            }
+            Command::Point(on) => crate::point::set_enabled(on, cx),
+            Command::PointHere => crate::point::point_here(cx),
+            Command::PointSettings => {
+                cx.emit(Command::Page(PageId::Studio));
+                crate::point::request_settings(cx);
             }
             Command::RingLightSettings => {
                 cx.emit(Command::Page(PageId::Studio));

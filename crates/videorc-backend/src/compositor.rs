@@ -3411,8 +3411,14 @@ pub async fn point_status(state: &AppState) -> crate::protocol::PointStatus {
 /// (`captions::sync_listen_for_point`) and tell every client.
 pub async fn set_point(
     state: &AppState,
-    params: crate::protocol::PointSetParams,
+    mut params: crate::protocol::PointSetParams,
 ) -> crate::protocol::PointStatus {
+    // Neon review (#3279): consent is a signed-in account's. A client that
+    // re-syncs while signed out never undoes the sign-out purge.
+    params.consent = crate::say_point::consent_to_store(
+        params.consent,
+        crate::account::stored_session_token().is_some(),
+    );
     state.compositor.lock().await.point.set(&params);
     // One `point.changed` for the whole change (Neon review, #3278).
     crate::captions::sync_listen_for_point_quiet(state).await;
