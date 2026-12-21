@@ -83,3 +83,14 @@ Microsoft, https://github.com/microsoft/onnxruntime.
 - Licence: MIT, in `resources/onnxruntime/LICENSE`; the libraries it includes
   are listed with their licences in `resources/onnxruntime/ThirdPartyNotices.txt`,
   and the archive and its SHA-256 are in `resources/onnxruntime/SOURCE.txt`.
+
+## PP-OCRv5 text recognition models
+
+Point on Linux (plan 274) finds words on the screen with two PP-OCRv5 mobile
+models by PaddlePaddle, https://github.com/PaddlePaddle/PaddleOCR, in the ONNX
+form RapidOCR publishes, https://github.com/RapidAI/RapidOCR (v3.10.0).
+
+- Files: not in the app. The model store downloads them on first use into
+  `models/point-ocr/` in the app data folder; their names, sizes, SHA-256 and
+  sources are in `crates/videorc-backend/models/manifest.json`.
+- Licence: Apache License 2.0; `LICENSE.txt` is downloaded with them.

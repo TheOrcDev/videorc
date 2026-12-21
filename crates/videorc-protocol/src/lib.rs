@@ -6660,6 +6660,62 @@ pub struct SrtInputSetParams {
     pub connection: Option<SrtInputConnection>,
 }
 
+/// Why an on-device model is not here (plan 278 F3b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelFailure {
+    /// The storage could not be reached, or the connection kept dropping.
+    Offline,
+    /// The storage answered, but not with the file.
+    Server,
+    /// What arrived is not the file the app expects. It was deleted.
+    Checksum,
+    /// Not enough free space; nothing was downloaded.
+    DiskFull,
+    /// The file could not be written.
+    Disk,
+}
+
+/// Where one on-device model is (plan 278 F3b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum ModelStatus {
+    Missing,
+    /// `pct` is 0 to 99.
+    Downloading {
+        pct: u8,
+    },
+    Ready,
+    Failed {
+        reason: ModelFailure,
+    },
+}
+
+/// One on-device model. Never a path or a URL (plan 278 F3b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRow {
+    pub id: String,
+    pub name: String,
+    /// The feature that uses it, by its name in the app.
+    pub used_by: String,
+    pub bytes: u64,
+    pub status: ModelStatus,
+}
+
+/// `models.status`, `models.ensure`, `models.remove` and `models.changed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsState {
+    pub models: Vec<ModelRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelIdParams {
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenameScreenParams {
