@@ -1069,6 +1069,8 @@ impl StudioPage {
             .children(crate::ring_light::studio_control(cx))
             // Plan 269 S2: Focus zoom beside it.
             .children(crate::focus_zoom::studio_control(cx))
+            // Plan 274 S2: Point beside them.
+            .children(crate::point::studio_control(cx))
             .child(div().flex_1().min_w_0().children(end))
             .into_any_element()
     }

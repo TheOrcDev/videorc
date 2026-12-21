@@ -54,6 +54,7 @@ macro_rules! secondary {
 mod app;
 mod focus_zoom;
 mod platform;
+mod point;
 
 /// The version this build is released as: apps/desktop/package.json's, the
 /// one a release bumps (build.rs). The backend's `Videorc-Desktop/<version>`,
@@ -852,6 +853,8 @@ fn main() -> Result<()> {
         ring_light::follow_shortcut_and_session(&ring_light, ring_light_capture.clone(), cx);
         // Focus zoom (plan 269): the backend holds it; the control follows.
         focus_zoom::install(studio.clone(), &core_handle, cx);
+        // Point (plan 274): the backend holds it; the control follows.
+        point::install(studio.clone(), &core_handle, cx);
 
         // Only Studio-owned actions register; Settings keeps the bindings current.
         let global_keys = hotkeys::Hotkeys::install(
@@ -1760,6 +1763,8 @@ fn backend_events() -> Vec<&'static str> {
         .chain(["screen.privacy.changed"])
         // Plan 269: Focus zoom's state, including the backend's own changes.
         .chain(focus_zoom::EVENTS)
+        // Plan 274 S2: Point's state and its private "Didn't find" line.
+        .chain(point::EVENTS)
         // The Videorc account and its plan (S1.6f).
         .chain(videorc_app_core::accounts::EVENTS)
         // The notification bell's own reads (a failed YouTube thumbnail,
