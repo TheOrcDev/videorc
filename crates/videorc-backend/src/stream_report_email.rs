@@ -19,7 +19,14 @@
 //!   still the signed-in one, asks the web whether the account wants these
 //!   emails or history (`GET /api/account/stream-report-email`), and only then sends the
 //!   numbers. A report older than 3 days is dropped; a sign-out or another
-//!   account drops it too, so one account's report never reaches another.
+//!   account drops it too, so one account's report never reaches another. A
+//!   problem that can pass (offline, an account or token that can't be read,
+//!   a session the web refused) only waits.
+//! - A clean quit sends what is still waiting, due or not ([`send_before_quit`]):
+//!   closing the app within the minute held the report until the next launch
+//!   (21 Dec 2026). It takes at most [`QUIT_SEND_BUDGET`]; what it can't send
+//!   stays queued for the next launch, under the same report id, which the web
+//!   sends once.
 //! - YouTube's numbers go like every other platform's (owner, plan 237 D3):
 //!   the privacy policy says so, and the next YouTube compliance report must
 //!   tell Google that stream statistics now pass through videorc.com.
@@ -43,7 +50,10 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, broadcast};
 
-use crate::protocol::{AccountStatus, RecordingState, RecordingStatus, ServerEvent};
+use crate::protocol::{
+    AccountChangeReason, AccountChangedEvent, AccountStatus, RecordingState, RecordingStatus,
+    ServerEvent,
+};
 use crate::state::AppState;
 use crate::storage::Database;
 use crate::stream_report::{MIN_STREAM_SECONDS, StreamReport};
@@ -58,8 +68,9 @@ pub const PREFERENCE_PATH: &str = "/api/account/stream-report-email";
 pub const SETTLE: Duration = Duration::from_secs(60);
 /// D6: a report not sent within 3 days of the stream is dropped.
 const MAX_AGE: TimeDelta = TimeDelta::days(3);
-/// Retries before a report is given up.
-const MAX_ATTEMPTS: u32 = 10;
+/// The most a quit waits for the reports still queued. It runs beside the
+/// teardown, whose own deadline is longer, so it never adds to the worst case.
+pub(crate) const QUIT_SEND_BUDGET: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// An RPC's whole budget: the account read, the wait for the send lock and
 /// every web call. The backend restarts a mutation that runs past
@@ -84,7 +95,6 @@ const STATUS_SENT: &str = "sent";
 const STATUS_DISABLED: &str = "disabled";
 const STATUS_DROPPED: &str = "dropped";
 const STATUS_EXPIRED: &str = "expired";
-const STATUS_FAILED: &str = "failed";
 
 // ---------------------------------------------------------------------------
 // Wire types (renderer)
@@ -995,6 +1005,9 @@ pub struct StreamReportRuntime {
     wake: Notify,
     /// One send at a time, automatic or "Send the last one".
     send_lock: Mutex<()>,
+    /// The signed-in account a test sends as, in place of the secrets store.
+    #[cfg(test)]
+    test_web: std::sync::Mutex<Option<WebAccess>>,
 }
 
 /// The signed-in account's address, or `None`.
@@ -1016,6 +1029,10 @@ pub(crate) struct WebAccess {
 }
 
 pub(crate) async fn web_access(state: &AppState) -> Option<WebAccess> {
+    #[cfg(test)]
+    if let Some(web) = state.stream_report.test_web.lock().unwrap().clone() {
+        return Some(web);
+    }
     // The address and the token are one identity: read both under the account
     // transition lock, as an account refresh does (account.rs), so a sign-in
     // between the two reads can't pair one account's address with another's
@@ -1072,9 +1089,19 @@ async fn preference_answer(
         Ok(response) => {
             let status = response.status().as_u16();
             let body = response.text().await.ok();
-            classify_preference(status, body.as_deref())
+            let answer = classify_preference(status, body.as_deref());
+            if answer == PreferenceAnswer::Retry {
+                tracing::info!("Stream report: the account's choice was answered {status}.");
+            }
+            answer
         }
-        Err(_) => PreferenceAnswer::Retry,
+        Err(error) => {
+            tracing::info!(
+                "Stream report: videorc.com did not answer: {}",
+                error.without_url()
+            );
+            PreferenceAnswer::Retry
+        }
     }
 }
 
@@ -1097,9 +1124,19 @@ pub(crate) async fn post_report(
                 .as_deref()
                 .and_then(|body| serde_json::from_str::<WireSendAnswer>(body).ok())
                 .and_then(|answer| answer.status);
-            classify_post(status, body_status.as_deref())
+            let answer = classify_post(status, body_status.as_deref());
+            if answer == PostAnswer::Retry {
+                tracing::info!("Stream report: the report was answered {status}.");
+            }
+            answer
         }
-        Err(_) => PostAnswer::Retry,
+        Err(error) => {
+            tracing::info!(
+                "Stream report: videorc.com did not answer: {}",
+                error.without_url()
+            );
+            PostAnswer::Retry
+        }
     }
 }
 
@@ -1110,9 +1147,11 @@ pub(crate) enum Delivery {
     Disabled,
     Dropped,
     Expired,
-    /// Try again at this time.
+    /// The web failed: try again at this time, later after each attempt.
     Retry(DateTime<Utc>),
-    Failed,
+    /// No account to send as right now, though nobody signed out (that drops
+    /// the row): look again at this time.
+    Wait(DateTime<Utc>),
 }
 
 /// A report given up for `reason`, said in the log: a dropped report is
@@ -1137,21 +1176,29 @@ pub(crate) async fn deliver(
     if now - report.ended_at > MAX_AGE {
         return Delivery::Expired;
     }
-    let Some(web) = web.filter(|web| same_account(&web.email, &report.account_email)) else {
-        return dropped(report, "signed out, or another account is signed in");
+    let wait = |reason: &str| {
+        tracing::info!(
+            "Stream report for session {}: waiting ({reason}).",
+            report.session_id
+        );
+        Delivery::Wait(now + TimeDelta::from_std(RETRY_MAX).unwrap_or(TimeDelta::minutes(30)))
     };
+    // A sign-out already dropped the row (`account.changed`). Without one, the
+    // account or its token could not be read, which can pass.
+    let Some(web) = web else {
+        return wait("the signed-in account could not be read");
+    };
+    if !same_account(&web.email, &report.account_email) {
+        return dropped(report, "another account is signed in");
+    }
     if state.stream_report.web_missing.load(Ordering::Acquire) {
         return dropped(report, "videorc.com has no stream report route");
     }
-    let retry_or_fail = || {
-        let attempts = report.attempts.saturating_add(1);
-        if attempts >= MAX_ATTEMPTS {
-            Delivery::Failed
-        } else {
-            Delivery::Retry(
-                now + TimeDelta::from_std(retry_delay(attempts)).unwrap_or(TimeDelta::minutes(30)),
-            )
-        }
+    // Only `MAX_AGE` ends the retries: a count ran out in under three hours
+    // offline.
+    let retry = || {
+        let delay = retry_delay(report.attempts.saturating_add(1));
+        Delivery::Retry(now + TimeDelta::from_std(delay).unwrap_or(TimeDelta::minutes(30)))
     };
     // The account's choice comes first: an "off" account sends no numbers.
     match fetch_preference(client, web).await {
@@ -1162,7 +1209,7 @@ pub(crate) async fn deliver(
         } => return Delivery::Disabled,
         PreferenceAnswer::Known { .. } => {}
         PreferenceAnswer::Unauthorized => {
-            return dropped(report, "videorc.com refused the session (401)");
+            return wait("videorc.com refused the session (401)");
         }
         PreferenceAnswer::Missing => {
             state
@@ -1171,7 +1218,7 @@ pub(crate) async fn deliver(
                 .store(true, Ordering::Release);
             return dropped(report, "videorc.com has no stream report route");
         }
-        PreferenceAnswer::Retry => return retry_or_fail(),
+        PreferenceAnswer::Retry => return retry(),
     }
     let built = match &report.interval {
         Some(window) => {
@@ -1202,11 +1249,18 @@ pub(crate) async fn deliver(
         Ok(None) => return dropped(report, "the session is gone or never went live"),
         Err(error) => {
             tracing::warn!("Stream report: could not read the session: {error:#}");
-            return retry_or_fail();
+            return retry();
         }
     };
     match post_report(client, web, &built).await {
-        PostAnswer::Sent | PostAnswer::AlreadySent => Delivery::Sent,
+        PostAnswer::Sent => Delivery::Sent,
+        PostAnswer::AlreadySent => {
+            tracing::info!(
+                "Stream report for session {}: videorc.com had already sent it.",
+                report.session_id
+            );
+            Delivery::Sent
+        }
         PostAnswer::Disabled => Delivery::Disabled,
         PostAnswer::Missing => {
             state
@@ -1216,12 +1270,12 @@ pub(crate) async fn deliver(
             dropped(report, "videorc.com has no stream report route")
         }
         PostAnswer::RateLimited => dropped(report, "ten reports in a day already"),
-        PostAnswer::Unauthorized => dropped(report, "videorc.com refused the session (401)"),
+        PostAnswer::Unauthorized => wait("videorc.com refused the session (401)"),
         PostAnswer::Refused(status) => {
             tracing::warn!("Stream report: videorc.com refused the report ({status}); dropped it.");
             Delivery::Dropped
         }
-        PostAnswer::Retry => retry_or_fail(),
+        PostAnswer::Retry => retry(),
     }
 }
 
@@ -1232,7 +1286,7 @@ fn settle(database: &Database, report: &QueuedReport, delivery: Delivery, now: D
         Delivery::Disabled => set_status(database, report, STATUS_DISABLED, now),
         Delivery::Dropped => set_status(database, report, STATUS_DROPPED, now),
         Delivery::Expired => set_status(database, report, STATUS_EXPIRED, now),
-        Delivery::Failed => set_status(database, report, STATUS_FAILED, now),
+        Delivery::Wait(due_at) => reschedule(database, report, report.attempts, due_at, now),
         Delivery::Retry(due_at) => reschedule(
             database,
             report,
@@ -1274,11 +1328,56 @@ async fn send_due(state: &AppState, client: &reqwest::Client) -> Option<DateTime
         let web = web_access(state).await;
         let delivery = deliver(state, client, web.as_ref(), &report, now).await;
         settle(&state.database, &report, delivery, Utc::now());
-        if let Delivery::Retry(due_at) = delivery {
+        if let Delivery::Retry(due_at) | Delivery::Wait(due_at) = delivery {
             next_due = Some(next_due.map_or(due_at, |due| due.min(due_at)));
         }
     }
     next_due
+}
+
+/// A clean quit, once the last session is finalized: sends every report still
+/// waiting, due or not. The minute's wait only lets the last chat and viewer
+/// rows settle, so an early report may miss the final few, which is better
+/// than no report until the app is opened again. No request is made when
+/// nothing waits.
+pub(crate) async fn send_before_quit(state: &AppState) {
+    if state.stream_report.env_disabled.load(Ordering::Acquire) {
+        return;
+    }
+    send_waiting(state, QUIT_SEND_BUDGET).await;
+}
+
+async fn send_waiting(state: &AppState, budget: Duration) {
+    // The end of a stream the quit itself stopped may not have been observed.
+    if let Err(error) = recover_missed_ends(&state.database, Utc::now()) {
+        tracing::warn!("Stream report: could not check armed reports: {error:#}");
+    }
+    let waiting = queued_reports(&state.database).map_or(0, |reports| reports.len());
+    if waiting == 0 {
+        return;
+    }
+    tracing::info!("Stream report: {waiting} waiting at quit; sending now.");
+    let send = async {
+        let client = http_client()?;
+        let _guard = state.stream_report.send_lock.lock().await;
+        // Read again under the lock: the sender may just have sent one.
+        for report in queued_reports(&state.database).ok()? {
+            let now = Utc::now();
+            let web = web_access(state).await;
+            let delivery = deliver(state, &client, web.as_ref(), &report, now).await;
+            // A failure here leaves the row as it was, for the next launch.
+            if !matches!(delivery, Delivery::Retry(_) | Delivery::Wait(_)) {
+                settle(&state.database, &report, delivery, Utc::now());
+            }
+        }
+        Some(())
+    };
+    let in_time = tokio::time::timeout(budget, send).await.is_ok();
+    let left = queued_reports(&state.database).map_or(0, |reports| reports.len());
+    if left > 0 {
+        let why = if in_time { "not sent" } else { "out of time" };
+        tracing::info!("Stream report: {left} kept for the next launch ({why}).");
+    }
 }
 
 /// Boot: read the run's switch, then start the observer and the sender.
@@ -1318,6 +1417,14 @@ async fn run_observer(state: AppState, mut events: broadcast::Receiver<ServerEve
             continue;
         }
         if event.event == "account.changed" {
+            // The server ended the session, not the streamer: the reports
+            // wait for the same account to sign in again. Anyone else signing
+            // in drops them, below.
+            if AccountChangedEvent::deserialize(&event.payload)
+                .is_ok_and(|change| change.reason == AccountChangeReason::SessionExpired)
+            {
+                continue;
+            }
             let email = signed_in_email(&state).await;
             match drop_other_accounts(&state.database, email.as_deref(), Utc::now()) {
                 Ok(0) => {}
@@ -1362,7 +1469,14 @@ async fn run_observer(state: AppState, mut events: broadcast::Receiver<ServerEve
             continue;
         };
         match enqueue(&state.database, &ended, &email, Utc::now()) {
-            Ok(true) => state.stream_report.wake.notify_one(),
+            Ok(true) => {
+                tracing::info!(
+                    "Stream report for session {}: queued, due in {}s.",
+                    ended.session_id,
+                    SETTLE.as_secs()
+                );
+                state.stream_report.wake.notify_one();
+            }
             Ok(false) => {}
             Err(error) => tracing::warn!("Stream report: could not queue the report: {error:#}"),
         }
@@ -1406,7 +1520,14 @@ async fn observe_cloud_interval(
             continue;
         };
         match enqueue_interval(&state.database, session, *ended_at, &email, now) {
-            Ok(true) => state.stream_report.wake.notify_one(),
+            Ok(true) => {
+                tracing::info!(
+                    "Stream report for session {}: queued, due in {}s.",
+                    session.show_id,
+                    SETTLE.as_secs()
+                );
+                state.stream_report.wake.notify_one();
+            }
             Ok(false) => {}
             Err(error) => tracing::warn!("Stream report: could not queue the report: {error:#}"),
         }
@@ -2172,15 +2293,21 @@ mod tests {
             deliver(&state, &client, Some(&ada), &report, at(3_700)).await,
             Delivery::Dropped
         );
-        // Retries run out.
+        // A long outage never runs the retries out; only the age does.
         let tired = QueuedReport {
-            attempts: MAX_ATTEMPTS - 1,
+            attempts: 50,
             ..report.clone()
         };
         *web.report.lock().unwrap() = (502, json!({}));
         assert_eq!(
             deliver(&state, &client, Some(&ada), &tired, at(3_700)).await,
-            Delivery::Failed
+            Delivery::Retry(at(3_700 + 30 * 60))
+        );
+        // A session the web refuses waits for the next sign-in.
+        *web.report.lock().unwrap() = (401, json!({}));
+        assert_eq!(
+            deliver(&state, &client, Some(&ada), &report, at(3_700)).await,
+            Delivery::Wait(at(3_700 + 30 * 60))
         );
         // An older videorc.com: dropped, and nothing more is asked this run.
         *web.preference.lock().unwrap() = (404, json!({}));
@@ -2245,7 +2372,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_account_signed_out_or_a_stale_report_never_sends() {
+    async fn another_account_no_account_or_a_stale_report_never_sends() {
         let state = test_state();
         let report = queued(&state);
         let (base, web) = fake_web((200, json!({ "enabled": true })), (200, json!({}))).await;
@@ -2263,7 +2390,8 @@ mod tests {
         );
         assert_eq!(
             deliver(&state, &client, None, &report, at(3_700)).await,
-            Delivery::Dropped
+            Delivery::Wait(at(3_700 + 30 * 60)),
+            "an unreadable account is not a sign-out"
         );
         assert_eq!(
             deliver(
@@ -2981,5 +3109,187 @@ mod tests {
         );
         assert_eq!(row_status(&database, "garbled"), None);
         assert!(!any_armed(&database));
+    }
+
+    // -----------------------------------------------------------------------
+    // Closing the app inside the minute (21 Dec 2026)
+    // -----------------------------------------------------------------------
+
+    /// Tonight's shape: a cloud interval that ended seconds ago, queued and
+    /// not due yet.
+    fn just_ended_interval(state: &AppState) -> String {
+        let session = crate::cloud_output_session::OutputSession {
+            show_id: "sh_quit".to_string(),
+            interval_id: "iv_quit".to_string(),
+            kind: Some("solo".to_string()),
+            live_since: Utc::now() - TimeDelta::minutes(77),
+            platforms: vec![StreamPlatform::Youtube],
+            local_session_id: None,
+        };
+        let now = Utc::now();
+        assert!(enqueue_interval(&state.database, &session, now, "ada@example.com", now).unwrap());
+        crate::cloud_output_session::report_id(&session)
+    }
+
+    fn posts(web: &FakeWeb) -> Vec<serde_json::Value> {
+        web.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(kind, _)| kind == "POST")
+            .map(|(_, body)| body["reportId"].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn quitting_inside_the_minute_sends_the_report_once() {
+        let state = test_state();
+        let report_id = just_ended_interval(&state);
+        let (base, web) = fake_web(
+            (200, json!({ "enabled": true })),
+            (200, json!({ "status": "sent" })),
+        )
+        .await;
+        *state.stream_report.test_web.lock().unwrap() = Some(access(&base, "ada@example.com"));
+        // The sender alone leaves it: it is not due for a minute.
+        let client = http_client().unwrap();
+        assert!(send_due(&state, &client).await.is_some());
+        assert!(posts(&web).is_empty());
+
+        // The backend's own teardown, as a quit runs it.
+        crate::tear_down_after_finalization(&state, async {}).await;
+        assert_eq!(posts(&web), vec![json!(report_id)]);
+        assert!(queued_reports(&state.database).unwrap().is_empty());
+
+        // Nothing waits any more: a second quit or the next launch sends none.
+        let asked = web.received.lock().unwrap().len();
+        crate::tear_down_after_finalization(&state, async {}).await;
+        send_due(&state, &client).await;
+        assert_eq!(web.received.lock().unwrap().len(), asked);
+    }
+
+    /// A quit that stops the stream itself: the observer may never see the
+    /// end, but the session's row has it.
+    #[tokio::test]
+    async fn quitting_while_live_sends_the_report_of_the_stream_it_ended() {
+        let state = test_state();
+        let now = Utc::now();
+        let started = stamp(now - TimeDelta::minutes(20));
+        start_session_row(&state.database, "live-q", "stream", &started);
+        let live = LiveToArm {
+            session_id: "live-q".to_string(),
+            platforms: vec![StreamPlatform::Kick],
+        };
+        assert!(arm(&state.database, &live, "ada@example.com", now).unwrap());
+        finish_session_row(&state.database, "live-q", &stamp(now), 1_200_000);
+        let (base, web) = fake_web(
+            (200, json!({ "enabled": true })),
+            (200, json!({ "status": "sent" })),
+        )
+        .await;
+        *state.stream_report.test_web.lock().unwrap() = Some(access(&base, "ada@example.com"));
+        send_before_quit(&state).await;
+        assert_eq!(posts(&web).len(), 1);
+        assert_eq!(
+            row_status(&state.database, "live-q").unwrap().0,
+            STATUS_SENT
+        );
+    }
+
+    /// Offline, or a videorc.com that never answers: the quit goes on inside
+    /// its budget and the row is untouched, so the next launch sends it.
+    #[tokio::test]
+    async fn a_quit_that_cannot_send_is_bounded_and_keeps_the_report() {
+        assert!(QUIT_SEND_BUDGET < crate::PROCESS_SHUTDOWN_CLEANUP_GRACE);
+        let state = test_state();
+        let report_id = just_ended_interval(&state);
+        let before = queued_reports(&state.database).unwrap();
+        // Accepts the connection and says nothing.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung = format!("http://{}", silent.local_addr().unwrap());
+        // Nothing listens there: refused at once, as offline.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let offline = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        for base in [hung, offline] {
+            *state.stream_report.test_web.lock().unwrap() = Some(access(&base, "ada@example.com"));
+            let started = std::time::Instant::now();
+            send_waiting(&state, Duration::from_millis(300)).await;
+            assert!(started.elapsed() < Duration::from_secs(3), "{base}");
+            assert_eq!(queued_reports(&state.database).unwrap(), before, "{base}");
+        }
+        assert_eq!(before[0].report_id, report_id);
+        assert_eq!(before[0].attempts, 0);
+    }
+
+    /// The quit ran out of time after the web had the report: the next launch
+    /// asks again with the same id, which the web answers `already-sent`.
+    #[tokio::test]
+    async fn a_send_cut_off_by_the_quit_repeats_its_id_not_the_email() {
+        let state = test_state();
+        let report_id = just_ended_interval(&state);
+        let received = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+        let sink = received.clone();
+        let app = Router::new()
+            .route(
+                PREFERENCE_PATH,
+                get(|| async { Json(json!({ "enabled": true })) }),
+            )
+            .route(
+                REPORT_PATH,
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let sink = sink.clone();
+                    async move {
+                        let first = {
+                            let mut sink = sink.lock().unwrap();
+                            sink.push(body["reportId"].clone());
+                            sink.len() == 1
+                        };
+                        if first {
+                            std::future::pending::<()>().await;
+                        }
+                        Json(json!({ "status": "already-sent" }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        *state.stream_report.test_web.lock().unwrap() = Some(access(&base, "ada@example.com"));
+
+        send_waiting(&state, Duration::from_secs(1)).await;
+        assert_eq!(queued_reports(&state.database).unwrap().len(), 1, "kept");
+        send_waiting(&state, Duration::from_secs(5)).await;
+        assert!(queued_reports(&state.database).unwrap().is_empty());
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![json!(report_id), json!(report_id)]
+        );
+    }
+
+    /// The server ending the session keeps the report for the same account;
+    /// a sign-out, or anyone else signing in, still drops it.
+    #[tokio::test]
+    async fn an_expired_session_keeps_the_report_and_a_sign_out_drops_it() {
+        let changed = |reason: &str| ServerEvent {
+            event: "account.changed".to_string(),
+            payload: json!({ "account": crate::account::signed_out_account(), "reason": reason }),
+        };
+        let state = test_state();
+        let observer = spawn_observer(&state);
+        *state.account_session.lock().await = Some(crate::account::signed_out_account());
+        just_ended_interval(&state);
+        send(&state, changed("session-expired"));
+        let_observer_run().await;
+        assert_eq!(queued_reports(&state.database).unwrap().len(), 1);
+        signed_in_as(&state, "ada@example.com").await;
+        send(&state, changed("signed-in"));
+        let_observer_run().await;
+        assert_eq!(queued_reports(&state.database).unwrap().len(), 1);
+        *state.account_session.lock().await = Some(crate::account::signed_out_account());
+        send(&state, changed("signed-out"));
+        let_observer_run().await;
+        assert!(queued_reports(&state.database).unwrap().is_empty());
+        observer.abort();
     }
 }

@@ -1327,12 +1327,25 @@ async fn shutdown_signal(state: AppState) {
         "info",
         "Backend recording finalization is safe; stopping caption, capture, and artifact processes.",
     );
-    if !run_process_cleanup_with_deadline(
+    tear_down_after_finalization(
+        &state,
         cleanup_process_owners_after_finalization(state.clone()),
-        PROCESS_SHUTDOWN_CLEANUP_GRACE,
     )
-    .await
-    {
+    .await;
+}
+
+/// The last step of a clean exit: the owned processes go, and a stream report
+/// still waiting out its minute is sent beside them (plan 237 D6), inside its
+/// own shorter budget.
+async fn tear_down_after_finalization<Cleanup>(state: &AppState, cleanup: Cleanup)
+where
+    Cleanup: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (cleaned, ()) = tokio::join!(
+        run_process_cleanup_with_deadline(cleanup, PROCESS_SHUTDOWN_CLEANUP_GRACE),
+        stream_report_email::send_before_quit(state),
+    );
+    if !cleaned {
         state.emit_log(
             "warn",
             format!(
