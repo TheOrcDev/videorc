@@ -904,6 +904,8 @@ mod tests {
         };
         let found = crate::say_point_match::find(&query, lines, None)
             .unwrap_or_else(|| panic!("no mismatched types error in {read:#?}"));
-        assert!(found.y < 0.12 && found.x < 0.05, "{found:?} in {read:#?}");
+        // Its row, or on Windows (which drops "error[E0308]:" whole) its
+        // message, which starts at x 0.078.
+        assert!(found.y < 0.12 && found.x < 0.1, "{found:?} in {read:#?}");
     }
 }
