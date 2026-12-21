@@ -2756,12 +2756,15 @@ fn point_pointer_readable(focus_zoom: &crate::focus_zoom::FocusZoomControl) -> b
 /// a performance check or a scene without a screen removes it now. When a
 /// mark comes or goes the app hears it (`point.changed`, the "Pointing"
 /// chip).
+// Render-loop plumbing: the tick's working set, not an API.
+#[allow(clippy::too_many_arguments)]
 fn point_frame_for_tick(
     state: &AppState,
     control: &crate::say_point::PointControl,
     focus_zoom: &crate::focus_zoom::FocusZoomControl,
     benchmark: bool,
     takeover: bool,
+    capturing: bool,
     last_screen_frame_size: Option<(u32, u32)>,
     snapshot: Option<&CompositorSceneSnapshot>,
 ) -> Option<crate::say_point::PointFrame> {
@@ -2778,11 +2781,12 @@ fn point_frame_for_tick(
             world,
             selection: snapshot.and_then(|snapshot| snapshot.selected_sources.as_ref()),
             pointer_override: focus_zoom.pointer_override(),
+            capturing,
             now,
         },
         |selection| crate::focus_zoom_pointer::read_pointer(selection, last_screen_frame_size),
     );
-    if result.marking_changed {
+    if result.marking_changed || result.available_changed {
         state.emit_event(crate::say_point::CHANGED_EVENT, control.status(world, now));
     }
     result.frame
@@ -2821,6 +2825,19 @@ fn point_ring_bitmap(canvas: (u32, u32)) -> Option<Arc<BannerBitmap>> {
     Some(bitmap)
 }
 
+/// Whether a leg draws its scene's background, so its sources sit on the
+/// background's inset stage: the scene has one and its picture is loaded,
+/// the rule the CPU (`render_scene_background`) and Metal paths follow
+/// (Neon review, #3278: the ring sat off the pointer on a leg that drew no
+/// background).
+fn scene_background_renders(
+    scene: &Scene,
+    background_image_source: Option<&CompositorImageSource>,
+) -> bool {
+    scene.background.is_some()
+        && background_image_source.is_some_and(|image| image.bgra.is_some() || image.rgba.is_some())
+}
+
 /// Where a point of the scene's base capture source lands on a `canvas`,
 /// through the source's stage, box, crop (Focus zoom's included) and fit,
 /// exactly as the CPU and Metal paths draw it. `None` when the point is
@@ -2829,12 +2846,17 @@ fn point_canvas_position(
     snapshot: &CompositorSceneSnapshot,
     canvas: (u32, u32),
     screen: Option<(u32, u32)>,
+    background_image_source: Option<&CompositorImageSource>,
     point: crate::focus_zoom::SourcePoint,
 ) -> Option<(f64, f64)> {
     let scene = snapshot.scene.as_ref()?;
     let source = &scene.sources[crate::focus_zoom::base_source_index(scene)?];
     let (width, height) = canvas;
-    let margin = background_stage_margin(scene.background.as_ref());
+    let margin = if scene_background_renders(scene, background_image_source) {
+        background_stage_margin(scene.background.as_ref())
+    } else {
+        0.0
+    };
     let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
     let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
     let rect = scene_source_rect_pixels(&transform, width, height)?;
@@ -2843,18 +2865,25 @@ fn point_canvas_position(
         &snapshot.layout,
         scene_crop_from_transform(&transform),
     );
-    let (source_width, source_height) = match source.kind {
-        SceneSourceKind::TestPattern => (rect.width, rect.height),
-        _ => screen
-            .filter(|(w, h)| *w > 0 && *h > 0)
-            .unwrap_or((rect.width, rect.height)),
+    // The test pattern draws whole into its box on every path, never
+    // cropped (Metal and CPU alike), so Focus zoom's crop doesn't move what
+    // it shows and must not move the ring either (Mac check G9p61 on
+    // #3278). A screen or window is drawn through its crop.
+    let (source_width, source_height, crop) = match source.kind {
+        SceneSourceKind::TestPattern => (rect.width, rect.height, SceneCrop::none()),
+        _ => {
+            let (width, height) = screen
+                .filter(|(w, h)| *w > 0 && *h > 0)
+                .unwrap_or((rect.width, rect.height));
+            (width, height, options.crop)
+        }
     };
     let fit = source_fit(
         source_width,
         source_height,
         rect,
         options.contain,
-        options.crop,
+        crop,
         options.pan,
     )?;
     let x = point.x * f64::from(source_width);
@@ -2887,9 +2916,16 @@ fn point_mark_draw(
     snapshot: Option<&CompositorSceneSnapshot>,
     canvas: (u32, u32),
     screen: Option<(u32, u32)>,
+    background_image_source: Option<&CompositorImageSource>,
 ) -> Option<BannerDraw> {
     let frame = frame?;
-    let (centre_x, centre_y) = point_canvas_position(snapshot?, canvas, screen, frame.point)?;
+    let (centre_x, centre_y) = point_canvas_position(
+        snapshot?,
+        canvas,
+        screen,
+        background_image_source,
+        frame.point,
+    )?;
     let bitmap = point_ring_bitmap(canvas)?;
     let side = f64::from(bitmap.width);
     let (width, height) = (f64::from(canvas.0.max(1)), f64::from(canvas.1.max(1)));
@@ -2906,6 +2942,38 @@ fn point_mark_draw(
         opacity: frame.opacity,
         scales_to_rect: false,
     })
+}
+
+/// What an ISO leg draws: its one source, alone. A source take is the
+/// source alone: no captions, no Buddy, no banners and no Point mark (plan
+/// 157, plan 274 D6), whatever the Combined legs carry.
+fn source_iso_render_inputs<'a>(
+    sequence: u64,
+    (width, height): (u32, u32),
+    snapshot: Option<&'a CompositorSceneSnapshot>,
+    image_source: Option<&'a CompositorImageSource>,
+    camera_frame: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    screen_frame: Option<&'a FrameHandle<PreviewScreenPixelFormat>>,
+) -> CompositorRenderInputs<'a> {
+    CompositorRenderInputs {
+        sequence,
+        width: width.max(1),
+        height: height.max(1),
+        snapshot,
+        active_image_source: image_source,
+        background_image_source: None,
+        camera_frame,
+        screen_frame,
+        caption_overlay: None,
+        highlight_overlay: None,
+        chat_overlay: None,
+        buddy_overlay: None,
+        buddy_leg: None,
+        banners: &[],
+        live_background: None,
+        shared_live_frame: None,
+        shared_live_output: None,
+    }
 }
 
 /// `banners` with the Point ring under them, when there is one.
@@ -3346,7 +3414,8 @@ pub async fn set_point(
     params: crate::protocol::PointSetParams,
 ) -> crate::protocol::PointStatus {
     state.compositor.lock().await.point.set(&params);
-    crate::captions::sync_listen_for_point(state).await;
+    // One `point.changed` for the whole change (Neon review, #3278).
+    crate::captions::sync_listen_for_point_quiet(state).await;
     let status = point_status(state).await;
     state.emit_event(crate::say_point::CHANGED_EVENT, &status);
     status
@@ -11803,6 +11872,7 @@ fn publish_compositor_frame(
         &render_cache.focus_zoom,
         render_cache.benchmark,
         active_image_source.is_some(),
+        render_cache.capture_leased,
         live_sources
             .last_screen_frame
             .as_ref()
@@ -12090,6 +12160,7 @@ fn publish_compositor_frame(
             snapshot.as_ref(),
             (width, height),
             primary_screen_frame.map(|frame| (frame.width, frame.height)),
+            background_image_source.as_ref(),
         ),
     );
     // What the primary leg draws above the scene: its compose reads these,
@@ -12182,6 +12253,7 @@ fn publish_compositor_frame(
                 snapshot.as_ref(),
                 (width, height),
                 primary_screen_frame.map(|frame| (frame.width, frame.height)),
+                background_image_source.as_ref(),
             ),
         );
         ProgramLegDraws {
@@ -12596,27 +12668,14 @@ fn publish_compositor_frame(
                 leg_screen_frame,
                 published_at,
             );
-            let inputs = CompositorRenderInputs {
+            let inputs = source_iso_render_inputs(
                 sequence,
-                width: leg_width.max(1),
-                height: leg_height.max(1),
-                snapshot: leg_snapshot,
-                active_image_source: image_source,
-                background_image_source: None,
-                camera_frame: leg_camera_frame,
-                screen_frame: leg_screen_frame,
-                caption_overlay: None,
-                highlight_overlay: None,
-                chat_overlay: None,
-                // A source take is the source alone: no Buddy and no banners
-                // either (plan 157), whatever the Combined legs carry.
-                buddy_overlay: None,
-                buddy_leg: None,
-                banners: &[],
-                live_background: None,
-                shared_live_frame: None,
-                shared_live_output: None,
-            };
+                (leg_width, leg_height),
+                leg_snapshot,
+                image_source,
+                leg_camera_frame,
+                leg_screen_frame,
+            );
             #[cfg(test)]
             let trace_role = leg_index + 1;
             let iso_leg_started_at = Instant::now();
@@ -12718,6 +12777,7 @@ fn publish_compositor_frame(
                     primary_screen_frame
                 }
                 .map(|frame| (frame.width, frame.height)),
+                background_image_source.as_ref(),
             ),
         );
         // Plan 193 (D1): the stream leg draws the live frame the primary leg
@@ -18053,14 +18113,14 @@ mod tests {
             let (x, y, w, h) = draw.draw_rect(canvas.0, canvas.1);
             (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0)
         };
-        let landscape =
-            point_mark_draw(Some(&frame), Some(&snapshot), (1920, 1080), screen).expect("drawn");
+        let landscape = point_mark_draw(Some(&frame), Some(&snapshot), (1920, 1080), screen, None)
+            .expect("drawn");
         assert_eq!(centre(&landscape, (1920, 1080)), (960.0, 810.0));
         assert_eq!(landscape.opacity, 1.0);
         assert!(landscape.is_exact_on(1920, 1080));
         // The vertical canvas frames the same screen by the layout's fit.
-        let vertical =
-            point_mark_draw(Some(&frame), Some(&snapshot), (1080, 1920), screen).expect("drawn");
+        let vertical = point_mark_draw(Some(&frame), Some(&snapshot), (1080, 1920), screen, None)
+            .expect("drawn");
         let scene = snapshot.scene.as_ref().unwrap();
         let source = &scene.sources[crate::focus_zoom::base_source_index(scene).unwrap()];
         let contain = scene_blit_options(
@@ -18085,8 +18145,8 @@ mod tests {
         assert_eq!(landscape.bitmap.width, vertical.bitmap.width);
         assert_eq!(landscape.slot, point_mark_metal_slot());
         // Nothing to draw without a mark or a scene.
-        assert!(point_mark_draw(None, Some(&snapshot), (1920, 1080), screen).is_none());
-        assert!(point_mark_draw(Some(&frame), None, (1920, 1080), screen).is_none());
+        assert!(point_mark_draw(None, Some(&snapshot), (1920, 1080), screen, None).is_none());
+        assert!(point_mark_draw(Some(&frame), None, (1920, 1080), screen, None).is_none());
     }
 
     /// Plan 274 S1: a point the user's crop (or Focus zoom) cut away is not
@@ -18117,6 +18177,7 @@ mod tests {
             Some(&snapshot),
             (1920, 1080),
             screen,
+            None,
         )
         .expect("drawn");
         let (x, y, w, h) = draw.draw_rect(1920, 1080);
@@ -18130,7 +18191,8 @@ mod tests {
                 Some(&frame(0.1, 0.1)),
                 Some(&snapshot),
                 (1920, 1080),
-                screen
+                screen,
+                None,
             )
             .is_none()
         );
@@ -18141,10 +18203,152 @@ mod tests {
             Some(&unzoomed),
             (1920, 1080),
             screen,
+            None,
         )
         .expect("drawn");
         assert_eq!(edge.draw_rect(1920, 1080).0, 0);
         assert_eq!(edge.draw_rect(1920, 1080).1, 0);
+    }
+
+    /// Neon review (#3278): a scene with a background whose picture did not
+    /// load draws its screen on the full canvas, so the ring must not move
+    /// onto the background's inset stage; once the picture is there, it does.
+    #[test]
+    fn point_mark_uses_the_stage_only_while_the_background_draws() {
+        use crate::focus_zoom::SourcePoint;
+        let mut snapshot = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        let without = point_canvas_position(
+            &snapshot,
+            (1920, 1080),
+            Some((1920, 1080)),
+            None,
+            SourcePoint { x: 0.0, y: 0.0 },
+        )
+        .expect("on canvas");
+        assert_eq!(without, (0.0, 0.0));
+        let scene = snapshot.scene.as_mut().unwrap();
+        scene.background = Some(EffectiveSceneBackground {
+            asset_id: "builtin-bg-01".to_string(),
+            managed_asset_path: "/managed/code-demo.webp".to_string(),
+            fit: BackgroundFit::Fill,
+            scale: 100.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur_px: 0.0,
+            dim_percent: 0.0,
+            saturation_percent: 100.0,
+            vignette_percent: 0.0,
+            visibility_percent: 20.0,
+            live: None,
+        });
+        // No picture loaded: no stage, as the CPU and Metal paths draw it.
+        let unloaded = point_canvas_position(
+            &snapshot,
+            (1920, 1080),
+            Some((1920, 1080)),
+            None,
+            SourcePoint { x: 0.0, y: 0.0 },
+        )
+        .expect("on canvas");
+        assert_eq!(unloaded, (0.0, 0.0));
+        // Loaded: the screen sits on the inset stage, and so does the ring.
+        let picture = CompositorImageSource {
+            image_path: "/managed/code-demo.webp".to_string(),
+            file_revision: Some("revision".to_string()),
+            width: Some(1),
+            height: Some(1),
+            rgba: Some(Arc::new(vec![255, 0, 0, 255])),
+            bgra: Some(Arc::new(vec![0, 0, 255, 255])),
+            content_revision: 1,
+            state: "live".to_string(),
+            message: None,
+        };
+        let staged = point_canvas_position(
+            &snapshot,
+            (1920, 1080),
+            Some((1920, 1080)),
+            Some(&picture),
+            SourcePoint { x: 0.0, y: 0.0 },
+        )
+        .expect("on canvas");
+        assert!(staged.0 > 0.0 && staged.1 > 0.0, "{staged:?}");
+    }
+
+    /// Plan 274 S1 (D6) and the Neon review: the ISO legs' inputs carry no
+    /// banners, so no Point mark, while the program leg of the same scene
+    /// carries the mark; the Screen ISO snapshot is the whole screen.
+    #[test]
+    fn the_iso_legs_never_carry_the_point_mark() {
+        use crate::focus_zoom::SourcePoint;
+        let snapshot = test_scene_snapshot(
+            LayoutPreset::ScreenCamera,
+            Some("screen-1"),
+            Some("camera-1"),
+        );
+        let frame = crate::say_point::PointFrame {
+            id: 1,
+            point: SourcePoint { x: 0.5, y: 0.5 },
+            look: crate::protocol::PointLook::Circle,
+            opacity: 1.0,
+        };
+        assert!(
+            point_mark_draw(
+                Some(&frame),
+                Some(&snapshot),
+                (1920, 1080),
+                Some((1920, 1080)),
+                None
+            )
+            .is_some(),
+            "the program leg carries the mark"
+        );
+        for role in [SourceIsoRole::Screen, SourceIsoRole::Camera] {
+            let iso = source_iso_snapshot(Some(&snapshot), role).expect("iso snapshot");
+            let inputs = source_iso_render_inputs(7, (1920, 1080), Some(&iso), None, None, None);
+            assert!(
+                inputs.banners.is_empty(),
+                "{role:?} carries no banner and no mark"
+            );
+            assert!(inputs.caption_overlay.is_none() && inputs.buddy_leg.is_none());
+        }
+    }
+
+    /// Mac check G9p61 on #3278: the test pattern draws whole, never
+    /// through Focus zoom's crop, so a zoom never moves its ring; a screen
+    /// under the same zoom still carries the ring to the zoomed spot.
+    #[test]
+    fn point_mark_on_the_test_pattern_ignores_the_zoom_crop() {
+        use crate::focus_zoom::{FocusZoomFrame, SourcePoint};
+        let zoom = FocusZoomFrame {
+            level: 2.0,
+            centre: SourcePoint::CENTRE,
+        };
+        let point = SourcePoint { x: 0.25, y: 0.75 };
+        let mut pattern = test_scene_snapshot_with_selection(
+            LayoutPreset::ScreenOnly,
+            SourceSelection {
+                screen_id: None,
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: true,
+            },
+        );
+        let scene = pattern.scene.as_ref().unwrap();
+        let base = crate::focus_zoom::base_source_index(scene).expect("a base source");
+        assert_eq!(scene.sources[base].kind, SceneSourceKind::TestPattern);
+        crate::focus_zoom::apply_to_scene(pattern.scene.as_mut().unwrap(), zoom);
+        let on_pattern =
+            point_canvas_position(&pattern, (1920, 1080), None, None, point).expect("on canvas");
+        assert_eq!(on_pattern, (480.0, 810.0), "no crop: the unzoomed spot");
+        let mut screen = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        crate::focus_zoom::apply_to_scene(screen.scene.as_mut().unwrap(), zoom);
+        let on_screen =
+            point_canvas_position(&screen, (1920, 1080), Some((1920, 1080)), None, point)
+                .expect("on canvas");
+        // 2× around the middle: (0.25, 0.75) lands at the zoomed view's
+        // left and bottom edges.
+        assert_eq!(on_screen, (0.0, 1080.0));
     }
 
     /// Plan 274 S1: the ring goes under the banners (drawn first), so

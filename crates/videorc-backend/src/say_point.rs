@@ -524,6 +524,8 @@ struct PointState {
     hearing: PointHearing,
     /// Whether the last status clients heard said a mark was up.
     reported_marking: bool,
+    /// Whether the last tick could show a mark (`None` before the first).
+    reported_available: Option<bool>,
 }
 
 /// Point's settings, its one mark and the pointer history, shared by the
@@ -540,6 +542,10 @@ pub struct PointTick<'a> {
     /// The debug pointer (`test.focusZoom.pointer`), which replaces the
     /// real one.
     pub pointer_override: Option<SourcePoint>,
+    /// A recording, stream or Clips ring holds the run. The history samples
+    /// only then (plan 274: "while the feature is on and a session runs");
+    /// the Point here key reads the pointer whenever it is pressed.
+    pub capturing: bool,
     pub now: Instant,
 }
 
@@ -558,6 +564,9 @@ pub struct PointFrame {
 pub struct PointTickResult {
     pub frame: Option<PointFrame>,
     pub marking_changed: bool,
+    /// Whether a mark could show flipped (Hide screen, a takeover, a scene
+    /// with or without a screen), so the app's honest line follows.
+    pub available_changed: bool,
 }
 
 impl PointControl {
@@ -654,6 +663,9 @@ impl PointControl {
         let mut state = self.lock();
         let was_marking = state.reported_marking;
         let now = tick.now;
+        let available = unavailable_reason(tick.world).is_none();
+        let available_changed = state.reported_available.is_some_and(|was| was != available);
+        state.reported_available = Some(available);
         if unavailable_reason(PointWorld {
             // The pointer check is the key's alone; the rest end a mark.
             pointer_readable: true,
@@ -671,17 +683,22 @@ impl PointControl {
             return PointTickResult {
                 frame: None,
                 marking_changed: was_marking,
+                available_changed,
             };
         }
-        let wants = state.pending_key.is_some()
-            || (state.settings.enabled && state.history.wants_sample(now));
+        if !tick.capturing {
+            // Nothing can be said into a session: keep no pointer history.
+            state.history.clear();
+        }
+        let sampling = state.settings.enabled && tick.capturing;
+        let wants = state.pending_key.is_some() || (sampling && state.history.wants_sample(now));
         if wants {
             let pointer = match tick.pointer_override {
                 Some(point) => Some(point),
                 None => tick.selection.and_then(read_pointer),
             };
             if let Some(point) = pointer
-                && state.settings.enabled
+                && sampling
             {
                 state.history.push(now, point);
             }
@@ -706,7 +723,25 @@ impl PointControl {
         PointTickResult {
             frame,
             marking_changed: was_marking != frame.is_some(),
+            available_changed,
         }
+    }
+
+    /// Sign-out is a privacy boundary (Neon review, #3278): the consent the
+    /// signed-out account gave, the pointer history, the hearing and the
+    /// mark all go. Point's own on/look/hold stay (they are the computer's,
+    /// like Focus zoom's). Whether anything changed.
+    pub fn purge_for_sign_out(&self) -> bool {
+        let mut state = self.lock();
+        let changed = state.settings.consent
+            || state.mark.is_some()
+            || state.hearing != PointHearing::default();
+        state.settings.consent = false;
+        state.history.clear();
+        state.hearing = PointHearing::default();
+        state.mark = None;
+        state.pending_key = None;
+        changed
     }
 
     /// Whether a mark is up now.
@@ -1115,6 +1150,7 @@ mod tests {
                     world: world(scene),
                     selection: Some(&sel),
                     pointer_override: None,
+                    capturing: true,
                     now,
                 },
                 |_| Some(point),
@@ -1154,6 +1190,7 @@ mod tests {
                     world: world(&s),
                     selection: None,
                     pointer_override: None,
+                    capturing: true,
                     now: now + Duration::from_millis(500),
                 },
                 |_| None,
@@ -1196,6 +1233,7 @@ mod tests {
                 world: world(&s),
                 selection: Some(&sel),
                 pointer_override: None,
+                capturing: true,
                 now: start,
             },
             |_| panic!("no pointer read while Point is off and no key waits"),
@@ -1230,6 +1268,7 @@ mod tests {
                 world: world(&s),
                 selection: Some(&sel),
                 pointer_override: None,
+                capturing: true,
                 now,
             },
             |_| Some(pt(0.6, 0.4)),
@@ -1252,6 +1291,7 @@ mod tests {
                     world: world(&s),
                     selection: None,
                     pointer_override: Some(pt(0.25, 0.75)),
+                    capturing: true,
                     now: Instant::now(),
                 },
                 |_| panic!("the override wins"),
@@ -1290,6 +1330,7 @@ mod tests {
                     world: world(&s),
                     selection: None,
                     pointer_override: Some(pt(0.8, 0.8)),
+                    capturing: true,
                     now: b + Duration::from_millis(200),
                 },
                 |_| None,
@@ -1347,6 +1388,7 @@ mod tests {
                 world: world(&s),
                 selection: None,
                 pointer_override: None,
+                capturing: true,
                 now: now + Duration::from_millis(8),
             },
             |_| None,
@@ -1360,6 +1402,7 @@ mod tests {
                 },
                 selection: None,
                 pointer_override: None,
+                capturing: true,
                 now: now + Duration::from_millis(16),
             },
             |_| panic!("the hidden screen is never sampled"),
@@ -1373,6 +1416,7 @@ mod tests {
                 world: world(&s),
                 selection: None,
                 pointer_override: None,
+                capturing: true,
                 now: now + Duration::from_millis(32),
             },
             |_| None,
@@ -1388,6 +1432,7 @@ mod tests {
                 },
                 selection: None,
                 pointer_override: Some(pt(0.5, 0.5)),
+                capturing: true,
                 now: now + Duration::from_millis(48),
             },
             |_| None,
@@ -1397,6 +1442,7 @@ mod tests {
                 world: world(&s),
                 selection: None,
                 pointer_override: Some(pt(0.5, 0.5)),
+                capturing: true,
                 now: now + Duration::from_millis(64),
             },
             |_| None,
@@ -1426,6 +1472,7 @@ mod tests {
                     world: blocked,
                     selection: None,
                     pointer_override: Some(pt(0.5, 0.5)),
+                    capturing: true,
                     now: Instant::now(),
                 },
                 |_| None,
@@ -1446,6 +1493,7 @@ mod tests {
                     world: world(&s),
                     selection: None,
                     pointer_override: Some(pt(0.5, 0.5)),
+                    capturing: true,
                     now: at,
                 },
                 |_| None,
@@ -1477,6 +1525,7 @@ mod tests {
                         world: world(&s),
                         selection: None,
                         pointer_override: Some(pt(0.5, 0.5)),
+                        capturing: true,
                         now: at,
                     },
                     |_| None,
@@ -1534,5 +1583,106 @@ mod tests {
         assert!(ready.available && !ready.enabled && !ready.marking);
         assert_eq!(ready.look, PointLook::Circle);
         assert_eq!(ready.hold_ms, 3_000);
+    }
+
+    /// Neon review (#3278): no 30 Hz pointer reads on an idle Preview. The
+    /// history samples only while a recording, stream or Clips ring runs;
+    /// the key still reads the pointer when pressed.
+    #[test]
+    fn the_history_samples_only_while_a_session_runs() {
+        let control = PointControl::default();
+        control.set(&on());
+        let s = scene(SceneSourceKind::Screen);
+        let sel = selection();
+        let idle = control.tick(
+            PointTick {
+                world: world(&s),
+                selection: Some(&sel),
+                pointer_override: None,
+                capturing: false,
+                now: Instant::now(),
+            },
+            |_| panic!("no pointer read on an idle Preview"),
+        );
+        assert_eq!(idle.frame, None);
+        assert_eq!(control.history_len(), 0);
+        control.press(None);
+        let pressed = control.tick(
+            PointTick {
+                world: world(&s),
+                selection: Some(&sel),
+                pointer_override: None,
+                capturing: false,
+                now: Instant::now(),
+            },
+            |_| Some(pt(0.3, 0.3)),
+        );
+        assert!(pressed.frame.is_some());
+        assert_eq!(control.history_len(), 0, "the key keeps no history");
+    }
+
+    /// Neon review (#3278): sign-out takes the signed-out account's consent,
+    /// the history, the hearing and the mark; Point's own settings stay.
+    #[test]
+    fn sign_out_purges_consent_history_hearing_and_the_mark() {
+        let control = PointControl::default();
+        control.set(&PointSetParams {
+            enabled: Some(true),
+            consent: Some(true),
+            ..PointSetParams::default()
+        });
+        control.set_hearing(PointHearing {
+            on: true,
+            reason_code: None,
+            message: None,
+        });
+        let s = scene(SceneSourceKind::Screen);
+        let start = Instant::now();
+        let now = run(
+            &control,
+            &s,
+            start,
+            start + Duration::from_millis(300),
+            pt(0.5, 0.5),
+        );
+        assert_eq!(control.hear(P, now, now), Heard::Marked);
+        assert!(control.purge_for_sign_out());
+        let settings = control.settings();
+        assert!(!settings.consent);
+        assert!(settings.enabled);
+        assert_eq!(control.history_len(), 0);
+        let status = control.status(world(&s), now);
+        assert!(!status.hearing.on && !status.marking);
+        // Nothing left to purge.
+        assert!(!control.purge_for_sign_out());
+    }
+
+    #[test]
+    fn a_change_in_whether_a_mark_can_show_is_reported() {
+        let control = PointControl::default();
+        let s = scene(SceneSourceKind::Screen);
+        let tick = |hidden: bool| {
+            control.tick(
+                PointTick {
+                    world: PointWorld {
+                        hidden,
+                        ..world(&s)
+                    },
+                    selection: None,
+                    pointer_override: None,
+                    capturing: false,
+                    now: Instant::now(),
+                },
+                |_| None,
+            )
+        };
+        assert!(
+            !tick(false).available_changed,
+            "the first tick only notes it"
+        );
+        assert!(!tick(false).available_changed);
+        assert!(tick(true).available_changed);
+        assert!(!tick(true).available_changed);
+        assert!(tick(false).available_changed);
     }
 }

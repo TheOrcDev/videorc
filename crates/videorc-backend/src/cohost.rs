@@ -11225,6 +11225,9 @@ pub(crate) async fn stop_cohost_if_premium_lapsed(state: &AppState) -> bool {
     if state.cohost.lock().await.session.is_none() {
         crate::captions::stop_listen(state).await;
     }
+    // Plan 274 (Neon review, #3278): saying "look at this" is Premium too;
+    // Point lets go of the stream and says why.
+    crate::captions::sync_listen_for_point(state).await;
     let reason = if crate::account::stored_session_token().is_some() {
         CohostReason::PremiumRequired
     } else {

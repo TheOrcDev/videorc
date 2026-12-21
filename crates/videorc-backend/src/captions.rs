@@ -4014,6 +4014,9 @@ pub(crate) async fn pause_marker_voice_for_service_flags(state: &AppState) {
     {
         stop_listen(state).await;
     }
+    // Plan 274 (Neon review, #3278): Point's voice gate includes voice
+    // commands; it lets go now and says why.
+    sync_listen_for_point(state).await;
 }
 
 fn emit_marker_voice_status(
@@ -4203,10 +4206,25 @@ pub(crate) fn sync_listen_for_point(
     state: &AppState,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::protocol::PointHearing> + Send + '_>>
 {
-    Box::pin(sync_listen_for_point_now(state))
+    Box::pin(async move {
+        let (hearing, changed) = sync_listen_for_point_now(state).await;
+        if changed {
+            crate::compositor::emit_point_status(state).await;
+        }
+        hearing
+    })
 }
 
-async fn sync_listen_for_point_now(state: &AppState) -> crate::protocol::PointHearing {
+/// [`sync_listen_for_point`] without its `point.changed`: `point.set` tells
+/// clients once for the whole change.
+pub(crate) fn sync_listen_for_point_quiet(
+    state: &AppState,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::protocol::PointHearing> + Send + '_>>
+{
+    Box::pin(async move { sync_listen_for_point_now(state).await.0 })
+}
+
+async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointHearing, bool) {
     let control = state.compositor.lock().await.point.clone();
     let settings = control.settings();
     let block = point_voice_block(
@@ -4244,10 +4262,26 @@ async fn sync_listen_for_point_now(state: &AppState) -> crate::protocol::PointHe
             }
         }
     };
-    if control.set_hearing(hearing.clone()) {
+    let changed = control.set_hearing(hearing.clone());
+    (hearing, changed)
+}
+
+/// Plan 274 (Neon review, #3278): a capture ended, so Point's stream did
+/// too: say so ("listens once you record or go live") instead of claiming
+/// it still listens. The next capture's start opens it again.
+async fn note_point_capture_ended(state: &AppState) {
+    if !state.captions.lock().await.point_voice_wanted {
+        return;
+    }
+    let control = state.compositor.lock().await.point.clone();
+    let changed = control.set_hearing(crate::protocol::PointHearing {
+        on: false,
+        reason_code: Some("no-capture".to_string()),
+        message: Some("Point listens once you record or go live.".to_string()),
+    });
+    if changed {
         crate::compositor::emit_point_status(state).await;
     }
-    hearing
 }
 
 /// What a transcript part asks Point to do: the commands not acted on yet,
@@ -4433,6 +4467,43 @@ mod point_listen_tests {
             coordinator.point_voice_wanted = true;
         }
         sync_listen_for_point(&state).await;
+        assert!(!state.captions.lock().await.listen_wanted);
+    }
+
+    /// Neon review (#3278): another listener's stop keeps a stream Point
+    /// holds (no teardown, no second lease); a capture's end, including
+    /// `session.stop`'s drain, ends it for everyone.
+    #[test]
+    fn another_listeners_stop_keeps_the_stream_point_holds() {
+        assert!(listen_stays_for_point(true, false));
+        assert!(!listen_stays_for_point(true, true));
+        assert!(!listen_stays_for_point(false, false));
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_point_holds_keeps_the_intent_and_bumps_the_epoch() {
+        let _caption_test_guard = caption_lifecycle_test_lock().lock().await;
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let state = AppState::new(
+            "test-token".to_string(),
+            0,
+            events,
+            crate::storage::Database::open_in_memory_for_tests(),
+        );
+        let epoch = {
+            let mut coordinator = state.captions.lock().await;
+            coordinator.point_voice_wanted = true;
+            coordinator.listen_wanted = true;
+            coordinator.listen_epoch
+        };
+        stop_listen(&state).await;
+        {
+            let coordinator = state.captions.lock().await;
+            assert!(coordinator.listen_wanted, "Point still holds it");
+            assert_eq!(coordinator.listen_epoch, epoch + 1);
+        }
+        // Sign-out's teardown is its own path; a capture's end drains.
+        stop_listen_with(&state, ListenStop::DrainWithCapture).await;
         assert!(!state.captions.lock().await.listen_wanted);
     }
 
@@ -5416,6 +5487,14 @@ pub async fn stop_listen_with(state: &AppState, how: ListenStop) {
     let _control = CAPTION_CONTROL.lock().await;
     let end_task = {
         let mut coordinator = state.captions.lock().await;
+        if listen_stays_for_point(coordinator.point_voice_wanted, drain_with_capture) {
+            // Plan 274 (Neon review, #3278): Point still holds the stream
+            // another listener just let go of. Its delayed publications end
+            // (the epoch), the stream and its tap stay; no teardown and no
+            // second lease. Point's own release closes it later.
+            coordinator.listen_epoch = coordinator.listen_epoch.saturating_add(1);
+            return;
+        }
         coordinator.listen_wanted = false;
         coordinator.listen_ready = false;
         // A listening state the task decided to publish before the intent
@@ -5428,16 +5507,13 @@ pub async fn stop_listen_with(state: &AppState, how: ListenStop) {
     if end_task {
         finish_caption_task(state, true, false).await;
     }
-    // Plan 274 S1: another listener ended the stream Point still wants
-    // (Sidekick stopped, its consent changed): Point opens it again if its
-    // own gates still pass. Not at a capture's end: the next capture's start
-    // re-syncs Point.
-    if how != ListenStop::DrainWithCapture && state.captions.lock().await.point_voice_wanted {
-        let state = state.clone();
-        tokio::spawn(async move {
-            sync_listen_for_point(&state).await;
-        });
-    }
+}
+
+/// Whether a stop leaves the listen-only stream running for Point: Point
+/// holds it and the capture isn't ending (a capture's end drains every
+/// listener; the next capture's start opens it again).
+fn listen_stays_for_point(point_holds: bool, drain_with_capture: bool) -> bool {
+    point_holds && !drain_with_capture
 }
 
 pub async fn stop_captions(state: &AppState) -> CaptionsStatus {
@@ -5513,6 +5589,9 @@ pub async fn stop_captions_for_sign_out(
         coordinator.marker_started_at = None;
         coordinator.marker_epoch = coordinator.marker_epoch.saturating_add(1);
         coordinator.marker_session_id = None;
+        // Plan 274 (Neon review, #3278): Point's hold goes with the
+        // account; its consent and hearing are purged below.
+        coordinator.point_voice_wanted = false;
         coordinator.speech_admitted = false;
         coordinator.speech_epoch = coordinator.speech_epoch.saturating_add(1);
         coordinator.speech_started_at = None;
@@ -5576,6 +5655,12 @@ pub async fn stop_captions_for_sign_out(
     // credentials do: nothing heard under this account can ride the next
     // tick under another, and Buddy stops claiming it listens.
     crate::cohost::purge_speech_for_sign_out(state).await;
+    // Plan 274: the signed-out account's consent, the pointer history, the
+    // hearing and any mark; the next account turns saying it on again.
+    let point_purged = state.compositor.lock().await.point.purge_for_sign_out();
+    if point_purged {
+        crate::compositor::emit_point_status(state).await;
+    }
     let host_transcript_cleared = state.database.clear_host_transcript().is_ok();
     // Any SRT writer which crossed the old generation must finish publication
     // or remove its identity-bound staging/output before credentials can be
@@ -5712,6 +5797,12 @@ pub async fn shutdown_caption_artifacts(state: &AppState) {
 /// and gives realtime VAD a bounded window to settle the last utterance before
 /// artifact generation drains canonical cues.
 pub async fn finish_captions_for_capture(state: &AppState, session_id: &str) -> CaptionsStatus {
+    let status = finish_captions_for_capture_inner(state, session_id).await;
+    note_point_capture_ended(state).await;
+    status
+}
+
+async fn finish_captions_for_capture_inner(state: &AppState, session_id: &str) -> CaptionsStatus {
     let _control = CAPTION_CONTROL.lock().await;
     {
         let c = state.captions.lock().await;
@@ -8025,8 +8116,12 @@ async fn handle_realtime_event(
                 {
                     return;
                 }
-                // Plan 274 S1: Point commands the partials did not act on.
-                let point_due = point_phrases_due(session, &coordinator, &item, &transcript, end);
+                // Plan 274 S1: Point commands the partials did not act on,
+                // only for the current capture (a late final from an earlier
+                // one never marks this one).
+                let point_due = (item.capture_epoch == coordinator.capture_epoch)
+                    .then(|| point_phrases_due(session, &coordinator, &item, &transcript, end))
+                    .flatten();
                 // Presentation is read under the coordinator lock that
                 // `captions.stop` flips it under: a final never lands after
                 // the caption boundary that cleared the bar.
