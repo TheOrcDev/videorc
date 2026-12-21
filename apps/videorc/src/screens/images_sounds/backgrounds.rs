@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use gpui::{
-    Anchor, AnyElement, Context, Entity, ImageSource, KeyDownEvent, ObjectFit, SharedString,
-    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    Anchor, AnyElement, Context, Entity, KeyDownEvent, ObjectFit, SharedString, Window, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px,
 };
 use serde_json::Value;
 use videorc_app_core::assets::{
@@ -40,6 +40,7 @@ use videorc_kit::theme::{Appearance, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius};
 
 use super::images::ImagesPanel;
+use crate::app::thumbnails::{TILE_EDGE, thumbnail};
 
 /// An imported image waiting for the streamer to choose which full slot it
 /// replaces (`PendingBackgroundReplace` in `background-replace-dialog.tsx`).
@@ -643,7 +644,7 @@ pub(super) fn background_slot_tile(
         .as_ref()
         .filter(|path| path.is_file() && status != BackgroundAssetSlotStatus::MissingFile)
         .cloned()
-        .map(ImageSource::from);
+        .map(|path| thumbnail(path, TILE_EDGE));
     let pictured = picture.is_some();
 
     let tile_label = match status {
@@ -1009,7 +1010,7 @@ pub(super) fn replace_background_dialog(
             .filter(|_| status != BackgroundAssetSlotStatus::MissingFile)
             .and_then(|asset| resolve_asset_disk_path(asset, bundled_dir, imported_dir))
             .filter(|path| path.is_file())
-            .map(ImageSource::from);
+            .map(|path| thumbnail(path, TILE_EDGE));
         let pictured = picture.is_some();
         let pick_entity = entity.clone();
         let pick_slot_id = slot.id.clone();

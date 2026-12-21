@@ -42,17 +42,50 @@ struct Entry<T> {
 #[derive(Debug, Clone)]
 pub struct PosterCache<T> {
     entries: BTreeMap<PosterKey, Entry<T>>,
+    /// Pictures no key holds any more, until [`Self::take_released`].
+    released: Vec<T>,
 }
 
 impl<T> Default for PosterCache<T> {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
+            released: Vec::new(),
         }
     }
 }
 
 impl<T> PosterCache<T> {
+    /// The pictures the cache let go of since the last call. A window
+    /// toolkit that keeps its own copy of what it drew is told to drop it.
+    pub fn take_released(&mut self) -> Vec<T> {
+        std::mem::take(&mut self.released)
+    }
+
+    /// Every picture a key still holds.
+    pub fn pictures(&self) -> impl Iterator<Item = &T> {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.picture.as_ref())
+    }
+
+    /// `user` lets go of the keys `keeps` turns down; a key no page wants
+    /// goes, its picture to [`Self::take_released`].
+    fn let_go(&mut self, user: &'static str, keeps: impl Fn(&str) -> bool) {
+        let released = &mut self.released;
+        self.entries.retain(|(id, _), entry| {
+            if keeps(id) {
+                return true;
+            }
+            entry.users.remove(user);
+            if entry.users.is_empty() {
+                released.extend(entry.picture.take());
+                return false;
+            }
+            true
+        });
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -104,10 +137,7 @@ impl<T> PosterCache<T> {
             .filter(|entry| entry.users.is_empty() || entry.users.contains(user))
             .count();
         if held > POSTER_CACHE_LIMIT {
-            self.entries.retain(|_, entry| {
-                entry.users.remove(user);
-                !entry.users.is_empty()
-            });
+            self.let_go(user, |_| false);
         }
         for key in &needed {
             self.entries.insert(
@@ -124,25 +154,18 @@ impl<T> PosterCache<T> {
     /// A read's answer: the picture, or `None` when there is no poster. An
     /// answer for a key the cache let go of meanwhile still goes in.
     pub fn fill(&mut self, key: PosterKey, picture: Option<T>) {
-        self.entries
-            .entry(key)
-            .or_insert_with(|| Entry {
-                picture: None,
-                users: BTreeSet::new(),
-            })
-            .picture = picture;
+        let entry = self.entries.entry(key).or_insert_with(|| Entry {
+            picture: None,
+            users: BTreeSet::new(),
+        });
+        self.released
+            .extend(std::mem::replace(&mut entry.picture, picture));
     }
 
     /// `user` lets go of every session `listed` says it no longer has; a key
     /// no other page wants goes.
     pub fn keep(&mut self, user: &'static str, listed: impl Fn(&str) -> bool) {
-        self.entries.retain(|(id, _), entry| {
-            if listed(id) {
-                return true;
-            }
-            entry.users.remove(user);
-            !entry.users.is_empty()
-        });
+        self.let_go(user, listed);
     }
 }
 
@@ -303,6 +326,36 @@ mod tests {
         assert!(cache.contains(&key("cut", None)));
         assert!(cache.contains(&key("new", None)));
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn a_picture_no_key_holds_is_handed_back_once() {
+        let mut cache = PosterCache::<u32>::default();
+        cache.want(LIBRARY, [key("a", None), key("b", None), key("c", None)]);
+        cache.want(CLEAN_CUT, [key("b", None)]);
+        for (id, picture) in [("a", 1), ("b", 2)] {
+            cache.fill(key(id, None), Some(picture));
+        }
+        assert!(cache.take_released().is_empty());
+
+        // The Library lists only c now: a's picture goes, b's is Clean cut's.
+        cache.keep(LIBRARY, |id| id == "c");
+        assert_eq!(cache.take_released(), vec![1]);
+        assert!(cache.take_released().is_empty(), "once");
+        assert_eq!(cache.pictures().collect::<Vec<_>>(), vec![&2]);
+
+        // A new answer for the same key replaces its picture.
+        cache.fill(key("b", None), Some(4));
+        assert_eq!(cache.take_released(), vec![2]);
+
+        // Past the limit the page's pictures all go.
+        cache.want(
+            LIBRARY,
+            (0..POSTER_CACHE_LIMIT).map(|n| key(&n.to_string(), None)),
+        );
+        cache.fill(key("0", None), Some(9));
+        cache.want(LIBRARY, [key("new", None)]);
+        assert_eq!(cache.take_released(), vec![9]);
     }
 
     #[test]
