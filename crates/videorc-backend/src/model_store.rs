@@ -7,7 +7,8 @@
 //!   progress and the end arrive as `models.changed`. A download that was cut
 //!   goes on where it stopped (HTTP range).
 //! - A file is under its own name only after its SHA-256 matched. Until then
-//!   it is `<name>.part` beside it.
+//!   it is `<name>.part` beside it. A file that does not match is deleted at
+//!   once, before anything is downloaded for it.
 //! - `models.remove` ends a running download and deletes the model.
 //! - A version older than the manifest's is deleted once the new one is ready.
 //! - The state and its event never carry a path or a URL.
@@ -189,7 +190,8 @@ struct Inner {
     root: PathBuf,
     base_url: String,
     models: Vec<ModelSpec>,
-    client: reqwest::Client,
+    /// `None` when it could not be built: a stand-in would not hold to HTTPS.
+    client: Option<reqwest::Client>,
     available: fn(&Path) -> Option<u64>,
     retry_delay: Duration,
     publish: Publish,
@@ -251,9 +253,12 @@ impl ModelStore {
     /// The app's store: the compiled manifest, under `models/` beside the
     /// database.
     pub fn beside(database: &Path, publish: impl Fn(ModelsState) + Send + Sync + 'static) -> Self {
-        let root = database
-            .parent()
-            .map_or_else(|| PathBuf::from("models"), |dir| dir.join("models"));
+        let root = if database == Path::new(":memory:") {
+            // A test's database has no folder: never one in the working folder.
+            std::env::temp_dir().join(format!("videorc-models-{}", std::process::id()))
+        } else {
+            database.with_file_name("models")
+        };
         let value = std::env::var(BASE_URL_ENV).ok();
         let override_url = resolve_base_url_override(cfg!(debug_assertions), value.as_deref())
             .unwrap_or_else(|why| {
@@ -299,7 +304,8 @@ impl ModelStore {
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .build()
-            .unwrap_or_default();
+            .inspect_err(|error| tracing::error!("[models] no HTTP client: {error}"))
+            .ok();
         Self(Arc::new(Inner {
             root,
             base_url: override_url.unwrap_or_else(|| PRODUCTION_BASE_URL.to_string()),
@@ -346,6 +352,7 @@ impl ModelStore {
         if lock(&self.0.verified).contains(id) && self.0.on_disk(&spec) {
             return Some(self.state());
         }
+        lock(&self.0.verified).remove(id);
         let (cancel, cancel_rx) = watch::channel(false);
         let (ended_tx, ended) = watch::channel(());
         lock(&self.0.jobs).insert(
@@ -464,9 +471,16 @@ impl Inner {
             let path = folder.join(&file.name);
             if size_of(&path) == Some(file.bytes) && self.hash_matches(&path, file).await? {
                 done += file.bytes;
-            } else {
-                missing.push(file);
+                continue;
             }
+            // Gone before anything else can end this run: the state only
+            // checks sizes, so a changed file left here would read as ready.
+            delete(&path).await?;
+            let part = part_path(&folder, file);
+            if size_of(&part).is_some_and(|have| have > file.bytes) {
+                delete(&part).await?;
+            }
+            missing.push(file);
         }
         let wanted: u64 = missing
             .iter()
@@ -482,6 +496,9 @@ impl Inner {
             return Err(Stop::Failed(ModelFailure::DiskFull));
         }
         for file in missing {
+            if *cancel.borrow() {
+                return Err(Stop::Cancelled);
+            }
             self.fetch(spec, file, &folder, done, &mut cancel).await?;
             done += file.bytes;
         }
@@ -508,13 +525,14 @@ impl Inner {
                 Err(Stop::Retry(reason)) => {
                     if size_of(&part).unwrap_or(0) > had {
                         failures = 0;
+                    } else {
+                        failures += 1;
                     }
-                    failures += 1;
                     if failures >= TRIES {
                         return Err(Stop::Failed(reason));
                     }
                     tokio::select! {
-                        () = tokio::time::sleep(self.retry_delay * failures) => {}
+                        () = tokio::time::sleep(self.retry_delay * failures.max(1)) => {}
                         () = cancelled(cancel) => return Err(Stop::Cancelled),
                     }
                 }
@@ -524,6 +542,9 @@ impl Inner {
         if !self.hash_matches(&part, file).await? {
             let _ = tokio::fs::remove_file(&part).await;
             return Err(Stop::Failed(ModelFailure::Checksum));
+        }
+        if *cancel.borrow() {
+            return Err(Stop::Cancelled);
         }
         crate::atomic_file::replace_file(&part, &folder.join(&file.name))
             .map_err(|error| Stop::Failed(disk_failure(&error)))
@@ -544,15 +565,15 @@ impl Inner {
         if have == file.bytes {
             return Ok(());
         }
-        if have > file.bytes {
-            tokio::fs::remove_file(part).await.map_err(disk)?;
-            have = 0;
-        }
         let url = format!(
             "{}/{}/{}/{}",
             self.base_url, spec.id, spec.version, file.name
         );
-        let mut request = self.client.get(url);
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(Stop::Failed(ModelFailure::Offline))?;
+        let mut request = client.get(url);
         if have > 0 {
             request = request.header(RANGE, format!("bytes={have}-"));
         }
@@ -649,6 +670,16 @@ impl Inner {
             }
         })
         .await;
+    }
+}
+
+/// Deletes `path`; one that is not there is fine.
+async fn delete(path: &Path) -> Result<(), Stop> {
+    match tokio::fs::remove_file(path).await {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(Stop::Failed(disk_failure(&error)))
+        }
+        _ => Ok(()),
     }
 }
 

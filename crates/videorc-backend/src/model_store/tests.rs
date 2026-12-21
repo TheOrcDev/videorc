@@ -461,6 +461,138 @@ async fn a_file_that_changed_on_disk_is_downloaded_again() {
     assert_eq!(std::fs::read(folder.join("one.onnx")).unwrap(), body);
 }
 
+/// A changed file must never read as ready again, however the download that
+/// replaces it ends (Neon's finding on #3291).
+#[tokio::test]
+async fn a_file_that_changed_on_disk_is_gone_even_when_its_download_ends_early() {
+    let body = body_of(30_000, 13);
+    let model = || spec("1", vec![file("one.onnx", &body)]);
+    let changed = |lab: &Lab| {
+        let folder = lab.root.join("reader/1");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("one.onnx"), vec![0; body.len()]).unwrap();
+        folder.join("one.onnx")
+    };
+
+    // The storage does not answer.
+    let lab = Lab::new(&[("reader/1/one.onnx", &body)], &[Mode::Status(503)]).await;
+    let path = changed(&lab);
+    let store = lab.store(model());
+    store.ensure("reader").await.unwrap();
+    assert_eq!(
+        settled(&store).await,
+        ModelStatus::Failed {
+            reason: ModelFailure::Server
+        }
+    );
+    assert!(!path.exists(), "the changed file stayed");
+    assert_eq!(status(&lab.store(model()).state()), ModelStatus::Missing);
+
+    // There is no room for the new one.
+    let path = changed(&lab);
+    let full = lab.store_with(model(), |_| Some(0));
+    full.ensure("reader").await.unwrap();
+    assert_eq!(
+        settled(&full).await,
+        ModelStatus::Failed {
+            reason: ModelFailure::DiskFull
+        }
+    );
+    assert!(!path.exists(), "the changed file stayed");
+    assert_eq!(status(&lab.store(model()).state()), ModelStatus::Missing);
+
+    // The download is cancelled, as when the app quits in the middle of it.
+    let lab = Lab::new(&[("reader/1/one.onnx", &body)], &[Mode::StallAfter(10_000)]).await;
+    let path = changed(&lab);
+    let store = lab.store(model());
+    store.ensure("reader").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while lab.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("nothing was asked");
+    let _ = lock(&store.0.jobs)["reader"].cancel.send(true);
+    assert_eq!(settled(&store).await, ModelStatus::Missing);
+    assert!(!path.exists(), "the changed file stayed");
+    assert_eq!(status(&lab.store(model()).state()), ModelStatus::Missing);
+}
+
+#[tokio::test]
+async fn a_download_gives_up_after_three_tries_that_bring_nothing() {
+    let body = body_of(30_000, 14);
+    for (modes, asked) in [
+        (vec![Mode::Status(503)], 3),
+        // What arrived starts the count again.
+        (vec![Mode::CutAfter(10_000), Mode::Status(503)], 4),
+    ] {
+        let lab = Lab::new(&[("reader/1/one.onnx", &body)], &modes).await;
+        let store = lab.store(spec("1", vec![file("one.onnx", &body)]));
+        store.ensure("reader").await.unwrap();
+        assert_eq!(
+            settled(&store).await,
+            ModelStatus::Failed {
+                reason: ModelFailure::Server
+            }
+        );
+        assert_eq!(lab.requests().len(), asked);
+    }
+}
+
+#[tokio::test]
+async fn a_part_that_is_too_long_counts_as_nothing_downloaded() {
+    let body = body_of(30_000, 15);
+    let lab = Lab::new(&[("reader/1/one.onnx", &body)], &[Mode::Serve]).await;
+    let folder = lab.root.join("reader/1");
+    let part = folder.join("one.onnx.part");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&part, vec![0; body.len() + 1]).unwrap();
+    let model = || spec("1", vec![file("one.onnx", &body)]);
+    let full = lab.store_with(model(), |_| Some(DISK_HEADROOM_BYTES + 29_999));
+    full.ensure("reader").await.unwrap();
+    assert_eq!(
+        settled(&full).await,
+        ModelStatus::Failed {
+            reason: ModelFailure::DiskFull
+        }
+    );
+    assert!(!part.exists() && lab.requests().is_empty());
+    let store = lab.store(model());
+    store.ensure("reader").await.unwrap();
+    assert_eq!(settled(&store).await, ModelStatus::Ready);
+    assert_eq!(lab.requests()[0].1, None);
+}
+
+#[tokio::test]
+async fn a_cancelled_download_asks_for_no_further_file() {
+    let (one, two) = (body_of(1_000, 16), body_of(1_000, 17));
+    let lab = Lab::new(
+        &[("reader/1/one.onnx", &one), ("reader/1/two.onnx", &two)],
+        &[Mode::Serve],
+    )
+    .await;
+    let model = spec("1", vec![file("one.onnx", &one), file("two.onnx", &two)]);
+    let store = lab.store(model.clone());
+    let (cancel, cancelled) = watch::channel(false);
+    cancel.send(true).unwrap();
+    assert_eq!(store.0.run(&model, cancelled).await, Err(Stop::Cancelled));
+    assert!(lab.requests().is_empty());
+}
+
+#[test]
+fn the_models_live_beside_the_database() {
+    let root = |database: &str| {
+        ModelStore::beside(Path::new(database), |_| {})
+            .0
+            .root
+            .clone()
+    };
+    assert_eq!(root("/data/videorc.db"), Path::new("/data/models"));
+    // A test's database in memory puts nothing in the working folder.
+    assert!(root(":memory:").is_absolute());
+}
+
 #[tokio::test]
 async fn too_little_disk_is_refused_before_anything_is_asked() {
     let body = body_of(30_000, 8);
