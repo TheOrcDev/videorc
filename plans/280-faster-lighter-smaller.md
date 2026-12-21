@@ -99,6 +99,50 @@ supports it.
   The list of those layers is macOS's, shipped since 0.38.4 Beta 5. Recording,
   streaming, Clips, Videorc Camera and an agent's look never hold.
 
+### A2. Linux: no `ps` every second, no 4 ms poll
+
+- **Why** (measured, Ryzen 9 9950X, 723 processes): the backend starts `ps`
+  for the whole machine every second to read its own memory and count its
+  FFmpeg children. One run costs 6.9 ms of CPU, so about 0.7 % of a core for
+  as long as the app is open. macOS stopped doing this in plan 191.
+- **Why** (from the code): the Linux Preview reader looks at the shared ring
+  every 4 ms, 250 wakeups a second, whether or not a frame came.
+- **Change**: the sampler reads its own process tree from `/proc`, with `ps`
+  as the fallback. The reader sleeps on the ring's futex, which a new frame, a
+  kick and a new order all end at once.
+- **Files**: `diagnostics.rs`, `videorc-preview-ring/src/lib.rs`,
+  `videorc-preview/src/cpu_frames.rs`.
+- **Risk**: low. Linux only.
+
+### A3. The app keeps small pictures small, and lets dropped ones go
+
+- **Why** (estimated from picture sizes): GPUI keeps every picture it drew,
+  decoded and again in the window's atlas. The Images page draws ten bundled
+  1672×941 backgrounds as small tiles: about 126 MB after one visit. Library
+  posters leave our cache but not GPUI's: up to 0.5 MB each.
+- **Change**: a gallery tile keeps a copy of at most 960 px (about 41 MB for
+  the ten, estimated). A poster the cache drops is released in GPUI too.
+- **Files**: `app/thumbnails.rs`, `app/posters.rs`, `library/posters.rs`,
+  `images_sounds/backgrounds.rs`.
+- **Risk**: low. The tiles should look the same; screenshots go in the PR.
+
+### Candidates, waiting for the baseline
+
+Found by reading the code. None is a slice until a measurement supports it.
+
+- **Library rows (261 S7).** A page is 50 rows, not 500: plan 261's 10.6 ms
+  frame was most likely 50 loaded rows with 500 in the database. So the cost
+  is what one row takes, and every user with a full page pays it.
+- **Backend timers with nothing to do (261 S6).** The talk-show room's 100 ms
+  and 250 ms loops, the Videorc Camera, HTML banner and session-tracker loops
+  every 500 ms, and the live-status and talk-show watches every second all run
+  from launch, feature on or not.
+- **Pictures the backend keeps**: scene images (up to 256 MiB), banners (up to
+  160 MiB) and Sidekick's sprite atlases (up to 64 MiB) are only dropped over
+  budget, never when the feature goes off. The last Hide screen still stays
+  for the life of the process.
+- **RNNoise** stays loaded (about 12 MB) once noise reduction was on.
+
 ## Part B: size
 
 Neon's section goes here.
