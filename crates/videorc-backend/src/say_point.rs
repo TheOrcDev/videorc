@@ -524,8 +524,9 @@ struct PointState {
     hearing: PointHearing,
     /// Whether the last status clients heard said a mark was up.
     reported_marking: bool,
-    /// Whether the last tick could show a mark (`None` before the first).
-    reported_available: Option<bool>,
+    /// Why the last tick could not show a mark (`Some(None)`: it could;
+    /// `None` before the first tick).
+    reported_reason: Option<Option<&'static str>>,
 }
 
 /// Point's settings, its one mark and the pointer history, shared by the
@@ -564,8 +565,9 @@ pub struct PointFrame {
 pub struct PointTickResult {
     pub frame: Option<PointFrame>,
     pub marking_changed: bool,
-    /// Whether a mark could show flipped (Hide screen, a takeover, a scene
-    /// with or without a screen), so the app's honest line follows.
+    /// Whether a mark could show, or why not, changed (Hide screen, a
+    /// takeover, a scene with or without a screen), so the app's honest
+    /// line follows.
     pub available_changed: bool,
 }
 
@@ -663,9 +665,12 @@ impl PointControl {
         let mut state = self.lock();
         let was_marking = state.reported_marking;
         let now = tick.now;
-        let available = unavailable_reason(tick.world).is_none();
-        let available_changed = state.reported_available.is_some_and(|was| was != available);
-        state.reported_available = Some(available);
+        // The reason the app shows, not only whether: a scene that gains a
+        // screen on a computer whose pointer Videorc can't read swaps one
+        // line for another (lab check, plan 274 S2).
+        let reason = unavailable_reason(tick.world);
+        let available_changed = state.reported_reason.is_some_and(|was| was != reason);
+        state.reported_reason = Some(reason);
         if unavailable_reason(PointWorld {
             // The pointer check is the key's alone; the rest end a mark.
             pointer_readable: true,
@@ -1684,5 +1689,35 @@ mod tests {
         assert!(tick(true).available_changed);
         assert!(!tick(true).available_changed);
         assert!(tick(false).available_changed);
+    }
+
+    #[test]
+    fn a_new_reason_a_mark_cant_show_is_reported() {
+        // Lab check (plan 274 S2): no pointer to read, and the scene gains
+        // a screen. A mark can't show either way, but the line changes.
+        let control = PointControl::default();
+        let screen = scene(SceneSourceKind::Screen);
+        let tick = |with_screen: bool| {
+            control.tick(
+                PointTick {
+                    world: PointWorld {
+                        scene: with_screen.then_some(&screen),
+                        pointer_readable: false,
+                        ..world(&screen)
+                    },
+                    selection: None,
+                    pointer_override: None,
+                    capturing: false,
+                    now: Instant::now(),
+                },
+                |_| None,
+            )
+        };
+        assert!(
+            !tick(false).available_changed,
+            "the first tick only notes it"
+        );
+        assert!(tick(true).available_changed);
+        assert!(!tick(true).available_changed);
     }
 }
