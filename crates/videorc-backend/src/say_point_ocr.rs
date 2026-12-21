@@ -299,10 +299,17 @@ mod platform {
                 .ok_or_else(|| "Reading the screen is unavailable.".to_string())
         }
 
-        /// A first, throwaway read, so the engine is made before a phrase.
+        /// A first, throwaway read before a phrase. It needs words: the
+        /// engine loads the part that reads them when it first finds some,
+        /// so after a blank picture the first phrase took 470 ms.
         pub(super) fn warm(&mut self) {
-            let blank = vec![0xFF_u8; 64 * 64 * 4];
-            let _ = self.read_bgra(64, 64, &blank);
+            let words = include_bytes!("../assets/point-warm-up.png");
+            let Ok(words) = image::load_from_memory(words) else {
+                return;
+            };
+            // Grey, so its bytes are BGRA too.
+            let words = words.to_rgba8();
+            let _ = self.read_bgra(words.width(), words.height(), words.as_raw());
         }
 
         pub(super) fn read(&mut self, view: &ScreenFrameView) -> Result<Vec<OcrLine>, String> {
@@ -460,25 +467,30 @@ mod platform {
             super::super::tests::assert_the_mismatched_types_error(&lines);
         }
 
-        /// The same read within the budget, after the one warm-up. Beside
-        /// the rest of the suite it times the other tests (1.3 s on the
-        /// hosted runner), so it runs alone, in its own Windows CI step.
+        /// The first read after the warm-up is within the budget: it is the
+        /// first name the creator says. Beside the rest of the suite it
+        /// times the other tests (1.3 s on the hosted runner), so it runs
+        /// alone, in its own Windows CI step.
         #[test]
         #[ignore = "timed: run it alone"]
         fn a_warm_read_alone_is_in_budget() {
             let (width, height, bgra) = terminal_bgra();
             let mut reader = Reader::new();
-            reader.warm();
-            let mut took: Vec<_> = (0..5)
+            let mut timed = |read: &mut dyn FnMut(&mut Reader)| {
+                let started = std::time::Instant::now();
+                read(&mut reader);
+                started.elapsed()
+            };
+            let warm = timed(&mut |reader| reader.warm());
+            let took: Vec<_> = (0..3)
                 .map(|_| {
-                    let started = std::time::Instant::now();
-                    reader.read_bgra(width, height, &bgra).expect("read");
-                    started.elapsed()
+                    timed(&mut |reader| {
+                        reader.read_bgra(width, height, &bgra).expect("read");
+                    })
                 })
                 .collect();
-            println!("Windows read the 1080p shot in {took:?}");
-            took.sort();
-            assert!(took[2] < super::super::READ_BUDGET, "median {:?}", took[2]);
+            println!("Windows warmed in {warm:?}, then read the 1080p shot in {took:?}");
+            assert!(took[0] < super::super::READ_BUDGET, "took {took:?}");
         }
 
         /// A CPU frame from the capture's store (what Windows Graphics
