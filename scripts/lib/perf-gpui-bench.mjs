@@ -269,7 +269,7 @@ export function summarizeAll(results) {
       pick(q, (r) => r.idle?.reapedChildrenPct?.backend),
       2
     ),
-    memoryAppAfterTourMb: summarize(pick(u, (r) => r.idleAfterTour?.memoryMb.app)),
+    memoryAppAfterTourMb: summarize(pick(u, (r) => r.idleAfterTour?.memoryMb?.app)),
     memoryAppMb: summarize(pick(q, (r) => r.idle?.memoryMb.app)),
     memoryBackendMb: summarize(pick(q, (r) => r.idle?.memoryMb.backend)),
     privateAppMb: summarize(pick(q, (r) => r.idle?.privateMb?.app)),
