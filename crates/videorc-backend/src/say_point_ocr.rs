@@ -299,17 +299,18 @@ mod platform {
                 .ok_or_else(|| "Reading the screen is unavailable.".to_string())
         }
 
-        /// A first, throwaway read before a phrase. It needs words: the
-        /// engine loads the part that reads them when it first finds some,
-        /// so after a blank picture the first phrase took 470 ms.
+        /// A first, throwaway read before a phrase, of a whole screen of
+        /// words: the engine loads what it needs as it needs it. After a
+        /// blank picture, and after one short line, the first phrase still
+        /// took 470 ms (the hosted Windows runner), the next ones 48.
         pub(super) fn warm(&mut self) {
-            let words = include_bytes!("../assets/point-warm-up.png");
-            let Ok(words) = image::load_from_memory(words) else {
-                return;
-            };
-            // Grey, so its bytes are BGRA too.
-            let words = words.to_rgba8();
-            let _ = self.read_bgra(words.width(), words.height(), words.as_raw());
+            let _ = self.read_warm_up();
+        }
+
+        pub(super) fn read_warm_up(&mut self) -> Result<Vec<OcrLine>, String> {
+            let (width, height, page) =
+                warm_up_page().ok_or_else(|| "The warm-up picture did not open.".to_string())?;
+            self.read_bgra(width, height, &page)
         }
 
         pub(super) fn read(&mut self, view: &ScreenFrameView) -> Result<Vec<OcrLine>, String> {
@@ -367,6 +368,23 @@ mod platform {
             }
             Ok(lines)
         }
+    }
+
+    /// A 1080p page with the line of `point-warm-up.png` all over it.
+    fn warm_up_page() -> Option<(u32, u32, Vec<u8>)> {
+        const SIZE: (u32, u32) = (1920, 1080);
+        /// The line alone, without the cut one under it.
+        const LINE: u32 = 30;
+        let words = image::load_from_memory(include_bytes!("../assets/point-warm-up.png")).ok()?;
+        // Grey, so its bytes are BGRA too.
+        let line = words.crop_imm(0, 0, words.width(), LINE).to_rgba8();
+        let mut page = image::RgbaImage::from_pixel(SIZE.0, SIZE.1, *line.get_pixel(0, 0));
+        for y in (0..SIZE.1).step_by(LINE as usize * 2) {
+            for x in (0..SIZE.0).step_by(line.width() as usize) {
+                image::imageops::replace(&mut page, &line, i64::from(x), i64::from(y));
+            }
+        }
+        Some((SIZE.0, SIZE.1, page.into_raw()))
     }
 
     /// The box around every word of a line (Windows gives words, not lines).
@@ -475,22 +493,29 @@ mod platform {
         #[ignore = "timed: run it alone"]
         fn a_warm_read_alone_is_in_budget() {
             let (width, height, bgra) = terminal_bgra();
+            let started = std::time::Instant::now();
             let mut reader = Reader::new();
-            let mut timed = |read: &mut dyn FnMut(&mut Reader)| {
+            let warmed = reader.read_warm_up().expect("warm-up");
+            let warm = started.elapsed();
+            let words: usize = warmed.iter().map(|line| line.words.len()).sum();
+            let mut read = |width, height, bgra: &[u8]| {
                 let started = std::time::Instant::now();
-                read(&mut reader);
+                reader.read_bgra(width, height, bgra).expect("read");
                 started.elapsed()
             };
-            let warm = timed(&mut |reader| reader.warm());
-            let took: Vec<_> = (0..3)
-                .map(|_| {
-                    timed(&mut |reader| {
-                        reader.read_bgra(width, height, &bgra).expect("read");
-                    })
-                })
-                .collect();
-            println!("Windows warmed in {warm:?}, then read the 1080p shot in {took:?}");
+            let took = [(); 3].map(|()| read(width, height, &bgra));
+            // A screen of another size, for the first time.
+            let picture = image::RgbaImage::from_raw(width, height, bgra).expect("picture");
+            let mut larger = image::RgbaImage::new(2560, 1440);
+            image::imageops::replace(&mut larger, &picture, 0, 0);
+            let other = read(2560, 1440, larger.as_raw());
+            println!(
+                "Windows warmed in {warm:?} on {words} words, then read the 1080p shot in \
+                 {took:?} and a 1440p one in {other:?}"
+            );
+            assert!(words > 100, "the warm-up read {words} words");
             assert!(took[0] < super::super::READ_BUDGET, "took {took:?}");
+            assert!(other < super::super::READ_BUDGET, "1440p took {other:?}");
         }
 
         /// A CPU frame from the capture's store (what Windows Graphics
