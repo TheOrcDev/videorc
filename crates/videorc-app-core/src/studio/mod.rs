@@ -121,6 +121,7 @@ pub mod output_quality;
 pub mod performance_check;
 mod platform_lifecycle;
 mod platforms;
+pub mod point;
 pub mod preview_scene;
 pub mod preview_startup;
 pub mod program_avatar;

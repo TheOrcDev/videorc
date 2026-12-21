@@ -50,8 +50,8 @@ pub const FIXED_ACTIONS: [&str; 9] = [
 
 /// The GPUI app's own actions, after Electron's (plan 263 R5: the ring
 /// light has no Electron twin, unset by default; plan 269: Focus zoom, on
-/// ⌃⌥Z by default).
-pub const GPUI_ACTIONS: [&str; 2] = [FOCUS_ZOOM_TOGGLE, RING_LIGHT_TOGGLE];
+/// ⌃⌥Z by default; plan 274: Point here, unset by default).
+pub const GPUI_ACTIONS: [&str; 3] = [FOCUS_ZOOM_TOGGLE, RING_LIGHT_TOGGLE, POINT_HERE];
 
 /// Plan 269 S1: Focus zoom in or out.
 pub const FOCUS_ZOOM_TOGGLE: &str = "focus-zoom-toggle";
@@ -61,6 +61,10 @@ pub const DEFAULT_FOCUS_ZOOM_SHORTCUT: &str = "Control+Alt+Z";
 
 /// Plan 263 R5: turns the ring light on or off.
 pub const RING_LIGHT_TOGGLE: &str = "ring-light-toggle";
+
+/// Plan 274 S1: a Point mark at the pointer now. Unset by default, like
+/// the ring light (plan 274: "Point here").
+pub const POINT_HERE: &str = "point-here";
 
 /// `SCENE_SLOT_ACTIONS`: the nine scene positions (plan 231 D5).
 pub const SCENE_SLOT_ACTIONS: [&str; 9] = [
@@ -116,6 +120,9 @@ pub struct GlobalShortcutsConfig {
     /// string releases the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_zoom_toggle: Option<String>,
+    /// Plan 274 S1: unset by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_here: Option<String>,
     #[serde(flatten)]
     pub rest: BTreeMap<String, Value>,
 }
@@ -143,6 +150,7 @@ impl GlobalShortcutsConfig {
             "layout-previous" => &mut self.layout_previous,
             RING_LIGHT_TOGGLE => &mut self.ring_light_toggle,
             FOCUS_ZOOM_TOGGLE => &mut self.focus_zoom_toggle,
+            POINT_HERE => &mut self.point_here,
             _ => return None,
         })
     }
@@ -164,6 +172,7 @@ impl GlobalShortcutsConfig {
                     .clone()
                     .unwrap_or_else(|| DEFAULT_FOCUS_ZOOM_SHORTCUT.to_string()),
             ),
+            POINT_HERE => self.point_here.clone(),
             _ => None,
         }
     }
@@ -528,6 +537,7 @@ pub fn global_shortcut_label(action: &str) -> String {
         "layout-previous" => "Previous scene",
         RING_LIGHT_TOGGLE => "Turn the ring light on or off",
         FOCUS_ZOOM_TOGGLE => "Focus zoom in or out",
+        POINT_HERE => "Point here",
         other => other,
     }
     .to_string()

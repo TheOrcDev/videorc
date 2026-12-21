@@ -423,6 +423,11 @@ impl FocusZoomControl {
         self.lock().pointer_override = pointer;
     }
 
+    /// The debug pointer, which Point (plan 274) reads too.
+    pub fn pointer_override(&self) -> Option<SourcePoint> {
+        self.lock().pointer_override
+    }
+
     /// Advance one tick. `read_pointer` is called only while a zoom shows
     /// or eases, and never while the debug override is set.
     pub fn tick(

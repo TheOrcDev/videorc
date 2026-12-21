@@ -1454,6 +1454,91 @@ pub struct FocusZoomPointerParams {
     pub y: Option<f64>,
 }
 
+/// Plan 274 (Point): how a Point mark looks. Circle is the default (D3);
+/// Highlight and Zoom arrive in S3 and draw as Circle until then.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PointLook {
+    #[default]
+    Circle,
+    Highlight,
+    Zoom,
+}
+
+/// `point.set`: every field optional; a missing one keeps what the backend
+/// holds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PointSetParams {
+    /// Point on: "look at this" is heard while recording or live, and the
+    /// listen-only stream opens for it (plan 274 S1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<PointLook>,
+    /// How long a mark holds before it fades: 2, 3 or 5 s in the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_ms: Option<u32>,
+    /// Reduce Motion: a mark appears and disappears without easing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduce_motion: Option<bool>,
+    /// The cloud AI consent the app holds. Saying it goes through Sidekick's
+    /// listening, which sends the microphone to the transcription service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<bool>,
+}
+
+/// `point.mark` (the Point here key): a mark at the pointer now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PointMarkParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<PointLook>,
+}
+
+/// Whether saying it works now, and why not.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PointHearing {
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Point as the backend holds it: the answer to `point.set`, `point.get`,
+/// `point.mark` and `point.clear`, and the `point.changed` event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PointStatus {
+    pub enabled: bool,
+    pub look: PointLook,
+    pub hold_ms: u32,
+    pub reduce_motion: bool,
+    /// Whether the Point here key would mark now.
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    /// A mark is on the picture now (the status bar's "Pointing" chip).
+    pub marking: bool,
+    pub hearing: PointHearing,
+}
+
+/// `test.point.utterance` (debug builds with the smoke switch only): hear
+/// `text` as if Sidekick's listening had just finished it. `agoSeconds` is
+/// how long ago it began (default 0.5), `durationSeconds` how long it took
+/// (default 0.4 s per word, at least 0.5).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PointUtteranceParams {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ago_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
+}
+
 /// One frame of the Scene editor's live drag: the ghost rect of the dragged
 /// source plus the chrome to draw. Applied by the compositor at its snapshot
 /// choke point; never committed, never recorded. Without a `transform` the
