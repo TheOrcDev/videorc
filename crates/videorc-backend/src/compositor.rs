@@ -2655,11 +2655,16 @@ fn apply_focus_zoom_for_tick(
     Option<CompositorSceneSnapshot>,
 ) {
     let hidden = state.screen_privacy.view().hidden;
+    let pointer = crate::focus_zoom_pointer::availability_for(
+        snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.selected_sources.as_ref()),
+    );
     let world = |scene| crate::focus_zoom::FocusZoomWorld {
         scene,
         hidden,
         benchmark,
-        platform_supported: crate::focus_zoom_pointer::PLATFORM_SUPPORTED,
+        pointer,
     };
     if benchmark {
         // A performance check composes its own scene: a zoom that was on
@@ -2761,10 +2766,10 @@ fn focus_zoom_legs(
     }
 }
 
-/// Plan 274 S1: whether Point can read a pointer here: macOS, or the debug
-/// pointer (`test.focusZoom.pointer`) on any platform.
+/// Plan 274 S1: whether Point can read a pointer here (macOS, Windows,
+/// Linux X11; plan 269 S6), or the debug pointer (`test.focusZoom.pointer`) on any platform.
 fn point_pointer_readable(focus_zoom: &crate::focus_zoom::FocusZoomControl) -> bool {
-    crate::focus_zoom_pointer::PLATFORM_SUPPORTED || focus_zoom.pointer_override().is_some()
+    crate::focus_zoom_pointer::platform_supported() || focus_zoom.pointer_override().is_some()
 }
 
 /// Plan 274 S1: advance Point one tick against the program scene (before
@@ -3699,7 +3704,11 @@ impl CompositorRuntime {
             scene: self.composed_program_scene(),
             hidden,
             benchmark: self.benchmark_scene.is_some(),
-            platform_supported: crate::focus_zoom_pointer::PLATFORM_SUPPORTED,
+            pointer: crate::focus_zoom_pointer::availability_for(
+                self.scene
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.selected_sources.as_ref()),
+            ),
         }
     }
 
@@ -7570,7 +7579,7 @@ impl CompositorRuntime {
         true
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     pub(crate) fn windows_takeover_active(&self) -> bool {
         self.scene
             .as_ref()
@@ -7640,6 +7649,48 @@ impl CompositorRuntime {
         edit.auxiliary =
             snapshot_with_transition(edit.auxiliary, self.simulcast_transition.as_ref(), now);
         Some(edit)
+    }
+
+    /// Plan 269 S6 (Neon review, #3286): the Windows D3D11 session draws
+    /// `source_render_edit`, which the CPU tick's Focus zoom never touches.
+    /// This ticks Point and Focus zoom for one session tick, as the CPU tick
+    /// does (Point first, so its Zoom look steers this tick's zoom), and
+    /// crops both legs the same way. A window capture is never placed on
+    /// Windows, so no frame size is needed.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn focus_zoomed_render_edit(
+        &self,
+        state: &AppState,
+        mut edit: CompositorSourceEdit,
+    ) -> CompositorSourceEdit {
+        let benchmark = self.benchmark_scene.is_some();
+        let (_mark, cut_out) = point_frame_for_tick(
+            state,
+            &self.point,
+            &self.focus_zoom,
+            benchmark,
+            self.windows_takeover_active(),
+            true,
+            None,
+            Some(&edit.primary),
+        );
+        let (primary, auxiliary) = apply_focus_zoom_for_tick(
+            state,
+            &self.focus_zoom,
+            PointZoom {
+                target: self.point.zoom_target(Instant::now()),
+                cut_out,
+            },
+            benchmark,
+            None,
+            Some(edit.primary.clone()),
+            edit.auxiliary.take(),
+        );
+        if let Some(primary) = primary {
+            edit.primary = primary;
+        }
+        edit.auxiliary = auxiliary;
+        edit
     }
 
     /// The program scene the compositor composes right now, if one is
@@ -18617,6 +18668,40 @@ mod tests {
         assert_eq!(hidden.primary.as_ref(), Some(&primary));
     }
 
+    /// Plan 269 S6 (Neon review, #3286): the Windows D3D11 session's edit
+    /// is drawn zoomed like the CPU tick's, while the committed edit stays
+    /// as it was.
+    #[tokio::test]
+    async fn the_d3d11_edit_is_drawn_zoomed() {
+        use crate::focus_zoom::{FocusZoomRequest, SourcePoint};
+        let state = test_state();
+        let compositor = &mut *state.compositor.lock().await;
+        compositor.scene = Some(test_scene_snapshot(
+            LayoutPreset::ScreenOnly,
+            Some("screen-1"),
+            None,
+        ));
+        let edit = compositor
+            .source_render_edit(Instant::now())
+            .expect("an edit");
+        // Off: drawn as committed.
+        let plain = compositor.focus_zoomed_render_edit(&state, edit.clone());
+        assert_eq!(plain.primary, edit.primary);
+        compositor.focus_zoom.set(FocusZoomRequest {
+            on: true,
+            instant: true,
+            ..FocusZoomRequest::default()
+        });
+        compositor
+            .focus_zoom
+            .set_pointer_override(Some(SourcePoint { x: 0.25, y: 0.25 }));
+        let zoomed = compositor.focus_zoomed_render_edit(&state, edit.clone());
+        assert_ne!(zoomed.primary, edit.primary, "the screen is cropped");
+        assert_eq!(zoomed.primary.revision, edit.primary.revision);
+        // The committed scene itself is untouched.
+        assert!(compositor.source_render_edit(Instant::now()) == Some(edit));
+    }
+
     /// Plan 274 S1: the Point ring lands on the same point of the screen on
     /// the landscape leg and the vertical leg, each through its own framing.
     #[test]
@@ -27585,7 +27670,7 @@ mod tests {
 
         // Plan 269 (Neon review): Focus zoom on the user's scene (its test
         // pattern is a base source) before the check.
-        let supported = crate::focus_zoom_pointer::PLATFORM_SUPPORTED;
+        let supported = crate::focus_zoom_pointer::platform_supported();
         let zoom = set_focus_zoom(
             &state,
             crate::protocol::FocusZoomParams {

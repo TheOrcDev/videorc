@@ -121,6 +121,9 @@ pipewire = { version = "0.10", features = ["v0_3_49"] }
 # linked and a machine without them shows the poster.
 khronos-egl = { version = "6", features = ["dynamic"] }
 glow = "0.16"
+# Plan 269 S6: the pointer for Focus zoom and Point on an X11 session
+# (`XQueryPointer`, core protocol only; the GPUI app already uses x11rb 0.13).
+x11rb = "0.13"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # Plan 278 F3a: one ONNX Runtime for Windows and Linux (`ml_runtime.rs`),
