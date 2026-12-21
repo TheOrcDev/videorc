@@ -28,9 +28,25 @@ pub(crate) struct PointHighlightSize {
 /// About a button or a line or two of text at 1080p.
 pub(crate) fn point_highlight_size(width: u32, height: u32) -> PointHighlightSize {
     let scale = (f64::from(width.min(height).max(1)) / 1080.0).clamp(0.25, 4.0) as f32;
-    let hole_width = 360.0 * scale;
-    let hole_height = 200.0 * scale;
-    let radius = 28.0 * scale;
+    sized_hole(scale, 360.0 * scale, 200.0 * scale, 28.0 * scale)
+}
+
+/// Plan 274 S4: the box around a named thing ("the Save button"): the
+/// found words, already padded, `hole_width` × `hole_height` canvas pixels,
+/// with the same soft edge.
+pub(crate) fn point_highlight_box_size(
+    canvas_width: u32,
+    canvas_height: u32,
+    hole_width: u32,
+    hole_height: u32,
+) -> PointHighlightSize {
+    let scale =
+        (f64::from(canvas_width.min(canvas_height).max(1)) / 1080.0).clamp(0.25, 4.0) as f32;
+    let (hole_width, hole_height) = (hole_width.max(1) as f32, hole_height.max(1) as f32);
+    sized_hole(scale, hole_width, hole_height, 14.0 * scale)
+}
+
+fn sized_hole(scale: f32, hole_width: f32, hole_height: f32, radius: f32) -> PointHighlightSize {
     let feather = (18.0 * scale).max(2.0);
     let even = |value: f32| {
         let value = value.ceil() as u32;
@@ -64,7 +80,26 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 /// The box as straight-alpha RGBA (black, so the same bytes in BGRA): clear
 /// in the middle, 40 % black at its border, matching the bands around it.
 pub(crate) fn point_highlight(width: u32, height: u32) -> Option<OverlayImage> {
-    let size = point_highlight_size(width, height);
+    render_hole(point_highlight_size(width, height))
+}
+
+/// Plan 274 S4: the box around a named thing, as [`point_highlight`] draws
+/// its fixed one.
+pub(crate) fn point_highlight_box(
+    canvas_width: u32,
+    canvas_height: u32,
+    hole_width: u32,
+    hole_height: u32,
+) -> Option<OverlayImage> {
+    render_hole(point_highlight_box_size(
+        canvas_width,
+        canvas_height,
+        hole_width,
+        hole_height,
+    ))
+}
+
+fn render_hole(size: PointHighlightSize) -> Option<OverlayImage> {
     if size.width == 0 || size.height == 0 {
         return None;
     }
@@ -119,5 +154,20 @@ mod tests {
         assert!((40..=62).contains(&edge), "{edge}");
         // The corner is rounded: dimmer at the corner than along a side.
         assert!(alpha(&image, cx + 175, cy + 95) > alpha(&image, cx + 175, cy));
+    }
+
+    /// Plan 274 S4: the box around a named thing is its size, with the same
+    /// soft edge and dim border.
+    #[test]
+    fn a_named_box_is_its_own_size() {
+        let size = point_highlight_box_size(1920, 1080, 240, 50);
+        assert_eq!((size.hole_width, size.hole_height), (240.0, 50.0));
+        assert_eq!((size.width, size.height), (276, 86));
+        let image = point_highlight_box(1920, 1080, 240, 50).expect("box");
+        let (cx, cy) = (138, 43);
+        assert_eq!(alpha(&image, cx, cy), 0);
+        assert_eq!(alpha(&image, cx + 100, cy), 0);
+        assert_eq!(alpha(&image, 0, 0), DIM_ALPHA);
+        assert_eq!(alpha(&image, cx, 0), DIM_ALPHA);
     }
 }

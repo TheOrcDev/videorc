@@ -26,8 +26,8 @@ use videorc_app_core::studio::point::{
     CHANGED_EVENT, CHIP_LABEL, HOLD_LABEL, HOLDS_MS, LISTEN_LABEL, LOOK_LABEL, LOOKS, NAME,
     NAMES_LATER_LINE, NOT_FOUND_EVENT, NOT_FOUND_SECONDS, PointListen, PointLook, PointPrefs,
     PointStatus, SAY_EXAMPLES, SAY_LABEL, SETTINGS_LABEL, TOGGLE_LABEL, VIEW_PREMIUM, hold_label,
-    look_label, needs_premium, not_found_line, parse_not_found, parse_status, status_lines,
-    tooltip_words,
+    look_label, names_available, needs_premium, not_found_line, parse_not_found, parse_status,
+    status_lines, tooltip_words,
 };
 use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -305,23 +305,48 @@ impl PointPanel {
             });
         });
 
-        // Names arrive in S4: "Pointing and names" is shown, not offered.
+        // Plan 274 S4: names where this computer reads the screen (macOS);
+        // elsewhere "Pointing and names" is shown, not offered.
+        let names_available = names_available(controller.status());
+        let listen_value = if names_available {
+            prefs.listen
+        } else {
+            PointListen::Pointing
+        };
+        let names = ToggleItem::new(
+            PointListen::PointingAndNames.value(),
+            PointListen::PointingAndNames.label(),
+        );
+        let names = if names_available {
+            names
+        } else {
+            names.disabled(true).tooltip(NAMES_LATER_LINE)
+        };
+        let listen_writer = self.controller.clone();
         let listen = ToggleGroup::new("point-listen")
             .xs(true)
             .accessibility_label(LISTEN_LABEL)
-            .value([PointListen::Pointing.value()])
+            .value([listen_value.value()])
             .item(ToggleItem::new(
                 PointListen::Pointing.value(),
                 PointListen::Pointing.label(),
             ))
-            .item(
-                ToggleItem::new(
-                    PointListen::PointingAndNames.value(),
-                    PointListen::PointingAndNames.label(),
-                )
-                .disabled(true)
-                .tooltip(NAMES_LATER_LINE),
-            );
+            .item(names)
+            .on_change(move |values, _, cx| {
+                let Some(listen) = values
+                    .first()
+                    .and_then(|value| PointListen::from_value(value))
+                else {
+                    return;
+                };
+                listen_writer.update(cx, |controller, cx| {
+                    let prefs = PointPrefs {
+                        listen,
+                        ..controller.prefs()
+                    };
+                    controller.set_prefs(prefs, cx);
+                });
+            });
 
         let say = SAY_EXAMPLES
             .iter()

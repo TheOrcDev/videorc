@@ -260,6 +260,8 @@ mod repair_service;
 mod replay_buffer;
 mod resource_authority;
 mod say_point;
+mod say_point_match;
+mod say_point_ocr;
 mod scene;
 mod scene_geometry;
 mod scheduled_streams;

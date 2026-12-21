@@ -6,7 +6,7 @@
 use tiny_skia::Pixmap;
 
 use super::OverlayImage;
-use super::canvas::{Rgba, Shadow, StrokeStyle, circle, stroke_path, with_shadow};
+use super::canvas::{Rgba, Shadow, StrokeStyle, circle, round_rect, stroke_path, with_shadow};
 
 /// The ring's colour. The backend has no theme, so the ring keeps one
 /// bright accent and relies on its dark outline for contrast.
@@ -80,9 +80,118 @@ pub(crate) fn point_ring(width: u32, height: u32) -> Option<OverlayImage> {
     Some(OverlayImage::from_pixmap(pixmap))
 }
 
+/// Plan 274 S4: the ring around a named thing ("the Save button"): the same
+/// stroke, outline and glow, as a rounded box around `box_width` ×
+/// `box_height` canvas pixels (the found words, already padded).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PointBoxRingSize {
+    /// The bitmap: the box plus the stroke's reach on every side.
+    pub width: u32,
+    pub height: u32,
+    /// The box, to the middle of its stroke.
+    pub box_width: f32,
+    pub box_height: f32,
+    pub radius: f32,
+    pub stroke: f32,
+    pub outline: f32,
+    pub glow: f32,
+}
+
+pub(crate) fn point_box_ring_size(
+    canvas_width: u32,
+    canvas_height: u32,
+    box_width: u32,
+    box_height: u32,
+) -> PointBoxRingSize {
+    let ring = point_ring_size(canvas_width, canvas_height);
+    let scale = ring.stroke / 4.0;
+    let (box_width, box_height) = (box_width.max(1) as f32, box_height.max(1) as f32);
+    let reach = ring.stroke / 2.0 + ring.outline + ring.glow * 1.5;
+    let even = |value: f32| {
+        let value = value.ceil() as u32;
+        value + value % 2
+    };
+    PointBoxRingSize {
+        width: even(box_width + reach * 2.0),
+        height: even(box_height + reach * 2.0),
+        box_width,
+        box_height,
+        radius: (14.0 * scale).min(box_width.min(box_height) / 2.0),
+        stroke: ring.stroke,
+        outline: ring.outline,
+        glow: ring.glow,
+    }
+}
+
+/// The box ring as straight-alpha RGBA, centred in its bitmap.
+pub(crate) fn point_box_ring(
+    canvas_width: u32,
+    canvas_height: u32,
+    box_width: u32,
+    box_height: u32,
+) -> Option<OverlayImage> {
+    let size = point_box_ring_size(canvas_width, canvas_height, box_width, box_height);
+    let mut pixmap = Pixmap::new(size.width, size.height)?;
+    let x = (size.width as f32 - size.box_width) / 2.0;
+    let y = (size.height as f32 - size.box_height) / 2.0;
+    let path = round_rect(x, y, size.box_width, size.box_height, size.radius)?;
+    with_shadow(
+        &mut pixmap,
+        Some(Shadow {
+            color: RING_GLOW,
+            blur: size.glow,
+            offset_x: 0.0,
+            offset_y: 0.0,
+        }),
+        |target, dx, dy| {
+            stroke_path(
+                target,
+                &path,
+                StrokeStyle::new(RING_OUTLINE, size.stroke + size.outline * 2.0),
+                dx,
+                dy,
+            );
+        },
+    );
+    stroke_path(
+        &mut pixmap,
+        &path,
+        StrokeStyle::new(RING_ACCENT, size.stroke),
+        0.0,
+        0.0,
+    );
+    Some(OverlayImage::from_pixmap(pixmap))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The box ring's golden: the ring's stroke around a padded word, its
+    /// middle clear (it never covers what it names), its corners clear.
+    #[test]
+    fn the_box_ring_golden() {
+        let size = point_box_ring_size(1920, 1080, 200, 60);
+        assert_eq!(size.stroke, 4.0);
+        assert_eq!(size.radius, 14.0);
+        let ring = point_box_ring(1920, 1080, 200, 60).expect("box ring");
+        assert_eq!((ring.width, ring.height), (size.width, size.height));
+        let (cx, cy) = (ring.width / 2, ring.height / 2);
+        assert_eq!(pixel(&ring, cx, cy)[3], 0, "the words stay clear");
+        // On the stroke: the accent, on the top edge and the right edge.
+        let top = (ring.height - 60) / 2;
+        let right = (ring.width + 200) / 2;
+        for (x, y) in [(cx, top), (right, cy)] {
+            let [r, g, b, a] = pixel(&ring, x, y);
+            assert_eq!(a, 255, "({x},{y})");
+            assert!(r >= 250 && (190..=210).contains(&g) && b <= 80);
+        }
+        assert_eq!(pixel(&ring, 0, 0)[3], 0);
+        // A 4K canvas draws it twice as thick.
+        assert_eq!(point_box_ring_size(3840, 2160, 400, 120).stroke, 8.0);
+        // A thin box never gets a radius past its half.
+        assert_eq!(point_box_ring_size(1920, 1080, 300, 10).radius, 5.0);
+    }
 
     fn pixel(image: &OverlayImage, x: u32, y: u32) -> [u8; 4] {
         let at = ((y * image.width + x) * 4) as usize;
