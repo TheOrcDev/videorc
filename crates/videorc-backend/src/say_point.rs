@@ -35,8 +35,9 @@ use std::time::{Duration, Instant};
 
 use crate::focus_zoom::{SourcePoint, base_source_index};
 use crate::protocol::{
-    PointHearing, PointLook, PointSetParams, PointStatus, Scene, SourceSelection,
+    PointHearing, PointListen, PointLook, PointSetParams, PointStatus, Scene, SourceSelection,
 };
+pub use crate::say_point_match::{FracRect, NameKind, NameQuery, Place};
 
 /// The event every change of Point's status goes out as.
 pub const CHANGED_EVENT: &str = "point.changed";
@@ -71,18 +72,31 @@ pub const PLATFORM_REASON: &str =
 // ---------------------------------------------------------------------------
 
 /// What a phrase asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointCommand {
     /// Mark where the pointer was; `Some` when a look word chose the look
     /// ("zoom in on this"), `None` for the default look.
     Point(Option<PointLook>),
+    /// Plan 274 S4: mark the one place on screen these words name ("the
+    /// Save button", "line 40", "highlight the error at the bottom").
+    Name {
+        query: NameQuery,
+        look: Option<PointLook>,
+    },
     /// Remove the mark now.
     Clear,
 }
 
+impl PointCommand {
+    pub fn is_name(&self) -> bool {
+        matches!(self, Self::Name { .. })
+    }
+}
+
 /// One command found in a transcript part. `anchor` is the byte offset of
-/// the word that points ("this", "here"), or of the clear phrase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// the word that points ("this", "here"), of the name's first word, or of
+/// the clear phrase.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PointPhrase {
     pub command: PointCommand,
     pub anchor: usize,
@@ -147,6 +161,176 @@ fn negated(words: &[Token], at: usize) -> bool {
             words[at - 1].word.as_str(),
             "don't" | "dont" | "not" | "never" | "didn't" | "doesn't"
         )
+}
+
+/// Plan 274 S4: the longest a name may be, in words.
+const MAX_NAME_WORDS: usize = 4;
+
+/// Words that never belong to a name between "the" and its kind: "the next
+/// line", "the first error", "the other button" name nothing on screen.
+fn breaks_a_name(word: &str) -> bool {
+    matches!(
+        word,
+        "the"
+            | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "my"
+            | "your"
+            | "our"
+            | "their"
+            | "its"
+            | "his"
+            | "her"
+            | "next"
+            | "last"
+            | "first"
+            | "previous"
+            | "same"
+            | "other"
+            | "whole"
+            | "entire"
+            | "only"
+            | "one"
+            | "is"
+            | "was"
+            | "and"
+            | "or"
+            | "of"
+            | "to"
+            | "it"
+            | "we"
+            | "you"
+            | "i"
+    )
+}
+
+/// Words that end "where it says …".
+fn ends_a_quote(word: &str) -> bool {
+    matches!(
+        word,
+        "and" | "but" | "so" | "then" | "okay" | "ok" | "please" | "now" | "which" | "because"
+    )
+}
+
+/// A place phrase at `at`: "(at|on|in|to) (the) top|bottom (left|right)",
+/// "(on the) left|right", "(in the) middle". The place and the index after it.
+/// A bare one-word place ("…, right?", "line 40, top") is talk, not a place:
+/// it needs "the" before it or "corner", "side" or "edge" after it; a bare
+/// corner ("top left") is still one (Neon review, #3282).
+fn place_at(words: &[Token], at: usize) -> Option<(Place, usize)> {
+    let word = |index: usize| words.get(index).map(|token| token.word.as_str());
+    let mut j = at;
+    let led = matches!(word(j), Some("at" | "on" | "in" | "to"));
+    if led {
+        j += 1;
+    }
+    let bare = word(j) != Some("the");
+    if !bare {
+        j += 1;
+    } else if led {
+        // "in deploy", "on save": not a place.
+        return None;
+    }
+    let side = |index: usize| match word(index) {
+        Some("left") => Some(false),
+        Some("right") => Some(true),
+        _ => None,
+    };
+    let (place, next) = match word(j)? {
+        "top" => match side(j + 1) {
+            Some(false) => (Place::TopLeft, j + 2),
+            Some(true) => (Place::TopRight, j + 2),
+            None => (Place::Top, j + 1),
+        },
+        "bottom" => match side(j + 1) {
+            Some(false) => (Place::BottomLeft, j + 2),
+            Some(true) => (Place::BottomRight, j + 2),
+            None => (Place::Bottom, j + 1),
+        },
+        "left" => (Place::Left, j + 1),
+        "right" => (Place::Right, j + 1),
+        "middle" | "center" | "centre" => (Place::Middle, j + 1),
+        _ => return None,
+    };
+    // "the top left corner", "the left side".
+    let named_part = matches!(word(next), Some("corner" | "side" | "edge"));
+    let corner = matches!(
+        place,
+        Place::TopLeft | Place::TopRight | Place::BottomLeft | Place::BottomRight
+    );
+    if bare && !named_part && !corner {
+        return None;
+    }
+    let next = if named_part { next + 1 } else { next };
+    Some((place, next))
+}
+
+/// Plan 274 S4: a name at `at`: "the <words> button|link|line|error|tab|
+/// field", "the error", "where it says <words>", "line <n>", each with an
+/// optional place after it. The query and the index after the phrase.
+fn name_at(words: &[Token], at: usize) -> Option<(NameQuery, usize)> {
+    let word = |index: usize| words.get(index).map(|token| token.word.as_str());
+    let mut query = NameQuery::default();
+    let mut end;
+    match word(at)? {
+        "where" if word(at + 1) == Some("it") && matches!(word(at + 2), Some("says" | "said")) => {
+            end = at + 3;
+            while end < words.len()
+                && query.words.len() < MAX_NAME_WORDS
+                && !ends_a_quote(&words[end].word)
+                && place_at(words, end).is_none()
+            {
+                let folded = crate::say_point_match::fold(&words[end].word);
+                if !folded.is_empty() {
+                    query.words.push(folded);
+                }
+                end += 1;
+            }
+            if query.words.is_empty() {
+                return None;
+            }
+        }
+        "line" => {
+            let number = word(at + 1)?;
+            if number.is_empty() || number.len() > 5 || !number.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            query.line_number = number.parse().ok();
+            end = at + 2;
+        }
+        "the" => {
+            let kind_at = (at + 1..=at + 1 + MAX_NAME_WORDS)
+                .find(|&index| word(index).and_then(NameKind::from_word).is_some())?;
+            let kind = word(kind_at).and_then(NameKind::from_word)?;
+            let named = &words[at + 1..kind_at];
+            if named.iter().any(|token| breaks_a_name(&token.word)) {
+                return None;
+            }
+            query.words = named
+                .iter()
+                .map(|token| crate::say_point_match::fold(&token.word))
+                .filter(|word| !word.is_empty())
+                .collect();
+            // "the error" names a line that says so; "the button" alone
+            // names nothing.
+            if query.words.is_empty() && kind != NameKind::Error {
+                return None;
+            }
+            query.kind = Some(kind);
+            end = kind_at + 1;
+        }
+        _ => return None,
+    }
+    if let Some((place, next)) = place_at(words, end) {
+        query.place = Some(place);
+        end = next;
+    }
+    Some((query, end))
 }
 
 /// Every Point command in `text`, in the order spoken.
@@ -217,6 +401,18 @@ pub fn parse(text: &str) -> Vec<PointPhrase> {
                 i = j + 1;
                 continue;
             }
+            // "highlight the error", "zoom in on line 40".
+            if let Some((query, next)) = name_at(&words, j) {
+                found.push(PointPhrase {
+                    command: PointCommand::Name {
+                        query,
+                        look: Some(look),
+                    },
+                    anchor: words[j].start,
+                });
+                i = next;
+                continue;
+            }
         }
         // look at this|that
         if here == "look"
@@ -274,6 +470,15 @@ pub fn parse(text: &str) -> Vec<PointPhrase> {
                 anchor: words[i].start,
             });
             i += 2;
+            continue;
+        }
+        // Plan 274 S4: names ("the Save button", "line 40").
+        if let Some((query, next)) = name_at(&words, i) {
+            found.push(PointPhrase {
+                command: PointCommand::Name { query, look: None },
+                anchor: words[i].start,
+            });
+            i = next;
             continue;
         }
         i += 1;
@@ -352,6 +557,11 @@ impl PointerHistory {
         self.samples.clear();
     }
 
+    /// The newest sample (plan 274 S4: a name's tie-break).
+    pub fn latest(&self) -> Option<SourcePoint> {
+        self.samples.back().map(|(_, point)| *point)
+    }
+
     #[cfg(test)]
     pub fn sample_count(&self) -> usize {
         self.samples.len()
@@ -390,6 +600,9 @@ pub struct PointMark {
     /// shows another screen ends the mark; one that shows the same screen
     /// keeps it.
     pub source: Option<u64>,
+    /// Plan 274 S4: a named thing's size, in the source's fractions, centred
+    /// on `point`; `None` for a mark at the pointer.
+    pub size: Option<(f64, f64)>,
 }
 
 impl PointMark {
@@ -459,6 +672,8 @@ pub struct PointSettings {
     pub reduce_motion: bool,
     /// The cloud AI consent the app last sent (voice only).
     pub consent: bool,
+    /// Plan 274 S4: names too, or pointing phrases only.
+    pub listen: PointListen,
 }
 
 impl Default for PointSettings {
@@ -469,6 +684,7 @@ impl Default for PointSettings {
             hold: DEFAULT_HOLD,
             reduce_motion: false,
             consent: false,
+            listen: PointListen::Pointing,
         }
     }
 }
@@ -482,6 +698,7 @@ impl PointSettings {
             hold: params.hold_ms.map_or(self.hold, clamp_hold),
             reduce_motion: params.reduce_motion.unwrap_or(self.reduce_motion),
             consent: params.consent.unwrap_or(self.consent),
+            listen: params.listen.unwrap_or(self.listen),
         }
     }
 }
@@ -595,6 +812,8 @@ pub struct PointTick<'a> {
 pub struct PointFrame {
     pub id: u64,
     pub point: SourcePoint,
+    /// Plan 274 S4: a named thing's size in the source's fractions.
+    pub size: Option<(f64, f64)>,
     pub look: PointLook,
     pub opacity: f32,
 }
@@ -656,7 +875,13 @@ impl PointControl {
         state.mark.take().is_some()
     }
 
-    fn place(state: &mut PointState, point: SourcePoint, look: Option<PointLook>, now: Instant) {
+    fn place(
+        state: &mut PointState,
+        point: SourcePoint,
+        size: Option<(f64, f64)>,
+        look: Option<PointLook>,
+        now: Instant,
+    ) {
         state.next_id = state.next_id.wrapping_add(1);
         state.mark = Some(PointMark {
             id: state.next_id,
@@ -666,7 +891,41 @@ impl PointControl {
             started_at: now,
             instant: state.settings.reduce_motion,
             source: None,
+            size,
         });
+    }
+
+    /// Plan 274 S4: where the pointer was last seen, to break a tie between
+    /// two equal matches for a name.
+    pub fn latest_pointer(&self) -> Option<SourcePoint> {
+        self.lock().history.latest()
+    }
+
+    /// Plan 274 S4: whether a name heard now is looked for: Point on and
+    /// listening for names.
+    pub fn names_wanted(&self) -> bool {
+        let settings = self.lock().settings;
+        settings.enabled && settings.listen == PointListen::PointingAndNames
+    }
+
+    /// Plan 274 S4: the one place a name found on screen, as a box in the
+    /// source's fractions, marked in `look` (or the chosen look). The mark
+    /// belongs to the screen on air at the next tick, as a heard phrase's
+    /// does.
+    pub fn mark_named(&self, rect: FracRect, look: Option<PointLook>, now: Instant) -> Heard {
+        let mut state = self.lock();
+        if !state.settings.enabled || state.settings.listen != PointListen::PointingAndNames {
+            return Heard::Ignored;
+        }
+        let (x, y) = rect.centre();
+        Self::place(
+            &mut state,
+            SourcePoint { x, y },
+            Some((rect.w, rect.h)),
+            look,
+            now,
+        );
+        Heard::Marked
     }
 
     /// Plan 274 S3: the spot Focus zoom holds while a Zoom-look mark holds
@@ -702,12 +961,15 @@ impl PointControl {
             }
             PointCommand::Point(look) => match state.history.at(said_at, now) {
                 PointerAt::Found(point) => {
-                    Self::place(&mut state, point, look, now);
+                    Self::place(&mut state, point, None, look, now);
                     Heard::Marked
                 }
                 PointerAt::TooLate => Heard::TooLate,
                 PointerAt::Unknown => Heard::NoPointer,
             },
+            // A name is looked for on screen first (`say_point_find`), then
+            // marked with [`Self::mark_named`].
+            PointCommand::Name { .. } => Heard::Ignored,
         }
     }
 
@@ -783,7 +1045,7 @@ impl PointControl {
             if let Some(look) = state.pending_key.take()
                 && let Some(point) = pointer
             {
-                Self::place(&mut state, point, look, now);
+                Self::place(&mut state, point, None, look, now);
             }
         }
         // A mark placed since the last tick (the key just now, or a phrase
@@ -797,6 +1059,7 @@ impl PointControl {
             mark.opacity_at(now).map(|opacity| PointFrame {
                 id: mark.id,
                 point: mark.point,
+                size: mark.size,
                 look: mark.look,
                 opacity,
             })
@@ -853,6 +1116,8 @@ impl PointControl {
                 .mark
                 .is_some_and(|mark| mark.opacity_at(now).is_some()),
             hearing: state.hearing.clone(),
+            listen: state.settings.listen,
+            names_available: crate::say_point_ocr::AVAILABLE,
         }
     }
 
@@ -981,7 +1246,7 @@ mod tests {
             let got = fired(text);
             let expected: Vec<(PointCommand, String)> = expected
                 .iter()
-                .map(|(command, word)| (*command, (*word).to_string()))
+                .map(|(command, word)| (command.clone(), (*word).to_string()))
                 .collect();
             assert_eq!(got, expected, "{text:?}");
         }
@@ -998,6 +1263,180 @@ mod tests {
                 (P, "here".to_string())
             ]
         );
+    }
+
+    fn name(words: &[&str], kind: Option<NameKind>, place: Option<Place>) -> NameQuery {
+        NameQuery {
+            words: words.iter().map(|word| word.to_string()).collect(),
+            kind,
+            line_number: None,
+            place,
+        }
+    }
+
+    fn line_no(number: u32) -> NameQuery {
+        NameQuery {
+            line_number: Some(number),
+            ..NameQuery::default()
+        }
+    }
+
+    /// Plan 274 S4: the names table, each phrase and the one name it
+    /// gives (with its look word, if any, and the word it anchors on).
+    #[test]
+    fn the_names_table() {
+        use NameKind::{Button, Error, Field, Link, Tab};
+        let named = |query: NameQuery, look: Option<PointLook>| PointCommand::Name { query, look };
+        let table: Vec<(&str, Option<(PointCommand, &str)>)> = vec![
+            (
+                "the Save button",
+                Some((named(name(&["save"], Some(Button), None), None), "the")),
+            ),
+            (
+                "click the save button.",
+                Some((named(name(&["save"], Some(Button), None), None), "the")),
+            ),
+            (
+                "the save button at the bottom",
+                Some((
+                    named(name(&["save"], Some(Button), Some(Place::Bottom)), None),
+                    "the",
+                )),
+            ),
+            (
+                "the deploy button in the bottom right corner",
+                Some((
+                    named(
+                        name(&["deploy"], Some(Button), Some(Place::BottomRight)),
+                        None,
+                    ),
+                    "the",
+                )),
+            ),
+            (
+                "the error",
+                Some((named(name(&[], Some(Error), None), None), "the")),
+            ),
+            (
+                "the error at the bottom",
+                Some((
+                    named(name(&[], Some(Error), Some(Place::Bottom)), None),
+                    "the",
+                )),
+            ),
+            (
+                "the mismatched types error",
+                Some((
+                    named(name(&["mismatched", "types"], Some(Error), None), None),
+                    "the",
+                )),
+            ),
+            (
+                "highlight the error",
+                Some((
+                    named(name(&[], Some(Error), None), Some(PointLook::Highlight)),
+                    "the",
+                )),
+            ),
+            ("line 40", Some((named(line_no(40), None), "line"))),
+            (
+                "zoom in on line 40",
+                Some((named(line_no(40), Some(PointLook::Zoom)), "line")),
+            ),
+            (
+                "circle where it says release notes",
+                Some((
+                    named(
+                        name(&["release", "notes"], None, None),
+                        Some(PointLook::Circle),
+                    ),
+                    "where",
+                )),
+            ),
+            (
+                "where it says deploy failed and then we retry",
+                Some((
+                    named(name(&["deploy", "failed"], None, None), None),
+                    "where",
+                )),
+            ),
+            (
+                "where it said budget on the left",
+                Some((
+                    named(name(&["budget"], None, Some(Place::Left)), None),
+                    "where",
+                )),
+            ),
+            (
+                "the docs link",
+                Some((named(name(&["docs"], Some(Link), None), None), "the")),
+            ),
+            (
+                "the billing tab",
+                Some((named(name(&["billing"], Some(Tab), None), None), "the")),
+            ),
+            (
+                "the project name field",
+                Some((
+                    named(name(&["project", "name"], Some(Field), None), None),
+                    "the",
+                )),
+            ),
+            // A bare one-word place is talk (Neon review, #3282); a bare
+            // corner, or a part word after it, is a place.
+            (
+                "the save button, right?",
+                Some((named(name(&["save"], Some(Button), None), None), "the")),
+            ),
+            ("line 40 top", Some((named(line_no(40), None), "line"))),
+            (
+                "where it says top",
+                Some((named(name(&["top"], None, None), None), "where")),
+            ),
+            (
+                "the save button top right",
+                Some((
+                    named(name(&["save"], Some(Button), Some(Place::TopRight)), None),
+                    "the",
+                )),
+            ),
+            (
+                "the save button left side",
+                Some((
+                    named(name(&["save"], Some(Button), Some(Place::Left)), None),
+                    "the",
+                )),
+            ),
+            // Not names.
+            ("the button", None),
+            ("the next line", None),
+            ("the first error", None),
+            ("the other button", None),
+            ("line forty", None),
+            ("line 123456", None),
+            ("on the line", None),
+            ("the line", None),
+            ("where it says", None),
+            ("the build is slow", None),
+            ("highlight the", None),
+        ];
+        for (text, expected) in table {
+            let got = fired(text);
+            let expected: Vec<(PointCommand, String)> = expected
+                .into_iter()
+                .map(|(command, word)| (command, word.to_string()))
+                .collect();
+            assert_eq!(got, expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_and_a_point_in_one_utterance_both_fire() {
+        let got = fired("look at this, and then the deploy button");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], (P, "this".to_string()));
+        assert!(got[1].0.is_name());
+        assert!(!got[0].0.is_name());
     }
 
     #[test]
@@ -1123,6 +1562,7 @@ mod tests {
             started_at: Instant::now(),
             instant,
             source: None,
+            size: None,
         }
     }
 

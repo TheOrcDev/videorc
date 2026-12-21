@@ -2866,6 +2866,22 @@ fn point_canvas_position(
     background_image_source: Option<&CompositorImageSource>,
     point: crate::focus_zoom::SourcePoint,
 ) -> Option<(f64, f64)> {
+    let (x, y, visible) =
+        point_canvas_mapping(snapshot, canvas, screen, background_image_source, point)?;
+    visible.then_some((x, y))
+}
+
+/// [`point_canvas_position`]'s mapping, for any point of the source: where
+/// it lands on the canvas, and whether it is shown there (inside the crop
+/// and on the canvas). A named thing's corners may be cropped away while
+/// its middle shows (plan 274 S4).
+fn point_canvas_mapping(
+    snapshot: &CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_image_source: Option<&CompositorImageSource>,
+    point: crate::focus_zoom::SourcePoint,
+) -> Option<(f64, f64, bool)> {
     let scene = snapshot.scene.as_ref()?;
     let source = &scene.sources[crate::focus_zoom::base_source_index(scene)?];
     let (width, height) = canvas;
@@ -2906,20 +2922,172 @@ fn point_canvas_position(
     let x = point.x * f64::from(source_width);
     let y = point.y * f64::from(source_height);
     let slack = 0.5;
-    if x < fit.source_x - slack
-        || y < fit.source_y - slack
-        || x > fit.source_x + fit.source_width + slack
-        || y > fit.source_y + fit.source_height + slack
-    {
-        return None;
-    }
+    let in_crop = x >= fit.source_x - slack
+        && y >= fit.source_y - slack
+        && x <= fit.source_x + fit.source_width + slack
+        && y <= fit.source_y + fit.source_height + slack;
     let mut canvas_x = fit.x as f64 + (x - fit.source_x) * f64::from(fit.width) / fit.source_width;
     if options.mirror_x {
         canvas_x = 2.0 * fit.x as f64 + f64::from(fit.width) - canvas_x;
     }
     let canvas_y = fit.y as f64 + (y - fit.source_y) * f64::from(fit.height) / fit.source_height;
-    ((0.0..=f64::from(width)).contains(&canvas_x) && (0.0..=f64::from(height)).contains(&canvas_y))
-        .then_some((canvas_x, canvas_y))
+    let on_canvas = (0.0..=f64::from(width)).contains(&canvas_x)
+        && (0.0..=f64::from(height)).contains(&canvas_y);
+    Some((canvas_x, canvas_y, in_crop && on_canvas))
+}
+
+/// Plan 274 S4: how far a named thing's box is padded, in canvas pixels:
+/// 12 at 1080p, by the shorter side as the ring is.
+fn point_box_padding(canvas: (u32, u32)) -> f64 {
+    12.0 * (f64::from(canvas.0.min(canvas.1).max(1)) / 1080.0).clamp(0.25, 4.0)
+}
+
+/// Plan 274 S4: a named thing's box on a canvas, in whole canvas pixels
+/// (left, top, width, height): its corners mapped as a point is, padded,
+/// and kept `inset` pixels inside the canvas so what is drawn around it
+/// fits. `None` for a mark at the pointer, or when the box's middle is
+/// cropped away or off the canvas.
+fn point_canvas_box(
+    frame: &crate::say_point::PointFrame,
+    snapshot: &CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_image_source: Option<&CompositorImageSource>,
+    inset: f64,
+) -> Option<(i64, i64, i64, i64)> {
+    let (width, height) = frame.size?;
+    point_canvas_position(
+        snapshot,
+        canvas,
+        screen,
+        background_image_source,
+        frame.point,
+    )?;
+    let corner = |dx: f64, dy: f64| {
+        point_canvas_mapping(
+            snapshot,
+            canvas,
+            screen,
+            background_image_source,
+            crate::focus_zoom::SourcePoint {
+                x: frame.point.x + dx * width / 2.0,
+                y: frame.point.y + dy * height / 2.0,
+            },
+        )
+        .map(|(x, y, _)| (x, y))
+    };
+    let (x0, y0) = corner(-1.0, -1.0)?;
+    let (x1, y1) = corner(1.0, 1.0)?;
+    let pad = point_box_padding(canvas);
+    let (canvas_width, canvas_height) = (f64::from(canvas.0), f64::from(canvas.1));
+    let left = (x0.min(x1) - pad).max(inset);
+    let right = (x0.max(x1) + pad).min(canvas_width - inset);
+    let top = (y0.min(y1) - pad).max(inset);
+    let bottom = (y0.max(y1) + pad).min(canvas_height - inset);
+    let (left, top) = (left.round() as i64, top.round() as i64);
+    let (box_width, box_height) = (right.round() as i64 - left, bottom.round() as i64 - top);
+    (box_width >= 2 && box_height >= 2).then_some((left, top, box_width, box_height))
+}
+
+/// Plan 274 S4: a bitmap drawn for one named box on one canvas, kept while
+/// the next marks may reuse it. The canvas is part of the key: the stroke,
+/// glow and feather scale with it, so two legs at different sizes with the
+/// same box never share a bitmap (Neon review, #3282).
+fn point_sized_bitmap(
+    tag: u64,
+    canvas: (u32, u32),
+    size: (u32, u32),
+    draw: impl FnOnce() -> Option<crate::overlay_raster::OverlayImage>,
+    swap_to_bgra: bool,
+) -> Option<Arc<BannerBitmap>> {
+    type Key = (u64, (u32, u32), (u32, u32));
+    type Sized = StdMutex<Vec<(Key, Arc<BannerBitmap>)>>;
+    static SIZED: std::sync::LazyLock<Sized> = std::sync::LazyLock::new(StdMutex::default);
+    // Every bitmap drawn gets its own revision, so a texture slot never
+    // keeps one bitmap's pixels for another.
+    static DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let key = (tag, canvas, size);
+    let mut cache = SIZED.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, bitmap)) = cache.iter().find(|(cached, _)| *cached == key) {
+        return Some(Arc::clone(bitmap));
+    }
+    let image = draw()?;
+    let mut bgra = image.rgba;
+    if swap_to_bgra {
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    }
+    let bitmap = Arc::new(BannerBitmap {
+        width: image.width,
+        height: image.height,
+        bgra: Arc::new(bgra),
+        revision: tag | (DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF),
+    });
+    // A few legs, each with a ring and a box at most.
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push((key, Arc::clone(&bitmap)));
+    Some(bitmap)
+}
+
+/// Plan 274 S4: the ring around a named thing on one leg.
+fn point_box_ring_draw(
+    frame: &crate::say_point::PointFrame,
+    snapshot: &CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_image_source: Option<&CompositorImageSource>,
+) -> Option<BannerDraw> {
+    use crate::overlay_raster::point_ring::{point_box_ring, point_box_ring_size};
+    // The ring's reach around the box: kept on the canvas whole, so the
+    // ring sits exactly on the box at an edge too.
+    let reach = {
+        let size = point_box_ring_size(canvas.0, canvas.1, 2, 2);
+        f64::from(size.width - 2) / 2.0
+    };
+    let (left, top, box_width, box_height) = point_canvas_box(
+        frame,
+        snapshot,
+        canvas,
+        screen,
+        background_image_source,
+        reach,
+    )?;
+    let size = (box_width as u32, box_height as u32);
+    let bitmap = point_sized_bitmap(
+        0x504f_4252_0000_0000,
+        canvas,
+        size,
+        || point_box_ring(canvas.0, canvas.1, size.0, size.1),
+        true,
+    )?;
+    let (canvas_width, canvas_height) = (f64::from(canvas.0.max(1)), f64::from(canvas.1.max(1)));
+    // Never a clamp with its bounds crossed (Neon review, #3282).
+    if f64::from(bitmap.width) > canvas_width || f64::from(bitmap.height) > canvas_height {
+        return None;
+    }
+    let x = left as f64 + box_width as f64 / 2.0 - f64::from(bitmap.width) / 2.0;
+    let y = top as f64 + box_height as f64 / 2.0 - f64::from(bitmap.height) / 2.0;
+    let (x, y) = (
+        x.round().clamp(0.0, canvas_width - f64::from(bitmap.width)),
+        y.round()
+            .clamp(0.0, canvas_height - f64::from(bitmap.height)),
+    );
+    Some(BannerDraw {
+        image: (bitmap.width, bitmap.height),
+        slot: point_mark_metal_slot(),
+        rect: OverlayRect::new(
+            x / canvas_width,
+            y / canvas_height,
+            f64::from(bitmap.width) / canvas_width,
+            f64::from(bitmap.height) / canvas_height,
+        ),
+        bitmap,
+        opacity: frame.opacity,
+        scales_to_rect: false,
+    })
 }
 
 /// Plan 274 S1: the Point ring a leg draws this tick, as the first (lowest)
@@ -2936,6 +3104,9 @@ fn point_mark_draw(
     background_image_source: Option<&CompositorImageSource>,
 ) -> Option<BannerDraw> {
     let frame = frame?;
+    if frame.size.is_some() {
+        return point_box_ring_draw(frame, snapshot?, canvas, screen, background_image_source);
+    }
     let (centre_x, centre_y) = point_canvas_position(
         snapshot?,
         canvas,
@@ -3054,21 +3225,64 @@ fn point_highlight_draws(
     screen: Option<(u32, u32)>,
     background_image_source: Option<&CompositorImageSource>,
 ) -> Vec<BannerDraw> {
-    let Some((centre_x, centre_y)) = point_canvas_position(
-        snapshot,
-        canvas,
-        screen,
-        background_image_source,
-        frame.point,
-    ) else {
-        return Vec::new();
+    // Plan 274 S4: a named thing gets a box its own size, kept far enough
+    // inside the canvas that its soft edge fits too: a full-width error
+    // line is clamped, never dropped (Neon review, #3282). One more pixel
+    // covers the box's rounding and the even size.
+    let (centre, hole) = if frame.size.is_some() {
+        let reach = {
+            let size = crate::overlay_raster::point_highlight::point_highlight_box_size(
+                canvas.0, canvas.1, 2, 2,
+            );
+            f64::from(size.width - 2) / 2.0 + 1.0
+        };
+        let Some((left, top, box_width, box_height)) = point_canvas_box(
+            frame,
+            snapshot,
+            canvas,
+            screen,
+            background_image_source,
+            reach,
+        ) else {
+            return Vec::new();
+        };
+        let size = (box_width as u32, box_height as u32);
+        let hole = point_sized_bitmap(
+            0x504f_4842_0000_0000,
+            canvas,
+            size,
+            || {
+                crate::overlay_raster::point_highlight::point_highlight_box(
+                    canvas.0, canvas.1, size.0, size.1,
+                )
+            },
+            false,
+        );
+        (
+            Some((
+                left as f64 + box_width as f64 / 2.0,
+                top as f64 + box_height as f64 / 2.0,
+            )),
+            hole,
+        )
+    } else {
+        (
+            point_canvas_position(
+                snapshot,
+                canvas,
+                screen,
+                background_image_source,
+                frame.point,
+            ),
+            point_highlight_bitmap(canvas),
+        )
     };
-    let Some(hole) = point_highlight_bitmap(canvas) else {
+    let (Some((centre_x, centre_y)), Some(hole)) = (centre, hole) else {
         return Vec::new();
     };
     let (canvas_width, canvas_height) = (i64::from(canvas.0.max(1)), i64::from(canvas.1.max(1)));
     let (hole_width, hole_height) = (i64::from(hole.width), i64::from(hole.height));
-    if hole_width >= canvas_width || hole_height >= canvas_height {
+    if hole_width > canvas_width || hole_height > canvas_height {
         return Vec::new();
     }
     // Even pixels, as the box's size is: on the CPU path's 4:2:0 canvas an
@@ -3574,6 +3788,17 @@ impl CompositorRuntime {
         }
     }
 
+    /// Plan 274 S4: whether a mark could show on air now, the pointer
+    /// aside (a name needs none): a named thing is read and marked only
+    /// then (Neon review, #3282).
+    pub(crate) fn point_marks_can_show(&self, hidden: bool) -> bool {
+        crate::say_point::unavailable_reason(crate::say_point::PointWorld {
+            pointer_readable: true,
+            ..self.point_world(hidden)
+        })
+        .is_none()
+    }
+
     fn point_status(&self, hidden: bool) -> crate::protocol::PointStatus {
         self.point.status(self.point_world(hidden), Instant::now())
     }
@@ -3603,7 +3828,13 @@ pub async fn set_point(
         params.consent,
         crate::account::stored_session_token().is_some(),
     );
-    state.compositor.lock().await.point.set(&params);
+    let point = state.compositor.lock().await.point.clone();
+    point.set(&params);
+    // Plan 274 S4: the reader's first request compiles its model; do it
+    // now, off the render and RPC paths, not when the first name is said.
+    if point.names_wanted() {
+        crate::say_point_ocr::warm();
+    }
     // One `point.changed` for the whole change (Neon review, #3278).
     crate::captions::sync_listen_for_point_quiet(state).await;
     let status = point_status(state).await;
@@ -3672,19 +3903,23 @@ pub async fn test_point_utterance(
     let start = -ago;
     let end = start + duration;
     let now = Instant::now();
-    let heard: Vec<String> = crate::say_point::parse(&params.text)
-        .into_iter()
-        .map(|phrase| {
-            let offset =
-                crate::say_point::estimate_word_offset(start, end, &params.text, phrase.anchor);
-            let heard = control.hear(
-                phrase.command,
-                crate::say_point::said_at(now, 0.0, offset),
-                now,
-            );
-            format!("{heard:?}")
-        })
-        .collect();
+    let mut heard = Vec::new();
+    for phrase in crate::say_point::parse(&params.text) {
+        // Plan 274 S4: a name is looked for now, and its outcome answered.
+        if let crate::say_point::PointCommand::Name { query, look } = phrase.command {
+            let named = crate::say_point_ocr::find_and_mark(state, query, look).await;
+            heard.push(format!("{named:?}"));
+            continue;
+        }
+        let offset =
+            crate::say_point::estimate_word_offset(start, end, &params.text, phrase.anchor);
+        let outcome = control.hear(
+            phrase.command,
+            crate::say_point::said_at(now, 0.0, offset),
+            now,
+        );
+        heard.push(format!("{outcome:?}"));
+    }
     serde_json::json!({ "heard": heard })
 }
 
@@ -18391,6 +18626,7 @@ mod tests {
         let frame = crate::say_point::PointFrame {
             id: 1,
             point: SourcePoint { x: 0.5, y: 0.75 },
+            size: None,
             look: crate::protocol::PointLook::Circle,
             opacity: 1.0,
         };
@@ -18447,6 +18683,7 @@ mod tests {
         let frame = |look, x, y| crate::say_point::PointFrame {
             id: 1,
             point: SourcePoint { x, y },
+            size: None,
             look,
             opacity: 0.6,
         };
@@ -18531,6 +18768,77 @@ mod tests {
         assert!(point_mark_draws(None, Some(&snapshot), (1920, 1080), screen, None).is_empty());
     }
 
+    /// Neon review (#3282): a named box's bitmap belongs to its canvas, so
+    /// legs at different sizes never share one, and a box as wide as the
+    /// picture is kept on every leg (clamped, never dropped, never a panic).
+    #[test]
+    fn named_box_marks_belong_to_their_canvas_and_keep_on_it() {
+        use crate::focus_zoom::SourcePoint;
+        use crate::protocol::PointLook;
+        let drawn = std::cell::Cell::new(0);
+        let draw = || {
+            drawn.set(drawn.get() + 1);
+            crate::overlay_raster::point_ring::point_box_ring(1920, 1080, 100, 40)
+        };
+        let tag = 0x504f_5445_0000_0000;
+        let hd = point_sized_bitmap(tag, (1920, 1080), (100, 40), draw, true).unwrap();
+        let again = point_sized_bitmap(tag, (1920, 1080), (100, 40), draw, true).unwrap();
+        assert!(Arc::ptr_eq(&hd, &again));
+        assert_eq!(drawn.get(), 1);
+        let uhd = point_sized_bitmap(tag, (3840, 2160), (100, 40), draw, true).unwrap();
+        assert!(!Arc::ptr_eq(&hd, &uhd));
+        assert_ne!(hd.revision, uhd.revision);
+        assert_eq!(drawn.get(), 2);
+
+        let snapshot = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        let screen = Some((1920, 1080));
+        // A line across the whole screen.
+        let line = |look| crate::say_point::PointFrame {
+            id: 1,
+            point: SourcePoint { x: 0.5, y: 0.5 },
+            size: Some((1.0, 0.05)),
+            look,
+            opacity: 1.0,
+        };
+        for canvas in [
+            (1920, 1080),
+            (1080, 1920),
+            (3840, 2160),
+            (1279, 719),
+            (640, 360),
+        ] {
+            let highlight = point_mark_draws(
+                Some(&line(PointLook::Highlight)),
+                Some(&snapshot),
+                canvas,
+                screen,
+                None,
+            );
+            let hole = highlight
+                .last()
+                .unwrap_or_else(|| panic!("Highlight drawn: {canvas:?}"));
+            assert_eq!(hole.slot, point_mark_metal_slot(), "{canvas:?}");
+            let (x, y, w, h) = hole.draw_rect(canvas.0, canvas.1);
+            assert!(
+                x + w <= canvas.0 as usize && y + h <= canvas.1 as usize,
+                "{canvas:?}"
+            );
+            if let Some(ring) = point_mark_draw(
+                Some(&line(PointLook::Circle)),
+                Some(&snapshot),
+                canvas,
+                screen,
+                None,
+            ) {
+                let (x, y, w, h) = ring.draw_rect(canvas.0, canvas.1);
+                assert!(
+                    x + w <= canvas.0 as usize && y + h <= canvas.1 as usize,
+                    "{canvas:?}"
+                );
+            }
+        }
+    }
+
     /// Plan 274 S3: the solid blend dims exactly its rect, luma and chroma,
     /// and leaves the rest of the canvas as it was.
     #[test]
@@ -18588,6 +18896,7 @@ mod tests {
         let frame = |x, y| crate::say_point::PointFrame {
             id: 1,
             point: SourcePoint { x, y },
+            size: None,
             look: crate::protocol::PointLook::Circle,
             opacity: 0.5,
         };
@@ -18718,6 +19027,7 @@ mod tests {
         let frame = crate::say_point::PointFrame {
             id: 1,
             point: SourcePoint { x: 0.5, y: 0.5 },
+            size: None,
             look: crate::protocol::PointLook::Circle,
             opacity: 1.0,
         };
@@ -23641,6 +23951,38 @@ mod tests {
         assert_eq!(result.timings.gpu_readbacks, 0);
         assert_eq!(result.timings.bgra_bytes_copied, 0);
         assert_eq!(result.timings.yuv_frames_converted, 0);
+    }
+
+    /// Neon review (#3282): a name said while no mark could show (here: no
+    /// scene with a screen on air) reads nothing and says nothing.
+    #[tokio::test]
+    async fn a_name_reads_nothing_while_no_mark_could_show() {
+        let state = test_state();
+        {
+            let compositor = state.compositor.lock().await;
+            compositor.point.set(&crate::protocol::PointSetParams {
+                enabled: Some(true),
+                listen: Some(crate::protocol::PointListen::PointingAndNames),
+                ..Default::default()
+            });
+            assert!(compositor.point.names_wanted());
+            assert!(!compositor.point_marks_can_show(false));
+        }
+        let Some(crate::say_point::PointCommand::Name { query, look }) =
+            crate::say_point::parse("the save button")
+                .into_iter()
+                .next()
+                .map(|phrase| phrase.command)
+        else {
+            panic!("a name");
+        };
+        let named = crate::say_point_ocr::find_and_mark(&state, query, look).await;
+        let expected = if crate::say_point_ocr::AVAILABLE {
+            crate::say_point_ocr::Named::OffAir
+        } else {
+            crate::say_point_ocr::Named::Ignored
+        };
+        assert_eq!(named, expected);
     }
 
     /// Plan 274 S1: the Point here key with the debug pointer at (0.25,
@@ -32783,6 +33125,7 @@ mod banner_tests {
         let frame = crate::say_point::PointFrame {
             id: 1,
             point: crate::focus_zoom::SourcePoint { x: 0.5, y: 0.5 },
+            size: None,
             look: crate::protocol::PointLook::Highlight,
             opacity: 1.0,
         };

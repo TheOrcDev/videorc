@@ -3447,6 +3447,9 @@ pub struct CaptionsCoordinator {
     /// consent, Premium and signed in). A listener that ends leaves the
     /// stream open while this holds it (`sync_listen_for_point`).
     point_voice_wanted: bool,
+    /// Plan 274 S4: Point listens for names too (and this computer reads the
+    /// screen), so a name in a partial transcript holds what follows it.
+    point_names_wanted: bool,
     language: Option<String>,
     /// Orders delayed capture auto-start against explicit stop/start, capture
     /// stop, sign-out, and shutdown. A queued task may commit only the exact
@@ -4238,7 +4241,12 @@ async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointH
     );
     let hearing = match block {
         None => {
-            state.captions.lock().await.point_voice_wanted = true;
+            {
+                let mut coordinator = state.captions.lock().await;
+                coordinator.point_voice_wanted = true;
+                coordinator.point_names_wanted =
+                    crate::say_point_ocr::AVAILABLE && control.names_wanted();
+            }
             let listening = start_listen_for_cohost(state, "point").await;
             point_hearing_of(&listening)
         }
@@ -4247,6 +4255,7 @@ async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointH
                 let mut coordinator = state.captions.lock().await;
                 let held = coordinator.point_voice_wanted;
                 coordinator.point_voice_wanted = false;
+                coordinator.point_names_wanted = false;
                 (held, coordinator.marker_started_at.is_some())
             };
             // Neon re-review (#3278): a Sidekick session with listening off
@@ -4320,6 +4329,7 @@ fn point_phrases_due(
     item: &RealtimeCaptionItem,
     transcript: &str,
     end_seconds: f64,
+    final_part: bool,
 ) -> Option<PointDue> {
     if !point_audio_owned(session, coordinator, item.mark_target.as_ref())
         // "Sidekick, mark this" is the voice markers'.
@@ -4332,26 +4342,49 @@ fn point_phrases_due(
         item.offset_seconds,
         end_seconds,
         item.point_fired,
+        final_part,
+        coordinator.point_names_wanted,
     )
 }
 
-/// The pure half of [`point_phrases_due`].
-fn point_due_in(transcript: &str, start: f64, end: f64, fired: usize) -> Option<PointDue> {
+/// The pure half of [`point_phrases_due`]. A partial acts on its commands
+/// up to the first name (plan 274 S4): a name's words and its place may
+/// still grow ("line 4" becomes "line 40", "the error" gains "at the
+/// bottom"), so it and what follows wait for a later part or the final.
+/// The fired count stays a prefix of the final's commands. With names off
+/// (`names`), a name holds nothing: a pointing phrase after something that
+/// sounds like one acts at once (Neon review, #3282).
+fn point_due_in(
+    transcript: &str,
+    start: f64,
+    end: f64,
+    fired: usize,
+    final_part: bool,
+    names: bool,
+) -> Option<PointDue> {
     let phrases = crate::say_point::parse(transcript);
-    if phrases.len() <= fired {
+    let ready = if final_part || !names {
+        phrases.len()
+    } else {
+        phrases
+            .iter()
+            .position(|phrase| phrase.command.is_name())
+            .unwrap_or(phrases.len())
+    };
+    if ready <= fired {
         return None;
     }
     Some(PointDue {
-        phrases: phrases[fired..]
+        phrases: phrases[fired..ready]
             .iter()
             .map(|phrase| {
                 (
-                    phrase.command,
+                    phrase.command.clone(),
                     crate::say_point::estimate_word_offset(start, end, transcript, phrase.anchor),
                 )
             })
             .collect(),
-        fired: phrases.len(),
+        fired: ready,
     })
 }
 
@@ -4360,8 +4393,36 @@ fn point_due_in(transcript: &str, start: f64, end: f64, fired: usize) -> Option<
 /// was said. Never logs the words.
 async fn deliver_point_phrases(state: &AppState, due: PointDue, now_offset: f64) {
     let control = state.compositor.lock().await.point.clone();
-    let now = std::time::Instant::now();
-    for (command, offset) in due.phrases {
+    hear_in_order(
+        state.clone(),
+        control,
+        due.phrases.into_iter(),
+        std::time::Instant::now(),
+        now_offset,
+    );
+}
+
+/// Hand `phrases` to Point in the order they were said. Plan 274 S4: a name
+/// is looked for on screen off this task (the reader takes the newest
+/// frame, so the word's time doesn't matter), and what was said after it
+/// waits for that look, so "the error, never mind" never marks after the
+/// clear (Neon review, #3282).
+fn hear_in_order(
+    state: AppState,
+    control: std::sync::Arc<crate::say_point::PointControl>,
+    mut phrases: std::vec::IntoIter<(crate::say_point::PointCommand, f64)>,
+    now: std::time::Instant,
+    now_offset: f64,
+) {
+    while let Some((command, offset)) = phrases.next() {
+        if let crate::say_point::PointCommand::Name { query, look } = command {
+            tokio::spawn(async move {
+                let named = crate::say_point_ocr::find_and_mark(&state, query, look).await;
+                tracing::debug!(?named, "Point looked for a name");
+                hear_in_order(state, control, phrases, now, now_offset);
+            });
+            return;
+        }
         let heard = control.hear(
             command,
             crate::say_point::said_at(now, now_offset, offset),
@@ -4515,20 +4576,130 @@ mod point_listen_tests {
 
     #[test]
     fn a_partial_and_its_final_act_once() {
-        let partial = point_due_in("okay look at this", 10.0, 11.0, 0).expect("due");
+        let partial = point_due_in("okay look at this", 10.0, 11.0, 0, false, true).expect("due");
         assert_eq!(partial.fired, 1);
         assert_eq!(partial.phrases.len(), 1);
         assert!(partial.phrases[0].1 > 10.5 && partial.phrases[0].1 < 11.0);
         // The final carries the same phrase: nothing new.
         assert_eq!(
-            point_due_in("Okay, look at this error.", 10.0, 11.4, partial.fired),
+            point_due_in(
+                "Okay, look at this error.",
+                10.0,
+                11.4,
+                partial.fired,
+                true,
+                true
+            ),
             None
         );
         // A clear said later in the same utterance is new.
-        let later = point_due_in("Okay, look at this. Never mind.", 10.0, 12.0, 1).expect("due");
+        let later = point_due_in(
+            "Okay, look at this. Never mind.",
+            10.0,
+            12.0,
+            1,
+            false,
+            true,
+        )
+        .expect("due");
         assert_eq!(later.phrases[0].0, crate::say_point::PointCommand::Clear);
         assert_eq!(later.fired, 2);
-        assert_eq!(point_due_in("this is fine", 0.0, 1.0, 0), None);
+        assert_eq!(point_due_in("this is fine", 0.0, 1.0, 0, true, true), None);
+    }
+
+    /// Plan 274 S4: a name waits for the final (its words and its place may
+    /// still grow), and so does everything said after it; the final then
+    /// acts on the name once, with its whole place.
+    #[test]
+    fn a_name_waits_for_the_final_and_acts_once() {
+        use crate::say_point::{NameKind, Place, PointCommand};
+        // The partial: the pointing phrase before the name acts now.
+        let partial = point_due_in(
+            "look at this and the error at the",
+            0.0,
+            2.0,
+            0,
+            false,
+            true,
+        )
+        .expect("due");
+        assert_eq!(partial.fired, 1);
+        assert_eq!(partial.phrases[0].0, PointCommand::Point(None));
+        // A later partial still holds the name.
+        assert_eq!(
+            point_due_in(
+                "look at this and the error at the bottom",
+                0.0,
+                2.4,
+                1,
+                false,
+                true
+            ),
+            None
+        );
+        let done = point_due_in(
+            "Look at this, and the error at the bottom.",
+            0.0,
+            2.6,
+            1,
+            true,
+            true,
+        )
+        .expect("due");
+        assert_eq!(done.fired, 2);
+        let PointCommand::Name { query, look } = &done.phrases[0].0 else {
+            panic!("a name: {:?}", done.phrases);
+        };
+        assert_eq!(query.kind, Some(NameKind::Error));
+        assert_eq!(query.place, Some(Place::Bottom));
+        assert_eq!(*look, None);
+        // The final again: nothing new.
+        assert_eq!(
+            point_due_in(
+                "Look at this, and the error at the bottom.",
+                0.0,
+                2.6,
+                2,
+                true,
+                true
+            ),
+            None
+        );
+    }
+
+    /// Neon review (#3282): with names off (the default "Pointing"), what
+    /// sounds like a name holds nothing back: "look at this" after it acts
+    /// on the partial, inside the pointer's history.
+    #[test]
+    fn with_names_off_a_name_holds_nothing_back() {
+        use crate::say_point::PointCommand;
+        let due = point_due_in(
+            "the error happened so look at this",
+            0.0,
+            2.0,
+            0,
+            false,
+            false,
+        )
+        .expect("due");
+        assert_eq!(due.fired, due.phrases.len());
+        assert!(
+            due.phrases
+                .iter()
+                .any(|(command, _)| *command == PointCommand::Point(None)),
+            "{:?}",
+            due.phrases
+        );
+        // With names on, the same partial waits at the name.
+        let held = point_due_in(
+            "the error happened so look at this",
+            0.0,
+            2.0,
+            0,
+            false,
+            true,
+        );
+        assert_eq!(held, None);
     }
 }
 
@@ -8070,6 +8241,7 @@ async fn handle_realtime_event(
                     item,
                     &transcript,
                     timeline.audio_sent_seconds(),
+                    false,
                 );
                 if session.presenting() {
                     session.state.emit_event(
@@ -8126,7 +8298,9 @@ async fn handle_realtime_event(
                 // only for the current capture (a late final from an earlier
                 // one never marks this one).
                 let point_due = (item.capture_epoch == coordinator.capture_epoch)
-                    .then(|| point_phrases_due(session, &coordinator, &item, &transcript, end))
+                    .then(|| {
+                        point_phrases_due(session, &coordinator, &item, &transcript, end, true)
+                    })
                     .flatten();
                 // Presentation is read under the coordinator lock that
                 // `captions.stop` flips it under: a final never lands after

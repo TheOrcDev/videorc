@@ -7,6 +7,8 @@
 //! (its own too: a mark coming and going, Hide screen, the listening), so the
 //! app shows what the backend holds, never what it asked for.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::{Map, Value, json};
 pub use videorc_protocol::{PointHearing, PointLook, PointStatus};
 
@@ -52,7 +54,7 @@ pub const DEFAULT_HOLD_MS: u32 = 3_000;
 /// The phrases the popover lists, in the order a streamer tries them. A
 /// plain pointing phrase marks in the chosen Look; a look word always draws
 /// its own look (D3).
-pub const SAY_EXAMPLES: [(&str, &str); 7] = [
+pub const SAY_EXAMPLES: [(&str, &str); 9] = [
     (
         "\u{201c}Look at this\u{201d}",
         "Marks where your pointer is, in your Look.",
@@ -67,6 +69,14 @@ pub const SAY_EXAMPLES: [(&str, &str); 7] = [
     (
         "\u{201c}Zoom in on this\u{201d}",
         "Zooms in on it, then back out.",
+    ),
+    (
+        "\u{201c}The Save button\u{201d}",
+        "Marks the one place on screen it names, with names on.",
+    ),
+    (
+        "\u{201c}The error at the bottom\u{201d}",
+        "A place word narrows it down.",
     ),
     ("\u{201c}Never mind\u{201d}", "Takes the mark away."),
 ];
@@ -103,8 +113,8 @@ pub fn hold_label(hold_ms: u32) -> String {
     }
 }
 
-/// What Point listens for. Names ("the Save button") arrive in plan 274
-/// S4; until then the choice is kept but the control offers only pointing.
+/// What Point listens for. Names ("the Save button", plan 274 S4) are
+/// offered where the computer reads the screen ([`names_available`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PointListen {
     #[default]
@@ -136,8 +146,10 @@ impl PointListen {
     }
 }
 
-/// Why "Pointing and names" can't be chosen yet.
-pub const NAMES_LATER_LINE: &str = "Naming things on screen comes in a later update.";
+/// Why "Pointing and names" can't be chosen on this computer yet (plan 274
+/// S5 brings Windows and Linux).
+pub const NAMES_LATER_LINE: &str =
+    "Naming things on screen comes to this computer in a later update.";
 
 /// Point's settings kept with the Studio's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,15 +212,32 @@ impl PointPrefs {
         studio.set(SETTINGS_FIELD, Value::Object(field));
     }
 
-    /// `point.set` with these prefs and the cloud AI consent the app holds.
-    pub fn params(self, consent: bool) -> Value {
+    /// `point.set` with these prefs, the cloud AI consent the app holds and
+    /// the system's Reduce Motion (a Zoom mark cuts instead of easing).
+    pub fn params(self, consent: bool, reduce_motion: bool) -> Value {
         json!({
             "enabled": self.enabled,
             "look": self.look,
             "holdMs": self.hold_ms,
             "consent": consent,
+            "listen": self.listen.value(),
+            "reduceMotion": reduce_motion,
         })
     }
+}
+
+/// The system's Reduce Motion, as the app last read it (macOS; off where the
+/// app can't read it). The app owns reading it; every `point.set` carries it.
+static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// Keep the system's Reduce Motion; true when it changed, so the caller
+/// syncs Point.
+pub fn set_reduce_motion(on: bool) -> bool {
+    REDUCE_MOTION.swap(on, Ordering::Relaxed) != on
+}
+
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(Ordering::Relaxed)
 }
 
 /// The honest line under the toggle: why a mark can't show, why saying it
@@ -273,6 +302,12 @@ pub fn hearing_line(hearing: &PointHearing) -> Option<String> {
         }
     };
     Some(line.to_string())
+}
+
+/// Whether this computer reads the words on screen, so "Pointing and
+/// names" can be chosen (plan 274 S4: the backend says so).
+pub fn names_available(status: Option<&PointStatus>) -> bool {
+    status.is_some_and(|status| status.names_available)
 }
 
 /// Whether the line asks for Premium (the popover adds "View Premium").
@@ -346,7 +381,9 @@ impl<B: StudioBackend> Studio<B> {
         if !self.watch().borrow().settings.hydrated {
             return self.point_status().await;
         }
-        let params = self.point_prefs().params(self.point_consent());
+        let params = self
+            .point_prefs()
+            .params(self.point_consent(), reduce_motion());
         self.send_point(SET_METHOD, params).await
     }
 
@@ -463,14 +500,44 @@ mod tests {
             enabled: true,
             ..PointPrefs::default()
         }
-        .params(true);
+        .params(true, true);
         assert_eq!(
             params,
-            json!({ "enabled": true, "look": "circle", "holdMs": 3000, "consent": true })
+            json!({
+                "enabled": true,
+                "look": "circle",
+                "holdMs": 3000,
+                "consent": true,
+                "listen": "pointing",
+                "reduceMotion": true,
+            })
         );
         // The backend takes it as it is.
         let parsed: videorc_protocol::PointSetParams = serde_json::from_value(params).unwrap();
         assert_eq!(parsed.enabled, Some(true));
+        assert_eq!(parsed.reduce_motion, Some(true));
+        // Plan 274 S4: names travel in the backend's own words.
+        let names = PointPrefs {
+            listen: PointListen::PointingAndNames,
+            ..PointPrefs::default()
+        }
+        .params(false, false);
+        let parsed: videorc_protocol::PointSetParams = serde_json::from_value(names).unwrap();
+        assert_eq!(
+            parsed.listen,
+            Some(videorc_protocol::PointListen::PointingAndNames)
+        );
+    }
+
+    /// Plan 274 S4: names are offered only where the backend says it reads
+    /// the screen; an older backend that doesn't say offers none.
+    #[test]
+    fn names_are_offered_where_the_screen_is_read() {
+        assert!(!names_available(None));
+        assert!(!names_available(Some(&ready(json!({ "on": true })))));
+        let mut status = ready(json!({ "on": true }));
+        status.names_available = true;
+        assert!(names_available(Some(&status)));
     }
 
     #[test]

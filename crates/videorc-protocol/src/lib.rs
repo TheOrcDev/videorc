@@ -1486,6 +1486,21 @@ pub struct PointSetParams {
     /// listening, which sends the microphone to the transcription service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent: Option<bool>,
+    /// What Point listens for: pointing phrases only, or names too ("the
+    /// Save button", plan 274 S4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<PointListen>,
+}
+
+/// Plan 274 S4: what Point listens for.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PointListen {
+    /// "Look at this", "right here": the pointer.
+    #[default]
+    Pointing,
+    /// Also "the Save button", "line 40": the words on screen.
+    PointingAndNames,
 }
 
 /// `point.mark` (the Point here key): a mark at the pointer now.
@@ -1523,6 +1538,12 @@ pub struct PointStatus {
     /// A mark is on the picture now (the status bar's "Pointing" chip).
     pub marking: bool,
     pub hearing: PointHearing,
+    #[serde(default)]
+    pub listen: PointListen,
+    /// Whether this computer can read the words on screen for names
+    /// (plan 274 S4: macOS; Windows and Linux in S5).
+    #[serde(default)]
+    pub names_available: bool,
 }
 
 /// `test.point.utterance` (debug builds with the smoke switch only): hear
