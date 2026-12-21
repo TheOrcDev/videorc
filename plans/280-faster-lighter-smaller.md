@@ -31,22 +31,22 @@ A change to how the app looks goes to the owner on a Live page first.
 
 Checked in the code of main `cd165f38f`, 2026-12-22.
 
-| Slice            | What                                                                       | State on main                                                                     | Here               |
-| ---------------- | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------ |
-| 261 S1           | The recording dot's ping redraws the whole window                          | Done (#3081). Live still redrew 3.8 times a second; the cause was never found     | A, to be measured  |
-| 261 S1b          | Cached page views (GPUI fork work)                                         | Open. High risk; tried once and reverted                                          | Not planned        |
-| 261 S2 / 272     | An unchanged Preview composes and presents nothing                         | macOS only (#3088). Linux and Windows still compose 30 frames a second when idle  | A1                 |
-| 261 S3           | Page switch inside two frames                                              | Measured (#3087): the cost is the new page's first frame                          | Not planned        |
-| 261 S4           | Send the app fewer, smaller events                                         | Open                                                                              | A, to be measured  |
-| 261 S5           | First preview frame without waiting for the whole start-up                 | Open                                                                              | A, to be measured  |
-| 261 S6           | Fewer background timers in the backend                                     | Open                                                                              | A, to be measured  |
-| 261 S7           | The Library draws only the rows in view                                    | Open: `library/render.rs` still builds every loaded row on each frame             | A, to be measured  |
-| 261 S8           | Know what the app's memory holds                                           | Open                                                                              | A, to be measured  |
-| 261 S9           | Record stop to finished file, the same for long takes                      | Open. High risk (crash recovery)                                                  | Not planned        |
-| 261 S10          | The performance check runs nightly                                         | Open                                                                              | Last               |
-| 270, 271         | Windows recording stages and preview pacing                                | Open. Needs a physical Windows PC                                                 | petercr's          |
-| 273              | Library playback reuses its frame buffers                                  | Done (#3270)                                                                      |                    |
-| #3253, #3228     | Audio path (petercr)                                                       | Open PRs                                                                          | Not touched        |
+| Slice        | What                                                       | State on main                                                                    | Here              |
+| ------------ | ---------------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------- |
+| 261 S1       | The recording dot's ping redraws the whole window          | Done (#3081). Live still redrew 3.8 times a second; the cause was never found    | A, to be measured |
+| 261 S1b      | Cached page views (GPUI fork work)                         | Open. High risk; tried once and reverted                                         | Not planned       |
+| 261 S2 / 272 | An unchanged Preview composes and presents nothing         | macOS only (#3088). Linux and Windows still compose 30 frames a second when idle | A1                |
+| 261 S3       | Page switch inside two frames                              | Measured (#3087): the cost is the new page's first frame                         | Not planned       |
+| 261 S4       | Send the app fewer, smaller events                         | Open                                                                             | A, to be measured |
+| 261 S5       | First preview frame without waiting for the whole start-up | Open                                                                             | A, to be measured |
+| 261 S6       | Fewer background timers in the backend                     | Open                                                                             | A, to be measured |
+| 261 S7       | The Library draws only the rows in view                    | Open: `library/render.rs` still builds every loaded row on each frame            | A, to be measured |
+| 261 S8       | Know what the app's memory holds                           | Open                                                                             | A, to be measured |
+| 261 S9       | Record stop to finished file, the same for long takes      | Open. High risk (crash recovery)                                                 | Not planned       |
+| 261 S10      | The performance check runs nightly                         | Open                                                                             | Last              |
+| 270, 271     | Windows recording stages and preview pacing                | Open. Needs a physical Windows PC                                                | petercr's         |
+| 273          | Library playback reuses its frame buffers                  | Done (#3270)                                                                     |                   |
+| #3253, #3228 | Audio path (petercr)                                       | Open PRs                                                                         | Not touched       |
 
 ## How it is measured
 
@@ -66,15 +66,15 @@ Preview, so a window with "test pattern" has no moving Preview in it.
 
 ## Baseline
 
-| Metric                                      | macOS 0.39.10 | Windows (plan 270) | Linux main |
-| ------------------------------------------- | ------------- | ------------------ | ---------- |
-| Launch to first preview frame               | pending       | 1,056 ms           | pending    |
-| Idle, no source                             | pending       | 26.1 %             | pending    |
-| Idle, test pattern                          | pending       | 6.4 %              | pending    |
-| Idle, test pattern, Clips armed             | pending       | 15.6 %             | pending    |
-| Recording 1080p30                           | pending       | 16.5 %             | pending    |
-| Live to one local destination               | pending       | not measured       | pending    |
-| Memory, idle (app / backend)                | pending       | not recorded       | pending    |
+| Metric                          | macOS 0.39.10 | Windows (plan 270) | Linux main |
+| ------------------------------- | ------------- | ------------------ | ---------- |
+| Launch to first preview frame   | pending       | 1,056 ms           | pending    |
+| Idle, no source                 | pending       | 26.1 %             | pending    |
+| Idle, test pattern              | pending       | 6.4 %              | pending    |
+| Idle, test pattern, Clips armed | pending       | 15.6 %             | pending    |
+| Recording 1080p30               | pending       | 16.5 %             | pending    |
+| Live to one local destination   | pending       | not measured       | pending    |
+| Memory, idle (app / backend)    | pending       | not recorded       | pending    |
 
 ## Part A: slices
 
