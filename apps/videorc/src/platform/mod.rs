@@ -411,6 +411,19 @@ pub fn increase_contrast_now() -> Option<ContrastReading> {
     }
 }
 
+/// macOS's Reduce Motion now, on the main thread. `None` elsewhere (Point's
+/// marks and its Zoom look then ease, as before).
+pub fn reduce_motion_now() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::contrast::reduce_motion_now()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Starts sending the OS's contrast on `sender` each time it changes (and
 /// first its value now on Linux and Windows). False where the app can't
 /// follow it live: Linux without a session bus, a Windows listener that

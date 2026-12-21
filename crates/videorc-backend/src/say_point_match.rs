@@ -370,6 +370,15 @@ fn row_from(lines: &[OcrLine], index: usize) -> FracRect {
         .map_or(number.rect, |(_, line)| number.rect.union(&line.rect))
 }
 
+/// Lines this far apart across (a fraction of the frame) are not one row.
+const ROW_GAP: f64 = 0.1;
+
+/// Whether `other` sits on `line`'s visual row, near it (`line` itself too).
+fn on_row(line: &FracRect, other: &FracRect) -> bool {
+    let gap = (other.x - line.right()).max(line.x - other.right());
+    line.vertical_share(other) > 0.5 && gap < ROW_GAP
+}
+
 fn candidates(query: &NameQuery, lines: &[OcrLine]) -> Vec<Candidate> {
     let mut found = Vec::new();
     if let Some(number) = query.line_number {
@@ -391,7 +400,26 @@ fn candidates(query: &NameQuery, lines: &[OcrLine]) -> Vec<Candidate> {
     let labelled = matches!(query.kind, Some(NameKind::Button | NameKind::Tab));
     for line in lines {
         let words = folded_line(line);
-        if errors_only && !words.iter().any(|seen| is_error_word(&seen.word)) {
+        // An error's row: a reader may split one row where its colours
+        // change (rustc's red "error[E0308]:" and the white message after
+        // it), so the error word may be on a line beside this one.
+        let row = lines
+            .iter()
+            .filter(|other| errors_only && on_row(&line.rect, &other.rect))
+            .map(|other| other.rect)
+            .reduce(|a, b| a.union(&b))
+            .unwrap_or(line.rect);
+        let row_says_error = || {
+            lines
+                .iter()
+                .filter(|other| on_row(&line.rect, &other.rect))
+                .any(|other| {
+                    folded_line(other)
+                        .iter()
+                        .any(|seen| is_error_word(&seen.word))
+                })
+        };
+        if errors_only && !row_says_error() {
             continue;
         }
         let placed = |quality: f64, first: usize, last: usize| {
@@ -403,7 +431,7 @@ fn candidates(query: &NameQuery, lines: &[OcrLine]) -> Vec<Candidate> {
         };
         let grow = |rect: FracRect| {
             if query.kind.is_some_and(NameKind::takes_the_line) {
-                line.rect
+                row
             } else {
                 rect
             }
@@ -412,7 +440,7 @@ fn candidates(query: &NameQuery, lines: &[OcrLine]) -> Vec<Candidate> {
             if errors_only {
                 found.push(Candidate {
                     quality: 1.0,
-                    rect: line.rect,
+                    rect: row,
                 });
             }
             continue;
@@ -620,6 +648,24 @@ mod tests {
         assert_eq!(
             find(&named(&[], Some(NameKind::Error), None), &lines, None),
             Some(lines[0].rect)
+        );
+        // A reader that splits the row where rustc's colour changes: the
+        // message beside the error word is still that error, and the mark
+        // is the whole row.
+        let lines = [
+            line(0.02, 0.10, "error[E0308]:"),
+            line(0.10, 0.10, "mismatched types"),
+            line(0.02, 0.40, "mismatched types are fine here"),
+        ];
+        let query = named(&["mismatched", "types"], Some(NameKind::Error), None);
+        assert_eq!(
+            find(&query, &lines, None),
+            Some(lines[0].rect.union(&lines[1].rect))
+        );
+        let bare = named(&[], Some(NameKind::Error), None);
+        assert_eq!(
+            find(&bare, &lines, None),
+            Some(lines[0].rect.union(&lines[1].rect))
         );
         // Two errors and nothing to choose between them: no mark.
         let lines = [

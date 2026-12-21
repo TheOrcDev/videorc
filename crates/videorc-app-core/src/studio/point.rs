@@ -7,6 +7,8 @@
 //! (its own too: a mark coming and going, Hide screen, the listening), so the
 //! app shows what the backend holds, never what it asked for.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::{Map, Value, json};
 pub use videorc_protocol::{PointHearing, PointLook, PointStatus};
 
@@ -210,16 +212,32 @@ impl PointPrefs {
         studio.set(SETTINGS_FIELD, Value::Object(field));
     }
 
-    /// `point.set` with these prefs and the cloud AI consent the app holds.
-    pub fn params(self, consent: bool) -> Value {
+    /// `point.set` with these prefs, the cloud AI consent the app holds and
+    /// the system's Reduce Motion (a Zoom mark cuts instead of easing).
+    pub fn params(self, consent: bool, reduce_motion: bool) -> Value {
         json!({
             "enabled": self.enabled,
             "look": self.look,
             "holdMs": self.hold_ms,
             "consent": consent,
             "listen": self.listen.value(),
+            "reduceMotion": reduce_motion,
         })
     }
+}
+
+/// The system's Reduce Motion, as the app last read it (macOS; off where the
+/// app can't read it). The app owns reading it; every `point.set` carries it.
+static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// Keep the system's Reduce Motion; true when it changed, so the caller
+/// syncs Point.
+pub fn set_reduce_motion(on: bool) -> bool {
+    REDUCE_MOTION.swap(on, Ordering::Relaxed) != on
+}
+
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(Ordering::Relaxed)
 }
 
 /// The honest line under the toggle: why a mark can't show, why saying it
@@ -363,7 +381,9 @@ impl<B: StudioBackend> Studio<B> {
         if !self.watch().borrow().settings.hydrated {
             return self.point_status().await;
         }
-        let params = self.point_prefs().params(self.point_consent());
+        let params = self
+            .point_prefs()
+            .params(self.point_consent(), reduce_motion());
         self.send_point(SET_METHOD, params).await
     }
 
@@ -480,7 +500,7 @@ mod tests {
             enabled: true,
             ..PointPrefs::default()
         }
-        .params(true);
+        .params(true, true);
         assert_eq!(
             params,
             json!({
@@ -489,17 +509,19 @@ mod tests {
                 "holdMs": 3000,
                 "consent": true,
                 "listen": "pointing",
+                "reduceMotion": true,
             })
         );
         // The backend takes it as it is.
         let parsed: videorc_protocol::PointSetParams = serde_json::from_value(params).unwrap();
         assert_eq!(parsed.enabled, Some(true));
+        assert_eq!(parsed.reduce_motion, Some(true));
         // Plan 274 S4: names travel in the backend's own words.
         let names = PointPrefs {
             listen: PointListen::PointingAndNames,
             ..PointPrefs::default()
         }
-        .params(false);
+        .params(false, false);
         let parsed: videorc_protocol::PointSetParams = serde_json::from_value(names).unwrap();
         assert_eq!(
             parsed.listen,

@@ -523,19 +523,36 @@ mod platform {
 
         /// rustc's first error, named by its words, is near the top left.
         fn assert_the_mismatched_types_error(lines: &[OcrLine]) {
+            // What was read, for a failure on the runner (a test fixture,
+            // never a user's screen).
+            let read: Vec<String> = lines
+                .iter()
+                .map(|line| {
+                    let text: Vec<&str> =
+                        line.words.iter().map(|word| word.text.as_str()).collect();
+                    format!(
+                        "({:.3}, {:.3}, {:.3}×{:.3}) {}",
+                        line.rect.x,
+                        line.rect.y,
+                        line.rect.w,
+                        line.rect.h,
+                        text.join(" ")
+                    )
+                })
+                .collect();
             let says_error = lines
                 .iter()
                 .flat_map(|line| &line.words)
                 .any(|word| crate::say_point_match::fold(&word.text).starts_with("error"));
-            assert!(says_error, "no word says error among {} lines", lines.len());
+            assert!(says_error, "no word says error in {read:#?}");
             let query = crate::say_point_match::NameQuery {
                 words: vec!["mismatched".to_string(), "types".to_string()],
                 kind: Some(crate::say_point_match::NameKind::Error),
                 ..Default::default()
             };
             let found = crate::say_point_match::find(&query, lines, None)
-                .unwrap_or_else(|| panic!("no mismatched types error among {} lines", lines.len()));
-            assert!(found.y < 0.12 && found.x < 0.05, "{found:?}");
+                .unwrap_or_else(|| panic!("no mismatched types error in {read:#?}"));
+            assert!(found.y < 0.12 && found.x < 0.05, "{found:?} in {read:#?}");
         }
 
         #[test]

@@ -540,6 +540,10 @@ async fn fresh(studio: &AppStudio, how: Fresh) -> Option<PointStatus> {
 /// Sets Point's control up for the app's life and follows the backend.
 pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mut App) {
     PALETTE_STATE.store(0, std::sync::atomic::Ordering::Relaxed);
+    // Read before the first sync below, so it carries the system's value.
+    if let Some(on) = crate::platform::reduce_motion_now() {
+        videorc_app_core::studio::point::set_reduce_motion(on);
+    }
     let prefs = studio.point_prefs();
     let controller = cx.new(|_| PointController {
         studio: studio.clone(),
@@ -656,6 +660,37 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
             {
                 break;
             }
+        }
+    })
+    .detach();
+}
+
+/// The system's display options changed (macOS posts one notification for
+/// all of them, `app::contrast` follows it on the main thread): read Reduce
+/// Motion again and, when it changed, hand Point its settings again, so a
+/// Zoom mark cuts in and out instead of easing.
+pub fn display_options_changed(cx: &mut App) {
+    let Some(on) = crate::platform::reduce_motion_now() else {
+        return;
+    };
+    if !videorc_app_core::studio::point::set_reduce_motion(on) {
+        return;
+    }
+    let Some(global) = cx.try_global::<PointGlobal>() else {
+        return;
+    };
+    let controller = global.controller.read(cx);
+    let studio = controller.studio.clone();
+    let send = global.controller.downgrade();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    controller.runtime.spawn(async move {
+        let _ = tx.send(studio.sync_point().await.ok());
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(Some(status)) = rx.await {
+            let _ = send.update(cx, |this, cx| {
+                this.changed(Change::Status(Some(status)), cx);
+            });
         }
     })
     .detach();
