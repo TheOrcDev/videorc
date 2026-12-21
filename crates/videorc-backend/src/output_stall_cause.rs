@@ -15,8 +15,8 @@
 //! - FFmpeg's output blocked: reports keep arriving and video keeps being
 //!   written, but the output time stands still.
 //!
-//! A bus whose writes never waited long on FFmpeg was itself late: the
-//! machine kept Videorc's audio thread from running.
+//! A bus whose writes spent little of the stall waiting on FFmpeg was itself
+//! late: the machine kept Videorc's audio thread from running.
 //!
 //! This module keeps a short history of those signals per session and names
 //! the one that covered a stall, so a support bundle says why.
@@ -30,9 +30,9 @@ use std::time::{Duration, Instant};
 const HISTORY: Duration = Duration::from_secs(60);
 /// A bound on each history, whatever the rates.
 const MAX_ENTRIES: usize = 4_096;
-/// A signal explains a stall when its gap covers at least half of it, and
-/// never less than this: FFmpeg reports every 500 ms, so a report gap below
-/// that is ordinary.
+/// A signal explains a stall when its gap covers at least half of it and is
+/// never shorter than this: FFmpeg reports every 500 ms, so a report gap
+/// below that is ordinary.
 const MIN_COVER: Duration = Duration::from_millis(750);
 /// How long an explanation waits for FFmpeg to report past a stall. The
 /// bus sees the end of a stall as FFmpeg drains the FIFO, a moment before
@@ -68,6 +68,8 @@ struct EvidenceLog {
     /// `elapsed=` of the stats line that precedes the report.
     pending_elapsed: Option<Duration>,
     reports: VecDeque<Report>,
+    /// The newest report was FFmpeg's last (`progress=end`).
+    finished: bool,
     video: BTreeMap<&'static str, VideoTrack>,
 }
 
@@ -98,6 +100,14 @@ impl StallEvidence {
     }
 
     fn observe_ffmpeg_line_at(&self, line: &str, at: Instant) {
+        // Most lines carry none of these; they never take the lock the video
+        // writers share.
+        if !["elapsed=", "out_time_us=", "progress="]
+            .iter()
+            .any(|key| line.contains(key))
+        {
+            return;
+        }
         let mut log = self.lock();
         // A stats line can share a read with the report that follows it.
         for segment in line.split('\r') {
@@ -107,7 +117,8 @@ impl StallEvidence {
             }
             if let Some(value) = segment.strip_prefix("out_time_us=") {
                 log.pending_media = value.trim().parse::<u64>().ok().map(Duration::from_micros);
-            } else if segment.starts_with("progress=") {
+            } else if let Some(state) = segment.strip_prefix("progress=") {
+                log.finished = state.trim() == "end";
                 let report = Report {
                     at,
                     media: log.pending_media.take(),
@@ -168,10 +179,13 @@ impl StallEvidence {
     }
 
     /// Whether FFmpeg has reported often enough since `ended_at` to close
-    /// the gap that covered the stall.
+    /// the gap that covered the stall, or has finished and reports no more.
     fn reported_past(&self, ended_at: Instant) -> bool {
-        self.lock()
-            .reports
+        let log = self.lock();
+        if log.finished {
+            return true;
+        }
+        log.reports
             .iter()
             .rev()
             .take_while(|report| report.at >= ended_at)
@@ -204,19 +218,24 @@ impl StallEvidence {
         now: Instant,
     ) -> StallExplanation {
         let BusSide {
-            write_block,
+            write_wait,
             unwatched,
         } = bus;
         let log = self.lock();
         let start = ended_at.checked_sub(duration).unwrap_or(ended_at);
-        let cover = (duration / 2).max(MIN_COVER);
+        let half = duration / 2;
+        // A FFmpeg that finished owes no more reports.
+        let reports_until = match log.reports.back() {
+            Some(last) if log.finished => last.at,
+            _ => now,
+        };
 
         let report_times: Vec<Instant> = log.reports.iter().map(|report| report.at).collect();
-        let report_gap = longest_gap(&report_times, start, ended_at, now);
+        let report_gap = covering_gap(&report_times, start, ended_at, reports_until);
         // FFmpeg prints its stats line (`elapsed=`) just before the report.
         // Stopped between the two, the first report after the gap still
         // carries the old clock and the jump shows on the next one.
-        let ffmpeg_clock_gap = report_gap.and_then(|(index, _)| {
+        let ffmpeg_clock_gap = report_gap.and_then(|CoveringGap { index, .. }| {
             let clock = |index: usize| log.reports.get(index).and_then(|report| report.elapsed);
             [index, index + 1]
                 .into_iter()
@@ -233,14 +252,14 @@ impl StallEvidence {
                 advances.push(report.at);
             }
         }
-        let output_still =
-            longest_gap(&advances, start, ended_at, now).map(|(_, span)| span.duration());
+        let output_still = covering_gap(&advances, start, ended_at, reports_until);
         let video = log
             .video
             .iter()
             .filter_map(|(track, entries)| {
                 let times: Vec<Instant> = entries.writes.iter().map(|entry| entry.0).collect();
-                let (_, span) = longest_gap(&times, start, ended_at, now)?;
+                let covering = covering_gap(&times, start, ended_at, now)?;
+                let span = covering.span;
                 let midpoint = span.from + span.duration() / 2;
                 let (submitted, submitted_early, max_pending) = entries
                     .submits
@@ -262,28 +281,34 @@ impl StallEvidence {
                     .filter(|(at, _)| *at >= span.from && *at <= span.to)
                     .filter_map(|entry| entry.1)
                     .max();
-                Some(VideoGap {
-                    track,
-                    gap: span.duration(),
-                    submitted,
-                    submitted_early,
-                    max_pending,
-                    behind_schedule,
-                })
+                Some((
+                    covering,
+                    VideoGap {
+                        track,
+                        gap: span.duration(),
+                        submitted,
+                        submitted_early,
+                        max_pending,
+                        behind_schedule,
+                    },
+                ))
             })
-            .max_by_key(|gap| gap.gap);
+            .max_by_key(|(covering, _)| covering.rank());
 
-        let report_gap = report_gap.map(|(_, span)| span.duration());
-        let covers = |gap: Option<Duration>| gap.is_some_and(|gap| gap >= cover);
+        let covers = |gap: Option<CoveringGap>| {
+            gap.is_some_and(|gap| gap.overlap >= half && gap.span.duration() >= MIN_COVER)
+        };
         // A bus that did not run was not waiting on FFmpeg, even when the
         // pause caught it inside a write.
-        let cause = if covers(Some(unwatched)) || write_block < cover {
+        let cause = if unwatched >= half || write_wait < half {
             StallCause::AudioThreadLate
         } else if report_gap.is_none() && video.is_none() {
             StallCause::NoEvidence
-        } else if covers(report_gap) && ffmpeg_clock_gap.is_none_or(|gap| gap >= cover) {
+        } else if covers(report_gap)
+            && ffmpeg_clock_gap.is_none_or(|gap| gap >= half.max(MIN_COVER))
+        {
             StallCause::FfmpegNotRunning
-        } else if let Some(video) = video.as_ref().filter(|video| video.gap >= cover) {
+        } else if let Some((_, video)) = video.filter(|(covering, _)| covers(Some(*covering))) {
             // Capture that resumes hands the encoder a frame just before the
             // video comes back; an encoder that held frames took them all along.
             if video.submitted_early > 0 {
@@ -303,12 +328,12 @@ impl StallEvidence {
         StallExplanation {
             cause,
             duration,
-            write_block,
+            write_wait,
             unwatched,
-            report_gap,
+            report_gap: report_gap.map(|gap| gap.span.duration()),
             ffmpeg_clock_gap,
-            output_still,
-            video,
+            output_still: output_still.map(|gap| gap.span.duration()),
+            video: video.map(|(_, video)| video),
         }
     }
 }
@@ -337,10 +362,12 @@ fn stats_elapsed(segment: &str) -> Option<Duration> {
     let hours: u64 = parts.next()?.parse().ok()?;
     let minutes: u64 = parts.next()?.parse().ok()?;
     let seconds: f64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !seconds.is_finite() || seconds < 0.0 {
+    if parts.next().is_some() {
         return None;
     }
-    Some(Duration::from_secs(hours * 3_600 + minutes * 60) + Duration::from_secs_f64(seconds))
+    let minutes = hours.checked_mul(60)?.checked_add(minutes)?;
+    Duration::from_secs(minutes.checked_mul(60)?)
+        .checked_add(Duration::try_from_secs_f64(seconds).ok()?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,24 +382,42 @@ impl Span {
     }
 }
 
-/// The longest gap between consecutive `times` (oldest first), or from the
-/// last one to `now`, that overlaps `[start, end]`, with the index of the
-/// entry that opens it.
-fn longest_gap(
+/// One gap between signals, and how much of a stall it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoveringGap {
+    /// The entry that opens the gap.
+    index: usize,
+    span: Span,
+    overlap: Duration,
+}
+
+impl CoveringGap {
+    /// The gap that covers most of the stall wins; of equals, the longest.
+    fn rank(&self) -> (Duration, Duration) {
+        (self.overlap, self.span.duration())
+    }
+}
+
+/// The gap between consecutive `times` (oldest first), or from the last one
+/// to `now`, that covers most of `[start, end]`. Its whole length does not
+/// rank it: a gap that only touches the stall, such as the one a report just
+/// before `end` leaves open, says nothing about it.
+fn covering_gap(
     times: &[Instant],
     start: Instant,
     end: Instant,
     now: Instant,
-) -> Option<(usize, Span)> {
-    let mut best: Option<(usize, Span)> = None;
+) -> Option<CoveringGap> {
+    let mut best: Option<CoveringGap> = None;
     for (index, &from) in times.iter().enumerate() {
         let to = times.get(index + 1).copied().unwrap_or(now.max(from));
-        let span = Span { from, to };
-        if from < end
-            && to > start
-            && best.is_none_or(|(_, longest)| span.duration() > longest.duration())
-        {
-            best = Some((index, span));
+        let gap = CoveringGap {
+            index,
+            span: Span { from, to },
+            overlap: to.min(end).saturating_duration_since(from.max(start)),
+        };
+        if from < end && to > start && best.is_none_or(|best| gap.rank() > best.rank()) {
+            best = Some(gap);
         }
     }
     best
@@ -381,8 +426,8 @@ fn longest_gap(
 /// What the session audio bus saw of a stall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct BusSide {
-    /// Its longest single PCM write that waited on FFmpeg.
-    pub(crate) write_block: Duration,
+    /// How long its PCM writes waited on FFmpeg, all together.
+    pub(crate) write_wait: Duration,
     /// How long it did not run at all (this computer paused or starved the
     /// whole backend).
     pub(crate) unwatched: Duration,
@@ -391,11 +436,12 @@ pub(crate) struct BusSide {
 /// What covered one output stall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StallCause {
-    /// The bus never waited long on FFmpeg, or did not run at all: its own
-    /// thread ran late.
+    /// The bus spent little of the stall waiting on FFmpeg, or did not run at
+    /// all: its own thread ran late.
     AudioThreadLate,
     /// FFmpeg sent no progress report for the stall, and its own clock
-    /// jumped too: the process did not run.
+    /// jumped too (or is unknown, no later report having come): the process
+    /// did not run.
     FfmpegNotRunning,
     /// No encoded video reached FFmpeg while the encoder took frames.
     EncoderHeldVideo,
@@ -447,7 +493,7 @@ pub(crate) struct VideoGap {
 pub(crate) struct StallExplanation {
     pub(crate) cause: StallCause,
     pub(crate) duration: Duration,
-    pub(crate) write_block: Duration,
+    pub(crate) write_wait: Duration,
     /// How long the bus did not run at all.
     pub(crate) unwatched: Duration,
     /// The longest wait between FFmpeg's progress reports.
@@ -465,7 +511,7 @@ impl StallExplanation {
     pub(crate) fn log_text(&self) -> String {
         let seconds = |duration: Duration| duration.as_secs_f64();
         let sentence = match self.cause {
-            StallCause::AudioThreadLate if self.unwatched >= (self.duration / 2).max(MIN_COVER) => {
+            StallCause::AudioThreadLate if self.unwatched >= self.duration / 2 => {
                 format!(
                     "Videorc itself did not run for {:.1} s of the {:.1} s: this computer paused or starved the whole app.",
                     seconds(self.unwatched),
@@ -473,9 +519,13 @@ impl StallExplanation {
                 )
             }
             StallCause::AudioThreadLate => format!(
-                "Videorc's audio thread ran late: its longest wait on FFmpeg was {:.1} s of the {:.1} s, so this computer kept Videorc itself from running.",
-                seconds(self.write_block),
+                "Videorc's audio thread ran late: it waited on FFmpeg for only {:.1} s of the {:.1} s, so this computer kept Videorc itself from running.",
+                seconds(self.write_wait),
                 seconds(self.duration)
+            ),
+            StallCause::FfmpegNotRunning if self.ffmpeg_clock_gap.is_none() => format!(
+                "FFmpeg most likely did not run: it sent no progress report for {:.1} s and none since that shows its own clock.",
+                seconds(self.report_gap.unwrap_or_default())
             ),
             StallCause::FfmpegNotRunning => format!(
                 "FFmpeg itself did not run for {:.1} s: it sent no progress report, so it was starved of CPU or suspended.",
@@ -536,7 +586,7 @@ impl StallExplanation {
             "Why ({}): {sentence} [Videorc did not run {} ms; audio write waited {} ms; FFmpeg report gap {}, its own clock {}; output time still {}; {video}]",
             self.cause.as_str(),
             self.unwatched.as_millis(),
-            self.write_block.as_millis(),
+            self.write_wait.as_millis(),
             ms(self.report_gap),
             ms(self.ffmpeg_clock_gap),
             ms(self.output_still),
@@ -614,30 +664,30 @@ mod tests {
         OutputBlocked,
     }
 
-    fn explain(evidence: &StallEvidence, t0: Instant, write_block: Duration) -> StallExplanation {
-        explain_paused(evidence, t0, write_block, Duration::ZERO)
+    fn explain(evidence: &StallEvidence, t0: Instant, write_wait: Duration) -> StallExplanation {
+        explain_paused(evidence, t0, write_wait, Duration::ZERO)
     }
 
     fn explain_paused(
         evidence: &StallEvidence,
         t0: Instant,
-        write_block: Duration,
+        write_wait: Duration,
         unwatched: Duration,
     ) -> StallExplanation {
         evidence.explain(
             t0 + ms(10_100),
             ms(2_000),
             BusSide {
-                write_block,
+                write_wait,
                 unwatched,
             },
             t0 + ms(11_000),
         )
     }
 
-    fn write_wait(write_block: Duration) -> BusSide {
+    fn bus_waited(write_wait: Duration) -> BusSide {
         BusSide {
-            write_block,
+            write_wait,
             unwatched: Duration::ZERO,
         }
     }
@@ -734,7 +784,7 @@ mod tests {
         let evidence = StallEvidence::default();
         reports_until(&evidence, t0, Duration::ZERO, ms(10_000));
         let ended_at = t0 + ms(12_100);
-        let open = evidence.explain(ended_at, ms(2_000), write_wait(ms(1_950)), t0 + ms(12_150));
+        let open = evidence.explain(ended_at, ms(2_000), bus_waited(ms(1_950)), t0 + ms(12_150));
         assert_eq!(open.report_gap, Some(ms(2_150)));
         assert_eq!(open.ffmpeg_clock_gap, None);
 
@@ -744,7 +794,7 @@ mod tests {
         assert!(evidence.reported_past(ended_at));
         let waited = tokio::time::Instant::now();
         let closed = evidence
-            .explain_when_reported(ended_at, ms(2_000), write_wait(ms(1_950)))
+            .explain_when_reported(ended_at, ms(2_000), bus_waited(ms(1_950)))
             .await;
         assert_eq!(waited.elapsed(), Duration::ZERO);
         assert_eq!(closed.report_gap, Some(ms(2_200)));
@@ -759,7 +809,7 @@ mod tests {
         reports_until(&evidence, t0, Duration::ZERO, ms(10_000));
         let waited = tokio::time::Instant::now();
         let explanation = evidence
-            .explain_when_reported(t0 + ms(12_100), ms(2_000), write_wait(ms(1_950)))
+            .explain_when_reported(t0 + ms(12_100), ms(2_000), bus_waited(ms(1_950)))
             .await;
         assert!(waited.elapsed() >= REPORT_WAIT, "{:?}", waited.elapsed());
         assert!(
@@ -825,14 +875,14 @@ mod tests {
     }
 
     #[test]
-    fn a_bus_that_never_waited_long_was_late_itself() {
+    fn a_bus_that_hardly_waited_was_late_itself() {
         let (evidence, t0) = session(Fault::None);
         let explanation = explain(&evidence, t0, ms(120));
         assert_eq!(explanation.cause, StallCause::AudioThreadLate);
         assert!(
             explanation
                 .log_text()
-                .contains("its longest wait on FFmpeg was 0.1 s of the 2.0 s")
+                .contains("it waited on FFmpeg for only 0.1 s of the 2.0 s")
         );
     }
 
@@ -881,6 +931,78 @@ mod tests {
         );
     }
 
+    /// The newest report lands just before the stall ends and FFmpeg sends no
+    /// other one; the wait for more leaves a 2 s gap open that only touches
+    /// the stall. FFmpeg reported all through it, so the video is named.
+    #[test]
+    fn a_gap_that_only_touches_the_stall_does_not_explain_it() {
+        let t0 = Instant::now();
+        let evidence = StallEvidence::default();
+        reports_until(&evidence, t0, Duration::ZERO, ms(12_000));
+        for step in 0..=363_u64 {
+            let at = ms(step * 33);
+            evidence.video_submitted_at("record", 2, t0 + at);
+            // Written until 10.1 s, then again as the stall ends.
+            if at <= ms(10_100) || at >= ms(11_950) {
+                evidence.video_written_at("record", Some(ms(40)), t0 + at);
+            }
+        }
+        let ended_at = t0 + ms(12_100);
+        let explanation = evidence.explain(
+            ended_at,
+            ms(2_000),
+            bus_waited(ms(1_900)),
+            ended_at + REPORT_WAIT,
+        );
+        assert_eq!(explanation.report_gap, Some(PERIOD));
+        assert_eq!(explanation.cause, StallCause::EncoderHeldVideo);
+        assert!(explanation.video.unwrap().gap < ms(2_000));
+    }
+
+    #[test]
+    fn the_video_that_covers_the_stall_is_named_not_the_longest_gap() {
+        // The stream leg ended for good as the stall did.
+        let (evidence, t0) = session(Fault::VideoHeld);
+        for step in 0..=305_u64 {
+            evidence.video_submitted_at("stream", 1, t0 + ms(step * 33));
+            evidence.video_written_at("stream", Some(ms(40)), t0 + ms(step * 33));
+        }
+        let explanation = evidence.explain(
+            t0 + ms(10_100),
+            ms(2_000),
+            bus_waited(ms(1_900)),
+            t0 + ms(16_000),
+        );
+        assert_eq!(explanation.cause, StallCause::EncoderHeldVideo);
+        assert_eq!(explanation.video.unwrap().track, "record");
+    }
+
+    #[test]
+    fn a_short_stall_spent_waiting_on_ffmpeg_is_not_a_late_audio_thread() {
+        let (evidence, t0) = session(Fault::VideoHeld);
+        let explanation = evidence.explain(
+            t0 + ms(9_600),
+            ms(600),
+            bus_waited(ms(550)),
+            t0 + ms(11_000),
+        );
+        assert_eq!(explanation.cause, StallCause::EncoderHeldVideo);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_ffmpeg_is_not_waited_for_and_owes_no_reports() {
+        let t0 = started_12_15_s_ago();
+        let evidence = StallEvidence::default();
+        reports_until(&evidence, t0, Duration::ZERO, ms(10_500));
+        evidence.observe_ffmpeg_line_at("progress=end", t0 + ms(10_600));
+        let waited_from = tokio::time::Instant::now();
+        let explanation = evidence
+            .explain_when_reported(t0 + ms(12_100), ms(2_000), bus_waited(ms(1_950)))
+            .await;
+        assert_eq!(waited_from.elapsed(), Duration::ZERO);
+        assert_ne!(explanation.cause, StallCause::FfmpegNotRunning);
+    }
+
     #[test]
     fn a_stall_still_open_at_the_explanation_counts_up_to_now() {
         // FFmpeg has not reported again since the fault began.
@@ -897,13 +1019,18 @@ mod tests {
         let explanation = evidence.explain(
             t0 + ms(10_100),
             ms(2_000),
-            write_wait(ms(1_900)),
+            bus_waited(ms(1_900)),
             t0 + ms(11_000),
         );
         assert_eq!(explanation.report_gap, Some(ms(3_000)));
         // No report after the gap, so FFmpeg's own clock across it is unknown.
         assert_eq!(explanation.ffmpeg_clock_gap, None);
         assert_eq!(explanation.cause, StallCause::FfmpegNotRunning);
+        let text = explanation.log_text();
+        assert!(
+            text.starts_with("Why (ffmpeg-not-running): FFmpeg most likely did not run:"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -920,6 +1047,9 @@ mod tests {
         );
         assert_eq!(stats_elapsed("out_time_us=1000000"), None);
         assert_eq!(stats_elapsed("elapsed=N/A"), None);
+        assert_eq!(stats_elapsed("elapsed=0:00:-1.0"), None);
+        assert_eq!(stats_elapsed("elapsed=0:00:1e300"), None);
+        assert_eq!(stats_elapsed("elapsed=18446744073709551615:00:00.00"), None);
     }
 
     #[test]

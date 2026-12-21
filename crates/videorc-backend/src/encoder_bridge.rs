@@ -2978,6 +2978,7 @@ fn poll_media_foundation_first_access_unit(
                 output_frames,
                 output_bytes,
                 fifo_write_times_ms,
+                |_| {},
             )?;
             return Ok(*output_frames > written_before);
         }
@@ -6150,6 +6151,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                                             &mut video_toolbox_output_frames,
                                             &mut video_toolbox_output_bytes,
                                             &mut video_toolbox_fifo_write_times_ms,
+                                            |_| {},
                                         )
                                     }
                                     Err(error) => Err(error),
@@ -6196,6 +6198,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                                             &mut video_toolbox_output_frames,
                                             &mut video_toolbox_output_bytes,
                                             &mut video_toolbox_fifo_write_times_ms,
+                                            |_| {},
                                         )
                                     }
                                     Err(error) => Err(io::Error::other(error.to_string())),
@@ -6774,6 +6777,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 &mut video_toolbox_output_frames,
                 &mut video_toolbox_output_bytes,
                 &mut video_toolbox_fifo_write_times_ms,
+                |_| {},
             )
             .map_err(anyhow::Error::from)?;
             match verdict {
@@ -9240,11 +9244,6 @@ fn write_windows_d3d11_encoder_progress<W: StdWrite>(
     stall_track: WindowsD3d11StallTrack<'_>,
 ) -> io::Result<()> {
     accepted.take(progress.accepted_inputs);
-    let newest_pts_100ns = progress
-        .encoded_frames
-        .iter()
-        .map(|frame| frame.pts_100ns)
-        .max();
     let mut zero_copy_frames = 0;
     write_media_foundation_frames(
         progress.encoded_frames,
@@ -9255,11 +9254,9 @@ fn write_windows_d3d11_encoder_progress<W: StdWrite>(
         output_frames,
         output_bytes,
         fifo_write_times_ms,
-    )?;
-    if let Some(pts_100ns) = newest_pts_100ns {
-        stall_track.written(pts_100ns);
-    }
-    Ok(())
+        // Each frame as it goes out: a batch can block on its second frame.
+        |pts_100ns| stall_track.written(pts_100ns),
+    )
 }
 
 /// Issue #3214: where one D3D11 writer records, for explaining a stalled
@@ -9283,7 +9280,7 @@ impl WindowsD3d11StallTrack<'_> {
         );
     }
 
-    /// Encoded video up to the frame scheduled at `pts_100ns` went out.
+    /// The encoded frame scheduled at `pts_100ns` went out.
     fn written(self, pts_100ns: i64) {
         let behind_schedule = u64::try_from(pts_100ns).ok().map(|pts| {
             self.encoder_started_at
@@ -9351,6 +9348,7 @@ fn write_media_foundation_frames<W: StdWrite>(
     output_frames: &mut u64,
     output_bytes: &mut u64,
     fifo_write_times_ms: &mut Vec<f64>,
+    mut frame_written: impl FnMut(i64),
 ) -> io::Result<()> {
     for frame in frames {
         let pts_90khz = timing_to_90khz(frame.pts_100ns, 10_000_000).ok_or_else(|| {
@@ -9372,6 +9370,7 @@ fn write_media_foundation_frames<W: StdWrite>(
         *zero_copy_frames = zero_copy_frames.saturating_add(1);
         *output_frames = output_frames.saturating_add(1);
         *output_bytes = output_bytes.saturating_add(frame.bytes.len() as u64);
+        frame_written(frame.pts_100ns);
     }
     Ok(())
 }

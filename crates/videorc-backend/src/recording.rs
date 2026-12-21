@@ -12281,16 +12281,20 @@ fn emit_audio_output_stalled_health_event(
     // of a stall, so the line waits for it (at most a few seconds).
     let evidence = crate::output_stall_cause::for_session(session_id);
     let state = state.clone();
+    let session_id = session_id.to_string();
     let (ended_at, duration) = (report.ended_at, Duration::from_millis(report.duration_ms));
     let bus = crate::output_stall_cause::BusSide {
-        write_block: Duration::from_millis(report.max_write_block_ms),
+        write_wait: Duration::from_millis(report.write_wait_ms),
         unwatched: Duration::from_millis(report.unwatched_ms),
     };
     tokio::spawn(async move {
         let explanation = evidence
             .explain_when_reported(ended_at, duration, bus)
             .await;
-        state.emit_log("warn", format!("{message} {}", explanation.log_text()));
+        state.emit_log(
+            "warn",
+            format!("{message} {} Session {session_id}.", explanation.log_text()),
+        );
     });
 }
 
@@ -12346,6 +12350,15 @@ fn audio_output_failed_message(elapsed_secs: Option<f64>) -> String {
 }
 
 fn audio_output_stalled_message(report: &crate::session_audio::OutputStallReport) -> String {
+    if report.mostly_unwatched() {
+        // Videorc could not watch its inputs while it did not run, so this
+        // says nothing about them.
+        return format!(
+            "Videorc could not run for {:.1} seconds while this computer was busy, so {:.1} seconds of audio are silent.",
+            report.unwatched_ms as f64 / 1_000.0,
+            report.lost_ms as f64 / 1_000.0
+        );
+    }
     format!(
         "Videorc's output fell behind for {:.1} seconds while this computer was busy, so {:.1} seconds of audio are silent. Every input kept working.",
         report.duration_ms as f64 / 1_000.0,
@@ -33289,7 +33302,7 @@ mod tests {
             max_lag_ms: 3_600,
             lost_ms: 3_500,
             ended_at: Instant::now(),
-            max_write_block_ms: 3_500,
+            write_wait_ms: 3_500,
             unwatched_ms: 0,
         });
         assert_eq!(
@@ -33297,6 +33310,20 @@ mod tests {
             "Videorc's output fell behind for 3.6 seconds while this computer was busy, so 3.5 seconds of audio are silent. Every input kept working."
         );
         assert!(!message.contains("Mac"));
+        // Issue #3214: nothing was watching the inputs while Videorc itself
+        // did not run, so the message does not vouch for them.
+        let paused = audio_output_stalled_message(&crate::session_audio::OutputStallReport {
+            duration_ms: 2_100,
+            max_lag_ms: 2_100,
+            lost_ms: 1_900,
+            ended_at: Instant::now(),
+            write_wait_ms: 0,
+            unwatched_ms: 2_000,
+        });
+        assert_eq!(
+            paused,
+            "Videorc could not run for 2.0 seconds while this computer was busy, so 1.9 seconds of audio are silent."
+        );
         // The echo guard runs on Windows and Linux system audio too.
         let echo = system_audio_echo_paused_message(3_200);
         assert!(echo.contains("playing on this computer and came back 3.2 seconds later"));
