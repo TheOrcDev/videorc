@@ -298,6 +298,10 @@ jobs:
           set -euo pipefail
           cargo build --locked --release -p videorc-backend --bin videorc-backend --bin videorc-mcp
           cargo build --locked --release -p videorc-app --bin Videorc
+          # Plan 278 F3a: the pinned ONNX Runtime; --appimage refuses a
+          # package without it.
+          pnpm onnxruntime:fetch
+          rm -rf vendor/onnxruntime/_build
           pnpm package:gpui:linux -- --appimage
 
       - name: Build unsigned Linux AppImage

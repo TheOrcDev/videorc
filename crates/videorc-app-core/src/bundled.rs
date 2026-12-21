@@ -45,6 +45,13 @@ pub const BUNDLED_FFMPEG_PATH_ENV: &str = "VIDEORC_BUNDLED_FFMPEG_PATH";
 pub const LIBSRT_IN_RESOURCES: &str = "libsrt/lib/libsrt.dylib";
 /// Where the backend loads libsrt from (Electron's main sets it on macOS).
 pub const BUNDLED_LIBSRT_PATH_ENV: &str = "VIDEORC_BUNDLED_LIBSRT_PATH";
+/// Plan 278 F3a: the Linux package's ONNX Runtime (`pnpm onnxruntime:fetch`
+/// staged, `resources/onnxruntime/`). Windows keeps it beside the backend;
+/// macOS has none (D3).
+pub const ONNXRUNTIME_IN_RESOURCES: &str = "onnxruntime/libonnxruntime.so.1.31.1";
+/// Where the backend loads ONNX Runtime from, by this exact path only
+/// (`ml_runtime.rs`).
+pub const BUNDLED_ONNXRUNTIME_PATH_ENV: &str = "VIDEORC_BUNDLED_ONNXRUNTIME_PATH";
 
 /// The same folders in the checkout (electron-builder's `from:`).
 pub const BACKGROUNDS_IN_WORKSPACE: &str = "apps/desktop/src/renderer/src/assets/backgrounds";
@@ -194,6 +201,14 @@ pub fn bundled_libsrt(resources: &Path) -> Option<PathBuf> {
     libsrt.is_file().then_some(libsrt)
 }
 
+/// The package's ONNX Runtime, for [`BUNDLED_ONNXRUNTIME_PATH_ENV`]: `None`
+/// outside a package (a debug backend finds the checkout's) or when the
+/// package has none (on-device models are then unavailable).
+pub fn bundled_onnxruntime(resources: &Path) -> Option<PathBuf> {
+    let library = resources.join(ONNXRUNTIME_IN_RESOURCES);
+    library.is_file().then_some(library)
+}
+
 /// A dev build's FFmpeg on Windows: the pinned vendor build in the checkout
 /// (`pnpm ffmpeg:fetch:windows`), so a dev run uses the exact binary a
 /// package ships, as Electron's dev main does (`resolvePackagedFfmpegBinDir`).
@@ -333,6 +348,18 @@ mod tests {
         std::fs::create_dir_all(libsrt.parent().unwrap()).unwrap();
         std::fs::write(&libsrt, b"").unwrap();
         assert_eq!(bundled_libsrt(&root), Some(libsrt));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_package_hands_the_backend_its_own_onnxruntime() {
+        let root = std::env::temp_dir().join(format!("videorc-ort-{}", std::process::id()));
+        assert_eq!(bundled_onnxruntime(&root), None);
+        let library = root.join(ONNXRUNTIME_IN_RESOURCES);
+        std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+        std::fs::write(&library, b"").unwrap();
+        assert_eq!(bundled_onnxruntime(&root), Some(library.clone()));
+        assert!(library.is_absolute(), "the backend loads only an absolute path");
         let _ = std::fs::remove_dir_all(root);
     }
 

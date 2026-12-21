@@ -23,6 +23,7 @@ import {
   appImageFileName,
   isPackageVersion
 } from './gpui-linux-package.mjs'
+import { LINUX_LIBRARY, LINUX_RESOURCES_DIR } from './onnxruntime-pin.mjs'
 
 /**
  * The oldest glibc a package may need: Ubuntu 24.04's 2.39, the box Electron's
@@ -31,6 +32,12 @@ import {
  * 24.04 lacks and stops at `version 'GLIBC_2.4x' not found` there.
  */
 export const GLIBC_FLOOR = '2.39'
+
+/**
+ * The newest libstdc++ symbol version a shipped library may need: Ubuntu
+ * 24.04's libstdc++6 (GCC 14) defines up to GLIBCXX_3.4.33 (plan 278 F3a).
+ */
+export const GLIBCXX_FLOOR = '3.4.33'
 
 /**
  * A string only a debug GPUI build carries: the parity-proof seeds
@@ -60,7 +67,12 @@ export const REQUIRED_FILES = Object.freeze([
   'resources/ffmpeg/bin/ffprobe',
   'resources/ffmpeg/LICENSE.txt',
   'resources/ffmpeg/SOURCE.txt',
-  'resources/ffmpeg/BUILD-CONFIG.txt'
+  'resources/ffmpeg/BUILD-CONFIG.txt',
+  // Plan 278 F3a: the one ONNX Runtime, loaded by its exact path.
+  `${LINUX_RESOURCES_DIR}/${LINUX_LIBRARY}`,
+  `${LINUX_RESOURCES_DIR}/LICENSE`,
+  `${LINUX_RESOURCES_DIR}/ThirdPartyNotices.txt`,
+  `${LINUX_RESOURCES_DIR}/SOURCE.txt`
 ])
 
 /** Folders that must hold at least one file matching `pattern`. */
@@ -78,6 +90,12 @@ export const ELF_PROGRAMS = Object.freeze([
   'resources/ffmpeg/bin/ffmpeg',
   'resources/ffmpeg/bin/ffprobe'
 ])
+
+/**
+ * The shared libraries a package ships (plan 278 F3a): each is held to the
+ * glibc and libstdc++ floors and may only search its own folder.
+ */
+export const SHARED_LIBRARIES = Object.freeze([`${LINUX_RESOURCES_DIR}/${LINUX_LIBRARY}`])
 
 /** What a package is missing. `files`: every path in it, `/`-separated. */
 export function layoutProblems(files) {
@@ -161,6 +179,125 @@ export function glibcProblems(name, versions, floor = GLIBC_FLOOR) {
         `${name} needs GLIBC_${newest.slice(0, newest[2] ? 3 : 2).join('.')}, newer than ${floor} (Ubuntu 24.04): build it on Ubuntu 24.04 as Electron's AppImage is`
       ]
     : []
+}
+
+/**
+ * Every `GLIBCXX_x.y.z` version a library's dynamic section names, oldest
+ * first (searched as bytes, as [`glibcVersions`] does).
+ */
+export function glibcxxVersions(bytes) {
+  const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(String(bytes), 'latin1')
+  const seen = new Map()
+  const prefix = Buffer.from('GLIBCXX_')
+  for (let at = buffer.indexOf(prefix); at !== -1; at = buffer.indexOf(prefix, at + 1)) {
+    const tail = buffer.subarray(at + prefix.length, at + prefix.length + 16).toString('latin1')
+    const match = /^(\d+)\.(\d+)(?:\.(\d+))?(?![\d.])/.exec(tail)
+    if (!match) continue
+    const parts = [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)]
+    seen.set(parts.join('.'), parts)
+  }
+  return [...seen.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2])
+}
+
+/** Why a library needs a libstdc++ newer than `floor` (`x.y.z`). */
+export function glibcxxProblems(name, versions, floor = GLIBCXX_FLOOR) {
+  const limit = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(floor))?.slice(1).map(Number)
+  if (!limit) throw new Error(`not a GLIBCXX version: ${floor}`)
+  const newest = versions.at(-1)
+  if (!newest) return []
+  const over =
+    newest[0] - limit[0] || newest[1] - limit[1] || newest[2] - limit[2]
+  return over > 0
+    ? [
+        `${name} needs GLIBCXX_${newest.join('.')}, newer than ${floor} (Ubuntu 24.04's libstdc++)`
+      ]
+    : []
+}
+
+/**
+ * The RUNPATH and RPATH entries of an ELF64 little-endian file, from its
+ * dynamic section and the string table that section links to. `null` when
+ * the file is not one (or is cut short).
+ */
+export function elfSearchPaths(bytes) {
+  const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes)
+  const facts = elfFacts(buffer.subarray(0, 20))
+  if (!facts.elf || !facts.class64 || !facts.littleEndian || buffer.length < 64) return null
+  const sectionsAt = Number(buffer.readBigUInt64LE(0x28))
+  const sectionSize = buffer.readUInt16LE(0x3a)
+  const sectionCount = buffer.readUInt16LE(0x3c)
+  if (sectionSize < 64 || sectionsAt + sectionSize * sectionCount > buffer.length) return null
+  const section = (index) => {
+    const at = sectionsAt + index * sectionSize
+    return {
+      type: buffer.readUInt32LE(at + 4),
+      offset: Number(buffer.readBigUInt64LE(at + 24)),
+      size: Number(buffer.readBigUInt64LE(at + 32)),
+      link: buffer.readUInt32LE(at + 40)
+    }
+  }
+  const SHT_DYNAMIC = 6
+  const DT_NULL = 0n
+  const DT_RPATH = 15n
+  const DT_RUNPATH = 29n
+  const found = { runpath: [], rpath: [] }
+  for (let index = 0; index < sectionCount; index += 1) {
+    const dynamic = section(index)
+    if (dynamic.type !== SHT_DYNAMIC) continue
+    if (dynamic.link >= sectionCount) return null
+    const strings = section(dynamic.link)
+    const text = (offset) => {
+      const start = strings.offset + offset
+      const end = buffer.indexOf(0, start)
+      return buffer.subarray(start, end === -1 ? buffer.length : end).toString('utf8')
+    }
+    for (let at = dynamic.offset; at + 16 <= dynamic.offset + dynamic.size; at += 16) {
+      const tag = buffer.readBigInt64LE(at)
+      if (tag === DT_NULL) break
+      if (tag !== DT_RUNPATH && tag !== DT_RPATH) continue
+      const value = Number(buffer.readBigUInt64LE(at + 8))
+      const entries = text(value).split(':').filter(Boolean)
+      found[tag === DT_RUNPATH ? 'runpath' : 'rpath'].push(...entries)
+    }
+  }
+  return found
+}
+
+/** Why a library's search path reaches outside its own folder. */
+export function searchPathProblems(name, paths) {
+  if (!paths) return [`${name} is not a 64-bit little-endian ELF library`]
+  const problems = []
+  for (const [kind, entries] of Object.entries(paths)) {
+    for (const entry of entries) {
+      if (!/^\$(ORIGIN|\{ORIGIN\})(\/|$)/.test(entry)) {
+        problems.push(
+          `${name} has ${kind.toUpperCase()} ${entry}: a shipped library may only search $ORIGIN`
+        )
+      }
+    }
+  }
+  return problems
+}
+
+/**
+ * Plan 278 F3a: everything a shipped `.so` is held to: x86-64, the glibc
+ * and libstdc++ floors, and a search path inside its own folder.
+ */
+export function sharedLibraryProblems(
+  name,
+  bytes,
+  { glibcFloor = GLIBC_FLOOR, glibcxxFloor = GLIBCXX_FLOOR } = {}
+) {
+  const facts = elfFacts(Buffer.from(bytes).subarray(0, 20))
+  const problems = []
+  if (!facts.elf) return [`${name} is not an ELF library`]
+  if (!facts.class64 || !facts.littleEndian || facts.machine !== 0x3e) {
+    problems.push(`${name} is not x86-64 (machine 0x${facts.machine?.toString(16)})`)
+  }
+  problems.push(...glibcProblems(name, glibcVersions(bytes), glibcFloor))
+  problems.push(...glibcxxProblems(name, glibcxxVersions(bytes), glibcxxFloor))
+  problems.push(...searchPathProblems(name, elfSearchPaths(bytes)))
+  return problems
 }
 
 /** The `[Desktop Entry]` group's keys (the first value of each). */

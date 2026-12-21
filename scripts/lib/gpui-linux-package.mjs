@@ -23,6 +23,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { matchesFilter } from './gpui-macos-bundle.mjs'
+import { LINUX_RESOURCES_DIR, LINUX_STAGED_FILES } from './onnxruntime-pin.mjs'
 
 export { matchesFilter }
 
@@ -70,7 +71,7 @@ export function isElf(file) {
  * Same resource names as S5.1a's macOS bundle and electron-builder's Linux
  * `extraResources`, under `resources/` beside the executable.
  */
-export function packageCopies({ root, binaries, bridge, ffmpeg }) {
+export function packageCopies({ root, binaries, bridge, ffmpeg, onnxruntime }) {
   const desktop = path.join(root, 'apps/desktop')
   return [
     { from: path.join(binaries, EXECUTABLE), to: EXECUTABLE, required: true },
@@ -124,6 +125,14 @@ export function packageCopies({ root, binaries, bridge, ffmpeg }) {
         'licenses/**',
         'source-patches/**'
       ],
+      required: false
+    },
+    // Plan 278 F3a: the one ONNX Runtime (`pnpm onnxruntime:fetch`), which
+    // the app names to the backend by its exact path.
+    {
+      from: onnxruntime ?? path.join(root, 'vendor/onnxruntime/linux-x64'),
+      to: LINUX_RESOURCES_DIR,
+      files: [...LINUX_STAGED_FILES],
       required: false
     }
   ]
@@ -227,10 +236,12 @@ export function mksquashfsArgs({ stageDir, output, offset }) {
  * forwarding argv. No Electron `--no-sandbox` (GPUI has no chrome-sandbox).
  */
 export function appRunScript() {
-  return [
-    '#!/bin/sh',
-    // Plan 260 S5.1c: unsigned local package / AppDir entry.
-    'HERE="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")"',
-    `exec "$HERE/${EXECUTABLE}" "$@"`
-  ].join('\n') + '\n'
+  return (
+    [
+      '#!/bin/sh',
+      // Plan 260 S5.1c: unsigned local package / AppDir entry.
+      'HERE="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")"',
+      `exec "$HERE/${EXECUTABLE}" "$@"`
+    ].join('\n') + '\n'
+  )
 }
