@@ -130,10 +130,14 @@ impl StallEvidence {
 
     /// A frame went into the encoder of `track`, which then held
     /// `pending_frames`.
+    /// Only the Windows D3D11 path records video, so the video methods are
+    /// unused elsewhere.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn video_submitted(&self, track: &'static str, pending_frames: u32) {
         self.video_submitted_at(track, pending_frames, Instant::now());
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn video_submitted_at(&self, track: &'static str, pending_frames: u32, at: Instant) {
         let mut log = self.lock();
         let track = log.video.entry(track).or_default();
@@ -144,10 +148,12 @@ impl StallEvidence {
 
     /// Encoded video of `track` was written to FFmpeg; its newest frame was
     /// `behind_schedule` late.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn video_written(&self, track: &'static str, behind_schedule: Option<Duration>) {
         self.video_written_at(track, behind_schedule, Instant::now());
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn video_written_at(
         &self,
         track: &'static str,
