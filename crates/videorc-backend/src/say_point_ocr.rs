@@ -46,6 +46,10 @@ pub enum Named {
     NotFound,
     /// Point is off, names are off, or this computer reads no words.
     Ignored,
+    /// No mark could show now: the scene on air has no screen, a takeover
+    /// is on air, a performance check runs, or the screen is hidden. The
+    /// screen is not read (Neon review, #3282).
+    OffAir,
     /// No screen to read, or the screen is hidden.
     Refused(Refused),
     /// The read took longer than [`READ_BUDGET`], or a newer phrase took
@@ -55,11 +59,23 @@ pub enum Named {
     Failed,
 }
 
+/// Whether a Point mark could show on air now (the pointer aside): a
+/// screen in the scene on air, no takeover, no check, not hidden.
+async fn on_air(state: &AppState) -> bool {
+    let hidden = state.screen_privacy.view().hidden;
+    state.compositor.lock().await.point_marks_can_show(hidden)
+}
+
 /// Look for `query` on the screen now and mark it, or say it was not found.
+/// Nothing is read while no mark could show, and nothing is marked or said
+/// if Point, names or the screen on air went away during the read.
 pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<PointLook>) -> Named {
     let control = state.compositor.lock().await.point.clone();
     if !AVAILABLE || !control.names_wanted() {
         return Named::Ignored;
+    }
+    if !on_air(state).await {
+        return Named::OffAir;
     }
     let view = match crate::screen_frames::read_latest_screen(state).await {
         Ok(view) => view,
@@ -77,7 +93,15 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
         return Named::Refused(Refused::Hidden);
     }
     let pointer = control.latest_pointer().map(|point| (point.x, point.y));
-    match crate::say_point_match::find(&query, &lines, pointer) {
+    let found = crate::say_point_match::find(&query, &lines, pointer);
+    drop(lines);
+    if !control.names_wanted() {
+        return Named::Ignored;
+    }
+    if !on_air(state).await {
+        return Named::OffAir;
+    }
+    match found {
         Some(rect) => {
             let heard = control.mark_named(rect, look, Instant::now());
             if heard == crate::say_point::Heard::Marked {

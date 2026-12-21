@@ -218,6 +218,9 @@ fn ends_a_quote(word: &str) -> bool {
 
 /// A place phrase at `at`: "(at|on|in|to) (the) top|bottom (left|right)",
 /// "(on the) left|right", "(in the) middle". The place and the index after it.
+/// A bare one-word place ("…, right?", "line 40, top") is talk, not a place:
+/// it needs "the" before it or "corner", "side" or "edge" after it; a bare
+/// corner ("top left") is still one (Neon review, #3282).
 fn place_at(words: &[Token], at: usize) -> Option<(Place, usize)> {
     let word = |index: usize| words.get(index).map(|token| token.word.as_str());
     let mut j = at;
@@ -225,7 +228,8 @@ fn place_at(words: &[Token], at: usize) -> Option<(Place, usize)> {
     if led {
         j += 1;
     }
-    if word(j) == Some("the") {
+    let bare = word(j) != Some("the");
+    if !bare {
         j += 1;
     } else if led {
         // "in deploy", "on save": not a place.
@@ -253,11 +257,15 @@ fn place_at(words: &[Token], at: usize) -> Option<(Place, usize)> {
         _ => return None,
     };
     // "the top left corner", "the left side".
-    let next = if matches!(word(next), Some("corner" | "side" | "edge")) {
-        next + 1
-    } else {
-        next
-    };
+    let named_part = matches!(word(next), Some("corner" | "side" | "edge"));
+    let corner = matches!(
+        place,
+        Place::TopLeft | Place::TopRight | Place::BottomLeft | Place::BottomRight
+    );
+    if bare && !named_part && !corner {
+        return None;
+    }
+    let next = if named_part { next + 1 } else { next };
     Some((place, next))
 }
 
@@ -1371,6 +1379,31 @@ mod tests {
                 "the project name field",
                 Some((
                     named(name(&["project", "name"], Some(Field), None), None),
+                    "the",
+                )),
+            ),
+            // A bare one-word place is talk (Neon review, #3282); a bare
+            // corner, or a part word after it, is a place.
+            (
+                "the save button, right?",
+                Some((named(name(&["save"], Some(Button), None), None), "the")),
+            ),
+            ("line 40 top", Some((named(line_no(40), None), "line"))),
+            (
+                "where it says top",
+                Some((named(name(&["top"], None, None), None), "where")),
+            ),
+            (
+                "the save button top right",
+                Some((
+                    named(name(&["save"], Some(Button), Some(Place::TopRight)), None),
+                    "the",
+                )),
+            ),
+            (
+                "the save button left side",
+                Some((
+                    named(name(&["save"], Some(Button), Some(Place::Left)), None),
                     "the",
                 )),
             ),

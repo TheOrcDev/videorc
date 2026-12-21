@@ -379,6 +379,34 @@ fn on_row(line: &FracRect, other: &FracRect) -> bool {
     line.vertical_share(other) > 0.5 && gap < ROW_GAP
 }
 
+/// Each line's visual row, as the index of one line on it: lines joined
+/// through near neighbours on the same row, transitively, so a row a reader
+/// split into three or more spans is still one row (Neon review, #3282).
+fn rows(lines: &[OcrLine]) -> Vec<usize> {
+    fn root(row: &mut [usize], mut index: usize) -> usize {
+        while row[index] != index {
+            row[index] = row[row[index]];
+            index = row[index];
+        }
+        index
+    }
+    let mut row: Vec<usize> = (0..lines.len()).collect();
+    for a in 0..lines.len() {
+        for b in a + 1..lines.len() {
+            let (first, second) = (&lines[a].rect, &lines[b].rect);
+            if on_row(first, second) || on_row(second, first) {
+                let (ra, rb) = (root(&mut row, a), root(&mut row, b));
+                if ra != rb {
+                    row[rb] = ra;
+                }
+            }
+        }
+    }
+    (0..lines.len())
+        .map(|index| root(&mut row, index))
+        .collect()
+}
+
 fn candidates(query: &NameQuery, lines: &[OcrLine]) -> Vec<Candidate> {
     let mut found = Vec::new();
     if let Some(number) = query.line_number {
@@ -398,26 +426,31 @@ fn candidates(query: &NameQuery, lines: &[OcrLine]) -> Vec<Candidate> {
     }
     let errors_only = query.kind == Some(NameKind::Error);
     let labelled = matches!(query.kind, Some(NameKind::Button | NameKind::Tab));
-    for line in lines {
+    let rows_found = if errors_only { rows(lines) } else { Vec::new() };
+    let row_of = &rows_found;
+    let on_its_row = |index: usize| {
+        let row = row_of.get(index).copied();
+        lines
+            .iter()
+            .enumerate()
+            .filter(move |(other, _)| row.is_some_and(|row| row_of[*other] == row))
+            .map(|(_, other)| other)
+    };
+    for (index, line) in lines.iter().enumerate() {
         let words = folded_line(line);
         // An error's row: a reader may split one row where its colours
         // change (rustc's red "error[E0308]:" and the white message after
         // it), so the error word may be on a line beside this one.
-        let row = lines
-            .iter()
-            .filter(|other| errors_only && on_row(&line.rect, &other.rect))
+        let row = on_its_row(index)
             .map(|other| other.rect)
             .reduce(|a, b| a.union(&b))
             .unwrap_or(line.rect);
         let row_says_error = || {
-            lines
-                .iter()
-                .filter(|other| on_row(&line.rect, &other.rect))
-                .any(|other| {
-                    folded_line(other)
-                        .iter()
-                        .any(|seen| is_error_word(&seen.word))
-                })
+            on_its_row(index).any(|other| {
+                folded_line(other)
+                    .iter()
+                    .any(|seen| is_error_word(&seen.word))
+            })
         };
         if errors_only && !row_says_error() {
             continue;
@@ -667,6 +700,17 @@ mod tests {
             find(&bare, &lines, None),
             Some(lines[0].rect.union(&lines[1].rect))
         );
+        // A row split three ways, its ends further apart than one gap: the
+        // spans join through the middle one (Neon review, #3282).
+        let lines = [
+            line(0.02, 0.10, "error[E0308]:"),
+            line(0.17, 0.10, "mismatched"),
+            line(0.30, 0.10, "types"),
+        ];
+        let whole = lines[0].rect.union(&lines[1].rect).union(&lines[2].rect);
+        let types = named(&["types"], Some(NameKind::Error), None);
+        assert_eq!(find(&types, &lines, None), Some(whole));
+        assert_eq!(find(&bare, &lines, None), Some(whole));
         // Two errors and nothing to choose between them: no mark.
         let lines = [
             line(0.02, 0.2, "error: first"),
