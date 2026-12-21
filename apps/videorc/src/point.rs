@@ -23,11 +23,11 @@ use gpui::{
 };
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::studio::point::{
-    CHANGED_EVENT, CHIP_LABEL, HOLD_LABEL, HOLDS_MS, LISTEN_LABEL, LOOK_LABEL, LOOKS,
-    LOOKS_LATER_LINE, LOOKS_READY, NAME, NAMES_LATER_LINE, NOT_FOUND_EVENT, NOT_FOUND_SECONDS,
-    PointListen, PointLook, PointPrefs, PointStatus, SAY_EXAMPLES, SAY_LABEL, SETTINGS_LABEL,
-    TOGGLE_LABEL, VIEW_PREMIUM, hold_label, look_label, needs_premium, not_found_line,
-    parse_not_found, parse_status, status_lines, tooltip_words,
+    CHANGED_EVENT, CHIP_LABEL, HOLD_LABEL, HOLDS_MS, LISTEN_LABEL, LOOK_LABEL, LOOKS, NAME,
+    NAMES_LATER_LINE, NOT_FOUND_EVENT, NOT_FOUND_SECONDS, PointListen, PointLook, PointPrefs,
+    PointStatus, SAY_EXAMPLES, SAY_LABEL, SETTINGS_LABEL, TOGGLE_LABEL, VIEW_PREMIUM, hold_label,
+    look_label, needs_premium, not_found_line, parse_not_found, parse_status, status_lines,
+    tooltip_words,
 };
 use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -183,10 +183,7 @@ fn look_value(look: PointLook) -> &'static str {
 }
 
 fn parse_look(value: &str) -> Option<PointLook> {
-    LOOKS
-        .into_iter()
-        .find(|look| look_value(*look) == value)
-        .filter(|look| LOOKS_READY.contains(look))
+    LOOKS.into_iter().find(|look| look_value(*look) == value)
 }
 
 fn parse_hold(value: &str) -> Option<u32> {
@@ -271,10 +268,7 @@ impl PointPanel {
             .accessibility_label(LOOK_LABEL)
             .value([look_value(prefs.look)]);
         for look in LOOKS {
-            looks = looks.item(
-                ToggleItem::new(look_value(look), look_label(look))
-                    .disabled(!LOOKS_READY.contains(&look)),
-            );
+            looks = looks.item(ToggleItem::new(look_value(look), look_label(look)));
         }
         let look_writer = self.controller.clone();
         let looks = looks.on_change(move |values, _, cx| {
@@ -372,7 +366,6 @@ impl PointPanel {
             .child(section(vec![
                 label(LOOK_LABEL).into_any_element(),
                 looks.into_any_element(),
-                line("point-look-later".into(), LOOKS_LATER_LINE.into()).into_any_element(),
             ]))
             .child(section(vec![
                 label(HOLD_LABEL).into_any_element(),
@@ -725,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn look_values_are_the_wire_names_and_only_ready_looks_are_taken() {
+    fn look_values_are_the_wire_names() {
         for look in LOOKS {
             assert_eq!(
                 serde_json::to_value(look).unwrap(),
@@ -733,8 +726,8 @@ mod tests {
             );
         }
         assert_eq!(parse_look("circle"), Some(PointLook::Circle));
-        // S3 brings these.
-        assert_eq!(parse_look("highlight"), None);
+        assert_eq!(parse_look("highlight"), Some(PointLook::Highlight));
+        assert_eq!(parse_look("zoom"), Some(PointLook::Zoom));
         assert_eq!(parse_look("sparkle"), None);
     }
 

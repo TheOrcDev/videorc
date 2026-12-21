@@ -4129,7 +4129,8 @@ pub(crate) async fn configure_marker_voice(
 
 /// Plan 274 S1: why saying it can't work, if it can't. Point off is
 /// `Some(None)`; a block names its reason. The Point here key needs none of
-/// these (D5: it is free).
+/// these (D5: it is free). Signed out comes first: a sign-out also clears
+/// the stored consent and the plan, so it would otherwise read as either.
 pub(crate) fn point_voice_block(
     enabled: bool,
     consent: bool,
@@ -4139,6 +4140,11 @@ pub(crate) fn point_voice_block(
 ) -> Option<Option<(&'static str, &'static str)>> {
     if !enabled {
         Some(None)
+    } else if !signed_in {
+        Some(Some((
+            "signed-out",
+            "Sign in to say \u{201c}look at this\u{201d}. The Point here key works.",
+        )))
     } else if !consent {
         Some(Some((
             "consent-required",
@@ -4148,11 +4154,6 @@ pub(crate) fn point_voice_block(
         Some(Some((
             "premium-required",
             "Saying it needs Premium; the Point here key works.",
-        )))
-    } else if !signed_in {
-        Some(Some((
-            "signed-out",
-            "Sign in to say \u{201c}look at this\u{201d}. The Point here key works.",
         )))
     } else if !voice_enabled {
         Some(Some((
@@ -4408,6 +4409,12 @@ mod point_listen_tests {
         assert_eq!(
             reason(point_voice_block(true, true, true, true, false)),
             Some("voice-disabled")
+        );
+        // Signed out, the consent and the plan read false too: the reason is
+        // still the sign-in, never cloud AI or Premium.
+        assert_eq!(
+            reason(point_voice_block(true, false, false, false, true)),
+            Some("signed-out")
         );
         // Every voice block says the key still works.
         for block in [

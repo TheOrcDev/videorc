@@ -49,25 +49,40 @@ pub const CLEAR_LABEL: &str = "Clear";
 pub const HOLDS_MS: [u32; 3] = [2_000, 3_000, 5_000];
 pub const DEFAULT_HOLD_MS: u32 = 3_000;
 
-/// The phrases the popover lists, in the order a streamer tries them.
-/// "Highlight this" and "Zoom in on this" join with their looks (S3).
-pub const SAY_EXAMPLES: [(&str, &str); 5] = [
+/// The phrases the popover lists, in the order a streamer tries them. A
+/// plain pointing phrase marks in the chosen Look; a look word always draws
+/// its own look (D3).
+pub const SAY_EXAMPLES: [(&str, &str); 7] = [
     (
         "\u{201c}Look at this\u{201d}",
-        "Circles where your pointer is.",
+        "Marks where your pointer is, in your Look.",
     ),
     ("\u{201c}Right here\u{201d}", "The same, in other words."),
     ("\u{201c}Check this out\u{201d}", "The same again."),
     ("\u{201c}Circle this\u{201d}", "Always a circle."),
+    (
+        "\u{201c}Highlight this\u{201d}",
+        "Dims everything around it.",
+    ),
+    (
+        "\u{201c}Zoom in on this\u{201d}",
+        "Zooms in on it, then back out.",
+    ),
     ("\u{201c}Never mind\u{201d}", "Takes the mark away."),
 ];
 
-/// The looks that draw as themselves today. Highlight and Zoom arrive in
-/// plan 274 S3; until then the popover shows them, disabled, with
-/// [`LOOKS_LATER_LINE`].
-pub const LOOKS_READY: [PointLook; 1] = [PointLook::Circle];
+/// The looks, in the popover's order (plan 274 S3 brought Highlight and
+/// Zoom).
 pub const LOOKS: [PointLook; 3] = [PointLook::Circle, PointLook::Highlight, PointLook::Zoom];
-pub const LOOKS_LATER_LINE: &str = "Highlight and Zoom come in a later update.";
+
+/// What a look does to the spot, for the toggle's tooltip.
+fn look_verb(look: PointLook) -> &'static str {
+    match look {
+        PointLook::Circle => "circle",
+        PointLook::Highlight => "highlight",
+        PointLook::Zoom => "zoom in on",
+    }
+}
 
 /// The look's label.
 pub fn look_label(look: PointLook) -> &'static str {
@@ -272,8 +287,10 @@ pub fn tooltip_words(prefs: PointPrefs) -> String {
     if prefs.enabled {
         "Turn Point off".to_string()
     } else {
-        "Turn Point on: say \u{201c}look at this\u{201d} to circle what your pointer is on"
-            .to_string()
+        format!(
+            "Turn Point on: say \u{201c}look at this\u{201d} to {} what your pointer is on",
+            look_verb(prefs.look)
+        )
     }
 }
 
@@ -506,10 +523,14 @@ mod tests {
             WAYLAND_LINE.to_string(),
             LISTENING_LINE.to_string(),
             NAMES_LATER_LINE.to_string(),
-            LOOKS_LATER_LINE.to_string(),
-            tooltip_words(PointPrefs::default()),
             not_found_line("Save"),
         ];
+        for look in LOOKS {
+            every.push(tooltip_words(PointPrefs {
+                look,
+                ..PointPrefs::default()
+            }));
+        }
         for code in [
             "consent-required",
             "signed-out",
