@@ -4196,12 +4196,13 @@ pub(crate) fn point_off_closes_listen(
 /// Point on (with consent, Premium, signed in, voice commands available)
 /// opens the stream while a session records or is live, even with voice
 /// markers off and no Sidekick Live; Point off (or blocked) closes it only
-/// when no other listener (voice markers, a Sidekick session) holds it.
-/// Called by `point.set`, at capture start, and after another listener
-/// ended the stream. Returns what saying it can do now.
+/// when no other listener (voice markers, a Sidekick session that is
+/// listening with consent) holds it. Called by `point.set`, at capture
+/// start, when voice commands pause, and when Premium lapses. Returns what
+/// saying it can do now.
 ///
-/// Boxed: it can stop the stream, and a stop re-syncs Point (in a task), so
-/// the future names itself; the box breaks the cycle and keeps it `Send`.
+/// Boxed so the large capture and Sidekick futures that await it stay
+/// small; it holds no lock across the await of another listener.
 pub(crate) fn sync_listen_for_point(
     state: &AppState,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::protocol::PointHearing> + Send + '_>>
@@ -4247,11 +4248,9 @@ async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointH
                 coordinator.point_voice_wanted = false;
                 (held, coordinator.marker_started_at.is_some())
             };
-            let sidekick_holds = point_held
-                && crate::cohost::cohost_status(state)
-                    .await
-                    .session_id
-                    .is_some();
+            // Neon re-review (#3278): a Sidekick session with listening off
+            // or no consent does not hold the stream.
+            let sidekick_holds = point_held && crate::cohost::cohost_holds_listen(state).await;
             if point_off_closes_listen(point_held, markers_hold, sidekick_holds) {
                 stop_listen(state).await;
             }
