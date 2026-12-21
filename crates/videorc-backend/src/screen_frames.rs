@@ -16,10 +16,11 @@
 //!   buffer as is ([`ScreenFrameView::pixel_buffer`]); [`ScreenFrameView::bgra`]
 //!   and [`ScreenFrameView::luma`] lock the surface read-only off the
 //!   capture thread and box-filter it down.
-//! - **Windows' D3D11-only frames** (a readback on the thread that owns the
-//!   capture's device) come with plan 274 S5. Until then Windows reads the
-//!   CPU store, which the capture keeps filling (at the direct path's pace
-//!   while the D3D11 session draws the screen).
+//! - **Windows reads the CPU store.** Windows Graphics Capture fills it with
+//!   every frame, and at least every 100 ms while the D3D11 session draws
+//!   the screen from its own capture (`should_read_back_cpu_preview`), so a
+//!   phrase heard 0.3 to 1 s late never needs a texture read back (plan 274
+//!   S5).
 //!
 //! Design rule 1: derived data only leaves a worker. Nothing here is
 //! `Serialize`, `Debug` prints sizes only, and nothing is logged.
