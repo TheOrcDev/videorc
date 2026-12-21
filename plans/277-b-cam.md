@@ -27,6 +27,12 @@
   speech) now comes from
   [plan 278, Camera vision foundation](278-camera-vision-foundation.md),
   which plans 274, 275 and 276 share.
+- **Paused; B1 moves to plan 279** (owner, 2026-12-21, plan 279 D5 /
+  Q418): B1's close-up is built as a crop angle in
+  [plan 279, Multi-camera](279-multi-camera.md) slice M11, cut by the same
+  keys as a real camera, with no `apply_camera_angle` step of its own. B2,
+  B3 and B4 stay here, paused; when they resume they target plan 279's
+  cut. B6 and B7 are unchanged.
 - **Base:** `origin/main` `44d310486` (2026-12-20).
 - **Route:** Orchestrator, then Implementation (recording-studio area),
   Claude Hub Opus. Review by Neon (cross-model). B6 (the research spike) is
