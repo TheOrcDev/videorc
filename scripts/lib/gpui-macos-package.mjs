@@ -427,7 +427,10 @@ export function runtimeShaderProblems({ carriesShaderSource, release }) {
   return release ? [line] : []
 }
 
-/** `hdiutil create` for a compressed, read-only DMG of a staging folder. Pure. */
+/** `hdiutil create` for an LZMA-compressed (`ULMO`), read-only DMG of a staging
+ * folder (plan 280). macOS 10.15+ mounts `ULMO` natively (our minimum macOS is
+ * 12.0), and it shrinks the DMG by ~25-35 MB vs zlib `UDZO` without touching
+ * signing, notarisation, or the `.zip` update feed. Pure. */
 export function dmgCreateArgs({ stagingDir, volumeName, output }) {
   return [
     'create',
@@ -437,7 +440,7 @@ export function dmgCreateArgs({ stagingDir, volumeName, output }) {
     stagingDir,
     '-ov',
     '-format',
-    'UDZO',
+    'ULMO',
     '-fs',
     'HFS+',
     output

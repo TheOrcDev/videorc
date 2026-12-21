@@ -198,7 +198,7 @@ test("the AppImage toolset is Electron's pinned one", () => {
   assert.ok(APPIMAGE_TOOLSET.runtimeSize > 0)
 })
 
-test("mksquashfs gets electron-builder's arguments", () => {
+test('mksquashfs packs with zstd level 19 and 1 MiB blocks after the pinned runtime', () => {
   assert.deepEqual(mksquashfsArgs({ stageDir: '/s', output: '/o', offset: 944632 }), [
     '/s',
     '/o',
@@ -209,7 +209,12 @@ test("mksquashfs gets electron-builder's arguments", () => {
     '-no-progress',
     '-quiet',
     '-no-xattrs',
-    '-no-fragments'
+    '-comp',
+    'zstd',
+    '-Xcompression-level',
+    '19',
+    '-b',
+    '1M'
   ])
   assert.throws(() => mksquashfsArgs({ stageDir: '/s', output: '/o', offset: 0 }))
 })
