@@ -17,10 +17,12 @@
 
 - **Asked by** the owner on 2026-12-21: "plan out multi camera for
   videorc" (W48).
-- **State:** PLANNED 2026-12-21. Research and plan only; no product code.
-  Six owner decisions (D1-D6) are open on the plan's Live page
-  (Q414-Q419), each with a recommended answer; until answered the slices
-  are written for the recommended one.
+- **State:** DECIDED 2026-12-21. Research and plan only; no product code.
+  The owner answered all six decisions on the plan's Live page
+  (Q414-Q419): Free, keep cameras running, align to the slowest, effects
+  on two cameras on Mac and one elsewhere, fold B-cam's B1 in, and build
+  Linux ISO files last (see [Owner decisions](#owner-decisions)). The
+  slices are written for these answers.
 - **Base:** `origin/main` `d19eb914e` (2026-12-21).
 - **Starting point:** Neon's multi-camera audit on main `d19eb914e`
   (Live page `170a6125…`, thread S4z:P7998:G15sa). Every claim it made
@@ -228,7 +230,7 @@ Re-verified on `d19eb914e`.
   that; consumer NVIDIA drivers cap concurrent NVENC sessions (5 to 8 by
   driver). M7 probes the limit at arm time and refuses the extra camera
   files with a named reason before Record, never mid-take.
-- **Linux (D6, M12):** Linux has no ISO at all today. M12 builds the
+- **Linux (D6, M12, last):** Linux has no ISO at all today. M12 builds the
   encoded, timestamped bridge the ISO legs need (VAAPI where the box
   passes the render-node policy, openh264 otherwise), for the Screen file
   and every camera file. Large and risky; last.
@@ -275,7 +277,7 @@ Re-verified on `d19eb914e`.
 ### Plans 277 and 278
 
 - **Plan 277 (B-cam) is paused.** B-cam's goal, a second angle to cut to,
-  is what real cameras give. Recommended (D5): 279 **folds in B1** as a
+  is what real cameras give. Decided (D5): 279 **folds in B1** as a
   **crop angle** (M11): a second camera source bound to the same device
   with its own Lens framing, cut by the same keys as a real camera. That
   replaces B1's special `apply_camera_angle` step with the general cut, so
@@ -401,21 +403,22 @@ Re-verified on `d19eb914e`.
 
 ## Owner decisions
 
-Open on the Live page (Q414-Q419). The slices are written for the
-recommended answer; each can change before its slice starts.
+The owner answered all six on the plan's Live page on 2026-12-21, each
+with the recommended choice.
 
-| #   | Question (tag)                               | Choices                                                                                | Recommended                                           |
-| --- | -------------------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| D1  | Free or Premium (Q414)                       | Free / Premium for three or more cameras / Premium for all multi-camera                | **Free**: local, no cloud cost (as 277 D9)            |
-| D2  | Cameras not on air (Q415)                    | Keep running, instant cut / Pause them, about a second to cut                          | **Keep running**, not drawn (rule 2 needs it)         |
-| D3  | Keeping cameras in sync (Q416)               | Align to the slowest, with a clap check / A manual delay per camera / Nothing          | **Align to the slowest**, plus a manual trim          |
-| D4  | Background effects on several cameras (Q417) | Up to two on Mac, one elsewhere / Only one camera / Every camera, no cap               | **Two on Mac, one elsewhere** until 258 S10/S11       |
-| D5  | Plan 277 B-cam (Q418)                        | Fold B1 into 279 as crop angles, rest stays paused / Unpause 277 as is / Drop 277      | **Fold B1 in** (M11); B2-B4 resume later on 279's cut |
-| D6  | Linux camera files (Q419)                    | Build Linux ISO in this plan, last / Linux gets multi-camera without ISO files for now | **Build it in this plan, last** (M12)                 |
+| #   | Question (tag)                               | Owner's answer                              | What it means for the slices                                                                                                                                                        |
+| --- | -------------------------------------------- | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | Free or Premium (Q414)                       | **Free**                                    | No entitlement gate in any slice; every camera count, layout, cut and camera file is free (local, no cloud cost, as 277 D9)                                                         |
+| D2  | Cameras not on air (Q415)                    | **Keep running**                            | Ready cameras capture at full rate but are not uploaded or drawn (M2); a cut never opens a camera (rule 2, M3); standby cameras record their files (M7) and keep a fresh matte (M9) |
+| D3  | Keeping cameras in sync (Q416)               | **Align to the slowest**, with a clap check | M8 holds faster cameras back to the slowest (cap 250 ms), the microphone offset matches, the clap check sets the delays and each camera keeps a manual trim                         |
+| D4  | Background effects on several cameras (Q417) | **Two on Mac, one elsewhere**               | M9's cap until plan 258 S10/S11 move Windows and Linux mattes to the GPU; the cap counts open cameras, not on-air ones                                                              |
+| D5  | Plan 277 B-cam (Q418)                        | **Fold B1 in**, the rest stays paused       | M11 builds B1 as crop angles on 279's cut and marks 277 B1 done; 277 B2-B4 resume later on that cut; B6 and B7 unchanged                                                            |
+| D6  | Linux camera files (Q419)                    | **Build it in this plan, last**             | M12 is the last build slice: it starts after M1-M11 are merged and M13's first pass is green, and M13 re-runs on Linux when it lands                                                |
 
 ## Slices
 
-Battle order (size; risky ones marked):
+Battle order (size; risky ones marked). Slice ids keep their numbers from
+the first draft; M13's first pass runs before M12 so Linux ISO is last (D6).
 
 1. M1 Twin cameras get their own names, every platform (none). **S**,
    about 3 days. The smallest slice; ships on its own.
@@ -433,9 +436,10 @@ Battle order (size; risky ones marked):
 9. M9 Effects and vision per camera (M2; plan 278 F1 for the reader).
    **S-M**.
 10. M10 Windows D3D11 media path draws every camera (M5). **M**, **risky**.
-11. M11 Crop angles, plan 277 B1 folded in (M3; D5). **S**.
-12. M12 Linux ISO files (M7; D6). **L**, **risky**.
-13. M13 One build and one smoke per platform on main (M1-M11 merged).
+11. M11 Crop angles, plan 277 B1 folded in (M3). **S**.
+12. M13 One build and one smoke per platform on main (M1-M11 merged).
+13. M12 Linux ISO files, last (M7, M13's first pass). **L**, **risky**.
+    M13's Linux steps re-run when it lands.
 
 ## Slice M1 — Twin cameras get their own names
 
@@ -667,10 +671,12 @@ bridge numbers.
 
 **Goal:** a second "camera" that is a closer framing of a real one, cut
 by the same keys.
-**Depends on:** M3; D5.
+**Depends on:** M3 (D5 decided: this slice replaces plan 277 B1).
 **Touches:** a camera source kind flag `cropOf` bound to the same pool
 entry with its own Lens; the Ready cameras list ("Face cam, close");
-`plans/277-b-cam.md` status note (B1 done by 279 M11).
+`plans/277-b-cam.md` status (B1 done by 279 M11 once it merges). No
+`apply_camera_angle` step and no `b-cam-toggle` key: crop angles cut with
+⌃⌥1-4 like any Ready camera.
 **Done when:** tests: a crop angle never opens a second capture; it only
 narrows its device's frame (277 B1's visible-area rule); the Camera file
 of that device stays wide.
@@ -678,11 +684,12 @@ of that device stays wide.
 and one crop angle; the owner cuts between them by key.
 **Out of scope:** face follow and auto cuts (277 B2, B4, paused).
 
-## Slice M12 — Linux ISO files
+## Slice M12 — Linux ISO files (last)
 
 **Goal:** separate source recordings on Linux: the Screen file and every
 camera file.
-**Depends on:** M7; D6.
+**Depends on:** M7 and M13's first pass (D6 decided: built in this plan,
+last, so its risk never holds up M1-M11).
 **Touches:** a Linux encoded, timestamped ISO bridge (VAAPI under the
 render-node policy, openh264 otherwise), `SEPARATE_SOURCE_RECORDINGS_SUPPORTED`
 on Linux, `smoke:separate-source-fixture` on Linux.
@@ -697,7 +704,8 @@ node.
 ## Slice M13 — One build and one smoke per platform on main
 
 **Goal:** prove the merged plan once per platform.
-**Depends on:** M1-M11 merged (M12 when it lands).
+**Depends on:** M1-M11 merged. M12 starts after this first pass; when it
+lands, the Linux steps (with `--iso`) run again on Warchief.
 **Steps:** build the GPUI app from main on the Mac, Warchief and a
 Windows box; `pnpm smoke:multi-camera` (all steps); `pnpm
 smoke:recording-studio`; `pnpm smoke:camera-background -- --effect all`;
