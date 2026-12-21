@@ -247,6 +247,11 @@ pub mod start_blocked_copy {
     /// `START_BLOCKED_COPY.recorderMissing`.
     pub const RECORDER_MISSING: &str =
         "Videorc's recorder isn't available. Export a support bundle from Health.";
+    /// W50: camera and screen both off. Record makes a voice take; Go Live
+    /// waits, and this line under the buttons says both.
+    pub const VOICE_TAKE_NO_LIVE: &str = "Camera and screen are off, so Record saves your voice only. Choose a camera or a screen in Sources to go live.";
+    /// W50: camera, screen and microphone all off: nothing to record.
+    pub const NOTHING_TO_RECORD: &str = "Camera, screen and microphone are all off. Choose a microphone in Sources to record your voice.";
 }
 
 /// The support bundle's words (`exportSupportBundle` in `use-studio.tsx`,

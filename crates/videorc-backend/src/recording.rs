@@ -4751,10 +4751,31 @@ fn automatic_ring_waits_for_camera(
     automatic_ring
         && !bridge_ruled_out
         && !has_camera_frame
-        && scene
-            .sources
-            .iter()
-            .any(|source| source.visible && source.kind == SceneSourceKind::Camera)
+        && scene.sources.iter().any(|source| {
+            scene_source_draws_live_frames(source) && source.kind == SceneSourceKind::Camera
+        })
+}
+
+/// W50: whether a scene source draws frames the start must wait for. The
+/// compositor skips a camera, screen or window with no device behind it (the
+/// streamer turned it off), so only a visible source with a device, or the
+/// test pattern, ever draws; a source with none is not a source to wait for.
+fn scene_source_draws_live_frames(source: &crate::protocol::SceneSource) -> bool {
+    source.visible
+        && match source.kind {
+            SceneSourceKind::TestPattern => true,
+            SceneSourceKind::Camera | SceneSourceKind::Screen | SceneSourceKind::Window => {
+                source.device_id.is_some()
+            }
+        }
+}
+
+/// W50: a voice take, a recording with the camera and the screen both off.
+/// The picture is the scene's background (or black) and the overlays, held
+/// still on purpose, so the quality check reads identical frames as a still
+/// picture and not as a freeze (`still_source_evidence`).
+fn scene_is_voice_take(scene: &Scene) -> bool {
+    !scene.sources.iter().any(scene_source_draws_live_frames)
 }
 
 /// The scene a session composes: the request's own, else the one its capture
@@ -8111,6 +8132,7 @@ async fn start_session_with_timeline(
     // contain, captured before `audio_tracks` is moved into the active recording.
     let gate_expect_audio = !audio_tracks.is_empty();
     let gate_intended_fps = (params.output.video.fps > 0).then_some(params.output.video.fps as f64);
+    let gate_still_by_design = scene_is_voice_take(&requested_session_scene(&params));
     let (stop_intent_sender, stop_intent_receiver) = oneshot::channel();
     #[cfg(target_os = "windows")]
     let windows_d3d11_monitor = windows_d3d11_media.as_ref().map(|pump| {
@@ -8614,6 +8636,7 @@ async fn start_session_with_timeline(
             post_recording_gate: PostRecordingGate {
                 intended_fps: gate_intended_fps,
                 expect_audio: gate_expect_audio,
+                still_by_design: gate_still_by_design,
             },
         },
     ));
@@ -11819,6 +11842,9 @@ async fn wait_for_process_exit(pid: u32, wait: Duration) -> bool {
 pub(crate) struct PostRecordingGate {
     pub(crate) intended_fps: Option<f64>,
     pub(crate) expect_audio: bool,
+    /// W50: a voice take (camera and screen off): its picture is still on
+    /// purpose, on every OS (`still_source_evidence`).
+    pub(crate) still_by_design: bool,
 }
 
 struct SessionMonitorContext {
@@ -12706,11 +12732,38 @@ const STILL_SCREEN_MAX_HOLD_SECONDS: f64 = 3.0;
 const BRIDGE_FREEZE_RUN_SECONDS: f64 = 0.5;
 
 /// [`still_source_evidence`] for the session that just stopped, on this OS.
-fn session_still_source_evidence(diagnostics: &DiagnosticStats) -> Option<StillSourceEvidence> {
+/// A voice take ([`voice_take_still_evidence`]) on every OS.
+fn session_still_source_evidence(
+    diagnostics: &DiagnosticStats,
+    still_by_design: bool,
+) -> Option<StillSourceEvidence> {
+    if still_by_design {
+        return voice_take_still_evidence(diagnostics);
+    }
     still_source_evidence(
         diagnostics,
         crate::diagnostics::session_still_source_watch(),
         cfg!(target_os = "windows"),
+    )
+}
+
+/// W50: a voice take draws no camera and no screen, only the scene's
+/// background (or black) and its overlays, so identical decoded frames are
+/// the picture it was meant to have, on every OS. A long encoder-bridge
+/// repeat run is still the compositor not producing (B7's rule), so it keeps
+/// the plain freeze rule.
+fn voice_take_still_evidence(diagnostics: &DiagnosticStats) -> Option<StillSourceEvidence> {
+    let fps = diagnostics
+        .target_fps
+        .filter(|fps| fps.is_finite() && *fps > 0.0)
+        .unwrap_or(30.0);
+    let bridge_freeze_run = (BRIDGE_FREEZE_RUN_SECONDS * fps).round().max(1.0) as u64;
+    (diagnostics.encoder_bridge_max_repeated_frame_run < bridge_freeze_run).then_some(
+        StillSourceEvidence {
+            camera_in_scene: false,
+            screen_held_frames: 0,
+            longest_screen_hold_frames: 0,
+        },
     )
 }
 
@@ -13780,7 +13833,10 @@ async fn monitor_session(
                                 pipeline_reported_freezes: pipeline_reported_frozen_output(
                                     &final_diagnostics,
                                 ),
-                                still_source: session_still_source_evidence(&final_diagnostics),
+                                still_source: session_still_source_evidence(
+                                    &final_diagnostics,
+                                    gate.still_by_design,
+                                ),
                             },
                             control,
                             export_permit,
@@ -14048,7 +14104,10 @@ async fn monitor_session(
                             pipeline_reported_freezes: pipeline_reported_frozen_output(
                                 &final_diagnostics,
                             ),
-                            still_source: session_still_source_evidence(&final_diagnostics),
+                            still_source: session_still_source_evidence(
+                                &final_diagnostics,
+                                gate.still_by_design,
+                            ),
                         },
                         duration_ms.and_then(|ms| u64::try_from(ms).ok()),
                     );
@@ -14746,6 +14805,8 @@ fn resume_pending_recording_finalizations_where(
             Some(PostRecordingGate {
                 intended_fps,
                 expect_audio,
+                // An ISO file shows its own camera or screen.
+                still_by_design: false,
             })
         } else {
             None
@@ -19275,7 +19336,11 @@ async fn ensure_selected_preview_screen_live(
 fn recording_startup_source_requirements(scene: &Scene) -> CompositorStartupSourceRequirements {
     let mut require_camera_source = false;
     let mut require_screen_source = false;
-    for source in scene.sources.iter().filter(|source| source.visible) {
+    for source in scene
+        .sources
+        .iter()
+        .filter(|source| scene_source_draws_live_frames(source))
+    {
         match source.kind {
             SceneSourceKind::Camera => require_camera_source = true,
             SceneSourceKind::Screen | SceneSourceKind::Window => require_screen_source = true,
@@ -19771,12 +19836,11 @@ async fn should_use_compositor_encoder_bridge(
     let has_screen_frame = !screen_preview_is_failed(&screen_status)
         && preview_screen_latest_frame_info(state).await.is_some();
     let mut missing = Vec::new();
-    let visible_camera_required = scene
-        .sources
-        .iter()
-        .any(|source| source.visible && source.kind == SceneSourceKind::Camera);
+    let visible_camera_required = scene.sources.iter().any(|source| {
+        scene_source_draws_live_frames(source) && source.kind == SceneSourceKind::Camera
+    });
     let visible_screen_required = scene.sources.iter().any(|source| {
-        source.visible
+        scene_source_draws_live_frames(source)
             && matches!(
                 source.kind,
                 SceneSourceKind::Screen | SceneSourceKind::Window
@@ -23338,7 +23402,7 @@ fn recording_encoder_bridge_sources_ready(
     scene
         .sources
         .iter()
-        .filter(|source| source.visible)
+        .filter(|source| scene_source_draws_live_frames(source))
         .all(|source| match source.kind {
             SceneSourceKind::TestPattern => true,
             SceneSourceKind::Camera => has_camera_frame,
@@ -33612,7 +33676,26 @@ mod tests {
         assert_eq!(still_source_evidence(&stats, watch, false), None);
         // This build's own answer off Windows.
         #[cfg(not(target_os = "windows"))]
-        assert_eq!(session_still_source_evidence(&stats), None);
+        assert_eq!(session_still_source_evidence(&stats, false), None);
+    }
+
+    #[test]
+    fn w50_a_voice_take_is_still_by_design_on_every_os() {
+        // Camera and screen off: the picture is the background held still,
+        // so identical frames are explained on macOS and Linux too.
+        let mut stats = b7_screen_only_take();
+        stats.compositor_backend = Some(CompositorBackend::Metal);
+        let evidence = session_still_source_evidence(&stats, true).expect("voice take evidence");
+        assert!(!evidence.camera_in_scene);
+        assert!(crate::repair::still_screen_explains_repeats(
+            &QualityExpectations {
+                still_source: Some(evidence),
+                ..QualityExpectations::default()
+            }
+        ));
+        // A long bridge repeat run is still the compositor stalling.
+        stats.encoder_bridge_max_repeated_frame_run = 30;
+        assert_eq!(session_still_source_evidence(&stats, true), None);
     }
 
     #[test]
@@ -40661,6 +40744,7 @@ mod tests {
                     post_recording_gate: PostRecordingGate {
                         intended_fps: None,
                         expect_audio: false,
+                        still_by_design: false,
                     },
                 },
             )
@@ -40800,6 +40884,7 @@ mod tests {
                 post_recording_gate: PostRecordingGate {
                     intended_fps: None,
                     expect_audio: false,
+                    still_by_design: false,
                 },
             },
         ));
@@ -40909,6 +40994,7 @@ mod tests {
                     post_recording_gate: PostRecordingGate {
                         intended_fps: None,
                         expect_audio: false,
+                        still_by_design: false,
                     },
                 },
             )
@@ -42440,11 +42526,14 @@ mod tests {
         transform: SceneTransform,
         visible: bool,
     ) -> SceneSource {
+        // A camera, screen or window the streamer chose has its device, as
+        // the scene builder sets it; the test pattern has none.
+        let device_id = (kind != SceneSourceKind::TestPattern).then(|| format!("device:{id}"));
         SceneSource {
             id: id.to_string(),
             name: id.to_string(),
             kind,
-            device_id: None,
+            device_id,
             transform: transform.clone(),
             default_transform: transform,
             visible,
@@ -50102,6 +50191,129 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 require_screen_source: true,
             }
         );
+    }
+
+    /// W50: a camera or screen the streamer turned off is in the scene with
+    /// no device; the compositor draws nothing for it, so the start waits for
+    /// nothing from it, and a scene with neither is a voice take.
+    #[test]
+    fn w50_a_source_with_no_device_is_not_waited_for() {
+        let deviceless = |id: &str, kind: SceneSourceKind| SceneSource {
+            device_id: None,
+            ..scene_source(id, kind, scene_transform(0.0, 0.0, 1.0, 1.0), true)
+        };
+        // Case (b): Screen None and Camera off.
+        let voice = scene_with_sources(vec![
+            deviceless("source:screen", SceneSourceKind::Screen),
+            deviceless("source:camera", SceneSourceKind::Camera),
+        ]);
+        assert_eq!(
+            recording_startup_source_requirements(&voice),
+            CompositorStartupSourceRequirements {
+                require_real_source: false,
+                require_camera_source: false,
+                require_screen_source: false,
+            }
+        );
+        assert!(recording_encoder_bridge_sources_ready(
+            &voice, false, false, false, false
+        ));
+        assert!(scene_is_voice_take(&voice));
+        assert!(!automatic_ring_waits_for_camera(true, false, &voice, false));
+
+        // Case (a): a screen with a camera box left empty still waits for
+        // the screen, and only the screen.
+        let screen_no_camera = scene_with_sources(vec![
+            scene_source(
+                "source:screen",
+                SceneSourceKind::Screen,
+                scene_transform(0.0, 0.0, 1.0, 1.0),
+                true,
+            ),
+            deviceless("source:camera", SceneSourceKind::Camera),
+        ]);
+        assert_eq!(
+            recording_startup_source_requirements(&screen_no_camera),
+            CompositorStartupSourceRequirements {
+                require_real_source: true,
+                require_camera_source: false,
+                require_screen_source: true,
+            }
+        );
+        assert!(!recording_encoder_bridge_sources_ready(
+            &screen_no_camera,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(recording_encoder_bridge_sources_ready(
+            &screen_no_camera,
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(!scene_is_voice_take(&screen_no_camera));
+
+        // The test pattern moves: never a voice take.
+        let pattern = scene_with_sources(vec![scene_source(
+            "source:test",
+            SceneSourceKind::TestPattern,
+            scene_transform(0.0, 0.0, 1.0, 1.0),
+            true,
+        )]);
+        assert!(!scene_is_voice_take(&pattern));
+    }
+
+    /// W50: the scenes the backend builds with Camera off, and with Camera
+    /// off and Screen None, on the presets that show both.
+    #[test]
+    fn w50_capture_config_scenes_with_sources_off() {
+        let build = |preset: LayoutPreset, screen: Option<&str>| {
+            let mut layout = crate::protocol::default_layout_settings();
+            layout.layout_preset = preset;
+            scene_from_capture_config(SceneConfigParams {
+                transition_ms: None,
+                sources: SourceSelection {
+                    screen_id: screen.map(str::to_string),
+                    window_id: None,
+                    camera_id: None,
+                    microphone_id: Some("microphone:1".to_string()),
+                    test_pattern: false,
+                },
+                layout,
+                video: Some(default_video_settings()),
+                background: None,
+                protected_overlay_window_ids: Vec::new(),
+            })
+        };
+        for preset in [
+            LayoutPreset::ScreenCamera,
+            LayoutPreset::SideBySide,
+            LayoutPreset::CameraOnly,
+            LayoutPreset::ScreenOnly,
+        ] {
+            let voice = build(preset.clone(), None);
+            assert!(scene_is_voice_take(&voice), "{preset:?}");
+            assert!(
+                !recording_startup_source_requirements(&voice).require_real_source,
+                "{preset:?}"
+            );
+            assert!(
+                recording_encoder_bridge_sources_ready(&voice, false, false, false, false),
+                "{preset:?}"
+            );
+        }
+        for preset in [LayoutPreset::ScreenCamera, LayoutPreset::SideBySide] {
+            let screen = build(preset.clone(), Some("screen:1"));
+            assert!(!scene_is_voice_take(&screen), "{preset:?}");
+            let needs = recording_startup_source_requirements(&screen);
+            assert!(
+                needs.require_screen_source && !needs.require_camera_source,
+                "{preset:?}"
+            );
+        }
     }
 
     #[tokio::test]

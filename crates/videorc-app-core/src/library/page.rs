@@ -208,6 +208,9 @@ pub enum PosterView {
     Picture { version: Option<i64> },
     /// The file glyph: running, finalizing, or offline.
     Glyph,
+    /// W50: a voice take (camera and screen off). Its picture is the
+    /// background held still, so a waveform says what it is instead.
+    Voice,
 }
 
 /// The Scene column's one badge.
@@ -953,6 +956,8 @@ fn row_view(
         }
     } else if session.status == "running" || finalizing || !input.data.online {
         PosterView::Glyph
+    } else if session.voice_only {
+        PosterView::Voice
     } else {
         PosterView::Picture {
             version: session.duration_ms,

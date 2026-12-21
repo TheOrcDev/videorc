@@ -281,7 +281,7 @@ pub fn start_blocked_reason_for(
     if !intent.record && !intent.stream {
         return Some(start_blocked_copy::NO_OUTPUT.to_string());
     }
-    if let Some(reason) = source_off_blocked_reason(snapshot) {
+    if let Some(reason) = start_source_blocked_reason(snapshot, intent) {
         return Some(reason);
     }
     let gate = |applies: bool, reason: &Option<String>| reason.clone().filter(|_| applies);
@@ -388,6 +388,59 @@ fn source_off_blocked_reason(snapshot: &StudioSnapshot) -> Option<String> {
     scene_source_off_blocked_reason(screen, camera).map(str::to_string)
 }
 
+/// W50 (owner, 2026-12-21: "I should be able to record as well if my
+/// camera is turned off"): which turned-off sources still block a start.
+///
+/// - Camera and screen both off (no camera, screen, window, test pattern or
+///   app scene chosen) is a voice take: Record records the microphone over
+///   the scene's background held still, so it needs a microphone; Go Live
+///   says why it waits (a stream with nothing to watch is not this change).
+/// - Camera off on a layout that also shows a screen records the screen, as
+///   the Preview shows it.
+/// - Screen set to None while a camera is on, and a camera-only layout with
+///   the camera off while a screen is chosen (the layout would draw nothing),
+///   still block in [`source_off_blocked_reason`]'s words.
+fn start_source_blocked_reason(
+    snapshot: &StudioSnapshot,
+    intent: SessionStartIntent,
+) -> Option<String> {
+    let visual = visual_in_use(snapshot);
+    if voice_take_sources(&visual) {
+        if intent.stream {
+            return Some(start_blocked_copy::VOICE_TAKE_NO_LIVE.to_string());
+        }
+        let microphone = snapshot
+            .settings
+            .capture_doc
+            .get("sources")
+            .and_then(|sources| sources.get("microphoneId"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        return (!microphone).then(|| start_blocked_copy::NOTHING_TO_RECORD.to_string());
+    }
+    let (screen, camera) = scene_sources_turned_off(&visual, &snapshot.sources.devices.devices);
+    let (shows_screen, _) = scene_layout_shows(&visual);
+    if camera && !screen && shows_screen {
+        return None;
+    }
+    source_off_blocked_reason(snapshot)
+}
+
+/// W50: the streamer turned the camera off and set Screen to None (the
+/// sources in use, so a chosen device wins over a stale Off), and no test
+/// pattern or app scene stands in for the screen: a take would carry only the
+/// microphone. Sources nothing was chosen for yet are not a voice take.
+pub fn voice_take_sources(visual: &Value) -> bool {
+    let sources = visual.get("sources").unwrap_or(&Value::Null);
+    let on = |key: &str| sources.get(key) == Some(&Value::Bool(true));
+    let present = |key: &str| {
+        sources
+            .get(key)
+            .is_some_and(|value| !value.is_null() && value != &Value::Bool(false))
+    };
+    on("cameraOff") && on("captureOff") && !on("testPattern") && !present("app")
+}
+
 /// The capture config's visual in use, as [`source_off_blocked_reason`]
 /// reads it.
 fn visual_in_use(snapshot: &StudioSnapshot) -> Value {
@@ -430,6 +483,14 @@ pub fn preview_empty_reason(
     let shows_something = (shows_screen && !screen_off) || (shows_camera && !camera_off);
     if shows_something || !(screen_off || camera_off) {
         return None;
+    }
+    // W50: a voice take's card says what Record does (and why Go Live
+    // waits), or that there is nothing to record; the line under the
+    // buttons then leaves it to the card.
+    if voice_take_sources(&visual) {
+        return start_source_blocked_reason(snapshot, SessionStartIntent::RECORD).or_else(|| {
+            start_source_blocked_reason(snapshot, SessionStartIntent::livestream(false))
+        });
     }
     source_off_blocked_reason(snapshot)
 }
@@ -504,6 +565,10 @@ pub fn blocked_jump(snapshot: &StudioSnapshot, gates: &StartGates) -> Option<Blo
             label: OPEN_HEALTH_LABEL,
             page: PageId::Diagnostics,
         });
+    }
+    // W50: a voice take's line is about Sources, not Destinations.
+    if voice_take_sources(&visual_in_use(snapshot)) {
+        return None;
     }
     (gates.go_live.is_some() || !destinations_start_ready(snapshot, gates)).then_some(BlockedJump {
         label: OPEN_DESTINATIONS_LABEL,

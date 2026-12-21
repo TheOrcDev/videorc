@@ -5757,6 +5757,10 @@ impl Database {
                     .filter_map(|value| serde_json::from_str(value).ok())
                     .collect();
                 let quality_json: Option<String> = row.get(16)?;
+                let sources: Option<crate::protocol::SourceSelection> = row
+                    .get::<_, Option<String>>(26)?
+                    .and_then(|json| serde_json::from_str(&json).ok());
+                let voice_only = session_is_voice_take(sources.as_ref(), &mode);
                 Ok(SessionListItem {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -5772,9 +5776,7 @@ impl Database {
                     file_size_bytes: row.get(12)?,
                     scene_label: session_scene_label(
                         &layout,
-                        row.get::<_, Option<String>>(26)?
-                            .and_then(|json| serde_json::from_str(&json).ok())
-                            .as_ref(),
+                        sources.as_ref(),
                         stream_preset.as_deref(),
                         &mode,
                     ),
@@ -5802,6 +5804,7 @@ impl Database {
                     interruption_recovery: row
                         .get::<_, Option<String>>(29)?
                         .filter(|value| matches!(value.as_str(), "recovered" | "failed")),
+                    voice_only,
                 })
             })?;
         let mut items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -11050,6 +11053,25 @@ fn latest_quality_status_for_path_locked(
 /// preset name, or the stream preset for stream-only sessions. A two-source
 /// preset recorded with one of its sources off says what was recorded (ogre
 /// 2026-10-13: camera Off, every take read "Screen + Camera"). Pure + tested.
+/// The Library's Scene column for a voice take.
+pub const VOICE_ONLY_SCENE_LABEL: &str = "Voice only";
+
+/// W50: a recording made with no camera, no screen or window and no test
+/// pattern: its picture is the scene's background held still, its sound the
+/// microphone. A take's sources are the ones it started with.
+pub fn session_is_voice_take(
+    sources: Option<&crate::protocol::SourceSelection>,
+    mode: &str,
+) -> bool {
+    mode == "record"
+        && sources.is_some_and(|sources| {
+            sources.camera_id.is_none()
+                && sources.screen_id.is_none()
+                && sources.window_id.is_none()
+                && !sources.test_pattern
+        })
+}
+
 pub fn session_scene_label(
     layout: &LayoutSettings,
     sources: Option<&crate::protocol::SourceSelection>,
@@ -11063,6 +11085,9 @@ pub fn session_scene_label(
             .filter(|value| !value.is_empty())
     {
         return Some(preset.to_string());
+    }
+    if session_is_voice_take(sources, mode) {
+        return Some(VOICE_ONLY_SCENE_LABEL.to_string());
     }
     if let Some(sources) = sources {
         let has_camera = sources.camera_id.is_some();
@@ -12667,6 +12692,54 @@ mod tests {
             label(&layout, &sources(false, false, false)).as_deref(),
             Some("Screen + Camera")
         );
+    }
+
+    #[test]
+    fn w50_a_take_with_no_camera_and_no_screen_is_a_voice_take() {
+        use crate::protocol::{LayoutPreset, SourceSelection};
+        let voice = SourceSelection {
+            screen_id: None,
+            window_id: None,
+            camera_id: None,
+            microphone_id: Some("microphone:1".to_string()),
+            test_pattern: false,
+        };
+        let mut layout = crate::protocol::default_layout_settings();
+        for preset in [
+            LayoutPreset::ScreenCamera,
+            LayoutPreset::CameraOnly,
+            LayoutPreset::ScreenOnly,
+        ] {
+            layout.layout_preset = preset;
+            assert_eq!(
+                session_scene_label(&layout, Some(&voice), None, "record").as_deref(),
+                Some(VOICE_ONLY_SCENE_LABEL)
+            );
+        }
+        assert!(session_is_voice_take(Some(&voice), "record"));
+        // A stream, a camera, a screen or the test pattern is not one.
+        assert!(!session_is_voice_take(Some(&voice), "record+stream"));
+        assert!(!session_is_voice_take(None, "record"));
+        for other in [
+            SourceSelection {
+                camera_id: Some("camera:1".to_string()),
+                ..voice.clone()
+            },
+            SourceSelection {
+                screen_id: Some("screen:1".to_string()),
+                ..voice.clone()
+            },
+            SourceSelection {
+                window_id: Some("window:1".to_string()),
+                ..voice.clone()
+            },
+            SourceSelection {
+                test_pattern: true,
+                ..voice.clone()
+            },
+        ] {
+            assert!(!session_is_voice_take(Some(&other), "record"), "{other:?}");
+        }
     }
 
     use super::*;

@@ -192,27 +192,87 @@ fn a_start_waits_for_the_engine_a_running_session_and_the_recorder() {
     );
 }
 
+/// W50 (owner, 2026-12-21): camera and screen both off is a voice take.
+/// Record records the microphone and needs one; Go Live waits, and the line
+/// under the buttons says both, with no jump to Destinations.
 #[test]
-fn a_scene_source_turned_off_blocks_both_starts() {
+fn camera_and_screen_off_is_a_voice_take() {
     let mut off = idle();
     off.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-camera" });
     off.settings.capture_doc["sources"] = json!({ "captureOff": true, "cameraOff": true });
+    // No microphone either: nothing to record.
     assert_eq!(
         record_blocked_reason(&off, &none()).as_deref(),
-        Some(source_off_copy::BOTH)
+        Some(start_blocked_copy::NOTHING_TO_RECORD)
     );
     assert_eq!(
         live_stream_blocked_reason(&off, &none()).as_deref(),
-        Some(source_off_copy::BOTH)
+        Some(start_blocked_copy::VOICE_TAKE_NO_LIVE)
     );
     assert_eq!(blocked_jump(&off, &none()), None);
+    // With a microphone, Record records the voice, on every preset.
+    for preset in [
+        "screen-camera",
+        "side-by-side",
+        "camera-only",
+        "screen-only",
+    ] {
+        off.settings.capture_doc["layout"] = json!({ "layoutPreset": preset });
+        off.settings.capture_doc["sources"] = json!({
+            "captureOff": true, "cameraOff": true, "microphoneId": "microphone:1"
+        });
+        assert_eq!(record_blocked_reason(&off, &none()), None, "{preset}");
+        assert_eq!(
+            live_stream_blocked_reason(&off, &none()).as_deref(),
+            Some(start_blocked_copy::VOICE_TAKE_NO_LIVE),
+            "{preset}"
+        );
+        assert_eq!(
+            visible_start_blocked_reason(&off, &none()).as_deref(),
+            Some(start_blocked_copy::VOICE_TAKE_NO_LIVE),
+            "{preset}"
+        );
+        assert_eq!(blocked_jump(&off, &none()), None, "{preset}");
+    }
+    // The test pattern stands in for the screen: not a voice take.
+    off.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-camera" });
+    off.settings.capture_doc["sources"] = json!({
+        "captureOff": true, "cameraOff": true, "testPattern": true, "microphoneId": "microphone:1"
+    });
+    assert_ne!(
+        live_stream_blocked_reason(&off, &none()).as_deref(),
+        Some(start_blocked_copy::VOICE_TAKE_NO_LIVE)
+    );
+}
+
+/// W50: Camera off on a layout that shows a screen records the screen, as
+/// the Preview shows it; Record and Go Live are both free.
+#[test]
+fn camera_off_with_a_screen_records_the_screen() {
+    let mut off = idle();
     // A chosen screen wins over a stale Off (`usingVisualSources`).
     off.settings.capture_doc["sources"] = json!({
         "captureOff": true, "screenId": "screen:screencapturekit:1", "cameraOff": true
     });
+    for preset in ["screen-camera", "side-by-side"] {
+        off.settings.capture_doc["layout"] = json!({ "layoutPreset": preset });
+        assert_eq!(record_blocked_reason(&off, &none()), None, "{preset}");
+        assert_eq!(live_stream_blocked_reason(&off, &none()), None, "{preset}");
+    }
+    // A camera-only layout would draw nothing: it still says why.
+    off.settings.capture_doc["layout"] = json!({ "layoutPreset": "camera-only" });
     assert_eq!(
         record_blocked_reason(&off, &none()).as_deref(),
         Some(source_off_copy::CAMERA)
+    );
+    // Screen set to None with the camera on still blocks, as before.
+    off.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-camera" });
+    off.settings.capture_doc["sources"] = json!({
+        "captureOff": true, "cameraId": "camera:1"
+    });
+    assert_eq!(
+        record_blocked_reason(&off, &none()).as_deref(),
+        Some(source_off_copy::SCREEN)
     );
 }
 
@@ -239,7 +299,13 @@ fn the_empty_preview_says_why_only_when_the_scene_shows_nothing() {
     let mut off = all_off("screen-camera");
     assert_eq!(
         preview_empty_reason(&off, clear).as_deref(),
-        Some(source_off_copy::BOTH)
+        Some(start_blocked_copy::NOTHING_TO_RECORD)
+    );
+    // W50: with a microphone the card says Record saves the voice.
+    off.settings.capture_doc["sources"]["microphoneId"] = json!("microphone:1");
+    assert_eq!(
+        preview_empty_reason(&off, clear).as_deref(),
+        Some(start_blocked_copy::VOICE_TAKE_NO_LIVE)
     );
     // Screen only, with Screen set to None: nothing to show either.
     off.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-only" });
@@ -257,17 +323,14 @@ fn the_empty_preview_says_why_only_when_the_scene_shows_nothing() {
     );
 
     // Screen + camera with a screen still chosen: the camera is off, but
-    // the screen is a picture, so the Preview keeps it (Record still says
-    // why in the inspector).
+    // the screen is a picture, so the Preview keeps it (and Record records
+    // it, W50).
     let mut screen_on = idle();
     screen_on.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-camera" });
     screen_on.settings.capture_doc["sources"] = json!({
         "captureOff": true, "screenId": "screen:screencapturekit:1", "cameraOff": true
     });
-    assert_eq!(
-        record_blocked_reason(&screen_on, &none()).as_deref(),
-        Some(source_off_copy::CAMERA)
-    );
+    assert_eq!(record_blocked_reason(&screen_on, &none()), None);
     assert_eq!(preview_empty_reason(&screen_on, clear), None);
 
     // Nothing turned off: no empty state.
@@ -313,7 +376,7 @@ fn the_empty_preview_never_covers_a_background_a_banner_or_a_takeover() {
     null.settings.capture_doc["background"] = serde_json::Value::Null;
     assert_eq!(
         preview_empty_reason(&null, no_overlays()).as_deref(),
-        Some(source_off_copy::BOTH)
+        Some(start_blocked_copy::NOTHING_TO_RECORD)
     );
 
     let off = all_off("screen-camera");
@@ -341,7 +404,7 @@ fn the_empty_preview_never_covers_the_avatar_the_chat_box_or_a_highlight() {
     let off = all_off("screen-camera");
     assert_eq!(
         preview_empty_reason(&off, no_overlays()).as_deref(),
-        Some(source_off_copy::BOTH),
+        Some(start_blocked_copy::NOTHING_TO_RECORD),
         "nothing at all draws"
     );
     for drawn in [
