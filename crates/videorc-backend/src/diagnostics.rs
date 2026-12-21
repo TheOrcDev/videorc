@@ -334,12 +334,16 @@ pub static RECORDING_FRAME_ACCOUNTING: RecordingFrameAccounting = RecordingFrame
 pub struct SessionSourceServeBaseline {
     pub screen_held_serves: u64,
     pub camera_serves: u64,
+    /// W50: a voice take that a screen joined mid-take is no longer still by
+    /// design.
+    pub screen_fresh_serves: u64,
 }
 
 impl SessionSourceServeBaseline {
     pub fn of(stats: &DiagnosticStats) -> Self {
         Self {
             screen_held_serves: stats.compositor_screen_source_held_serves,
+            screen_fresh_serves: stats.compositor_screen_source_fresh_serves,
             camera_serves: stats
                 .compositor_camera_source_fresh_serves
                 .saturating_add(stats.compositor_camera_source_held_serves),
@@ -351,6 +355,7 @@ static SESSION_SOURCE_SERVE_BASELINE: std::sync::Mutex<SessionSourceServeBaselin
     std::sync::Mutex::new(SessionSourceServeBaseline {
         screen_held_serves: 0,
         camera_serves: 0,
+        screen_fresh_serves: 0,
     });
 
 /// Recorded by the recording start path when it resets the diagnostics. A

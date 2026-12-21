@@ -276,6 +276,73 @@ fn camera_off_with_a_screen_records_the_screen() {
     );
 }
 
+/// W50 review: Camera off before any screen was chosen is not "Camera off
+/// with a screen": nothing would be recorded or streamed, so both starts
+/// keep saying why. A window, the test pattern or an app scene fills the
+/// screen slot as a screen does.
+#[test]
+fn camera_off_with_no_screen_chosen_still_blocks() {
+    let mut off = idle();
+    for preset in ["screen-camera", "side-by-side"] {
+        off.settings.capture_doc["layout"] = json!({ "layoutPreset": preset });
+        off.settings.capture_doc["sources"] = json!({ "cameraOff": true });
+        assert_eq!(
+            record_blocked_reason(&off, &none()).as_deref(),
+            Some(source_off_copy::CAMERA),
+            "{preset}"
+        );
+        assert_eq!(
+            live_stream_blocked_reason(&off, &none()).as_deref(),
+            Some(source_off_copy::CAMERA),
+            "{preset}"
+        );
+        for chosen in [
+            json!({ "cameraOff": true, "windowId": "window:1" }),
+            json!({ "cameraOff": true, "testPattern": true }),
+        ] {
+            off.settings.capture_doc["sources"] = chosen.clone();
+            assert_eq!(
+                record_blocked_reason(&off, &none()),
+                None,
+                "{preset} {chosen}"
+            );
+            assert_eq!(
+                live_stream_blocked_reason(&off, &none()),
+                None,
+                "{preset} {chosen}"
+            );
+        }
+    }
+}
+
+/// W50 review: an app scene on stream whose window is missing keeps its own
+/// words; it is never read as a voice take.
+#[test]
+fn an_app_scene_with_camera_off_is_not_a_voice_take() {
+    let mut off = idle();
+    off.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-camera" });
+    off.settings.capture_doc["sources"] = json!({
+        "captureOff": true, "cameraOff": true, "microphoneId": "microphone:1"
+    });
+    assert_eq!(record_blocked_reason(&off, &none()), None);
+    off.scenes.scenes = vec![SavedScene {
+        id: "scene:figma".to_string(),
+        name: "Figma".to_string(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        visual: json!({ "sources": { "app": { "bundleId": "com.figma.Desktop", "name": "Figma" } } }),
+        audio: None,
+        cloud: None,
+    }];
+    off.scenes.on_stream_id = Some("scene:figma".to_string());
+    let reason = record_blocked_reason(&off, &none()).expect("the app scene says why");
+    assert!(reason.contains("Figma"), "{reason}");
+    assert_ne!(
+        live_stream_blocked_reason(&off, &none()).as_deref(),
+        Some(start_blocked_copy::VOICE_TAKE_NO_LIVE)
+    );
+}
+
 /// Nothing past the scene: both lists read, no takeover, no banner.
 fn no_overlays() -> ProgramOverlays {
     ProgramOverlays {

@@ -4778,6 +4778,64 @@ fn scene_is_voice_take(scene: &Scene) -> bool {
     !scene.sources.iter().any(scene_source_draws_live_frames)
 }
 
+pub(crate) const VOICE_TAKE_STREAM_REFUSAL: &str = "Camera and screen are off, so there is no picture to stream. Choose a camera or a screen to go live.";
+pub(crate) const VOICE_TAKE_NO_AUDIO_REFUSAL: &str = "Camera, screen and microphone are all off, so there is nothing to record. Choose a microphone to record your voice.";
+
+/// W50: the backend half of the Studio's start gate, so a remote, an agent or
+/// any other client meets the same rule. A scene that shows a camera or a
+/// screen the streamer turned off, and nothing live, records a voice take; it
+/// cannot go live (there is no picture to stream), and it needs a microphone
+/// or system audio to record. A scene with no visible source at all keeps the
+/// rules it had before W50. An active takeover image is a picture; the Clips
+/// ring, the performance check and a cloud-show resume are not the streamer's
+/// Record or Go Live.
+fn voice_take_refusal(
+    params: &StartSessionParams,
+    replay_only: bool,
+    takeover_image_usable: bool,
+) -> Option<&'static str> {
+    if replay_only || params.purpose.is_performance_check() || takeover_image_usable {
+        return None;
+    }
+    let scene = requested_session_scene(params);
+    let shows_a_source_turned_off = scene.sources.iter().any(|source| {
+        source.visible
+            && matches!(
+                source.kind,
+                SceneSourceKind::Camera | SceneSourceKind::Screen | SceneSourceKind::Window
+            )
+    });
+    if !shows_a_source_turned_off || !scene_is_voice_take(&scene) {
+        return None;
+    }
+    if params.output.stream_enabled && !params.purpose.resumes_cloud_show() {
+        return Some(VOICE_TAKE_STREAM_REFUSAL);
+    }
+    if params.output.record_enabled
+        && params.sources.microphone_id.is_none()
+        && !params.audio.system_audio_enabled
+    {
+        return Some(VOICE_TAKE_NO_AUDIO_REFUSAL);
+    }
+    None
+}
+
+fn refuse_voice_take(
+    state: &AppState,
+    params: &StartSessionParams,
+    replay_only: bool,
+) -> Result<()> {
+    let takeover = state.database.active_stream_screen()?;
+    match voice_take_refusal(
+        params,
+        replay_only,
+        stream_screen_image_usable(takeover.as_ref()),
+    ) {
+        Some(message) => bail!(message),
+        None => Ok(()),
+    }
+}
+
 /// The scene a session composes: the request's own, else the one its capture
 /// config describes.
 fn requested_session_scene(params: &StartSessionParams) -> Scene {
@@ -4958,6 +5016,7 @@ async fn start_session_with_timeline(
     }
     timeline.mark(RecordingStartPhase::FfmpegWorkPermit);
     validate_outputs(&params)?;
+    refuse_voice_take(&state, &params, replay_only)?;
     if let Some(scene) = params.scene.as_ref()
         && let Err(message) = validate_scene_background(scene)
     {
@@ -5835,8 +5894,7 @@ async fn start_session_with_timeline(
     #[cfg(target_os = "windows")]
     let mut windows_d3d11_media = {
         let media_mode = windows_d3d11_media_mode;
-        let layout_capability = windows_d3d11_display_camera_layout(&params.layout.layout_preset);
-        let camera_required = layout_capability.unwrap_or(false);
+        let (layout_capability, camera_required) = windows_d3d11_camera_needs(&params);
         let camera_input = if camera_required {
             preview_camera_frame_source(&state)
                 .await
@@ -6520,6 +6578,9 @@ async fn start_session_with_timeline(
         && !overlay_plans.chat.primary
         && !overlay_plans.chat.aux
     {
+        // W50: a Screen + Camera layout with Camera off has no live camera,
+        // so the direct path records the screen alone.
+        let mut scene_has_live_camera = false;
         let camera_overlay = if matches!(params.layout.layout_preset, LayoutPreset::ScreenCamera) {
             let scene = scene_from_capture_config(SceneConfigParams {
                 transition_ms: None,
@@ -6529,29 +6590,30 @@ async fn start_session_with_timeline(
                 background: None,
                 protected_overlay_window_ids: Vec::new(),
             });
-            let destination = scene
-                .sources
-                .iter()
-                .find(|source| source.visible && matches!(source.kind, SceneSourceKind::Camera))
-                .and_then(|source| {
-                    let transform = scene_source_render_transform(
-                        &source.transform,
-                        &source.kind,
-                        BackgroundStage::NONE,
-                    );
-                    // The video processor's destination rect is on-canvas
-                    // only; a camera box that hangs off the canvas (plan
-                    // 215 E2) keeps the D3D11 scene compositor, which clips.
-                    scene_source_rect_pixels(
-                        &transform,
-                        params.output.video.width,
-                        params.output.video.height,
-                    )
-                    .and_then(|rect| {
-                        rect.whole_on_canvas(params.output.video.width, params.output.video.height)
-                    })
-                    .map(|destination| (destination, scene_crop_from_transform(&transform)))
-                });
+            let live_camera = scene.sources.iter().find(|source| {
+                matches!(source.kind, SceneSourceKind::Camera)
+                    && scene_source_draws_live_frames(source)
+            });
+            scene_has_live_camera = live_camera.is_some();
+            let destination = live_camera.and_then(|source| {
+                let transform = scene_source_render_transform(
+                    &source.transform,
+                    &source.kind,
+                    BackgroundStage::NONE,
+                );
+                // The video processor's destination rect is on-canvas
+                // only; a camera box that hangs off the canvas (plan
+                // 215 E2) keeps the D3D11 scene compositor, which clips.
+                scene_source_rect_pixels(
+                    &transform,
+                    params.output.video.width,
+                    params.output.video.height,
+                )
+                .and_then(|rect| {
+                    rect.whole_on_canvas(params.output.video.width, params.output.video.height)
+                })
+                .map(|destination| (destination, scene_crop_from_transform(&transform)))
+            });
             match (preview_camera_frame_source(&state).await, destination) {
                 (Some(source), Some((destination, crop)))
                     if source.latest_frame_blocking().is_some() =>
@@ -6576,6 +6638,7 @@ async fn start_session_with_timeline(
             None
         };
         let camera_ready = matches!(params.layout.layout_preset, LayoutPreset::ScreenOnly)
+            || !scene_has_live_camera
             || camera_overlay.is_some();
         let screen = if camera_ready {
             crate::preview_screen::preview_screen_frame_source(&state)
@@ -12737,14 +12800,52 @@ fn session_still_source_evidence(
     diagnostics: &DiagnosticStats,
     still_by_design: bool,
 ) -> Option<StillSourceEvidence> {
-    if still_by_design {
+    let watch = crate::diagnostics::session_still_source_watch();
+    if still_by_design && !live_source_joined_voice_take(diagnostics, watch.baseline) {
         return voice_take_still_evidence(diagnostics);
     }
-    still_source_evidence(
-        diagnostics,
-        crate::diagnostics::session_still_source_watch(),
-        cfg!(target_os = "windows"),
-    )
+    still_source_evidence(diagnostics, watch, cfg!(target_os = "windows"))
+}
+
+/// W50 review: live-source serves past this in a voice take mean a camera or
+/// a screen joined it, so it is no longer still by design. Each serve total
+/// comes from the diagnostics copy refreshed every 2 s, so the baseline can
+/// miss up to one window of a source turned off just before Record.
+const VOICE_TAKE_LIVE_SOURCE_JOIN_SECONDS: f64 = 3.0;
+
+/// Whether a camera or a screen was drawn in this voice take for longer than
+/// [`VOICE_TAKE_LIVE_SOURCE_JOIN_SECONDS`]: the streamer turned one on mid-take,
+/// and the take keeps the plain freeze rules (or B7's on Windows).
+fn live_source_joined_voice_take(
+    diagnostics: &DiagnosticStats,
+    baseline: crate::diagnostics::SessionSourceServeBaseline,
+) -> bool {
+    let fps = diagnostics
+        .target_fps
+        .filter(|fps| fps.is_finite() && *fps > 0.0)
+        .unwrap_or(30.0);
+    let join = (VOICE_TAKE_LIVE_SOURCE_JOIN_SECONDS * fps).round() as u64;
+    let served = if diagnostics.compositor_backend == Some(CompositorBackend::D3d11) {
+        // A D3D11 media session counts its own ticks.
+        let media = &diagnostics.windows_d3d11_media;
+        media
+            .camera_upload_frames
+            .saturating_add(media.texture_import_frames)
+            .saturating_add(media.repeated_capture_frames)
+    } else {
+        let now = crate::diagnostics::SessionSourceServeBaseline::of(diagnostics);
+        now.camera_serves
+            .saturating_sub(baseline.camera_serves)
+            .saturating_add(
+                now.screen_fresh_serves
+                    .saturating_sub(baseline.screen_fresh_serves),
+            )
+            .saturating_add(
+                now.screen_held_serves
+                    .saturating_sub(baseline.screen_held_serves),
+            )
+    };
+    served > join
 }
 
 /// W50: a voice take draws no camera and no screen, only the scene's
@@ -21830,6 +21931,18 @@ fn windows_d3d11_display_camera_layout(layout: &LayoutPreset) -> Option<bool> {
     }
 }
 
+/// The layout's D3D11 capability, and whether this session's scene really
+/// needs a camera (W50). A Screen + Camera layout with Camera off draws the
+/// screen alone, so the D3D11 media path must not wait for, or fall back over,
+/// a camera the scene does not show.
+#[cfg(any(target_os = "windows", test))]
+fn windows_d3d11_camera_needs(params: &StartSessionParams) -> (Option<bool>, bool) {
+    let layout_capability = windows_d3d11_display_camera_layout(&params.layout.layout_preset);
+    let camera_required = layout_capability.unwrap_or(false)
+        && crate::live_layout::required_scene_sources(&requested_session_scene(params)).camera;
+    (layout_capability, camera_required)
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn windows_d3d11_fallback_diagnostics(
     mode: WindowsD3d11MediaMode,
@@ -23581,6 +23694,7 @@ fn refuse_invalid_request(state: &AppState, params: &StartSessionParams) -> Resu
     normalize_stream_only_output_video(&mut params)?;
     validate_session_entitlements(&params, &entitlements::current_entitlements())?;
     validate_outputs(&params)?;
+    refuse_voice_take(state, &params, params.replay_only())?;
     if let Some(scene) = params.scene.as_ref()
         && let Err(message) = validate_scene_background(scene)
     {
@@ -33596,6 +33710,7 @@ mod tests {
             SessionSourceServeBaseline {
                 screen_held_serves: 4_000,
                 camera_serves: 900,
+                screen_fresh_serves: 0,
             },
             false,
             17,
@@ -33642,6 +33757,7 @@ mod tests {
             SessionSourceServeBaseline {
                 screen_held_serves: 3,
                 camera_serves: 3,
+                screen_fresh_serves: 0,
             },
             false,
             20,
@@ -33696,6 +33812,42 @@ mod tests {
         // A long bridge repeat run is still the compositor stalling.
         stats.encoder_bridge_max_repeated_frame_run = 30;
         assert_eq!(session_still_source_evidence(&stats, true), None);
+    }
+
+    /// W50 review: a camera or a screen turned on mid-take ends "still by
+    /// design"; one window of serves from a source turned off just before
+    /// Record does not.
+    #[test]
+    fn w50_a_source_that_joins_a_voice_take_keeps_the_freeze_rules() {
+        use crate::diagnostics::SessionSourceServeBaseline;
+        let baseline = SessionSourceServeBaseline {
+            screen_held_serves: 1_000,
+            camera_serves: 2_000,
+            screen_fresh_serves: 3_000,
+        };
+        let mut stats = b7_screen_only_take();
+        stats.compositor_backend = Some(CompositorBackend::Metal);
+        stats.compositor_screen_source_held_serves = 1_000;
+        stats.compositor_camera_source_fresh_serves = 2_000;
+        stats.compositor_screen_source_fresh_serves = 3_000;
+        assert!(!live_source_joined_voice_take(&stats, baseline));
+        // A 2 s diagnostics window of camera serves at 30 fps.
+        stats.compositor_camera_source_fresh_serves = 2_060;
+        assert!(!live_source_joined_voice_take(&stats, baseline));
+        // A camera on for 10 s.
+        stats.compositor_camera_source_fresh_serves = 2_300;
+        assert!(live_source_joined_voice_take(&stats, baseline));
+        // A screen on for 10 s.
+        stats.compositor_camera_source_fresh_serves = 2_000;
+        stats.compositor_screen_source_fresh_serves = 3_200;
+        stats.compositor_screen_source_held_serves = 1_100;
+        assert!(live_source_joined_voice_take(&stats, baseline));
+        // A D3D11 media session counts its own ticks.
+        let mut d3d11 = b7_screen_only_take();
+        d3d11.compositor_backend = Some(CompositorBackend::D3d11);
+        assert!(!live_source_joined_voice_take(&d3d11, baseline));
+        d3d11.windows_d3d11_media.camera_upload_frames = 300;
+        assert!(live_source_joined_voice_take(&d3d11, baseline));
     }
 
     #[test]
@@ -50314,6 +50466,137 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 "{preset:?}"
             );
         }
+    }
+
+    /// W50 review: a Windows Screen + Camera or Side by side take with Camera
+    /// off records the DXGI screen on the D3D11 media path; it neither waits
+    /// for a camera nor falls back over one, even when the path is required.
+    #[test]
+    fn w50_windows_d3d11_does_not_require_a_camera_that_is_off() {
+        use crate::windows_d3d11_session::{
+            WindowsD3d11SessionRequest, WindowsD3d11SessionSelection, WindowsD3d11VideoPlan,
+            select_windows_d3d11_session,
+        };
+        let request = |camera_required: bool| WindowsD3d11SessionRequest {
+            platform_supported: true,
+            screen_id: Some("screen:dxgi:00000000000003f1:2".to_string()),
+            window_selected: false,
+            screen_available: true,
+            source_width: Some(1920),
+            source_height: Some(1080),
+            supported_layout: true,
+            camera_required,
+            // No camera frame source: the camera is off.
+            camera_source_available: !camera_required,
+            unsupported_scene_features: Vec::new(),
+            media_foundation_selected: true,
+            record_enabled: true,
+            stream_enabled: false,
+            primary: WindowsD3d11VideoPlan {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                bitrate_kbps: 8_000,
+            },
+            auxiliary: None,
+        };
+        for preset in [LayoutPreset::ScreenCamera, LayoutPreset::SideBySide] {
+            let mut params = base_params(true, false);
+            params.sources.screen_id = Some("screen:dxgi:00000000000003f1:2".to_string());
+            params.layout.layout_preset = preset.clone();
+            assert_eq!(
+                windows_d3d11_camera_needs(&params),
+                (Some(true), true),
+                "{preset:?} with a camera"
+            );
+            params.sources.camera_id = None;
+            let (capability, camera_required) = windows_d3d11_camera_needs(&params);
+            assert_eq!(
+                (capability, camera_required),
+                (Some(true), false),
+                "{preset:?}"
+            );
+            match select_windows_d3d11_session(
+                WindowsD3d11MediaMode::Required,
+                request(camera_required),
+            ) {
+                Ok(WindowsD3d11SessionSelection::Candidate(plan)) => {
+                    assert!(!plan.camera_required, "{preset:?}");
+                }
+                other => panic!("{preset:?}: {other:?}"),
+            }
+        }
+        // The old rule, the layout alone, refused the same take.
+        assert!(
+            select_windows_d3d11_session(WindowsD3d11MediaMode::Required, request(true)).is_err()
+        );
+    }
+
+    /// W50 review: session.start enforces the Studio's voice-take rule for
+    /// every client: no Go Live without a picture, no Record with nothing to
+    /// hear; the Clips ring, a takeover image, the performance check and a
+    /// cloud-show resume keep starting.
+    #[test]
+    fn w50_session_start_refuses_a_voice_take_stream_and_a_silent_one() {
+        use crate::protocol::SessionPurpose;
+        let voice = |record: bool, stream: bool| {
+            let mut params = base_params(record, stream);
+            params.sources.screen_id = None;
+            params.sources.camera_id = None;
+            params
+        };
+        // Record with a microphone: the voice take.
+        assert_eq!(voice_take_refusal(&voice(true, false), false, false), None);
+        // Go Live, alone or beside Record.
+        assert_eq!(
+            voice_take_refusal(&voice(false, true), false, false),
+            Some(VOICE_TAKE_STREAM_REFUSAL)
+        );
+        assert_eq!(
+            voice_take_refusal(&voice(true, true), false, false),
+            Some(VOICE_TAKE_STREAM_REFUSAL)
+        );
+        // Nothing to see and nothing to hear.
+        let mut silent = voice(true, false);
+        silent.sources.microphone_id = None;
+        assert_eq!(
+            voice_take_refusal(&silent, false, false),
+            Some(VOICE_TAKE_NO_AUDIO_REFUSAL)
+        );
+        let mut system_audio = silent.clone();
+        system_audio.audio.system_audio_enabled = true;
+        assert_eq!(voice_take_refusal(&system_audio, false, false), None);
+
+        // The exemptions.
+        assert_eq!(voice_take_refusal(&silent, true, false), None, "Clips ring");
+        assert_eq!(
+            voice_take_refusal(&voice(false, true), false, true),
+            None,
+            "takeover image"
+        );
+        let mut check = voice(false, true);
+        check.purpose = SessionPurpose::PerformanceCheck;
+        assert_eq!(voice_take_refusal(&check, false, false), None);
+        let mut resume = voice(false, true);
+        resume.purpose = SessionPurpose::CloudResume;
+        assert_eq!(voice_take_refusal(&resume, false, false), None);
+
+        // A screen, a test pattern or a camera on is not a voice take.
+        let mut screen = voice(false, true);
+        screen.sources.screen_id = Some("screen:avfoundation:3".to_string());
+        assert_eq!(voice_take_refusal(&screen, false, false), None);
+        let mut pattern = voice(false, true);
+        pattern.sources.test_pattern = true;
+        assert_eq!(voice_take_refusal(&pattern, false, false), None);
+        assert_eq!(
+            voice_take_refusal(&base_params(true, true), false, false),
+            None
+        );
+
+        // A scene with no visible source keeps its pre-W50 rules.
+        let mut empty = voice(false, true);
+        empty.scene = Some(scene_with_sources(Vec::new()));
+        assert_eq!(voice_take_refusal(&empty, false, false), None);
     }
 
     #[tokio::test]
