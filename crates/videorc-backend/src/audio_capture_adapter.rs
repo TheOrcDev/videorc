@@ -140,6 +140,9 @@ fn integer(line: &str, marker: &str) -> Result<i64> {
 // capture-clock record may therefore share that physical line. Retain both
 // records in their emitted order; never let a stats substring become a field.
 fn metadata_records(line: &str) -> Vec<String> {
+    if line.contains("real-time buffer") && line.contains("frame dropped") {
+        return vec![WORKER_RTBUFFER_DROP.into()];
+    }
     let mut starts: Vec<(usize, bool)> = Vec::new();
     for (index, _) in line.char_indices() {
         if index != 0 && !line.as_bytes()[index - 1].is_ascii_whitespace() {
@@ -238,6 +241,33 @@ const DSHOW_STALL_ALLOWANCE: Duration =
 /// burst brought. A clock whose PCM never comes back inside the window is
 /// broken, and stops the worker after this much.
 const DSHOW_STALL_BURST_LIMIT_FRAMES: u64 = 5 * 48_000;
+/// How far a delivery-stamped count may run ahead of its stamps and still be
+/// pulled back by dropping PCM. A capture thread that hands two buffers over
+/// late at the device's cadence reads as lost audio, and the count jumps.
+/// When the thread catches up, the stamps sit that jump behind the count.
+/// Re-anchoring the clock there kept the count ahead for good: on the Iris Xe
+/// laptop's Cirrus Logic microphone at 1080p (#3214, test 6), the count crept
+/// ahead of real time until the bus dropped 4.5 s as ahead of its cap and
+/// re-anchored the microphone with 2 s of silence. The packets the count ran
+/// ahead by are dropped instead. Past this the stamps stepped (a clock change,
+/// not a hand-over), and the clock re-anchors on them.
+const DSHOW_REALIGN_LIMIT_FRAMES: i64 = DSHOW_STALL_ALLOWANCE.as_millis() as i64 * 48;
+/// How far a delivery-stamped clock follows stamps that sit before the count,
+/// per packet: 2 frames (2 ms a second at 20 ms packets), twenty times a bad
+/// sound card's drift. Stamps before the count mean the count ran ahead: a
+/// hand-over it read as lost audio. Slewed back at the Pulse rate (1 ms a
+/// packet), the clock swallowed a slow catch-up whole, and the count stayed
+/// ahead (16 ms of a 196 ms jump after a 200 ms stall drained 16 ms a buffer);
+/// at this rate the stamps pass the allowance, and the packets the count ran
+/// ahead by are dropped ([`DSHOW_REALIGN_LIMIT_FRAMES`]). Stamps after the
+/// count still pull the clock at the Pulse rate.
+const DSHOW_SLEW_BACK_FRAMES: i64 = 2;
+/// The record `metadata_records` makes of a worker stderr line saying that
+/// FFmpeg's DirectShow callback refused a packet because its real-time buffer
+/// (`-rtbufsize`) was full (#3214). Such a packet never gets a clock record:
+/// FFmpeg writes those as its demuxer thread reads each packet, so only this
+/// line tells a full buffer in the worker from audio the driver lost.
+const WORKER_RTBUFFER_DROP: &str = "VIDEORC_WORKER_NOTE rtbuffer-drop";
 
 /// The worker names the check a refused packet failed (`reason=wall-bracket
 /// sample_100ns=...`). A field stop 32 s into an idle session carried no
@@ -510,7 +540,11 @@ struct DeliveryPlacementCounts {
     held_late: u64,
     /// Confirmed lost audio: the count jumped with the clock.
     lost: u64,
-    /// Stamps fell more than the allowance behind the count: the clock was
+    /// Stamps fell more than the allowance behind the count, by up to
+    /// [`DSHOW_REALIGN_LIMIT_FRAMES`]: the packet was dropped, and the count
+    /// stayed where it was.
+    realigned: u64,
+    /// Stamps fell further behind the count than that: the clock was
     /// re-anchored on the stamp.
     resynced: u64,
 }
@@ -572,20 +606,23 @@ impl PulseTimeline {
     /// - A stamp more than the allowance before the count means the count ran
     ///   ahead of the device: a capture thread that handed over buffers 15 ms
     ///   late for a while reads as lost audio at the device's own cadence,
-    ///   and the count moves on. When the thread catches up, the clock is
-    ///   re-anchored on the stamp. Slewing back 1 ms a packet put each
-    ///   packet's end past the moment its PCM was read, and the worker
-    ///   stopped ("PCM is ahead of its capture clock"); the microphone was
-    ///   silent for 7–9 s until the session opened it again.
+    ///   and the count moves on. When the thread catches up, the packet is
+    ///   dropped (`None`) and the count stays where it was, until the stamps
+    ///   are back within the allowance ([`DSHOW_REALIGN_LIMIT_FRAMES`]).
+    ///   Slewing back 1 ms a packet put each packet's end past the moment its
+    ///   PCM was read, and the worker stopped ("PCM is ahead of its capture
+    ///   clock"); the microphone was silent for 7–9 s until the session
+    ///   opened it again. Re-anchoring the clock instead kept the count ahead
+    ///   of real time, until the bus dropped the microphone's audio.
     fn place_delivery_stamped(
         &mut self,
         stamp: i64,
         frames: usize,
         dropout_frames: i64,
-    ) -> (i64, i64) {
+    ) -> Option<(i64, i64)> {
         let (Some(next), Some(offset)) = (self.next, self.offset) else {
             self.previous_late = Some((stamp, 0));
-            return self.place_within(stamp, frames, dropout_frames);
+            return Some(self.place_within(stamp, frames, dropout_frames));
         };
         let late = stamp - (next + offset);
         let previous = self.previous_late.replace((stamp, late));
@@ -596,19 +633,26 @@ impl PulseTimeline {
             });
             if confirmed {
                 self.delivery.lost += 1;
-                return self.place_within(stamp, frames, dropout_frames);
+                return Some(self.place_within(stamp, frames, dropout_frames));
             }
             self.delivery.held_late += 1;
             self.next = Some(next + frames as i64);
-            return (next, next + offset);
+            return Some((next, next + offset));
         }
         if late < -dropout_frames {
+            if -late <= DSHOW_REALIGN_LIMIT_FRAMES {
+                self.delivery.realigned += 1;
+                return None;
+            }
             self.delivery.resynced += 1;
             self.offset = Some(stamp - next);
             self.next = Some(next + frames as i64);
-            return (next, stamp);
+            return Some((next, stamp));
         }
-        self.place_within(stamp, frames, dropout_frames)
+        let offset = offset + late.clamp(-DSHOW_SLEW_BACK_FRAMES, PULSE_SLEW_FRAMES);
+        self.offset = Some(offset);
+        self.next = Some(next + frames as i64);
+        Some((next, next + offset))
     }
 }
 
@@ -899,6 +943,20 @@ impl CaptureClock {
                 .context("PCM timestamp overflow")?,
         );
         Ok(None)
+    }
+
+    /// Takes a packet the timeline dropped to pull its count back
+    /// ([`DSHOW_REALIGN_LIMIT_FRAMES`]): its sequence is used, and the count
+    /// does not move, so the next packet starts where this one would have.
+    fn skip_realigned(&mut self, packet: PcmDescription) -> Result<()> {
+        if self
+            .last_sequence
+            .is_none_or(|last| packet.sequence != last + 1)
+        {
+            bail!("Capture PCM metadata sequence regressed or skipped an interval");
+        }
+        self.last_sequence = Some(packet.sequence);
+        Ok(())
     }
 }
 
@@ -2006,6 +2064,13 @@ struct CaptureDiagnostics {
     stale_dropped_frames: u64,
     queue_full_dropped_frames: u64,
     after_stall_dropped_frames: u64,
+    /// Frames the timeline dropped to pull a delivery-stamped count back to
+    /// its stamps ([`DSHOW_REALIGN_LIMIT_FRAMES`]).
+    realign_dropped_frames: u64,
+    /// Packets FFmpeg's DirectShow callback refused inside the worker, its
+    /// real-time buffer full ([`WORKER_RTBUFFER_DROP`]). They never reach
+    /// the PCM count except as the gap they leave.
+    worker_rtbuffer_dropped_packets: u64,
     last_drop_logged: Option<Instant>,
     /// A packet reached the queue since the last drop line.
     delivered_since_drop_logged: bool,
@@ -2017,6 +2082,9 @@ enum CaptureDrop {
     QueueFull,
     /// A delivery-stamped burst past the stall allowance; it carries no age.
     AfterStall,
+    /// A delivery-stamped packet dropped to pull the count back to its
+    /// stamps; it carries no age.
+    Realign,
 }
 impl CaptureDrop {
     fn label(self) -> &'static str {
@@ -2024,6 +2092,7 @@ impl CaptureDrop {
             Self::Stale => "stale",
             Self::QueueFull => "queue-full",
             Self::AfterStall => "after-stall",
+            Self::Realign => "realign",
         }
     }
 }
@@ -2045,6 +2114,7 @@ impl CaptureDiagnostics {
             CaptureDrop::Stale => self.stale_dropped_frames += frames,
             CaptureDrop::QueueFull => self.queue_full_dropped_frames += frames,
             CaptureDrop::AfterStall => self.after_stall_dropped_frames += frames,
+            CaptureDrop::Realign => self.realign_dropped_frames += frames,
         }
         if self
             .last_drop_logged
@@ -2067,6 +2137,7 @@ impl CaptureDiagnostics {
             stale_dropped_frames = self.stale_dropped_frames,
             queue_full_dropped_frames = self.queue_full_dropped_frames,
             after_stall_dropped_frames = self.after_stall_dropped_frames,
+            realign_dropped_frames = self.realign_dropped_frames,
             "Capture worker dropped a packet"
         );
     }
@@ -2226,6 +2297,10 @@ fn assemble_pcm_with(
                 bail!("The capture worker stopped producing timestamped PCM")
             }
         };
+        if line == WORKER_RTBUFFER_DROP {
+            diagnostics.worker_rtbuffer_dropped_packets += 1;
+            continue;
+        }
         if line.contains("VIDEORC_DSHOW_CLOCK_INVALID") {
             bail!(
                 "DirectShow could not map the selected device capture clock{}",
@@ -2287,9 +2362,12 @@ fn assemble_pcm_with(
             )?)?;
         }
         let mut clock_pts = packet.pts;
+        let mut realign = false;
         if protocol == CaptureProtocol::DirectShow {
-            (packet.pts, clock_pts) =
-                pulse.place_delivery_stamped(packet.pts, packet.frames, DSHOW_DROPOUT_FRAMES);
+            match pulse.place_delivery_stamped(packet.pts, packet.frames, DSHOW_DROPOUT_FRAMES) {
+                Some(placed) => (packet.pts, clock_pts) = placed,
+                None => realign = true,
+            }
         }
         let wanted = packet.frames * 8;
         // FFmpeg logs the record and writes its PCM from different threads, so
@@ -2341,6 +2419,17 @@ fn assemble_pcm_with(
         if samples.iter().any(|sample| !sample.is_finite()) {
             bail!("Capture PCM contains a non-finite sample");
         }
+        if realign {
+            clock.skip_realigned(packet)?;
+            stats.record_dropped_frames(packet.frames as u64);
+            diagnostics.dropped(
+                CaptureDrop::Realign,
+                packet.frames as u64,
+                Duration::ZERO,
+                time.now(),
+            );
+            continue;
+        }
         diagnostics.pcm(packet, clock.last_end_pts);
         let Some((timestamp_micros, captured_at)) = clock.map_at(packet, clock_pts, time.now())?
         else {
@@ -2367,8 +2456,11 @@ fn assemble_pcm_with(
                 stale_dropped_frames = diagnostics.stale_dropped_frames,
                 queue_full_dropped_frames = diagnostics.queue_full_dropped_frames,
                 after_stall_dropped_frames = diagnostics.after_stall_dropped_frames,
+                realign_dropped_frames = diagnostics.realign_dropped_frames,
+                worker_rtbuffer_dropped_packets = diagnostics.worker_rtbuffer_dropped_packets,
                 held_late_packets = pulse.delivery.held_late,
                 lost_audio_events = pulse.delivery.lost,
+                realigned_packets = pulse.delivery.realigned,
                 clock_resyncs = pulse.delivery.resynced,
                 ahead_clamped_packets = clock.ahead.packets,
                 max_ahead_us = clock.ahead.max.as_micros() as u64,
@@ -3229,7 +3321,9 @@ mod tests {
             clock.push(anchor)?;
             let stamp = (n as i64 * 20 + late) * 48;
             let (position, clock_pts) = if placed {
-                timeline.place_delivery_stamped(stamp, 960, DSHOW_DROPOUT_FRAMES)
+                timeline
+                    .place_delivery_stamped(stamp, 960, DSHOW_DROPOUT_FRAMES)
+                    .context("packet dropped to realign the count")?
             } else {
                 (stamp, stamp)
             };
@@ -3298,6 +3392,14 @@ mod tests {
             .map(|n| n / 50 + jitter[n as usize % 10])
             .collect();
         delivery_stamped_intervals(&drift, DSHOW_STAMP_JITTER, true).unwrap();
+        // The device's clock 1 ms a second fast: the stamps fall behind the
+        // count, and the clock follows them back without dropping a packet
+        // (`DSHOW_SLEW_BACK_FRAMES`).
+        let fast: Vec<i64> = (0..1000)
+            .map(|n| -n / 50 + jitter[n as usize % 10])
+            .collect();
+        let positions = delivery_stamped_intervals(&fast, DSHOW_STAMP_JITTER, true).unwrap();
+        assert!(positions.windows(2).all(|pair| pair[1] - pair[0] == 960));
         // A lost 20 ms buffer moves every later stamp: the gap goes into the
         // count instead of failing the session.
         let lost: Vec<i64> = (0..40)
@@ -3369,7 +3471,9 @@ mod tests {
     #[test]
     fn a_delivery_stamped_stall_is_lost_audio_only_once_the_next_buffer_confirms_it() {
         let place = |timeline: &mut PulseTimeline, stamp: i64| {
-            timeline.place_delivery_stamped(stamp, 960, DSHOW_DROPOUT_FRAMES)
+            timeline
+                .place_delivery_stamped(stamp, 960, DSHOW_DROPOUT_FRAMES)
+                .unwrap()
         };
         // 40 ms late, then the held buffers a millisecond apart: counted.
         let mut timeline = PulseTimeline::default();
@@ -3418,26 +3522,39 @@ mod tests {
             .collect()
     }
 
-    /// [`map_deliveries_dropping`] for a run whose every packet must map.
-    fn map_deliveries(
-        run: &[Delivery],
-        latency: Duration,
-    ) -> Result<(Vec<(i64, i64)>, AheadClamps)> {
+    /// Each packet's sample position and mapped end (`None`: dropped to
+    /// realign the count), and the packets the clock pulled back to their read.
+    type Mapped = (Vec<Option<(i64, i64)>>, AheadClamps);
+
+    /// [`map_deliveries_dropping`] for a run in which no packet is dropped
+    /// after a stall; a packet dropped to realign the count is `None`.
+    fn map_deliveries(run: &[Delivery], latency: Duration) -> Result<Mapped> {
         let (mapped, ahead) = map_deliveries_dropping(run, latency)?;
         let mapped = mapped
             .into_iter()
             .enumerate()
-            .map(|(n, (position, end))| {
-                end.map(|end| (position, end))
-                    .with_context(|| format!("packet {n} was dropped"))
+            .map(|(n, packet)| match packet {
+                None => Ok(None),
+                Some((position, Some(end))) => Ok(Some((position, end))),
+                Some((_, None)) => Err(anyhow::anyhow!("packet {n} was dropped after a stall")),
             })
             .collect::<Result<_>>()?;
         Ok((mapped, ahead))
     }
 
-    /// Each packet's sample position and mapped end (`None`: dropped), and the
+    /// The sample positions of the packets that mapped, in order.
+    fn positions(mapped: &[Option<(i64, i64)>]) -> Vec<i64> {
+        mapped
+            .iter()
+            .flatten()
+            .map(|(position, _)| *position)
+            .collect()
+    }
+
+    /// Each packet's sample position and mapped end (`None` inside: dropped
+    /// after a stall; `None` outside: dropped to realign the count), and the
     /// packets the clock pulled back to their read.
-    type MappedRun = (Vec<(i64, Option<i64>)>, AheadClamps);
+    type MappedRun = (Vec<Option<(i64, Option<i64>)>>, AheadClamps);
 
     /// Runs `run` through the production clock records, placement and
     /// interval mapping. Each PCM record is mapped `latency` after its
@@ -3466,8 +3583,17 @@ mod tests {
                 delivery.delivered_ms * 10_000,
             );
             clock.push(dshow_anchor(&line, &pair)?)?;
-            let (position, clock_pts) =
-                timeline.place_delivery_stamped(delivery.stamp_ms * 48, 960, DSHOW_DROPOUT_FRAMES);
+            let Some((position, clock_pts)) =
+                timeline.place_delivery_stamped(delivery.stamp_ms * 48, 960, DSHOW_DROPOUT_FRAMES)
+            else {
+                clock.skip_realigned(PcmDescription {
+                    sequence: n as u64,
+                    pts: 0,
+                    frames: 960,
+                })?;
+                mapped.push(None);
+                continue;
+            };
             let now =
                 pair.monotonic + Duration::from_millis(delivery.delivered_ms as u64) + latency;
             let end_us = clock
@@ -3487,20 +3613,19 @@ mod tests {
                         -(pair.monotonic.duration_since(end).as_micros() as i64)
                     }
                 });
-            mapped.push((position, end_us));
+            mapped.push(Some((position, end_us)));
         }
         Ok((mapped, clock.ahead))
     }
 
     /// The placement alone keeps every packet's end within the stamp jitter
     /// of its read: the clock never had to pull one back.
-    fn assert_mapped_near_delivery(
-        run: &[Delivery],
-        (mapped, ahead): &(Vec<(i64, i64)>, AheadClamps),
-        latency_ms: i64,
-    ) {
+    fn assert_mapped_near_delivery(run: &[Delivery], (mapped, ahead): &Mapped, latency_ms: i64) {
         assert_eq!(*ahead, AheadClamps::default(), "{mapped:?}");
-        for (n, (delivery, (_, end_us))) in run.iter().zip(mapped).enumerate() {
+        for (n, (delivery, packet)) in run.iter().zip(mapped).enumerate() {
+            let Some((_, end_us)) = packet else {
+                continue;
+            };
             let read_us = (delivery.delivered_ms + latency_ms) * 1_000;
             let allowed_us = read_us + DSHOW_STAMP_JITTER.as_micros() as i64;
             assert!(
@@ -3527,13 +3652,20 @@ mod tests {
         assert_mapped_near_delivery(&run, &mapped, 1);
         // What a delivery stamp cannot tell apart from lost audio still costs
         // its 15 ms once, as a gap in the count; the count never runs back.
-        let steps: Vec<i64> = mapped
-            .0
-            .windows(2)
-            .map(|pair| pair[1].0 - pair[0].0)
-            .collect();
+        let positions = positions(&mapped.0);
+        let steps: Vec<i64> = positions.windows(2).map(|pair| pair[1] - pair[0]).collect();
         let odd: Vec<_> = steps.iter().filter(|step| **step != 960).collect();
         assert_eq!(odd, [&(960 + 15 * 48)], "{steps:?}");
+        // When the thread catches up, one packet is dropped instead, and the
+        // count ends within the jitter allowance of the device's own: it no
+        // longer stays 15 ms ahead of real time (#3214 test 6).
+        let realigned: Vec<usize> = (0..run.len()).filter(|k| mapped.0[*k].is_none()).collect();
+        assert_eq!(realigned, [60], "{mapped:?}");
+        let device_count = (run.len() as i64 - 1) * 960;
+        assert!(
+            (positions.last().unwrap() - device_count).abs() <= DSHOW_DROPOUT_FRAMES,
+            "{positions:?}"
+        );
     }
 
     #[test]
@@ -3553,7 +3685,10 @@ mod tests {
         let mapped = map_deliveries(&run, Duration::from_millis(1)).unwrap();
         assert_mapped_near_delivery(&run, &mapped, 1);
         assert!(
-            mapped.0.windows(2).all(|pair| pair[1].0 - pair[0].0 == 960),
+            mapped.0.iter().all(Option::is_some)
+                && positions(&mapped.0)
+                    .windows(2)
+                    .all(|pair| pair[1] - pair[0] == 960),
             "a stall is not lost audio: {mapped:?}"
         );
     }
@@ -3580,6 +3715,11 @@ mod tests {
         let (mapped, ahead) = map_deliveries_dropping(&run, Duration::from_millis(1)).unwrap();
         // The held buffers: the stall's, and the burst's drain behind them.
         let held = |k: usize| run[k].delivered_ms > 20 * k as i64 + 20;
+        assert!(
+            mapped.iter().all(Option::is_some),
+            "nothing realigned: {mapped:?}"
+        );
+        let mapped: Vec<(i64, Option<i64>)> = mapped.into_iter().flatten().collect();
         let dropped: Vec<usize> = (0..run.len()).filter(|k| mapped[*k].1.is_none()).collect();
         // Only held PCM is dropped, in one run from the first packet past the
         // window to the burst's own stamps, and well inside the limit.
@@ -3692,6 +3832,14 @@ mod tests {
         });
         let mapped = map_deliveries(&run, Duration::from_millis(1)).unwrap();
         assert_mapped_near_delivery(&run, &mapped, 1);
+        // The count the drain pushed ahead comes back to the device's own.
+        let positions = positions(&mapped.0);
+        let device_count = (run.len() as i64 - 1) * 960;
+        assert!(
+            mapped.0.iter().any(Option::is_none)
+                && (positions.last().unwrap() - device_count).abs() <= DSHOW_DROPOUT_FRAMES,
+            "{mapped:?}"
+        );
     }
 
     #[test]
@@ -3707,10 +3855,10 @@ mod tests {
             .collect();
         let mapped = map_deliveries(&run, Duration::from_millis(1)).unwrap();
         assert_mapped_near_delivery(&run, &mapped, 1);
-        let gap: i64 = mapped
-            .0
+        assert!(mapped.0.iter().all(Option::is_some), "{mapped:?}");
+        let gap: i64 = positions(&mapped.0)
             .windows(2)
-            .map(|pair| pair[1].0 - pair[0].0 - 960)
+            .map(|pair| pair[1] - pair[0] - 960)
             .sum();
         assert_eq!(gap, (50..150).filter(|k| lost(*k)).count() as i64 * 960);
     }
@@ -3724,18 +3872,98 @@ mod tests {
         place(&mut timeline, 0);
         place(&mut timeline, 960);
         // 20 ms late, then confirmed at the device's cadence.
-        assert_eq!(place(&mut timeline, 2_880), (1_920, 1_920));
-        assert_eq!(place(&mut timeline, 3_840).1, 3_840);
-        // 15 ms early against the count: re-anchored on the stamp.
-        assert_eq!(place(&mut timeline, 4_800 - 720), (4_800, 4_080));
+        assert_eq!(place(&mut timeline, 2_880), Some((1_920, 1_920)));
+        assert_eq!(place(&mut timeline, 3_840).unwrap().1, 3_840);
+        // 15 ms early against the count: dropped, and the count stays.
+        assert_eq!(place(&mut timeline, 4_800 - 720), None);
+        // The next packet is 5 ms late: within the allowance, it takes the
+        // dropped one's place, and the clock slews toward it.
+        assert_eq!(
+            place(&mut timeline, 5_760 - 720),
+            Some((4_800, 4_800 + PULSE_SLEW_FRAMES))
+        );
+        // Stamps that step back past the realign limit are a clock change:
+        // re-anchored on the stamp, the count going on.
+        let stepped = 6_720 - DSHOW_REALIGN_LIMIT_FRAMES - 960;
+        assert_eq!(place(&mut timeline, stepped), Some((5_760, stepped)));
         assert_eq!(
             timeline.delivery,
             DeliveryPlacementCounts {
                 held_late: 1,
                 lost: 1,
+                realigned: 1,
                 resynced: 1,
             }
         );
+    }
+
+    #[test]
+    fn a_realigned_packet_uses_its_sequence_and_leaves_the_count() {
+        let now = Instant::now();
+        let mut clock = CaptureClock {
+            anchors: VecDeque::from([CaptureAnchor {
+                pts_us: 0,
+                captured_start: now,
+                input_duration: Some(Duration::from_millis(20)),
+                uncertainty: Duration::from_millis(1),
+                stamp_jitter: DSHOW_STAMP_JITTER,
+            }]),
+            last_sequence: None,
+            first_pts: None,
+            last_end_pts: None,
+            ahead: AheadClamps::default(),
+            stall_run_frames: 0,
+        };
+        let packet = |sequence: u64, pts: i64| PcmDescription {
+            sequence,
+            pts,
+            frames: 960,
+        };
+        // Nothing to realign before the first packet maps.
+        assert!(clock.skip_realigned(packet(0, 0)).is_err());
+        let read = now + Duration::from_secs(1);
+        clock.map_at(packet(0, 0), 0, read).unwrap().unwrap();
+        clock.skip_realigned(packet(1, 99_999)).unwrap();
+        // The next packet starts where the dropped one would have.
+        let (start_us, _) = clock.map_at(packet(2, 960), 960, read).unwrap().unwrap();
+        assert_eq!(start_us, 20_000);
+        assert!(clock.skip_realigned(packet(4, 0)).is_err());
+    }
+
+    #[test]
+    fn a_full_worker_rtbuffer_is_counted_and_never_stops_the_worker() {
+        // FFmpeg 8.1's DirectShow callback, its real-time buffer full (#3214).
+        let line = "2026-12-21 13:45:05.605 [dshow @ 000001eb148234c0] real-time buffer [Digital Microphone (2- Cirrus Logic High Definition Audio)] [audio input] too full or near too full (75% of size: 65536 [rtbufsize parameter])! frame dropped!";
+        assert_eq!(metadata_records(line), [WORKER_RTBUFFER_DROP]);
+        assert_eq!(stderr_line_failure(line), None);
+        // The assembler counts the record and keeps going.
+        let (meta_tx, meta_rx) = mpsc::channel();
+        meta_tx.send(metadata()).unwrap();
+        meta_tx.send(WORKER_RTBUFFER_DROP.to_string()).unwrap();
+        meta_tx.send(pcm(0, 0, 480)).unwrap();
+        drop(meta_tx);
+        let (raw_tx, raw_rx) = raw_pcm_queue();
+        let bytes: Vec<u8> = (0..960).flat_map(|_| 0.25f32.to_le_bytes()).collect();
+        raw_tx.try_send(&bytes).unwrap();
+        drop(raw_tx);
+        let (out_tx, out_rx) = mpsc::sync_channel(4);
+        let stats = AudioCaptureStats::default();
+        let result = assemble_pcm(
+            CaptureProtocol::AvFoundation,
+            pair(Instant::now()),
+            meta_rx,
+            raw_rx,
+            out_tx,
+            &AtomicBool::new(false),
+            &stats,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("stopped producing timestamped PCM")
+        );
+        assert_eq!(out_rx.try_iter().count(), 1);
     }
 
     #[test]
