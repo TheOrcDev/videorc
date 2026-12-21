@@ -359,7 +359,10 @@ mod tests {
         std::fs::create_dir_all(library.parent().unwrap()).unwrap();
         std::fs::write(&library, b"").unwrap();
         assert_eq!(bundled_onnxruntime(&root), Some(library.clone()));
-        assert!(library.is_absolute(), "the backend loads only an absolute path");
+        assert!(
+            library.is_absolute(),
+            "the backend loads only an absolute path"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

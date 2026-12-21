@@ -213,6 +213,7 @@ mod metrics_journal;
 mod microphone_denoise;
 mod microphone_identity;
 mod microphone_reference;
+mod ml_runtime;
 mod moments;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod mpeg_ts;
@@ -266,7 +267,6 @@ mod scheduled_streams;
 mod scheduled_streams_service;
 mod scheduled_x;
 mod scheduled_youtube;
-mod ml_runtime;
 mod screen_capture;
 mod screen_frames;
 mod screen_privacy;

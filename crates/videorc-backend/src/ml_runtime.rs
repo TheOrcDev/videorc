@@ -45,6 +45,7 @@ pub const LIBRARY_FILE: &str = "libonnxruntime.so.1.31.1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unavailable {
     /// macOS uses Apple's frameworks instead (D3).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     NotOnThisPlatform,
     /// No library was named or found where it belongs.
     NotBundled,
@@ -174,13 +175,13 @@ pub const IDENTITY_MODEL: &[u8] = include_bytes!("../tests/fixtures/ml/identity.
 pub const IDENTITY_INPUT: [f32; 4] = [0.25, -1.0, 3.5, 42.0];
 
 #[cfg(not(target_os = "macos"))]
-pub use loaded::{Runtime, runtime};
+pub use loaded::runtime;
 
 #[cfg(not(target_os = "macos"))]
 mod loaded {
     use std::collections::HashMap;
     use std::ffi::CStr;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::{Arc, Mutex, OnceLock};
 
     use ort::environment::{Environment, GlobalThreadPoolOptions};
@@ -188,12 +189,12 @@ mod loaded {
 
     use super::{INTRA_THREADS, PINNED_VERSION, Unavailable};
 
-
-    /// The loaded runtime: its version and the process's one environment.
+    /// The loaded runtime: its version, the process's one environment and
+    /// its sessions, one per model.
     pub struct Runtime {
         version: String,
         environment: Environment,
-        sessions: Mutex<HashMap<PathBuf, Arc<Mutex<Session>>>>,
+        sessions: Mutex<HashMap<&'static str, Arc<Mutex<Session>>>>,
     }
 
     impl std::fmt::Debug for Runtime {
@@ -248,12 +249,15 @@ mod loaded {
             .map_err(|error| Unavailable::Broken(error.to_string()))?;
         let version = {
             // SAFETY: `OrtGetApiBase` has this signature in every release.
-            let get_base: libloading::Symbol<unsafe extern "C" fn() -> *const ort::sys::OrtApiBase> =
-                unsafe { library.get(b"OrtGetApiBase") }
-                    .map_err(|_| Unavailable::Broken("no OrtGetApiBase".to_string()))?;
+            let get_base: libloading::Symbol<
+                unsafe extern "C" fn() -> *const ort::sys::OrtApiBase,
+            > = unsafe { library.get(b"OrtGetApiBase") }
+                .map_err(|_| Unavailable::Broken("no OrtGetApiBase".to_string()))?;
             let base = unsafe { get_base() };
             if base.is_null() {
-                return Err(Unavailable::Broken("OrtGetApiBase returned null".to_string()));
+                return Err(Unavailable::Broken(
+                    "OrtGetApiBase returned null".to_string(),
+                ));
             }
             // SAFETY: a non-null base's version string is a static,
             // NUL-terminated string the library owns.
@@ -280,12 +284,16 @@ mod loaded {
         }
         let version = library_version(path)?;
         super::accept_version(&version)?;
+        // `init_from` first: it loads this library. Anything that touches
+        // ONNX Runtime before it (even `GlobalThreadPoolOptions::default()`)
+        // makes `ort` load a library by name, which we never allow.
+        let builder =
+            ort::init_from(path).map_err(|error| Unavailable::Broken(error.to_string()))?;
         let threads = GlobalThreadPoolOptions::default()
             .with_intra_threads(INTRA_THREADS)
             .and_then(|options| options.with_inter_threads(1))
             .map_err(|error| Unavailable::Broken(error.to_string()))?;
-        let environment = ort::init_from(path)
-            .map_err(|error| Unavailable::Broken(error.to_string()))?
+        let environment = builder
             .with_name("videorc")
             .with_telemetry(false)
             .with_global_thread_pool(threads)
@@ -303,38 +311,40 @@ mod loaded {
             &self.version
         }
 
-        /// The session for the model at `path`, built once and shared. Call
-        /// it on a worker: the first build reads and optimises the model.
-        pub fn session(&self, path: &Path) -> Result<Arc<Mutex<Session>>, String> {
+        /// The session for a model the app carries (`name` names it), built
+        /// once and shared. Call it on a worker: the first build reads and
+        /// optimises the model. Models from F3b's store get a file twin with
+        /// their first user (plan 274 S5's OCR).
+        pub fn bundled_session(
+            &self,
+            name: &'static str,
+            model: &'static [u8],
+        ) -> Result<Arc<Mutex<Session>>, String> {
             let mut sessions = self
                 .sessions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(session) = sessions.get(path) {
+            if let Some(session) = sessions.get(name) {
                 return Ok(Arc::clone(session));
             }
             let session = Session::builder(&self.environment)
-                .and_then(|mut builder| builder.commit_from_file(path))
+                .and_then(|mut builder| builder.commit_from_memory(model))
                 .map_err(|error| format!("the model would not load: {error}"))?;
             let session = Arc::new(Mutex::new(session));
-            sessions.insert(path.to_path_buf(), Arc::clone(&session));
+            sessions.insert(name, Arc::clone(&session));
             Ok(session)
-        }
-
-        /// A session for a model held in memory (the identity check), not
-        /// cached.
-        pub fn session_from_memory(&self, model: &[u8]) -> Result<Session, String> {
-            Session::builder(&self.environment)
-                .and_then(|mut builder| builder.commit_from_memory(model))
-                .map_err(|error| format!("the model would not load: {error}"))
         }
 
         /// Run the identity model on [`super::IDENTITY_INPUT`] and return its
         /// output.
         pub fn run_identity(&self) -> Result<Vec<f32>, String> {
-            let mut session = self.session_from_memory(super::IDENTITY_MODEL)?;
-            let input = ort::value::Tensor::from_array(([1_usize, 4], super::IDENTITY_INPUT.to_vec()))
-                .map_err(|error| error.to_string())?;
+            let session = self.bundled_session("identity", super::IDENTITY_MODEL)?;
+            let mut session = session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let input =
+                ort::value::Tensor::from_array(([1_usize, 4], super::IDENTITY_INPUT.to_vec()))
+                    .map_err(|error| error.to_string())?;
             let outputs = session
                 .run(ort::inputs!["x" => input])
                 .map_err(|error| error.to_string())?;
@@ -412,10 +422,12 @@ mod tests {
     fn with_nothing_named_a_system_copy_is_never_loaded() {
         // A library in a system folder, and nothing named: no path at all,
         // so nothing is loaded by name.
-        let system = std::env::temp_dir().join(format!("videorc-ort-system-{}", std::process::id()));
+        let system =
+            std::env::temp_dir().join(format!("videorc-ort-system-{}", std::process::id()));
         std::fs::create_dir_all(&system).unwrap();
         std::fs::write(system.join(LIBRARY_FILE), b"not a library").unwrap();
-        let elsewhere = std::env::temp_dir().join(format!("videorc-ort-exe-{}", std::process::id()));
+        let elsewhere =
+            std::env::temp_dir().join(format!("videorc-ort-exe-{}", std::process::id()));
         std::fs::create_dir_all(&elsewhere).unwrap();
         assert_eq!(
             library_path(None, Some(&elsewhere), None),
@@ -517,10 +529,15 @@ mod tests {
                     );
                     return;
                 }
-                Err(unavailable) => panic!("the bundled ONNX Runtime did not load: {unavailable:?}"),
+                Err(unavailable) => {
+                    panic!("the bundled ONNX Runtime did not load: {unavailable:?}")
+                }
             };
             assert!(version_matches(runtime.version(), PINNED_VERSION));
-            assert_eq!(runtime.run_identity().expect("ran"), IDENTITY_INPUT.to_vec());
+            assert_eq!(
+                runtime.run_identity().expect("ran"),
+                IDENTITY_INPUT.to_vec()
+            );
         }
     }
 }
