@@ -540,6 +540,11 @@ struct PulseTimeline {
     /// instead of dropping audio 3 s into a take (USB microphone,
     /// 2026-12-21).
     lead: i64,
+    /// Packets the worker said it dropped ([`WORKER_RTBUFFER_DROP`]) since the
+    /// last jump. That audio is gone, not late, so the jump over it leaves no
+    /// `lead`: 47 of them in a 2 s pause (#3214) would let 0.9 s of good audio
+    /// be dropped at any later early stamp.
+    worker_drops: i64,
     /// What [`Self::place_delivery_stamped`] decided, for the worker's
     /// interval diagnostics line.
     delivery: DeliveryPlacementCounts,
@@ -649,7 +654,8 @@ impl PulseTimeline {
             });
             if confirmed {
                 self.delivery.lost += 1;
-                self.lead += late;
+                let dropped = std::mem::take(&mut self.worker_drops) * frames as i64;
+                self.lead += (late - dropped).max(0);
                 return Some(self.place_within(stamp, frames, dropout_frames));
             }
             self.delivery.held_late += 1;
@@ -660,6 +666,13 @@ impl PulseTimeline {
             if -late <= DSHOW_REALIGN_LIMIT_FRAMES && 2 * self.lead >= frames as i64 {
                 self.delivery.realigned += 1;
                 self.lead -= frames as i64;
+                // A packet over 20 ms can be more than the count ran ahead
+                // by. The clock takes the rest: left to the stamps, it would
+                // read as lost audio and leave a hole.
+                let over = late + frames as i64;
+                if over > dropout_frames {
+                    self.offset = Some(offset + over);
+                }
                 return None;
             }
             self.delivery.resynced += 1;
@@ -2361,6 +2374,7 @@ fn assemble_pcm_with(
             }
         };
         if diagnostics.worker_note(&line) {
+            pulse.worker_drops += 1;
             continue;
         }
         if line.contains("VIDEORC_DSHOW_CLOCK_INVALID") {
@@ -4028,6 +4042,67 @@ mod tests {
         assert!(place(&mut timeline, early).is_some());
         assert_eq!(timeline.delivery.realigned, 0);
         assert_eq!(timeline.delivery.resynced, 1);
+    }
+
+    #[test]
+    fn audio_the_worker_dropped_itself_is_never_given_back() {
+        // #3214, a 2 s pause: the worker's full buffer dropped 47 packets, so
+        // the count is not ahead of the device after the jump over them. A
+        // stamp 15 ms early minutes later re-anchors and drops nothing.
+        const LOST: i64 = 47;
+        for held in [0, 720] {
+            let mut timeline = PulseTimeline::default();
+            let mut place = |stamp: i64, drops: i64| {
+                timeline.worker_drops += drops;
+                let placed = timeline.place_delivery_stamped(stamp, 960, DSHOW_DROPOUT_FRAMES);
+                (placed, timeline.lead, timeline.delivery)
+            };
+            place(0, 0);
+            place(960, 0);
+            for packet in [2, 3] {
+                place(
+                    (packet + LOST) * 960 + held,
+                    if packet == 2 { LOST } else { 0 },
+                );
+            }
+            // Only what was handed over late on top of the loss is given back.
+            let (placed, lead, counts) = place((4 + LOST) * 960 + held, 0);
+            assert!(placed.is_some());
+            assert_eq!((lead, counts.lost), (held, 1));
+            let (placed, _, counts) = place((5 + LOST) * 960 + held - 720, 0);
+            assert_eq!(placed.is_none(), held > 0);
+            assert_eq!(counts.realigned, u64::from(held > 0));
+        }
+    }
+
+    #[test]
+    fn a_realigned_packet_longer_than_the_lead_leaves_no_hole() {
+        // Two buffers handed over late at the device's cadence, then the
+        // thread catches up: a 44.1 kHz microphone's 1,024 samples 12 ms
+        // late, and a 100 ms buffer 60 ms late. The packet dropped to pull
+        // the count back is longer than the jump; the rest is not lost audio.
+        for (frames, hold) in [(1_115_i64, 576_i64), (4_800, 2_880)] {
+            let mut timeline = PulseTimeline::default();
+            let mut placed = Vec::new();
+            for k in 0..40_i64 {
+                let late = if (10..12).contains(&k) { hold } else { 0 };
+                placed.push(timeline.place_delivery_stamped(
+                    k * frames + late,
+                    frames as usize,
+                    DSHOW_DROPOUT_FRAMES,
+                ));
+            }
+            let dropped: Vec<usize> = (0..40).filter(|k| placed[*k].is_none()).collect();
+            assert_eq!(dropped, [12], "{frames}: {placed:?}");
+            assert_eq!(timeline.delivery.lost, 1, "{frames}: {placed:?}");
+            let after: Vec<(i64, i64)> = placed[13..].iter().flatten().copied().collect();
+            assert!(
+                after.windows(2).all(|pair| pair[1].0 - pair[0].0 == frames),
+                "{frames}: {after:?}"
+            );
+            // Each packet still maps to its own stamp.
+            assert_eq!(after[0].1, 13 * frames);
+        }
     }
 
     #[test]
