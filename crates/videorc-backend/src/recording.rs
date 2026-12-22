@@ -42670,6 +42670,7 @@ mod tests {
             stop_intent_receiver,
             session_id.to_string(),
             SessionMonitorContext {
+                display_read: None,
                 ffmpeg_live_audio_session: None,
                 ffmpeg_stderr_monitor: None,
                 output_path: None,
