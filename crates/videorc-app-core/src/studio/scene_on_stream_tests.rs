@@ -418,15 +418,6 @@ fn a_room_says_more_than_hidden_and_what_it_confirmed() {
 }
 
 #[test]
-fn a_press_hides_for_you_or_shows() {
-    assert_eq!(
-        screen_privacy_request(false),
-        ("screen.hide", json!({"reason": "you"}))
-    );
-    assert_eq!(screen_privacy_request(true), ("screen.show", Value::Null));
-}
-
-#[test]
 fn success_is_silent_a_refused_hide_warns_and_a_failure_says_what_failed() {
     let done = screen_privacy_outcome(true, Ok(json!({"hidden": true, "generation": 3})));
     assert_eq!(done.notice, None);

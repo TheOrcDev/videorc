@@ -20,9 +20,7 @@ use videorc_app_core::desktop::capture_protection::{
     HideMethod, WindowRole, stream_manager_hide_method,
 };
 use videorc_app_core::desktop::permissions::PermissionPlatform;
-use videorc_app_core::protocol::{
-    Banner, RecordingState, ScreenPrivacy, ScreenPrivacyReason, SoundboardState,
-};
+use videorc_app_core::protocol::{Banner, RecordingState, ScreenPrivacy, SoundboardState};
 use videorc_app_core::stream_manager::completions::{BannerRef, DEFAULT_CLIP_SECONDS, SoundRef};
 use videorc_app_core::stream_manager::copy::WINDOW_NAME;
 use videorc_app_core::stream_manager::dashboard::{LiveDashboard, SessionState};
@@ -30,6 +28,7 @@ use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::families::{self, StatsLayout};
 use videorc_app_core::studio::remote::RemoteStreamManager;
 use videorc_app_core::studio::remote_app::{HoldAction, stream_manager_hold_action};
+use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
 use videorc_app_core::studio::transport::StatusTone as CoreStatusTone;
 use videorc_kit::badge::{Badge, BadgeVariant, plate_shadows};
 use videorc_kit::button::{Button, ButtonVariant};
@@ -975,21 +974,13 @@ impl StreamManager {
             return;
         }
         let studio = self.studio.clone();
-        let runtime = self.runtime.clone();
+        let turn = studio.screen_privacy_turn();
+        let press = ScreenPrivacyPress::hidden(hide);
+        let job = self
+            .runtime
+            .spawn(async move { studio.press_screen_privacy(turn, press).await });
         cx.spawn(async move |this, cx| {
-            let answer = runtime
-                .spawn(async move {
-                    if hide {
-                        studio
-                            .backend()
-                            .request("screen.hide", json!({ "reason": ScreenPrivacyReason::You }))
-                            .await
-                    } else {
-                        studio.backend().request("screen.show", Value::Null).await
-                    }
-                })
-                .await;
-            let Ok(Ok(value)) = answer else {
+            let Ok(Ok(value)) = job.await else {
                 return;
             };
             let Ok(privacy) = serde_json::from_value::<ScreenPrivacy>(value) else {

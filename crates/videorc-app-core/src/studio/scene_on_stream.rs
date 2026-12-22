@@ -22,10 +22,10 @@
 //!
 //! The Hide screen state itself is the backend's (`screen.privacy.get`,
 //! `screen.privacy.changed`); the section keeps the last one it heard and
-//! asks [`screen_privacy_request`] and [`screen_privacy_outcome`] what a
-//! press sends and what its answer does.
+//! presses through [`super::screen_privacy_press`] and asks
+//! [`screen_privacy_outcome`] what the answer does.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use videorc_protocol::{Device, ScreenPrivacy};
 
 use super::capture_config::simulcast_armed;
@@ -215,16 +215,6 @@ pub fn screen_privacy_view(
     }
 }
 
-/// What a press sends: `screen.hide` with the streamer as its reason while
-/// the screen shows, `screen.show` while it is hidden.
-pub fn screen_privacy_request(hidden: bool) -> (&'static str, Value) {
-    if hidden {
-        (SCREEN_SHOW_METHOD, Value::Null)
-    } else {
-        (SCREEN_HIDE_METHOD, json!({ "reason": "you" }))
-    }
-}
-
 /// What an answer does.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PrivacyOutcome {
@@ -235,7 +225,7 @@ pub struct PrivacyOutcome {
     pub notice: Option<NoticeCommand>,
 }
 
-/// The answer to [`screen_privacy_request`]: `hiding` is what the press
+/// The answer to a Hide screen or Show screen press: `hiding` is what it
 /// asked for.
 pub fn screen_privacy_outcome(hiding: bool, answer: Result<Value, RpcError>) -> PrivacyOutcome {
     match answer {

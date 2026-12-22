@@ -13,8 +13,9 @@ use videorc_app_core::scenes::thumb::{
 use videorc_app_core::studio::live_sources::copy as live_copy;
 use videorc_app_core::studio::scene_on_stream::{
     FramingView, SCREEN_PRIVACY_CHANGED_EVENT, SCREEN_PRIVACY_GET_METHOD, ScreenPrivacyView, copy,
-    screen_privacy_outcome, screen_privacy_request, vertical_framing_line, vertical_stream_pick,
+    screen_privacy_outcome, vertical_framing_line, vertical_stream_pick,
 };
+use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
 use videorc_app_core::studio::sources_page::GrantAction;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::{static_text, static_text_with_id};
@@ -458,11 +459,12 @@ impl ScenesSection {
             return;
         }
         let hidden = view.privacy.hidden;
-        let (method, params) = screen_privacy_request(hidden);
+        let press = ScreenPrivacyPress::hidden(!hidden);
         let studio = self.studio.clone();
+        let turn = studio.screen_privacy_turn();
         let job = self
             .runtime
-            .spawn(async move { studio.backend().request(method, params).await });
+            .spawn(async move { studio.press_screen_privacy(turn, press).await });
         cx.spawn(async move |this, cx| {
             let Ok(answer) = job.await else {
                 return;

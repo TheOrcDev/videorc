@@ -12,8 +12,9 @@ use videorc_app_core::BackendEvent;
 use videorc_app_core::studio::Connection;
 use videorc_app_core::studio::scene_on_stream::{
     SCREEN_PRIVACY_CHANGED_EVENT, SCREEN_PRIVACY_GET_METHOD, ScreenPrivacyView,
-    screen_privacy_outcome, screen_privacy_request, screen_privacy_view,
+    screen_privacy_outcome, screen_privacy_view,
 };
+use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
@@ -119,11 +120,12 @@ impl ShowStage {
             return;
         }
         let hidden = view.hidden;
-        let (method, params) = screen_privacy_request(hidden);
+        let press = ScreenPrivacyPress::hidden(!hidden);
         let studio = self.studio.clone();
+        let turn = studio.screen_privacy_turn();
         let job = self
             .runtime
-            .spawn(async move { studio.backend().request(method, params).await });
+            .spawn(async move { studio.press_screen_privacy(turn, press).await });
         cx.spawn(async move |this, cx| {
             let Ok(answer) = job.await else {
                 return;

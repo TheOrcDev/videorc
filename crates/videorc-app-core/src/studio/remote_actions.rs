@@ -22,10 +22,9 @@ use super::capture_config::{HORIZONTAL_LAYOUT_PRESETS, VERTICAL_LAYOUT_PRESETS};
 use super::clips;
 use super::remote::{IntentOutcome, accepted, copy, refused};
 use super::scene_editor::{BANNERS_HIDE_METHOD, BANNERS_SHOW_METHOD, banner_refusal};
-use super::scene_on_stream::{
-    self, SCREEN_HIDE_UNAVAILABLE_CODE, SCREEN_PRIVACY_GET_METHOD, screen_privacy_request,
-};
+use super::scene_on_stream::{self, SCREEN_HIDE_UNAVAILABLE_CODE};
 use super::scene_switch::ApplyOptions;
+use super::screen_privacy_press::ScreenPrivacyPress;
 use super::screen_views::talk_show_room_in;
 use super::source_selection::SourceKind;
 use super::{Studio, StudioBackend};
@@ -63,14 +62,6 @@ pub(super) enum BannerVerb {
 pub(super) enum SoundVerb {
     Press,
     Stop,
-}
-
-/// `screenHide`, `screenShow`, `screenHideToggle`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PrivacyMode {
-    Hide,
-    Show,
-    Toggle,
 }
 
 /// `context.knownLayoutPresets`: both orientations' presets.
@@ -347,33 +338,9 @@ impl<B: StudioBackend> Studio<B> {
     /// backend's state first; a remote may show the screen again. A legacy
     /// recording refuses the hide with its own sentence (and the computer
     /// says it too); any other failure is the plain one.
-    pub(super) async fn remote_screen_privacy(&self, mode: PrivacyMode) -> IntentOutcome {
-        let showing = match mode {
-            PrivacyMode::Show => true,
-            PrivacyMode::Hide => false,
-            PrivacyMode::Toggle => {
-                match self
-                    .backend
-                    .scene_request(SCREEN_PRIVACY_GET_METHOD, Value::Null)
-                    .await
-                {
-                    Ok(privacy) => privacy
-                        .get("hidden")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    Err(error) => {
-                        self.config.logger.warn(format!(
-                            "[remote-control] Hide screen's state did not read: {} ({})",
-                            error.message, error.code
-                        ));
-                        return refused(copy::FAILED);
-                    }
-                }
-            }
-        };
-        // `screen.show` while hidden, `screen.hide {reason: 'you'}` while not.
-        let (method, params) = screen_privacy_request(showing);
-        match self.backend.scene_request(method, params).await {
+    pub(super) async fn remote_screen_privacy(&self, press: ScreenPrivacyPress) -> IntentOutcome {
+        let turn = self.screen_privacy_turn();
+        match self.press_screen_privacy(turn, press).await {
             Ok(_) => accepted(),
             Err(error) if error.code == SCREEN_HIDE_UNAVAILABLE_CODE => {
                 self.post(vec![NoticeCommand::Show(
@@ -385,8 +352,8 @@ impl<B: StudioBackend> Studio<B> {
             }
             Err(error) => {
                 self.config.logger.warn(format!(
-                    "[remote-control] {method} failed: {} ({})",
-                    error.message, error.code
+                    "[remote-control] {} failed: {} ({})",
+                    error.method, error.message, error.code
                 ));
                 refused(copy::FAILED)
             }

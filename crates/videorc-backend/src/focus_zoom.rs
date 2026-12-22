@@ -616,6 +616,20 @@ impl FocusZoomControl {
         Some(status)
     }
 
+    /// [`Self::settle`] for a hide, with `world` as it is now: the hide ends
+    /// a zoom even when the Show came before this ran.
+    pub fn settle_after_hide(&self, world: FocusZoomWorld<'_>) -> Option<FocusZoomStatus> {
+        let ended = self.settle(FocusZoomWorld {
+            hidden: true,
+            ..world
+        });
+        if world.hidden {
+            ended
+        } else {
+            self.settle(world).or(ended)
+        }
+    }
+
     /// Note a status clients were just told (the RPC's own answer).
     pub fn reported(&self, status: &FocusZoomStatus) {
         self.lock().last_reported = Some(status.clone());
@@ -1181,6 +1195,27 @@ mod tests {
             .expect("told");
         assert_eq!(check.unavailable_reason.as_deref(), Some(BENCHMARK_REASON));
         assert!(!control.request().on);
+    }
+
+    /// A hide ends a zoom for good, even when the Show came before the hide's
+    /// settling got to run: the app hears a zoom that is off and can run.
+    #[test]
+    fn a_hide_ends_the_zoom_even_when_the_show_came_first() {
+        let control = FocusZoomControl::default();
+        let with_screen = scene(vec![source("screen", SceneSourceKind::Screen)]);
+        control.set(FocusZoomRequest {
+            on: true,
+            ..FocusZoomRequest::default()
+        });
+        let shown = world(Some(&with_screen), false, false, true);
+        control.reported(&control.status(shown));
+        let told = control.settle_after_hide(shown).expect("told");
+        assert!(told.available && !told.on, "the zoom came back: {told:?}");
+        assert!(!control.request().on);
+        // Still hidden: off, and it can't run.
+        let hidden = world(Some(&with_screen), true, false, true);
+        let told = control.settle_after_hide(hidden).expect("told");
+        assert!(!told.available && !told.on);
     }
 
     #[test]

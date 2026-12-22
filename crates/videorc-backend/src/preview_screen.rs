@@ -769,6 +769,9 @@ pub struct PreviewScreenFrameInfo {
     pub frame_age_ms: u64,
 }
 
+/// A screen frame and when its capture last said it still is the screen.
+pub type ConfirmedScreenFrame = (FrameHandle<PreviewScreenPixelFormat>, Option<Instant>);
+
 #[derive(Debug, Clone)]
 pub struct PreviewScreenFrameSource {
     shared: Arc<StdMutex<PreviewScreenShared>>,
@@ -822,18 +825,26 @@ impl PreviewScreenFrameSource {
 
     /// While the screen is hidden (plan 210 S7): the store's newest frame
     /// only when it is the Hide screen still. A consumer that composes from
-    /// this store while hidden (the Windows D3D11 session's BGRA stand-in)
-    /// must never pick up a live frame from before the hide edge, nor one
-    /// published between the gate closing and `screen.hide` covering the
-    /// store; until the still is there it draws no screen at all. No frame
-    /// beats a live one.
+    /// this store while hidden (the compositor, the Windows D3D11 session's
+    /// BGRA stand-in) must never pick up a live frame from before the hide
+    /// edge, nor one published between the gate closing and `screen.hide`
+    /// covering the store; until the still is there it draws no screen at
+    /// all. No frame beats a live one.
     #[cfg(any(target_os = "windows", test))]
     pub fn try_latest_still_frame_result(
         &self,
     ) -> Result<Option<FrameHandle<PreviewScreenPixelFormat>>, ()> {
+        self.try_latest_confirmed_still()
+            .map(|still| still.map(|(frame, _)| frame))
+    }
+
+    /// The Hide screen still and nothing else (`try_latest_still_frame_result`),
+    /// with the capture's last word on it, read under the same lock.
+    pub fn try_latest_confirmed_still(&self) -> Result<Option<ConfirmedScreenFrame>, ()> {
         let still = |guard: &PreviewScreenShared| {
             latest_frame_of_generation(guard, self.generation)
                 .filter(|frame| Some(frame.storage_identity()) == guard.still_identity)
+                .map(|frame| (frame, guard.confirmed_current_at))
         };
         match self.shared.try_lock() {
             Ok(guard) => Ok(still(&guard)),
@@ -872,10 +883,7 @@ impl PreviewScreenFrameSource {
 
     /// [`Self::try_latest_frame_result`] with the capture's last word that the
     /// screen still looks like it, read under the same lock.
-    #[allow(clippy::type_complexity)]
-    pub fn try_latest_confirmed_frame(
-        &self,
-    ) -> Result<Option<(FrameHandle<PreviewScreenPixelFormat>, Option<Instant>)>, ()> {
+    pub fn try_latest_confirmed_frame(&self) -> Result<Option<ConfirmedScreenFrame>, ()> {
         let read = |guard: &PreviewScreenShared| {
             latest_frame_of_generation(guard, self.generation)
                 .map(|frame| (frame, guard.confirmed_current_at))
@@ -887,9 +895,7 @@ impl PreviewScreenFrameSource {
         }
     }
 
-    pub fn latest_confirmed_frame_blocking(
-        &self,
-    ) -> Option<(FrameHandle<PreviewScreenPixelFormat>, Option<Instant>)> {
+    pub fn latest_confirmed_frame_blocking(&self) -> Option<ConfirmedScreenFrame> {
         let guard = self
             .shared
             .lock()
@@ -962,10 +968,10 @@ fn begin_capture_generation(guard: &mut PreviewScreenShared, generation: u64) {
         return;
     }
     guard.capture_generation = generation;
-    guard.privacy_cursor = ScreenPrivacyCursor::default();
+    guard.privacy_cursor = ScreenPrivacyCursor::opened_now();
     #[cfg(target_os = "windows")]
     {
-        guard.d3d11_privacy_cursor = ScreenPrivacyCursor::default();
+        guard.d3d11_privacy_cursor = ScreenPrivacyCursor::opened_now();
     }
 }
 
@@ -1323,6 +1329,9 @@ impl PreviewScreenShared {
             frame_store: FrameStore::new_with_surface_backing_tracker(1, tracker),
             privacy,
             protected: CaptureFilterGate::new(protected),
+            privacy_cursor: ScreenPrivacyCursor::opened_now(),
+            #[cfg(target_os = "windows")]
+            d3d11_privacy_cursor: ScreenPrivacyCursor::opened_now(),
             capture_generation: generation,
             ..Self::default()
         }
@@ -1334,6 +1343,16 @@ impl PreviewScreenShared {
             privacy,
             ..Self::default()
         }
+    }
+
+    /// The store as its capture and its readers share it, known to the gate
+    /// from here on: a hide covers it whether or not it is installed yet.
+    fn into_shared(self) -> Arc<StdMutex<Self>> {
+        let gate = Arc::clone(&self.privacy);
+        let shared = Arc::new(StdMutex::new(self));
+        let weak: std::sync::Weak<StdMutex<Self>> = Arc::downgrade(&shared);
+        gate.register_store(weak);
+        shared
     }
 }
 
@@ -1449,6 +1468,29 @@ fn publish_gated_bgra_frame(
 fn hold_live_frame(guard: &mut PreviewScreenShared, frame: HeldLiveFrame) -> Option<HeldLiveFrame> {
     guard.privacy_held_frames = guard.privacy_held_frames.saturating_add(1);
     guard.held_live.replace(frame)
+}
+
+/// The still as a frame of its own, for a reader that holds a picture no
+/// store covers any more (the compositor, a window or display just left).
+/// `covered` lends its size and sequence; the time is now, so nothing that
+/// tells frames apart by them takes the still for the picture it covers.
+pub(crate) fn hidden_still_frame(
+    covered: &FrameHandle<PreviewScreenPixelFormat>,
+) -> FrameHandle<PreviewScreenPixelFormat> {
+    let mut store = PreviewScreenShared::default();
+    publish_cpu_still(
+        &mut store,
+        covered.sequence,
+        covered.width,
+        covered.height,
+        hidden_still_bgra(covered.width, covered.height),
+        Instant::now(),
+        0,
+    );
+    store
+        .frame_store
+        .latest()
+        .expect("the still was just published")
 }
 
 /// The frosted still into the CPU store: the bytes always, and on macOS an
@@ -1795,52 +1837,23 @@ fn frost_d3d11_store_now(
     true
 }
 
-/// `screen.hide`: cover the active capture's stores now. The gate is already
-/// hidden, so a frame arriving before this frosts itself and this finds
-/// nothing left to do; a frame arriving after it holds. Either way exactly
-/// one still per store per hide.
-pub async fn hold_screen_now(state: &AppState) -> bool {
-    let shared = state
-        .preview_screen
-        .lock()
-        .await
-        .active
-        .as_ref()
-        .map(|active| Arc::clone(&active.shared));
-    let Some(shared) = shared else {
-        return false;
-    };
-    let started = Instant::now();
-    let mut guard = shared
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let locked = started.elapsed();
-    let cpu = frost_cpu_store_now(&mut guard);
-    let cpu_done = started.elapsed();
-    // The texture still reuses the CPU still's pixels when the sizes match,
-    // so the lock is held for one frost, not two.
-    #[cfg(target_os = "windows")]
-    let cpu_still = guard
-        .frame_store
-        .latest()
-        .filter(|still| cpu && Some(still.storage_identity()) == guard.still_identity);
-    #[cfg(target_os = "windows")]
-    let texture = frost_d3d11_store_now(&mut guard, cpu_still.as_ref());
-    #[cfg(not(target_os = "windows"))]
-    let texture = false;
-    drop(guard);
-    // Issue #1329: the capture and every leg wait on this lock while the
-    // stills are built, so the hide's cost on air is this span.
-    tracing::info!(
-        "[hide-screen] covered the stores in {} ms (lock {} ms, cpu still {} ms: {}, texture still {} ms: {})",
-        started.elapsed().as_millis(),
-        locked.as_millis(),
-        (cpu_done - locked).as_millis(),
-        cpu,
-        (started.elapsed() - cpu_done).as_millis(),
-        texture
-    );
-    cpu || texture
+/// `screen.hide`: cover every capture's stores now, installed or still being
+/// started or swapped in. The gate is already hidden, so a frame arriving
+/// before this frosts itself and this finds nothing left to do; a frame
+/// arriving after it holds. Either way exactly one still per store per hide.
+/// Takes each store's own lock and nothing else, so no start, stop or slow
+/// disk holds it up. Blocking work (a still is built): not for an async
+/// worker.
+pub fn hold_screen_now(state: &AppState) -> bool {
+    cover_stores(&state.screen_privacy)
+}
+
+fn cover_stores(gate: &ScreenPrivacyGate) -> bool {
+    let mut covered = false;
+    for store in gate.stores() {
+        covered |= store.cover_if_hidden();
+    }
+    covered
 }
 
 /// `screen.show`: the gate is open, and nothing restarts. Plan 210 D8: the
@@ -1850,32 +1863,62 @@ pub async fn hold_screen_now(state: &AppState) -> bool {
 /// macOS, proves the held picture is still the screen after it (an idle
 /// callback, [`confirm_cpu_store_current`]). Returns whether a held picture
 /// waits for that.
-pub async fn release_screen_now(state: &AppState) -> bool {
-    let shared = state
-        .preview_screen
-        .lock()
-        .await
-        .active
-        .as_ref()
-        .map(|active| Arc::clone(&active.shared));
-    let Some(shared) = shared else {
-        return false;
-    };
-    let mut guard = shared
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.privacy.view().hidden {
-        return false;
+pub fn release_screen_now(state: &AppState) -> bool {
+    let mut waits = false;
+    for store in state.screen_privacy.stores() {
+        waits |= store.release_if_shown();
     }
-    let cpu = guard.held_live.is_some();
-    #[cfg(target_os = "windows")]
-    let texture = guard.held_live_d3d11.is_some();
-    #[cfg(not(target_os = "windows"))]
-    let texture = false;
-    if cpu || texture {
-        guard.show_pending_since = Some(Instant::now());
+    waits
+}
+
+impl crate::screen_privacy::ScreenPrivacyStore for StdMutex<PreviewScreenShared> {
+    fn cover_if_hidden(&self) -> bool {
+        let started = Instant::now();
+        let mut guard = self.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let locked = started.elapsed();
+        let cpu = frost_cpu_store_now(&mut guard);
+        let cpu_done = started.elapsed();
+        // The texture still reuses the CPU still's pixels when the sizes match,
+        // so the lock is held for one frost, not two.
+        #[cfg(target_os = "windows")]
+        let cpu_still = guard
+            .frame_store
+            .latest()
+            .filter(|still| cpu && Some(still.storage_identity()) == guard.still_identity);
+        #[cfg(target_os = "windows")]
+        let texture = frost_d3d11_store_now(&mut guard, cpu_still.as_ref());
+        #[cfg(not(target_os = "windows"))]
+        let texture = false;
+        drop(guard);
+        // Issue #1329: the capture and every leg wait on this lock while the
+        // stills are built, so the hide's cost on air is this span.
+        tracing::info!(
+            "[hide-screen] covered the stores in {} ms (lock {} ms, cpu still {} ms: {}, texture still {} ms: {})",
+            started.elapsed().as_millis(),
+            locked.as_millis(),
+            (cpu_done - locked).as_millis(),
+            cpu,
+            (started.elapsed() - cpu_done).as_millis(),
+            texture
+        );
+        cpu || texture
     }
-    cpu || texture
+
+    fn release_if_shown(&self) -> bool {
+        let mut guard = self.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.privacy.view().hidden {
+            return false;
+        }
+        let cpu = guard.held_live.is_some();
+        #[cfg(target_os = "windows")]
+        let texture = guard.held_live_d3d11.is_some();
+        #[cfg(not(target_os = "windows"))]
+        let texture = false;
+        if cpu || texture {
+            guard.show_pending_since = Some(Instant::now());
+        }
+        cpu || texture
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2473,12 +2516,13 @@ async fn execute_registered_preview_screen(
         .await
         .surface_backing_tracker
         .clone();
-    let shared = Arc::new(StdMutex::new(PreviewScreenShared::new_capture(
+    let shared = PreviewScreenShared::new_capture(
         surface_backing_tracker,
         Arc::clone(&state.screen_privacy),
         Arc::clone(&state.protected_windows),
         start_lease.generation,
-    )));
+    )
+    .into_shared();
     let (stop_tx, stop_rx) = std_mpsc::channel();
     let stop_tx = Arc::new(stop_tx);
     shared
@@ -4852,9 +4896,7 @@ pub(crate) async fn test_install_live_screen_generation(
         window_id: None,
     };
     let source_key = source_key_for_source(&source);
-    let shared = Arc::new(StdMutex::new(PreviewScreenShared::with_privacy(
-        Arc::clone(&state.screen_privacy),
-    )));
+    let shared = PreviewScreenShared::with_privacy(Arc::clone(&state.screen_privacy)).into_shared();
     {
         // Through the gate, like a real first frame: a fixture installed while
         // hidden starts frosted.
@@ -5086,9 +5128,7 @@ pub(crate) async fn test_advance_live_screen_generation(state: &AppState, sequen
     let protected_overlay_window_ids = active.protected_overlay_window_ids.clone();
     let width = slot.status.width.unwrap_or(video.width).max(1);
     let height = slot.status.height.unwrap_or(video.height).max(1);
-    let shared = Arc::new(StdMutex::new(PreviewScreenShared::with_privacy(
-        Arc::clone(&state.screen_privacy),
-    )));
+    let shared = PreviewScreenShared::with_privacy(Arc::clone(&state.screen_privacy)).into_shared();
     let generation = slot.start_generation.wrapping_add(1).max(1);
     {
         let mut guard = shared.lock().unwrap();
@@ -5585,12 +5625,13 @@ impl RoomScreenCapture {
                 "This Videorc window is hidden from capture and cannot be shared.".to_string(),
             );
         }
-        let shared = Arc::new(StdMutex::new(PreviewScreenShared::new_capture(
+        let shared = PreviewScreenShared::new_capture(
             SurfaceBackingTrackerHandle::default(),
             Arc::clone(&state.screen_privacy),
             Arc::clone(&state.protected_windows),
             1,
-        )));
+        )
+        .into_shared();
         let (stop_tx, stop_rx) = std_mpsc::channel();
         let stop_tx = Arc::new(stop_tx);
         shared
@@ -11442,6 +11483,64 @@ mod tests {
         assert!(shared.held_live.is_none());
     }
 
+    /// A hide covers the capture a start is still bringing up: its store is
+    /// not installed, and the start holds the slot. Both stay covered, and
+    /// neither store lets a frame from before the Show back in.
+    #[tokio::test]
+    async fn a_hide_covers_a_store_a_start_has_not_installed_yet() {
+        let state = test_state();
+        let video = VideoSettings {
+            preset: VideoPreset::Custom,
+            width: PRIVACY_W,
+            height: PRIVACY_H,
+            fps: 30,
+            bitrate_kbps: 2000,
+        };
+        test_install_live_screen_generation(&state, "screen:fixture", 1, 1, &video).await;
+        assert!(test_publish_screen_bgra(&state, 2, privacy_stripes(0), Instant::now()).await);
+        let installed = preview_screen_frame_source(&state).await.unwrap();
+        let starting = PreviewScreenShared::new_capture(
+            SurfaceBackingTrackerHandle::default(),
+            Arc::clone(&state.screen_privacy),
+            2,
+        )
+        .into_shared();
+        let publish = |sequence, bytes| {
+            publish_gated_bgra_frame(
+                &mut starting.lock().unwrap(),
+                sequence,
+                PRIVACY_W,
+                PRIVACY_H,
+                bytes,
+                Instant::now(),
+            );
+        };
+        publish(1, privacy_stripes(1));
+        let on_air = || starting.lock().unwrap().frame_store.latest().unwrap();
+        assert_eq!(on_air().bytes, privacy_stripes(1));
+
+        let slot = state.preview_screen.lock().await;
+        state
+            .screen_privacy
+            .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+        assert!(hold_screen_now(&state));
+        assert_hidden_still(&installed.latest_frame_blocking().unwrap().bytes);
+        assert_hidden_still(&on_air().bytes);
+        publish(2, privacy_stripes(0));
+        assert_hidden_still(&on_air().bytes);
+        state.screen_privacy.show();
+        assert!(release_screen_now(&state));
+        assert_hidden_still(&on_air().bytes);
+        publish(3, privacy_white());
+        assert_eq!(on_air().bytes, privacy_white());
+        drop(slot);
+
+        // A capture that ended leaves nothing behind in the gate.
+        let before = state.screen_privacy.stores().len();
+        drop(starting);
+        assert_eq!(state.screen_privacy.stores().len(), before - 1);
+    }
+
     #[tokio::test]
     async fn hold_and_release_cover_the_installed_capture_through_the_state() {
         let state = test_state();
@@ -11460,11 +11559,11 @@ mod tests {
             privacy_stripes(0)
         );
 
-        assert!(!hold_screen_now(&state).await, "visible: nothing to hold");
+        assert!(!hold_screen_now(&state), "visible: nothing to hold");
         state
             .screen_privacy
             .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
-        assert!(hold_screen_now(&state).await);
+        assert!(hold_screen_now(&state));
         let still = source.latest_frame_blocking().unwrap();
         assert_hidden_still(&still.bytes);
         assert!(test_publish_screen_bgra(&state, 3, privacy_white(), Instant::now()).await);
@@ -11478,7 +11577,7 @@ mod tests {
         // back on air; the still stays until the capture hands over a frame
         // taken after the show.
         state.screen_privacy.show();
-        assert!(release_screen_now(&state).await, "a held picture waits");
+        assert!(release_screen_now(&state), "a held picture waits");
         assert_eq!(
             source.latest_frame_blocking().unwrap().storage_identity(),
             still.storage_identity(),
@@ -11495,12 +11594,12 @@ mod tests {
         state
             .screen_privacy
             .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
-        assert!(hold_screen_now(&state).await);
+        assert!(hold_screen_now(&state));
         let still = source.latest_frame_blocking().unwrap();
         assert_hidden_still(&still.bytes);
         assert!(test_publish_screen_bgra(&state, 6, privacy_stripes(1), Instant::now()).await);
         state.screen_privacy.show();
-        assert!(release_screen_now(&state).await, "a held picture waits");
+        assert!(release_screen_now(&state), "a held picture waits");
         assert_eq!(
             source.latest_frame_blocking().unwrap().storage_identity(),
             still.storage_identity(),

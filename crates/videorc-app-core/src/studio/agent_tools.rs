@@ -17,12 +17,13 @@ use super::capture_config::{HORIZONTAL_LAYOUT_PRESETS, VERTICAL_LAYOUT_PRESETS};
 use super::families;
 use super::latency::LatencyKind;
 use super::remote::{copy as remote_copy, text_field};
-use super::remote_actions::{PrivacyMode, SoundVerb};
+use super::remote_actions::SoundVerb;
 use super::remote_app::{
     COHOST_SETTINGS_GET_METHOD, COHOST_SETTINGS_SET_METHOD, ENTITLEMENTS_GET_METHOD, RemoteWindow,
     buddy_copy, buddy_live_refusal,
 };
 use super::scene_switch::ApplyOptions;
+use super::screen_privacy_press::ScreenPrivacyPress;
 use super::session::{SessionStartIntent, session_is_live};
 use super::source_selection::SourceKind;
 use super::sources_audio::microphone_sync_user_set;
@@ -700,7 +701,9 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     async fn agent_hide_screen(&self) -> AgentIntentOutcome {
-        let (ok, message) = self.remote_screen_privacy(PrivacyMode::Hide).await;
+        let (ok, message) = self
+            .remote_screen_privacy(ScreenPrivacyPress::hidden(true))
+            .await;
         if ok {
             AgentIntentOutcome::ok("Screen hidden.", json!({ "hidden": true }))
         } else {

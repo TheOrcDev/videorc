@@ -61,6 +61,7 @@ use crate::scenes::v2::Scene;
 use crate::scenes::view::scene_from_saved;
 use crate::studio::families::{add_password_manager, write_ai_consent};
 use crate::studio::scene_switch::ApplyOptions;
+use crate::studio::screen_privacy_press::ScreenPrivacyPress;
 use crate::studio::source_selection::SourceKind;
 use crate::studio::{Connection, StudioSnapshot};
 use crate::{BackendClient, SessionPhase, StartOutcome, Studio};
@@ -2100,17 +2101,9 @@ impl StudioSmoke {
             .get("hidden")
             .and_then(Value::as_bool)
             .ok_or("studio-screen-privacy needs hidden: true or false.")?;
-        let backend = self.studio.backend();
-        let answer = if hidden {
-            backend
-                .request(
-                    "screen.hide",
-                    json!({ "reason": crate::protocol::ScreenPrivacyReason::You }),
-                )
-                .await
-        } else {
-            backend.request("screen.show", Value::Null).await
-        };
+        let turn = self.studio.screen_privacy_turn();
+        let press = ScreenPrivacyPress::hidden(hidden);
+        let answer = self.studio.press_screen_privacy(turn, press).await;
         answer.map_err(|error| format!("Hide screen: {error}"))
     }
 }
