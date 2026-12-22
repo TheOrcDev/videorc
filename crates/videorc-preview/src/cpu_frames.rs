@@ -228,15 +228,11 @@ impl Control {
     }
 
     fn update(&self, update: impl FnOnce(&mut Orders)) {
-        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-        let presenting = {
-            let mut orders = self.orders();
-            update(&mut orders);
-            #[cfg(target_os = "linux")]
-            {
-                orders.presenting.clone()
-            }
-        };
+        let mut orders = self.orders();
+        update(&mut orders);
+        #[cfg(target_os = "linux")]
+        let presenting = orders.presenting.clone();
+        drop(orders);
         self.changed.notify_one();
         #[cfg(target_os = "linux")]
         if let Some(reader) = presenting {
