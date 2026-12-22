@@ -156,7 +156,7 @@ fn acquire(
             scene_revision,
             frame_scene_revision: evidence.scene_revision,
             frames_rendered: frame.sequence,
-            frame_age_ms: Some(frame.captured_at.elapsed().as_millis() as u64),
+            frame_age_ms: Some(evidence.content_current_at.elapsed().as_millis() as u64),
             metal_target_iosurface_id: Some(target.iosurface_id),
             metal_target_width: Some(target.width),
             metal_target_height: Some(target.height),
@@ -258,6 +258,7 @@ mod presented_store_tests {
             screen_sequence: None,
             has_image_source: false,
             published_at: Instant::now(),
+            content_current_at: Instant::now(),
         }
     }
 
@@ -453,6 +454,7 @@ mod tests {
             screen_sequence: None,
             has_image_source: false,
             published_at: Instant::now(),
+            content_current_at: Instant::now(),
         });
         assert!(acquire(&runtime, "old-run", Some(7)).is_none());
         assert!(acquire(&runtime, "preview-run", Some(6)).is_none());

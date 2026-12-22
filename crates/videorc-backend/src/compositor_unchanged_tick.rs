@@ -270,9 +270,8 @@ impl UnchangedTicks {
         }
     }
 
-    /// A run's memory with the hold on, whatever the environment says. Only
-    /// the macOS compositor tests use it (Linux `--all-targets` clippy).
-    #[cfg(all(test, target_os = "macos"))]
+    /// A run's memory with the hold on, whatever the environment says.
+    #[cfg(test)]
     pub(super) fn enabled_for_test() -> Self {
         Self {
             enabled: true,
