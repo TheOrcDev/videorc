@@ -211,12 +211,9 @@ export function appImageFileName(version) {
 }
 
 /**
- * mksquashfs's arguments (plan 280): the image starts after the runtime
- * (`-offset`), every file owned by root, no xattrs, compressed with zstd
- * level 19 and 1 MiB blocks (fragments enabled). The pinned type2-runtime
- * (`appimage@1.0.2`) embeds libzstd (supporting zlib and zstd, not xz),
- * decompresses faster than gzip at launch, and cuts ~27 MB off the v0.39.10
- * AppImage (~30 MB with ONNX Runtime).
+ * mksquashfs's arguments, electron-builder's own (`appImageUtil.js`): the
+ * image starts after the runtime (`-offset`), every file owned by root, no
+ * xattrs or fragments, default compression.
  */
 export function mksquashfsArgs({ stageDir, output, offset }) {
   if (!Number.isInteger(offset) || offset <= 0) throw new Error(`bad offset ${offset}`)
@@ -230,12 +227,7 @@ export function mksquashfsArgs({ stageDir, output, offset }) {
     '-no-progress',
     '-quiet',
     '-no-xattrs',
-    '-comp',
-    'zstd',
-    '-Xcompression-level',
-    '19',
-    '-b',
-    '1M'
+    '-no-fragments'
   ]
 }
 
