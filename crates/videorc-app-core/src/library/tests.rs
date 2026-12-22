@@ -1116,6 +1116,25 @@ fn the_page_view_reads_rows_menus_and_the_questions() {
     assert_eq!(delete.title, title);
     assert_eq!(delete.names, ["Alpha", "Beta"]);
     assert_eq!(delete.confirm_label, confirm_label);
+
+    // W50: a voice take (camera and screen off) shows a waveform, not the
+    // still background as its poster; it is still an MP4 that plays.
+    let voice = vec![session(
+        json!({"id": "v", "title": "Voice", "startedAt": "2026-11-03T10:00:00Z",
+        "mp4Path": "/v.mp4", "durationMs": 4000, "sceneLabel": "Voice only", "voiceOnly": true}),
+    )];
+    let voice_input = ViewInput {
+        data: DataFacts {
+            sessions: &voice,
+            ..input.data
+        },
+        ..input
+    };
+    let page = library_view(&voice_input);
+    let row = &page.rows[0];
+    assert_eq!(row.poster, PosterView::Voice);
+    assert_eq!(row.file, FileCell::Format("MP4".into()));
+    assert_eq!(row.scene.as_ref().unwrap().text, "Voice only");
 }
 
 #[test]

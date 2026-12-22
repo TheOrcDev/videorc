@@ -77,6 +77,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'protocol::tests::windows_d3d11_renderer_preview_bounds_never_serialize_an_hwnd',
     'protocol::tests::windows_d3d11_synchronization_timeout_counter_is_stable_on_the_wire',
     'recording::tests::a_declined_windows_d3d11_media_path_starts_on_the_cpu_compositor_not_a_fallback',
+    'recording::tests::w50_windows_d3d11_does_not_require_a_camera_that_is_off',
     'recording::tests::windows_d3d11_fallback_diagnostics_name_the_legacy_path',
     'recording::tests::windows_d3d11_fallback_prepares_the_screen_the_preflight_skipped',
     'recording::tests::windows_d3d11_final_snapshot_waits_for_writer_and_monitor_join',

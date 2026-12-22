@@ -2089,6 +2089,8 @@ pub fn commit_finished_source_iso_roles(
                     post_recording_gate: Some(crate::recording::PostRecordingGate {
                         intended_fps: Some(f64::from(role.fps)),
                         expect_audio: role.expect_audio,
+                        // An ISO file shows its own camera or screen.
+                        still_by_design: false,
                     }),
                     pipeline_reported_freezes: false,
                     // The Screen and Camera files keep the plain rule (B7).

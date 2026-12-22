@@ -5727,6 +5727,11 @@ pub struct SessionListItem {
     /// to an MP4, `failed` when that did not work. Absent on every other row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruption_recovery: Option<String>,
+    /// W50: a voice take, recorded with the camera and the screen both off.
+    /// The file is an MP4 whose picture is the scene's background held
+    /// still; the Library shows it with a waveform, not a poster.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub voice_only: bool,
 }
 
 /// Progress of a background recording finalization job.
