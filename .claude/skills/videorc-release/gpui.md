@@ -313,10 +313,14 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
       decrypted; those builds need a new key pair and a rebuild, and all next
       builds use the new pair.
     - **Replacing the Windows symbols key pair:**
-      1. On the release Mac, generate a new 4096-bit RSA pair and export only
-         the public half:
+      1. First archive (decrypt and upload) all pending Windows builds whose
+         symbols are still needed. On the release Mac, confirm no private key
+         exists (move or delete an old one explicitly only after archiving
+         pending builds; `openssl genpkey -out` overwrites silently), then
+         generate a new 4096-bit RSA pair and export only the public half:
          ```sh
          mkdir -p ~/.videorc-signing && chmod 700 ~/.videorc-signing
+         test ! -e ~/.videorc-signing/windows-symbols-private.pem || { echo "Key exists; archive pending builds first" >&2; exit 1; }
          (umask 077 && openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 \
            -out ~/.videorc-signing/windows-symbols-private.pem)
          openssl pkey -in ~/.videorc-signing/windows-symbols-private.pem \
@@ -324,17 +328,23 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
          ```
       2. Copy `/tmp/release-windows-symbols-public.pem` to
          `config/release-windows-symbols-public.pem` in the repo (never copy or
-         commit the private key), then validate and check its SPKI DER
-         fingerprint:
+         commit the private key), validate it, and confirm the repo public key
+         and the release Mac private key's public half produce the exact same
+         SPKI DER SHA-256 hash:
          ```sh
          node scripts/encrypt-gpui-symbols.mjs --check-key \
            --public-key config/release-windows-symbols-public.pem
          openssl pkey -pubin -in config/release-windows-symbols-public.pem \
            -outform DER | shasum -a 256
+         # On the release Mac (prints only the hash):
+         openssl pkey -in ~/.videorc-signing/windows-symbols-private.pem \
+           -pubout -outform DER | shasum -a 256
          ```
       3. Commit and merge `config/release-windows-symbols-public.pem` before
-         starting the next Windows build (and rebuild any unarchived Windows
-         release that still needs symbols).
+         starting the next Windows build. Any rebuild of an unarchived Windows
+         release must use a `source_commit` that contains the new public key
+         (building an older commit would encrypt to the lost key again without
+         error).
   - **Linux:** `package:gpui:linux --appimage` extracts the finished AppImage on
     Ubuntu 24.04, verifies every binary's ELF GNU Build ID against the split
     `.debug` files, and records the AppImage's `artifactSha256` in

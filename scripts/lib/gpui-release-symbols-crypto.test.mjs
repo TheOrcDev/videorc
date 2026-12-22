@@ -33,13 +33,12 @@ function writeThrowawayKeyPair(dir, prefix = 'key', modulusLength = 3072) {
   return { publicKeyPath, privateKeyPath }
 }
 
-test('repo public key path never contains private key material and validates when present', () => {
+test('repo public key exists, never contains private key material, and validates', () => {
   const repoKeyPath = join(repoRoot, SYMBOLS_PUBLIC_KEY_REPO_PATH)
-  if (existsSync(repoKeyPath)) {
-    const pem = readFileSync(repoKeyPath, 'utf8')
-    assert.doesNotMatch(pem, /PRIVATE\s+KEY/i, 'private key must never be committed to the repo')
-    loadSymbolsPublicKey(repoKeyPath)
-  }
+  assert.equal(existsSync(repoKeyPath), true, `missing ${SYMBOLS_PUBLIC_KEY_REPO_PATH}`)
+  const pem = readFileSync(repoKeyPath, 'utf8')
+  assert.doesNotMatch(pem, /PRIVATE\s+KEY/i, 'private key must never be committed to the repo')
+  loadSymbolsPublicKey(repoKeyPath)
 })
 
 test('encrypt/decrypt round trip succeeds and refuses wrong key, tampered bytes, or manifest mismatch', async () => {
