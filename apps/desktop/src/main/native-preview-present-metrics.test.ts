@@ -106,6 +106,22 @@ describe('native preview present metrics', () => {
     expect(numbers.presentFps).toBeLessThan(27)
   })
 
+  // Four window swaps, each with a real gap, and then a still window.
+  const swaps = (index: number): [number, number] =>
+    index >= 240 ? [1_000, 967] : index % 60 === 59 ? [900, 0] : [33, 0]
+
+  it('lets the gaps of a window swap go after seconds, not after hundreds of pictures', () => {
+    expect(report(241, swaps).presentFps).toBeLessThan(27)
+    for (const still of [9, 25, 120, 900]) {
+      expect(report(240 + still, swaps).presentFps).toBeGreaterThanOrEqual(27)
+    }
+  })
+
+  it('calls one late picture on a still screen no slow display', () => {
+    const numbers = report(60, (index) => [index === 55 ? 1_150 : 1_000, 967])
+    expect(numbers.presentFps).toBeGreaterThanOrEqual(27)
+  })
+
   it('spends a hold on the presents of the held picture first', () => {
     let nowMs = 1_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)

@@ -116,6 +116,10 @@ const STARTUP_SCENE_HOLD_LIMIT: Duration = Duration::from_millis(1500);
 /// The ring is allocated when the first CPU frame is published.
 const FIRST_CPU_RING_POLL: Duration = Duration::from_millis(50);
 const COMMIT_WINDOW: usize = 240;
+/// The rate reported to Health covers this long: [`COMMIT_WINDOW`] at 30 fps.
+/// A still screen gets one picture a second, so without it the gaps of a window
+/// swap stayed in the rate for minutes, and Health said "Slow display".
+const PRESENT_RATE_WINDOW: Duration = Duration::from_secs(8);
 /// S3.1b: the source-to-present latencies `preview.surface.present`
 /// reports, over the last this many frames.
 const LATENCY_WINDOW: usize = 240;
@@ -832,6 +836,34 @@ impl Telemetry {
             .collect()
     }
 
+    /// Pictures shown on time, per second, over the last
+    /// [`PRESENT_RATE_WINDOW`]. A held picture was on time at every tick it was
+    /// held for, so that time counts as pictures at the usual gap. Left out
+    /// instead, one late picture weighed as much as a second of a still screen.
+    fn own_rate(&self) -> Option<f64> {
+        let (last, _) = self.commits.back()?;
+        let mut gaps = Vec::new();
+        let mut held_total = 0.0;
+        for ((a, _), (b, held)) in self.commits.iter().zip(self.commits.iter().skip(1)) {
+            if last.duration_since(*b) < PRESENT_RATE_WINDOW {
+                let gap = b.duration_since(*a).as_secs_f64() * 1000.0;
+                let held = held.min(gap);
+                gaps.push(gap - held);
+                held_total += held;
+            }
+        }
+        let own_total: f64 = gaps.iter().sum();
+        let usual_gap = crate::stats::percentile(&gaps, 50.0)?;
+        // No usual gap (every present came early): nothing to measure holds in.
+        let (held_pictures, held_total) = if usual_gap > 0.0 {
+            (held_total / usual_gap, held_total)
+        } else {
+            (0.0, 0.0)
+        };
+        let span = own_total + held_total;
+        (span > 0.0).then(|| (gaps.len() as f64 + held_pictures) * 1000.0 / span)
+    }
+
     /// Frames per second over the last commits.
     pub fn present_fps(&self) -> Option<f64> {
         let ((first, _), (last, _)) = (self.commits.front()?, self.commits.back()?);
@@ -897,7 +929,6 @@ impl Telemetry {
     pub fn present_params(&self) -> PreviewSurfacePresentParams {
         let gaps = self.own_gaps_ms();
         let interval = Series::of(&gaps);
-        let gaps_total_ms: f64 = gaps.iter().sum();
         let latency = self.input_to_present();
         let whole = |value: Option<f64>| value.map(|ms| ms.round().max(0.0) as u64);
         let (transport, backing, message) = if self.cpu_route {
@@ -931,7 +962,7 @@ impl Telemetry {
             input_to_present_latency_p50_ms: whole(latency.p50),
             input_to_present_latency_p95_ms: whole(latency.p95),
             input_to_present_latency_p99_ms: whole(latency.p99),
-            present_fps: (gaps_total_ms > 0.0).then(|| gaps.len() as f64 * 1000.0 / gaps_total_ms),
+            present_fps: self.own_rate(),
             interval_p95_ms: interval.p95,
             interval_p99_ms: interval.p99,
             native_preview_main_scene_mismatch_count: None,
@@ -3845,6 +3876,24 @@ mod tests {
             let paused = report(&mut (0..60).map(|_| (183, held_ms)));
             assert!(paused.0 > 100.0 && !quiet(paused), "{paused:?}");
         }
+        // Four window swaps, each with a real gap, and then a still window: the
+        // gaps leave the rate after a few seconds, not after 240 pictures. A
+        // still window shows one a second, so that took minutes.
+        let swaps = |still: usize| {
+            report(&mut (0..240 + still).map(|n| match n {
+                n if n >= 240 => (1_000, 967),
+                n if n % 60 == 59 => (900, 0),
+                _ => (FRAME_MS, 0),
+            }))
+        };
+        assert!(!quiet(swaps(1)), "{:?}", swaps(1));
+        for still in [9, 25, 120, 239] {
+            assert!(quiet(swaps(still)), "{still}: {:?}", swaps(still));
+        }
+        // One late picture on a still screen is no slow display either.
+        let late = report(&mut (0..60).map(|n| (if n == 55 { 1_150 } else { 1_000 }, 967)));
+        assert!(quiet(late), "{late:?}");
+
         // It stalls right after a long hold.
         let after = report(&mut (0..60).map(|n| if n < 20 { (1_000, 967) } else { (183, 0) }));
         assert!(!quiet(after), "{after:?}");

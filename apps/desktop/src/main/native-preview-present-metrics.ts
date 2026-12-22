@@ -17,6 +17,12 @@ export interface NativePreviewPresentMetricSnapshot {
 }
 
 const SAMPLE_LIMIT = 900
+/**
+ * The rate reported to Health covers this long. A still screen gets one picture
+ * a second, so over the last 900 the gaps of a window swap stayed in the rate
+ * for minutes, and Health said "Slow display".
+ */
+const PRESENT_RATE_WINDOW_MS = 8_000
 
 /**
  * The gaps a presenter answers for: between two presents, less the time the
@@ -26,6 +32,7 @@ const SAMPLE_LIMIT = 900
  */
 export class NativePreviewOwnGaps {
   private last: { presentedAtMs: number; frameId?: number; shownAtMs: number } | undefined
+  private recent: { endedAtMs: number; ownMs: number; heldMs: number }[] = []
 
   /** The gap this present ends, or undefined for the first one. */
   record(
@@ -42,27 +49,47 @@ export class NativePreviewOwnGaps {
       // Never later than `presentedAtMs`, or the hold would grow by the difference.
       shownAtMs: again && !clockWentBack ? last.shownAtMs : nowMs
     }
+    if (clockWentBack) {
+      this.recent = []
+    }
     if (!last || clockWentBack) {
       return undefined
     }
     const gapMs = nowMs - last.presentedAtMs
-    if (again) {
-      return gapMs
-    }
     // What showing the last picture again already covered is spent.
     const spentMs = last.presentedAtMs - last.shownAtMs
-    return Math.max(0, gapMs - Math.max(0, (input.heldBeforeMs ?? 0) - spentMs))
+    const heldMs = again ? 0 : Math.min(gapMs, Math.max(0, (input.heldBeforeMs ?? 0) - spentMs))
+    this.recent.push({ endedAtMs: nowMs, ownMs: gapMs - heldMs, heldMs })
+    while (nowMs - this.recent[0].endedAtMs >= PRESENT_RATE_WINDOW_MS) {
+      this.recent.shift()
+    }
+    return gapMs - heldMs
+  }
+
+  /**
+   * Pictures shown on time, per second, over the last seconds. A held picture
+   * was on time at every tick it was held for, so that time counts as pictures
+   * at the usual gap. Left out instead, one late picture weighed as much as a
+   * second of a still screen.
+   */
+  presentFps(): number | undefined {
+    const ownMs = this.recent.reduce((sum, gap) => sum + gap.ownMs, 0)
+    const usualGapMs =
+      percentile(
+        this.recent.map((gap) => gap.ownMs),
+        0.5
+      ) ?? 0
+    // No usual gap (every present came early): nothing to measure holds in.
+    const heldMs = usualGapMs > 0 ? this.recent.reduce((sum, gap) => sum + gap.heldMs, 0) : 0
+    const pictures = this.recent.length + (usualGapMs > 0 ? heldMs / usualGapMs : 0)
+    const spanMs = ownMs + heldMs
+    return spanMs > 0 ? (pictures * 1000) / spanMs : undefined
   }
 
   reset(): void {
     this.last = undefined
+    this.recent = []
   }
-}
-
-/** Presents per second over these gaps. */
-export function presentFpsOverGaps(gapsMs: readonly number[]): number | undefined {
-  const spanMs = gapsMs.reduce((sum, gapMs) => sum + gapMs, 0)
-  return spanMs > 0 ? (gapsMs.length * 1000) / spanMs : undefined
 }
 
 export class NativePreviewPresentMetrics {
@@ -123,7 +150,7 @@ export class NativePreviewPresentMetrics {
       return cached.fields
     }
     const fields = {
-      presentFps: presentFpsOverGaps(this.presentIntervalsMs),
+      presentFps: this.ownGaps.presentFps(),
       intervalP95Ms: percentile(this.presentIntervalsMs, 0.95),
       intervalP99Ms: percentile(this.presentIntervalsMs, 0.99),
       inputToPresentLatencyP50Ms: percentile(this.inputLatenciesMs, 0.5),

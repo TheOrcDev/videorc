@@ -13,7 +13,7 @@ import type {
   NativePreviewRealSurfacePresentRequest
 } from '../shared/native-preview-host-driver'
 import { normalizePreviewSurfaceBounds } from '../shared/native-preview-bounds'
-import { NativePreviewOwnGaps, presentFpsOverGaps } from './native-preview-present-metrics'
+import { NativePreviewOwnGaps } from './native-preview-present-metrics'
 
 type HelperChildProcess = Pick<
   ChildProcessWithoutNullStreams,
@@ -311,6 +311,7 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
               nativePreviewHelperRoundTripP95Ms: percentile(this.helperRoundTripMs, 0.95),
               nativePreviewPlacementRoundTripP95Ms: percentile(this.placementRoundTripMs, 0.95),
               nativePreviewPresentRoundTripP95Ms: percentile(this.helperRoundTripMs, 0.95),
+              presentFps: this.ownGaps.presentFps(),
               intervalP95Ms: percentile(this.presentIntervalsMs, 0.95),
               intervalP99Ms: percentile(this.presentIntervalsMs, 0.99)
             }
@@ -336,7 +337,8 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
       }
     }
     return {
-      presentFps: presentFpsOverGaps(this.presentIntervalsMs),
+      // The first gap has a rate at once, not only when the cache is next filled.
+      presentFps: percentileFields.presentFps ?? this.ownGaps.presentFps(),
       intervalP95Ms: percentileFields.intervalP95Ms,
       intervalP99Ms: percentileFields.intervalP99Ms,
       ...helperMetrics,
