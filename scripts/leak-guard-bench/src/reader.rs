@@ -3,6 +3,11 @@
 
 use crate::say_point_match::OcrLine;
 
+/// What was read, for each part the picture was read in: one, but for a large
+/// picture in [`Mode::Parts`]. The rules look at each part by itself, because
+/// two parts show the same words.
+pub type Parts = Vec<Vec<OcrLine>>;
+
 /// What a mode reads with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -12,15 +17,16 @@ pub enum Mode {
     Accurate,
     /// Windows as Point ships it: at most 2560 px wide.
     Shrunk,
-    /// Windows with every pixel.
-    Full,
+    /// Windows with every pixel: a picture larger than one read may be is read
+    /// in overlapping parts, one after another.
+    Parts,
 }
 
 impl Mode {
     pub const HERE: &'static [Mode] = if cfg!(target_os = "macos") {
         &[Mode::Fast, Mode::Accurate]
     } else if cfg!(windows) {
-        &[Mode::Shrunk, Mode::Full]
+        &[Mode::Shrunk, Mode::Parts]
     } else {
         &[]
     };
@@ -30,7 +36,7 @@ impl Mode {
             Mode::Fast => "fast",
             Mode::Accurate => "accurate",
             Mode::Shrunk => "shrunk",
-            Mode::Full => "full",
+            Mode::Parts => "parts",
         }
     }
 }
@@ -57,6 +63,30 @@ impl Picture {
         Picture {
             width,
             height,
+            bgra,
+        }
+    }
+
+    /// The same page moved up by `by` rows, what leaves at the top coming back
+    /// at the bottom: another picture for the reader, as much work.
+    pub fn rolled(&self, by: u32) -> Picture {
+        let mut bgra = self.bgra.clone();
+        bgra.rotate_left((by % self.height) as usize * self.width as usize * 4);
+        Picture { bgra, ..*self }
+    }
+
+    #[cfg(windows)]
+    fn columns(&self, x: u32, width: u32) -> Picture {
+        let (row, from) = (self.width as usize * 4, x as usize * 4);
+        let bgra = self
+            .bgra
+            .chunks_exact(row)
+            .flat_map(|r| &r[from..from + width as usize * 4])
+            .copied()
+            .collect();
+        Picture {
+            width,
+            height: self.height,
             bgra,
         }
     }
@@ -104,8 +134,8 @@ mod here {
                     .expect("a pixel buffer"),
             )
         }
-        pub fn read(&mut self, ready: &Ready) -> Result<Vec<super::OcrLine>, String> {
-            self.0.read_buffer(&ready.0)
+        pub fn read(&mut self, ready: &Ready) -> Result<super::Parts, String> {
+            self.0.read_buffer(&ready.0).map(|lines| vec![lines])
         }
     }
 }
@@ -131,19 +161,45 @@ mod here {
         pub fn ready(picture: &super::Picture) -> Ready {
             Ready(picture.clone())
         }
-        /// Shrinking and the copy into Windows' bitmap are part of a read.
-        pub fn read(&mut self, ready: &Ready) -> Result<Vec<super::OcrLine>, String> {
+        /// Shrinking, cutting and the copy into Windows' bitmap are part of a
+        /// read.
+        pub fn read(&mut self, ready: &Ready) -> Result<super::Parts, String> {
             let picture = &ready.0;
-            let most = OcrEngine::MaxImageDimension().unwrap_or(MAX_READ_SIDE);
-            let most = if self.1 == super::Mode::Shrunk {
-                most.clamp(64, MAX_READ_SIDE)
-            } else {
-                most
-            };
+            let most = OcrEngine::MaxImageDimension()
+                .unwrap_or(MAX_READ_SIDE)
+                .clamp(64, MAX_READ_SIDE);
             if picture.width.max(picture.height) <= most {
                 return self
                     .0
-                    .read_bgra(picture.width, picture.height, &picture.bgra);
+                    .read_bgra(picture.width, picture.height, &picture.bgra)
+                    .map(|lines| vec![lines]);
+            }
+            if self.1 == super::Mode::Parts && picture.height <= most {
+                // Two parts of 2560 px share 1280 px of a 4K screen, so any
+                // line shorter than that is whole in one of them.
+                let parts = (picture.width - most).div_ceil(most / 2) + 1;
+                let mut read = Vec::new();
+                for part in 0..parts {
+                    let x = (picture.width - most) * part / (parts - 1);
+                    let cut = picture.columns(x, most);
+                    let mut lines = self.0.read_bgra(cut.width, cut.height, &cut.bgra)?;
+                    for line in &mut lines {
+                        let (left, share) = (
+                            f64::from(x) / f64::from(picture.width),
+                            f64::from(most) / f64::from(picture.width),
+                        );
+                        for rect in line
+                            .words
+                            .iter_mut()
+                            .map(|w| &mut w.rect)
+                            .chain([&mut line.rect])
+                        {
+                            (rect.x, rect.w) = (left + rect.x * share, rect.w * share);
+                        }
+                    }
+                    read.push(lines);
+                }
+                return Ok(read);
             }
             let small = crate::screen_frames::downscale_bgra(
                 &picture.bgra,
@@ -153,8 +209,18 @@ mod here {
                 most,
             )
             .ok_or("The picture could not be shrunk.")?;
-            self.0.read_bgra(small.width, small.height, &small.bytes)
+            self.0
+                .read_bgra(small.width, small.height, &small.bytes)
+                .map(|lines| vec![lines])
         }
+    }
+
+    /// What a report should say about this reader.
+    pub fn note() -> String {
+        let most = OcrEngine::MaxImageDimension().unwrap_or(0);
+        format!(
+            "Windows reads at most {most} pixels a side at once; the app shrinks to {MAX_READ_SIDE}."
+        )
     }
 }
 
@@ -172,10 +238,17 @@ mod here {
         pub fn ready(_: &super::Picture) -> Ready {
             Ready
         }
-        pub fn read(&mut self, _: &Ready) -> Result<Vec<super::OcrLine>, String> {
+        pub fn read(&mut self, _: &Ready) -> Result<super::Parts, String> {
             Err("No built-in reader on this system.".to_string())
         }
     }
 }
 
-pub use here::Engine;
+#[cfg(windows)]
+pub use here::note;
+pub use here::{Engine, Ready};
+
+#[cfg(not(windows))]
+pub fn note() -> String {
+    String::new()
+}

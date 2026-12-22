@@ -56,9 +56,14 @@ jobs:
       # rules are frozen, from the reads below.
       - name: Report
         run: |
-          cargo run --release --quiet -- score shots reads.jsonl load-1.json tuning,our-code > report.md
+          cargo run --release --quiet -- score shots reads.jsonl load-1.json,load-2.json tuning,our-code > report.md
+          if [ "$RUNNER_OS" = macOS ]; then
+            { sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; } > machine.txt
+          else
+            powershell -NoProfile -Command "Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version; Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors; Get-CimInstance Win32_ComputerSystem | Format-List TotalPhysicalMemory" > machine.txt
+          fi
+          { echo '## The machine'; echo '```'; cat machine.txt; echo '```'; } >> report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"
-          { sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; } > machine.txt 2>/dev/null || systeminfo > machine.txt
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

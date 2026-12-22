@@ -10,12 +10,12 @@ to go stale, and the build fails if that file changes shape.
 
 ## The four sets of screens
 
-| Set        | What                                                                                   | Counts for the stop rule |
-| ---------- | -------------------------------------------------------------------------------------- | ------------------------ |
-| `tuning`   | Written by the rules' author, who looks at it while changing the rules                 | No                       |
-| `held-out` | Written by another model. The rules' author opens it only after the rules are frozen   | **Yes**                  |
-| `our-code` | 94 pages of this repository, picked by a seed. One rule was changed after a look at it | False covers             |
-| `load`     | For time, processor and memory only                                                    | -                        |
+| Set        | What                                                                                                                                         | Counts for the stop rule |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| `tuning`   | Written by the rules' author, who looks at it while changing the rules                                                                       | No                       |
+| `held-out` | Written by another model. The rules' author opens it only after the rules are frozen                                                         | **Yes**                  |
+| `our-code` | 94 pages of this repository, picked by a seed. A few rules were changed after a look at them: long names with digits, words such as `string` | False covers             |
+| `load`     | For time, processor and memory only                                                                                                          | -                        |
 
 Every secret is invented and drawn from a seed. Key shapes are put together from
 pieces, so nothing key-shaped stands in a file.
@@ -27,10 +27,25 @@ one is needed.
 
 ## The judge
 
-It never reads text. It knows where each secret was drawn, finds the ink there,
-and counts what no cover hides. A secret counts as covered when less than half a
-letter shows; "partly" is a miss. Every report starts with its control: with no
-covers, the judge must see every secret in full.
+It never reads text. Every screen with a secret is drawn twice, with and without
+the letters of its secrets, so what differs is their ink. The judge counts the ink
+no cover hides. A secret counts as covered when less than a quarter of a letter
+shows; "partly" is a miss, and "not a trace left" is counted beside it. Every
+report starts with its control: with no covers, the judge must find ink in every
+secret and see all of it. If not, no number in the report counts.
+
+A screen that was not read counts against the reader: its secrets show, and it is
+no clean page. Wrong covers are counted on pages with and without secrets, and so
+is how much a right cover hides besides its secret.
+
+## Time and load
+
+Each kind of load runs in a process of its own, twice, and the worse run counts. A
+read that fails, or finds no words, ends the run: a reader that does nothing is
+fast. A few changed rows are cut out of the picture first, and that is in the time.
+A whole picture comes ready from the capture, so making it is not. On Windows,
+`shrunk` is what the app does today (at most 2560 px a side) and `parts` reads a
+larger picture in overlapping parts, with every pixel.
 
 ## Running it
 

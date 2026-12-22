@@ -180,7 +180,7 @@ static SHAPES: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 static URL_PASSWORD: LazyLock<Regex> =
-    LazyLock::new(|| of(r"[a-z+]{2,}: ?//[^\s:/@]*:(?P<v>[^\s@/]{3,}) ?@"));
+    LazyLock::new(|| of(r"(?i)[a-z+]{2,}: ?//[^\s:/@]*:(?P<v>[^\s@/]{3,}) ?@"));
 static BLOCK_START: LazyLock<Regex> = LazyLock::new(|| of(r"begln [a-z ]*prlvate key"));
 static BLOCK_END: LazyLock<Regex> = LazyLock::new(|| of(r"end [a-z ]*prlvate key"));
 
@@ -197,17 +197,21 @@ static NAME: LazyLock<Regex> = LazyLock::new(|| {
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| of(r"(?i)\b(?:bearer|basic)\s+(?P<v>[a-z0-9_\-.+/=]{12,})"));
 
-/// Values that name something instead of being it.
+/// Values that name something instead of being it. Words only as whole words:
+/// `string` is a type, `strongbox42` is a password.
 static NOT_A_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     of(concat!(
-        r"(?i)^(?:string|number|boolean|bool|null|none|undefined|true|false|void|any|unknown|object|str|int|bytes|optional|option|vec|secretstr|required|text|hidden|input",
-        r"|await|new|this|self|async|function|return|typeof|process|env|import|config|settings|props|args|params|req|res|ctx|state|use[A-Z]",
-        r"|your|my[-_]|example|sample|placeholder|change[-_ ]?me|redacted|insert|enter|todo|xxx|\*|•|●|\.\.\.|…|<|\$|\{|\[|%|&|@|#\{|\()"
+        r"(?i)^(?:(?:string|number|boolean|bool|null|none|undefined|true|false|void|any|unknown|object|str|int|bytes|optional|option|vec|secretstr|required|text|hidden|input",
+        r"|await|new|this|self|async|function|return|typeof|process|env|import|config|settings|props|args|params|req|res|ctx|state|todo)(?:[^a-z0-9_-]|$)",
+        r"|(?-i:use[A-Z][a-z])",
+        r"|your[-_ ]|your(?:key|password|secret|token|api)|my[-_](?:key|password|secret|token|api)|(?:example|sample|placeholder|redacted)(?:[^a-z0-9]|$)|change[-_ ]?me|(?:insert|enter)[-_ ]|xxx",
+        r"|\*|•|●|\.\.\.|…|<|\$|\{|\[|%|&|@|#\{|\()"
     ))
 });
 /// A property, a call or a path: `row.id`, `getToken(`, `crate::x`.
-static CODE: LazyLock<Regex> =
-    LazyLock::new(|| of(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+[,;)]*$|\(|::|\)\)|\?\."));
+static CODE: LazyLock<Regex> = LazyLock::new(|| {
+    of(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+[,;)]*$|^[A-Za-z_$][\w$.]*\(|::|\)\)|\?\.")
+});
 
 /// How often the kind of letter changes, per letter. About 0.6 in a random
 /// string, about 0.25 in a camel-case name.
@@ -282,17 +286,25 @@ fn run_end(text: &[char], from: usize) -> usize {
     }
 }
 
-/// Where a value after a name ends: at its closing quote, at a column's edge,
-/// or at the end of the row. A little too much is better than a letter left.
+/// Where a value after a name ends: at its closing quote, else at the next
+/// space, unless what follows looks like more of the same (`run_end`).
 fn value_end(text: &[char], from: usize, open: Option<char>) -> usize {
+    let column = (from..text.len())
+        .find(|at| text[*at..].starts_with(&[' ', ' ', ' ']))
+        .unwrap_or(text.len());
+    if let Some(quote) = open
+        && let Some(close) = text[from..column].iter().position(|c| *c == quote)
+    {
+        return from + close;
+    }
     let mut end = from;
-    while end < text.len() {
-        if Some(text[end]) == open || text[end..].starts_with(&[' ', ' ', ' ']) {
-            break;
-        }
+    while end < column && text[end] != ' ' {
         end += 1;
     }
-    end
+    // From the last letter on, so that a mark inside a password (`a!b`) does
+    // not end it, but a space before more of the same does not either.
+    let more = run_end(text, end.saturating_sub(1).max(from));
+    more.max(end).min(column)
 }
 
 fn value_is_secret(value: &str, sep: &str, quoted: bool) -> bool {
@@ -331,6 +343,8 @@ fn value_is_secret(value: &str, sep: &str, quoted: bool) -> bool {
 
 struct Found {
     row: usize,
+    /// In a table's cell, which never goes on in the next row.
+    cell: bool,
     from: usize,
     to: usize,
     rule: Rule,
@@ -349,6 +363,7 @@ pub fn covers(lines: &[Vec<Word>]) -> Vec<Cover> {
         let mut add = |from: usize, to: usize, rule: Rule| {
             if to > from {
                 found.push(Found {
+                    cell: false,
                     row: index,
                     from,
                     to,
@@ -359,11 +374,16 @@ pub fn covers(lines: &[Vec<Word>]) -> Vec<Cover> {
         let starts = BLOCK_START.is_match(&folded);
         if block || starts {
             let ends = BLOCK_END.is_match(&folded);
-            let long = row.words.iter().any(|w| w.text.chars().count() >= 16);
-            if (long && !starts && !ends) || (starts && text.len() > 60) {
+            // Every row of the block, its short last one too, whatever spaces
+            // the reader put in.
+            let body = row
+                .text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+/= ".contains(c));
+            if (body && !starts && !ends) || (starts && text.len() > 60) {
                 add(0, text.len(), Rule::Shape);
             }
-            block = !ends && (starts || long);
+            block = !ends && (starts || body);
         }
         for hit in SHAPES.captures_iter(&folded) {
             let shape = hit.name("s").expect("s");
@@ -374,13 +394,12 @@ pub fn covers(lines: &[Vec<Word>]) -> Vec<Cover> {
                 Rule::Shape,
             );
         }
-        for hit in URL_PASSWORD.captures_iter(&row.text.to_lowercase()) {
+        for hit in URL_PASSWORD.captures_iter(&row.text) {
             let value = hit.name("v").expect("v");
-            let hay = row.text.to_lowercase();
             if !NOT_A_VALUE.is_match(value.as_str()) {
                 add(
-                    place(&hay, value.start()),
-                    place(&hay, value.end()),
+                    place(&row.text, value.start()),
+                    place(&row.text, value.end()),
                     Rule::Shape,
                 );
             }
@@ -421,7 +440,7 @@ pub fn covers(lines: &[Vec<Word>]) -> Vec<Cover> {
             if random(word)
                 && !word.starts_with("sha")
                 && !near.contains("sha")
-                && !row.text.contains("base64")
+                && !near.contains("base64")
             {
                 add(at, at + len, Rule::Random);
             }
@@ -429,6 +448,12 @@ pub fn covers(lines: &[Vec<Word>]) -> Vec<Cover> {
         }
     }
     merge(&mut found);
+    for one in &mut found {
+        // The value stands alone after a gap: a table's cell.
+        let before = rows[one.row].slice(0, one.from);
+        let label = before.trim_end().rsplit("   ").next().unwrap_or_default();
+        one.cell = before.ends_with("   ") && label.chars().any(char::is_alphabetic);
+    }
     wrapped(&rows, &mut found);
     found
         .iter()
@@ -460,6 +485,9 @@ fn wrapped(rows: &[Row], found: &mut Vec<Found>) {
     while index < found.len() {
         let (row, to, rule) = (found[index].row, found[index].to, found[index].rule);
         index += 1;
+        if found[index - 1].cell {
+            continue;
+        }
         let this = &rows[row];
         let Some(rect) = this.rect(found[index - 1].from, to) else {
             continue;
@@ -488,28 +516,44 @@ fn wrapped(rows: &[Row], found: &mut Vec<Found>) {
             .filter(|x| *x < right + 0.35 * rect.w.max(this.h * 8.0))
             .fold(0.0, f64::max);
         let near_edge = right >= edge - 3.0 * this.h;
+        // The next row's part in this column: the nearest one that starts at or
+        // left of the secret, not a line number or the pane beside it.
         let text: Vec<char> = next.text.chars().collect();
-        let end = text.iter().position(|c| *c == ' ').unwrap_or(text.len());
+        let mut starts = (0..text.len())
+            .filter(|at| text[*at] != ' ' && (*at == 0 || text[..*at].ends_with(&[' ', ' ', ' '])));
+        let Some(start) = starts.rfind(|at| {
+            next.rect(*at, at + 1)
+                .is_some_and(|r| r.x <= rect.x + this.h)
+        }) else {
+            continue;
+        };
+        let end = (start..text.len())
+            .find(|at| text[*at] == ' ')
+            .unwrap_or(text.len());
         let alone = end == text.len() || text[end..].starts_with(&[' ', ' ', ' ']);
-        let more = end >= 2
-            && text[..end]
+        let len = end - start;
+        let more = len >= 2
+            && text[start..end]
                 .iter()
                 .all(|c| token_char(*c) || "'\"`,;".contains(*c));
-        let word: String = text[..end].iter().collect();
+        let word: String = text[start..end].iter().collect();
         let named = word.contains('=')
             && !word
                 .trim_end_matches(['=', '\'', '"', ',', ';'])
                 .chars()
                 .all(|c| c != '=');
         // `Copy` under a key is a button, not the key's last letters.
-        let plain = word.chars().skip(1).all(|c| c.is_ascii_lowercase()) && end > 3;
+        let plain = word.chars().skip(1).all(|c| c.is_ascii_lowercase()) && len > 3;
         let same_kind =
-            !plain && (mixed(&word) >= 2 || word.chars().any(|c| c.is_ascii_digit()) || end <= 8);
-        let known = found.iter().any(|f| f.row == row + 1 && f.from == 0);
+            !plain && (mixed(&word) >= 2 || word.chars().any(|c| c.is_ascii_digit()) || len <= 8);
+        let known = found
+            .iter()
+            .any(|f| f.row == row + 1 && f.from <= start && f.to > start);
         if near_edge && alone && more && !named && same_kind && !known {
             found.push(Found {
+                cell: false,
                 row: row + 1,
-                from: 0,
+                from: start,
                 to: end,
                 rule,
             });
@@ -604,6 +648,77 @@ mod tests {
         ];
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         assert_eq!(hidden(&lines), [head, tail]);
+    }
+
+    #[test]
+    fn a_value_ends_where_it_ends() {
+        let line = "docker run -e API_TOKEN=q7Rk2mVb9KcR4dLw -e REGION=eu-west-1 -p 3000:3000";
+        assert_eq!(hidden(&[line]), ["q7Rk2mVb9KcR4dLw"]);
+        // A space the reader put in, and a mark inside a password.
+        assert_eq!(
+            hidden(&["API_TOKEN=q7Rk2mVb9K cR4dLw8NfZ1h"]),
+            ["q7Rk2mVb9K cR4dLw8NfZ1h"]
+        );
+        assert_eq!(hidden(&["DB_PASSWORD=ab!cD9(x) next"]), ["ab!cD9(x)"]);
+    }
+
+    #[test]
+    fn a_password_may_start_like_a_word() {
+        for value in [
+            "strongbox42",
+            "internal-9x",
+            "enterprise77",
+            "userland-31",
+            "newYork1999",
+            "textile88",
+            "resolute-5",
+        ] {
+            assert_eq!(hidden(&[&format!("DB_PASSWORD={value}")]), [value]);
+        }
+    }
+
+    #[test]
+    fn a_key_block_is_hidden_to_its_short_last_row() {
+        let head = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let tail = ["-----END ", "PRIVATE KEY-----"].concat();
+        let rows = [
+            head.as_str(),
+            "MIIEvQ7xT2mVb9KcR4dLw8NfZ1hYp",
+            "Q7xT2mVb9KcR 4dLw8NfZ1hYp",
+            "aBc123==",
+            &tail,
+            "PORT=3000",
+        ];
+        assert_eq!(hidden(&rows), &rows[1..4]);
+    }
+
+    #[test]
+    fn a_wrap_goes_on_in_its_own_column() {
+        let mut lines = page(&["12", "13"]);
+        let word = |text: &str, x: f64, y: f64| {
+            vec![Word {
+                text: text.into(),
+                rect: Rect {
+                    x,
+                    y,
+                    w: text.len() as f64 * 10.0,
+                    h: 20.0,
+                },
+            }]
+        };
+        lines.push(word(&key()[..22], 200.0, 0.0));
+        lines.push(word(&key()[22..], 120.0, 30.0));
+        let texts: Vec<String> = covers(&lines).into_iter().map(|c| c.text).collect();
+        assert_eq!(texts, [&key()[..22], &key()[22..]]);
+    }
+
+    #[test]
+    fn a_tables_next_row_is_not_a_wrap() {
+        let row = "Client secret    k3Vd82LmQ0sT4xWq9ZbN7pRc";
+        assert_eq!(
+            hidden(&[row, "Region           eu-west-1"]),
+            ["k3Vd82LmQ0sT4xWq9ZbN7pRc"]
+        );
     }
 
     #[test]

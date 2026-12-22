@@ -3,7 +3,7 @@
 //!
 //!   leak-guard-bench read  <shots> <reads.jsonl>   every picture, once, in every mode
 //!   leak-guard-bench load  <shots> <load.json>     time, processor and memory
-//!   leak-guard-bench score <shots> <reads.jsonl> <load.json|-> <set,set|all> > report.md
+//!   leak-guard-bench score <shots> <reads.jsonl> <load.json,…|-> <set,set|all> > report.md
 
 mod load;
 mod reader;
@@ -78,7 +78,8 @@ pub struct Read {
     pub mode: String,
     pub ms: f64,
     pub error: Option<String>,
-    pub lines: Vec<Vec<Word>>,
+    /// Lines of words, for each part the picture was read in.
+    pub parts: Vec<Vec<Vec<Word>>>,
 }
 
 pub fn screens(shots: &Path) -> Vec<Screen> {
@@ -109,24 +110,25 @@ fn read(shots: &Path, out: &Path) {
             let started = Instant::now();
             let read = engine.read(&ready);
             let ms = started.elapsed().as_secs_f64() * 1e3;
-            let (lines, error) = match read {
-                Ok(lines) => (lines, None),
+            let (parts, error) = match read {
+                Ok(parts) => (parts, None),
                 Err(why) => (Vec::new(), Some(why)),
             };
-            let lines = lines
+            let word = |word: say_point_match::OcrWord| Word {
+                text: word.text,
+                rect: Rect {
+                    x: word.rect.x * w,
+                    y: word.rect.y * h,
+                    w: word.rect.w * w,
+                    h: word.rect.h * h,
+                },
+            };
+            let line = |line: say_point_match::OcrLine| {
+                line.words.into_iter().map(word).collect::<Vec<_>>()
+            };
+            let parts = parts
                 .into_iter()
-                .map(|line| {
-                    let word = |word: say_point_match::OcrWord| Word {
-                        text: word.text,
-                        rect: Rect {
-                            x: word.rect.x * w,
-                            y: word.rect.y * h,
-                            w: word.rect.w * w,
-                            h: word.rect.h * h,
-                        },
-                    };
-                    line.words.into_iter().map(word).collect()
-                })
+                .map(|lines| lines.into_iter().map(line).collect())
                 .collect();
             let read = Read {
                 set: screen.set.clone(),
@@ -134,7 +136,7 @@ fn read(shots: &Path, out: &Path) {
                 mode: mode.name().into(),
                 ms,
                 error,
-                lines,
+                parts,
             };
             serde_json::to_writer(&mut out, &read).expect("a read");
             out.write_all(b"\n").expect("a line");
@@ -154,17 +156,21 @@ fn main() {
     match args[..] {
         ["read", shots, out] => read(shots.as_ref(), out.as_ref()),
         ["load", shots, out] => load::all(shots.as_ref(), out.as_ref()),
-        ["load", shots, out, mode] => load::one(shots.as_ref(), out.as_ref(), mode),
+        ["load", shots, out, mode, what] => load::one(shots.as_ref(), out.as_ref(), mode, what),
         ["score", shots, reads, load, sets] => {
-            let load = (load != "-").then(|| Path::new(load));
+            let loads: Vec<&Path> = load
+                .split(',')
+                .filter(|l| *l != "-")
+                .map(Path::new)
+                .collect();
             print!(
                 "{}",
-                report::write(shots.as_ref(), reads.as_ref(), load, sets)
+                report::write(shots.as_ref(), reads.as_ref(), &loads, sets)
             );
         }
         _ => {
             eprintln!(
-                "read <shots> <reads.jsonl> | load <shots> <load.json> | score <shots> <reads.jsonl> <load.json|-> <set,set|all>"
+                "read <shots> <reads.jsonl> | load <shots> <load.json> | score <shots> <reads.jsonl> <load.json,…|-> <set,set|all>"
             );
             std::process::exit(2);
         }

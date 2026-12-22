@@ -106,9 +106,19 @@ async function draw() {
               Math.min(b, innerHeight)
             ]
             if (q - l < 1 || b - t < 1) continue
+            // The same line: level with the last letter, and next to it on
+            // either side (right-to-left text runs the other way).
             const last = found.at(-1)
-            if (last && Math.abs(last.t - t) < 2 && l - last.q < 40) {
-              last.q = q
+            const level =
+              last &&
+              Math.min(b, last.b) - Math.max(t, last.t) > 0.5 * Math.min(b - t, last.b - last.t)
+            if (level && l - last.q < 40 && last.l - q < 40) {
+              ;[last.l, last.t, last.q, last.b] = [
+                Math.min(last.l, l),
+                Math.min(last.t, t),
+                Math.max(last.q, q),
+                Math.max(last.b, b)
+              ]
               last.n += 1
             } else found.push({ l, t, q, b, n: 1 })
           }
@@ -124,6 +134,15 @@ async function draw() {
     }, scale)
     await mkdir(join(out, set), { recursive: true })
     await page.screenshot({ path: join(out, set, `${screen.name}.png`) })
+    if (secrets.length) {
+      // The same screen without the secrets' letters: what differs is their
+      // ink, whatever is behind them. The judge needs no guess.
+      await page.addStyleTag({
+        content:
+          'b[data-k],b[data-k] *{color:transparent!important;-webkit-text-fill-color:transparent!important;text-shadow:none!important;text-decoration-color:transparent!important}'
+      })
+      await page.screenshot({ path: join(out, set, `${screen.name}.bare.png`) })
+    }
     await context.close()
     drawn[index] = { set, ...screen, secrets }
   }

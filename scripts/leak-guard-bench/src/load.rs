@@ -1,5 +1,7 @@
 //! Time, processor and memory: a full page, a few changed rows, ten seconds
-//! of typing, ten seconds of scrolling without a stop.
+//! of typing, ten seconds of scrolling without a stop. Each in a process of its
+//! own, so that nothing is warm or loaded from the one before. A read that
+//! fails, or finds no words, ends the run: a reader that does nothing is fast.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -11,15 +13,15 @@ use crate::usage;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Load {
-    pub system: String,
-    pub cores: usize,
     pub rows: Vec<Timed>,
     pub runs: Vec<Run>,
     pub compare: Vec<(String, f64)>,
+    pub warm: Vec<(String, f64)>,
+    pub note: String,
 }
 
 /// Reads of one kind, in ms: what the clock said and what processors did.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Timed {
     pub mode: String,
     pub what: String,
@@ -32,7 +34,7 @@ pub struct Timed {
 }
 
 /// A stretch of use: processor cores busy on average, reads a second, MiB.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
     pub mode: String,
     pub what: String,
@@ -44,16 +46,46 @@ pub struct Run {
     pub after: f64,
 }
 
+pub const FEW_1080: &str = "a few changed rows, 1080p";
+pub const PAGE_1080: &str = "a full editor page, 1080p";
+pub const PAGE_1440: &str = "a full editor page, 1440p";
+pub const TYPING: &str = "typing, 4 small reads a second";
+pub const SCROLLING: &str = "scrolling without a stop, at most 10 reads a second";
+
 const STRETCH: Duration = Duration::from_secs(10);
 /// A few changed rows: three lines of 14 px code.
 const FEW_ROWS: u32 = 66;
+/// How many different pictures a kind of read goes through.
+const DIFFERENT: u32 = 12;
 
-fn timed(engine: &mut Engine, mode: Mode, what: &str, pictures: &[Picture], reads: usize) -> Timed {
-    let ready: Vec<_> = pictures.iter().map(Engine::ready).collect();
+fn must_read(engine: &mut Engine, ready: &crate::reader::Ready, what: &str) {
+    let parts = engine
+        .read(ready)
+        .unwrap_or_else(|why| panic!("{what}: {why}"));
+    assert!(
+        parts.iter().flatten().any(|line| !line.words.is_empty()),
+        "{what}: no words were read"
+    );
+}
+
+/// `making`: the reader gets a piece the app must first cut out of the
+/// capture's buffer, so making it is part of the read. A whole picture comes
+/// from the capture ready to read.
+fn timed(
+    engine: &mut Engine,
+    mode: Mode,
+    what: &str,
+    pictures: &[Picture],
+    reads: usize,
+    making: bool,
+) -> Timed {
     let (mut took, mut cpu) = (Vec::new(), Vec::new());
     for index in 0..reads {
+        let picture = &pictures[index % pictures.len()];
+        let early = (!making).then(|| Engine::ready(picture));
         let (started, before) = (Instant::now(), usage::cpu());
-        let _ = std::hint::black_box(engine.read(&ready[index % ready.len()]));
+        let ready = early.unwrap_or_else(|| Engine::ready(picture));
+        must_read(engine, &ready, what);
         took.push(started.elapsed().as_secs_f64() * 1e3);
         cpu.push((usage::cpu() - before).as_secs_f64() * 1e3);
     }
@@ -78,21 +110,22 @@ fn stretch(
     mode: Mode,
     what: &str,
     a_second: f64,
-    mut next: impl FnMut(usize, Duration) -> Picture,
+    making: bool,
+    next: impl Fn(usize, Duration) -> Picture,
 ) -> Run {
     let before = usage::memory();
     let mut engine = Engine::new(mode);
     engine.warm();
     let warm = usage::memory();
     let (started, mut most, mut reads) = (Instant::now(), warm, 0_usize);
-    // Making the picture is the tool's work, not the reader's.
-    let mut ours = Duration::ZERO;
-    let cpu = usage::cpu();
+    let (cpu, mut ours) = (usage::cpu(), Duration::ZERO);
     while started.elapsed() < STRETCH {
         let own = usage::cpu();
-        let ready = Engine::ready(&next(reads, started.elapsed()));
+        let picture = next(reads, started.elapsed());
+        let early = (!making).then(|| Engine::ready(&picture));
         ours += usage::cpu() - own;
-        let _ = std::hint::black_box(engine.read(&ready));
+        let ready = early.unwrap_or_else(|| Engine::ready(&picture));
+        must_read(&mut engine, &ready, what);
         reads += 1;
         most = most.max(usage::memory());
         let due = Duration::from_secs_f64(reads as f64 / a_second);
@@ -132,113 +165,129 @@ fn compare(a: &Picture, b: &Picture) -> usize {
     changed
 }
 
-/// Each reader in a process of its own, so one's memory is not in the other's.
+/// Every kind of load in every mode, each in a process of its own.
 pub fn all(shots: &Path, out: &Path) {
     let mut load = Load::default();
-    for mode in Mode::HERE {
-        let part = out.with_extension(mode.name());
+    let mut child = |mode: &str, what: &str| {
+        let part = out.with_extension("part");
         let us = std::env::current_exe().expect("this program");
         let done = std::process::Command::new(us)
             .arg("load")
             .args([shots, &part])
-            .arg(mode.name())
+            .args([mode, what])
             .status();
         assert!(
             done.is_ok_and(|status| status.success()),
-            "{} did not finish",
-            mode.name()
+            "{mode} {what} did not finish"
         );
-        let of: Load = serde_json::from_str(&std::fs::read_to_string(&part).expect("its numbers"))
-            .expect("json");
+        let mut of: Load =
+            serde_json::from_str(&std::fs::read_to_string(&part).expect("its numbers"))
+                .expect("json");
         std::fs::remove_file(&part).expect("its file");
-        load = Load {
-            rows: [load.rows, of.rows].concat(),
-            runs: [load.runs, of.runs].concat(),
-            ..of
-        };
+        load.rows.append(&mut of.rows);
+        load.runs.append(&mut of.runs);
+        load.compare.append(&mut of.compare);
+        load.warm.append(&mut of.warm);
+    };
+    for mode in Mode::HERE {
+        for what in ["reads", "typing", "scrolling"] {
+            child(mode.name(), what);
+        }
     }
+    child("-", "compare");
+    load.note = crate::reader::note();
     std::fs::write(out, serde_json::to_string_pretty(&load).expect("json")).expect("the load file");
 }
 
-pub fn one(shots: &Path, out: &Path, only: &str) {
+pub fn one(shots: &Path, out: &Path, mode: &str, what: &str) {
     let open = |name: &str| Picture::open(&shots.join("load").join(format!("{name}.png")));
-    let pages: Vec<(&str, Picture)> = vec![
-        ("a full editor page, 1080p", open("editor-1080")),
-        ("a full editor page, 1440p", open("editor-1440")),
-        ("a full editor page, 4K at 200 %", open("editor-4k")),
-        ("a page full of small text, 1080p", open("dense-1080")),
-        ("a terminal, 1080p", open("terminal-1080")),
-    ];
-    let tall = open("scroll");
-    let mut load = Load {
-        system: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
-        cores: std::thread::available_parallelism().map_or(0, usize::from),
-        ..Load::default()
-    };
-    for mode in Mode::HERE.iter().filter(|mode| mode.name() == only) {
-        // Slow modes get fewer reads, so the whole run stays in minutes.
-        let slow = *mode == Mode::Accurate;
-        // First, so that memory "before" is before any read.
-        let editor = &pages[0].1;
-        load.runs.push(stretch(
-            *mode,
-            "typing, 4 small reads a second",
-            4.0,
-            |i, _| editor.rows(100 + (i as u32 % 12) * 70, FEW_ROWS),
-        ));
-        // A steady scroll: 1500 px a second, back to the top at the end.
-        load.runs.push(stretch(
-            *mode,
-            "scrolling without a stop, at most 10 reads a second",
-            10.0,
-            |_, at| {
-                tall.rows(
-                    (at.as_secs_f64() * 1500.0) as u32 % (tall.height - 1080),
-                    1080,
-                )
-            },
-        ));
-        let mut engine = Engine::new(*mode);
-        let started = Instant::now();
-        engine.warm();
-        eprintln!(
-            "{}: warmed in {:.0} ms",
-            mode.name(),
-            started.elapsed().as_secs_f64() * 1e3
-        );
-        for (what, page) in &pages {
-            load.rows.push(timed(
-                &mut engine,
-                *mode,
-                what,
-                std::slice::from_ref(page),
-                if slow { 20 } else { 60 },
-            ));
+    let mut load = Load::default();
+    let mode = Mode::HERE.iter().copied().find(|m| m.name() == mode);
+    match (what, mode) {
+        ("reads", Some(mode)) => reads(&mut load, mode, open),
+        ("typing", Some(mode)) => {
+            let editor = open("editor-1080");
+            load.runs.push(stretch(mode, TYPING, 4.0, true, |i, _| {
+                editor.rows(20 + (i as u32 % DIFFERENT) * 78, FEW_ROWS)
+            }));
         }
-        for (size, page) in [("1080p", &pages[0].1), ("4K", &pages[2].1)] {
-            let rows = FEW_ROWS * if size == "4K" { 2 } else { 1 };
-            let strips: Vec<_> = (0..12).map(|i| page.rows(100 + i * 70, rows)).collect();
-            load.rows.push(timed(
-                &mut engine,
-                *mode,
-                &format!("a few changed rows, {size}"),
-                &strips,
-                if slow { 60 } else { 200 },
-            ));
+        ("scrolling", Some(mode)) => {
+            // 1500 px a second, back to the top at the end.
+            let tall = open("scroll");
+            load.runs
+                .push(stretch(mode, SCROLLING, 10.0, false, |_, at| {
+                    tall.rows(
+                        (at.as_secs_f64() * 1500.0) as u32 % (tall.height - 1080),
+                        1080,
+                    )
+                }));
         }
+        ("compare", _) => {
+            for (what, name) in [
+                ("1080p", "editor-1080"),
+                ("1440p", "editor-1440"),
+                ("4K", "editor-4k"),
+            ] {
+                let page = open(name);
+                let mut other = page.clone();
+                other.bgra[page.bgra.len() / 2] ^= 1;
+                let mut took: Vec<f64> = (0..60)
+                    .map(|_| {
+                        let started = Instant::now();
+                        assert_eq!(std::hint::black_box(compare(&page, &other)), 1);
+                        started.elapsed().as_secs_f64() * 1e3
+                    })
+                    .collect();
+                took.sort_by(f64::total_cmp);
+                load.compare.push((what.to_string(), took[30]));
+            }
+        }
+        _ => panic!("no such load here"),
     }
-    for (what, page) in &pages[..3] {
-        let mut other = page.clone();
-        other.bgra[page.bgra.len() / 2] ^= 1;
-        let mut took: Vec<f64> = (0..60)
-            .map(|_| {
-                let started = Instant::now();
-                assert_eq!(std::hint::black_box(compare(page, &other)), 1);
-                started.elapsed().as_secs_f64() * 1e3
-            })
+    std::fs::write(out, serde_json::to_string(&load).expect("json")).expect("the load file");
+}
+
+fn reads(load: &mut Load, mode: Mode, open: impl Fn(&str) -> Picture) {
+    let mut engine = Engine::new(mode);
+    let started = Instant::now();
+    engine.warm();
+    load.warm
+        .push((mode.name().into(), started.elapsed().as_secs_f64() * 1e3));
+    // The slow level gets fewer reads, so the whole run stays in minutes.
+    let slow = mode == Mode::Accurate;
+    for (what, name) in [
+        (PAGE_1080, "editor-1080"),
+        (PAGE_1440, "editor-1440"),
+        ("a full editor page, 4K at 200 %", "editor-4k"),
+        ("a page full of small text, 1080p", "dense-1080"),
+        ("a terminal, 1080p", "terminal-1080"),
+    ] {
+        let page = open(name);
+        let pages: Vec<Picture> = (0..DIFFERENT).map(|i| page.rolled(i * 63)).collect();
+        load.rows.push(timed(
+            &mut engine,
+            mode,
+            what,
+            &pages,
+            if slow { 24 } else { 60 },
+            false,
+        ));
+    }
+    for (what, name, scale) in [
+        (FEW_1080, "editor-1080", 1),
+        ("a few changed rows, 4K", "editor-4k", 2),
+    ] {
+        let page = open(name);
+        let strips: Vec<Picture> = (0..DIFFERENT)
+            .map(|i| page.rows((20 + i * 78) * scale, FEW_ROWS * scale))
             .collect();
-        took.sort_by(f64::total_cmp);
-        load.compare.push((what.to_string(), took[30]));
+        load.rows.push(timed(
+            &mut engine,
+            mode,
+            what,
+            &strips,
+            if slow { 60 } else { 200 },
+            true,
+        ));
     }
-    std::fs::write(out, serde_json::to_string_pretty(&load).expect("json")).expect("the load file");
 }
