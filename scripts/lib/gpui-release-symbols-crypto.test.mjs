@@ -10,17 +10,19 @@ import { fileURLToPath } from 'node:url'
 import { SYMBOLS_MANIFEST_FILENAME, buildSymbolsManifest } from './gpui-release-symbols.mjs'
 import {
   SYMBOLS_PRIVATE_KEY_ENV,
+  SYMBOLS_PUBLIC_KEY_REPO_PATH,
   decryptSymbolsArchive,
-  encryptSymbolsArchive
+  encryptSymbolsArchive,
+  loadSymbolsPublicKey
 } from './gpui-release-symbols-crypto.mjs'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const COMMIT = 'a'.repeat(40)
 
-function writeThrowawayKeyPair(dir, prefix = 'key') {
+function writeThrowawayKeyPair(dir, prefix = 'key', modulusLength = 3072) {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', {
-    modulusLength: 2048,
+    modulusLength,
     publicKeyEncoding: { type: 'spki', format: 'pem' },
     privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
   })
@@ -30,6 +32,15 @@ function writeThrowawayKeyPair(dir, prefix = 'key') {
   writeFileSync(privateKeyPath, privateKey, { encoding: 'utf8', mode: 0o600 })
   return { publicKeyPath, privateKeyPath }
 }
+
+test('repo public key path never contains private key material and validates when present', () => {
+  const repoKeyPath = join(repoRoot, SYMBOLS_PUBLIC_KEY_REPO_PATH)
+  if (existsSync(repoKeyPath)) {
+    const pem = readFileSync(repoKeyPath, 'utf8')
+    assert.doesNotMatch(pem, /PRIVATE\s+KEY/i, 'private key must never be committed to the repo')
+    loadSymbolsPublicKey(repoKeyPath)
+  }
+})
 
 test('encrypt/decrypt round trip succeeds and refuses wrong key, tampered bytes, or manifest mismatch', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'videorc-sym-crypto-'))
@@ -63,7 +74,28 @@ test('encrypt/decrypt round trip succeeds and refuses wrong key, tampered bytes,
           outputPath: encPath,
           publicKeyPath: badPem
         }),
-      /invalid Windows symbols public key/
+      /expected an RSA PUBLIC KEY PEM/
+    )
+    // A private key file passed to the public key loader MUST be refused.
+    await assert.rejects(
+      () =>
+        encryptSymbolsArchive({
+          inputPath: plainPath,
+          outputPath: encPath,
+          publicKeyPath: keyA.privateKeyPath
+        }),
+      /refusing private key material/
+    )
+    // Keys smaller than 3072-bit RSA must be refused.
+    const weakKey = writeThrowawayKeyPair(dir, 'weak', 2048)
+    await assert.rejects(
+      () =>
+        encryptSymbolsArchive({
+          inputPath: plainPath,
+          outputPath: encPath,
+          publicKeyPath: weakKey.publicKeyPath
+        }),
+      /at least 3072-bit RSA/
     )
     assert.equal(existsSync(encPath), false)
 
@@ -108,7 +140,7 @@ test('encrypt/decrypt round trip succeeds and refuses wrong key, tampered bytes,
     const origEnc = readFileSync(encPath)
     for (const [label, offset] of [
       ['header-iv', 12],
-      ['ciphertext', 400],
+      ['ciphertext', 500],
       ['auth-tag', origEnc.length - 1]
     ]) {
       const tampered = Buffer.from(origEnc)
@@ -244,6 +276,37 @@ test('CLI encrypt-gpui-symbols --delete-input -> decrypt-and-upload-gpui-symbols
     assert.match(decUploadRun.stdout, /FAKE TARGET: archived/)
     const archivedZip = join(targetDir, `symbols/windows/0.39.12-beta.1/${COMMIT}/${zipName}`)
     assert.deepEqual(readFileSync(archivedZip), zipBytes)
+
+    // A manifest with path traversal in `archive` must be refused before decryption.
+    const traversalManifestPath = join(dir, 'traversal-manifest.json')
+    writeFileSync(
+      traversalManifestPath,
+      JSON.stringify({ ...manifest, archive: '../escape-win-x64-symbols.zip' })
+    )
+    const traversalRun = spawnSync(
+      process.execPath,
+      [
+        join(repoRoot, 'scripts/decrypt-and-upload-gpui-symbols.mjs'),
+        '--platform',
+        'windows',
+        '--encrypted',
+        encPath,
+        '--manifest',
+        traversalManifestPath,
+        '--release-id',
+        '0.39.12-beta.1',
+        '--source-commit',
+        COMMIT,
+        '--dry-run'
+      ],
+      {
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, [SYMBOLS_PRIVATE_KEY_ENV]: key.privateKeyPath }
+      }
+    )
+    assert.equal(traversalRun.status, 1)
+    assert.match(traversalRun.stderr, /unexpected windows symbols archive filename/)
+    assert.equal(existsSync(join(dir, 'escape-win-x64-symbols.zip')), false)
 
     // Missing VIDEORC_SYMBOLS_PRIVATE_KEY_FILE refuses cleanly.
     const noKeyRun = spawnSync(

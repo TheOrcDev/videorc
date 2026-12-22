@@ -20,6 +20,7 @@ import { join, resolve } from 'node:path'
 import { createFakeS3Target } from './lib/fake-s3-target.mjs'
 import { describeGpuiUploadOrigins } from './lib/gpui-release-upload.mjs'
 import {
+  assertSymbolsArchiveFilename,
   formatPrivateSymbolsPlan,
   planPrivateSymbolsUpload,
   publishPrivateSymbols,
@@ -99,10 +100,11 @@ async function main() {
   if (!manifest.archive || !manifest.archiveSha256 || !manifest.archiveSizeBytes) {
     throw new Error(`symbols manifest ${manifestPath} is missing archive digest metadata`)
   }
+  const archiveFilename = assertSymbolsArchiveFilename(options.platform, manifest.archive)
 
   const scratchDir = mkdtempSync(join(tmpdir(), 'videorc-symbols-decrypt-'))
   try {
-    const decryptedPath = join(scratchDir, manifest.archive)
+    const decryptedPath = join(scratchDir, archiveFilename)
     const decrypted = await decryptSymbolsArchive({
       inputPath: resolve(options.encrypted),
       outputPath: decryptedPath,

@@ -49,8 +49,8 @@ const HEADER_FIXED_BYTES = 8 + 2 + 12 // magic + wrappedKeyLen + iv
 const AES_KEY_BYTES = 32
 const GCM_IV_BYTES = 12
 const GCM_TAG_BYTES = 16
-const MIN_RSA_MODULUS_BITS = 2048
-const MIN_WRAPPED_KEY_BYTES = 256
+const MIN_RSA_MODULUS_BITS = 3072
+const MIN_WRAPPED_KEY_BYTES = 384
 const MAX_WRAPPED_KEY_BYTES = 1024
 
 export function loadSymbolsPublicKey(publicKeyPath) {
@@ -60,6 +60,14 @@ export function loadSymbolsPublicKey(publicKeyPath) {
     )
   }
   const pem = readFileSync(publicKeyPath, 'utf8')
+  if (/PRIVATE\s+KEY/i.test(pem)) {
+    throw new Error(
+      `refusing private key material at public key path ${publicKeyPath} (a private key must never be stored in the repo)`
+    )
+  }
+  if (!/-----BEGIN (?:RSA )?PUBLIC KEY-----/.test(pem)) {
+    throw new Error(`expected an RSA PUBLIC KEY PEM at ${publicKeyPath}`)
+  }
   let key
   try {
     key = createPublicKey(pem)
