@@ -2,9 +2,7 @@ use gpui::{
     AnyElement, Context, Div, Role, SharedString, Window, div, linear_color_stop, linear_gradient,
     prelude::*, px,
 };
-use serde_json::{Map, Value, json};
-use tokio::sync::broadcast::error::RecvError;
-use videorc_app_core::BackendEvent;
+use serde_json::{Map, json};
 use videorc_app_core::desktop::accelerator::{accelerator_display_keys, accelerator_label};
 use videorc_app_core::desktop::permissions::SystemPermissionPane;
 use videorc_app_core::scenes::thumb::{
@@ -12,9 +10,10 @@ use videorc_app_core::scenes::thumb::{
 };
 use videorc_app_core::studio::live_sources::copy as live_copy;
 use videorc_app_core::studio::scene_on_stream::{
-    FramingView, SCREEN_PRIVACY_CHANGED_EVENT, SCREEN_PRIVACY_GET_METHOD, ScreenPrivacyView, copy,
-    screen_privacy_outcome, screen_privacy_request, vertical_framing_line, vertical_stream_pick,
+    FramingView, HeardScreenPrivacy, ScreenPrivacyView, copy, screen_privacy_outcome,
+    vertical_framing_line, vertical_stream_pick,
 };
+use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
 use videorc_app_core::studio::sources_page::GrantAction;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::{static_text, static_text_with_id};
@@ -27,10 +26,10 @@ use videorc_kit::{
     Alert, AlertVariant, Badge, BadgeVariant, Button, ButtonVariant, Kbd, Segment,
     SegmentedControl, kbd_group,
 };
-use videorc_protocol::ScreenPrivacy;
 
 use super::{ScenesSection, corner_px};
 use crate::app::hotkeys::node_platform;
+use crate::screens::screen_privacy::{self, ShowsScreenPrivacy};
 
 /// The Layout select's width (`w-48`).
 const LAYOUT_SELECT_PX: f32 = 192.;
@@ -370,84 +369,17 @@ fn framing_row(
         .into_any_element()
 }
 
-impl ScenesSection {
-    /// Hide screen's state: read now and on every connection, heard on
-    /// every change (`useScreenPrivacy`).
-    pub(super) fn watch_privacy(&mut self, cx: &mut Context<Self>) {
-        let mut events = self.studio.backend().subscribe();
-        cx.spawn(async move |this, cx| {
-            loop {
-                let event = match events.recv().await {
-                    Ok(event) => Some(event),
-                    // Fell behind: read the state again.
-                    Err(RecvError::Lagged(_)) => None,
-                    Err(RecvError::Closed) => break,
-                };
-                // Only what the match below reads hops to the UI thread.
-                if let Some(event) = &event
-                    && !crate::app::backend_events::wants(event, &[SCREEN_PRIVACY_CHANGED_EVENT])
-                {
-                    continue;
-                }
-                let alive = this.update(cx, |section, cx| match event {
-                    None
-                    | Some(BackendEvent::Ready(_))
-                    | Some(BackendEvent::EventsLagged(_))
-                    | Some(BackendEvent::ClientLagged { .. }) => section.read_privacy(cx),
-                    Some(BackendEvent::Untyped { event, payload })
-                        if event == SCREEN_PRIVACY_CHANGED_EVENT =>
-                    {
-                        if let Ok(privacy) = serde_json::from_value::<ScreenPrivacy>(payload) {
-                            section.privacy_changed(privacy, cx);
-                        }
-                        section.read_privacy(cx);
-                    }
-                    Some(_) => {}
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-        self.read_privacy(cx);
+impl ShowsScreenPrivacy for ScenesSection {
+    fn heard_privacy(&mut self) -> &mut HeardScreenPrivacy {
+        &mut self.privacy
     }
 
-    /// `screen.privacy.get`; a change heard meanwhile wins over the answer.
-    fn read_privacy(&mut self, cx: &mut Context<Self>) {
-        self.privacy_revision += 1;
-        let expected = self.privacy_revision;
-        let studio = self.studio.clone();
-        let job = self.runtime.spawn(async move {
-            studio
-                .backend()
-                .request(SCREEN_PRIVACY_GET_METHOD, Value::Null)
-                .await
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(value)) = job.await else {
-                return;
-            };
-            let Ok(privacy) = serde_json::from_value::<ScreenPrivacy>(value) else {
-                return;
-            };
-            this.update(cx, |section, cx| {
-                if section.privacy_revision == expected {
-                    section.privacy = privacy;
-                    section.refresh(cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn privacy_changed(&mut self, privacy: ScreenPrivacy, cx: &mut Context<Self>) {
-        self.privacy_revision += 1;
-        self.privacy = privacy;
+    fn privacy_moved(&mut self, cx: &mut Context<Self>) {
         self.refresh(cx);
     }
+}
 
+impl ScenesSection {
     /// Hide screen / Show screen (P320, P330): a refused hide warns, a
     /// failure says what failed, success is silent (the chip says it).
     fn toggle_privacy(&mut self, cx: &mut Context<Self>) {
@@ -458,11 +390,12 @@ impl ScenesSection {
             return;
         }
         let hidden = view.privacy.hidden;
-        let (method, params) = screen_privacy_request(hidden);
+        let press = ScreenPrivacyPress::hidden(!hidden);
         let studio = self.studio.clone();
+        let turn = studio.screen_privacy_turn();
         let job = self
             .runtime
-            .spawn(async move { studio.backend().request(method, params).await });
+            .spawn(async move { studio.press_screen_privacy(turn, press).await });
         cx.spawn(async move |this, cx| {
             let Ok(answer) = job.await else {
                 return;
@@ -473,7 +406,7 @@ impl ScenesSection {
                     section.studio.post_press_answers(vec![notice]);
                 }
                 if let Some(privacy) = outcome.privacy {
-                    section.privacy_changed(privacy, cx);
+                    screen_privacy::answered(section, privacy, cx);
                 }
             })
             .ok();

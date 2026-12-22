@@ -67,9 +67,9 @@ use crate::preview_camera::{
     preview_camera_restart_snapshot_is_frameless_zombie, try_preview_camera_frame_source,
 };
 use crate::preview_screen::{
-    PreviewScreenFrameInfo, PreviewScreenFrameSource, PreviewScreenPixelFormat,
-    preview_screen_frame_source, preview_screen_recovery_evidence, preview_screen_restart_snapshot,
-    try_preview_screen_frame_source,
+    ConfirmedScreenFrame, PreviewScreenFrameInfo, PreviewScreenFrameSource,
+    PreviewScreenPixelFormat, preview_screen_frame_source, preview_screen_recovery_evidence,
+    preview_screen_restart_snapshot, try_preview_screen_frame_source,
 };
 use crate::protocol::{
     BackgroundFit, CameraShape, CameraTransform, CompositorBackend, CompositorFramePipelineStatus,
@@ -1527,6 +1527,10 @@ struct CompositorLiveSources {
     /// it, so a commit that lands on one leg before the other never puts
     /// the next window under the other leg's layout.
     leg_screen_holds: LegScreenHolds,
+    /// Hide screen as this tick read it ([`Self::observe_privacy`]).
+    screen_hidden: bool,
+    /// The hide span whose edge the frames held above are covered for.
+    privacy_covered_span: Option<u64>,
     camera_fetch: LiveSourceFetchState,
     screen_fetch: LiveSourceFetchState,
     adopted_scene_revisions: Option<(Option<u64>, Option<u64>)>,
@@ -2110,6 +2114,53 @@ impl CompositorLiveSources {
         self.last_camera_frame.clone()
     }
 
+    /// Read Hide screen once for the tick, before anything is drawn. The
+    /// frames held here outlive their store's cover (the picture of a window
+    /// just left, or of a capture a start is replacing), so the first hidden
+    /// tick of each hide replaces every one with the still, and
+    /// [`Self::latest_screen_frame`] takes nothing but stills from then on.
+    /// The program is covered on that tick, whatever `screen.hide` has got to
+    /// and whatever lock a start holds.
+    fn observe_privacy(&mut self, view: crate::screen_privacy::ScreenPrivacyView) {
+        self.screen_hidden = view.hidden;
+        if !view.hidden || self.privacy_covered_span == Some(view.span) {
+            return;
+        }
+        self.privacy_covered_span = Some(view.span);
+        // Nearly always one picture held three times: one still for all.
+        let mut still: Option<FrameHandle<PreviewScreenPixelFormat>> = None;
+        for held in [
+            &mut self.last_screen_frame,
+            &mut self.leg_screen_holds.primary.frame,
+            &mut self.leg_screen_holds.simulcast.frame,
+        ] {
+            let Some(frame) = held.as_mut() else {
+                continue;
+            };
+            let cover = match still.as_ref() {
+                Some(still) if (still.width, still.height) == (frame.width, frame.height) => {
+                    still.clone()
+                }
+                _ => crate::preview_screen::hidden_still_frame(frame),
+            };
+            *frame = cover.clone();
+            still = Some(cover);
+        }
+    }
+
+    /// The adopted capture's newest frame, or while the screen is hidden its
+    /// still and nothing else, with the capture's last word on it.
+    fn try_fetch_screen_frame(
+        &self,
+        source: &PreviewScreenFrameSource,
+    ) -> Result<Option<ConfirmedScreenFrame>, ()> {
+        if self.screen_hidden {
+            source.try_latest_confirmed_still()
+        } else {
+            source.try_latest_confirmed_frame()
+        }
+    }
+
     /// The screen frame to draw this tick (plan 210 S3): the newest frame
     /// of the adopted capture generation, else the frame held from before a
     /// switch until that generation delivers. The source gates the store by
@@ -2131,7 +2182,7 @@ impl CompositorLiveSources {
         }
         let generation = source.generation();
         if self.last_screen_frame.is_none() {
-            if let Ok(Some((frame, confirmed_at))) = source.try_latest_confirmed_frame() {
+            if let Ok(Some((frame, confirmed_at))) = self.try_fetch_screen_frame(&source) {
                 self.last_screen_frame = Some(frame);
                 self.last_screen_frame_generation = Some(generation);
                 self.last_screen_confirmed_at = confirmed_at;
@@ -2139,7 +2190,7 @@ impl CompositorLiveSources {
             return self.last_screen_frame.clone();
         }
 
-        match source.try_latest_confirmed_frame() {
+        match self.try_fetch_screen_frame(&source) {
             Ok(frame) => {
                 self.screen_fetch.record_fresh_lock();
                 if let Some((frame, confirmed_at)) = frame {
@@ -2150,10 +2201,14 @@ impl CompositorLiveSources {
             }
             Err(()) => {
                 self.screen_fetch.record_try_lock_miss();
-                if should_blocking_refresh_live_source(
-                    self.screen_fetch.consecutive_try_lock_misses,
-                    self.last_screen_frame.as_ref(),
-                ) {
+                // While hidden what is held is a still already: nothing to
+                // wait for.
+                if !self.screen_hidden
+                    && should_blocking_refresh_live_source(
+                        self.screen_fetch.consecutive_try_lock_misses,
+                        self.last_screen_frame.as_ref(),
+                    )
+                {
                     if let Some((frame, confirmed_at)) = source.latest_confirmed_frame_blocking() {
                         self.last_screen_frame = Some(frame);
                         self.last_screen_frame_generation = Some(generation);
@@ -3796,17 +3851,36 @@ pub async fn settle_focus_zoom(state: &AppState) {
     }
 }
 
+/// [`settle_focus_zoom`] for the `hides`th hide, which ends a zoom from
+/// before it even when the Show came before this got the compositor's lock (a
+/// start can hold it).
+pub async fn settle_focus_zoom_after_hide(state: &AppState, hides: u64) {
+    let settled = {
+        let compositor = state.compositor.lock().await;
+        let hidden = state.screen_privacy.view().hidden;
+        compositor
+            .focus_zoom
+            .settle_after_hide(hides, compositor.focus_zoom_world(hidden))
+    };
+    if let Some(status) = settled {
+        state.emit_event(crate::focus_zoom::CHANGED_EVENT, status);
+    }
+}
+
 /// `compositor.focusZoom.set`: store the request and tell every client.
 pub async fn set_focus_zoom(
     state: &AppState,
     params: crate::protocol::FocusZoomParams,
 ) -> crate::protocol::FocusZoomStatus {
-    let hidden = state.screen_privacy.view().hidden;
+    let privacy = state.screen_privacy.view();
+    let hidden = privacy.hidden;
     let status = {
         let compositor = state.compositor.lock().await;
+        // A hide since the last request ended that zoom, settled or not.
+        compositor.focus_zoom.end_asked_before(privacy.span);
         let available = compositor.focus_zoom_status(hidden).available;
         let next = next_focus_zoom_request(compositor.focus_zoom.request(), &params, available);
-        compositor.focus_zoom.set(next);
+        compositor.focus_zoom.set_after(privacy.span, next);
         let status = compositor.focus_zoom_status(hidden);
         compositor.focus_zoom.reported(&status);
         status
@@ -12372,6 +12446,7 @@ fn publish_compositor_frame(
     let source_fetch_started_at = Instant::now();
     let scene_snapshot_started_at = Instant::now();
     render_cache.refresh_nonblocking(state);
+    live_sources.observe_privacy(state.screen_privacy.view());
     live_sources.adopt_for_scene(state, render_cache);
     let camera_identity = live_sources
         .camera

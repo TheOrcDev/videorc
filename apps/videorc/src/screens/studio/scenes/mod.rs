@@ -55,7 +55,7 @@ use videorc_app_core::scenes::switch_progress::{
 use videorc_app_core::scenes::thumb::{ThumbCorner, ThumbPart, ThumbSize, card_frame, thumb_areas};
 use videorc_app_core::studio::families::{FollowSettings, save_follow_settings};
 use videorc_app_core::studio::scene_on_stream::{
-    SceneOnStreamView, ScreenRecordingAlert, screen_recording_alert,
+    HeardScreenPrivacy, SceneOnStreamView, ScreenRecordingAlert, screen_recording_alert,
 };
 use videorc_app_core::studio::scenes_section::{
     CardKey, DropEdge, SceneCardView, ScenesExtras, ScenesGalleryView, ScenesLine,
@@ -73,7 +73,6 @@ use videorc_kit::{
     Button, ButtonSize, ButtonVariant, Kbd, PanelSection, Segment, SegmentedControl, Skeleton,
     Spinner, Switch,
 };
-use videorc_protocol::ScreenPrivacy;
 
 use super::transport::{AppStudio, OpenPage};
 use crate::app::a11y_disabled::A11yDisabledExt as _;
@@ -296,9 +295,7 @@ pub struct ScenesSection {
     /// The alert's action runs.
     alert_pending: bool,
     /// The last Hide screen state the backend gave (`screen.privacy.*`).
-    privacy: ScreenPrivacy,
-    /// Bumped by every change, so an older read can't land over it.
-    privacy_revision: u64,
+    privacy: HeardScreenPrivacy,
     /// The cards' still pictures.
     stills: Stills,
     /// Each card's focus, by scene: it follows the card when it moves.
@@ -376,8 +373,7 @@ impl ScenesSection {
             on_stream: None,
             screen_alert: None,
             alert_pending: false,
-            privacy: ScreenPrivacy::default(),
-            privacy_revision: 0,
+            privacy: HeardScreenPrivacy::default(),
             stills: Stills::default(),
             focus: HashMap::new(),
             text_room: HashMap::new(),
@@ -387,7 +383,8 @@ impl ScenesSection {
             fold_mark: Rc::new(Cell::new(None)),
             dialogs,
         };
-        section.watch_privacy(cx);
+        let (studio, runtime) = (section.studio.clone(), section.runtime.clone());
+        crate::screens::screen_privacy::watch(&mut section, studio, runtime, cx);
         section.refresh(cx);
         section
     }
@@ -448,11 +445,11 @@ impl ScenesSection {
             snapshot
                 .smoke_screen_privacy
                 .as_ref()
-                .unwrap_or(&self.privacy),
+                .unwrap_or(self.privacy.now()),
             snapshot.smoke_room_screen_privacy.as_ref(),
         );
         #[cfg(not(debug_assertions))]
-        let on_stream = SceneOnStreamView::from_snapshot(snapshot, &self.privacy, None);
+        let on_stream = SceneOnStreamView::from_snapshot(snapshot, self.privacy.now(), None);
         // Only under the fields: no scene on stream, no OS read.
         let screen_alert = on_stream.as_ref().and_then(|_| {
             screen_recording_alert(

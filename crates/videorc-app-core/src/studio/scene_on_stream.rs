@@ -22,10 +22,10 @@
 //!
 //! The Hide screen state itself is the backend's (`screen.privacy.get`,
 //! `screen.privacy.changed`); the section keeps the last one it heard and
-//! asks [`screen_privacy_request`] and [`screen_privacy_outcome`] what a
-//! press sends and what its answer does.
+//! presses through [`super::screen_privacy_press`] and asks
+//! [`screen_privacy_outcome`] what the answer does.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use videorc_protocol::{Device, ScreenPrivacy};
 
 use super::capture_config::simulcast_armed;
@@ -215,16 +215,6 @@ pub fn screen_privacy_view(
     }
 }
 
-/// What a press sends: `screen.hide` with the streamer as its reason while
-/// the screen shows, `screen.show` while it is hidden.
-pub fn screen_privacy_request(hidden: bool) -> (&'static str, Value) {
-    if hidden {
-        (SCREEN_SHOW_METHOD, Value::Null)
-    } else {
-        (SCREEN_HIDE_METHOD, json!({ "reason": "you" }))
-    }
-}
-
 /// What an answer does.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PrivacyOutcome {
@@ -235,7 +225,7 @@ pub struct PrivacyOutcome {
     pub notice: Option<NoticeCommand>,
 }
 
-/// The answer to [`screen_privacy_request`]: `hiding` is what the press
+/// The answer to a Hide screen or Show screen press: `hiding` is what it
 /// asked for.
 pub fn screen_privacy_outcome(hiding: bool, answer: Result<Value, RpcError>) -> PrivacyOutcome {
     match answer {
@@ -262,6 +252,66 @@ pub fn screen_privacy_outcome(hiding: bool, answer: Result<Value, RpcError>) -> 
                 copy::SCREEN_PRIVACY_ID,
             ),
         },
+    }
+}
+
+/// Hide screen's state as a view keeps it, from the three things that tell
+/// it: the events, the answers to its own presses and its reads. They travel
+/// apart (an answer comes after the captures were covered, which takes as
+/// long as it takes), so an old one can arrive last. It never lands: a view
+/// must not say "Screen hidden" over a screen that is on air.
+#[derive(Debug, Clone, Default)]
+pub struct HeardScreenPrivacy {
+    now: ScreenPrivacy,
+    /// Bumped by everything newer than the reads under way.
+    revision: u64,
+}
+
+impl HeardScreenPrivacy {
+    pub fn now(&self) -> &ScreenPrivacy {
+        &self.now
+    }
+
+    /// A new connection, perhaps to a new engine, which counts its hides and
+    /// shows from zero. The state itself stays until the read that follows.
+    pub fn reconnected(&mut self) {
+        self.now.generation = 0;
+        self.revision += 1;
+    }
+
+    /// `screen.privacy.changed`. Returns whether it was taken.
+    pub fn told(&mut self, privacy: ScreenPrivacy) -> bool {
+        // The same generation again: only the reason changed.
+        self.take(privacy.generation >= self.now.generation, privacy)
+    }
+
+    /// The answer to a press. The event for it came first, so only an answer
+    /// that is ahead of everything heard says anything new.
+    pub fn answered(&mut self, privacy: ScreenPrivacy) -> bool {
+        self.take(privacy.generation > self.now.generation, privacy)
+    }
+
+    /// Before `screen.privacy.get`: what [`Self::read`] needs back.
+    pub fn start_read(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    /// The read's answer, dropped when anything newer came meanwhile.
+    pub fn read(&mut self, started: u64, privacy: ScreenPrivacy) -> bool {
+        let current = self.revision == started;
+        if current {
+            self.now = privacy;
+        }
+        current
+    }
+
+    fn take(&mut self, newer: bool, privacy: ScreenPrivacy) -> bool {
+        if newer {
+            self.revision += 1;
+            self.now = privacy;
+        }
+        newer
     }
 }
 

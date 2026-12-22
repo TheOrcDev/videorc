@@ -280,6 +280,7 @@ mod scheduled_youtube;
 mod screen_capture;
 mod screen_frames;
 mod screen_privacy;
+mod screen_privacy_rpc;
 mod secrets;
 #[cfg(test)]
 mod served_page_palette;
@@ -7235,8 +7236,6 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         | "comments.highlight.clear"
         | "chat.overlay.set"
         | "chat.overlay.clear"
-        | "screen.hide"
-        | "screen.show"
         | "screen.protectedWindows.set" => Some(WebSocketIsolatedCommandLaneKind::LiveControl),
         "session.stop" | COMMAND_LANE_SMOKE_RELEASE_METHOD => {
             Some(WebSocketIsolatedCommandLaneKind::Stop)
@@ -10221,6 +10220,73 @@ async fn handle_preview_frame_lease_control(
     })
 }
 
+/// Messages read from a socket and not yet looked at by its session loop. The
+/// loop can wait (a control command that takes a lock, a full command queue),
+/// and the reader must still reach a Hide screen sent behind what it waits on.
+const WEBSOCKET_READ_AHEAD_CAPACITY: usize = 256;
+
+/// The rest of a socket's messages, in order. Dropping it stops the reader.
+struct WebSocketIncomingMessages {
+    messages: mpsc::Receiver<Result<Message, axum::Error>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl WebSocketIncomingMessages {
+    async fn next(&mut self) -> Option<Result<Message, axum::Error>> {
+        self.messages.recv().await
+    }
+}
+
+impl Drop for WebSocketIncomingMessages {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+/// Read a socket, acting on Hide screen and Show screen the moment each is
+/// read, in that order, and handing every other message on in its order.
+fn read_websocket_hide_screen_first(
+    mut receiver: futures_util::stream::SplitStream<WebSocket>,
+    state: AppState,
+    role: BackendRole,
+    outgoing: mpsc::Sender<Message>,
+    reliable_metrics: TrackedWebSocketQueueMetrics,
+    slow_pressure: WebSocketSlowPressureSignal,
+) -> WebSocketIncomingMessages {
+    let (sender, messages) = mpsc::channel(WEBSOCKET_READ_AHEAD_CAPACITY);
+    let reader = tokio::spawn(async move {
+        while let Some(incoming) = receiver.next().await {
+            if let Ok(Message::Text(text)) = &incoming
+                && let Some(applied) = screen_privacy_rpc::take_first(&state, role, text.as_str())
+            {
+                // The gate has moved. The rest must not hold up the next
+                // message, which may be the next press.
+                let state = state.clone();
+                let outgoing = outgoing.clone();
+                let reliable_metrics = reliable_metrics.clone();
+                let slow_pressure = slow_pressure.clone();
+                tokio::spawn(async move {
+                    applied.settle_stores(&state).await;
+                    let (response, edge) = applied.into_answer();
+                    let _ = queue_websocket_response(
+                        &outgoing,
+                        &reliable_metrics,
+                        &slow_pressure,
+                        response,
+                    )
+                    .await;
+                    screen_privacy_rpc::Applied::settle_zoom(edge, &state).await;
+                });
+                continue;
+            }
+            if sender.send(incoming).await.is_err() {
+                break;
+            }
+        }
+    });
+    WebSocketIncomingMessages { messages, reader }
+}
+
 async fn websocket_session_with_handler_role_and_redaction(
     socket: WebSocket,
     state: AppState,
@@ -10235,7 +10301,7 @@ async fn websocket_session_with_handler_role_and_redaction(
         tokio::sync::broadcast::Receiver<crate::remote_lan::LanCut>,
     )>,
 ) {
-    let (sender, mut receiver) = socket.split();
+    let (sender, receiver) = socket.split();
     let events = state.events.subscribe();
     let connection_metrics = state.websocket_transport_metrics.register_connection();
     let reliable_metrics = connection_metrics.reliable_response_queue.clone();
@@ -10346,6 +10412,17 @@ async fn websocket_session_with_handler_role_and_redaction(
         return;
     }
 
+    // Read from here on, before this connection waits for anything: a start
+    // can hold `state.recording` below, and Hide screen waits for nobody.
+    let mut incoming_messages = read_websocket_hide_screen_first(
+        receiver,
+        state.clone(),
+        role,
+        outgoing_tx.clone(),
+        reliable_metrics.clone(),
+        slow_pressure.clone(),
+    );
+
     if role != BackendRole::Remote {
         let session_id = state
             .recording
@@ -10420,7 +10497,7 @@ async fn websocket_session_with_handler_role_and_redaction(
 
     loop {
         let incoming = tokio::select! {
-            incoming = receiver.next() => incoming,
+            incoming = incoming_messages.next() => incoming,
             _ = state.wait_for_process_shutdown_request() => {
                 // Axum's `on_upgrade` callback is detached from the graceful-shutdown
                 // connection tracker, so server shutdown will not close this session for us.
@@ -10810,6 +10887,7 @@ async fn websocket_session_with_handler_role_and_redaction(
     // connection stops new intake, but the detached dispatcher drains the
     // accepted queue so native/source mutations are never canceled halfway.
     // (Remote client count is decremented by RemoteClientCountGuard's Drop.)
+    drop(incoming_messages);
     drop(preview_frame_lease);
     drop(playback_frame_lease);
     drop(preview_handover);
@@ -19141,53 +19219,13 @@ async fn handle_text_message_with_role(
             }
         }
         // Plan 210 S7: Hide screen. Renderer and admin sockets only (the
-        // remote and agent roles never reach these methods); the LiveControl
-        // lane, so a hide never queues behind a scene commit.
-        "screen.hide" => match serde_json::from_value::<protocol::ScreenHideParams>(command.params)
-        {
-            Ok(params) => {
-                if recording::active_session_reads_display_directly(state)
-                    .await
-                    .is_some()
-                {
-                    // The legacy FFmpeg graph grabs the display itself and
-                    // never reads the gated store: refuse, never succeed
-                    // uncovered.
-                    ServerResponse::error(
-                        command.id,
-                        "screen-hide-unavailable",
-                        screen_privacy::SCREEN_HIDE_UNAVAILABLE_LEGACY,
-                    )
-                } else {
-                    let privacy = state
-                        .screen_privacy
-                        .hide(params.reason, chrono::Utc::now().to_rfc3339());
-                    // The gate is hidden before this runs, so a frame landing
-                    // in between frosts itself; this covers a static screen.
-                    state.emit_event("screen.privacy.changed", privacy.clone());
-                    preview_screen::hold_screen_now(state).await;
-                    // Plan 269: a zoom ends with the hide, ticking or not.
-                    compositor::settle_focus_zoom(state).await;
-                    ServerResponse::ok(command.id, privacy)
-                }
-            }
-            Err(error) => ServerResponse::error(command.id, "invalid-params", error.to_string()),
-        },
-        "screen.show" => {
-            if !rpc_params_are_empty(&command.params) {
-                ServerResponse::error(
-                    command.id,
-                    "invalid-params",
-                    "screen.show does not accept parameters",
-                )
-            } else {
-                let privacy = state.screen_privacy.show();
-                preview_screen::release_screen_now(state).await;
-                state.emit_event("screen.privacy.changed", privacy.clone());
-                // Plan 269: a zoom can run again (it stays off until asked).
-                compositor::settle_focus_zoom(state).await;
-                ServerResponse::ok(command.id, privacy)
-            }
+        // remote and agent roles never reach these methods). A socket acts on
+        // them as it reads them (`screen_privacy_rpc::take_first`), so none
+        // comes here from one; this arm answers any other caller the same.
+        "screen.hide" | "screen.show" | "screen.privacy.get" => {
+            screen_privacy_rpc::apply(state, command)
+                .finish(state)
+                .await
         }
         // The windows Videorc's own screen capture must leave out (Notes),
         // said by the app before it shows one: from the answer on, no
@@ -19202,25 +19240,6 @@ async fn handle_text_message_with_role(
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }
-            }
-        }
-        "screen.privacy.get" => {
-            if !rpc_params_are_empty(&command.params) {
-                ServerResponse::error(
-                    command.id,
-                    "invalid-params",
-                    "screen.privacy.get does not accept parameters",
-                )
-            } else {
-                let mut privacy = state.screen_privacy.snapshot();
-                if recording::active_session_reads_display_directly(state)
-                    .await
-                    .is_some()
-                {
-                    privacy.unavailable =
-                        Some(screen_privacy::SCREEN_HIDE_UNAVAILABLE_LEGACY.to_string());
-                }
-                ServerResponse::ok(command.id, privacy)
             }
         }
         // Plan 214 A4: Videorc Camera. The switch is saved (D4); the status
@@ -24731,7 +24750,7 @@ mod tests {
     #[tokio::test]
     async fn screen_hide_is_refused_while_a_legacy_ffmpeg_session_runs() {
         let state = test_state();
-        *state.recording.lock().await = Some(recording::test_active_recording_stub("legacy"));
+        let reads_display = state.screen_privacy.read_display_directly().unwrap();
         let hide = json!({ "id": "hide", "method": "screen.hide", "params": { "reason": "you" } })
             .to_string();
         let response = handle_text_message_with_role(&state, &hide, BackendRole::Renderer).await;
@@ -24755,9 +24774,257 @@ mod tests {
                 "unavailable": "Hide screen isn't available on this recording. Stop and record again."
             })
         );
-        *state.recording.lock().await = None;
+        drop(reads_display);
         let response = handle_text_message_with_role(&state, &hide, BackendRole::Renderer).await;
         assert!(response.ok, "{:?}", response.error);
+    }
+
+    fn screen_command(id: &str, method: &str) -> tokio_tungstenite::tungstenite::Message {
+        let params = if method == "screen.hide" {
+            json!({ "reason": "you" })
+        } else {
+            json!({})
+        };
+        tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "id": id, "method": method, "params": params })
+                .to_string()
+                .into(),
+        )
+    }
+
+    /// The next answer to `id` (events and other answers are skipped).
+    async fn answer_to(
+        socket: &mut (
+                 impl futures_util::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin
+             ),
+        id: &str,
+        within: Duration,
+    ) -> Option<serde_json::Value> {
+        timeout(within, async {
+            while let Some(Ok(message)) = socket.next().await {
+                let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                    continue;
+                };
+                let value: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                if value["id"] == id {
+                    return value;
+                }
+            }
+            panic!("the socket closed before {id} was answered");
+        })
+        .await
+        .ok()
+    }
+
+    /// The real handler, with the named methods never coming back: what a
+    /// start, a stop or a database write that takes its time looks like.
+    fn handler_stuck_on(stuck: &'static [&'static str]) -> WebSocketCommandHandler {
+        std::sync::Arc::new(move |state, text| {
+            Box::pin(async move {
+                let command: ClientCommand = serde_json::from_str(&text).unwrap();
+                if stuck.contains(&command.method.as_str()) {
+                    std::future::pending::<()>().await;
+                }
+                handle_text_message_with_role(&state, &text, BackendRole::Admin).await
+            })
+        })
+    }
+
+    /// Hide screen waits for nothing: whatever is starting, stopping or stuck
+    /// ahead of it, and whatever lock that holds, the gate closes at once,
+    /// the store on air is covered and the app is told. Show the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hide_screen_never_waits_behind_a_start_a_stop_or_a_slow_disk() {
+        const AT_ONCE: Duration = Duration::from_secs(2);
+        let video = protocol::VideoSettings {
+            preset: protocol::VideoPreset::Custom,
+            width: 64,
+            height: 36,
+            fps: 30,
+            bitrate_kbps: 2000,
+        };
+        for (case, ahead) in [
+            (
+                "Clips on",
+                json!({ "id": "a", "method": "session.start", "params": { "replay": {} } }),
+            ),
+            (
+                "Record starting",
+                json!({ "id": "a", "method": "session.start", "params": {} }),
+            ),
+            (
+                "stream starting",
+                json!({ "id": "a", "method": "session.start", "params": { "streaming": {} } }),
+            ),
+            (
+                "a session finishing",
+                json!({ "id": "a", "method": "session.stop", "params": {} }),
+            ),
+            (
+                "a takeover waiting for a slow disk",
+                json!({ "id": "a", "method": "screens.clear", "params": {} }),
+            ),
+        ] {
+            let state = test_state();
+            preview_screen::test_install_live_screen_generation(
+                &state,
+                "screen:fixture",
+                1,
+                11,
+                &video,
+            )
+            .await;
+            let source = preview_screen::preview_screen_frame_source(&state)
+                .await
+                .unwrap();
+            let live = source.latest_frame_blocking().unwrap().bytes.clone();
+            // Everything a start or a stop may hold, from before the app
+            // connects.
+            let recording = state.recording.lock().await;
+            let preview = state.preview_screen.lock().await;
+            let compositor = state.compositor.lock().await;
+            let lifecycle = state.compositor_lifecycle.lock().await;
+            let publication = state.session_start_publication_fence.lock().await;
+
+            let (mut socket, server, _) = connect_test_websocket_to(
+                state.clone(),
+                handler_stuck_on(&["session.start", "session.stop", "screens.clear"]),
+            )
+            .await;
+            for message in [
+                tokio_tungstenite::tungstenite::Message::Text(ahead.to_string().into()),
+                screen_command("hide", "screen.hide"),
+            ] {
+                socket.send(message).await.unwrap();
+            }
+            let answer = answer_to(&mut socket, "hide", AT_ONCE)
+                .await
+                .unwrap_or_else(|| panic!("{case}: Hide screen waited"));
+            assert_eq!(answer["ok"], true, "{case}: {answer}");
+            assert!(state.screen_privacy.view().hidden, "{case}");
+            assert_ne!(
+                source.latest_frame_blocking().unwrap().bytes,
+                live,
+                "{case}: the live picture is still in the store"
+            );
+            socket
+                .send(screen_command("show", "screen.show"))
+                .await
+                .unwrap();
+            let answer = answer_to(&mut socket, "show", AT_ONCE)
+                .await
+                .unwrap_or_else(|| panic!("{case}: Show screen waited"));
+            assert_eq!(answer["ok"], true, "{case}: {answer}");
+            assert!(!state.screen_privacy.view().hidden, "{case}");
+            drop((recording, preview, compositor, lifecycle, publication));
+            server.abort();
+        }
+    }
+
+    /// The presses act in the order they were sent, however fast: every edge
+    /// is told once, in order, and the last press is what holds. With a start
+    /// stuck ahead of them on both sockets, and a second app window (its own
+    /// socket) pressing too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hide_and_show_act_in_the_order_they_were_pressed() {
+        const AT_ONCE: Duration = Duration::from_secs(2);
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        let handler = handler_stuck_on(&["session.start"]);
+        let (mut first, server, _) =
+            connect_test_websocket_to(state.clone(), handler.clone()).await;
+        let (mut second, second_server, _) =
+            connect_test_websocket_to(state.clone(), handler).await;
+        for socket in [&mut first, &mut second] {
+            let start = json!({ "id": "start", "method": "session.start", "params": {} });
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    start.to_string().into(),
+                ))
+                .await
+                .unwrap();
+        }
+
+        // One socket, no waiting between the presses, ending on a hide.
+        for round in 0..4 {
+            for method in ["screen.hide", "screen.show"] {
+                let command = screen_command(&format!("{method}{round}"), method);
+                first.send(command).await.unwrap();
+            }
+        }
+        first
+            .send(screen_command("last", "screen.hide"))
+            .await
+            .unwrap();
+        answer_to(&mut first, "last", AT_ONCE)
+            .await
+            .expect("the last hide waited");
+        assert!(
+            state.screen_privacy.view().hidden,
+            "a show overtook the last hide"
+        );
+
+        // Two sockets, each press sent once the one before it acted.
+        for (socket, id, method) in [
+            (&mut second, "second-show", "screen.show"),
+            (&mut first, "first-hide", "screen.hide"),
+        ] {
+            socket.send(screen_command(id, method)).await.unwrap();
+            answer_to(socket, id, AT_ONCE)
+                .await
+                .unwrap_or_else(|| panic!("{id} waited"));
+            assert_eq!(
+                state.screen_privacy.view().hidden,
+                method == "screen.hide",
+                "{id}"
+            );
+        }
+
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.event == "screen.privacy.changed" {
+                told.push(event.payload["generation"].as_u64().unwrap());
+            }
+        }
+        assert_eq!(
+            told,
+            (1..=11).collect::<Vec<_>>(),
+            "every edge is told once, in order"
+        );
+        server.abort();
+        second_server.abort();
+    }
+
+    /// Hide and Show hold up nothing either: neither is a fence a start
+    /// behind them waits for, nor a turn in the live lane.
+    #[test]
+    fn hide_screen_takes_no_lane_and_no_fence() {
+        let state = test_state();
+        for method in ["screen.hide", "screen.show", "screen.privacy.get"] {
+            let text = json!({ "id": method, "method": method, "params": {} }).to_string();
+            assert_eq!(websocket_isolated_command_lane(&text), None, "{method}");
+            let accepted = accept_websocket_command(&state, text.clone());
+            assert!(accepted.operator_mutation.is_none(), "{method}");
+            assert!(accepted.live_control_order.is_none(), "{method}");
+            assert!(accepted.dispatch_fence.is_none(), "{method}");
+            for role in [BackendRole::Remote, BackendRole::Agent] {
+                assert!(
+                    screen_privacy_rpc::take_first(&state, role, &text).is_none(),
+                    "{method} acted for a role that may not send it"
+                );
+            }
+        }
+        // Only a command: a payload that names one does nothing.
+        let quoted =
+            json!({ "id": "x", "method": "chat.post", "params": { "text": "screen.hide" } })
+                .to_string();
+        assert!(screen_privacy_rpc::take_first(&state, BackendRole::Admin, &quoted).is_none());
+        assert!(!state.screen_privacy.view().hidden);
     }
 
     /// Plan 215 D1: a session on the legacy FFmpeg graph composes a fixed
@@ -24972,8 +25239,6 @@ mod tests {
             "comments.highlight.clear",
             "chat.overlay.set",
             "chat.overlay.clear",
-            "screen.hide",
-            "screen.show",
             "capture.recovery.retry",
             CAPTURE_RECOVERY_SMOKE_INJECT_METHOD,
             CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD,
@@ -31600,7 +31865,19 @@ mod tests {
         tokio::task::JoinHandle<()>,
         std::sync::Arc<tokio::sync::Semaphore>,
     ) {
-        let state = test_state();
+        connect_test_websocket_to(test_state(), command_handler).await
+    }
+
+    async fn connect_test_websocket_to(
+        state: AppState,
+        command_handler: WebSocketCommandHandler,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<tokio::sync::Semaphore>,
+    ) {
         let token = state.token.clone();
         let session_finished = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let server_session_finished = session_finished.clone();

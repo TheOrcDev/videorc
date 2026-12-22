@@ -16,10 +16,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 
 use super::scene_switch::ApplyOptions;
+use super::screen_privacy_press::ScreenPrivacyPress;
 use super::{Studio, StudioSnapshot};
 use crate::client::{BackendClient, BackendEvent};
 use crate::log::Logger;
@@ -168,27 +169,27 @@ impl Follower {
             FollowAction::Hide => {
                 self.logger
                     .info("Follow: hiding the screen for a password manager.");
+                let press = ScreenPrivacyPress::Hide(ScreenPrivacyReason::PasswordManager);
+                let turn = studio.screen_privacy_turn();
                 tokio::spawn(async move {
-                    let reason = ScreenPrivacyReason::PasswordManager;
-                    if let Err(error) = studio
-                        .backend()
-                        .request("screen.hide", json!({ "reason": reason }))
-                        .await
-                    {
+                    if let Err(error) = studio.press_screen_privacy(turn, press).await {
                         logger.warn(format!("Follow: the password-manager hide failed: {error}"));
                     }
                 });
             }
             FollowAction::Show => {
-                // A hide the streamer asked for is never undone here.
+                // A hide the streamer asked for is never undone here, nor by
+                // the press itself when one lands before it goes out.
                 if !(self.privacy.hidden
                     && self.privacy.reason == Some(ScreenPrivacyReason::PasswordManager))
                 {
                     return;
                 }
                 self.logger.info("Follow: showing the screen again.");
+                let press = ScreenPrivacyPress::ShowAfterPasswordManager;
+                let turn = studio.screen_privacy_turn();
                 tokio::spawn(async move {
-                    if let Err(error) = studio.backend().request("screen.show", Value::Null).await {
+                    if let Err(error) = studio.press_screen_privacy(turn, press).await {
                         logger.warn(format!("Follow: showing the screen again failed: {error}"));
                     }
                 });

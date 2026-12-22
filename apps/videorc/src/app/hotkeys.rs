@@ -143,11 +143,10 @@ impl ShortcutActions for StudioActions {
         }
         let studio = self.studio.clone();
         let action = action.to_string();
+        let privacy_turn = (action == "screen-hide-toggle").then(|| studio.screen_privacy_turn());
         self.runtime.spawn(async move {
-            use serde_json::Value;
-            use videorc_app_core::protocol::ScreenPrivacy;
             use videorc_app_core::studio::MicrophoneMode;
-            use videorc_app_core::studio::scene_on_stream::screen_privacy_request;
+            use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
             use videorc_app_core::{SessionPhase, StopOrigin};
             let snapshot = studio.snapshot();
             let replay_only = snapshot.session.status.replay_only;
@@ -191,18 +190,11 @@ impl ShortcutActions for StudioActions {
                 // Electron `toggleScreenHidden`: read `screen.privacy.get`,
                 // then `screen.hide` / `screen.show`.
                 "screen-hide-toggle" => {
-                    let hidden = match studio
-                        .backend()
-                        .request("screen.privacy.get", Value::Null)
-                        .await
-                    {
-                        Ok(value) => serde_json::from_value::<ScreenPrivacy>(value)
-                            .map(|privacy| privacy.hidden)
-                            .unwrap_or(false),
-                        Err(_) => false,
-                    };
-                    let (method, params) = screen_privacy_request(hidden);
-                    let _ = studio.backend().request(method, params).await;
+                    if let Some(turn) = privacy_turn {
+                        let _ = studio
+                            .press_screen_privacy(turn, ScreenPrivacyPress::Toggle)
+                            .await;
+                    }
                 }
                 "mic-toggle" => {
                     studio.set_microphone_muted(MicrophoneMode::Toggle).await;
