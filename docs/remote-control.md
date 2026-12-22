@@ -592,6 +592,10 @@ adapters are excluded so the QR never encodes an address a phone cannot reach.
 - No wake lock on an `http://` page — disable auto-lock on the phone while
   streaming. (A native app solves this.)
 - IPv4 only; no mDNS discovery; no sending chat from the phone.
+- If a phone is asleep, out of range, or far behind on very slow Wi-Fi when
+  Phone remote itself is turned off, it may miss the final clear frame and
+  cannot reconnect to learn that Notes went off, so it keeps the notes text
+  until its page is closed or reloaded.
 
 ## Gates
 
@@ -688,6 +692,9 @@ their existing authenticated WebSocket:
   Producer, or revoking a phone immediately wipes/notifies phones before
   persisting, flushes `{ allowed: false, cleared: true }` before closing the
   socket, and on reconnect `ready.notesAllowed: false` clears any phone that
-  was offline when Notes went off. The phone wipes its DOM and in-memory state
-  immediately (never storing note text in `localStorage`) and renders text
-  strictly via `textContent`, never HTML.
+  was offline when Notes went off. If a phone is asleep, out of range, or far
+  behind on very slow Wi-Fi when Phone remote itself is turned off, it may miss
+  the final clear frame and cannot reconnect to learn Notes went off, so it
+  keeps the text until its page is closed or reloaded. The phone wipes its DOM
+  and in-memory state immediately (never storing note text in `localStorage`)
+  and renders text strictly via `textContent`, never HTML.
