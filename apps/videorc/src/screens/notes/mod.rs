@@ -6,4 +6,5 @@
 //! - `window`: WindowFrame, kit Textarea, status bar, Keep on top.
 
 pub mod frame;
+pub mod play;
 pub mod window;

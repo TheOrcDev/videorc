@@ -15,14 +15,19 @@ pub enum FontScale {
     #[default]
     Md,
     Lg,
+    /// Bigger still, for reading aloud from across the desk (plan 281).
+    Xl,
 }
 
 impl FontScale {
+    pub const ALL: [Self; 4] = [Self::Sm, Self::Md, Self::Lg, Self::Xl];
+
     pub fn id(self) -> &'static str {
         match self {
             Self::Sm => "sm",
             Self::Md => "md",
             Self::Lg => "lg",
+            Self::Xl => "xl",
         }
     }
 
@@ -31,6 +36,17 @@ impl FontScale {
             Self::Sm => copy::FONT_SM,
             Self::Md => copy::FONT_MD,
             Self::Lg => copy::FONT_LG,
+            Self::Xl => copy::FONT_XL,
+        }
+    }
+
+    /// One letter, for the row under the playing text.
+    pub fn letter(self) -> &'static str {
+        match self {
+            Self::Sm => "S",
+            Self::Md => "M",
+            Self::Lg => "L",
+            Self::Xl => "XL",
         }
     }
 
@@ -39,6 +55,7 @@ impl FontScale {
             Self::Sm => copy::FONT_SM_ARIA,
             Self::Md => copy::FONT_MD_ARIA,
             Self::Lg => copy::FONT_LG_ARIA,
+            Self::Xl => copy::FONT_XL_ARIA,
         }
     }
 
@@ -47,6 +64,7 @@ impl FontScale {
             Self::Sm => 18.,
             Self::Md => 24.,
             Self::Lg => 32.,
+            Self::Xl => 48.,
         }
     }
 
@@ -55,6 +73,7 @@ impl FontScale {
             "sm" => Some(Self::Sm),
             "md" => Some(Self::Md),
             "lg" => Some(Self::Lg),
+            "xl" => Some(Self::Xl),
             _ => None,
         }
     }

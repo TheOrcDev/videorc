@@ -225,6 +225,7 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "notes-window-open",
     #[cfg(debug_assertions)]
     "notes-window-parity-seed",
+    "notes-window-play",
     "notes-window-save-document",
     "notes-window-set-bounds",
     #[cfg(debug_assertions)]

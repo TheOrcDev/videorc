@@ -611,7 +611,7 @@ pub(crate) fn shell_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(
             "d",
             ToggleTheme,
-            Some("!Dialog && !PopoverContent && !Select && !Menu && !Input"),
+            Some("!Dialog && !PopoverContent && !Select && !Menu && !Input && !NotesPlayer"),
         ),
     ]
 }

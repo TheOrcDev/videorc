@@ -469,6 +469,12 @@ _Avoid_: Captions window, caption viewer
 The two other windows, by these names.
 _Avoid_: Teleprompter, Preview window (as a title)
 
+**Play** (in Notes):
+Notes moves its text up by itself while you read it out loud, past the
+**reading line**: the row between the two marks, where your eyes stay. Edit
+goes back to typing. Inside Notes, free for everyone (plan 281).
+_Avoid_: teleprompter mode, autoscroll, presenter view
+
 **Chrome ground**:
 The still of Liquid Chrome that plan 208 put under every Videorc window. The
 owner removed it on 2026-10-29: windows are now the plain solid (chrome

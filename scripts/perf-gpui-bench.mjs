@@ -32,6 +32,9 @@
 //   (ffmpeg on 127.0.0.1, nothing leaves the machine).
 // - ui: click → new page rendered for every sidebar page, the whole-window
 //   frame build per page, keystroke → rendered, scene switch → presented.
+// - prompter (only with --phases prompter): Notes playing a test script while
+//   the test pattern records (plan 281): CPU with Notes open and paused, then
+//   playing smoothly at 150 words a minute, the text at 32 px.
 // - library: a fresh launch with N recordings in the Library; click → rendered.
 //
 // Safety: a smoke launch (isolated profile under --out, fixture devices only,
@@ -101,6 +104,8 @@ const bundledTool = (tool) => {
 const ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? bundledTool('ffmpeg')
 const ffprobePath = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? bundledTool('ffprobe')
 const ALL_PHASES = ['launch', 'idle', 'record', 'live', 'ui', 'library']
+/** Run only when named in --phases. */
+const NAMED_PHASES = ['prompter']
 
 function parseArgs(argv) {
   const args = {
@@ -189,7 +194,8 @@ function parseArgs(argv) {
         '(a copy keeps that layout: <dir>/target/release/Videorc beside videorc-backend).'
     )
   for (const phase of args.phases) {
-    if (!ALL_PHASES.includes(phase)) throw new Error(`perf:gpui: unknown phase ${phase}`)
+    if (![...ALL_PHASES, ...NAMED_PHASES].includes(phase))
+      throw new Error(`perf:gpui: unknown phase ${phase}`)
   }
   args.out = resolve(
     args.out ??
@@ -718,7 +724,7 @@ async function quietRun({ args, runDir, results }) {
       r.previewRuntime = await session.command('inspect-native-preview-runtime').catch(() => null)
     }
     let source = null
-    if (['idle', 'record', 'live'].some((p) => args.phases.includes(p))) {
+    if (['idle', 'record', 'live', 'prompter'].some((p) => args.phases.includes(p))) {
       source = await enableSource(session, args)
       r.source = source.kind
       await sleep(args.settleS * 1000)
@@ -795,6 +801,10 @@ async function quietRun({ args, runDir, results }) {
           `record: start ${r.record.startMs} ms, CPU ${r.record.window.cpu.totalPct} % (${JSON.stringify(r.record.window.cpu.byRolePct)}), redraws ${r.record.window.redrawsPerSecond}/s, stop ack ${r.record.stopAckMs} ms, stop→file ${r.record.stopToFileMs} ms`
         )
         await sleep(3000)
+      })
+    if (args.phases.includes('prompter'))
+      await step('prompter', async () => {
+        r.prompter = await prompterPhase(session, args, events)
       })
     if (args.phases.includes('live')) {
       await step('live', async () => {
@@ -884,6 +894,43 @@ async function liveWindow({ session, args, events, source }) {
     stopListener()
   }
   return out
+}
+
+/** Notes paused, then playing, during one recording: the difference is what playing costs. */
+async function prompterPhase(session, args, events) {
+  const play = (action) => session.command('notes-window-play', { action })
+  const words =
+    'I read every word of this test script at an even pace, and the text moves by itself.'
+  await session.command('notes-window-open')
+  await sleep(1500)
+  await session.command('notes-window-save-document', {
+    text: Array.from({ length: 200 }, () => words).join('\n\n'),
+    fontScale: 'lg'
+  })
+  await session.command('studio-record', { timeoutMs: 20000 })
+  try {
+    if ((await play('play')).asksFirst) await play('anyway')
+    await sleep(4000)
+    await play('toggle')
+    const paused = await measureWindow(session, args.recS, { events })
+    const from = await play('toggle')
+    const playing = await measureWindow(session, args.recS, { events })
+    const to = await play('state')
+    const out = {
+      paused,
+      playing,
+      costPct: round(playing.cpu.totalPct - paused.cpu.totalPct, 2),
+      textRedrawsPerSecond: round((to.draws - from.draws) / args.recS, 1)
+    }
+    log(
+      `prompter: CPU ${paused.cpu.totalPct} % paused, ${playing.cpu.totalPct} % playing (${out.costPct} points), text redraws ${out.textRedrawsPerSecond}/s`
+    )
+    return out
+  } finally {
+    await session.command('studio-stop', { timeoutMs: 30000 }).catch(() => undefined)
+    await play('edit').catch(() => undefined)
+    await session.command('notes-window-close').catch(() => undefined)
+  }
 }
 
 /** The full layout `scene.layout.apply_preview` and `session.start` take; only the corner moves. */
@@ -1301,7 +1348,7 @@ async function main() {
       }
       writeFileSync(join(args.out, 'raw.json'), JSON.stringify({ meta, results }, null, 2))
     }
-    if (['launch', 'idle', 'record', 'live'].some((p) => args.phases.includes(p))) {
+    if (['launch', 'idle', 'record', 'live', 'prompter'].some((p) => args.phases.includes(p))) {
       await attempt('quiet', quietRun)
     }
     if (args.phases.includes('ui')) await attempt('ui', uiRun)
