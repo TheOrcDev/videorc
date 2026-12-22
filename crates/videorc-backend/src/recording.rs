@@ -4865,12 +4865,13 @@ pub(crate) async fn note_live_sources_in_voice_take(
             .voice_take
             .as_mut()
             .and_then(|take| take.observe(scene, elapsed_ms))
-            .map(|sources| (session_id, sources))
+            .map(|sources| (session_id, sources, elapsed_ms))
     };
-    if let Some((session_id, sources)) = joined
-        && let Err(error) = state
-            .database
-            .add_joined_session_sources(&session_id, &sources, layout)
+    if let Some((session_id, sources, elapsed_ms)) = joined
+        && let Err(error) =
+            state
+                .database
+                .add_joined_session_sources(&session_id, &sources, layout, elapsed_ms)
     {
         // The recording is what matters: a label that stays "Voice only"
         // never fails a scene change.
@@ -34277,6 +34278,10 @@ mod tests {
             .and_then(|active| active.voice_take)
             .unwrap();
         assert!(take.joined_at_ms.is_some() && take.camera, "{take:?}");
+        assert_eq!(
+            state.database.session_joined_at_ms("voice").unwrap(),
+            take.joined_at_ms.map(|joined| joined as i64)
+        );
         let page = state.database.list_session_items_page(None, 5).unwrap();
         assert!(!page.items[0].voice_only);
         assert_eq!(page.items[0].scene_label.as_deref(), Some("Camera only"));

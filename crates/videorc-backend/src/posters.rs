@@ -4,7 +4,7 @@
 //! (`<db parent>/posters/<session id>.jpg`) and are served over the existing
 //! token-authenticated HTTP server — the renderer never touches raw paths.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::process_job::status_owned_tokio;
 use crate::state::AppState;
@@ -13,6 +13,13 @@ const POSTER_WIDTH: u32 = 320;
 /// Seek to ~10% in (clamped) so the poster shows content, not a black lead-in.
 const POSTER_MIN_SEEK_SECONDS: f64 = 1.0;
 const POSTER_MAX_SEEK_SECONDS: f64 = 30.0;
+
+/// How long after a source joined a voice take its picture is taken: past the
+/// first frame reaching the file and a camera's own exposure settling.
+const POSTER_AFTER_JOIN_SECONDS: f64 = 2.0;
+/// A poster this dark, over this much of it, shows nothing.
+const POSTER_BLACK_LUMA: u8 = 24;
+const POSTER_BLACK_SHARE: f64 = 0.98;
 
 pub fn posters_directory() -> PathBuf {
     crate::storage::default_database_path()
@@ -36,12 +43,47 @@ pub fn poster_seek_seconds(duration_ms: Option<i64>) -> f64 {
     (duration_seconds * 0.1).clamp(POSTER_MIN_SEEK_SECONDS, POSTER_MAX_SEEK_SECONDS)
 }
 
+/// Where to look for the picture of a voice take that a camera or a screen
+/// joined: shortly after the join, then halfway and near the end of what
+/// follows it. Everything before the join is the still, often black, opening.
+fn joined_poster_seeks(joined_at_ms: i64, duration_ms: Option<i64>) -> Vec<f64> {
+    let joined = joined_at_ms.max(0) as f64 / 1000.0;
+    let Some(duration_ms) = duration_ms else {
+        return vec![joined + POSTER_AFTER_JOIN_SECONDS];
+    };
+    let rest = duration_ms as f64 / 1000.0 - joined;
+    if rest <= 0.0 {
+        return Vec::new();
+    }
+    let first = POSTER_AFTER_JOIN_SECONDS.min(rest * 0.5);
+    let mut seeks = vec![joined + first];
+    if rest * 0.5 > first {
+        seeks.push(joined + rest * 0.5);
+    }
+    seeks.push(joined + rest * 0.9);
+    seeks
+}
+
+/// Whether an extracted poster shows nothing. One that cannot be read is not
+/// better than today's either.
+fn poster_is_black(jpeg: &[u8]) -> bool {
+    let Ok(image) = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg) else {
+        return true;
+    };
+    let luma = image.to_luma8();
+    let dark = luma
+        .iter()
+        .filter(|value| **value <= POSTER_BLACK_LUMA)
+        .count();
+    dark as f64 >= luma.len() as f64 * POSTER_BLACK_SHARE
+}
+
 /// ffmpeg argv for the extraction (pure, tested).
-pub fn poster_extract_args(input: &str, output: &str, duration_ms: Option<i64>) -> Vec<String> {
+pub fn poster_extract_args(input: &str, output: &str, seek_seconds: f64) -> Vec<String> {
     vec![
         "-y".to_string(),
         "-ss".to_string(),
-        format!("{:.2}", poster_seek_seconds(duration_ms)),
+        format!("{seek_seconds:.2}"),
         "-i".to_string(),
         crate::ffmpeg::ffmpeg_file_path(std::path::Path::new(input)),
         "-frames:v".to_string(),
@@ -86,12 +128,65 @@ pub async fn ensure_session_poster(
     if output.exists() {
         return true;
     }
+    let joined_at_ms = state
+        .database
+        .session_joined_at_ms(session_id)
+        .unwrap_or_default();
+    extract_poster(
+        ffmpeg_path,
+        recording_path,
+        &output,
+        duration_ms,
+        joined_at_ms,
+    )
+    .await
+}
+
+/// Writes the poster. A voice take that a source joined takes the first frame
+/// after the join that shows something; without one, and for every other
+/// recording, it is the usual frame.
+async fn extract_poster(
+    ffmpeg_path: &str,
+    recording_path: &str,
+    output: &Path,
+    duration_ms: Option<i64>,
+    joined_at_ms: Option<i64>,
+) -> bool {
+    if let Some(joined_at_ms) = joined_at_ms {
+        // Judged beside the poster's own path: a file there is served at once.
+        let candidate = output.with_extension("candidate.jpg");
+        for seek in joined_poster_seeks(joined_at_ms, duration_ms) {
+            if extract_frame(ffmpeg_path, recording_path, &candidate, seek).await
+                && let Ok(jpeg) = tokio::fs::read(&candidate).await
+                && !poster_is_black(&jpeg)
+                && tokio::fs::rename(&candidate, output).await.is_ok()
+            {
+                return true;
+            }
+            let _ = tokio::fs::remove_file(&candidate).await;
+        }
+    }
+    extract_frame(
+        ffmpeg_path,
+        recording_path,
+        output,
+        poster_seek_seconds(duration_ms),
+    )
+    .await
+}
+
+async fn extract_frame(
+    ffmpeg_path: &str,
+    recording_path: &str,
+    output: &Path,
+    seek_seconds: f64,
+) -> bool {
     let mut command = tokio::process::Command::new(ffmpeg_path);
     command
         .args(poster_extract_args(
             recording_path,
             &output.to_string_lossy(),
-            duration_ms,
+            seek_seconds,
         ))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -99,7 +194,7 @@ pub async fn ensure_session_poster(
     let ok = matches!(status, Ok(status) if status.success()) && output.exists();
     if !ok {
         // Never leave a truncated poster behind to be served.
-        let _ = tokio::fs::remove_file(&output).await;
+        let _ = tokio::fs::remove_file(output).await;
     }
     ok
 }
@@ -150,13 +245,68 @@ mod tests {
 
     #[test]
     fn extract_args_shape_the_ffmpeg_call() {
-        let args = poster_extract_args("/tmp/in.mp4", "/tmp/out.jpg", Some(120_000));
+        let args = poster_extract_args("/tmp/in.mp4", "/tmp/out.jpg", 12.0);
         assert_eq!(args[0], "-y");
         assert_eq!(args[1], "-ss");
         assert_eq!(args[2], "12.00");
         assert!(args.contains(&"-frames:v".to_string()));
         assert!(args.contains(&"scale=320:-2".to_string()));
         assert_eq!(args.last().unwrap(), "/tmp/out.jpg");
+    }
+
+    #[test]
+    fn a_joined_take_is_pictured_after_the_join() {
+        // The Mac check's take: a camera at 18 s of 27 s.
+        assert_eq!(
+            joined_poster_seeks(18_000, Some(27_000)),
+            vec![20.0, 22.5, 26.1]
+        );
+        // A join near the end stays inside the file.
+        assert_eq!(joined_poster_seeks(9_000, Some(10_000)), vec![9.5, 9.9]);
+        assert_eq!(joined_poster_seeks(9_000, None), vec![11.0]);
+        // A join at or past the end leaves the usual frame.
+        assert!(joined_poster_seeks(10_000, Some(10_000)).is_empty());
+    }
+
+    /// Through the real FFmpeg: 6 s of black, then one colour a second.
+    #[tokio::test]
+    async fn a_joined_takes_poster_skips_the_black_opening() {
+        let temp = crate::test_temp_dir::TestTempDir::new("joined-take-poster");
+        let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
+        let input = temp.join("take.mkv").display().to_string();
+        let make = |filter: &str| {
+            std::process::Command::new(&ffmpeg)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i", filter])
+                .args(["-c:v", "mjpeg", "-q:v", "2", &input])
+                .output()
+        };
+        // Black, then red from 6 s; the whole take is 12 s.
+        let red_from = |at: u32| {
+            format!("color=black:s=320x180:r=10:d=12,drawbox=c=red:t=fill:enable='gte(t,{at})'")
+        };
+        match make(&red_from(6)) {
+            Ok(made) if made.status.success() => {}
+            _ => {
+                eprintln!("skipping: no FFmpeg at {ffmpeg} on this machine");
+                return;
+            }
+        }
+        let poster = temp.join("take.jpg");
+        let black = async |joined_at_ms: Option<i64>| {
+            assert!(extract_poster(&ffmpeg, &input, &poster, Some(12_000), joined_at_ms).await);
+            assert!(!poster.with_extension("candidate.jpg").exists());
+            poster_is_black(&std::fs::read(&poster).unwrap())
+        };
+        assert!(black(None).await, "the usual frame is in the opening");
+        assert!(!black(Some(6_000)).await, "2 s after the join");
+
+        // Still black 2 s after the join: a later frame.
+        assert!(make(&red_from(10)).unwrap().status.success());
+        assert!(!black(Some(6_000)).await, "a later frame");
+
+        // Black to the end: the usual frame, as before.
+        assert!(make(&red_from(99)).unwrap().status.success());
+        assert!(black(Some(6_000)).await, "nothing better exists");
     }
 
     #[test]
