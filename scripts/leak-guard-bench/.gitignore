@@ -1,0 +1,7 @@
+/node_modules
+/target
+/shots
+/reads*.jsonl
+/load-*.json
+/report.md
+/machine.txt

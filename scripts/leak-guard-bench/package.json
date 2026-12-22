@@ -1,0 +1,6 @@
+{
+  "name": "leak-guard-bench-screens",
+  "private": true,
+  "type": "module",
+  "dependencies": { "playwright-core": "1.65.0" }
+}

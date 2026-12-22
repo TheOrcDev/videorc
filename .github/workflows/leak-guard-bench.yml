@@ -1,0 +1,73 @@
+name: Leak guard bench
+
+# Plan 282 S0: a measurement, not a gate. It builds nothing of the app and
+# runs only when somebody asks: by hand once this file is on main, or before
+# that by putting the label `leak-guard-bench` on its pull request.
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: leak-guard-bench-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    name: ${{ matrix.system }}
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'leak-guard-bench' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [macos-15, windows-latest]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+        working-directory: scripts/leak-guard-bench
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Draw the screens
+        run: |
+          npm ci --no-audit --no-fund
+          node screens/render.mjs shots
+
+      - name: Build the tool and check its rules and judge
+        run: |
+          cargo test --release
+          cargo build --release
+
+      # Alone on the machine, before the long read. Twice, because a shared
+      # machine is not the same from one minute to the next.
+      - name: Measure time, processor and memory
+        run: |
+          cargo run --release --quiet -- load shots load-1.json
+          cargo run --release --quiet -- load shots load-2.json
+
+      - name: Read every screen
+        run: cargo run --release --quiet -- read shots reads.jsonl
+
+      # The held-out set is not in this report: its score is taken once the
+      # rules are frozen, from the reads below.
+      - name: Report
+        run: |
+          cargo run --release --quiet -- score shots reads.jsonl load-1.json tuning,our-code > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          { sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; } > machine.txt 2>/dev/null || systeminfo > machine.txt
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: leak-guard-${{ matrix.system }}
+          retention-days: 30
+          path: |
+            scripts/leak-guard-bench/shots
+            scripts/leak-guard-bench/reads.jsonl
+            scripts/leak-guard-bench/load-*.json
+            scripts/leak-guard-bench/report.md
+            scripts/leak-guard-bench/machine.txt
