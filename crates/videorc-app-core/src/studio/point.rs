@@ -250,6 +250,11 @@ impl PointPrefs {
         studio.set(SETTINGS_FIELD, Value::Object(field));
     }
 
+    /// Whether names ("the Save button") are listened for.
+    pub fn wants_names(self) -> bool {
+        self.enabled && self.listen == PointListen::PointingAndNames
+    }
+
     /// `point.set` with these prefs, the cloud AI consent the app holds and
     /// the system's Reduce Motion (a Zoom mark cuts instead of easing).
     pub fn params(self, consent: bool, reduce_motion: bool) -> Value {
@@ -409,6 +414,17 @@ impl Missed {
             Missed::OutOfTime { .. } => 6,
         }
     }
+}
+
+/// Whether `status` takes the private line away before its time (Neon
+/// review, #3311): a mark came, no mark could show any more, or the backend
+/// is gone. On a computer whose pointer can't be read names still mark.
+pub fn ends_missed(status: Option<&PointStatus>) -> bool {
+    status.is_none_or(|status| {
+        let names_can_mark =
+            status.available || status.unavailable_reason.as_deref() == Some(PLATFORM_REASON);
+        status.marking || !names_can_mark
+    })
 }
 
 /// A backend answer or event as the status, if it is one.
@@ -759,6 +775,46 @@ mod tests {
         );
         assert_eq!(parse_missed(&json!({ "words": "  " })), None);
         assert_eq!(parse_missed(&json!({})), None);
+    }
+
+    /// Neon review (#3311): after "say where", the mark that followed stood
+    /// beside a line that said there was none.
+    #[test]
+    fn the_private_line_ends_with_a_mark_or_once_none_could_show() {
+        let quiet = ready(json!({ "on": true, "message": "Listening." }));
+        assert!(!ends_missed(Some(&quiet)));
+        assert!(ends_missed(None), "the backend is gone");
+        let marked = PointStatus {
+            marking: true,
+            ..quiet.clone()
+        };
+        assert!(ends_missed(Some(&marked)));
+        let cannot = |reason: &str| PointStatus {
+            available: false,
+            unavailable_reason: Some(reason.to_string()),
+            ..quiet.clone()
+        };
+        assert!(ends_missed(Some(&cannot(
+            "Point is off while the screen is hidden."
+        ))));
+        // Wayland: only the key needs the pointer.
+        assert!(!ends_missed(Some(&cannot(PLATFORM_REASON))));
+
+        let names = PointPrefs {
+            enabled: true,
+            listen: PointListen::PointingAndNames,
+            ..PointPrefs::default()
+        };
+        assert!(names.wants_names());
+        let off = PointPrefs {
+            enabled: false,
+            ..names
+        };
+        let pointing_only = PointPrefs {
+            listen: PointListen::Pointing,
+            ..names
+        };
+        assert!(!off.wants_names() && !pointing_only.wants_names());
     }
 
     #[test]

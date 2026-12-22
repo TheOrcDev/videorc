@@ -62,9 +62,10 @@ pub fn available() -> bool {
 pub const MODEL: &str = "point-ocr";
 
 /// The private "Didn't find" event (`{ "words": … }`), which the app shows
-/// beside the Point control for a few seconds: never on stream, in a
-/// recording, or as a toast. With `"outOfTime": true` the read ran out of
-/// time, and `"sayWhere"` is whether a place word would have shortened it.
+/// under the Point control for a few seconds: never on stream, in a
+/// recording, or as a toast. With `"outOfTime": true` the screen had too much
+/// text to read in time, and `"sayWhere"` is whether a place word would have
+/// shortened it.
 pub const NOT_FOUND_EVENT: &str = "point.notFound";
 
 /// The longest a read may take before the phrase marks nothing.
@@ -86,7 +87,7 @@ pub enum Named {
     /// No screen to read, or the screen is hidden.
     Refused(Refused),
     /// The read took longer than [`READ_BUDGET`]: nothing on stream, the
-    /// private line in the app.
+    /// private line in the app. No line while the reader still warmed up.
     TooSlow,
     /// A newer phrase took its place before it was read.
     Replaced,
@@ -117,15 +118,16 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
         Err(refused) => return Named::Refused(refused),
     };
     let shown = view.shown();
+    let warm = worker::is_warm();
     let read = match tokio::time::timeout(READ_BUDGET, read_words(view, query.clone())).await {
         Ok(Some(read)) => read,
         Ok(None) => return Named::Replaced,
-        Err(_) => return out_of_time(state, &control, &query, shown.still_shown()).await,
+        Err(_) => return out_of_time(state, &control, &query, shown.still_shown(), warm).await,
     };
     let lines = match read.lines {
         Ok(lines) => lines,
         Err(_) if read.late => {
-            return out_of_time(state, &control, &query, read.still_shown).await;
+            return out_of_time(state, &control, &query, read.still_shown, warm).await;
         }
         Err(_) => return Named::Failed,
     };
@@ -161,13 +163,16 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
     }
 }
 
-/// Tell the creator, privately, that the screen could not be read in time.
-/// Nothing is said if Point, names or the screen on air went away.
+/// Tell the creator, privately, that the screen has too much text to read in
+/// time. Nothing is said if Point, names or the screen on air went away, or
+/// if the reader was not `warm` when the name was said: then the wait was for
+/// the reader, however little the screen shows (Neon review, #3311).
 pub(crate) async fn out_of_time(
     state: &AppState,
     control: &crate::say_point::PointControl,
     query: &NameQuery,
     still_shown: bool,
+    warm: bool,
 ) -> Named {
     if !still_shown {
         return Named::Refused(Refused::Hidden);
@@ -177,6 +182,9 @@ pub(crate) async fn out_of_time(
     }
     if !on_air(state).await {
         return Named::OffAir;
+    }
+    if !warm {
+        return Named::TooSlow;
     }
     state.emit_event(
         NOT_FOUND_EVENT,
@@ -368,6 +376,9 @@ mod worker {
         settle: bool,
         /// macOS and Windows warm once per process.
         warmed: bool,
+        /// The reader has read with `model`: its next read is not slowed by
+        /// loading or by being the first.
+        warm: bool,
         read: Option<ReadJob>,
         /// The worker's thread runs, or ran.
         started: bool,
@@ -399,6 +410,7 @@ mod worker {
                     model: None,
                     settle: false,
                     warmed: false,
+                    warm: false,
                     read: None,
                     started: false,
                     closed: false,
@@ -429,6 +441,7 @@ mod worker {
                 return false;
             }
             waiting.turn = turn;
+            waiting.warm &= waiting.model == model;
             waiting.model = model;
             // With no thread yet there is nothing to let go.
             waiting.settle = waiting.model.is_some() || waiting.started;
@@ -475,6 +488,16 @@ mod worker {
                 settle: std::mem::take(&mut waiting.settle),
                 read: waiting.read.take(),
             })
+        }
+
+        pub(super) fn is_warm(&self) -> bool {
+            self.waiting().warm
+        }
+
+        /// The reader has read with `model`, from [`Self::next`].
+        fn has_read(&self, model: Option<&Path>) {
+            let mut waiting = self.waiting();
+            waiting.warm |= waiting.model.as_deref() == model;
         }
 
         /// Whether `model`, taken from [`Self::next`], is no longer the one
@@ -552,6 +575,11 @@ mod worker {
         QUEUE.start();
     }
 
+    /// Whether a read asked for now is as fast as the reader can.
+    pub(super) fn is_warm() -> bool {
+        QUEUE.is_warm()
+    }
+
     pub(super) fn stop() {
         QUEUE.close();
     }
@@ -566,12 +594,13 @@ mod worker {
     }
 
     /// Answers `job` with what `read` finds, unless nobody waits any more.
+    /// Whether it was read to its end.
     pub(super) fn answer(
         job: ReadJob,
         model: Option<&Path>,
         unwanted: &(dyn Fn() -> bool + Sync),
         read: impl FnOnce(ScreenFrameView, &Ask) -> Result<Vec<OcrLine>, String>,
-    ) {
+    ) -> bool {
         let ReadJob {
             view,
             query,
@@ -596,32 +625,33 @@ mod worker {
             )
         };
         let still_shown = shown.still_shown();
-        let late = lines.is_err() && late();
+        let (done, late) = (lines.is_ok(), lines.is_err() && late());
         let _ = reply.send(Read {
             lines,
             still_shown,
             late,
         });
+        done
     }
 
     /// What the thread does with its work ([`super::platform::Reader`]).
     pub(super) trait Reads {
         /// Hold `model`, warm, or none. Stops at its next step once it is
-        /// `unwanted`.
-        fn warm(&mut self, model: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync));
+        /// `unwanted`. Whether it is warm now.
+        fn warm(&mut self, model: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync)) -> bool;
         fn read(&mut self, view: ScreenFrameView, ask: &Ask) -> Result<Vec<OcrLine>, String>;
     }
 
     impl Reads for super::platform::Reader {
         #[cfg(target_os = "linux")]
-        fn warm(&mut self, model: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync)) {
-            Self::warm(self, model, unwanted);
+        fn warm(&mut self, model: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync)) -> bool {
+            Self::warm(self, model, unwanted)
         }
 
         /// The system's own reader, warmed once: nothing to hold or cancel.
         #[cfg(not(target_os = "linux"))]
-        fn warm(&mut self, model: Option<&Path>, _unwanted: &(dyn Fn() -> bool + Sync)) {
-            Self::warm(self, model);
+        fn warm(&mut self, model: Option<&Path>, _unwanted: &(dyn Fn() -> bool + Sync)) -> bool {
+            Self::warm(self, model)
         }
 
         fn read(&mut self, view: ScreenFrameView, ask: &Ask) -> Result<Vec<OcrLine>, String> {
@@ -648,12 +678,14 @@ mod worker {
             let unwanted = || queue.unwanted(model);
             // A phrase first: reading it loads what it needs. With no model
             // it is refused at once.
-            if let Some(job) = work.read {
-                answer(job, model, &unwanted, |view, ask| reader.read(view, ask));
+            if let Some(job) = work.read
+                && answer(job, model, &unwanted, |view, ask| reader.read(view, ask))
+            {
+                queue.has_read(model);
             }
             // A newer change comes with a turn of its own.
-            if work.settle && !unwanted() {
-                reader.warm(model, &unwanted);
+            if work.settle && !unwanted() && reader.warm(model, &unwanted) {
+                queue.has_read(model);
             }
         }
     }
@@ -727,12 +759,13 @@ mod worker {
         }
 
         impl Reads for Slow {
-            fn warm(&mut self, model: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync)) {
+            fn warm(&mut self, model: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync)) -> bool {
                 if model.is_none() {
                     self.0.send("let go").unwrap();
                 } else {
                     assert!(self.step("load", unwanted), "the load was not stopped");
                 }
+                false
             }
 
             fn read(&mut self, _: ScreenFrameView, ask: &Ask) -> Result<Vec<OcrLine>, String> {
@@ -761,6 +794,84 @@ mod worker {
         }
 
         const LONG: Duration = Duration::from_secs(30);
+
+        /// Says when it is asked for a warm-up or a read, and waits to be
+        /// told how that went.
+        struct Told(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<bool>);
+
+        impl Told {
+            fn went_well(&self) -> bool {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(LONG).expect("told")
+            }
+        }
+
+        impl Reads for Told {
+            fn warm(&mut self, model: Option<&Path>, _: &(dyn Fn() -> bool + Sync)) -> bool {
+                model.is_some() && self.went_well()
+            }
+
+            fn read(&mut self, _: ScreenFrameView, _: &Ask) -> Result<Vec<OcrLine>, String> {
+                let well = self.went_well();
+                well.then(Vec::new).ok_or_else(|| "it failed".to_string())
+            }
+        }
+
+        /// Neon review (#3311): a name said while the reader still warmed up
+        /// blamed the text on the screen.
+        #[test]
+        fn a_reader_is_warm_once_it_has_read_with_its_model() {
+            let queue: &'static Queue = Box::leak(Box::new(Queue::new()));
+            let (asks, asked) = std::sync::mpsc::channel();
+            let (tell, told) = std::sync::mpsc::channel();
+            let mut waiting = queue.waiting();
+            waiting.started = true;
+            waiting.thread = Some(std::thread::spawn(move || run(queue, || Told(asks, told))));
+            drop(waiting);
+            let asked = || asked.recv_timeout(LONG).expect("asked");
+            let read = || {
+                let (job, answer) = job(Instant::now() + LONG);
+                queue.submit(job);
+                asked();
+                answer
+            };
+            let newer = || Some(PathBuf::from("newer"));
+
+            assert!(!queue.is_warm(), "nothing is loaded");
+            assert!(queue.hold(queue.turn(), model()));
+            asked();
+            assert!(!queue.is_warm(), "it still warms up");
+            tell.send(true).unwrap();
+            // The next step begins once the one before is noted.
+            let _first = read();
+            assert!(queue.is_warm());
+            tell.send(false).unwrap();
+            // The same settings again keep it so; another model does not.
+            assert!(queue.hold(queue.turn(), model()));
+            asked();
+            assert!(queue.is_warm());
+            assert!(queue.hold(queue.turn(), newer()));
+            assert!(!queue.is_warm());
+            tell.send(true).unwrap();
+            asked();
+            assert!(!queue.is_warm(), "the older model's warm-up counted");
+            // A warm-up or a read that failed is not one; a read to its end
+            // is as good as a warm-up.
+            tell.send(false).unwrap();
+            let _second = read();
+            tell.send(false).unwrap();
+            let _third = read();
+            assert!(!queue.is_warm());
+            tell.send(true).unwrap();
+            let _fourth = read();
+            assert!(queue.is_warm());
+            assert!(queue.hold(queue.turn(), None));
+            assert!(!queue.is_warm(), "names are off");
+            tell.send(true).unwrap();
+            queue.close();
+            assert!(queue.wait_ended(LONG));
+            assert!(!queue.is_warm(), "the last read counted");
+        }
 
         /// Neon review (#3305): quitting left the thread inside ONNX Runtime
         /// while the library shut down under it.
@@ -915,7 +1026,9 @@ mod platform {
             Self
         }
 
-        pub(super) fn warm(&mut self, _model: Option<&std::path::Path>) {}
+        pub(super) fn warm(&mut self, _model: Option<&std::path::Path>) -> bool {
+            false
+        }
 
         pub(super) fn read(
             &mut self,
@@ -1142,14 +1255,19 @@ mod platform {
         /// Loads the model before a phrase, and reads once with it. `None`
         /// lets a loaded one go. Stops at the next step once it is
         /// `unwanted`: names went off, the files went, or Videorc quits.
-        pub(super) fn warm(&mut self, folder: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync)) {
+        /// Whether the model is warm now.
+        pub(super) fn warm(
+            &mut self,
+            folder: Option<&Path>,
+            unwanted: &(dyn Fn() -> bool + Sync),
+        ) -> bool {
             let held = self.model.as_ref();
             if held.is_some_and(|it| it.warm && Some(it.folder.as_path()) == folder) {
-                return;
+                return true;
             }
             let until = Instant::now() + super::READ_BUDGET * 10;
             let Ok(model) = self.model(folder, unwanted) else {
-                return;
+                return false;
             };
             let over = || unwanted() || Instant::now() >= until;
             if !over()
@@ -1157,6 +1275,7 @@ mod platform {
             {
                 let _ = model.read(&picture, &NameQuery::default(), &over);
             }
+            model.warm
         }
 
         pub(super) fn read(
@@ -1497,8 +1616,8 @@ mod platform {
         /// Before a phrase: the language's dictionary is brought in from the
         /// disk, then a whole screen of words is read and thrown away, which
         /// loads the engine.
-        pub(super) fn warm(&mut self, _model: Option<&std::path::Path>) {
-            let _ = self.read_warm_up();
+        pub(super) fn warm(&mut self, _model: Option<&std::path::Path>) -> bool {
+            self.read_warm_up().is_ok()
         }
 
         pub(super) fn read_warm_up(&mut self) -> Result<Vec<OcrLine>, String> {
@@ -1910,11 +2029,10 @@ mod platform {
         }
 
         /// A first, throwaway read, so the model is ready before a phrase.
-        pub(super) fn warm(&mut self, _model: Option<&std::path::Path>) {
+        pub(super) fn warm(&mut self, _model: Option<&std::path::Path>) -> bool {
             let blank = vec![0xFF_u8; 64 * 64 * 4];
-            if let Some(buffer) = pixel_buffer_from_bgra(64, 64, &blank) {
-                let _ = self.read_buffer(&buffer);
-            }
+            pixel_buffer_from_bgra(64, 64, &blank)
+                .is_some_and(|buffer| self.read_buffer(&buffer).is_ok())
         }
 
         pub(super) fn read(

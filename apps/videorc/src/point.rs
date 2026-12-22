@@ -19,16 +19,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render,
+    AnyElement, App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render, Role,
     Styled, Subscription, Window, div, prelude::*, px, relative,
 };
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::studio::point::{
     CHANGED_EVENT, CHIP_LABEL, HOLD_LABEL, HOLDS_MS, LISTEN_LABEL, LOOK_LABEL, LOOKS, Missed, NAME,
     NAMES_LATER_LINE, NAMES_MODEL, NOT_FOUND_EVENT, PointListen, PointLook, PointPrefs,
-    PointStatus, SAY_EXAMPLES, SAY_LABEL, SETTINGS_LABEL, TOGGLE_LABEL, VIEW_PREMIUM, hold_label,
-    look_label, names_available, names_download, names_model_line, needs_premium, parse_missed,
-    parse_status, status_lines, tooltip_words,
+    PointStatus, SAY_EXAMPLES, SAY_LABEL, SETTINGS_LABEL, TOGGLE_LABEL, VIEW_PREMIUM, ends_missed,
+    hold_label, look_label, names_available, names_download, names_model_line, needs_premium,
+    parse_missed, parse_status, status_lines, tooltip_words,
 };
 use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -96,7 +96,7 @@ impl PointController {
     }
 
     pub fn set_prefs(&mut self, prefs: PointPrefs, cx: &mut Context<Self>) {
-        self.prefs = prefs;
+        self.keep_prefs(prefs);
         mirror_for_palette(self);
         cx.notify();
         let studio = self.studio.clone();
@@ -105,6 +105,14 @@ impl PointController {
                 eprintln!("[videorc-app] Point settings: {error}");
             }
         });
+    }
+
+    /// With names off, the private line about one goes too.
+    fn keep_prefs(&mut self, prefs: PointPrefs) {
+        self.prefs = prefs;
+        if !prefs.wants_names() {
+            self.missed = None;
+        }
     }
 
     /// Downloads what names are read with; its line shows how it goes.
@@ -148,9 +156,16 @@ impl PointController {
 
     fn changed(&mut self, change: Change, cx: &mut Context<Self>) {
         match change {
-            Change::Status(status) => self.status = status,
-            Change::Prefs(prefs) => self.prefs = prefs,
+            Change::Status(status) => {
+                if ends_missed(status.as_ref()) {
+                    self.missed = None;
+                }
+                self.status = status;
+            }
+            Change::Prefs(prefs) => self.keep_prefs(prefs),
             Change::Model(model) => self.model = model,
+            // Names went off while it was on its way.
+            Change::Missed(_) if !self.prefs.wants_names() => return,
             Change::Missed(missed) => {
                 let shown_for = Duration::from_secs(missed.seconds());
                 self.missed = Some((missed, Instant::now() + shown_for));
@@ -469,7 +484,9 @@ impl Render for PointPanel {
         match self.placement {
             Placement::UnderStage => {
                 let Some(line) = controller.missed_now(Instant::now()).map(Missed::line) else {
-                    return div().into_any_element();
+                    // Out of the row too: one more item adds its gap (Neon
+                    // review, #3311).
+                    return div().absolute().into_any_element();
                 };
                 // In the gap under the foot row, so nothing moves and the
                 // row's buttons keep their room. It starts under Point's
@@ -484,6 +501,9 @@ impl Render for PointPanel {
                     .child(
                         div()
                             .id("point-not-found")
+                            .debug_selector(|| "point-line-text".into())
+                            .role(Role::Status)
+                            .aria_label(line.clone())
                             .flex_none()
                             .max_w_full()
                             .truncate()
@@ -790,6 +810,12 @@ pub fn missed_line(cx: &App) -> Option<Entity<PointPanel>> {
         .map(|g| g.under_stage.clone())
 }
 
+/// Whether [`missed_line`] shows now: it reaches below its row.
+pub fn missed_shows(cx: &App) -> bool {
+    cx.try_global::<PointGlobal>()
+        .is_some_and(|g| g.controller.read(cx).missed_now(Instant::now()).is_some())
+}
+
 /// The status bar chip (it draws nothing while no mark is up).
 pub fn status_chip(cx: &App) -> Option<Entity<PointPanel>> {
     cx.try_global::<PointGlobal>().map(|g| g.status_bar.clone())
@@ -907,5 +933,165 @@ mod tests {
                 can_mark: false
             }
         );
+    }
+
+    /// A controller with names on, on a Studio whose backend never starts.
+    fn with_names(
+        runtime: &tokio::runtime::Runtime,
+        cx: &mut gpui::TestAppContext,
+    ) -> Entity<PointController> {
+        use videorc_app_core::studio::StudioConfig;
+        use videorc_app_core::{BackendState, ClientConfig};
+        cx.update(videorc_kit::init);
+        let (_, backend) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(backend, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let runtime = runtime.handle().clone();
+        cx.new(|_| PointController {
+            studio,
+            runtime,
+            status: None,
+            prefs: names_on(),
+            missed: None,
+            model: None,
+            settings_requested: false,
+        })
+    }
+
+    fn names_on() -> PointPrefs {
+        PointPrefs {
+            enabled: true,
+            listen: PointListen::PointingAndNames,
+            ..PointPrefs::default()
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    const TOO_MUCH: Change = Change::Missed(Missed::OutOfTime { say_where: true });
+
+    fn status(available: bool, reason: Option<&str>, marking: bool) -> Change {
+        Change::Status(parse_status(&serde_json::json!({
+            "enabled": true,
+            "look": "circle",
+            "holdMs": 3000,
+            "reduceMotion": false,
+            "available": available,
+            "unavailableReason": reason,
+            "marking": marking,
+            "hearing": { "on": true },
+            "listen": "pointing-and-names",
+            "namesAvailable": true,
+        })))
+    }
+
+    /// Neon review (#3311): the line stayed up for its 6 s beside the mark
+    /// that followed its tip, and after Point or names were turned off.
+    #[gpui::test]
+    fn the_private_line_goes_once_it_is_no_longer_true(cx: &mut gpui::TestAppContext) {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let controller = with_names(&runtime, cx);
+        let hidden = Some("Point is off while the screen is hidden.");
+        let wayland = Some(videorc_app_core::studio::point::PLATFORM_REASON);
+        let pointing_only = PointPrefs {
+            listen: PointListen::Pointing,
+            ..names_on()
+        };
+        let off = PointPrefs {
+            enabled: false,
+            ..names_on()
+        };
+        let cases = [
+            ("no mark yet", status(true, None, false), true),
+            ("no pointer on Wayland", status(false, wayland, false), true),
+            ("another setting", Change::Prefs(names_on()), true),
+            ("a mark came", status(true, None, true), false),
+            ("the screen is hidden", status(false, hidden, false), false),
+            ("the backend is gone", Change::Status(None), false),
+            ("names went off", Change::Prefs(pointing_only), false),
+            ("Point went off", Change::Prefs(off), false),
+        ];
+        for (what, change, stays) in cases {
+            controller.update(cx, |it, cx| {
+                it.changed(Change::Prefs(names_on()), cx);
+                it.changed(TOO_MUCH, cx);
+                assert!(it.missed_now(Instant::now()).is_some(), "{what}");
+                it.changed(change, cx);
+                assert_eq!(it.missed_now(Instant::now()).is_some(), stays, "{what}");
+            });
+        }
+        // The control's own switch, before the backend answers; and a line
+        // that was still on its way then.
+        controller.update(cx, |it, cx| {
+            it.changed(Change::Prefs(names_on()), cx);
+            it.changed(TOO_MUCH, cx);
+            it.set_enabled(false, cx);
+            assert!(it.missed_now(Instant::now()).is_none());
+            it.changed(TOO_MUCH, cx);
+            assert!(it.missed_now(Instant::now()).is_none());
+        });
+    }
+
+    /// The row under the Preview, as `stage_foot` lays it out: something that
+    /// takes the room, a button at the end, and the private line.
+    struct Foot(Entity<PointPanel>);
+
+    impl Render for Foot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .debug_selector(|| "foot".into())
+                .relative()
+                .w(px(600.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div().flex_1().min_w_0().flex().justify_end().child(
+                        div()
+                            .debug_selector(|| "close".into())
+                            .w(px(24.))
+                            .h(px(24.)),
+                    ),
+                )
+                .child(self.0.clone())
+        }
+    }
+
+    /// Neon review (#3311): with no line to show, the empty item still added
+    /// its gap, so Pop out and Close stepped aside whenever one showed.
+    #[gpui::test]
+    fn nothing_moves_when_the_private_line_shows(cx: &mut gpui::TestAppContext) {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let controller = with_names(&runtime, cx);
+        let shown = controller.clone();
+        let (_, window) = cx.add_window_view(|_, cx| {
+            Foot(cx.new(|cx| PointPanel::new(controller, Placement::UnderStage, cx)))
+        });
+        window.run_until_parked();
+        let places = |window: &mut gpui::VisualTestContext| {
+            let foot = window.debug_bounds("foot").expect("the row was drawn");
+            let close = window.debug_bounds("close").expect("the button was drawn");
+            (foot, close)
+        };
+        let (foot, close) = places(window);
+        assert_eq!(close.right(), foot.right(), "the button ends the row");
+        assert!(window.debug_bounds("point-line-text").is_none());
+        window.update(|_, cx| shown.update(cx, |it, cx| it.changed(TOO_MUCH, cx)));
+        window.run_until_parked();
+        let line = window
+            .debug_bounds("point-line-text")
+            .expect("the line was drawn");
+        assert!(line.top() >= foot.bottom(), "{line:?} is in the row");
+        assert_eq!(places(window), (foot, close));
     }
 }

@@ -1405,8 +1405,12 @@ impl Render for StudioPage {
             });
         // P117/P118: the degraded preview's alert under the stage, in both
         // shapes; the Show stage has none.
-        let health = (!preview_replaced && self.preview_notes.read(cx).has_alert())
-            .then(|| self.preview_notes.clone());
+        let health = (!preview_replaced && self.preview_notes.read(cx).has_alert()).then(|| {
+            // Below Point's private line, which reaches 16 px down.
+            div()
+                .when(crate::point::missed_shows(cx), |it| it.pt(px(8.)))
+                .child(self.preview_notes.clone())
+        });
         let stage_column = div()
             .id("studio-preview-column")
             .flex()

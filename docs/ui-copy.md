@@ -231,7 +231,8 @@ setting's in `settings_page/mod.rs`.
   ‘{words}’" under the Point control for 3 s, seen only by the creator. A
   screen that can't be read in time says "Too much text to read in time." in
   the same place for 6 s, with "Say where, like “at the top”." where that
-  would help; neither is ever a toast. The words live in `crates/videorc-app-core/src/studio/point.rs`, and its
+  would help. Either goes sooner once a mark comes or names go off, and
+  neither is ever a toast. The words live in `crates/videorc-app-core/src/studio/point.rs`, and its
   tests pin them. Never "laser", "pointer mode", "annotate" or "wake word".
 - Premium, always the same sentence and action: "{Feature} is part of
   Videorc Premium." with one "View Premium" button.

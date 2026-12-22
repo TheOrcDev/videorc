@@ -779,8 +779,8 @@ struct PointState {
     /// The Point here key, waiting for the next tick to read the pointer.
     pending_key: Option<Option<PointLook>>,
     hearing: PointHearing,
-    /// Whether the last status clients heard said a mark was up.
-    reported_marking: bool,
+    /// The mark the last tick drew, which clients heard of.
+    reported_mark: Option<u64>,
     /// Why the last tick could not show a mark (`Some(None)`: it could;
     /// `None` before the first tick).
     reported_reason: Option<Option<&'static str>>,
@@ -818,8 +818,9 @@ pub struct PointFrame {
     pub opacity: f32,
 }
 
-/// The tick's answer: the mark to draw, and whether a mark came or went
-/// (so the caller tells the app for its "Pointing" chip).
+/// The tick's answer: the mark to draw, and whether a mark came, went or
+/// took another's place (so the caller tells the app, for its "Pointing"
+/// chip and to take the last private line away).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PointTickResult {
     pub frame: Option<PointFrame>,
@@ -988,7 +989,7 @@ impl PointControl {
         read_pointer: impl FnOnce(&SourceSelection) -> Option<SourcePoint>,
     ) -> PointTickResult {
         let mut state = self.lock();
-        let was_marking = state.reported_marking;
+        let was_marked = state.reported_mark;
         let now = tick.now;
         // The reason the app shows, not only whether: a scene that gains a
         // screen on a computer whose pointer Videorc can't read swaps one
@@ -1012,10 +1013,10 @@ impl PointControl {
                 .is_some_and(|mark| mark.look == PointLook::Zoom);
             state.pending_key = None;
             state.history.clear();
-            state.reported_marking = false;
+            state.reported_mark = None;
             return PointTickResult {
                 frame: None,
-                marking_changed: was_marking,
+                marking_changed: was_marked.is_some(),
                 available_changed,
                 zoom_cut,
             };
@@ -1073,10 +1074,10 @@ impl PointControl {
         if frame.is_none() {
             state.mark = None;
         }
-        state.reported_marking = frame.is_some();
+        state.reported_mark = frame.map(|frame| frame.id);
         PointTickResult {
             frame,
-            marking_changed: was_marking != frame.is_some(),
+            marking_changed: was_marked != state.reported_mark,
             available_changed,
             zoom_cut,
         }
@@ -2136,7 +2137,12 @@ mod tests {
         };
         assert!(tick(now).marking_changed);
         assert!(!tick(now + Duration::from_secs(1)).marking_changed);
-        let gone = tick(now + Duration::from_secs(4));
+        // Neon review (#3311): a mark that takes this one's place says so
+        // too, for the app's private line about a name that marked nothing.
+        control.press(None);
+        assert!(tick(now + Duration::from_millis(1_500)).marking_changed);
+        assert!(!tick(now + Duration::from_millis(1_600)).marking_changed);
+        let gone = tick(now + Duration::from_secs(6));
         assert_eq!(gone.frame, None);
         assert!(gone.marking_changed);
     }

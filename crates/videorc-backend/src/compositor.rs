@@ -24179,7 +24179,7 @@ mod tests {
         };
         // Names are off.
         assert_eq!(
-            out_of_time(&state, &point, &save, true).await,
+            out_of_time(&state, &point, &save, true, true).await,
             Named::Ignored
         );
         point.set(&crate::protocol::PointSetParams {
@@ -24189,7 +24189,7 @@ mod tests {
         });
         // No screen is on air.
         assert_eq!(
-            out_of_time(&state, &point, &save, true).await,
+            out_of_time(&state, &point, &save, true, true).await,
             Named::OffAir
         );
         state.compositor.lock().await.scene = Some(test_scene_snapshot(
@@ -24199,13 +24199,18 @@ mod tests {
         ));
         // The screen was hidden during the read.
         assert_eq!(
-            out_of_time(&state, &point, &save, false).await,
+            out_of_time(&state, &point, &save, false, true).await,
             Named::Refused(crate::screen_frames::Refused::Hidden)
+        );
+        // The reader still warmed up: the text was not to blame.
+        assert_eq!(
+            out_of_time(&state, &point, &save, true, false).await,
+            Named::TooSlow
         );
         assert!(private_lines(&mut events).is_empty());
         let said = |say_where: bool| serde_json::json!({ "words": "save", "outOfTime": true, "sayWhere": say_where });
         assert_eq!(
-            out_of_time(&state, &point, &save, true).await,
+            out_of_time(&state, &point, &save, true, true).await,
             Named::TooSlow
         );
         // Only Linux reads less when told where.
@@ -24215,7 +24220,7 @@ mod tests {
             place: Some(Place::Top),
             ..save
         };
-        out_of_time(&state, &point, &at_the_top, true).await;
+        out_of_time(&state, &point, &at_the_top, true, true).await;
         assert_eq!(private_lines(&mut events), [said(false)]);
     }
 
