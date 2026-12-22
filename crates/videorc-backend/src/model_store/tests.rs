@@ -616,6 +616,33 @@ async fn too_little_disk_is_refused_before_anything_is_asked() {
 }
 
 #[tokio::test]
+async fn only_checked_files_are_handed_out() {
+    let body = body_of(30_000, 21);
+    let lab = Lab::new(&[("reader/1/one.onnx", &body)], &[Mode::Serve]).await;
+    let path = lab.root.join("reader/1/one.onnx");
+    let store = lab.store(spec("1", vec![file("one.onnx", &body)]));
+    assert_eq!(store.verified_folder("reader").await, None);
+    assert_eq!(store.verified_folder("other").await, None);
+    store.ensure("reader").await.unwrap();
+    settled(&store).await;
+    assert_eq!(
+        store.verified_folder("reader").await.as_deref(),
+        path.parent()
+    );
+    // The next launch hashes them itself, and asks the storage nothing.
+    let next_launch = || lab.store(spec("1", vec![file("one.onnx", &body)]));
+    assert!(next_launch().verified_folder("reader").await.is_some());
+    assert_eq!(lab.requests().len(), 1);
+    let mut changed = body.clone();
+    changed[7] ^= 1;
+    std::fs::write(&path, changed).unwrap();
+    let store = next_launch();
+    assert_eq!(store.verified_folder("reader").await, None);
+    assert!(!path.exists());
+    assert_eq!(status(&store.state()), ModelStatus::Missing);
+}
+
+#[tokio::test]
 async fn an_old_version_goes_only_after_the_new_one_is_ready() {
     let body = body_of(30_000, 9);
     let lab = Lab::new(

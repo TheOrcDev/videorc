@@ -50,6 +50,7 @@
     "ffmpeg:fetch:windows": "node scripts/fetch-ffmpeg-windows.mjs",
     "ffmpeg:fetch:linux": "node scripts/fetch-ffmpeg-linux.mjs",
     "onnxruntime:fetch": "node scripts/fetch-onnxruntime.mjs",
+    "point-ocr:fetch": "node scripts/fetch-point-ocr.mjs",
     "build:native-preview-addon": "node scripts/build-native-preview-addon.mjs",
     "build:native-preview-addon:release": "node scripts/build-native-preview-addon.mjs --release --universal",
     "build:camera-extension": "node scripts/build-camera-extension.mjs",

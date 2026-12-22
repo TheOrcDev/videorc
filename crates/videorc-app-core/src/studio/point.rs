@@ -10,10 +10,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value, json};
+use videorc_protocol::{ModelRow, ModelStatus};
 pub use videorc_protocol::{PointHearing, PointLook, PointStatus};
 
 use super::settings::StudioSettings;
-use super::{Studio, StudioBackend};
+use super::{Studio, StudioBackend, models};
 use crate::client::RpcError;
 
 pub const MARK_METHOD: &str = "point.mark";
@@ -146,8 +147,44 @@ impl PointListen {
     }
 }
 
-/// Why "Pointing and names" can't be chosen on this computer yet (plan 274
-/// S5 brings Windows and Linux).
+/// The model Linux reads names with (plan 274 S5, plan 278 F3b's store). The
+/// store lists it on no other system.
+pub const NAMES_MODEL: &str = "point-ocr";
+pub const DOWNLOAD: &str = "Download";
+
+/// The line under "Pointing and names" while its model isn't ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamesModelLine {
+    pub words: String,
+    /// The button that starts the download (again).
+    pub action: Option<&'static str>,
+}
+
+pub fn names_model_line(listen: PointListen, model: Option<&ModelRow>) -> Option<NamesModelLine> {
+    let model = model.filter(|_| listen == PointListen::PointingAndNames)?;
+    let (words, action) = match model.status {
+        ModelStatus::Ready => return None,
+        ModelStatus::Missing => (models::needs_download(model), Some(DOWNLOAD)),
+        ModelStatus::Downloading { pct } => (
+            format!("Downloading what finds names on screen: {pct}%"),
+            None,
+        ),
+        ModelStatus::Failed { reason } => (
+            models::failure(reason).to_string(),
+            Some(models::copy::TRY_AGAIN),
+        ),
+    };
+    Some(NamesModelLine { words, action })
+}
+
+/// What choosing names starts first, for its tooltip.
+pub fn names_download(model: Option<&ModelRow>) -> Option<String> {
+    model
+        .filter(|model| model.status == ModelStatus::Missing)
+        .map(models::needs_download)
+}
+
+/// Why "Pointing and names" can't be chosen on this computer.
 pub const NAMES_LATER_LINE: &str =
     "Naming things on screen comes to this computer in a later update.";
 
@@ -254,7 +291,12 @@ pub fn status_lines(status: Option<&PointStatus>, wayland: bool) -> Vec<String> 
         .filter(|_| !status.available)
     {
         if wayland && reason == PLATFORM_REASON {
-            lines.push(WAYLAND_LINE.to_string());
+            let names = if status.names_available {
+                WAYLAND_NAMES
+            } else {
+                ""
+            };
+            lines.push(format!("{WAYLAND_LINE}{names}"));
         } else {
             lines.push(reason.clone());
         }
@@ -271,9 +313,9 @@ pub fn status_lines(status: Option<&PointStatus>, wayland: bool) -> Vec<String> 
 pub const PLATFORM_REASON: &str =
     "Point here needs the pointer, and Videorc can't read it on this computer yet.";
 /// Plan 274 §2: Wayland's honest line.
-/// Naming things (S4, S5) will work there; the line says so once it does
-/// (Neon review, #3279: not before).
 pub const WAYLAND_LINE: &str = "Wayland doesn't share where the pointer is, so \u{201c}look at this\u{201d} can't find it here.";
+/// Added where names work there (Neon review, #3279: not before).
+const WAYLAND_NAMES: &str = " Naming things works.";
 /// Saying it is Premium while it goes through Sidekick's listening (D5).
 pub const PREMIUM_LINE: &str = "Saying \u{201c}look at this\u{201d} is part of Videorc Premium. The Point here key works without it.";
 pub const VIEW_PREMIUM: &str = "View Premium";
@@ -424,6 +466,7 @@ impl<B: StudioBackend> Studio<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use videorc_protocol::ModelFailure;
 
     fn status(json: Value) -> PointStatus {
         parse_status(&json).expect("status")
@@ -575,12 +618,53 @@ mod tests {
         wayland.unavailable_reason = Some(PLATFORM_REASON.into());
         assert_eq!(status_lines(Some(&wayland), true), [WAYLAND_LINE]);
         assert_eq!(status_lines(Some(&wayland), false), [PLATFORM_REASON]);
+        wayland.names_available = true;
+        assert_eq!(
+            status_lines(Some(&wayland), true),
+            [
+                "Wayland doesn't share where the pointer is, so \u{201c}look at this\u{201d} can't find it here. Naming things works."
+            ]
+        );
         // Point off: no line about hearing.
         let mut off = premium.clone();
         off.enabled = false;
         assert!(status_lines(Some(&off), false).is_empty());
         assert!(!needs_premium(Some(&off)));
         assert!(status_lines(None, false).is_empty());
+    }
+
+    #[test]
+    fn names_say_what_their_model_needs() {
+        let row = |status| ModelRow {
+            id: NAMES_MODEL.to_string(),
+            name: "Words on screen".to_string(),
+            used_by: "Point".to_string(),
+            bytes: 12_703_349,
+            status,
+        };
+        let line = |status| names_model_line(PointListen::PointingAndNames, Some(&row(status)));
+        let missing = line(ModelStatus::Missing).unwrap();
+        assert_eq!(missing.words, "This needs a one-time download of 13 MB.");
+        assert_eq!(missing.action, Some(DOWNLOAD));
+        let running = line(ModelStatus::Downloading { pct: 42 }).unwrap();
+        assert_eq!(running.words, "Downloading what finds names on screen: 42%");
+        assert_eq!(running.action, None);
+        let failed = line(ModelStatus::Failed {
+            reason: ModelFailure::Offline,
+        })
+        .unwrap();
+        assert_eq!(failed.action, Some("Try again"));
+        assert_eq!(line(ModelStatus::Ready), None);
+        // Nothing while names are off, or where no model is needed.
+        let missing = row(ModelStatus::Missing);
+        assert_eq!(
+            names_model_line(PointListen::Pointing, Some(&missing)),
+            None
+        );
+        assert_eq!(names_model_line(PointListen::PointingAndNames, None), None);
+        // The tooltip only warns of a download that is still to come.
+        assert!(names_download(Some(&missing)).is_some());
+        assert_eq!(names_download(Some(&row(ModelStatus::Ready))), None);
     }
 
     #[test]

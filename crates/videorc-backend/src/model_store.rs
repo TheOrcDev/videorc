@@ -384,6 +384,48 @@ impl ModelStore {
         Some(self.state())
     }
 
+    /// Waits while `id` downloads.
+    pub async fn settled(&self, id: &str) {
+        let ended = lock(&self.0.jobs).get(id).map(|job| job.ended.clone());
+        if let Some(mut ended) = ended {
+            while ended.changed().await.is_ok() {}
+        }
+    }
+
+    /// The folder of `id`'s files, once each is the file the manifest names;
+    /// they are hashed once per process. A file that changed on disk is
+    /// deleted, so the model reads as missing.
+    pub async fn verified_folder(&self, id: &str) -> Option<PathBuf> {
+        let spec = self.0.spec(id)?;
+        let folder = self.0.folder(spec);
+        if self.0.status(spec) != ModelStatus::Ready {
+            return None;
+        }
+        if lock(&self.0.verified).contains(id) {
+            return Some(folder);
+        }
+        let _gate = self.0.gate.lock().await;
+        // A download or a removal may have come first.
+        if self.0.status(spec) != ModelStatus::Ready {
+            return None;
+        }
+        for file in &spec.files {
+            let path = folder.join(&file.name);
+            match self.0.hash_matches(&path, file).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(model = %spec.id, "[models] a file changed on disk: deleted");
+                    let _ = tokio::fs::remove_file(&path).await;
+                    self.0.publish();
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+        lock(&self.0.verified).insert(spec.id.clone());
+        Some(folder)
+    }
+
     /// Ends a running download of `id` and deletes the model. `None` for a
     /// model this build does not have.
     pub async fn remove(&self, id: &str) -> Option<io::Result<ModelsState>> {

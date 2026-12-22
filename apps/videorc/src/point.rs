@@ -24,10 +24,10 @@ use gpui::{
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::studio::point::{
     CHANGED_EVENT, CHIP_LABEL, HOLD_LABEL, HOLDS_MS, LISTEN_LABEL, LOOK_LABEL, LOOKS, NAME,
-    NAMES_LATER_LINE, NOT_FOUND_EVENT, NOT_FOUND_SECONDS, PointListen, PointLook, PointPrefs,
-    PointStatus, SAY_EXAMPLES, SAY_LABEL, SETTINGS_LABEL, TOGGLE_LABEL, VIEW_PREMIUM, hold_label,
-    look_label, names_available, needs_premium, not_found_line, parse_not_found, parse_status,
-    status_lines, tooltip_words,
+    NAMES_LATER_LINE, NAMES_MODEL, NOT_FOUND_EVENT, NOT_FOUND_SECONDS, PointListen, PointLook,
+    PointPrefs, PointStatus, SAY_EXAMPLES, SAY_LABEL, SETTINGS_LABEL, TOGGLE_LABEL, VIEW_PREMIUM,
+    hold_label, look_label, names_available, names_download, names_model_line, needs_premium,
+    not_found_line, parse_not_found, parse_status, status_lines, tooltip_words,
 };
 use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -37,6 +37,7 @@ use videorc_kit::status_bar_action::StatusBarAction;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
 use videorc_kit::tokens::text;
+use videorc_protocol::ModelRow;
 
 type AppStudio = Studio<BackendClient>;
 
@@ -52,6 +53,8 @@ enum Change {
     Status(Option<PointStatus>),
     Prefs(PointPrefs),
     NotFound(String),
+    /// Linux: what names are read with, and whether it is here.
+    Model(Option<ModelRow>),
 }
 
 pub struct PointController {
@@ -61,6 +64,7 @@ pub struct PointController {
     prefs: PointPrefs,
     /// The private "Didn't find" line and when it goes.
     not_found: Option<(String, Instant)>,
+    model: Option<ModelRow>,
     /// ⌘K's "Point settings" asks the Studio's control to open.
     settings_requested: bool,
 }
@@ -102,6 +106,16 @@ impl PointController {
         });
     }
 
+    /// Downloads what names are read with; its line shows how it goes.
+    fn download_names_model(&self) {
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            if let Err(error) = studio.ensure_model(NAMES_MODEL).await {
+                eprintln!("[videorc-app] Point names: {error}");
+            }
+        });
+    }
+
     fn clear(&self) {
         let studio = self.studio.clone();
         self.runtime.spawn(async move {
@@ -135,6 +149,7 @@ impl PointController {
         match change {
             Change::Status(status) => self.status = status,
             Change::Prefs(prefs) => self.prefs = prefs,
+            Change::Model(model) => self.model = model,
             Change::NotFound(words) => {
                 let shown_for = Duration::from_secs(NOT_FOUND_SECONDS);
                 self.not_found = Some((not_found_line(&words), Instant::now() + shown_for));
@@ -318,7 +333,10 @@ impl PointPanel {
             PointListen::PointingAndNames.label(),
         );
         let names = if names_available {
-            names
+            match names_download(controller.model.as_ref()) {
+                Some(words) => names.tooltip(words),
+                None => names,
+            }
         } else {
             names.disabled(true).tooltip(NAMES_LATER_LINE)
         };
@@ -345,8 +363,30 @@ impl PointPanel {
                         ..controller.prefs()
                     };
                     controller.set_prefs(prefs, cx);
+                    // Choosing names is their first use.
+                    if listen == PointListen::PointingAndNames
+                        && names_download(controller.model.as_ref()).is_some()
+                    {
+                        controller.download_names_model();
+                    }
                 });
             });
+        let model = names_model_line(listen_value, controller.model.as_ref()).map(|model| {
+            let download = self.controller.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(line("point-names-model".into(), model.words))
+                .children(model.action.map(|label| {
+                    Button::new("point-names-download")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .label(label)
+                        .on_click(move |_, _, cx| download.read(cx).download_names_model())
+                }))
+                .into_any_element()
+        });
 
         let say = SAY_EXAMPLES
             .iter()
@@ -396,10 +436,15 @@ impl PointPanel {
                 label(HOLD_LABEL).into_any_element(),
                 holds.into_any_element(),
             ]))
-            .child(section(vec![
-                label(LISTEN_LABEL).into_any_element(),
-                listen.into_any_element(),
-            ]))
+            .child(section(
+                [
+                    label(LISTEN_LABEL).into_any_element(),
+                    listen.into_any_element(),
+                ]
+                .into_iter()
+                .chain(model)
+                .collect(),
+            ))
             .child(section(
                 std::iter::once(label(SAY_LABEL).into_any_element())
                     .chain(say)
@@ -551,6 +596,7 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         status: None,
         prefs,
         not_found: None,
+        model: None,
         settings_requested: false,
     });
     let studio_panel = cx.new(|cx| PointPanel::new(controller.clone(), Placement::Studio, cx));
@@ -609,16 +655,29 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         let mut last_prefs = None;
         let mut last_scene = None;
         let mut last_consent = None;
+        let mut last_model = None;
         let mut was_hydrated = false;
         loop {
-            let (prefs, scene, hydrated) = {
+            let (prefs, scene, hydrated, model) = {
                 let snapshot = snapshots.borrow_and_update();
                 (
                     PointPrefs::from_studio(&snapshot.settings.studio),
                     snapshot.scenes.on_stream_id.clone(),
                     snapshot.settings.hydrated,
+                    snapshot
+                        .models
+                        .iter()
+                        .flat_map(|state| &state.models)
+                        .find(|model| model.id == NAMES_MODEL)
+                        .cloned(),
                 )
             };
+            if last_model != model {
+                last_model.clone_from(&model);
+                if send.send(Change::Model(model)).is_err() {
+                    break;
+                }
+            }
             let consent =
                 watch_studio.read_ui_settings(videorc_app_core::studio::families::ai_consent);
             if last_prefs != Some(prefs) {
