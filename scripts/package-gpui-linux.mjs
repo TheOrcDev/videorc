@@ -70,8 +70,10 @@ import {
 import {
   SYMBOLS_MANIFEST_FILENAME,
   buildSymbolsManifest,
+  findOwnTextSymbolAddressesFromNm,
   parseElfDebugLineSizeFromReadelf,
   parseElfGnuBuildIdFromReadelf,
+  parseOwnSourceLocationFromAddr2line,
   readPackagedBinaryIds,
   resolveBuildSourceCommit,
   scanFilesForBundledSecrets,
@@ -352,6 +354,25 @@ async function main() {
       if (debugLineBytes <= 0) {
         throw new Error(
           `${debugFile} has no .debug_line line table (refusing to archive empty symbols)`
+        )
+      }
+      // Confirm our own crate's functions (not just Rust's std library) resolve
+      // to a real apps/ or crates/ .rs file and positive line number.
+      const sampleAddrs = await findOwnTextSymbolAddressesFromNm({
+        filePath: debugFile,
+        binaryName: name
+      })
+      if (sampleAddrs.length === 0) {
+        throw new Error(
+          `${debugFile} has no Videorc text symbols in nm output (refusing to archive symbols)`
+        )
+      }
+      const ownLoc = parseOwnSourceLocationFromAddr2line(
+        run('addr2line', ['-f', '-C', '-e', debugFile, ...sampleAddrs]).stdout
+      )
+      if (!ownLoc) {
+        throw new Error(
+          `${debugFile} failed own-crate line-number verification (addr2line resolved no apps/ or crates/ .rs:line for ${name})`
         )
       }
       manifestEntries.push({

@@ -16,7 +16,7 @@
 // or `release.json` key. `videorc-web` only presigns `releases/...` and
 // `updates/...`, so symbols stay permanently private and immutable.
 
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
@@ -30,6 +30,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import { createInterface } from 'node:readline'
 
 import { linuxCandidatePrefix } from './linux-release-candidate.mjs'
 import { RELEASE_BUNDLED_OAUTH_ENV } from './release-bundled-oauth.mjs'
@@ -76,6 +77,17 @@ export const EXPECTED_SYMBOL_BINARIES = Object.freeze({
   macos: Object.freeze(['Videorc', 'videorc-backend', 'videorc-mcp']),
   linux: Object.freeze(['Videorc', 'videorc-backend', 'videorc-mcp']),
   windows: Object.freeze(['Videorc.exe', 'videorc-backend.exe', 'videorc-mcp.exe'])
+})
+
+/**
+ * Plain ASCII crate-name substrings present in both demangled and mangled
+ * (legacy `_ZN...` and v0 `_RN...`) Rust text symbols for each Videorc binary.
+ * Used to confirm our own crates carry DWARF line info (not merely `std`).
+ */
+export const OWN_CRATE_SYMBOL_NEEDLES = Object.freeze({
+  Videorc: Object.freeze(['videorc_app_core', 'videorc_app', 'Videorc']),
+  'videorc-backend': Object.freeze(['videorc_backend']),
+  'videorc-mcp': Object.freeze(['videorc_mcp'])
 })
 
 const SOURCE_COMMIT = /^[a-f0-9]{40}$/
@@ -229,6 +241,102 @@ export function parseMachoDebugLineSizeFromOtool(output) {
     }
   }
   return 0
+}
+
+const OWN_RS_PATH_WITH_LINE = /(?:^|[\\/])((?:apps|crates)[\\/][^:'"\s]+\.rs):([1-9]\d*)\b/
+const DWARFDUMP_LINE_INFO =
+  /file[:\s]+['"]([^'"]*(?:^|[\\/])((?:apps|crates)[\\/][^'"]+\.rs))['"],\s*line\s+([1-9]\d*)\b/i
+
+/**
+ * Parses one line of `nm` output and returns `{ addr, symbol }` when it is a
+ * text symbol (`T` or `t`) belonging to one of our crates (`needles`).
+ */
+export function parseOwnTextSymbolFromNmLine(line, needles) {
+  const match = /^([0-9a-fA-F]{8,16})\s+[Tt]\s+(\S.*)$/.exec(String(line ?? '').trim())
+  if (!match) return null
+  const symbol = match[2]
+  if (!needles.some((needle) => symbol.includes(needle))) return null
+  return { addr: `0x${match[1].toLowerCase()}`, symbol }
+}
+
+/**
+ * Streams `nm` over a `.debug` or `.dSYM` DWARF binary (avoiding multi-tens-of-MB
+ * stdout buffering) and returns up to `limit` unique text-symbol addresses
+ * belonging to our own crates.
+ */
+export async function findOwnTextSymbolAddressesFromNm({
+  nmCommand = 'nm',
+  filePath,
+  binaryName,
+  limit = 8
+}) {
+  const needles = OWN_CRATE_SYMBOL_NEEDLES[binaryName]
+  if (!needles) {
+    throw new Error(`no own-crate symbol needles defined for ${binaryName}`)
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(nmCommand, [filePath], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const addresses = []
+    const seen = new Set()
+    let stderr = ''
+    let stoppedEarly = false
+
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk.toString('utf8')
+    })
+    child.on('error', (error) => reject(error))
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    rl.on('line', (line) => {
+      const hit = parseOwnTextSymbolFromNmLine(line, needles)
+      if (!hit || seen.has(hit.addr)) return
+      seen.add(hit.addr)
+      addresses.push(hit.addr)
+      if (addresses.length >= limit) {
+        stoppedEarly = true
+        rl.close()
+        child.kill('SIGTERM')
+      }
+    })
+    child.on('close', (code) => {
+      if (!stoppedEarly && code !== 0 && addresses.length === 0) {
+        reject(new Error(`${nmCommand} failed (${code}): ${stderr.trim()}`))
+        return
+      }
+      resolve(addresses)
+    })
+  })
+}
+
+/**
+ * Verifies that `addr2line` output contains at least one Videorc source file
+ * (`apps/...` or `crates/...`) with a positive line number (never `:?`, `:0`,
+ * or `std`-only `/rustc/...` paths). Returns `file:line` or `null`.
+ */
+export function parseOwnSourceLocationFromAddr2line(output) {
+  for (const rawLine of String(output ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.includes('/.cargo/') || line.includes('\\.cargo\\')) continue
+    if (line.startsWith('/rustc/') || line.includes('/library/std/')) continue
+    const match = OWN_RS_PATH_WITH_LINE.exec(line)
+    if (match) return `${match[1]}:${match[2]}`
+  }
+  return null
+}
+
+/**
+ * Verifies that macOS `dwarfdump --lookup <addr> <dsym>` output contains line
+ * info for a Videorc source file (`apps/...` or `crates/...`) with a positive
+ * line number. Returns `file:line` or `null`.
+ */
+export function parseOwnSourceLocationFromDwarfdump(output) {
+  for (const rawLine of String(output ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.includes('/.cargo/') || line.startsWith('/rustc/')) continue
+    const match = DWARFDUMP_LINE_INFO.exec(line)
+    if (match) return `${match[2]}:${match[3]}`
+  }
+  return null
 }
 
 /**

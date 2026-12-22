@@ -46,8 +46,10 @@ import {
 import {
   SYMBOLS_MANIFEST_FILENAME,
   buildSymbolsManifest,
+  findOwnTextSymbolAddressesFromNm,
   parseMachoDebugLineSizeFromOtool,
   parseMachoUuidFromDwarfdump,
+  parseOwnSourceLocationFromDwarfdump,
   resolveBuildSourceCommit
 } from './lib/gpui-release-symbols.mjs'
 import { minosProblems, minosSummary } from './lib/macos-minos.mjs'
@@ -127,7 +129,7 @@ function sha256File(file) {
   return createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 }
 
-function main() {
+async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
     console.log(
@@ -249,6 +251,32 @@ function main() {
         `${dsymPath} has no __DWARF,__debug_line line table (dsymutil could not read object files; refusing to archive empty symbols)`
       )
     }
+    // Confirm our own crate's functions (not just Rust's std library) resolve
+    // to a real apps/ or crates/ .rs file and positive line number.
+    const sampleAddrs = await findOwnTextSymbolAddressesFromNm({
+      nmCommand: '/usr/bin/nm',
+      filePath: dwarfFile,
+      binaryName: name
+    })
+    if (sampleAddrs.length === 0) {
+      throw new Error(
+        `${dsymPath} has no Videorc text symbols in nm output (refusing to archive symbols)`
+      )
+    }
+    let ownLoc = null
+    for (const addr of sampleAddrs) {
+      const lookup = execFileSync('/usr/bin/dwarfdump', ['--lookup', addr, dsymPath], {
+        encoding: 'utf8',
+        stdio: 'pipe'
+      })
+      ownLoc = parseOwnSourceLocationFromDwarfdump(lookup)
+      if (ownLoc) break
+    }
+    if (!ownLoc) {
+      throw new Error(
+        `${dsymPath} failed own-crate line-number verification (dwarfdump --lookup resolved no apps/ or crates/ .rs:line for ${name})`
+      )
+    }
     manifestEntries.push({
       binary: name,
       symbolFile: `${SYMBOLS_DIR}/${name}.dSYM/Contents/Resources/DWARF/${name}`,
@@ -317,9 +345,7 @@ function main() {
   )
 }
 
-try {
-  main()
-} catch (error) {
+main().catch((error) => {
   console.error(`[package-gpui-macos] ${error instanceof Error ? error.message : error}`)
   process.exitCode = 1
-}
+})

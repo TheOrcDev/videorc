@@ -20,6 +20,9 @@ import {
   parseElfGnuBuildIdFromReadelf,
   parseMachoDebugLineSizeFromOtool,
   parseMachoUuidFromDwarfdump,
+  parseOwnSourceLocationFromAddr2line,
+  parseOwnSourceLocationFromDwarfdump,
+  parseOwnTextSymbolFromNmLine,
   parsePeCodeviewId,
   planPrivateSymbolsUpload,
   privateSymbolsPrefix,
@@ -165,6 +168,67 @@ test('detects populated vs empty DWARF line tables on ELF and Mach-O', () => {
       'Section\n  sectname __text\n   segname __TEXT\n      size 0x100\n'
     ),
     0
+  )
+})
+
+test('own-crate symbol resolution accepts Videorc files:lines and rejects std-only or missing lines', () => {
+  assert.deepEqual(
+    parseOwnTextSymbolFromNmLine(
+      '0000000100123456 t __ZN16videorc_app_core13app_crash_log17record_panic_info17h1234567890abcdefE',
+      ['videorc_app_core']
+    ),
+    {
+      addr: '0x0000000100123456',
+      symbol: '__ZN16videorc_app_core13app_crash_log17record_panic_info17h1234567890abcdefE'
+    }
+  )
+  assert.equal(
+    parseOwnTextSymbolFromNmLine('0000000100123456 U _malloc', ['videorc_app_core']),
+    null
+  )
+  assert.equal(
+    parseOwnTextSymbolFromNmLine('0000000100123456 t __ZN3std9panicking10begin_panicE', [
+      'videorc_app_core'
+    ]),
+    null
+  )
+
+  assert.equal(
+    parseOwnSourceLocationFromAddr2line(
+      'videorc_mcp::main\n/home/orcdev/projects/videorc/crates/videorc-backend/src/bin/videorc_mcp.rs:761\n'
+    ),
+    'crates/videorc-backend/src/bin/videorc_mcp.rs:761'
+  )
+  assert.equal(
+    parseOwnSourceLocationFromAddr2line(
+      'std::rt::lang_start\n/rustc/abc123/library/std/src/rt.rs:194\n??\n??:0\n'
+    ),
+    null
+  )
+  assert.equal(
+    parseOwnSourceLocationFromAddr2line(
+      'videorc_mcp::main\n/home/orcdev/projects/videorc/crates/videorc-backend/src/bin/videorc_mcp.rs:0\n'
+    ),
+    null
+  )
+
+  assert.equal(
+    parseOwnSourceLocationFromDwarfdump(
+      "0x0000000100123456: Lookup 0x100123456:\n  Line info: file '/Users/orc/videorc/apps/videorc/src/main.rs', line 1071, column 5\n"
+    ),
+    'apps/videorc/src/main.rs:1071'
+  )
+  assert.equal(
+    parseOwnSourceLocationFromDwarfdump(
+      "  Line info: file '/rustc/abc123/library/std/src/panicking.rs', line 80\n"
+    ),
+    null
+  )
+  assert.equal(
+    parseOwnSourceLocationFromDwarfdump(
+      "  Line info: file '/Users/orc/videorc/apps/videorc/src/main.rs', line 0\n"
+    ),
+    null
   )
 })
 
