@@ -61,10 +61,11 @@ const IDLE_WAIT: Duration = Duration::from_millis(250);
 /// Which store the writer reads each tick (the virtual camera's picker).
 pub type StorePicker = Box<dyn FnMut() -> Option<CompositorFrameStore> + Send>;
 
-/// The scene revision a program frame (by its sequence) was drawn from, read
-/// from the compositor's frame evidence; `None` when it is not known (a
+/// The scene revision a program frame (by its sequence) was drawn from, and
+/// how long the one before it was held on purpose (ms), read from the
+/// compositor's frame evidence; `None` when it is not known (a
 /// playback ring, an evidence entry already dropped).
-pub type SceneOfFrame = Box<dyn FnMut(u64) -> Option<u64> + Send>;
+pub type SceneOfFrame = Box<dyn FnMut(u64) -> Option<(Option<u64>, u32)> + Send>;
 
 /// Counters the status reads; the thread writes them.
 #[derive(Debug, Default)]
@@ -432,7 +433,7 @@ pub async fn open(
         evidence_compositor
             .try_lock()
             .ok()
-            .and_then(|compositor| compositor.scene_revision_of_frame(sequence))
+            .and_then(|compositor| compositor.frame_facts(sequence))
     });
     state.preview_cpu_ring.open(
         owner,
@@ -544,6 +545,7 @@ struct FramePublication {
 struct FrameEvidence {
     captured_at_micros: u64,
     scene_revision: Option<u64>,
+    held_before_ms: u32,
 }
 
 fn captured_at_micros(captured_at: Instant) -> u64 {
@@ -726,6 +728,7 @@ impl Writer {
             .unwrap_or_else(|| FrameEvidence {
                 captured_at_micros: captured_at_micros(frame.captured_at),
                 scene_revision: frame.scene_revision,
+                held_before_ms: 0,
             });
         let Some(mut slot) = ring.begin() else {
             self.shared
@@ -920,14 +923,16 @@ impl Writer {
             return;
         }
         let convert_us = started.elapsed().as_micros() as u64;
-        let scene_revision = previous_evidence.map_or_else(
+        let (scene_revision, held_before_ms) = previous_evidence.map_or_else(
             || {
                 self.scene_of
                     .as_mut()
                     .and_then(|scene_of| scene_of(frame.sequence))
+                    .unwrap_or_default()
             },
-            |evidence| evidence.scene_revision,
+            |evidence| (evidence.scene_revision, evidence.held_before_ms),
         );
+        slot.set_held_before_ms(held_before_ms);
         slot.publish_with_scene(frame.sequence, captured_at_micros, scene_revision);
         self.last_frame = Some(FramePublication {
             id: frame.sequence,
@@ -935,6 +940,7 @@ impl Writer {
             evidence: Some(FrameEvidence {
                 captured_at_micros,
                 scene_revision,
+                held_before_ms,
             }),
         });
         let counters = &self.shared.counters;
@@ -2103,7 +2109,7 @@ mod tests {
                 demand.clone(),
                 Box::new(move || Some(picker_store.clone())),
                 // Frame 1 was drawn from scene 5000, frame 2 from none known.
-                Box::new(|sequence| (sequence == 1).then_some(5000)),
+                Box::new(|sequence| (sequence == 1).then_some((Some(5000), 967))),
                 None,
             )
             .unwrap();
@@ -2204,13 +2210,13 @@ mod tests {
         );
         let service = Arc::new(PreviewCpuRingService::default());
         service.set_target_size(12, 6);
-        let mut scene_revision = Some(5000);
+        let mut facts = Some((Some(5000), 967));
         let (_, _owner) = service
             .open_with(
                 11,
                 Some(PixelDemand::new()),
                 Box::new(move || Some(store.clone())),
-                Some(Box::new(move |_| scene_revision.take())),
+                Some(Box::new(move |_| facts.take())),
                 None,
                 true,
             )
@@ -2243,6 +2249,7 @@ mod tests {
         let old_lease = old_reader.lease_latest().unwrap();
         assert_eq!(old_lease.source_sequence, 42);
         assert_eq!(old_lease.scene_revision, Some(5000));
+        assert_eq!(old_lease.held_before_ms, 967);
         let captured_at = old_lease.captured_at_micros;
 
         service.set_target_size(8, 4);
@@ -2251,6 +2258,7 @@ mod tests {
         let lease = reader.lease_latest().unwrap();
         assert_eq!(lease.source_sequence, 42);
         assert_eq!(lease.scene_revision, Some(5000));
+        assert_eq!(lease.held_before_ms, 967);
         assert_eq!(lease.captured_at_micros, captured_at);
         assert_eq!(&lease.pixels()[..4], &[130, 130, 130, 255]);
         assert_eq!(&old_lease.pixels()[..4], &[130, 130, 130, 255]);
@@ -2266,6 +2274,7 @@ mod tests {
         let lease = reader.lease_latest().unwrap();
         assert_eq!(lease.source_sequence, 42);
         assert_eq!(lease.scene_revision, Some(5000));
+        assert_eq!(lease.held_before_ms, 967);
         assert_eq!(lease.captured_at_micros, captured_at);
     }
 

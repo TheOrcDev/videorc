@@ -70,4 +70,71 @@ describe('native preview present metrics', () => {
       inputToPresentLatencyP95Ms: 2
     })
   })
+
+  /** The numbers after pictures shown at these gaps, each after a hold. */
+  function report(count: number, shown: (index: number) => [gapMs: number, heldBeforeMs: number]) {
+    let nowMs = 1_000
+    const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
+    let last = metrics.record({ frameId: 0 })
+    for (let index = 0; index < count; index += 1) {
+      const [gapMs, heldBeforeMs] = shown(index)
+      nowMs += gapMs
+      last = metrics.record({ frameId: index + 1, heldBeforeMs })
+    }
+    return last
+  }
+
+  // Health calls the Preview slow above one and a half frame times (50 ms at 30 fps).
+  it.each<[string, (index: number) => [number, number]]>([
+    ['a still screen, one picture a second', () => [1_000, 967]],
+    ['a still screen that starts to move', (index) => (index < 9 ? [1_000, 967] : [33, 0])],
+    ['a source at half the rate', () => [66, 33]]
+  ])('reports no slow frames for %s', (_name, shown) => {
+    const numbers = report(60, shown)
+    expect(numbers.intervalP95Ms).toBeLessThanOrEqual(50)
+    expect(numbers.presentFps).toBeGreaterThanOrEqual(27)
+  })
+
+  it.each<[string, (index: number) => [number, number]]>([
+    ['pauses of 150 ms with a moving source', () => [183, 0]],
+    ['pauses of 150 ms with a held tick in between', () => [183, 33]],
+    ['pauses of 150 ms right after a long hold', (index) => (index < 20 ? [1_000, 967] : [183, 0])],
+    ['a source that hangs', (index) => [1_000, index === 0 ? 231 : 0]]
+  ])('still reports %s', (_name, shown) => {
+    const numbers = report(60, shown)
+    expect(numbers.intervalP95Ms).toBeGreaterThan(100)
+    expect(numbers.presentFps).toBeLessThan(27)
+  })
+
+  it('spends a hold on the presents of the held picture first', () => {
+    let nowMs = 1_000
+    const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
+    metrics.record({ frameId: 1 })
+    for (let index = 0; index < 9; index += 1) {
+      nowMs += 33
+      metrics.record({ frameId: 1 })
+    }
+    // 297 ms of the 967 are spent: the next picture came 150 ms late.
+    nowMs += 703 + 150
+    expect(metrics.record({ frameId: 2, heldBeforeMs: 967 }).intervalP99Ms).toBe(183)
+  })
+
+  it('takes the hold off for presents that name no frame', () => {
+    let nowMs = 1_000
+    const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
+    metrics.record({})
+    nowMs += 1_000
+    expect(metrics.record({ heldBeforeMs: 967 }).intervalP95Ms).toBe(33)
+  })
+
+  it('never lets a clock that steps back hide a stall', () => {
+    let nowMs = 10_000
+    const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
+    metrics.record({ frameId: 1 })
+    nowMs -= 5_000
+    metrics.record({ frameId: 1 })
+    // Held for 33 ms on purpose, and 150 ms late.
+    nowMs += 183
+    expect(metrics.record({ frameId: 2, heldBeforeMs: 33 }).intervalP95Ms).toBe(150)
+  })
 })
