@@ -140,8 +140,15 @@ fn integer(line: &str, marker: &str) -> Result<i64> {
 // capture-clock record may therefore share that physical line. Retain both
 // records in their emitted order; never let a stats substring become a field.
 fn metadata_records(line: &str) -> Vec<String> {
-    if line.contains("real-time buffer") && line.contains("frame dropped") {
-        return vec![WORKER_RTBUFFER_DROP.into()];
+    // The DirectShow callback's full-buffer line can land between those calls
+    // too: it is cut out, and the records around it are kept.
+    if let Some((before, rest)) = line.split_once("real-time buffer")
+        && let Some((_, after)) = rest.split_once("frame dropped")
+    {
+        let mut records = metadata_records(before);
+        records.push(WORKER_RTBUFFER_DROP.into());
+        records.extend(metadata_records(after));
+        return records;
     }
     let mut starts: Vec<(usize, bool)> = Vec::new();
     for (index, _) in line.char_indices() {
@@ -1857,18 +1864,62 @@ fn fail_terminal(failure: &Failure, stop_cause: &Failure, message: impl Into<Str
 /// it stops, is a stop cause; any other line that mentions an error may be
 /// followed by more PCM, so it only fills `failure`.
 fn record_stderr_failure(text: &str, tail: &StderrTail, failure: &Failure, stop_cause: &Failure) {
+    // Redacted before the reason is cut to length: a name the cut split would
+    // no longer match.
+    let text = &tail.lock().unwrap_or_else(|p| p.into_inner()).redact(text);
     let Some(reason) = stderr_line_failure(text) else {
         return;
     };
-    let reason = tail
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .redact(&reason);
     if text.contains("VIDEORC_DSHOW_CLOCK_INVALID") || text.contains("VIDEORC_AVF_CLOCK_INVALID") {
         fail_terminal(failure, stop_cause, reason);
     } else {
         fail(failure, reason);
     }
+}
+
+/// Takes one worker stderr line; `false` ends the reader. What the line says
+/// about a stop is recorded before its records reach the assembler, which
+/// refuses the same clock record without knowing the device's name.
+fn relay_stderr_line(
+    text: &str,
+    metadata: &mpsc::SyncSender<String>,
+    tail: &StderrTail,
+    failure: &Failure,
+    stop_cause: &Failure,
+) -> bool {
+    tail.lock().unwrap_or_else(|p| p.into_inner()).push(text);
+    record_stderr_failure(text, tail, failure, stop_cause);
+    for record in metadata_records(text) {
+        match metadata.try_send(record) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                fail_terminal(
+                    failure,
+                    stop_cause,
+                    "Capture timestamp metadata exceeded its bounded queue",
+                );
+                return false;
+            }
+            // The assembler is gone. Do not record that as an overflow.
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+    true
+}
+
+/// Records why the assembler stopped. Its error can quote a stderr record, so
+/// it is redacted like one.
+fn record_assembler_failure(
+    error: &anyhow::Error,
+    tail: &StderrTail,
+    failure: &Failure,
+    stop_cause: &Failure,
+) {
+    let reason = tail
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .redact(&error.to_string());
+    fail_terminal(failure, stop_cause, reason);
 }
 
 pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
@@ -1979,31 +2030,15 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
                         if *byte == b'\n' || *byte == b'\r' {
                             let text = String::from_utf8_lossy(&line).into_owned();
                             line.clear();
-                            read_tail
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push(&text);
-                            for record in metadata_records(&text) {
-                                match metadata_tx.try_send(record) {
-                                    Ok(()) => {}
-                                    Err(mpsc::TrySendError::Full(_)) => {
-                                        fail_terminal(
-                                            &read_failure,
-                                            &read_stop_cause,
-                                            "Capture timestamp metadata exceeded its bounded queue",
-                                        );
-                                        return;
-                                    }
-                                    // The assembler is gone. Do not record that as an overflow.
-                                    Err(mpsc::TrySendError::Disconnected(_)) => return,
-                                }
-                            }
-                            record_stderr_failure(
+                            if !relay_stderr_line(
                                 &text,
+                                &metadata_tx,
                                 &read_tail,
                                 &read_failure,
                                 &read_stop_cause,
-                            );
+                            ) {
+                                return;
+                            }
                         } else {
                             line.push(*byte);
                             if line.len() > MAX_METADATA_BYTES {
@@ -2022,6 +2057,7 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
     let assemble_stop = stop.clone();
     let assemble_failure = failure.clone();
     let assemble_stop_cause = stop_cause.clone();
+    let assemble_tail = stderr_tail.clone();
     let assemble_stats = stats.clone();
     owner.threads.push(
         thread::Builder::new()
@@ -2043,7 +2079,12 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
                 if let Err(error) = result
                     && !assemble_stop.load(Ordering::Acquire)
                 {
-                    fail_terminal(&assemble_failure, &assemble_stop_cause, error.to_string());
+                    record_assembler_failure(
+                        &error,
+                        &assemble_tail,
+                        &assemble_failure,
+                        &assemble_stop_cause,
+                    );
                 }
                 assemble_stop.store(true, Ordering::Release);
                 drop(keep_open);
@@ -2156,6 +2197,12 @@ impl CaptureDiagnostics {
             realign_dropped_frames = self.realign_dropped_frames,
             "Capture worker dropped a packet"
         );
+    }
+    /// Counts a [`WORKER_RTBUFFER_DROP`] record; `false` for any other.
+    fn worker_note(&mut self, record: &str) -> bool {
+        let dropped = record == WORKER_RTBUFFER_DROP;
+        self.worker_rtbuffer_dropped_packets += u64::from(dropped);
+        dropped
     }
     /// A packet reached the queue to the session bus.
     fn delivered(&mut self) {
@@ -2313,8 +2360,7 @@ fn assemble_pcm_with(
                 bail!("The capture worker stopped producing timestamped PCM")
             }
         };
-        if line == WORKER_RTBUFFER_DROP {
-            diagnostics.worker_rtbuffer_dropped_packets += 1;
+        if diagnostics.worker_note(&line) {
             continue;
         }
         if line.contains("VIDEORC_DSHOW_CLOCK_INVALID") {
@@ -2717,6 +2763,53 @@ mod tests {
         );
         assert_eq!(*stop_cause.lock().unwrap(), expected);
         assert_eq!(*failure.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_stop_reason_never_carries_part_of_the_device_name() {
+        // The named refusal is cut at 200 characters and FFmpeg's own error
+        // lines at 512: a moniker across either cut is still redacted.
+        for (before, cut) in [
+            ("VIDEORC_DSHOW_CLOCK_INVALID reason=", 200),
+            ("Error ", 512),
+        ] {
+            let (tail, failure, stop_cause) = worker_slots();
+            let line = format!("{before}{} {TEST_DEVICE_MONIKER}", "x".repeat(cut - 20));
+            record_stderr_failure(&line, &tail, &failure, &stop_cause);
+            let reason = failure.lock().unwrap().clone().unwrap();
+            assert!(!reason.contains("@device"), "{reason}");
+        }
+        // The assembler can quote the record it refused.
+        let (tail, failure, stop_cause) = worker_slots();
+        let error = integer(&format!("rate=oops {TEST_DEVICE_NAME}"), "rate=").unwrap_err();
+        assert!(error.to_string().contains(TEST_DEVICE_NAME));
+        record_assembler_failure(&error, &tail, &failure, &stop_cause);
+        for slot in [failure, stop_cause] {
+            let reason = slot.lock().unwrap().clone().unwrap();
+            assert!(reason.contains("<device>"), "{reason}");
+            assert!(!reason.contains("Cirrus"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_named_refusal_is_recorded_before_the_assembler_can_read_it() {
+        // A queue that takes nothing shows the order: the refusal is already
+        // the stop cause when its record is offered to the assembler.
+        let (tail, failure, stop_cause) = worker_slots();
+        let (metadata_tx, _metadata_rx) = mpsc::sync_channel(0);
+        assert!(!relay_stderr_line(
+            &format!("VIDEORC_DSHOW_CLOCK_INVALID reason=wall-bracket {TEST_DEVICE_MONIKER}"),
+            &metadata_tx,
+            &tail,
+            &failure,
+            &stop_cause,
+        ));
+        assert_eq!(
+            stop_cause.lock().unwrap().as_deref(),
+            Some(
+                "DirectShow could not map the selected device capture clock (reason=wall-bracket <device>)"
+            )
+        );
     }
 
     #[test]
@@ -3976,6 +4069,32 @@ mod tests {
         let line = "2026-12-21 13:45:05.605 [dshow @ 000001eb148234c0] real-time buffer [Digital Microphone (2- Cirrus Logic High Definition Audio)] [audio input] too full or near too full (75% of size: 65536 [rtbufsize parameter])! frame dropped!";
         assert_eq!(metadata_records(line), [WORKER_RTBUFFER_DROP]);
         assert_eq!(stderr_line_failure(line), None);
+        let mut diagnostics = CaptureDiagnostics::default();
+        assert!(diagnostics.worker_note(WORKER_RTBUFFER_DROP));
+        assert!(!diagnostics.worker_note(&metadata()));
+        assert_eq!(diagnostics.worker_rtbuffer_dropped_packets, 1);
+        // It lands between two log calls of another record: that record is
+        // kept, and takes nothing from the line.
+        let audio = pcm(7, 3_360, 480);
+        let clock = "VIDEORC_DSHOW_CLOCK version=1 sample_100ns=0";
+        for (combined, kept) in [
+            (format!("{audio} {line}"), "ashowinfo"),
+            (format!("{line} {audio}"), "ashowinfo"),
+            (format!("{clock} {line}"), "VIDEORC_DSHOW_CLOCK"),
+        ] {
+            let records = metadata_records(&combined);
+            assert_eq!(records.len(), 2, "{records:?}");
+            assert!(records.iter().any(|record| record == WORKER_RTBUFFER_DROP));
+            let record = records
+                .iter()
+                .find(|record| record.starts_with(kept))
+                .unwrap_or_else(|| panic!("{kept} was lost: {records:?}"));
+            assert!(!record.contains("Cirrus"), "{record}");
+            if kept == "ashowinfo" {
+                let packet = parse_pcm_description(record).unwrap();
+                assert_eq!((packet.sequence, packet.frames), (7, 480));
+            }
+        }
         // The assembler counts the record and keeps going.
         let (meta_tx, meta_rx) = mpsc::channel();
         meta_tx.send(metadata()).unwrap();
