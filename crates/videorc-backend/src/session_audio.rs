@@ -5950,6 +5950,20 @@ impl StopDrain {
         self.deadline += STOP_BACKLOG_DRAIN_MAX;
         self
     }
+
+    /// Separate source recordings: the ISO muxers trim the common negative
+    /// track shift, so the bus also owes the system samples already captured
+    /// but delayed by that shift. They are in hand and flush unpaced, but a
+    /// second of them is about 100 more chunks for the FIFO reader to take.
+    /// The deadline grows by the same span: with the usual one, a busy machine
+    /// ran out of time part way through and cut the end off those files.
+    fn with_delayed_tail(mut self, delay_frames: u64) -> Self {
+        self.target = self.target.saturating_add(delay_frames);
+        self.deadline += Duration::from_nanos(
+            delay_frames.saturating_mul(1_000_000_000) / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
+        );
+        self
+    }
 }
 /// Bounds [`StopDrain::with_backlog`], inside the recording's quit grace for an
 /// FFmpeg that keeps advancing (`STOP_TERM_DRAIN_MAX`, 18 s).
@@ -6279,26 +6293,24 @@ fn run_bus_owned(
     let mut drain: Option<StopDrain> = None;
     // Where the cursor stood when this bus first saw Stop (plan 257 S1).
     let cursor_at_stop = std::cell::Cell::new(None);
+    let stop_drain = |at_stop: u64| {
+        let drain = StopDrain::at(stop_requested_at, epoch, playout_delay).with_backlog(at_stop);
+        let separate_sources = shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .source_taps
+            .is_some();
+        if separate_sources {
+            drain.with_delayed_tail(timing.system_delay_frames)
+        } else {
+            drain
+        }
+    };
     loop {
         if stop.load(Ordering::Acquire) {
             let at_stop = *cursor_at_stop.get().get_or_insert(timeline.cursor());
             cursor_at_stop.set(Some(at_stop));
-            let drain = drain.get_or_insert_with(|| {
-                let mut drain =
-                    StopDrain::at(stop_requested_at, epoch, playout_delay).with_backlog(at_stop);
-                // ISO muxers trim the common negative track shift. Flush the
-                // already captured system samples delayed by that same shift;
-                // the existing unpaced bounded drain does not await new audio.
-                if shared
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .source_taps
-                    .is_some()
-                {
-                    drain.target = drain.target.saturating_add(timing.system_delay_frames);
-                }
-                drain
-            });
+            let drain = drain.get_or_insert_with(|| stop_drain(at_stop));
             if drain.done(timeline.cursor(), Instant::now()) {
                 break;
             }
@@ -6913,9 +6925,7 @@ fn run_bus_owned(
             if stop.load(Ordering::Acquire) && {
                 let at_stop = *cursor_at_stop.get().get_or_insert(timeline.cursor());
                 cursor_at_stop.set(Some(at_stop));
-                StopDrain::at(stop_requested_at, epoch, playout_delay)
-                    .with_backlog(at_stop)
-                    .done(0, Instant::now())
+                stop_drain(at_stop).done(0, Instant::now())
             } {
                 write_stop.store(true, Ordering::Release);
             }
@@ -15021,6 +15031,55 @@ mod mix_tests {
         );
     }
 
+    /// The delayed tail survives a reader (or a machine) that stalls past the
+    /// usual drain deadline right at Stop. A busy macOS runner did that and the
+    /// bus gave up with a second of captured system audio still in hand.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn source_iso_stop_keeps_the_delayed_system_through_a_stall_at_stop() {
+        const STOP_AT: usize = 72_000;
+        let stall = Duration::from_millis(400);
+        assert!(stall > SYSTEM_AUDIO_PLAYOUT_DELAY + STOP_DRAIN_MARGIN);
+        let epoch = Instant::now() + Duration::from_millis(100);
+        let bus = start_bus_with_stall(
+            epoch,
+            Some(signal_packets(epoch, 0, 480_000, 480, |_| (0.2, 0.2))),
+            AudioProcessingSettings::default(),
+            SessionAudioOptions {
+                system_delay_frames: 48_000,
+                system_gain_db: 0.0,
+                echo_guard: false,
+                ..system_options()
+            },
+            Some((STOP_AT, stall)),
+        )
+        .await;
+        bus.session
+            .set_source_taps(Arc::new(crate::source_audio_tap::SourceAudioTaps::default()));
+        let system = bus.session.system_audio();
+        let source = prepare_system(
+            &system,
+            signal_packets(epoch, 0, 480_000, 480, |_| (0.3, 0.3)),
+            quiet_failure(),
+        )
+        .await;
+        bus.session.attach_system(source).await.unwrap();
+        bus.wait_for_frames(STOP_AT).await;
+        let source_end = (epoch.elapsed().as_secs_f64() * 48_000.0) as usize;
+        let (bytes, _) = bus.finish();
+        let samples = decode(&bytes);
+        assert!(
+            samples.len() / 2 >= source_end + 48_000,
+            "the whole delayed tail is written: {} of {} frames",
+            samples.len() / 2,
+            source_end + 48_000
+        );
+        let tail = &samples[(source_end + 960) * 2..(source_end + 48_000 - 960) * 2];
+        assert!(
+            tail.iter().all(|sample| (*sample - 0.3).abs() < 0.0001),
+            "and it is the captured system audio"
+        );
+    }
+
     #[test]
     fn a_stop_drain_targets_the_stop_instant_and_is_bounded() {
         let epoch = Instant::now();
@@ -15042,6 +15101,26 @@ mod mix_tests {
             "never later than paced"
         );
         assert_eq!(StopDrain::new(epoch, stop_at, PLAYOUT_DELAY).target, 0);
+    }
+
+    /// The delayed tail of separate source recordings raises what the bus
+    /// owes, so it raises the time to write it by the same span and no more.
+    #[test]
+    fn a_stop_drain_gets_the_time_its_delayed_tail_needs() {
+        let epoch = Instant::now();
+        let stop_at = epoch + Duration::from_millis(1_000);
+        let usual = StopDrain::new(stop_at, epoch, SYSTEM_AUDIO_PLAYOUT_DELAY);
+        let drain = usual.with_delayed_tail(48_000);
+        assert_eq!(drain.target, 96_000);
+        assert_eq!(drain.flush_at, usual.flush_at, "the tail is already here");
+        assert_eq!(drain.deadline, usual.deadline + Duration::from_secs(1));
+        assert!(
+            !drain.done(95_520, usual.deadline),
+            "a slow flush keeps the rest of the tail"
+        );
+        assert!(drain.done(96_000, stop_at), "and ends once it is written");
+        assert!(drain.done(0, drain.deadline), "never past the deadline");
+        assert_eq!(usual.with_delayed_tail(0), usual);
     }
 
     /// Finding 5: the output device's clock can run PTS ahead of the host
