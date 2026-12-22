@@ -67,11 +67,15 @@ export function loadSymbolsPublicKey(publicKeyPath) {
       `refusing private key material at public key path ${publicKeyPath} (a private key must never be stored in the repo)`
     )
   }
-  const beginBlocks = pem.match(/-----BEGIN PUBLIC KEY-----/g) ?? []
-  const endBlocks = pem.match(/-----END PUBLIC KEY-----/g) ?? []
-  const anyBeginBlocks = pem.match(/-----BEGIN [A-Z0-9 ]+-----/g) ?? []
-  if (beginBlocks.length !== 1 || endBlocks.length !== 1 || anyBeginBlocks.length !== 1) {
-    throw new Error(`expected exactly one BEGIN PUBLIC KEY PEM block at ${publicKeyPath}`)
+  const trimmed = pem.trim()
+  if (
+    !/^-----BEGIN PUBLIC KEY-----\r?\n(?:[A-Za-z0-9+/]{1,76}\r?\n)*[A-Za-z0-9+/]{1,76}={0,2}\r?\n-----END PUBLIC KEY-----$/.test(
+      trimmed
+    )
+  ) {
+    throw new Error(
+      `expected exactly one BEGIN PUBLIC KEY PEM block with no extra text at ${publicKeyPath}`
+    )
   }
   let key
   try {
@@ -331,8 +335,8 @@ export async function decryptSymbolsArchive({
 
 /**
  * Creates a temporary directory and removes it on normal completion, errors,
- * `SIGINT` (Ctrl-C), and `SIGTERM` so interrupted decryptions never leave
- * plaintext symbol archives behind.
+ * `SIGINT` (Ctrl-C), `SIGTERM`, and `SIGHUP` (closed terminal) so interrupted
+ * decryptions never leave plaintext symbol archives behind.
  */
 export async function withSignalCleanedTempDir(prefix, fn) {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -351,13 +355,19 @@ export async function withSignalCleanedTempDir(prefix, fn) {
     cleanup()
     process.exit(143)
   }
+  const onSighup = () => {
+    cleanup()
+    process.exit(129)
+  }
   process.once('SIGINT', onSigint)
   process.once('SIGTERM', onSigterm)
+  process.once('SIGHUP', onSighup)
   try {
     return await fn(dir)
   } finally {
     process.removeListener('SIGINT', onSigint)
     process.removeListener('SIGTERM', onSigterm)
+    process.removeListener('SIGHUP', onSighup)
     cleanup()
   }
 }

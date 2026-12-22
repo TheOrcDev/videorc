@@ -76,21 +76,30 @@ test('encrypt/decrypt round trip succeeds and refuses wrong key, tampered bytes,
         }),
       /expected exactly one BEGIN PUBLIC KEY PEM block/
     )
-    // Concatenated multi-block PEM must be refused.
+    // Concatenated multi-block PEM or extra text before/after the block must be refused.
     const multiPem = join(dir, 'multi.pem')
     writeFileSync(
       multiPem,
       `${readFileSync(keyA.publicKeyPath, 'utf8')}\n${readFileSync(keyB.publicKeyPath, 'utf8')}`
     )
-    await assert.rejects(
-      () =>
-        encryptSymbolsArchive({
-          inputPath: plainPath,
-          outputPath: encPath,
-          publicKeyPath: multiPem
-        }),
-      /expected exactly one BEGIN PUBLIC KEY PEM block/
+    const leadingTextPem = join(dir, 'leading.pem')
+    writeFileSync(leadingTextPem, `note\n${readFileSync(keyA.publicKeyPath, 'utf8')}`)
+    const trailingTextPem = join(dir, 'trailing.pem')
+    writeFileSync(
+      trailingTextPem,
+      `${readFileSync(keyA.publicKeyPath, 'utf8')}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n`
     )
+    for (const rejectPem of [multiPem, leadingTextPem, trailingTextPem]) {
+      await assert.rejects(
+        () =>
+          encryptSymbolsArchive({
+            inputPath: plainPath,
+            outputPath: encPath,
+            publicKeyPath: rejectPem
+          }),
+        /expected exactly one BEGIN PUBLIC KEY PEM block with no extra text/
+      )
+    }
     // A private key file passed to the public key loader MUST be refused.
     await assert.rejects(
       () =>
@@ -375,13 +384,14 @@ test('CLI encrypt-gpui-symbols --delete-input -> decrypt-and-upload-gpui-symbols
   }
 })
 
-test('withSignalCleanedTempDir removes plaintext temp folder on SIGTERM and SIGINT', async () => {
+test('withSignalCleanedTempDir removes plaintext temp folder on SIGTERM, SIGINT, and SIGHUP', async () => {
   const cryptoUrl = pathToFileURL(
     join(repoRoot, 'scripts/lib/gpui-release-symbols-crypto.mjs')
   ).href
   for (const [signal, expectedCode] of [
     ['SIGTERM', 143],
-    ['SIGINT', 130]
+    ['SIGINT', 130],
+    ['SIGHUP', 129]
   ]) {
     const child = spawn(
       process.execPath,
