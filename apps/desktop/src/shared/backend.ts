@@ -7000,6 +7000,7 @@ export interface RemoteLanDevice {
   createdAt: string
   lastSeenAt?: string
   connected: boolean
+  notesAllowed?: boolean
 }
 
 export interface RemoteLanStatus {
@@ -7011,6 +7012,7 @@ export interface RemoteLanStatus {
   devices: RemoteLanDevice[]
   bindError?: string
   pairingExpiresAt?: string
+  notesEnabled?: boolean
 }
 
 /** The one place the single-use pairing secret exists outside the backend:

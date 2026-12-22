@@ -126,7 +126,15 @@ try {
   }
   const html = await page.text()
   if (/https?:\/\//.test(html)) fail('page references a third-party URL')
-  for (const asset of ['/app.js', '/remote-client.js', '/hmac.js', '/stage.js', '/app.css', '/icon.svg']) {
+  for (const asset of [
+    '/app.js',
+    '/remote-client.js',
+    '/hmac.js',
+    '/stage.js',
+    '/notes.js',
+    '/app.css',
+    '/icon.svg'
+  ]) {
     if ((await fetch(`${origin}${asset}`)).status !== 200) fail(`${asset} not served`)
   }
   // Plan 208 S6: the chrome ground under the page, as WebP.
@@ -255,11 +263,108 @@ try {
   if (forbidden?.code !== 'forbidden-method') fail('liveChat.snapshot was reachable from a phone')
   console.log('remote-lan smoke: chat snapshot + highlight refusal + allowlist OK')
 
-  // 5. backend.ready never reaches a remote socket.
+  // 5. backend.ready never reaches a remote socket, and Notes stays off by
+  // default, respects Producer gating, never leaks to the loopback Deck, and
+  // clears immediately on disable/revoke.
   const deck = await connectRemote('127.0.0.1', master.port, master.token, { timeoutMs })
   const seenByDeck = []
   deck.on('message', (raw) => seenByDeck.push(String(raw)))
   await remoteRequest(deck, 'remote.describe', undefined, { timeoutMs })
+
+  const notesFrames = []
+  device.on('notes', (payload) => notesFrames.push(payload))
+  const secretNote = 'SMOKE_PRIVATE_NOTES_DO_NOT_LEAK_42'
+  // Notes starts off: publishing must not deliver text to the phone.
+  await request(renderer, timeoutMs, 'remote.lan.notes.publish', {
+    text: secretNote,
+    fontScale: 'lg',
+    prompter: null
+  })
+  await new Promise((resolveSleep) => setTimeout(resolveSleep, 250))
+  if (notesFrames.some((frame) => (frame.text ?? '').includes(secretNote))) {
+    fail('phone received Notes while Notes sharing was off')
+  }
+  // Turn Notes on: Full phone receives live text + prompter state.
+  const notesOn = await request(renderer, timeoutMs, 'remote.lan.notes.set', { enabled: true })
+  if (!notesOn.notesEnabled) fail('remote.lan.notes.set did not enable Notes')
+  await request(renderer, timeoutMs, 'remote.lan.notes.publish', {
+    text: secretNote,
+    fontScale: 'lg',
+    prompter: { state: 'playing', placeChars: 0, progress: 120, wordsPerMinute: 150 }
+  })
+  await waitFor(
+    () =>
+      notesFrames.find(
+        (frame) =>
+          frame.allowed === true && frame.text === secretNote && frame.prompter?.state === 'playing'
+      ),
+    'phone to receive live Notes update',
+    10000
+  )
+  // Demoting the phone to Producer pushes a clear frame and cuts the socket so
+  // the phone reconnects with its new role.
+  notesFrames.length = 0
+  const roleCut = new Promise((resolveClose) => device.ws.addEventListener('close', resolveClose))
+  await request(renderer, timeoutMs, 'remote.lan.devices.role', {
+    id: credentials.deviceId,
+    role: 'producer'
+  })
+  await waitFor(
+    () => notesFrames.find((frame) => frame.allowed === false && frame.cleared === true),
+    'Producer demotion to clear Notes',
+    10000
+  )
+  await Promise.race([
+    roleCut,
+    new Promise((_, rejectClose) =>
+      setTimeout(
+        () => rejectClose(new Error('remote-lan smoke FAIL: role change did not cut socket')),
+        10000
+      )
+    )
+  ])
+  // Reconnect as Producer: must NOT receive Notes until explicitly granted.
+  const producerDevice = phone(wsUrl, credentials)
+  const producerNotes = []
+  producerDevice.on('notes', (payload) => producerNotes.push(payload))
+  await producerDevice.connect()
+  await new Promise((resolveSleep) => setTimeout(resolveSleep, 250))
+  if (producerNotes.some((frame) => frame.allowed === true)) {
+    fail('Producer phone received Notes before explicit grant')
+  }
+  await request(renderer, timeoutMs, 'remote.lan.devices.notes', {
+    id: credentials.deviceId,
+    allowed: true
+  })
+  await waitFor(
+    () => producerNotes.find((frame) => frame.allowed === true && frame.text === secretNote),
+    'explicitly granted Producer to receive Notes',
+    10000
+  )
+  // Live edit reaches the newly granted Producer immediately too.
+  const secretNoteUpdated = `${secretNote}_v2`
+  await request(renderer, timeoutMs, 'remote.lan.notes.publish', {
+    text: secretNoteUpdated,
+    fontScale: 'xl',
+    prompter: null
+  })
+  await waitFor(
+    () => producerNotes.find((frame) => frame.allowed === true && frame.text === secretNoteUpdated),
+    'granted Producer to receive live Notes edit',
+    10000
+  )
+  // Turning Notes off clears the phone immediately.
+  producerNotes.length = 0
+  await request(renderer, timeoutMs, 'remote.lan.notes.set', { enabled: false })
+  await waitFor(
+    () => producerNotes.find((frame) => frame.allowed === false && frame.cleared === true),
+    'disabling Notes to clear phone immediately',
+    10000
+  )
+  console.log(
+    'remote-lan smoke: Notes off-by-default, live push, Producer gate & immediate clear OK'
+  )
+
   for (const [label, frames] of [
     ['phone', seenByPhone],
     ['deck', seenByDeck]
@@ -269,11 +374,14 @@ try {
       fail(`${label} socket received the renderer credential`)
     }
   }
-  console.log('remote-lan smoke: no renderer credential on remote sockets OK')
+  if (seenByDeck.join('\n').includes(secretNote)) {
+    fail('loopback Stream Deck socket received Notes text')
+  }
+  console.log('remote-lan smoke: no renderer credential or Notes leak on remote sockets OK')
 
   // 6. Revoke cuts the phone only.
   const phoneClosed = new Promise((resolveClose) =>
-    device.ws.addEventListener('close', resolveClose)
+    producerDevice.ws.addEventListener('close', resolveClose)
   )
   await request(renderer, timeoutMs, 'remote.lan.devices.revoke', { id: credentials.deviceId })
   await Promise.race([

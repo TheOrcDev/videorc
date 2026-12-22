@@ -217,6 +217,7 @@ export class RemoteClient {
   }
 
   fatal(code, message) {
+    this.emit('notes', { allowed: false, cleared: true })
     this.setStatus('unpaired', { code, message })
     const error = Object.assign(new Error(message ?? code), { code })
     this.firstConnect?.reject(error)
@@ -268,6 +269,9 @@ export class RemoteClient {
         break
       case 'remote.highlight':
         this.emit('highlight', message.payload)
+        break
+      case 'remote.notes':
+        this.emit('notes', message.payload)
         break
     }
   }

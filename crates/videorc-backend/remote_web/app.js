@@ -4,9 +4,23 @@
 // textContent only, never as markup.
 
 import { RemoteClient, deviceFragment, parseFragment } from './remote-client.js'
+import {
+  NOTES_COPY,
+  NOTES_THEME_LABELS,
+  applyNotesPayload,
+  emptyNotesState,
+  findLineForChar,
+  nextNotesTheme,
+  normalizeNotesSize,
+  normalizeNotesTheme,
+  prompterStatusLabel,
+  splitNotesLines
+} from './notes.js'
 import { phoneRole, roleAllows, stageKeys } from './stage.js'
 
 const STORAGE_KEY = 'videorc.remote.device'
+const NOTES_SIZE_STORAGE_KEY = 'videorc.remote.notes.size'
+const NOTES_THEME_STORAGE_KEY = 'videorc.remote.notes.theme'
 const MAX_ROWS = 300
 const STICK_TO_BOTTOM_PX = 96
 const HOLD_TO_STOP_MS = 700
@@ -115,27 +129,37 @@ function snack(message) {
 
 function showGate(title, text, { actions = false } = {}) {
   cancelHolds()
+  releaseWakeLock()
   $('gate-title').textContent = title
   $('gate-text').textContent = text
   $('gate-actions').hidden = !actions
   $('view-gate').hidden = false
   $('view-comments').hidden = true
   $('view-deck').hidden = true
+  $('view-notes').hidden = true
   $('tabs').hidden = true
 }
 
 let activeView = 'comments'
 function showView(view) {
+  if (view === 'notes' && !notesState.allowed) view = 'comments'
   if (view !== 'deck') cancelHolds()
   activeView = view
   $('view-gate').hidden = true
   $('tabs').hidden = false
   $('view-comments').hidden = view !== 'comments'
   $('view-deck').hidden = view !== 'deck'
+  $('view-notes').hidden = view !== 'notes'
   for (const tab of $('tabs').querySelectorAll('button')) {
     tab.setAttribute('aria-pressed', String(tab.dataset.view === view))
   }
   if (view === 'comments') scrollToBottom()
+  if (view === 'notes') {
+    void acquireWakeLock()
+    syncNotesPrompterScroll({ instant: true })
+  } else {
+    releaseWakeLock()
+  }
 }
 
 const STATUS_TEXT = {
@@ -755,6 +779,211 @@ async function loadDescribe(attempt = 0) {
   }
 }
 
+// --- notes (read-only) --------------------------------------------------
+
+let notesState = emptyNotesState()
+let notesRenderedText = null
+let notesRenderedLines = []
+let notesFollowing = true
+let notesProgrammaticScrollUntil = 0
+let notesUserSize = readStoredNotesSize()
+let notesTheme = readStoredNotesTheme()
+let wakeLock = null
+
+function readStoredNotesSize() {
+  try {
+    const raw = localStorage.getItem(NOTES_SIZE_STORAGE_KEY)
+    return raw ? normalizeNotesSize(raw, null) : null
+  } catch {
+    return null
+  }
+}
+
+function readStoredNotesTheme() {
+  try {
+    return normalizeNotesTheme(localStorage.getItem(NOTES_THEME_STORAGE_KEY))
+  } catch {
+    return 'auto'
+  }
+}
+
+function applyThemePreference(theme) {
+  notesTheme = normalizeNotesTheme(theme)
+  if (notesTheme === 'auto') delete document.documentElement.dataset.theme
+  else document.documentElement.dataset.theme = notesTheme
+  $('notes-theme').textContent = NOTES_THEME_LABELS[notesTheme]
+  try {
+    localStorage.setItem(NOTES_THEME_STORAGE_KEY, notesTheme)
+  } catch {
+    // Private mode.
+  }
+}
+
+function effectiveNotesSize() {
+  return notesUserSize ?? notesState.fontScale ?? 'lg'
+}
+
+function paintNotesSize() {
+  const size = effectiveNotesSize()
+  $('notes-content').dataset.size = size
+  for (const btn of $('notes-sizes').querySelectorAll('button')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.notesSize === size))
+  }
+}
+
+function setUserNotesSize(size) {
+  notesUserSize = normalizeNotesSize(size, 'lg')
+  try {
+    localStorage.setItem(NOTES_SIZE_STORAGE_KEY, notesUserSize)
+  } catch {
+    // Private mode.
+  }
+  paintNotesSize()
+  syncNotesPrompterScroll({ instant: true })
+}
+
+async function acquireWakeLock() {
+  if (activeView !== 'notes' || !notesState.allowed || document.visibilityState !== 'visible') {
+    return
+  }
+  if (wakeLock || !navigator.wakeLock?.request) return
+  try {
+    wakeLock = await navigator.wakeLock.request('screen')
+    wakeLock.addEventListener?.('release', () => {
+      wakeLock = null
+    })
+  } catch {
+    // HTTP origins or older browsers may decline Wake Lock; the auto-lock tip
+    // already explains how to keep the screen on.
+  }
+}
+
+function releaseWakeLock() {
+  const held = wakeLock
+  wakeLock = null
+  if (held) void held.release?.().catch(() => {})
+}
+
+function clearNotesOnPhone({ notify = false } = {}) {
+  const wasOnNotes = activeView === 'notes'
+  const hadNotes = notesState.allowed || notesRenderedText !== null
+  notesState = emptyNotesState()
+  notesRenderedText = null
+  notesRenderedLines = []
+  notesFollowing = true
+  $('notes-content').replaceChildren()
+  $('notes-truncated').hidden = true
+  $('notes-empty').hidden = true
+  $('notes-prompter-pill').hidden = true
+  $('notes-guide').hidden = true
+  $('notes-follow').hidden = true
+  $('tab-notes').hidden = true
+  $('tabs').dataset.notes = 'false'
+  releaseWakeLock()
+  if (wasOnNotes) showView('comments')
+  if (notify && hadNotes && wasOnNotes) snack(NOTES_COPY.clearedSnack)
+}
+
+function renderNotesLines(text) {
+  if (notesRenderedText === text) return
+  notesRenderedText = text
+  notesRenderedLines = splitNotesLines(text)
+  const container = $('notes-content')
+  container.replaceChildren()
+  for (let i = 0; i < notesRenderedLines.length; i++) {
+    const line = notesRenderedLines[i]
+    const p = el('p', line.blank ? 'notes-line notes-blank' : 'notes-line')
+    p.dataset.line = String(i)
+    // Always textContent, never innerHTML.
+    p.textContent = line.blank ? '\u00a0' : line.text
+    container.append(p)
+  }
+}
+
+function syncNotesPrompterScroll({ instant = false } = {}) {
+  const prompter = notesState.prompter
+  const scrollEl = $('notes-scroll')
+  if (!prompter || !notesState.allowed || !notesFollowing || activeView !== 'notes') return
+  const lineIndex = findLineForChar(notesRenderedLines, prompter.placeChars)
+  let targetTop = 0
+  const node = lineIndex >= 0 ? $('notes-content').children[lineIndex] : null
+  if (node) {
+    const line = notesRenderedLines[lineIndex]
+    const within =
+      line.end > line.start
+        ? Math.max(0, Math.min(1, (prompter.placeChars - line.start) / (line.end - line.start)))
+        : 0
+    const anchorY = node.offsetTop + node.offsetHeight * within
+    // Place the desktop reading line inside the upper reading guide band (~22%).
+    targetTop = Math.max(0, anchorY - scrollEl.clientHeight * 0.22)
+  } else {
+    const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+    targetTop = (prompter.progress / 1000) * maxScroll
+  }
+  notesProgrammaticScrollUntil = Date.now() + 350
+  scrollEl.scrollTo({
+    top: targetTop,
+    behavior:
+      instant || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+  })
+}
+
+function paintNotesPrompterLines() {
+  const prompter = notesState.prompter
+  const children = $('notes-content').children
+  if (!prompter || !notesState.allowed) {
+    for (const node of children) {
+      delete node.dataset.active
+      delete node.dataset.past
+    }
+    return
+  }
+  const activeIndex = findLineForChar(notesRenderedLines, prompter.placeChars)
+  for (let i = 0; i < children.length; i++) {
+    const node = children[i]
+    node.dataset.active = String(i === activeIndex)
+    node.dataset.past = String(activeIndex >= 0 && i < activeIndex)
+  }
+}
+
+function handleNotesUpdate(payload) {
+  const wasAllowed = notesState.allowed
+  const hadPrompter = Boolean(notesState.prompter)
+  const next = applyNotesPayload(payload)
+  if (!next.allowed) {
+    clearNotesOnPhone({ notify: wasAllowed })
+    return
+  }
+  notesState = next
+  $('tab-notes').hidden = false
+  $('tabs').dataset.notes = 'true'
+  paintNotesSize()
+
+  const hasText = next.text.trim().length > 0
+  renderNotesLines(next.text)
+  $('notes-empty').textContent = NOTES_COPY.empty
+  $('notes-empty').hidden = hasText
+  $('notes-truncated').textContent = NOTES_COPY.truncated
+  $('notes-truncated').hidden = !next.truncated
+
+  const prompter = next.prompter
+  const pillText = prompterStatusLabel(prompter)
+  $('notes-prompter-pill').textContent = pillText ?? ''
+  $('notes-prompter-pill').hidden = !pillText
+  $('notes-guide').hidden = !prompter
+  $('notes-scroll').dataset.prompter = prompter ? 'true' : 'false'
+  paintNotesPrompterLines()
+
+  if (!prompter) {
+    notesFollowing = true
+    $('notes-follow').hidden = true
+  } else {
+    if (!hadPrompter) notesFollowing = true
+    $('notes-follow').hidden = notesFollowing
+    syncNotesPrompterScroll({ instant: !hadPrompter })
+  }
+}
+
 // --- wiring -------------------------------------------------------------
 
 let client = null
@@ -772,6 +1001,7 @@ function forgetComputer() {
   const current = client
   client = null
   current?.close()
+  clearNotesOnPhone()
   forgetCredentials()
   everConnected = false
   paintConnection('unpaired')
@@ -822,6 +1052,7 @@ function start() {
       if (status === 'connected') {
         everConnected = true
         role = phoneRole(detail)
+        if (detail?.notesAllowed === false) clearNotesOnPhone()
       }
       paintConnection(status)
       renderDeck()
@@ -830,6 +1061,7 @@ function start() {
         void loadDescribe()
         void current.chatSnapshot().catch(() => {})
       } else if (status === 'unpaired') {
+        clearNotesOnPhone()
         forgetCredentials()
         everConnected = false
         showGate('Scan a new code', detail?.message ?? 'This phone is no longer paired.')
@@ -860,6 +1092,7 @@ function start() {
       renderDeck()
     })
   )
+  current.on('notes', own(handleNotesUpdate))
   current.connect().catch(() => {})
 }
 
@@ -903,14 +1136,43 @@ $('tabs').addEventListener('click', (event) => {
   const view = event.target.closest('button')?.dataset.view
   if (view) showView(view)
 })
+$('notes-sizes').addEventListener('click', (event) => {
+  const size = event.target.closest('button')?.dataset.notesSize
+  if (size) setUserNotesSize(size)
+})
+$('notes-theme').addEventListener('click', () => {
+  applyThemePreference(nextNotesTheme(notesTheme))
+})
+$('notes-follow').addEventListener('click', () => {
+  notesFollowing = true
+  $('notes-follow').hidden = true
+  syncNotesPrompterScroll({ instant: false })
+})
+const markNotesManualScroll = () => {
+  if (!notesState.prompter || !notesFollowing) return
+  if (Date.now() < notesProgrammaticScrollUntil) return
+  notesFollowing = false
+  $('notes-follow').hidden = false
+}
+$('notes-scroll').addEventListener('wheel', markNotesManualScroll, { passive: true })
+$('notes-scroll').addEventListener('touchmove', markNotesManualScroll, { passive: true })
 
 // A phone that slept or changed network reconnects the moment it is looked at.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') cancelHolds()
-  if (document.visibilityState === 'visible' && client?.status === 'reconnecting') {
-    client.reconnectNow()
+  if (document.visibilityState !== 'visible') {
+    cancelHolds()
+    releaseWakeLock()
+  }
+  if (document.visibilityState === 'visible') {
+    if (client?.status === 'reconnecting') client.reconnectNow()
+    if (activeView === 'notes') void acquireWakeLock()
   }
 })
-window.addEventListener('pagehide', cancelHolds)
+window.addEventListener('pagehide', () => {
+  cancelHolds()
+  releaseWakeLock()
+})
 
+applyThemePreference(notesTheme)
+paintNotesSize()
 start()

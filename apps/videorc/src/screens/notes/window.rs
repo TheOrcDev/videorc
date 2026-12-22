@@ -201,6 +201,7 @@ pub fn agent_notes(
         return Ok(current);
     };
     notes::view::save(&prefs, &next, scale)?;
+    super::phone::publish_editor_now(&next, scale, cx);
     Ok(next)
 }
 
@@ -595,6 +596,9 @@ impl Notes {
             Ok(()) => self.save = SaveState::Saved,
             Err(_) => self.save = SaveState::Failed,
         }
+        if self.play.is_none() {
+            super::phone::publish_editor(&value, self.scale, cx);
+        }
         cx.notify();
     }
 
@@ -645,8 +649,9 @@ impl Notes {
                 self.save = SaveState::Saved;
                 self.text.update(cx, |state, cx| {
                     state.set_disabled(false, cx);
-                    state.set_value(text, window, cx);
+                    state.set_value(text.clone(), window, cx);
                 });
+                super::phone::publish_editor_now(&text, scale, cx);
             }
             Err(_) => {
                 self.load_failed = true;

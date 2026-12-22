@@ -26,7 +26,7 @@ pub const CAPTURE_EXPOSED_TITLE: &str = "These notes can appear in your recordin
 /// Capture-exposed alert body.
 pub const CAPTURE_EXPOSED_BODY: &str = "Videorc couldn't hide this window from screen capture. Keep it off the screen you capture, or close it.";
 /// The same on Linux, where only some desktops can hide a window.
-pub const CAPTURE_EXPOSED_BODY_LINUX: &str = "Your desktop isn't hiding this window from screen capture. Keep it off the screen you capture, or close it.";
+pub const CAPTURE_EXPOSED_BODY_LINUX: &str = "Your desktop isn't hiding this window from screen capture. Keep it off the screen you capture, read it on your phone in Settings → Remote, or close it.";
 
 /// Load-failure status line.
 pub const LOAD_FAILED: &str = "Couldn't open your notes. Nothing was changed.";

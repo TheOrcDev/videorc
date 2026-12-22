@@ -6600,6 +6600,9 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "remote.lan.devices.revoke"
         | "remote.lan.devices.rename"
         | "remote.lan.devices.role"
+        | "remote.lan.notes.set"
+        | "remote.lan.devices.notes"
+        | "remote.lan.notes.publish"
         | "remote.intent.ack"
         | "agent.intent.ack"
         | "remote.intent"
@@ -7246,7 +7249,7 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         // emits it; neither reads or changes what a stateful command owns,
         // so neither waits behind one. A newer publish supersedes an older
         // one that is still queued.
-        "remote.surface.publish" | "agent.surface.publish" => {
+        "remote.surface.publish" | "agent.surface.publish" | "remote.lan.notes.publish" => {
             Some(WebSocketIsolatedCommandLaneKind::SurfacePublish)
         }
         "cloud.speech.audio" | "cloud.speech.guests.audio" => {
@@ -10402,6 +10405,36 @@ async fn websocket_session_with_handler_role_and_redaction(
         Some((session, cuts)) => (Some(session), Some(cuts)),
         None => (None, None),
     };
+    let mut lan_notes_rx = lan_session
+        .as_ref()
+        .map(|_| state.remote_lan.notes_tx.subscribe());
+    let mut lan_notes_sent_allowed = false;
+    if let Some(session) = lan_session.as_ref()
+        && crate::remote_lan_server::device_may_read_notes(&state, &session.device_id)
+    {
+        let payload = state
+            .remote_lan
+            .notes_tx
+            .borrow()
+            .clone()
+            .to_allowed_payload();
+        if let Ok(text) = serde_json::to_string(&ServerEvent::new("remote.notes", payload))
+            && !send_tracked_reliable_websocket_item(
+                &outgoing_tx,
+                &reliable_metrics,
+                Message::Text(text.into()),
+                &slow_pressure,
+            )
+            .await
+        {
+            event_task.abort();
+            command_dispatcher_task.abort();
+            pressure_watchdog_task.abort();
+            writer_task.abort();
+            return;
+        }
+        lan_notes_sent_allowed = true;
+    }
     let mut preview_frame_lease = None;
     // Plan 260 (L2): the macOS Library player's frame lease, socket-owned.
     let mut playback_frame_lease: playback::PlaybackFrameLease = None;
@@ -10453,8 +10486,75 @@ async fn websocket_session_with_handler_role_and_redaction(
                     _ => false,
                 };
                 if applies {
+                    if lan_notes_sent_allowed
+                        && let Ok(text) = serde_json::to_string(&ServerEvent::new(
+                            "remote.notes",
+                            crate::remote_lan::LanNotesSnapshot::cleared_payload(),
+                        ))
+                    {
+                        let _ = send_tracked_reliable_websocket_item(
+                            &outgoing_tx,
+                            &reliable_metrics,
+                            Message::Text(text.into()),
+                            &slow_pressure,
+                        )
+                        .await;
+                        // Give the writer task a brief chance to flush the clear
+                        // frame onto the wire before teardown aborts it.
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+                        while outgoing_tx.capacity() < outgoing_tx.max_capacity()
+                            && tokio::time::Instant::now() < deadline
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        tokio::task::yield_now().await;
+                    }
                     tracing::info!("Phone remote disabled or device revoked; closing phone client.");
                     break;
+                }
+                continue;
+            }
+            notes_changed = async {
+                match lan_notes_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if notes_changed.is_err() {
+                    lan_notes_rx = None;
+                    continue;
+                }
+                if let Some(session) = lan_session.as_ref() {
+                    let allowed = crate::remote_lan_server::device_may_read_notes(
+                        &state,
+                        &session.device_id,
+                    );
+                    let next_payload = if allowed {
+                        let snap = lan_notes_rx
+                            .as_ref()
+                            .map(|rx| rx.borrow().clone())
+                            .unwrap_or_default();
+                        Some((true, snap.to_allowed_payload()))
+                    } else if lan_notes_sent_allowed {
+                        Some((false, crate::remote_lan::LanNotesSnapshot::cleared_payload()))
+                    } else {
+                        None
+                    };
+                    if let Some((next_allowed, payload)) = next_payload {
+                        if let Ok(text) =
+                            serde_json::to_string(&ServerEvent::new("remote.notes", payload))
+                            && !send_tracked_reliable_websocket_item(
+                                &outgoing_tx,
+                                &reliable_metrics,
+                                Message::Text(text.into()),
+                                &slow_pressure,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                        lan_notes_sent_allowed = next_allowed;
+                    }
                 }
                 continue;
             }
@@ -14513,6 +14613,49 @@ async fn handle_text_message_with_role(
                         ServerResponse::error(command.id, "remote-lan", error.to_string())
                     }
                 },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "remote.lan.notes.set" => {
+            match serde_json::from_value::<crate::remote_lan_server::SetNotesEnabledParams>(
+                command.params,
+            ) {
+                Ok(params) => match crate::remote_lan_server::set_notes_enabled(state, params) {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err(error) => {
+                        ServerResponse::error(command.id, "remote-lan", error.to_string())
+                    }
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "remote.lan.devices.notes" => {
+            match serde_json::from_value::<crate::remote_lan_server::DeviceNotesParams>(
+                command.params,
+            ) {
+                Ok(params) => match crate::remote_lan_server::set_device_notes(state, params) {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err(error) => {
+                        ServerResponse::error(command.id, "remote-lan", error.to_string())
+                    }
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "remote.lan.notes.publish" => {
+            match serde_json::from_value::<crate::remote_lan_server::PublishNotesParams>(
+                command.params,
+            ) {
+                Ok(params) => {
+                    crate::remote_lan_server::publish_notes(state, params);
+                    ServerResponse::ok(command.id, serde_json::json!({ "published": true }))
+                }
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }

@@ -394,7 +394,7 @@ describe('shipping phone remote stop gestures', () => {
 
 describe('shipping phone remote words (plan 174 I-14)', () => {
   it('says what the desktop says: Chat, Controls, ON AIR, Take off stream, real layout names', () => {
-    const tabs = [...page.document.querySelectorAll('#tabs button')].map((tab) =>
+    const tabs = [...page.document.querySelectorAll('#tabs button:not([hidden])')].map((tab) =>
       tab.textContent?.trim()
     )
     expect(tabs).toEqual(['Chat', 'Controls'])
@@ -639,4 +639,53 @@ it('the phone privacy key toggles and follows confirmed hidden state', () => {
   client().emit('state', remote.state)
   expect(button().textContent).toContain('Screen hidden')
   expect(button().getAttribute('aria-pressed')).toBe('true')
+})
+
+describe('read-only Notes on the phone remote', () => {
+  const $ = (id: string) => page.document.getElementById(id) as unknown as HTMLElement
+
+  it('keeps the Notes tab hidden until allowed, renders safely via textContent, and wipes immediately when cleared', () => {
+    expect($('tab-notes').hidden).toBe(true)
+    expect($('view-notes').hidden).toBe(true)
+
+    // Receiving allowed Notes reveals the tab and renders text strictly via textContent.
+    client().emit('notes', {
+      allowed: true,
+      text: 'Line 1 <img src=x onerror=alert(1)>\nLine 2',
+      fontScale: 'lg',
+      prompter: {
+        state: 'playing',
+        placeChars: 38,
+        progress: 600,
+        wordsPerMinute: 150
+      }
+    })
+    expect($('tab-notes').hidden).toBe(false)
+    $('tab-notes').click()
+    expect($('view-notes').hidden).toBe(false)
+    expect($('notes-content').querySelectorAll('img')).toHaveLength(0)
+    expect($('notes-content').textContent).toContain('Line 1 <img src=x onerror=alert(1)>')
+    expect($('notes-prompter-pill').hidden).toBe(false)
+    expect($('notes-prompter-pill').textContent).toBe('Playing · 150 wpm')
+    expect($('notes-guide').hidden).toBe(false)
+
+    // Size and theme buttons update display prefs without storing note text.
+    const xlBtn = page.document.querySelector<HTMLButtonElement>('[data-notes-size="xl"]')!
+    xlBtn.click()
+    expect($('notes-content').dataset.size).toBe('xl')
+    $('notes-theme').click()
+    expect(page.document.documentElement.dataset.theme).toBe('dark')
+    $('notes-theme').click()
+    expect(page.document.documentElement.dataset.theme).toBe('light')
+    expect(JSON.stringify(page.window.localStorage)).not.toContain('Line 1')
+
+    // Clearing immediately wipes DOM, hides the Notes tab, and returns to Chat.
+    client().emit('notes', { allowed: false, cleared: true })
+    expect($('tab-notes').hidden).toBe(true)
+    expect($('view-notes').hidden).toBe(true)
+    expect($('view-comments').hidden).toBe(false)
+    expect($('notes-content').textContent).toBe('')
+    expect($('notes-prompter-pill').hidden).toBe(true)
+    expect($('notes-guide').hidden).toBe(true)
+  })
 })

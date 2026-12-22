@@ -553,10 +553,12 @@ Chat text is attacker-controlled — render it as text, never as markup.
 `remote.lan.status | enable | disable`, `remote.lan.pairing.begin {address?}` →
 `{ url, address, addresses, expiresAt }`, `remote.lan.pairing.cancel`,
 `remote.lan.devices.revoke {id}`, `remote.lan.devices.rename {id,name}`,
-`remote.lan.devices.role {id, role: "full"|"producer"}` (plan 267).
+`remote.lan.devices.role {id, role: "full"|"producer"}` (plan 267),
+`remote.lan.notes.set {enabled}`, `remote.lan.devices.notes {id, allowed}`,
+`remote.lan.notes.publish {text, fontScale, prompter?}`.
 Pushed: `remote.lan.status` `{ enabled, port?, addresses, devices[{id,name,
-createdAt,lastSeenAt?,connected,role}], bindError?, pairingExpiresAt? }` (never any
-key material) and `remote.lan.paired {deviceId, deviceName}` (the renderer
+createdAt,lastSeenAt?,connected,role,notesAllowed}], bindError?, pairingExpiresAt?, notesEnabled }` (never any
+key material and never any note text) and `remote.lan.paired {deviceId, deviceName}` (the renderer
 toasts it — a new device on the control surface is never silent).
 
 A **producer** phone (plan 267 P3) runs the show's picture and never the
@@ -646,3 +648,33 @@ cloud output. Record Stop and Stream Stop end only that output in rooms.
 
 Leak argument: this extension contains fixed enums, booleans and null only. It
 adds no identifiers, paths, destinations, tokens, URLs, events or LAN routes.
+
+### Notes on the phone (leak argument)
+
+When the user turns on **Show notes on phone** in Settings → Remote → Phone
+remote (`notesEnabled`, **off by default**), Videorc pushes read-only Notes
+text and optional desktop teleprompter state (`state`, `placeChars`, `progress`,
+`wordsPerMinute`, `count`) to authorized paired phones on the same LAN over
+their existing authenticated WebSocket:
+
+- **Route added to the LAN router:** `GET /notes.js` — pure static ES module
+  containing read-only Notes formatting/teleprompter helpers, served under the
+  same strict `default-src 'self'` CSP as `/app.js` and `/stage.js`, carrying
+  zero secrets or user state.
+- **No change to `LAN_EVENTS` or `remote_allowed_method`:** `remote.notes` is
+  delivered on a dedicated per-LAN-socket watch channel (`RemoteLanShared.notes_tx`),
+  never emitted on the backend's global event bus. Loopback Stream Deck sockets,
+  MCP agents, logs, telemetry, support bundles, and cloud rooms never receive
+  note text. `LanNotesSnapshot`'s `Debug` implementation omits the note body.
+- **Role and device gating:** Off by default (`notesEnabled: false`). Once on,
+  a `Full` phone gets read-only Notes unless hidden for that phone; a
+  `Producer` phone (or unknown role) is denied by default and receives Notes
+  only if the host explicitly allows that phone (`remote.lan.devices.notes`).
+  Demoting a phone to Producer clears any prior override.
+- **Strictly read-only and immediate clear:** The phone has no RPC or intent
+  that edits Notes (`remote_allowed_method` is unchanged). Turning Notes off,
+  disabling Phone remote, hiding Notes on a phone, demoting a phone to
+  Producer, or revoking a phone immediately pushes
+  `{ allowed: false, cleared: true }` before closing/updating, and the phone
+  wipes its DOM and in-memory state immediately (never storing note text in
+  `localStorage`). Note text is rendered strictly via `textContent`, never HTML.

@@ -1379,7 +1379,8 @@ fn main() -> Result<()> {
             studio.clone(),
             core_handle.clone(),
         );
-        screens::notes::window::install(cx, notes_frame, APP_ID);
+        screens::notes::window::install(cx, notes_frame.clone(), APP_ID);
+        screens::notes::phone::install(cx, notes_frame, studio.clone(), core_handle.clone());
         // Stream Deck and the phone's window keys, and what they see of the
         // app's windows (plan 260, L7).
         app::remote_keys::install(cx, studio.clone(), remote_preview.clone());

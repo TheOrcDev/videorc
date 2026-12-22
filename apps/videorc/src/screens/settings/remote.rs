@@ -6,7 +6,7 @@ use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::theme::TypeScale as _;
 use videorc_kit::{
     alert::{Alert, AlertVariant},
-    button::{Button, ButtonVariant},
+    button::{Button, ButtonSize, ButtonVariant},
     dialog::Dialog,
     list_row::{GroupedList, ListRow},
     page::ConfigGrid,
@@ -315,7 +315,28 @@ impl SettingsScreen {
                             .child(static_text_with_id("phone-pair-hint", pair_hint)),
                     ),
             );
+            let notes_entity = cx.entity();
+            let notes_switch = Switch::new("phone-notes")
+                .accessibility_label(phone_role::NOTES_ON_PHONE_LABEL)
+                .checked(status.notes_enabled)
+                .disabled(self.disabled())
+                .on_change(move |enabled, _, cx| {
+                    notes_entity.update(cx, |this, cx| {
+                        this.request(
+                            "remote.lan.notes.set",
+                            json!({ "enabled": enabled }),
+                            "Couldn't change Notes on phone. Try again.",
+                            cx,
+                        );
+                    })
+                });
+            phones = phones.item(
+                SettingsRow::new("phone-notes-row", phone_role::NOTES_ON_PHONE_LABEL)
+                    .description(phone_role::NOTES_ON_PHONE_DESCRIPTION)
+                    .child(notes_switch),
+            );
             let names = r::phone_display_names(&status.devices);
+            let notes_enabled = status.notes_enabled;
             for (index, phone) in status.devices.iter().enumerate() {
                 let id = phone.id.clone();
                 let name = names
@@ -326,6 +347,8 @@ impl SettingsScreen {
                 // Plan 267 P3: a producer runs the stage and graphics only.
                 let (role_label, next_role) = phone_role::phone_role_action(phone);
                 let role_id = id.clone();
+                let notes_action = phone_role::phone_notes_action(phone, notes_enabled);
+                let notes_id = id.clone();
                 phones = phones.item(div()
                         .child(ListRow::new(("phone", index), name.clone())
                             .child(Button::new(("phone-role", index)).label(role_label)
@@ -346,11 +369,40 @@ impl SettingsScreen {
                                     title: format!("Remove {name}?"), description: "It's disconnected now and needs a new pairing to come back. Your Stream Deck isn't affected.".into(),
                                     label: "Remove phone", method: "remote.lan.devices.revoke", params: json!({"id":id})
                                 }, window, cx)))))
-                        .child(div().px(px(12.)).pb(px(8.)).type_scale(text::META).text_color(hsla(t.muted_foreground))
-                            .child(static_text_with_id(
-                                SharedString::from(format!("phone-{index}/activity")),
-                                phone_role::phone_activity_line(phone, chrono::Utc::now().timestamp_millis()),
-                            ))));
+                        .child(div()
+                            .px(px(12.))
+                            .pb(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(div()
+                                .type_scale(text::META)
+                                .text_color(hsla(t.muted_foreground))
+                                .child(static_text_with_id(
+                                    SharedString::from(format!("phone-{index}/activity")),
+                                    phone_role::phone_activity_line_with_notes(
+                                        phone,
+                                        chrono::Utc::now().timestamp_millis(),
+                                        notes_enabled,
+                                    ),
+                                )))
+                            .children(notes_action.map(|(notes_label, next_allowed)| {
+                                Button::new(("phone-notes-access", index))
+                                    .label(notes_label)
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Xs)
+                                    .disabled(self.disabled())
+                                    .tooltip(phone_role::NOTES_ACCESS_HINT)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.request(
+                                            "remote.lan.devices.notes",
+                                            json!({ "id": notes_id, "allowed": next_allowed }),
+                                            "Couldn't change Notes access for this phone. Try again.",
+                                            cx,
+                                        )
+                                    }))
+                            }))));
             }
         }
 

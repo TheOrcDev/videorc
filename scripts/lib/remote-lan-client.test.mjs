@@ -323,3 +323,41 @@ test('reconnects after a drop and re-authenticates with fresh nonces', async () 
     await desktop.close()
   }
 })
+
+test('forwards remote.notes updates and clears notes on fatal revoke', async () => {
+  const desktop = await fakeDesktop()
+  try {
+    const client = new RemoteClient({
+      url: desktop.url,
+      credentials: parseFragment(`#p=${desktop.pairing.id}.${b64(desktop.pairing.secret)}`),
+      reconnect: false
+    })
+    const notes = []
+    client.on('notes', (payload) => notes.push(payload))
+    await client.connect()
+    push(desktop.sockets[0], 'remote.notes', {
+      allowed: true,
+      text: 'Hello stream',
+      fontScale: 'lg'
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.deepEqual(notes, [{ allowed: true, text: 'Hello stream', fontScale: 'lg' }])
+    client.close()
+  } finally {
+    await desktop.close()
+  }
+
+  const revokedDesktop = await fakeDesktop({ refuseWith: 'unknown-device' })
+  try {
+    const client = new RemoteClient({
+      url: revokedDesktop.url,
+      credentials: { kind: 'device', deviceId: 'gone', deviceKey: b64(randomBytes(32)) }
+    })
+    const notes = []
+    client.on('notes', (payload) => notes.push(payload))
+    await assert.rejects(client.connect(), { code: 'unknown-device' })
+    assert.deepEqual(notes, [{ allowed: false, cleared: true }])
+  } finally {
+    await revokedDesktop.close()
+  }
+})
