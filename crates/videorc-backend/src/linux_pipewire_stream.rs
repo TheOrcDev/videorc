@@ -93,9 +93,14 @@ unsafe fn make_readable(data: &mut spa::sys::spa_data) {
     let into_page = data.data as usize % page;
     let start = data.data.wrapping_byte_sub(into_page);
     let len = into_page + data.maxsize as usize;
-    // SAFETY: only pages of this buffer's own mapping, and read access is all
-    // this stream uses. The kernel refuses it for a file not opened to read.
-    if unsafe { libc::mprotect(start, len, libc::PROT_READ) } == 0 {
+    // Write access the flags did name is kept.
+    let mut access = libc::PROT_READ;
+    if data.flags & spa::sys::SPA_DATA_FLAG_WRITABLE != 0 {
+        access |= libc::PROT_WRITE;
+    }
+    // SAFETY: only pages of this buffer's own mapping. The kernel refuses it
+    // for a file not opened to read.
+    if unsafe { libc::mprotect(start, len, access) } == 0 {
         data.flags |= spa::sys::SPA_DATA_FLAG_READABLE;
     } else {
         tracing::warn!(
@@ -147,7 +152,8 @@ unsafe fn mapped_frame(
     // checks a DMA-BUF's size itself when it is mapped.
     if data.type_ == spa::sys::SPA_DATA_MemFd {
         let needed = u64::from(data.mapoffset) + range.end as u64;
-        if file_len(data.fd as RawFd).is_none_or(|len| len < needed) {
+        let file_len = RawFd::try_from(data.fd).ok().and_then(file_len);
+        if file_len.is_none_or(|len| len < needed) {
             return Err(FrameRefusal::FileTooShort);
         }
     }
