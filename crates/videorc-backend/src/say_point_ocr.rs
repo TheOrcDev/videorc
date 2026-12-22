@@ -163,7 +163,7 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
 
 /// Tell the creator, privately, that the screen could not be read in time.
 /// Nothing is said if Point, names or the screen on air went away.
-async fn out_of_time(
+pub(crate) async fn out_of_time(
     state: &AppState,
     control: &crate::say_point::PointControl,
     query: &NameQuery,
