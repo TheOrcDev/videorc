@@ -305,6 +305,36 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
       --release-manifest <signed-dir>/release.json \
       --release-id <V>-beta.<N> --source-commit <sha>
     ```
+    - **Private key policy (no backup):** `~/.videorc-signing/windows-symbols-private.pem`
+      exists **only on the release Mac** (no backup). Already-archived symbols in
+      private storage (`symbols/windows/...`) are stored decrypted and remain
+      usable. If the release Mac or the key file is lost, symbols of earlier
+      Windows builds that were **not decrypted and uploaded yet** cannot be
+      decrypted; those builds need a new key pair and a rebuild, and all next
+      builds use the new pair.
+    - **Replacing the Windows symbols key pair:**
+      1. On the release Mac, generate a new 4096-bit RSA pair and export only
+         the public half:
+         ```sh
+         mkdir -p ~/.videorc-signing && chmod 700 ~/.videorc-signing
+         (umask 077 && openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 \
+           -out ~/.videorc-signing/windows-symbols-private.pem)
+         openssl pkey -in ~/.videorc-signing/windows-symbols-private.pem \
+           -pubout -out /tmp/release-windows-symbols-public.pem
+         ```
+      2. Copy `/tmp/release-windows-symbols-public.pem` to
+         `config/release-windows-symbols-public.pem` in the repo (never copy or
+         commit the private key), then validate and check its SPKI DER
+         fingerprint:
+         ```sh
+         node scripts/encrypt-gpui-symbols.mjs --check-key \
+           --public-key config/release-windows-symbols-public.pem
+         openssl pkey -pubin -in config/release-windows-symbols-public.pem \
+           -outform DER | shasum -a 256
+         ```
+      3. Commit and merge `config/release-windows-symbols-public.pem` before
+         starting the next Windows build (and rebuild any unarchived Windows
+         release that still needs symbols).
   - **Linux:** `package:gpui:linux --appimage` extracts the finished AppImage on
     Ubuntu 24.04, verifies every binary's ELF GNU Build ID against the split
     `.debug` files, and records the AppImage's `artifactSha256` in
