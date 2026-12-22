@@ -175,6 +175,17 @@ struct Scripted {
     script: Mutex<Script>,
 }
 
+impl Script {
+    /// `screen.privacy.*`'s answer.
+    fn screen_privacy(&self) -> Value {
+        let mut answer = json!({ "hidden": self.screen_hidden, "generation": 1 });
+        if !self.screen_hidden_for.is_null() {
+            answer["reason"] = self.screen_hidden_for.clone();
+        }
+        answer
+    }
+}
+
 impl Scripted {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -599,6 +610,29 @@ impl StudioBackend for Scripted {
             .unwrap_or_else(|| Err(RpcError::not_connected(method)))
     }
 
+    /// Hide screen and Show screen, the only requests sent in turn.
+    async fn scene_request_with_turn(
+        &self,
+        method: &'static str,
+        params: Value,
+        turn: impl Send + 'static,
+    ) -> Result<Value, RpcError> {
+        assert!(matches!(method, "screen.hide" | "screen.show"));
+        let (answer, held) = {
+            let mut script = self.script.lock().unwrap();
+            script.screen_hidden = method == "screen.hide";
+            script.screen_hidden_for = params["reason"].clone();
+            script.remote_requests.push((method.to_string(), params));
+            (script.screen_privacy(), script.privacy_answers_held.clone())
+        };
+        // Sent; the answer is another matter.
+        drop(turn);
+        if let Some(held) = held {
+            held.acquire().await.unwrap().forget();
+        }
+        Ok(answer)
+    }
+
     /// S1.6b part 3b: a scene commit answers the committed scene at the next
     /// revision; the live proof's reads say it is drawn and on air.
     async fn scene_request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
@@ -608,19 +642,10 @@ impl StudioBackend for Scripted {
                 method,
                 "scene.layout.apply_preview" | "scene.layout.apply_live"
             );
-        if matches!(method, "screen.privacy.get" | "screen.hide" | "screen.show") {
+        if method == "screen.privacy.get" {
             let (answer, held) = {
-                let mut script = self.script.lock().unwrap();
-                if method != "screen.privacy.get" {
-                    script.screen_hidden = method == "screen.hide";
-                    script.screen_hidden_for = params["reason"].clone();
-                    script.remote_requests.push((method.to_string(), params));
-                }
-                let mut answer = json!({ "hidden": script.screen_hidden, "generation": 1 });
-                if !script.screen_hidden_for.is_null() {
-                    answer["reason"] = script.screen_hidden_for.clone();
-                }
-                (answer, script.privacy_answers_held.clone())
+                let script = self.script.lock().unwrap();
+                (script.screen_privacy(), script.privacy_answers_held.clone())
             };
             if let Some(held) = held {
                 held.acquire().await.unwrap().forget();

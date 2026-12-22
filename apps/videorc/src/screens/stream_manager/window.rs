@@ -28,6 +28,7 @@ use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::families::{self, StatsLayout};
 use videorc_app_core::studio::remote::RemoteStreamManager;
 use videorc_app_core::studio::remote_app::{HoldAction, stream_manager_hold_action};
+use videorc_app_core::studio::scene_on_stream::HeardScreenPrivacy;
 use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
 use videorc_app_core::studio::transport::StatusTone as CoreStatusTone;
 use videorc_kit::badge::{Badge, BadgeVariant, plate_shadows};
@@ -64,6 +65,7 @@ use super::status::status_bar;
 use crate::app::hide::HideFromStream;
 use crate::app::menus::ToggleStreamManager;
 use crate::platform;
+use crate::screens::screen_privacy::{self, ShowsScreenPrivacy};
 use crate::screens::stream_manager::SharedStudio;
 
 actions!(stream_manager, [ShowSidekick, SearchChat, WriteInChat]);
@@ -524,8 +526,7 @@ pub struct StreamManager {
     hidden: bool,
     hide_method: HideMethod,
     /// Hide screen (frost) state from `screen.privacy.*`.
-    screen_hidden: bool,
-    screen_blocked: Option<String>,
+    privacy: HeardScreenPrivacy,
     /// `None` while loading; empty when Images has none.
     banners: Option<Vec<BannerRow>>,
     /// `None` while loading; empty when Sounds has none.
@@ -543,6 +544,16 @@ pub struct StreamManager {
     _sidekick: Subscription,
     /// Activity's Thank in chat prefill (P988).
     _activity: Subscription,
+}
+
+impl ShowsScreenPrivacy for StreamManager {
+    fn heard_privacy(&mut self) -> &mut HeardScreenPrivacy {
+        &mut self.privacy
+    }
+
+    fn privacy_moved(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+    }
 }
 
 impl StreamManager {
@@ -707,29 +718,6 @@ impl StreamManager {
             }
         })
         .detach();
-        // Hide screen: seed from `screen.privacy.get`.
-        {
-            let studio = studio.clone();
-            let runtime = runtime.clone();
-            cx.spawn(async move |this, cx| {
-                let answer = runtime
-                    .spawn(async move {
-                        studio
-                            .backend()
-                            .request("screen.privacy.get", Value::Null)
-                            .await
-                    })
-                    .await;
-                let Ok(Ok(value)) = answer else {
-                    return;
-                };
-                let Ok(privacy) = serde_json::from_value::<ScreenPrivacy>(value) else {
-                    return;
-                };
-                let _ = this.update(cx, |sm, cx| sm.apply_screen_privacy(privacy, cx));
-            })
-            .detach();
-        }
         // Banners menu: seed from `banners.list`.
         {
             let studio = studio.clone();
@@ -768,7 +756,7 @@ impl StreamManager {
             })
             .detach();
         }
-        Self {
+        let mut manager = Self {
             _tab_focus: crate::app::tab_focus::install(window, cx),
             frame,
             studio,
@@ -799,8 +787,7 @@ impl StreamManager {
             pinned,
             hidden,
             hide_method,
-            screen_hidden: false,
-            screen_blocked: None,
+            privacy: HeardScreenPrivacy::default(),
             banners: None,
             sounds: None,
             smoke_marker: None,
@@ -809,7 +796,10 @@ impl StreamManager {
             _screen_frame_settle: None,
             _sidekick: sidekick_events,
             _activity: activity_events,
-        }
+        };
+        let (studio, runtime) = (manager.studio.clone(), manager.runtime.clone());
+        screen_privacy::watch(&mut manager, studio, runtime, cx);
+        manager
     }
 
     fn schedule_screen_frame_persist(&mut self, cx: &mut Context<Self>) {
@@ -963,14 +953,8 @@ impl StreamManager {
         .detach();
     }
 
-    fn apply_screen_privacy(&mut self, privacy: ScreenPrivacy, cx: &mut Context<Self>) {
-        self.screen_hidden = privacy.hidden;
-        self.screen_blocked = privacy.unavailable;
-        cx.notify();
-    }
-
     fn set_screen_hidden(&mut self, hide: bool, cx: &mut Context<Self>) {
-        if self.screen_blocked.is_some() {
+        if self.privacy.now().unavailable.is_some() {
             return;
         }
         let studio = self.studio.clone();
@@ -986,7 +970,7 @@ impl StreamManager {
             let Ok(privacy) = serde_json::from_value::<ScreenPrivacy>(value) else {
                 return;
             };
-            let _ = this.update(cx, |sm, cx| sm.apply_screen_privacy(privacy, cx));
+            let _ = this.update(cx, |sm, cx| screen_privacy::answered(sm, privacy, cx));
         })
         .detach();
     }
@@ -1578,8 +1562,8 @@ impl Render for StreamManager {
         let pinned = self.pinned;
         let hidden = self.hidden;
         let hide_method = self.hide_method;
-        let screen_hidden = self.screen_hidden;
-        let screen_blocked = self.screen_blocked.clone();
+        let screen_hidden = self.privacy.now().hidden;
+        let screen_blocked = self.privacy.now().unavailable.clone();
         let this = cx.entity().downgrade();
         let pin = this.clone();
         let hide = this.clone();
@@ -1666,7 +1650,7 @@ impl Render for StreamManager {
                     .child({
                         let this = cx.entity().downgrade();
                         let layout = self.stats_layout.clone();
-                        let hidden = self.screen_hidden;
+                        let hidden = self.privacy.now().hidden;
                         let history_stats = self.history.as_ref().map(|past| {
                             let mut stats = self.stats.clone();
                             stats.apply_history(past);

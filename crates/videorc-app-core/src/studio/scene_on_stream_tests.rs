@@ -479,3 +479,72 @@ fn the_screen_recording_alert_shows_while_the_grant_is_missing() {
         None
     );
 }
+
+fn privacy(generation: u64) -> ScreenPrivacy {
+    ScreenPrivacy {
+        // The engine's count: 1 the first hide, 2 its show, 3 the next hide.
+        hidden: generation % 2 == 1,
+        generation,
+        ..ScreenPrivacy::default()
+    }
+}
+
+/// #3323's review: a hide's answer waits for the captures to be covered, so
+/// it can arrive after the show's. The view keeps saying the screen is on.
+#[test]
+fn a_late_answer_never_brings_an_older_hide_state_back() {
+    let mut heard = HeardScreenPrivacy::default();
+    // Both events, the show's answer, then the hide's.
+    assert!(heard.told(privacy(1)) && heard.told(privacy(2)));
+    assert!(!heard.answered(privacy(2)), "nothing new");
+    assert!(!heard.answered(privacy(1)));
+    assert!(!heard.now().hidden);
+    // The other way round: a show's answer after the next hide.
+    assert!(heard.told(privacy(3)));
+    assert!(!heard.answered(privacy(2)));
+    assert!(heard.now().hidden);
+    // An event left behind by a newer answer does not land either.
+    assert!(heard.answered(privacy(4)));
+    assert!(!heard.told(privacy(3)));
+    assert!(!heard.now().hidden);
+}
+
+#[test]
+fn a_hide_state_read_never_lands_over_a_newer_one() {
+    let mut heard = HeardScreenPrivacy::default();
+    let started = heard.start_read();
+    assert!(heard.answered(privacy(1)));
+    assert!(!heard.read(started, privacy(0)));
+    assert!(heard.now().hidden);
+    // Old news does not cancel a read: only a read says why a hide is
+    // refused.
+    let started = heard.start_read();
+    assert!(!heard.answered(privacy(1)));
+    let refused = ScreenPrivacy {
+        unavailable: Some("legacy".to_string()),
+        ..privacy(2)
+    };
+    assert!(heard.read(started, refused));
+    assert_eq!(heard.now().unavailable.as_deref(), Some("legacy"));
+    // The streamer's own hide over a password manager's: the same
+    // generation, another reason.
+    assert!(heard.told(privacy(3)));
+    assert!(heard.told(ScreenPrivacy {
+        reason: Some(videorc_protocol::ScreenPrivacyReason::You),
+        ..privacy(3)
+    }));
+    assert!(heard.now().reason.is_some());
+}
+
+/// A restarted engine counts from zero again: its first hide is not older
+/// than the last one of the engine before it.
+#[test]
+fn a_restarted_engine_is_heard_again() {
+    let mut heard = HeardScreenPrivacy::default();
+    assert!(heard.told(privacy(8)));
+    let from_before = heard.start_read();
+    heard.reconnected();
+    assert!(!heard.read(from_before, privacy(8)));
+    assert!(heard.told(privacy(1)));
+    assert!(heard.now().hidden);
+}

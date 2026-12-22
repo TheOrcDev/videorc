@@ -17,7 +17,10 @@ use crate::state::AppState;
 /// The edge a command made, for what still has to follow it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Edge {
-    Hidden,
+    /// How many hides that makes (`ScreenPrivacyView::span`).
+    Hidden {
+        hides: u64,
+    },
     Shown,
 }
 
@@ -78,8 +81,11 @@ pub(crate) fn apply(state: &AppState, command: ClientCommand) -> Applied {
                 tell,
             ) {
                 Ok(privacy) => Applied {
+                    // Generations count hides and shows: 1, 3, 5 are hides.
+                    edge: Some(Edge::Hidden {
+                        hides: privacy.generation.div_ceil(2),
+                    }),
                     response: ServerResponse::ok(command.id, privacy),
-                    edge: Some(Edge::Hidden),
                 },
                 // The legacy FFmpeg graph grabs the display itself and never
                 // reads the gated stores: refuse, never succeed uncovered.
@@ -120,7 +126,7 @@ impl Applied {
         };
         let state = state.clone();
         let settled = tokio::task::spawn_blocking(move || match edge {
-            Edge::Hidden => crate::preview_screen::hold_screen_now(&state),
+            Edge::Hidden { .. } => crate::preview_screen::hold_screen_now(&state),
             Edge::Shown => crate::preview_screen::release_screen_now(&state),
         })
         .await;
@@ -134,7 +140,9 @@ impl Applied {
     /// after the answer on a socket.
     pub(crate) async fn settle_zoom(edge: AppliedEdge, state: &AppState) {
         match edge.0 {
-            Some(Edge::Hidden) => crate::compositor::settle_focus_zoom_after_hide(state).await,
+            Some(Edge::Hidden { hides }) => {
+                crate::compositor::settle_focus_zoom_after_hide(state, hides).await;
+            }
             Some(Edge::Shown) => crate::compositor::settle_focus_zoom(state).await,
             None => {}
         }

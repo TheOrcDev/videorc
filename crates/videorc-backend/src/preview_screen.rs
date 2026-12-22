@@ -1143,12 +1143,19 @@ pub struct PreviewScreenD3D11FrameSource {
 
 #[cfg(target_os = "windows")]
 impl PreviewScreenD3D11FrameSource {
+    /// The capture's newest texture. The gate closes before `screen.hide`
+    /// covers the stores, so a hidden screen is covered here first: the
+    /// recording can never read the live texture in between.
     pub fn latest_frame(&self) -> Option<FrameHandle<PreviewScreenPixelFormat>> {
-        self.shared
+        let mut guard = self
+            .shared
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .d3d11_frame_store
-            .latest()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.privacy.view().hidden {
+            let cpu = frost_cpu_store_now(&mut guard);
+            frost_d3d11_store_like_cpu(&mut guard, cpu);
+        }
+        guard.d3d11_frame_store.latest()
     }
 
     /// A handle the recording stop path keeps so it can release the consumer
@@ -1797,6 +1804,18 @@ fn frost_d3d11_texture_into_store(
     }
 }
 
+/// [`frost_d3d11_store_now`] right after [`frost_cpu_store_now`], which
+/// answered `cpu`. The texture still reuses the CPU still's pixels when the
+/// sizes match, so the lock is held for one frost, not two.
+#[cfg(target_os = "windows")]
+fn frost_d3d11_store_like_cpu(guard: &mut PreviewScreenShared, cpu: bool) -> bool {
+    let cpu_still = guard
+        .frame_store
+        .latest()
+        .filter(|still| cpu && Some(still.storage_identity()) == guard.still_identity);
+    frost_d3d11_store_now(guard, cpu_still.as_ref())
+}
+
 #[cfg(target_os = "windows")]
 fn frost_d3d11_store_now(
     guard: &mut PreviewScreenShared,
@@ -1878,15 +1897,8 @@ impl crate::screen_privacy::ScreenPrivacyStore for StdMutex<PreviewScreenShared>
         let locked = started.elapsed();
         let cpu = frost_cpu_store_now(&mut guard);
         let cpu_done = started.elapsed();
-        // The texture still reuses the CPU still's pixels when the sizes match,
-        // so the lock is held for one frost, not two.
         #[cfg(target_os = "windows")]
-        let cpu_still = guard
-            .frame_store
-            .latest()
-            .filter(|still| cpu && Some(still.storage_identity()) == guard.still_identity);
-        #[cfg(target_os = "windows")]
-        let texture = frost_d3d11_store_now(&mut guard, cpu_still.as_ref());
+        let texture = frost_d3d11_store_like_cpu(&mut guard, cpu);
         #[cfg(not(target_os = "windows"))]
         let texture = false;
         drop(guard);
@@ -7961,6 +7973,92 @@ mod windows {
             );
             read(live(30), Instant::now());
             assert_eq!(on_air(&shared).bytes, live(30));
+        }
+
+        /// A texture of its own on WARP, as the capture hands them over.
+        fn texture() -> crate::frame_store::RetainedD3D11Texture {
+            use ::windows::Win32::Foundation::HMODULE;
+            use ::windows::Win32::Graphics::Direct3D::{
+                D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+            };
+            use ::windows::Win32::Graphics::Direct3D11::{
+                D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+                D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11CreateDevice,
+            };
+            use ::windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+            };
+            let mut device = None;
+            // SAFETY: valid out pointers.
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+            let description = D3D11_TEXTURE2D_DESC {
+                Width: W,
+                Height: H,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let pixels = live(200);
+            let initial = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: W * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut texture = None;
+            // SAFETY: the pixels outlive the call and fill the texture.
+            unsafe {
+                device
+                    .unwrap()
+                    .CreateTexture2D(&description, Some(&initial), Some(&mut texture))
+            }
+            .unwrap();
+            crate::frame_store::RetainedD3D11Texture::new(Arc::new(texture.unwrap()), 0)
+        }
+
+        /// The gate closes a moment before `screen.hide` covers the stores. A
+        /// recording that reads the texture store in between gets the still.
+        #[test]
+        fn a_recording_never_reads_the_live_texture_once_the_gate_is_closed() {
+            let (gate, shared) = hidden_store();
+            let now = || ScreenFrameTime::Captured(Instant::now());
+            publish_d3d11_texture_frame(&shared, W, H, texture(), now());
+            let source = PreviewScreenD3D11FrameSource {
+                shared: Arc::clone(&shared),
+                lease: PreviewScreenDirectD3d11ConsumerLease::acquire(&shared),
+            };
+            let on_air = source.latest_frame().unwrap().storage_identity();
+            gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+            let still = source.latest_frame().unwrap();
+            assert_ne!(still.storage_identity(), on_air, "the live texture");
+            assert!(still.source_d3d11_texture.is_some());
+            // `screen.hide` then finds the store covered: one still per hide.
+            crate::screen_privacy::ScreenPrivacyStore::cover_if_hidden(&*shared);
+            assert_eq!(
+                source.latest_frame().unwrap().storage_identity(),
+                still.storage_identity()
+            );
         }
 
         #[test]

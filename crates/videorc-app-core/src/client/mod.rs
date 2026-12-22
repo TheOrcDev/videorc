@@ -279,6 +279,17 @@ impl BackendClient {
     /// One untyped request on the open socket, for the methods the
     /// [`methods`] module does not type.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.request_with_turn(method, params, ()).await
+    }
+
+    /// [`Self::request`], dropping `turn` once the request is queued to the
+    /// backend ([`BackendSocket::request_with_turn`]).
+    pub async fn request_with_turn(
+        &self,
+        method: &str,
+        params: Value,
+        turn: impl Send,
+    ) -> Result<Value, RpcError> {
         #[cfg(debug_assertions)]
         {
             let intercepted = self
@@ -301,7 +312,9 @@ impl BackendClient {
             .shared
             .current_socket()
             .ok_or_else(|| RpcError::not_connected(method))?;
-        socket.request(method, params).await
+        socket
+            .request_with_turn(method, params, socket.timeout_for(method), turn)
+            .await
     }
 
     /// Debug-only smoke seam (`studio-cohost-parity-seed`): installs or updates

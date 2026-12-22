@@ -3851,15 +3851,16 @@ pub async fn settle_focus_zoom(state: &AppState) {
     }
 }
 
-/// [`settle_focus_zoom`] for a hide, which ends a zoom even when the Show
-/// came before this got the compositor's lock (a start can hold it).
-pub async fn settle_focus_zoom_after_hide(state: &AppState) {
+/// [`settle_focus_zoom`] for the `hides`th hide, which ends a zoom from
+/// before it even when the Show came before this got the compositor's lock (a
+/// start can hold it).
+pub async fn settle_focus_zoom_after_hide(state: &AppState, hides: u64) {
     let settled = {
         let compositor = state.compositor.lock().await;
         let hidden = state.screen_privacy.view().hidden;
         compositor
             .focus_zoom
-            .settle_after_hide(compositor.focus_zoom_world(hidden))
+            .settle_after_hide(hides, compositor.focus_zoom_world(hidden))
     };
     if let Some(status) = settled {
         state.emit_event(crate::focus_zoom::CHANGED_EVENT, status);
@@ -3871,12 +3872,15 @@ pub async fn set_focus_zoom(
     state: &AppState,
     params: crate::protocol::FocusZoomParams,
 ) -> crate::protocol::FocusZoomStatus {
-    let hidden = state.screen_privacy.view().hidden;
+    let privacy = state.screen_privacy.view();
+    let hidden = privacy.hidden;
     let status = {
         let compositor = state.compositor.lock().await;
+        // A hide since the last request ended that zoom, settled or not.
+        compositor.focus_zoom.end_asked_before(privacy.span);
         let available = compositor.focus_zoom_status(hidden).available;
         let next = next_focus_zoom_request(compositor.focus_zoom.request(), &params, available);
-        compositor.focus_zoom.set(next);
+        compositor.focus_zoom.set_after(privacy.span, next);
         let status = compositor.focus_zoom_status(hidden);
         compositor.focus_zoom.reported(&status);
         status

@@ -65,7 +65,7 @@ impl ScenesSection {
     ) {
         let next = PictureInputs::of(
             gallery.cards.iter().filter_map(|card| card.picture.clone()),
-            self.privacy.hidden,
+            self.privacy.now().hidden,
             busy,
         );
         let stills = &mut self.stills;

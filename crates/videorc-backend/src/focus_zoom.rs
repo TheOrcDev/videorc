@@ -410,6 +410,9 @@ pub struct FocusZoomControl {
 #[derive(Debug, Default)]
 struct FocusZoomState {
     request: FocusZoomRequest,
+    /// How many hides had happened when the request was made: a later hide
+    /// ends it, however late that hide gets here, and an earlier one never.
+    asked_after_hides: u64,
     animator: FocusZoomAnimator,
     /// A debug-only pointer that replaces the real one (`test.focusZoom.pointer`).
     pointer_override: Option<SourcePoint>,
@@ -472,9 +475,17 @@ impl FocusZoomControl {
         self.lock().request
     }
 
-    /// Store a new request; returns it as stored.
+    /// [`Self::set_after`], before any hide.
+    #[cfg(test)]
     pub fn set(&self, request: FocusZoomRequest) -> FocusZoomRequest {
+        self.set_after(0, request)
+    }
+
+    /// Store a new request, made when `hides` hides had happened
+    /// (`ScreenPrivacyView::span`); returns it as stored.
+    pub fn set_after(&self, hides: u64, request: FocusZoomRequest) -> FocusZoomRequest {
         let mut state = self.lock();
+        state.asked_after_hides = hides;
         state.request = FocusZoomRequest {
             level: clamp_level(request.level),
             ..request
@@ -616,17 +627,24 @@ impl FocusZoomControl {
         Some(status)
     }
 
-    /// [`Self::settle`] for a hide, with `world` as it is now: the hide ends
-    /// a zoom even when the Show came before this ran.
-    pub fn settle_after_hide(&self, world: FocusZoomWorld<'_>) -> Option<FocusZoomStatus> {
-        let ended = self.settle(FocusZoomWorld {
-            hidden: true,
-            ..world
-        });
-        if world.hidden {
-            ended
-        } else {
-            self.settle(world).or(ended)
+    /// [`Self::settle`] for the `hides`th hide, with `world` as it is now:
+    /// it ends a zoom from before it even when the Show came before this ran,
+    /// and leaves one asked for since that Show.
+    pub fn settle_after_hide(
+        &self,
+        hides: u64,
+        world: FocusZoomWorld<'_>,
+    ) -> Option<FocusZoomStatus> {
+        self.end_asked_before(hides);
+        self.settle(world)
+    }
+
+    /// Turn off a zoom asked for before the `hides`th hide.
+    pub fn end_asked_before(&self, hides: u64) {
+        let mut state = self.lock();
+        if state.request.on && state.asked_after_hides < hides {
+            state.request.on = false;
+            state.animator.reset();
         }
     }
 
@@ -1209,13 +1227,32 @@ mod tests {
         });
         let shown = world(Some(&with_screen), false, false, true);
         control.reported(&control.status(shown));
-        let told = control.settle_after_hide(shown).expect("told");
+        let told = control.settle_after_hide(1, shown).expect("told");
         assert!(told.available && !told.on, "the zoom came back: {told:?}");
         assert!(!control.request().on);
         // Still hidden: off, and it can't run.
         let hidden = world(Some(&with_screen), true, false, true);
-        let told = control.settle_after_hide(hidden).expect("told");
+        let told = control.settle_after_hide(2, hidden).expect("told");
         assert!(!told.available && !told.on);
+    }
+
+    /// A hide's settling can wait behind a start. A zoom the streamer asked
+    /// for after the Show is not that hide's to end; the next hide ends it.
+    #[test]
+    fn a_late_hide_never_ends_a_zoom_asked_for_after_the_show() {
+        let control = FocusZoomControl::default();
+        let with_screen = scene(vec![source("screen", SceneSourceKind::Screen)]);
+        let shown = world(Some(&with_screen), false, false, true);
+        let on = FocusZoomRequest {
+            on: true,
+            ..FocusZoomRequest::default()
+        };
+        control.set_after(1, on);
+        control.reported(&control.status(shown));
+        assert_eq!(control.settle_after_hide(1, shown), None);
+        assert!(control.request().on, "the first hide ended the later zoom");
+        assert!(!control.settle_after_hide(2, shown).expect("told").on);
+        assert!(!control.request().on);
     }
 
     #[test]

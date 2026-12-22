@@ -291,6 +291,21 @@ pub trait StudioBackend: Send + Sync + 'static {
         let _ = params;
         async move { Err(RpcError::not_connected(method)) }
     }
+    /// [`Self::scene_request`], dropping `turn` once nothing sent later can
+    /// reach the backend first. A backend that can't tell holds it until the
+    /// answer: the order is kept, only slower.
+    fn scene_request_with_turn(
+        &self,
+        method: &'static str,
+        params: Value,
+        turn: impl Send + 'static,
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send {
+        async move {
+            let answer = self.scene_request(method, params).await;
+            drop(turn);
+            answer
+        }
+    }
     /// Plan 220 S3.5a: the Livestream page's requests by name (the platform
     /// accounts, the stream keys, X Live), as the backend's JSON. A backend
     /// without them (a test fake) answers nothing.
@@ -525,6 +540,15 @@ impl StudioBackend for BackendClient {
 
     async fn scene_request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
         self.request(method, params).await
+    }
+
+    async fn scene_request_with_turn(
+        &self,
+        method: &'static str,
+        params: Value,
+        turn: impl Send + 'static,
+    ) -> Result<Value, RpcError> {
+        self.request_with_turn(method, params, turn).await
     }
 
     async fn livestream_request(

@@ -8,10 +8,7 @@
 //! A press takes its [`ScreenPrivacyTurn`] as it happens, and sends when the
 //! presses before it are sent. It never waits for their answers.
 
-use std::future::{Future, poll_fn};
-use std::pin::pin;
 use std::sync::Mutex;
-use std::task::Poll;
 
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -53,8 +50,8 @@ pub(super) struct ScreenPrivacyPresses {
     last: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
-/// A press's place in the order. Dropped (the press was sent, or gave up),
-/// the next press goes.
+/// A press's place in the order. Dropped (the press is in the engine's queue,
+/// or gave up), the next press goes.
 #[derive(Debug)]
 #[must_use = "take the turn as the press happens, then send with it"]
 pub struct ScreenPrivacyTurn {
@@ -108,17 +105,9 @@ impl<B: StudioBackend> Studio<B> {
             Some(reason) => (SCREEN_HIDE_METHOD, json!({ "reason": reason })),
             None => (SCREEN_SHOW_METHOD, Value::Null),
         };
-        // A request is in the socket's queue after its first poll
-        // (unconstrained, so that poll cannot be put off).
-        let mut request = pin!(tokio::task::unconstrained(
-            self.backend().scene_request(method, params)
-        ));
-        let first = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
-        drop(turn);
-        match first {
-            Poll::Ready(answer) => answer,
-            Poll::Pending => request.await,
-        }
+        self.backend()
+            .scene_request_with_turn(method, params, turn)
+            .await
     }
 
     async fn read_screen_privacy(&self) -> Result<(Value, ScreenPrivacy), RpcError> {
