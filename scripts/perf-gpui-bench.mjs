@@ -26,8 +26,9 @@
 //   and bytes a second on a listener of its own. On Windows the app picks the
 //   first display itself, so this window shows a live screen capture: read
 //   `sources`, recorded with every window, before calling a scene empty.
-// - static: the same with the capture hidden in the layout, so the scene
-//   draws nothing that moves (plan 272).
+// - static: the same with the capture and the camera hidden in the layout, so
+//   the scene draws nothing that moves (plan 272). A window that still drew one,
+//   or could not say, is an error and gives no number.
 // - idle-pattern: the same with the test pattern moving in the preview.
 // - record: CPU while recording the test pattern (Space, as a person does);
 //   stop → final file ready; the backend's own stop phases.
@@ -80,6 +81,7 @@ import {
   checkBudgets,
   summarizeAll,
   cpuBetween,
+  drawnSources,
   parsePsRows,
   parseTimelineMarks,
   parseTopMem,
@@ -477,19 +479,12 @@ function eventCounter(ws) {
   }
 }
 
-/** One measured window: CPU by role, redraws a second, events, memory, load. */
-/** What the scene draws, so a report never has to guess (kinds and rates, no ids). */
+/** What the scene draws, so a report never has to guess. */
 async function compositorSources(session) {
-  const status = await session.rpc('compositor.status').catch(() => null)
-  return (
-    status?.sources?.map(({ kind, state, sourceFps }) => ({
-      kind,
-      state,
-      sourceFps: sourceFps ?? null
-    })) ?? null
-  )
+  return drawnSources(await session.rpc('compositor.status').catch(() => null))
 }
 
+/** One measured window: CPU by role, redraws a second, events, memory, load. */
 async function measureWindow(session, seconds, { events, preview = false } = {}) {
   await session.command('main-window-focus').catch(() => undefined)
   await sleep(500)
@@ -740,14 +735,24 @@ async function quietRun({ args, runDir, results }) {
     if (args.phases.includes('static'))
       await step('static', async () => {
         await setClips(session, false)
-        const show = (capture) =>
-          session.command('studio-scene-layout', {
-            patch: { sourceVisibility: { camera: true, capture } }
-          })
-        await show(false)
-        await sleep(args.settleS * 1000)
-        r.idleStatic = await measureWindow(session, args.idleS, { events, preview: true })
-        await show(true)
+        const show = (sourceVisibility) =>
+          session.command('studio-scene-layout', { patch: { sourceVisibility } })
+        // A seeded profile may hide a source itself: put back what was there.
+        const before = (await session.rpc('compositor.status'))?.sceneLayout?.sourceVisibility
+        if (!before) throw new Error('the scene layout has no source visibility to put back')
+        let measured
+        try {
+          await show({ camera: false, capture: false })
+          await sleep(args.settleS * 1000)
+          measured = await measureWindow(session, args.idleS, { events, preview: true })
+        } finally {
+          await show(before)
+        }
+        if (measured.sources?.length !== 0)
+          throw new Error(
+            `the window was not proven static: sources ${JSON.stringify(measured.sources)}`
+          )
+        r.idleStatic = measured
         log(
           `static: CPU ${percent(r.idleStatic.cpu.totalPct)} % (${JSON.stringify(r.idleStatic.cpu.byRolePct)}), redraws ${r.idleStatic.redrawsPerSecond}/s, sources ${JSON.stringify(r.idleStatic.sources)}${previewSuffix(r.idleStatic)} (load ${r.idleStatic.load1.before})`
         )
