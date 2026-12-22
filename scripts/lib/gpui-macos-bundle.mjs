@@ -257,6 +257,17 @@ export function createBundleSymlinks(contentsDir, links = bundleSymlinks(), fsOp
 }
 
 /**
+ * Plan 280: private `.dSYM` archive written beside `Videorc.app` (never inside
+ * the bundle, update zip, or DMG) for permanent private release storage.
+ */
+export function symbolsArchiveFileName(version) {
+  if (!isBundleVersion(version)) {
+    throw new Error(`not a release version: ${JSON.stringify(version)}`)
+  }
+  return `${APP_NAME}-${version}-mac-arm64-symbols.tar.gz`
+}
+
+/**
  * Plan 280: `dsymutil` and `strip` arguments to split DWARF symbols into a
  * sibling `.dSYM` bundle outside `Videorc.app` and strip local symbols (`-x`)
  * from the staged Mach-O binary before signing. Pure.

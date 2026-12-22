@@ -257,6 +257,34 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
 
 ## Publishing (OWNER ONLY, every step)
 
+- **Archive and verify private debug symbols first (Plan 280, before any cleanup or public upload).**
+  `package:gpui:macos` splits `.dSYM` bundles into `<dir>/symbols/` and writes
+  `<dir>/Videorc-<V'>-mac-arm64-symbols.tar.gz` plus `<dir>/symbols-manifest.json`
+  outside `Videorc.app`. Before cleaning `<dir>` or publishing the feed, store
+  them permanently in private release storage (never under `releases/`,
+  `updates/`, or `changelog/`) and verify the final signed/stapled binaries match:
+  ```sh
+  pnpm release:symbols:upload -- --platform macos \
+    --file <dir>/Videorc-<V'>-mac-arm64-symbols.tar.gz \
+    --manifest <dir>/symbols-manifest.json \
+    --release-id <V'>-beta.<N> --source-commit <sha> \
+    --upload --confirm-release-id <V'>-beta.<N>
+  pnpm release:symbols:verify -- --platform macos \
+    --app <dir>/Videorc.app \
+    --release-id <V'>-beta.<N> --source-commit <sha>
+  ```
+  - **Windows:** download the 1-day `gpui-windows-symbols-*` handoff artifact
+    from `sign-windows-alpha.yml` (`gpui-build`), archive it privately with
+    `pnpm release:symbols:upload -- --platform windows --file <symbols-dir>/Videorc-<V>-win-x64-symbols.zip --manifest <symbols-dir>/symbols-manifest.json --release-id <V>-beta.<N> --source-commit <sha> --upload --confirm-release-id <V>-beta.<N>`,
+    and verify against the unpacked signed staging folder with
+    `pnpm release:symbols:verify -- --platform windows --app <dir> --release-id <V>-beta.<N> --source-commit <sha>`
+    before running `release:upload:gpui:windows`.
+  - **Linux:** `release-linux-alpha.yml` (`app=gpui`) automatically stores
+    `symbols/Videorc-<V>-linux-x64-symbols.tar.gz` and `symbols/symbols-manifest.json`
+    under the immutable private candidate prefix
+    `candidates/linux-alpha/<releaseId>/<sourceCommit>/gpui/symbols/`; they are
+    never copied to public `releases/linux-*` downloads.
+
 - Credentials are the macOS release ones of this skill: `VIDEORC_RELEASE_UPLOAD_*`
   for every configured origin, host-only endpoints, mirrors first and the primary
   last, the same `release:sync:origins` replay for a blocked mirror.

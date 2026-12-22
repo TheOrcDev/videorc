@@ -311,6 +311,10 @@ jobs:
       - name: Build unsigned Linux AppImage
         if: ${{ inputs.app == 'electron' }}
         env:
+          # Plan 280: Electron's packager does not split/strip ELF debuginfo;
+          # keep release debuginfo off here so videorc-backend never ships
+          # embedded DWARF tables in an Electron Linux build.
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
           VIDEORC_LINUX_ACCEPTANCE_STATUS: pending
           VIDEORC_LINUX_RELEASE_STAGE: candidate
           VIDEORC_RELEASE_ID: ${{ inputs.release_id }}

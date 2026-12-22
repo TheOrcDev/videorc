@@ -520,6 +520,9 @@ pub fn current_executable_build_id() -> Option<String> {
     parse_macho_uuid(bytes)
 }
 
+// Windows panic records omit `build_id` (matched offline by `appVersion` +
+// release commit in `symbols-manifest.json`; native WER minidumps embed the
+// PE CodeView PDB GUID and age directly).
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn current_executable_build_id() -> Option<String> {
     None

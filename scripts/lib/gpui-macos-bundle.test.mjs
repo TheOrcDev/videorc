@@ -18,7 +18,8 @@ import {
   isBundleVersion,
   matchesFilter,
   plistXml,
-  splitAndStripMachOArgs
+  splitAndStripMachOArgs,
+  symbolsArchiveFileName
 } from './gpui-macos-bundle.mjs'
 import { readLinkPosix, symlinkSkipReason } from './test-symlink-support.mjs'
 
@@ -189,6 +190,8 @@ test('the MCP bridge compat link matches Electron Resources path', () => {
 
 test('splitAndStripMachOArgs extracts a dSYM bundle before stripping local symbols', () => {
   assert.equal(SYMBOLS_DIR, 'symbols')
+  assert.equal(symbolsArchiveFileName('0.39.11'), 'Videorc-0.39.11-mac-arm64-symbols.tar.gz')
+  assert.throws(() => symbolsArchiveFileName('0.39'))
   assert.deepEqual(
     splitAndStripMachOArgs({
       binary: '/stage/Videorc.app/Contents/MacOS/Videorc',

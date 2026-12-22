@@ -212,6 +212,17 @@ export function appImageFileName(version) {
 }
 
 /**
+ * Plan 280: private symbol archive written beside the AppImage (never inside
+ * it) and stored permanently in private release storage.
+ */
+export function symbolsArchiveFileName(version) {
+  if (!isPackageVersion(version)) {
+    throw new Error(`not a release version: ${JSON.stringify(version)}`)
+  }
+  return `${APP_NAME}-${version}-linux-x64-symbols.tar.gz`
+}
+
+/**
  * mksquashfs's arguments, electron-builder's own (`appImageUtil.js`): the
  * image starts after the runtime (`-offset`), every file owned by root, no
  * xattrs or fragments, default compression.

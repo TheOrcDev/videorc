@@ -24,6 +24,7 @@
 // (an isolated profile), or `open <out>/Videorc.app`.
 
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -39,8 +40,14 @@ import {
   infoPlistValues,
   matchesFilter,
   plistXml,
-  splitAndStripMachOArgs
+  splitAndStripMachOArgs,
+  symbolsArchiveFileName
 } from './lib/gpui-macos-bundle.mjs'
+import {
+  SYMBOLS_MANIFEST_FILENAME,
+  buildSymbolsManifest,
+  parseMachoUuidFromDwarfdump
+} from './lib/gpui-release-symbols.mjs'
 import { minosProblems, minosSummary } from './lib/macos-minos.mjs'
 import { scanApp } from './check-macos-minos.mjs'
 
@@ -111,6 +118,10 @@ function copyFile(from, to) {
   fs.mkdirSync(path.dirname(to), { recursive: true })
   fs.copyFileSync(from, to)
   fs.chmodSync(to, fs.statSync(from).mode & 0o777)
+}
+
+function sha256File(file) {
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 }
 
 function main() {
@@ -199,6 +210,7 @@ function main() {
     [BACKEND]: path.join(binaries, BACKEND),
     [BRIDGE]: bridge
   }
+  const manifestEntries = []
   for (const name of [EXECUTABLE, BACKEND, BRIDGE]) {
     const file = path.join(contents, 'MacOS', name)
     if (!fs.existsSync(file)) continue
@@ -211,6 +223,29 @@ function main() {
       execFileSync('/usr/bin/dsymutil', args.dsymutil, { stdio: 'pipe' })
     }
     execFileSync('/usr/bin/strip', args.strip, { stdio: 'pipe' })
+    const binaryUuid = parseMachoUuidFromDwarfdump(
+      execFileSync('/usr/bin/dwarfdump', ['--uuid', file], { encoding: 'utf8', stdio: 'pipe' })
+    )
+    const dsymUuid = parseMachoUuidFromDwarfdump(
+      execFileSync('/usr/bin/dwarfdump', ['--uuid', dsymPath], { encoding: 'utf8', stdio: 'pipe' })
+    )
+    if (!binaryUuid || binaryUuid !== dsymUuid) {
+      throw new Error(
+        `Contents/MacOS/${name} UUID mismatch after symbol split (binary=${binaryUuid}, dSYM=${dsymUuid})`
+      )
+    }
+    const dwarfFile = path.join(dsymPath, 'Contents', 'Resources', 'DWARF', name)
+    if (!fs.existsSync(dwarfFile)) {
+      throw new Error(`missing DWARF payload inside ${dsymPath}`)
+    }
+    manifestEntries.push({
+      binary: name,
+      symbolFile: `${SYMBOLS_DIR}/${name}.dSYM/Contents/Resources/DWARF/${name}`,
+      idKind: 'macho-uuid',
+      id: binaryUuid,
+      sizeBytes: fs.statSync(dwarfFile).size,
+      sha256: sha256File(dwarfFile)
+    })
   }
 
   const plist = path.join(contents, 'Info.plist')
@@ -237,11 +272,30 @@ function main() {
   fs.renameSync(partial, app)
   fs.rmSync(symbolsDir, { recursive: true, force: true })
   fs.renameSync(symbolsPartial, symbolsDir)
+  const symbolsArchive = path.join(out, symbolsArchiveFileName(version))
+  const symbolsArchivePartial = `${symbolsArchive}.partial`
+  fs.rmSync(symbolsArchivePartial, { force: true })
+  execFileSync('/usr/bin/tar', ['-czf', symbolsArchivePartial, '-C', out, SYMBOLS_DIR], {
+    stdio: 'pipe'
+  })
+  fs.renameSync(symbolsArchivePartial, symbolsArchive)
+  const symbolsManifestPath = path.join(out, SYMBOLS_MANIFEST_FILENAME)
+  const symbolsManifest = buildSymbolsManifest({
+    platform: 'macos',
+    version,
+    archive: path.basename(symbolsArchive),
+    archiveSha256: sha256File(symbolsArchive),
+    archiveSizeBytes: fs.statSync(symbolsArchive).size,
+    entries: manifestEntries
+  })
+  fs.writeFileSync(symbolsManifestPath, `${JSON.stringify(symbolsManifest, null, 2)}\n`)
 
   for (const warning of warnings) console.warn(`[package-gpui-macos] ${warning}`)
   console.log(`[package-gpui-macos] ${app} (${values.CFBundleShortVersionString}, unsigned)`)
   console.log(`[package-gpui-macos] binaries from ${binaries}`)
-  console.log(`[package-gpui-macos] symbols in ${symbolsDir}`)
+  console.log(
+    `[package-gpui-macos] symbols in ${symbolsDir} (${symbolsArchive}, ${symbolsManifestPath})`
+  )
   console.log(
     `[package-gpui-macos] run: "${path.join(app, 'Contents/MacOS', EXECUTABLE)}" --profile <dir>`
   )

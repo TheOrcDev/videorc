@@ -578,6 +578,7 @@ jobs:
       - name: Build unsigned GPUI staging payload
         shell: pwsh
         env:
+          VERSION: ${{ steps.source.outputs.version }}
           # The same bundled-OAuth secrets the Electron candidate build
           # compiles into the backend, by the same names.
           VIDEORC_BUNDLED_TWITCH_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_TWITCH_CLIENT_ID }}
@@ -608,6 +609,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release GPUI app build failed.' }
           pnpm package:gpui:windows -- --stage-only
           if ($LASTEXITCODE -ne 0) { throw 'GPUI staging failed.' }
+          # Plan 280: archive release PDBs outside win-unpacked, verify none
+          # contain bundled OAuth secrets (public-repo Actions handoff guard),
+          # and record each binary's PE CodeView RSDS GUID+age in symbols-manifest.json.
+          $symbolsZip = Join-Path 'target/gpui-package/windows' "Videorc-$($env:VERSION)-win-x64-symbols.zip"
+          if (Test-Path -LiteralPath $symbolsZip) { Remove-Item -Force -LiteralPath $symbolsZip }
+          $pdbFiles = @('target/release/Videorc.pdb', 'target/release/videorc-backend.pdb', 'target/release/videorc-mcp.pdb')
+          foreach ($pdb in $pdbFiles) {
+            if (-not (Test-Path -LiteralPath $pdb)) { throw "Missing release PDB: $pdb." }
+          }
+          Compress-Archive -Path $pdbFiles -DestinationPath $symbolsZip -CompressionLevel Optimal
+          node scripts/build-windows-symbols-manifest.mjs --binaries target/release --staged target/gpui-package/windows/win-unpacked --archive $symbolsZip --out target/gpui-package/windows --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'Windows symbols manifest or secret scan failed.' }
       - name: Hash-bind the unsigned GPUI staging payload
         id: handoff
         shell: pwsh
@@ -665,6 +678,18 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           include-hidden-files: true
+          overwrite: false
+          retention-days: 1
+      - name: Upload one-day secret-scanned Windows GPUI PDB symbols handoff
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gpui-windows-symbols-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip
+            target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip.sha256
+            target/gpui-package/windows/symbols-manifest.json
+          if-no-files-found: error
+          compression-level: 0
           overwrite: false
           retention-days: 1
   gpui-sign:

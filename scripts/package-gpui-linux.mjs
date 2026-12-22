@@ -64,8 +64,15 @@ import {
   matchesFilter,
   mksquashfsArgs,
   packageCopies,
-  splitAndStripElfArgs
+  splitAndStripElfArgs,
+  symbolsArchiveFileName
 } from './lib/gpui-linux-package.mjs'
+import {
+  SYMBOLS_MANIFEST_FILENAME,
+  buildSymbolsManifest,
+  parseElfGnuBuildIdFromReadelf,
+  scanFilesForBundledSecrets
+} from './lib/gpui-release-symbols.mjs'
 import { formatSha256File } from './lib/linux-alpha-release.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -310,11 +317,15 @@ async function main() {
   // (outside the AppDir/AppImage) and strip the staged ELF binaries so crash
   // reports stay offline-symbolicatable without shipping symbol tables.
   const symbolsDir = path.join(out, SYMBOLS_DIR)
+  const symbolsArchive = path.join(out, symbolsArchiveFileName(version))
+  const symbolsManifestPath = path.join(out, SYMBOLS_MANIFEST_FILENAME)
   let symbolsWritten = false
   if (process.platform === 'linux') {
     const symbolsPartial = path.join(out, `${SYMBOLS_DIR}.partial`)
     fs.rmSync(symbolsPartial, { recursive: true, force: true })
     fs.mkdirSync(symbolsPartial, { recursive: true })
+    const manifestEntries = []
+    const debugFiles = []
     for (const name of [EXECUTABLE, BACKEND, BRIDGE]) {
       const file = path.join(partial, name)
       if (!fs.existsSync(file)) continue
@@ -323,10 +334,47 @@ async function main() {
       run('objcopy', args.extract)
       fs.chmodSync(debugFile, 0o644)
       run('objcopy', args.strip)
+      const binaryId = parseElfGnuBuildIdFromReadelf(run('readelf', ['-n', file]).stdout)
+      const debugId = parseElfGnuBuildIdFromReadelf(run('readelf', ['-n', debugFile]).stdout)
+      if (!binaryId || binaryId !== debugId) {
+        throw new Error(
+          `${name} GNU Build ID mismatch after symbol split (binary=${binaryId}, debug=${debugId})`
+        )
+      }
+      manifestEntries.push({
+        binary: name,
+        symbolFile: `${SYMBOLS_DIR}/${name}.debug`,
+        idKind: 'elf-gnu-build-id',
+        id: binaryId,
+        sizeBytes: fs.statSync(debugFile).size,
+        sha256: sha256File(debugFile)
+      })
+      debugFiles.push(debugFile)
       symbolsWritten = true
+    }
+    const secretScan = await scanFilesForBundledSecrets({ files: debugFiles })
+    if (!secretScan.ok) {
+      throw new Error(
+        `refusing to package Linux symbols (bundled OAuth secret detected):\n- ${secretScan.findings.join('\n- ')}`
+      )
     }
     fs.rmSync(symbolsDir, { recursive: true, force: true })
     fs.renameSync(symbolsPartial, symbolsDir)
+    if (symbolsWritten) {
+      const archivePartial = `${symbolsArchive}.partial`
+      fs.rmSync(archivePartial, { force: true })
+      run('tar', ['-czf', archivePartial, '-C', out, SYMBOLS_DIR])
+      fs.renameSync(archivePartial, symbolsArchive)
+      const manifest = buildSymbolsManifest({
+        platform: 'linux',
+        version,
+        archive: path.basename(symbolsArchive),
+        archiveSha256: sha256File(symbolsArchive),
+        archiveSizeBytes: fs.statSync(symbolsArchive).size,
+        entries: manifestEntries
+      })
+      fs.writeFileSync(symbolsManifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+    }
   }
 
   fs.writeFileSync(path.join(partial, DESKTOP_FILE), desktopEntryText({ version }))
@@ -345,7 +393,7 @@ async function main() {
   console.log(`[package-gpui-linux] ${packageRoot} (${version}, unsigned)`)
   console.log(`[package-gpui-linux] binaries from ${binaries}`)
   if (symbolsWritten) {
-    console.log(`[package-gpui-linux] symbols in ${symbolsDir}`)
+    console.log(`[package-gpui-linux] symbols in ${symbolsDir} (${symbolsArchive})`)
   }
   console.log(
     `[package-gpui-linux] run on Linux: "${path.join(packageRoot, EXECUTABLE)}" --profile <dir>`

@@ -27,7 +27,8 @@ import {
   matchesFilter,
   mksquashfsArgs,
   packageCopies,
-  splitAndStripElfArgs
+  splitAndStripElfArgs,
+  symbolsArchiveFileName
 } from './gpui-linux-package.mjs'
 import { LINUX_LIBRARY, LINUX_STAGED_FILES } from './onnxruntime-pin.mjs'
 
@@ -222,6 +223,8 @@ test('the hicolor icon is where AppImage tools look', () => {
 
 test('splitAndStripElfArgs extracts separate debug symbols before stripping', () => {
   assert.equal(SYMBOLS_DIR, 'symbols')
+  assert.equal(symbolsArchiveFileName('0.39.11'), 'Videorc-0.39.11-linux-x64-symbols.tar.gz')
+  assert.throws(() => symbolsArchiveFileName('0.39'))
   assert.deepEqual(
     splitAndStripElfArgs({ binary: '/stage/Videorc', debugFile: '/out/symbols/Videorc.debug' }),
     {

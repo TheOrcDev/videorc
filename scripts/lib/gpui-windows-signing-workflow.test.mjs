@@ -229,6 +229,26 @@ test('NSIS is unpacked only with the lockfile’s 7zip-bin, itself hash-checked'
   )
 })
 
+test('Plan 280: gpui-build archives secret-scanned PDB symbols outside win-unpacked for 1 day only', () => {
+  const build = sign.jobs['gpui-build']
+  const buildStep = build.steps.find((step) =>
+    /^Build unsigned GPUI staging payload/.test(step.name)
+  )
+  assert.match(buildStep.run, /Videorc-\$\(\$env:VERSION\)-win-x64-symbols\.zip/)
+  assert.match(buildStep.run, /build-windows-symbols-manifest\.mjs/)
+  const symUpload = build.steps.find((step) =>
+    /^Upload one-day secret-scanned Windows GPUI PDB symbols handoff/.test(step.name)
+  )
+  assert.ok(symUpload, 'missing PDB symbols handoff upload step')
+  assert.equal(symUpload.with['retention-days'], 1)
+  assert.equal(symUpload.with['if-no-files-found'], 'error')
+  assert.deepEqual(symUpload.with.path.trim().split('\n'), [
+    'target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip',
+    'target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip.sha256',
+    'target/gpui-package/windows/symbols-manifest.json'
+  ])
+})
+
 test('the signed upload names the exact installer, and no GPUI run block holds an expression', () => {
   const upload = gpuiSign.steps.find((step) => /^Upload the signed GPUI installer/.test(step.name))
   const paths = upload.with.path.trim().split('\n')
