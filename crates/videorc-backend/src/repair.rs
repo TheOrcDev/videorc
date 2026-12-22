@@ -814,20 +814,19 @@ pub fn parse_freezedetect(output: &str, read_end: Option<f64>) -> Vec<FreezeSegm
     segments
 }
 
-/// Where one freezedetect read ends, in its own time (a window's times restart
-/// at zero): the end of the picture, or of the window when that is sooner.
-fn freeze_read_end(probe: &MediaProbe, window: Option<AnalysisWindow>) -> Option<f64> {
-    let picture_end = probe
-        .video
-        .as_ref()
-        .and_then(|video| video.duration)
-        .or(probe.format_duration)
-        .filter(|duration| duration.is_finite() && *duration > 0.0);
-    match (window, picture_end) {
-        (Some(window), Some(end)) => Some(window.duration.min(end - window.start)),
-        (Some(window), None) => Some(window.duration),
-        (None, end) => end,
-    }
+/// Where a read ended, in its own time: the end of the last frame FFmpeg handed
+/// on, from its `-progress` output (`N/A` until there is one). The durations a
+/// file states can't stand in for it: they leave out a late start or a last
+/// frame that is held, count sound that outlasts the picture, and are wrong or
+/// missing in a file that was cut off.
+fn parse_progress_end(progress: &str) -> Option<f64> {
+    progress
+        .lines()
+        .rev()
+        .filter_map(|line| line.trim().strip_prefix("out_time_us="))
+        .find_map(|value| value.trim().parse::<i64>().ok())
+        .filter(|end| *end > 0)
+        .map(|end| end as f64 / 1_000_000.0)
 }
 
 /// Freezes over `min_freeze_seconds` — the user-visible long freezes.
@@ -869,7 +868,6 @@ pub fn detect_freezes_cancellable(
         noise_db,
         min_freeze_seconds,
         None,
-        None,
         is_cancelled,
     )
 }
@@ -880,12 +878,12 @@ fn detect_freezes_in(
     noise_db: f64,
     min_freeze_seconds: f64,
     window: Option<AnalysisWindow>,
-    read_end: Option<f64>,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<FreezeSegment>, String> {
     let filter = format!("freezedetect=n={noise_db}dB:d={min_freeze_seconds}");
     let mut command = background_media_command(ffmpeg_path);
     command.args(["-hide_banner", "-threads", "1", "-filter_threads", "1"]);
+    command.args(["-progress", "pipe:1"]);
     command.args(ffmpeg_window_input_args(window));
     command.args([
         "-i",
@@ -902,7 +900,7 @@ fn detect_freezes_in(
         .map_err(|error| format!("could not run freezedetect: {error}"))?;
     Ok(parse_freezedetect(
         &String::from_utf8_lossy(&output.stderr),
-        read_end,
+        parse_progress_end(&String::from_utf8_lossy(&output.stdout)),
     ))
 }
 
@@ -2014,7 +2012,6 @@ fn analyze_probed_recording(
                 -60.0,
                 thresholds.min_freeze_seconds,
                 window,
-                freeze_read_end(&probe, window),
                 is_cancelled,
             )?;
             let freezes = long_freezes(&segments, thresholds.min_freeze_seconds);
@@ -3302,21 +3299,94 @@ mod tests {
     }
 
     #[test]
-    fn a_freeze_read_ends_with_the_picture_or_its_window() {
-        let mut probe = parse_ffprobe_json(
-            r#"{"format":{"duration":"100.5"},
-                "streams":[{"codec_type":"video","duration":"100.0"}]}"#,
-        )
-        .unwrap();
-        let window = |start: f64, duration: f64| Some(AnalysisWindow { start, duration });
-        assert_eq!(freeze_read_end(&probe, None), Some(100.0));
-        assert_eq!(freeze_read_end(&probe, window(10.0, 30.0)), Some(30.0));
-        assert_eq!(freeze_read_end(&probe, window(80.0, 60.0)), Some(20.0));
-        // Matroska often stores no duration on the stream.
-        probe.video.as_mut().unwrap().duration = None;
-        assert_eq!(freeze_read_end(&probe, None), Some(100.5));
-        probe.format_duration = None;
-        assert_eq!(freeze_read_end(&probe, None), None);
+    fn a_read_ends_where_ffmpeg_last_said_it_was() {
+        let progress = "out_time_us=N/A\nprogress=continue\nout_time_us=2500000\n\
+                        progress=continue\nout_time_us=5033333\nprogress=end\n";
+        assert_eq!(parse_progress_end(progress), Some(5.033333));
+        assert_eq!(
+            parse_progress_end("out_time_us=2500000\r\nout_time_us=N/A\r\n"),
+            Some(2.5)
+        );
+        assert_eq!(parse_progress_end("out_time_us=N/A\nprogress=end\n"), None);
+        assert_eq!(parse_progress_end("out_time_us=-33333\n"), None);
+        assert_eq!(parse_progress_end(""), None);
+    }
+
+    /// Through the real FFmpeg: files whose stated durations are not where
+    /// their picture ends. Each moves for 2 s and is then frozen.
+    #[test]
+    fn a_freeze_to_the_end_ends_with_the_picture_whatever_the_file_states() {
+        let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
+        let temp = crate::test_temp_dir::TestTempDir::new("freeze-timelines");
+        const FROZEN: &str = "tpad=stop_mode=clone:stop_duration=3";
+        let late = format!("{FROZEN},setpts=PTS+2/TB");
+        for (name, picture, sound_seconds, output, freeze) in [
+            // The sound starts first, so the picture's length is not its end.
+            (
+                "late.mov",
+                late.as_str(),
+                7,
+                &["-c:v", "png", "-pix_fmt", "rgb24"][..],
+                (3.97, 7.0),
+            ),
+            // The sound goes on without the picture.
+            ("short.mkv", FROZEN, 12, &[][..], (1.97, 5.0)),
+            // The file's clock doesn't start at zero.
+            (
+                "offset.mkv",
+                FROZEN,
+                5,
+                &["-output_ts_offset", "10"][..],
+                (1.97, 5.0),
+            ),
+        ] {
+            let file = temp.join(name).display().to_string();
+            let made = Command::new(&ffmpeg)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg("testsrc2=s=320x180:r=30:d=2")
+                .args(["-f", "lavfi", "-i", &format!("sine=d={sound_seconds}")])
+                .args(["-vf", picture, "-fps_mode", "vfr", "-pix_fmt", "yuv420p"])
+                .args(["-c:v", "ffv1", "-c:a", "aac"])
+                .args(output)
+                .arg(&file)
+                .output();
+            if !made.is_ok_and(|made| made.status.success()) {
+                eprintln!("skipping {name}: no FFmpeg at {ffmpeg} that can make it");
+                continue;
+            }
+            let near = |segment: &FreezeSegment, (start, end): (f64, f64)| {
+                (segment.start - start).abs() < 0.05
+                    && (segment.start + segment.duration - end).abs() < 0.05
+            };
+            let whole = detect_freezes(&ffmpeg, &file, -60.0, 0.1).unwrap();
+            assert!(
+                whole.last().is_some_and(|last| near(last, freeze)),
+                "{name}: {whole:?}"
+            );
+            if name != "short.mkv" {
+                continue;
+            }
+            // A quick check's window ends before the picture does.
+            let window = Some(AnalysisWindow {
+                start: 1.0,
+                duration: 3.0,
+            });
+            let part =
+                detect_freezes_in(&ffmpeg, &file, -60.0, 0.1, window, &never_cancelled).unwrap();
+            assert!(
+                part.last().is_some_and(|last| near(last, (0.97, 3.0))),
+                "{name} window: {part:?}"
+            );
+            // Cut off: the header still states the whole length.
+            let bytes = std::fs::read(&file).unwrap();
+            std::fs::write(&file, &bytes[..bytes.len() * 3 / 5]).unwrap();
+            let cut = detect_freezes(&ffmpeg, &file, -60.0, 0.1).unwrap();
+            let end = cut.last().map(|last| last.start + last.duration);
+            assert!(
+                end.is_some_and(|end| (2.1..4.9).contains(&end)),
+                "{name} cut off: {cut:?}"
+            );
+        }
     }
 
     /// Through the real FFmpeg: 2 s that move, then 3 s that don't. The same
