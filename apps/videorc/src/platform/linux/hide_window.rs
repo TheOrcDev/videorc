@@ -11,6 +11,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,15 +26,37 @@ use super::bus::Bus;
 
 /// How long the desktop may take to answer one request.
 const ANSWER: Duration = Duration::from_secs(1);
+/// Between looks while waiting for the desktop.
+const POLL: Duration = Duration::from_millis(5);
+
+/// One at a time: a window opened again right after it closed waits until the
+/// last one's rule or script is gone, or that clean-up would take the new one.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// The app quits: nothing here may take long any more.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// How long a window that closed before the desktop had it may still come up.
+/// Its first frame is on the way then, and what covers it has to stay.
+fn still_coming() -> Duration {
+    Duration::from_millis(if QUITTING.load(Ordering::Relaxed) {
+        100
+    } else {
+        500
+    })
+}
 
 /// A window being kept out of capture. Dropping it stops that and cleans up.
 pub struct HiddenWindow {
     state: watch::Receiver<Exclusion>,
     wakes: Sender<Wake>,
+    /// Told to stop, for a thread that is still getting ready.
+    stopped: Arc<AtomicBool>,
 }
 
 impl Drop for HiddenWindow {
     fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
         let _ = self.wakes.send(Wake::Stop);
     }
 }
@@ -46,17 +69,23 @@ impl HiddenWindow {
         let (state, receiver) = watch::channel(Exclusion::Preparing);
         let (wakes, wake) = channel();
         let own_wakes = wakes.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
         let spawned = std::thread::Builder::new()
             .name("videorc-hide".into())
             .spawn({
                 let state = state.clone();
+                let stopped = stopped.clone();
                 move || {
+                    let _turn = TURN.lock().unwrap_or_else(|lost| lost.into_inner());
+                    if stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let say = |now: Exclusion, reason: Option<&str>| {
                         let why = reason.map_or(String::new(), |reason| format!(": {reason}"));
                         eprintln!("[videorc-hide] {}: {now:?}{why}", window.title);
                         state.send_replace(now);
                     };
-                    match desktop(&window, own_wakes) {
+                    match desktop(&window, own_wakes, stopped) {
                         Ok(mut desktop) => run(desktop.as_mut(), &wake, say),
                         Err(reason) => say(Exclusion::Exposed, Some(&reason)),
                     }
@@ -69,31 +98,37 @@ impl HiddenWindow {
         Self {
             state: receiver,
             wakes,
+            stopped,
         }
     }
 
     pub fn state(&self) -> watch::Receiver<Exclusion> {
         self.state.clone()
     }
+}
 
-    /// Stops, and waits until the desktop is as it was. The thread holds the
-    /// only sender, so its end closes the channel.
-    pub async fn finish(self) {
-        let mut state = self.state.clone();
-        drop(self);
-        while state.changed().await.is_ok() {}
-    }
+/// The app quits: stops, and blocks until the desktop is as it was, also for
+/// a window that closed just before.
+pub fn finish(hiding: Option<HiddenWindow>) {
+    QUITTING.store(true, Ordering::Relaxed);
+    drop(hiding);
+    // One that hasn't had its turn yet sees that it was stopped.
+    drop(TURN.lock());
 }
 
 /// The desktop this session runs on, if it is one that can.
-fn desktop(window: &OwnWindow, wakes: Sender<Wake>) -> Result<Box<dyn Desktop>, String> {
+fn desktop(
+    window: &OwnWindow,
+    wakes: Sender<Wake>,
+    stopped: Arc<AtomicBool>,
+) -> Result<Box<dyn Desktop>, String> {
     if !super::wayland() {
         return Err("this session isn't Wayland".to_string());
     }
     if let Some(folder) = hyprland_folder(|name| std::env::var_os(name).map(PathBuf::from)) {
         return Ok(Box::new(Hyprland::new(folder, window.clone(), wakes)));
     }
-    Ok(Box::new(KWin::new(window.clone(), wakes)?))
+    Ok(Box::new(KWin::new(window.clone(), wakes, stopped)?))
 }
 
 /// The running Hyprland's socket folder.
@@ -123,6 +158,8 @@ struct Hyprland {
     dialect: Option<hyprland::Dialect>,
     /// The rule for the first frames is in place.
     rule: bool,
+    /// The window may open, or has.
+    ready: bool,
     /// Our end of the event socket; closing it ends its thread.
     events: Option<UnixStream>,
 }
@@ -135,6 +172,7 @@ impl Hyprland {
             wakes,
             dialect: None,
             rule: false,
+            ready: false,
             events: None,
         }
     }
@@ -180,10 +218,12 @@ impl Hyprland {
     }
 
     fn take_rule_back(&mut self) -> Result<(), String> {
-        if std::mem::take(&mut self.rule) {
+        if self.rule {
             for request in hyprland::rule_off(self.dialect()?, &self.window) {
                 hyprland::accepted(&ask(&self.folder, &request)?)?;
             }
+            // Only now: a refusal is tried again.
+            self.rule = false;
         }
         Ok(())
     }
@@ -204,6 +244,13 @@ impl Desktop for Hyprland {
         for request in hyprland::rule_on(dialect, &self.window) {
             hyprland::accepted(&ask(&self.folder, &request)?)?;
         }
+        // The last one, just closed, would pass for the one to come. One that
+        // stays is this one, opened without waiting any longer.
+        let started = Instant::now();
+        while self.address()?.is_some() && started.elapsed() < still_coming() {
+            std::thread::sleep(POLL);
+        }
+        self.ready = true;
         Ok(())
     }
 
@@ -232,6 +279,13 @@ impl Desktop for Hyprland {
     }
 
     fn clean_up(&mut self) {
+        // Closed before it was hidden itself: only the rule covers it.
+        let started = Instant::now();
+        while self.ready && self.rule && started.elapsed() < still_coming() {
+            if self.hide().is_err() {
+                std::thread::sleep(POLL);
+            }
+        }
         if let Err(reason) = self.take_rule_back() {
             eprintln!("[videorc-hide] the rule may stay until Hyprland reloads: {reason}");
         }
@@ -245,6 +299,8 @@ impl Desktop for Hyprland {
 #[derive(Default)]
 struct Heard {
     report: Option<(kwin::Report, Instant)>,
+    /// The window came up: the script has covered it.
+    came: bool,
 }
 
 /// The object KWin's script calls. Only KWin itself is listened to.
@@ -265,6 +321,7 @@ impl Listener {
         };
         let mut heard = self.heard.lock().unwrap_or_else(|lost| lost.into_inner());
         let changed = heard.report.as_ref().map(|(before, _)| before) != Some(&report);
+        heard.came |= report.window.is_some();
         heard.report = Some((report, Instant::now()));
         drop(heard);
         if changed {
@@ -279,26 +336,35 @@ const SILENCE: Duration = Duration::from_millis(3 * kwin::HEARTBEAT_MS as u64);
 /// unloaded a new one can get a taken number and never run. The next one up
 /// has a free number.
 const ATTEMPTS: u32 = 4;
+/// Counts the names this process gave its scripts.
+static NAMES: AtomicU32 = AtomicU32::new(0);
 
 struct KWin {
     bus: Bus,
     window: OwnWindow,
     wakes: Sender<Wake>,
+    stopped: Arc<AtomicBool>,
     heard: Arc<Mutex<Heard>>,
-    listening: bool,
     /// The scripts in KWin that are ours.
     plugins: Vec<String>,
+    /// The window may open, or has.
+    ready: bool,
 }
 
 impl KWin {
-    fn new(window: OwnWindow, wakes: Sender<Wake>) -> Result<Self, String> {
+    fn new(
+        window: OwnWindow,
+        wakes: Sender<Wake>,
+        stopped: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         Ok(Self {
             bus: Bus::new()?,
             window,
             wakes,
+            stopped,
             heard: Arc::default(),
-            listening: false,
             plugins: Vec::new(),
+            ready: false,
         })
     }
 
@@ -325,11 +391,12 @@ impl KWin {
         })
     }
 
-    /// Puts the listener on the bus. Answers the name the script calls.
-    fn listen(&mut self) -> Result<String, String> {
+    /// Puts the listener on the bus, for the KWin that runs now. Answers the
+    /// name the script calls.
+    fn listen(&self) -> Result<String, String> {
         let connection = self.bus.connection();
-        let (heard, wakes, listening) = (self.heard.clone(), self.wakes.clone(), self.listening);
-        let name = self.bus.call(ANSWER, async move {
+        let (heard, wakes) = (self.heard.clone(), self.wakes.clone());
+        self.bus.call(ANSWER, async move {
             let connection = connection.await?;
             let service =
                 zbus::names::BusName::try_from(kwin::SERVICE).map_err(|error| error.to_string())?;
@@ -342,17 +409,14 @@ impl KWin {
             let own = connection
                 .unique_name()
                 .ok_or("no name on the session bus")?;
-            if !listening {
-                connection
-                    .object_server()
-                    .at(kwin::REPORT_PATH, Listener { kwin, heard, wakes })
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
+            let server = connection.object_server();
+            let _ = server.remove::<Listener, _>(kwin::REPORT_PATH).await;
+            server
+                .at(kwin::REPORT_PATH, Listener { kwin, heard, wakes })
+                .await
+                .map_err(|error| error.to_string())?;
             Ok(own.to_string())
-        })?;
-        self.listening = true;
-        Ok(name)
+        })
     }
 
     fn last_report(&self) -> Option<kwin::Report> {
@@ -364,14 +428,25 @@ impl KWin {
             .map(|(report, _)| report.clone())
     }
 
+    fn came(&self) -> bool {
+        self.heard
+            .lock()
+            .unwrap_or_else(|lost| lost.into_inner())
+            .came
+    }
+
     /// Loads the script and waits for its first word.
     fn load(&mut self, reply_to: &str) -> Result<(), String> {
         self.heard
             .lock()
             .unwrap_or_else(|lost| lost.into_inner())
             .report = None;
-        for attempt in 1..=ATTEMPTS {
-            let plugin = kwin::plugin(&self.window, attempt);
+        for _ in 0..ATTEMPTS {
+            if self.stopped.load(Ordering::Relaxed) {
+                return Err("closed before it was ready".to_string());
+            }
+            let number = NAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            let plugin = kwin::plugin(&self.window, number);
             let file = ScriptFile::write(&plugin, &kwin::script(&self.window, reply_to, &plugin))?;
             // Left from a run that had this process number.
             let _: Result<bool, _> = self.unload(&plugin);
@@ -391,9 +466,13 @@ impl KWin {
             let until = Instant::now() + Duration::from_millis(300);
             while Instant::now() < until {
                 if self.last_report().is_some() {
+                    // Those that never ran can't take themselves out.
+                    let runs = self.plugins.pop();
+                    self.unload_all();
+                    self.plugins.extend(runs);
                     return Ok(());
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(POLL);
             }
         }
         Err("KWin didn't run Videorc's script".to_string())
@@ -430,6 +509,16 @@ impl Desktop for KWin {
                 "this KWin can't hide a window from screen capture (Plasma 6.6 can)".into(),
             );
         }
+        // The last one, just closed, isn't the one to come (see Hyprland's).
+        let listed = |report: Option<kwin::Report>| report.is_some_and(|it| it.window.is_some());
+        let started = Instant::now();
+        while listed(self.last_report()) && started.elapsed() < still_coming() {
+            std::thread::sleep(POLL);
+        }
+        if let Ok(mut heard) = self.heard.lock() {
+            heard.came = listed(heard.report.clone().map(|(report, _)| report));
+        }
+        self.ready = true;
         Ok(())
     }
 
@@ -460,6 +549,9 @@ impl Desktop for KWin {
         // Plasma 6.7 and later name it here too, and have to agree.
         let info: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
             self.call("/KWin".into(), kwin::SERVICE, "getWindowInfo", (id,))?;
+        if info.is_empty() {
+            return Ok(Said::NotOpen);
+        }
         match info.get("excludeFromCapture").map(bool::try_from) {
             Some(Ok(true)) | None => Ok(Said::Hidden),
             Some(_) => Ok(Said::Shown),
@@ -467,6 +559,11 @@ impl Desktop for KWin {
     }
 
     fn clean_up(&mut self) {
+        // Closed before KWin had it: the script still has to cover it.
+        let started = Instant::now();
+        while self.ready && !self.came() && started.elapsed() < still_coming() {
+            std::thread::sleep(POLL);
+        }
         self.unload_all();
     }
 }

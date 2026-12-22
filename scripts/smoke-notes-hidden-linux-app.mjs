@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Notes stays out of a Linux screen recording where the desktop lets Videorc
-// hide it: KDE Plasma 6.6 and later (nothing in its place), Hyprland 0.51 and
+// hide it: KDE Plasma 6.6 and later (nothing in its place), Hyprland 0.52 and
 // later (a black box).
 //
 //   pnpm smoke:notes-hidden-linux
@@ -10,12 +10,15 @@
 // desktop to read its config again. The app is a debug build on an isolated
 // profile, with a test note in a marker colour and no camera or microphone.
 // Somebody (or the lab) answers the desktop's share dialog once per launch.
+// Something has to move on the screen all the time, such as a video.
 //
 // Every frame of every recording is read. Notes is open before the recording,
 // opened and closed during it, kept through two config reloads, minimized and
 // restored (on Hyprland: sent to a special workspace and back) and moved
 // about (on Hyprland: its workspace left and entered too). A second launch
-// leaves Notes unhidden on purpose and has to find it.
+// leaves Notes unhidden on purpose, does the same and has to find it, also at
+// both ends of each recording it stays open in; on Hyprland the black box has
+// to be there then.
 //
 // Then the word in the window: it says "hidden" only while the desktop does,
 // and nothing of it stays on the desktop afterwards.
@@ -36,8 +39,10 @@ import { launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import {
   MAX_IGNORED_RATIO,
+  MAX_IGNORED_ROWS,
   hiddenFailures,
   markedWithoutNotes,
+  mostBlack,
   readHiddenFrames,
   wholeRows
 } from './lib/notes-hidden-linux.mjs'
@@ -124,12 +129,13 @@ const desktop = hyprland
           await hypr(
             `eval hl.dispatch(hl.dsp.window.set_prop({ prop = "no_screen_share", value = "0", window = "address:${address}" }))`
           )
-        // 0.51 and 0.52 write it in one word; the other name does nothing.
+        // 0.52 writes it in one word; the other name does nothing.
         else
           for (const name of ['no_screen_share', 'noscreenshare'])
             await hypr(`dispatch setprop address:${address} ${name} 0`)
       },
-      left: async () => [],
+      // Hyprland can't list its rules: a stranger's Notes shows whether one is left.
+      left: null,
       move: async () => {
         const { address } = await hyprNotes()
         for (let step = 0; step < 60; step += 1) {
@@ -157,11 +163,9 @@ const desktop = hyprland
       show: () => onKwinNotes('w.minimized = false;'),
       lose: () => onKwinNotes('w.excludeFromCapture = false;'),
       left: async (pid) =>
-        [1, 2, 3, 4]
-          .map((attempt) => `videorc-hide-${pid}-${attempt}`)
-          .filter((name) =>
-            kwin('/Scripting', 'org.kde.kwin.Scripting.isScriptLoaded', name).includes('true')
-          ),
+        Array.from({ length: 40 }, (_, at) => `videorc-hide-${pid}-${at + 1}`).filter((name) =>
+          kwin('/Scripting', 'org.kde.kwin.Scripting.isScriptLoaded', name).includes('true')
+        ),
       move: () =>
         onKwinNotes(
           `var step = 0, timer = new QTimer();
@@ -293,11 +297,14 @@ async function main() {
       return { facts, file }
     }
     let ignore = null
+    let black = 1
     const record = async (
       name,
       during,
-      { mustShow = control || expectExposed, box, baseline, slides } = {}
+      { mustShow = control || expectExposed, box, baseline, slides, stays, gone } = {}
     ) => {
+      // A control's Notes fades in first.
+      if (stays) await sleep(600)
       const { facts, file } = recorder
         ? await recordOutside(during, join(outputDirectory, `${control}-${name}.webm`))
         : await recordInApp(during)
@@ -305,16 +312,29 @@ async function main() {
       const bytes = pixels(file, ffmpeg)
       if (baseline) {
         ignore = markedWithoutNotes(bytes, SAMPLE)
-        const share = ignore.reduce((sum, value) => sum + value, 0) / ignore.length
-        say(name, share > MAX_IGNORED_RATIO ? ['too much is red without Notes'] : [], { share })
+        black = mostBlack(bytes, SAMPLE)
+        const share = (left) => left.reduce((sum, value) => sum + value, 0) / left.length
+        const { frames, moving } = readHiddenFrames(bytes, SAMPLE)
+        const [pixels, rows] = [share(ignore), share(wholeRows(ignore, SAMPLE))]
+        say(
+          name,
+          [
+            ...hiddenFailures({ frames, moving, withNotes: 0, worst: 0 }),
+            ...(pixels > MAX_IGNORED_RATIO ? ['too much is red without Notes'] : []),
+            ...(rows > MAX_IGNORED_ROWS ? ['red without Notes is in too many rows'] : [])
+          ],
+          { frames, pixels, rows, black }
+        )
         rmSync(file, { force: true })
         return
       }
       const seen = readHiddenFrames(bytes, {
         ...SAMPLE,
+        black,
         ignore: slides ? wholeRows(ignore, SAMPLE) : ignore
       })
-      say(name, hiddenFailures({ ...seen, mustShow, blackBox: box }), {
+      const there = mustShow ? 'notes' : desktop.blackBox ? 'box' : null
+      say(name, hiddenFailures({ ...seen, mustShow, blackBox: box, stays: stays && there, gone }), {
         ...seen,
         ...facts,
         ...(process.env.VIDEORC_NOTES_HIDDEN_KEEP === '1' ? { file } : {})
@@ -335,7 +355,7 @@ async function main() {
         word
       )
       const prefix = control ? 'control: ' : ''
-      await record(`${prefix}open before`, async () => {})
+      await record(`${prefix}open before`, async () => {}, { stays: true })
       await command('notes-window-close')
       await sleep(600)
       await record(
@@ -349,29 +369,51 @@ async function main() {
         },
         { box: desktop.blackBox }
       )
-      if (control) continue
-
       await open()
-      await record('two config reloads', async () => {
+      if (!control && !expectExposed) {
+        // The last one's clean-up must not take the next one's hiding with it.
+        await record('closed and opened again at once', async () => {
+          for (let turn = 0; turn < 12; turn += 1) {
+            await command('notes-window-open')
+            while (!(await state()).open) await sleep(5)
+            await command('notes-window-close')
+          }
+          await open()
+          await sleep(700)
+        })
+        say('then: hidden', (await state()).protected ? [] : ['it is not'], {})
+      }
+      const reloads = async () => {
         for (let turn = 0; turn < 2; turn += 1) {
           await desktop.reload()
           await sleep(700)
         }
-      })
+      }
+      await record(`${prefix}two config reloads`, reloads, { stays: true })
       if (expectExposed) continue
-      say('after the reloads', (await state()).protected ? [] : ['it no longer says hidden'], {})
-      await record('minimized and restored', async () => {
+      if (!control)
+        say('after the reloads', (await state()).protected ? [] : ['it no longer says hidden'], {})
+      const minimized = async () => {
         await desktop.hide()
         await sleep(700)
         await desktop.show()
         await sleep(700)
-      })
+      }
+      await record(`${prefix}minimized and restored`, minimized, { stays: true })
 
-      await record('moved about', () => desktop.move())
+      await record(`${prefix}moved about`, () => desktop.move(), { stays: true })
       if (desktop.leaveAndReturn)
-        await record('its workspace left and entered', () => desktop.leaveAndReturn(), {
-          slides: true
+        await record(`${prefix}its workspace left and entered`, desktop.leaveAndReturn, {
+          slides: true,
+          stays: true
         })
+      if (control) continue
+      if (desktop.blackBox) {
+        await command('notes-window-close')
+        await sleep(600)
+        await record('Notes closed again', async () => {}, { gone: true })
+        await open()
+      }
 
       // The desktop shows it again: the red note, at once.
       const lost = Date.now()
@@ -382,7 +424,7 @@ async function main() {
       await command('notes-window-close')
       await sleep(500)
       const { pid } = app.process
-      say('closed: nothing left', await desktop.left(pid), { pid })
+      if (desktop.left) say('closed: nothing left', await desktop.left(pid), { pid })
       const again = await open()
       say('opened again: hidden again', again.protected ? [] : ['it is not'], { ms: again.ms })
       if (process.env.VIDEORC_NOTES_HIDDEN_STRANGER) {
@@ -394,6 +436,8 @@ async function main() {
         await record("a stranger's Notes is left alone", async () => {}, { mustShow: true })
         stranger.kill()
         await open()
+      } else if (!desktop.left) {
+        console.log('SKIP closed: nothing left (it needs VIDEORC_NOTES_HIDDEN_STRANGER)')
       }
       // A crash with Notes open.
       if (desktop.name === 'kde') {

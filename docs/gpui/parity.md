@@ -1134,11 +1134,11 @@ pace, line by line, a fourth text size (XL, 48 px), and the keys (Space, the arr
 ## Notes hidden on KDE and Hyprland (2026-12-22)
 
 New in the GPUI app; Electron's Notes always shows on Linux. KDE Plasma 6.6 and later leaves Notes out of a capture and
-Hyprland 0.51 and later puts a black box in its place, and the status bar says which. Notes says "hidden" only while
+Hyprland 0.52 and later puts a black box in its place, and the status bar says which. Notes says "hidden" only while
 the desktop confirms it; GNOME, wlroots desktops, X11 and older versions keep P1039's red alert, with a body for Linux.
 `pnpm smoke:notes-hidden-linux` holds it. Run with the app on KWin 6.8.4 and 6.6.1 (6.5.3 stays exposed) and on
 Hyprland 0.57.2 (Lua), 0.54.0 and 0.52.1 (classic config). Only read in the source: Plasma 6.6.0, 6.6.5 and 6.7, and
-Hyprland 0.50 (can't be checked, so exposed), 0.51, 0.53, 0.55 and 0.56.
+Hyprland 0.50 and 0.51 (exposed: one can't be checked, the other can't take back only our rule), 0.53, 0.55 and 0.56.
 
 ## Windows Sources page frame (2026-12-11, #2786)
 

@@ -1,6 +1,6 @@
 //! Keeping one of Videorc's own windows (Notes) out of screen capture on the
 //! two Linux desktops that let an app ask: KDE Plasma 6.6 and later, and
-//! Hyprland 0.51 and later. No Wayland protocol does it yet
+//! Hyprland 0.52 and later. No Wayland protocol does it yet
 //! (wayland-protocols !450 and !554 are open), so each has its own way:
 //!
 //! - **KWin** runs a small script (`org.kde.kwin.Scripting`) that sets the
@@ -16,8 +16,9 @@
 //!   `no_anim` goes with it and counts as much: the fade of a closing window is
 //!   a picture of it that some versions draw without the box, and the box can
 //!   miss an edge of a window that is still growing.
-//!   Hyprland 0.50 has the property and no way to read it back, so it doesn't
-//!   count.
+//!   Hyprland 0.50 has the property and no way to read it back, and 0.51 can't
+//!   take one rule away without taking every rule for the same window, so
+//!   neither counts.
 //!
 //! The window counts as hidden only while the desktop says it is
 //! ([`Exclusion::Hidden`]). [`run`] is the whole life of one window: get
@@ -123,15 +124,18 @@ pub fn run(
         let settling = !was_hidden && started.elapsed() < SETTLE;
         let mut answer = desktop.check();
         let open = matches!(answer, Ok(Said::Hidden | Said::Shown));
-        // Lost to a reload: the red note first, then the repair.
-        if was_hidden && answer == Ok(Said::Shown) && said != Exclusion::Exposed {
+        // Lost: the red note first, then the repair.
+        let lost = said == hidden && answer != Ok(Said::Hidden);
+        if lost {
             said = Exclusion::Exposed;
-            say(said, None);
+            say(said, answer.as_ref().err().map(String::as_str));
         }
-        if open && (hide_now || (!was_hidden && answer == Ok(Said::Shown))) {
+        // What answered for it is gone (KWin's script): one new try.
+        let silent = lost && answer.is_err();
+        if silent || open && (hide_now || (!was_hidden && answer == Ok(Said::Shown))) {
             let done = desktop.hide();
             // Refused: what covers its first frames isn't enough. Again next time.
-            hide_now = done.is_err();
+            hide_now = done.is_err() && !silent;
             answer = done.and_then(|()| desktop.check());
         }
         let (now, reason) = match &answer {
@@ -185,7 +189,7 @@ pub mod hyprland {
         Lua,
         /// `keyword windowrule[name]:…` (0.53 to 0.56 with a classic config).
         Named,
-        /// `keyword windowrule noscreenshare, …` (0.51 and 0.52).
+        /// `keyword windowrule noscreenshare, …` (0.52).
         Old,
     }
 
@@ -212,7 +216,7 @@ pub mod hyprland {
             .split(['.', '-'])
             .map(str::parse::<u32>);
         match (numbers.next(), numbers.next()) {
-            (Some(Ok(0)), Some(Ok(51..=52))) => Ok(Dialect::Old),
+            (Some(Ok(0)), Some(Ok(52))) => Ok(Dialect::Old),
             (Some(Ok(0)), Some(Ok(53..=56))) => Ok(Dialect::Named),
             _ => Err(format!("Hyprland {text} has no way Videorc can use")),
         }
@@ -389,9 +393,10 @@ pub mod kwin {
         pub hidden: bool,
     }
 
-    /// The script's name in KWin, `attempt` for a second try in one run.
-    pub fn plugin(window: &OwnWindow, attempt: u32) -> String {
-        format!("videorc-hide-{}-{attempt}", window.pid)
+    /// The script's name in KWin, the `number`th this process gives it: never
+    /// one twice, so taking an old one out can't take a new one with it.
+    pub fn plugin(window: &OwnWindow, number: u32) -> String {
+        format!("videorc-hide-{}-{number}", window.pid)
     }
 
     /// The script: hides the window as it is added, before KWin draws it, says
@@ -599,13 +604,29 @@ mod tests {
     }
 
     #[test]
-    fn no_answer_after_hidden_is_exposed_at_once() {
+    fn no_answer_after_hidden_is_exposed_at_once_and_repaired_once() {
+        let gone = || Err("gone".to_string());
         let mut fake = Fake {
-            answers: vec![Ok(Said::Hidden), Err("gone".into())],
+            answers: vec![Ok(Said::Hidden), gone()],
             ..Fake::default()
         };
-        let heard = told(&mut fake, &[Wake::Check, Wake::Stop]);
-        assert_eq!(heard, [Exclusion::Ready, HIDDEN, Exclusion::Exposed]);
+        assert_eq!(
+            told(&mut fake, &[Wake::Check, Wake::Stop]),
+            [Exclusion::Ready, HIDDEN, Exclusion::Exposed, HIDDEN]
+        );
+        let mut fake = Fake {
+            answers: vec![Ok(Said::Hidden), gone(), gone(), gone()],
+            hides: Some(1),
+            ..Fake::default()
+        };
+        assert_eq!(
+            told(
+                &mut fake,
+                &[Wake::Check, Wake::Check, Wake::Check, Wake::Stop]
+            ),
+            [Exclusion::Ready, HIDDEN, Exclusion::Exposed]
+        );
+        assert_eq!(fake.asked, ["prepare", "hide", "hide", "clean up"]);
     }
 
     mod on_hyprland {
@@ -627,12 +648,9 @@ mod tests {
                 dialect(&version("0.52.1"), "unknown request"),
                 Ok(Dialect::Old)
             );
-            assert_eq!(
-                dialect(&version("0.51.0"), "unknown request"),
-                Ok(Dialect::Old)
-            );
-            // 0.50 can't be asked whether the window is hidden.
-            for unusable in ["0.50.0", "0.41.2", "0.57.0", "1.0.0", "main"] {
+            // 0.50 can't be asked whether the window is hidden, and 0.51 can't
+            // take back only our rule.
+            for unusable in ["0.51.1", "0.50.0", "0.41.2", "0.57.0", "1.0.0", "main"] {
                 assert!(
                     dialect(&version(unusable), "unknown request").is_err(),
                     "{unusable}"

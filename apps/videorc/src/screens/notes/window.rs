@@ -7,6 +7,8 @@ use gpui::{
 };
 use gpui_base::input::{Escape, InputEvent};
 use videorc_app_core::desktop::capture_protection::{ProtectionResult, WindowRole};
+#[cfg(target_os = "linux")]
+use videorc_app_core::desktop::linux::capture_exclusion::{Exclusion, InItsPlace};
 use videorc_app_core::notes::{
     self, ARIA_LABEL, CAPTURE_EXPOSED_BODY, CAPTURE_EXPOSED_BODY_LINUX, CAPTURE_EXPOSED_TITLE,
     CHECKING_CAPTURE, FontScale, HIDDEN_BY_BLACK_BOX, HIDDEN_BY_BLACK_BOX_WHY, HIDDEN_FROM_CAPTURE,
@@ -34,7 +36,7 @@ use crate::app::hide::{HideFromStream, when_armed};
 use crate::app::menus::ToggleNotes;
 use crate::platform;
 #[cfg(target_os = "linux")]
-use crate::platform::linux::hide_window::HiddenWindow;
+use crate::platform::linux::hide_window::{HiddenWindow, finish as finish_hiding};
 
 /// The one window, its frame file, and whether the quit is closing it.
 struct Open {
@@ -95,8 +97,10 @@ pub fn install(cx: &mut App, frame: NotesFrame, app_id: &'static str) {
     cx.on_app_quit(|cx| {
         let window = {
             let open = cx.global_mut::<Open>();
-            if open.window.is_some() && !open.quitting {
-                open.quitting = true;
+            // One that is still opening doesn't any more.
+            open.opening = None;
+            let first = !std::mem::replace(&mut open.quitting, true);
+            if open.window.is_some() && first {
                 open.frame.closed(true);
                 open.window
             } else {
@@ -108,12 +112,12 @@ pub fn install(cx: &mut App, frame: NotesFrame, app_id: &'static str) {
         }
         #[cfg(target_os = "linux")]
         let hiding = cx.global_mut::<Open>().hiding.take();
+        // The desktop gets back what hiding Notes put there.
+        #[cfg(target_os = "linux")]
+        let finished = cx.background_spawn(async move { finish_hiding(hiding) });
         async move {
-            // The desktop gets back what hiding Notes put there.
             #[cfg(target_os = "linux")]
-            if let Some(hiding) = hiding {
-                hiding.finish().await;
-            }
+            finished.await;
         }
     })
     .detach();
@@ -264,7 +268,7 @@ pub fn show(cx: &mut App) {
 /// can't). A desktop that takes longer than [`OPEN_ANYWAY`] is not waited for.
 #[cfg(target_os = "linux")]
 fn hide_then_open(cx: &mut App) {
-    use videorc_app_core::desktop::linux::capture_exclusion::{Exclusion, OwnWindow};
+    use videorc_app_core::desktop::linux::capture_exclusion::OwnWindow;
 
     let open = cx.global_mut::<Open>();
     if open.opening.is_some() {
@@ -297,7 +301,11 @@ fn hide_then_open(cx: &mut App) {
             }
             open.opening = None;
             open_window(cx);
-            cx.global::<Open>().window
+            let open = cx.global_mut::<Open>();
+            if open.window.is_none() {
+                drop(open.hiding.take());
+            }
+            open.window
         });
         let Some(window) = window else {
             return;
@@ -477,9 +485,13 @@ impl Notes {
             capture_protected,
             system_protected: capture_protected,
             #[cfg(target_os = "linux")]
-            checking: cx
-                .try_global::<Open>()
-                .is_some_and(|open| open.hiding.is_some()),
+            // Only once the desktop is ready. Opened without waiting for it, this
+            // can show, and says so.
+            checking: cx.try_global::<Open>().is_some_and(|open| {
+                open.hiding
+                    .as_ref()
+                    .is_some_and(|hiding| *hiding.state().borrow() == Exclusion::Ready)
+            }),
             #[cfg(not(target_os = "linux"))]
             checking: false,
             black_box: false,
@@ -517,14 +529,9 @@ impl Notes {
 
     /// What the desktop says about this window in a recording (Linux).
     #[cfg(target_os = "linux")]
-    fn desktop_says(
-        &mut self,
-        now: videorc_app_core::desktop::linux::capture_exclusion::Exclusion,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use videorc_app_core::desktop::linux::capture_exclusion::{Exclusion, InItsPlace};
-        self.checking = matches!(now, Exclusion::Preparing | Exclusion::Ready);
+    fn desktop_says(&mut self, now: Exclusion, window: &mut Window, cx: &mut Context<Self>) {
+        // Said to be exposed once, it is until the desktop says hidden.
+        self.checking &= now == Exclusion::Ready;
         self.capture_protected = matches!(now, Exclusion::Hidden(_));
         self.black_box = now == Exclusion::Hidden(InItsPlace::BlackBox);
         self.protection_changed(window, cx);
