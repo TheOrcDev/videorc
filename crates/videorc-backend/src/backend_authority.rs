@@ -631,7 +631,12 @@ mod remote_role_tests {
     /// hide-only tool through the renderer in S8.
     #[test]
     fn hide_screen_methods_admit_renderer_and_admin_only() {
-        for method in ["screen.hide", "screen.show", "screen.privacy.get"] {
+        for method in [
+            "screen.hide",
+            "screen.show",
+            "screen.privacy.get",
+            "screen.protectedWindows.set",
+        ] {
             assert!(authorize_backend_method(BackendRole::Renderer, method, false).is_ok());
             assert!(authorize_backend_method(BackendRole::Admin, method, false).is_ok());
             assert!(
