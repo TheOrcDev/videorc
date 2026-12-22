@@ -260,7 +260,20 @@ pub(super) struct UnchangedTicks {
     pub enabled: bool,
     last: Option<(UnchangedTickKey, Instant, PublishedEcho)>,
     held: u64,
+    /// The last tick that published or held: where a held tick's time starts.
+    last_tick_at: Option<Instant>,
+    /// Time held since the last published picture ([`Self::take_held_time`]).
+    held_time: Duration,
 }
+
+/// A held picture counts as held on purpose while its source was heard of
+/// within this. After that the source hangs, and the wait for the next picture
+/// is real. Every capture that has something to say does so many times faster.
+const HELD_SOURCE_FRESH: Duration = Duration::from_millis(250);
+
+/// The most one held tick may account for. A longer wait for a tick is the
+/// compositor's own stall.
+const HELD_TICK_MAX: Duration = Duration::from_millis(100);
 
 impl UnchangedTicks {
     pub(super) fn for_run() -> Self {
@@ -280,11 +293,13 @@ impl UnchangedTicks {
     }
 
     /// Whether this tick holds the last picture. `key` is `None` when the
-    /// tick may not hold (ineligible run or an animated layer).
+    /// tick may not hold (ineligible run or an animated layer). `source_age` is
+    /// how long ago the picture was last known to be what its source shows.
     pub(super) fn hold(
         &mut self,
         key: Option<&UnchangedTickKey>,
         now: Instant,
+        source_age: Duration,
     ) -> Option<PublishedEcho> {
         if !self.enabled {
             return None;
@@ -300,6 +315,12 @@ impl UnchangedTicks {
             return None;
         }
         self.held = self.held.saturating_add(1);
+        let since_last_tick = self.last_tick_at.replace(now).map_or(Duration::ZERO, |at| {
+            now.saturating_duration_since(at).min(HELD_TICK_MAX)
+        });
+        if source_age <= HELD_SOURCE_FRESH {
+            self.held_time += since_last_tick;
+        }
         Some(echo.clone())
     }
 
@@ -314,6 +335,14 @@ impl UnchangedTicks {
             return;
         }
         self.last = key.map(|key| (key, now, echo));
+        self.last_tick_at = Some(now);
+    }
+
+    /// How long the picture before the one published now was held on purpose.
+    /// The presenter takes it off its gap between the two: on a still screen
+    /// that gap is a second by design, and says nothing about how it presents.
+    pub(super) fn take_held_time(&mut self) -> Duration {
+        std::mem::take(&mut self.held_time)
     }
 
     /// The tick composed but published nothing (a retained native frame, a
@@ -395,20 +424,22 @@ mod tests {
         let mut ticks = enabled();
         let t0 = Instant::now();
         assert!(
-            ticks.hold(Some(&key(1)), t0).is_none(),
+            ticks.hold(Some(&key(1)), t0, Duration::ZERO).is_none(),
             "nothing published yet"
         );
         ticks.published(Some(key(1)), t0, echo());
         let frame = Duration::from_millis(33);
         for n in 1..30 {
             assert!(
-                ticks.hold(Some(&key(1)), t0 + frame * n).is_some(),
+                ticks
+                    .hold(Some(&key(1)), t0 + frame * n, Duration::ZERO)
+                    .is_some(),
                 "tick {n} holds"
             );
         }
         assert!(
             ticks
-                .hold(Some(&key(1)), t0 + UNCHANGED_HEARTBEAT)
+                .hold(Some(&key(1)), t0 + UNCHANGED_HEARTBEAT, Duration::ZERO)
                 .is_none(),
             "the heartbeat composes"
         );
@@ -421,7 +452,7 @@ mod tests {
         let t0 = Instant::now();
         ticks.published(Some(key(1)), t0, echo());
         assert!(
-            ticks.hold(Some(&key(2)), t0).is_none(),
+            ticks.hold(Some(&key(2)), t0, Duration::ZERO).is_none(),
             "a new scene revision"
         );
 
@@ -431,17 +462,26 @@ mod tests {
             captured_at: t0,
             stale: false,
         });
-        assert!(ticks.hold(Some(&moved), t0).is_none(), "a new screen frame");
+        assert!(
+            ticks.hold(Some(&moved), t0, Duration::ZERO).is_none(),
+            "a new screen frame"
+        );
 
         let mut stale = moved.clone();
         ticks.published(Some(moved.clone()), t0, echo());
-        assert!(ticks.hold(Some(&moved), t0).is_some());
+        assert!(ticks.hold(Some(&moved), t0, Duration::ZERO).is_some());
         stale.screen.as_mut().unwrap().stale = true;
-        assert!(ticks.hold(Some(&stale), t0).is_none(), "a frame gone stale");
+        assert!(
+            ticks.hold(Some(&stale), t0, Duration::ZERO).is_none(),
+            "a frame gone stale"
+        );
 
         let mut resized = key(1);
         resized.canvas = (1280, 720);
-        assert!(ticks.hold(Some(&resized), t0).is_none(), "a new canvas");
+        assert!(
+            ticks.hold(Some(&resized), t0, Duration::ZERO).is_none(),
+            "a new canvas"
+        );
     }
 
     #[test]
@@ -546,9 +586,9 @@ mod tests {
         let mut ticks = enabled();
         let t0 = Instant::now();
         ticks.published(Some(key(1)), t0, echo());
-        assert!(ticks.hold(None, t0).is_none());
+        assert!(ticks.hold(None, t0, Duration::ZERO).is_none());
         assert!(
-            ticks.hold(Some(&key(1)), t0).is_none(),
+            ticks.hold(Some(&key(1)), t0, Duration::ZERO).is_none(),
             "the animation's last frame is not the static picture"
         );
     }
@@ -558,6 +598,42 @@ mod tests {
         let mut ticks = UnchangedTicks::default();
         let t0 = Instant::now();
         ticks.published(Some(key(1)), t0, echo());
-        assert!(ticks.hold(Some(&key(1)), t0).is_none());
+        assert!(ticks.hold(Some(&key(1)), t0, Duration::ZERO).is_none());
+    }
+
+    /// The time the presenter may take off its gap: the held second of a still
+    /// picture, but not of a source that hangs, nor the compositor's own stall.
+    #[test]
+    fn held_time_counts_only_while_the_source_is_heard_of() {
+        let frame = Duration::from_millis(33);
+        let t0 = Instant::now();
+        // Holds a second of ticks and gives the time held, as `source_age` has it.
+        let held_ms = |source_age: &dyn Fn(u32) -> Duration| {
+            let mut ticks = UnchangedTicks::enabled_for_test();
+            ticks.published(Some(key(1)), t0, echo());
+            for n in 1..=30 {
+                assert!(
+                    ticks
+                        .hold(Some(&key(1)), t0 + frame * n, source_age(n))
+                        .is_some()
+                );
+            }
+            let held = ticks.take_held_time().as_millis();
+            assert_eq!(ticks.take_held_time(), Duration::ZERO, "taken once");
+            held
+        };
+        // An empty scene, or a still screen whose capture keeps saying so.
+        assert_eq!(held_ms(&|_| Duration::ZERO), 990);
+        assert_eq!(held_ms(&|n| frame * (n % 3)), 990);
+        // A source that hangs is silent from its last picture on.
+        assert_eq!(held_ms(&|n| frame * n), 231);
+        assert_eq!(held_ms(&|_| Duration::from_secs(9)), 0);
+
+        // The compositor stalls for half a second between two held ticks.
+        let mut ticks = UnchangedTicks::enabled_for_test();
+        ticks.published(Some(key(1)), t0, echo());
+        let late = t0 + Duration::from_millis(500);
+        assert!(ticks.hold(Some(&key(1)), late, Duration::ZERO).is_some());
+        assert_eq!(ticks.take_held_time(), HELD_TICK_MAX);
     }
 }
