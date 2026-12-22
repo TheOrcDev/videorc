@@ -20,7 +20,13 @@
 //! timer). So does any run that feeds something with a cadence of its own:
 //! an encoder, a stream or ISO leg, a capture lease (Clips' ring included),
 //! a performance check, Videorc Camera's pixel demand, or an agent waiting
-//! for a picture. Off macOS the hold is off (unmeasured there).
+//! for a picture.
+//!
+//! Plan 272 adds Windows, where GPUI reads the picture from the CPU preview
+//! ring. The ring only shows frames, so its demand is counted apart from the
+//! cadence readers' (`DisplayDemand`). The first Windows rollout is narrow
+//! ([`HoldPlatform`]): a run the ring reads, whose scene draws no camera,
+//! screen or window. Elsewhere the hold is off (unmeasured there).
 //!
 //! `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` turns the hold off (A/B, diagnosis).
 
@@ -57,18 +63,49 @@ pub(super) struct HoldEligibility {
     pub native_preview_only: bool,
     pub capture_leased: bool,
     pub benchmark: bool,
+    /// A reader with a cadence of its own needs CPU pixels every tick
+    /// (Videorc Camera).
     pub pixel_demanded: bool,
     pub picture_waiters: bool,
+    /// The Preview reads its pixels from the CPU ring.
+    pub display_demanded: bool,
+    /// The scene draws a camera, a screen or a window, whether or not it has
+    /// a frame yet.
+    pub live_source: bool,
+}
+
+/// Where the hold runs, and with what limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoldPlatform {
+    /// The native layer: any scene, never while the CPU ring reads.
+    MacOs,
+    /// The CPU ring (plan 272): static scenes only.
+    Windows,
+    Unmeasured,
+}
+
+impl HoldPlatform {
+    pub(super) const CURRENT: Self = if cfg!(target_os = "macos") {
+        Self::MacOs
+    } else if cfg!(target_os = "windows") {
+        Self::Windows
+    } else {
+        Self::Unmeasured
+    };
 }
 
 impl HoldEligibility {
-    pub(super) fn allows_hold(self) -> bool {
-        cfg!(target_os = "macos")
-            && self.native_preview_only
+    pub(super) fn allows_hold(self, platform: HoldPlatform) -> bool {
+        self.native_preview_only
             && !self.capture_leased
             && !self.benchmark
             && !self.pixel_demanded
             && !self.picture_waiters
+            && match platform {
+                HoldPlatform::MacOs => !self.display_demanded,
+                HoldPlatform::Windows => self.display_demanded && !self.live_source,
+                HoldPlatform::Unmeasured => false,
+            }
     }
 }
 
@@ -238,6 +275,11 @@ pub(super) struct UnchangedTickKey {
     pub banners: Vec<Vec<BannerIdentity>>,
     pub program_leg_planned: bool,
     pub presenting: bool,
+    /// How many times the CPU ring was opened: a new reader gets a fresh
+    /// picture, even one that closed and opened between two ticks.
+    pub display_opens: u32,
+    /// Hide screen's state and span: both edges compose at once.
+    pub screen_privacy: (bool, u64),
 }
 
 /// What a held tick reports in place of a compose: the last published
@@ -359,11 +401,12 @@ impl UnchangedTicks {
 
 /// The key, or `None` when the tick may not hold.
 pub(super) fn tick_key(
+    platform: HoldPlatform,
     eligibility: HoldEligibility,
     motion: TickMotion,
     key: impl FnOnce() -> UnchangedTickKey,
 ) -> Option<UnchangedTickKey> {
-    (eligibility.allows_hold() && !motion.animated()).then(key)
+    (eligibility.allows_hold(platform) && !motion.animated()).then(key)
 }
 
 #[cfg(test)]
@@ -377,8 +420,23 @@ mod tests {
             benchmark: false,
             pixel_demanded: false,
             picture_waiters: false,
+            display_demanded: false,
+            live_source: false,
         }
     }
+
+    /// The same run with the CPU ring reading it, as GPUI's Windows Preview.
+    fn ring_read() -> HoldEligibility {
+        HoldEligibility {
+            display_demanded: true,
+            ..eligible()
+        }
+    }
+
+    const PLATFORMS: [(HoldPlatform, fn() -> HoldEligibility); 2] = [
+        (HoldPlatform::MacOs, eligible),
+        (HoldPlatform::Windows, ring_read),
+    ];
 
     fn echo() -> PublishedEcho {
         PublishedEcho {
@@ -409,6 +467,8 @@ mod tests {
             banners: Vec::new(),
             program_leg_planned: false,
             presenting: true,
+            display_opens: 1,
+            screen_privacy: (false, 0),
         }
     }
 
@@ -482,6 +542,38 @@ mod tests {
             ticks.hold(Some(&resized), t0, Duration::ZERO).is_none(),
             "a new canvas"
         );
+
+        let mut reopened = key(1);
+        ticks.published(Some(key(1)), t0, echo());
+        reopened.display_opens += 1;
+        assert!(
+            ticks.hold(Some(&reopened), t0, Duration::ZERO).is_none(),
+            "a new reader"
+        );
+
+        // Hide, then Show: each edge is a change of its own.
+        let mut hidden = key(1);
+        hidden.screen_privacy = (true, 1);
+        assert!(
+            ticks.hold(Some(&hidden), t0, Duration::ZERO).is_none(),
+            "Hide screen"
+        );
+        ticks.published(Some(hidden), t0, echo());
+        let mut shown = key(1);
+        shown.screen_privacy = (false, 1);
+        assert!(
+            ticks.hold(Some(&shown), t0, Duration::ZERO).is_none(),
+            "Show screen"
+        );
+    }
+
+    #[test]
+    fn a_tick_that_published_nothing_never_holds_the_picture_before_it() {
+        let mut ticks = enabled();
+        let t0 = Instant::now();
+        ticks.published(Some(key(1)), t0, echo());
+        ticks.forget();
+        assert!(ticks.hold(Some(&key(1)), t0, Duration::ZERO).is_none());
     }
 
     #[test]
@@ -541,44 +633,65 @@ mod tests {
                 ..TickMotion::default()
             },
         ];
-        for motion in motions {
+        for (platform, eligible) in PLATFORMS {
+            for motion in motions {
+                assert!(
+                    tick_key(platform, eligible(), motion, || key(1)).is_none(),
+                    "{platform:?} {motion:?}"
+                );
+            }
+            let readers = [
+                HoldEligibility {
+                    native_preview_only: false,
+                    ..eligible()
+                },
+                HoldEligibility {
+                    capture_leased: true,
+                    ..eligible()
+                },
+                HoldEligibility {
+                    benchmark: true,
+                    ..eligible()
+                },
+                HoldEligibility {
+                    pixel_demanded: true,
+                    ..eligible()
+                },
+                HoldEligibility {
+                    picture_waiters: true,
+                    ..eligible()
+                },
+            ];
+            for reader in readers {
+                assert!(
+                    tick_key(platform, reader, TickMotion::default(), || key(1)).is_none(),
+                    "{platform:?} {reader:?}"
+                );
+            }
             assert!(
-                tick_key(eligible(), motion, || key(1)).is_none(),
-                "{motion:?}"
+                tick_key(platform, eligible(), TickMotion::default(), || key(1)).is_some(),
+                "{platform:?}"
             );
         }
-        let readers = [
-            HoldEligibility {
-                native_preview_only: false,
-                ..eligible()
-            },
-            HoldEligibility {
-                capture_leased: true,
-                ..eligible()
-            },
-            HoldEligibility {
-                benchmark: true,
-                ..eligible()
-            },
-            HoldEligibility {
-                pixel_demanded: true,
-                ..eligible()
-            },
-            HoldEligibility {
-                picture_waiters: true,
-                ..eligible()
-            },
-        ];
-        for reader in readers {
-            assert!(
-                tick_key(reader, TickMotion::default(), || key(1)).is_none(),
-                "{reader:?}"
-            );
+    }
+
+    #[test]
+    fn each_platform_holds_only_for_its_own_preview_route() {
+        let live = |eligibility| HoldEligibility {
+            live_source: true,
+            ..eligibility
+        };
+        // macOS draws the native layer: a CPU ring reads every frame there,
+        // as before plan 272, and a still camera or screen may hold.
+        assert!(!ring_read().allows_hold(HoldPlatform::MacOs));
+        assert!(live(eligible()).allows_hold(HoldPlatform::MacOs));
+        // Windows holds for the ring only (Electron's proof surface draws
+        // from metadata frames), and never with a live source in the scene.
+        assert!(!eligible().allows_hold(HoldPlatform::Windows));
+        assert!(!live(ring_read()).allows_hold(HoldPlatform::Windows));
+        for eligibility in [eligible(), ring_read()] {
+            assert!(!eligibility.allows_hold(HoldPlatform::Unmeasured));
         }
-        assert_eq!(
-            tick_key(eligible(), TickMotion::default(), || key(1)).is_some(),
-            cfg!(target_os = "macos")
-        );
     }
 
     #[test]

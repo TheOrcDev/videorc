@@ -17,6 +17,42 @@ At `compositor.rs:11181–11235,11326–11356`, demand blocks a hold and request
 3. **Narrow the first rollout.** Allow holds only on an eligible Windows preview with a display reader and known static inputs. Start with empty scenes and static images. Preserve macOS rules. Reuse the key at `compositor.rs:10665`, the one-second heartbeat at `compositor_unchanged_tick.rs:39,285–326` and success-only history at `compositor.rs:12061–12075`. Force a fresh frame on resize, reopen, scene or privacy generation change and the first tick after a session. If any input cannot be classified, compose. Never hold Record, live, Clips, ISO, benchmark, virtual camera, picture requests, transitions, moving backgrounds, animated overlays or editor drafts. Run `cargo test -p videorc-backend compositor`. Include a privacy toggle during a hold and verify no old frame after the transition.
 4. **Measure on Windows.** Use a GPUI release build under `target/release`, isolated profile, visible window, Clips confirmed off. After the Windows sampler lands run `pnpm perf:gpui -- --binary target/release/Videorc.exe --runs 3 --phases idle --idle-s 60` with `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` in the baseline child and unset in the candidate. Compare the empty-scene window only. Repeat with a static image, moving input and Clips armed as separate controls. Count actual publishes, ring writes, unique image frames, CPU by process and watchdog heals. Assess Linux CPU-ring fallback separately after Windows passes. Leave Linux GPU and macOS paths unchanged here.
 
+## Result · 2026-12-22
+
+Steps 1 to 3 are built. The CPU ring holds its own `DisplayDemand` (open rings and every open there ever was, in one word) in place of Videorc Camera's `PixelDemand`. Windows holds only while the ring reads and the scene draws no camera, screen or window; the key gained the ring's open count and Hide screen's state and span. macOS keeps its rules and Linux still never holds.
+
+Measured on main `8f7c5e5a6` plus this change, on the Core Ultra 7 270K Plus PC of Plan 270's baseline. Release build without `windows-room`, the same binary with `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` and without, three alternating rounds of 20 s windows. CPU is app and backend together, one core = 100%, median (range):
+
+| Scene                  | Always compose      | Hold                | Redraws/s, compose to hold |
+| ---------------------- | ------------------- | ------------------- | -------------------------- |
+| Empty                  | 14.2 (14.2 to 14.7) | 3.4 (3.2 to 3.4)    | 30 to 0.96                 |
+| Still image (takeover) | 21.8 (20.8 to 21.9) | 3.9 (3.5 to 4.7)    | 30 to 0.96                 |
+| Live screen            | 25.6 (24.4 to 26.8) | 26.6 (25.2 to 34.4) | 30 to 30                   |
+| Empty, Clips on        | 27.3 (27.2 to 38.8) | 32.1 (28.0 to 37.0) | 30 to 30                   |
+| Still image, Clips on  | 29.4 (28.0 to 38.4) | 29.0 (27.9 to 33.8) | 30 to 30                   |
+
+The last three rows are the controls: nothing is held there, and their ranges overlap. No watchdog recovery and no "Slow frames" warning in any of the six runs. Before the rebase, a 60 s window wrote 60 ring frames (accepted: 55 to 62).
+
+What it does not do: a scene with a live screen costs what it did. The app picks the first display itself on Windows, so that is what most idle Previews show, and a display that shows the Preview keeps moving. Plan 270's next step, cached views around the Preview, is the one that helps there.
+
+Found on the way: the presenter reports a held picture's 1 s gaps, and Health read them as "Slow frames", on and off about every second. While a picture is held, and for the 10 s its gaps stay in the presenter's window, Health keeps the compositor's own rate and frame times (`HELD_PRESENT_RATE_SETTLE`, `preview_surface.rs`, outside the three files above). macOS sends the same reports, so it gets the same rule; not measured there.
+
+### Checks
+
+On the rebased code: format, clippy (debug and release, Windows and Linux) and the full Windows backend suite three times. One test fails there every time, `golden_grids_match_the_glsl_reference`, as it does on this PC without the change; a Twitch chat test failed once beside a release build, then passed 25 of 25 alone. The five new tests passed 25 of 25. The Linux backend suite under WSL: 6,620 pass and 3 network tests fail, the same 3 that always fail under this PC's WSL networking.
+
+The 45 steps of `smoke:recording-studio`, run one by one: 35 pass, 10 fail, and none of the 10 is traced to this change. Steps 21 and 33 to 44, and the with-and-without runs, used the rebased code; the other steps ran the day before on the earlier base `bbd4b7ae8`.
+
+- Fail the same with and without the change: 15 (editor pointer to paint, 34 to 44 ms against 33), 26 (waits for the compositor to report a live background that the proof surface draws on Windows), 33 (window widths 1 to 3 px off at 120% scaling), 40 (waits for `nativeOwnsPlacement`, which is false on Windows).
+- Written for macOS (20 also for Linux): 20, 27, 30, 37, 43, 44.
+- Pass only with an adjustment for this PC: 11 (the fixture window moved to the primary display) and 42 (`VIDEORC_PERFORMANCE_CHECK_FORCE_FAIL_ABOVE_HEIGHT=720`, because a 1080p display has no rung above 1080p to fail).
+
+Also run before the rebase: `smoke:gpui-studio` passes. The GPUI preview lifecycle probe passes with and without the change once the step that uses the Preview window's own close button is left out (not written for Windows yet). One earlier `smoke:preview-check-invisible` run with the change failed with `preview-not-back` after an Electron sampling command hung for 120 s; later runs did not repeat it and the cause is not known.
+
+`smoke:virtual-camera` skips from a staged package folder: Videorc Camera is not available on Windows yet. So a camera viewer's veto is covered by the unit tests only.
+
+Not run: anything on macOS, the app itself on Linux, and `smoke:smart-scenes` beyond its Windows Hide screen step.
+
 ## Proposed acceptance and rollback
 
 For a settled 60 s static window require 55–62 fresh publications with no watchdog recovery, a visible first frame and changed pixels on the next eligible tick. Target at least 20% lower median combined app and backend CPU versus forced composition, beyond run-to-run variation. For moving controls require no loss of unique frames beyond baseline variation and no new file analyzer failures. Do not count a blank, hidden or disconnected preview as a saving.

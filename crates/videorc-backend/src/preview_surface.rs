@@ -66,7 +66,15 @@ pub struct PreviewSurfaceRuntime {
     /// #3114: what the client draws the Preview on itself, from the latest
     /// `preview.surface.create`. `None`: the Electron proof surface.
     client_surface: Option<PreviewClientSurface>,
+    /// Plan 272: when the compositor last held an unchanged picture instead
+    /// of publishing one ([`HELD_PRESENT_RATE_SETTLE`]).
+    pub(crate) unchanged_picture_held_at: Option<Instant>,
 }
+
+/// How long after a held picture the presenter's own rate still counts the
+/// quiet: its window is its last 240 presents (`videorc-preview`'s
+/// `COMMIT_WINDOW`), 8 s at 30 fps.
+const HELD_PRESENT_RATE_SETTLE: Duration = Duration::from_secs(10);
 
 impl PreviewSurfaceRuntime {
     /// Final synchronous fence used while the compositor ownership lock is
@@ -483,6 +491,7 @@ pub fn initial_preview_surface_state() -> PreviewSurfaceRuntime {
         main_owned_host_bounds: None,
         main_owned_generation: None,
         client_surface: None,
+        unchanged_picture_held_at: None,
     }
 }
 
@@ -2147,10 +2156,23 @@ async fn emit_preview_surface_present_diagnostics(
     status: &PreviewSurfaceStatus,
     new_drops: u64,
 ) {
+    // Plan 272: a held picture is presented once a second on purpose. The
+    // presenter's gaps then say nothing about rendering, and Health read them
+    // as "Slow frames": keep the compositor's own rate and frame times.
+    let held_picture = state
+        .preview_surface
+        .lock()
+        .await
+        .unchanged_picture_held_at
+        .is_some_and(|held_at| held_at.elapsed() < HELD_PRESENT_RATE_SETTLE);
     let diagnostic_stats = {
         let mut diagnostics = state.diagnostics.lock().await;
         let mut next = diagnostics.clone();
-        next.preview_present_fps = status.present_fps;
+        if !held_picture {
+            next.preview_present_fps = status.present_fps;
+            next.preview_render_frame_time_p95_ms = status.interval_p95_ms;
+            next.preview_render_frame_time_p99_ms = status.interval_p99_ms;
+        }
         next.preview_input_to_present_latency_ms = status.input_to_present_latency_ms;
         next.preview_input_to_present_latency_p50_ms = status.input_to_present_latency_p50_ms;
         next.preview_input_to_present_latency_p95_ms = status.input_to_present_latency_p95_ms;
@@ -2158,8 +2180,6 @@ async fn emit_preview_surface_present_diagnostics(
         next.preview_compositor_frame_lag = status.compositor_frame_lag;
         next.preview_dropped_frames = next.preview_dropped_frames.saturating_add(new_drops);
         next.preview_frame_age_ms = status.input_to_present_latency_ms;
-        next.preview_render_frame_time_p95_ms = status.interval_p95_ms;
-        next.preview_render_frame_time_p99_ms = status.interval_p99_ms;
         next.preview_transport = status.transport;
         next.preview_surface_backing = status.backing;
         next.preview_frame_polling_suppressed = status.frame_polling_suppressed;
@@ -2581,7 +2601,7 @@ mod tests {
         let (_, _owner) = service
             .open(
                 1,
-                crate::virtual_camera::PixelDemand::new(),
+                crate::preview_cpu_ring::DisplayDemand::default(),
                 Box::new(move || Some(store.clone())),
                 Box::new(|_| None),
                 None,
@@ -5502,6 +5522,62 @@ mod tests {
         assert_eq!(diagnostics.preview_dropped_frames, 3);
         assert_eq!(diagnostics.preview_render_frame_time_p95_ms, Some(19.0));
         assert_eq!(diagnostics.preview_render_frame_time_p99_ms, Some(24.0));
+    }
+
+    /// Plan 272: the 1 s gaps of a held picture are not slow frames, and stay
+    /// in the presenter's window for a few seconds after the picture moves.
+    #[tokio::test]
+    async fn a_held_pictures_present_gaps_never_read_as_slow_frames() {
+        let state = test_state();
+        create_preview_surface(
+            state.clone(),
+            PreviewSurfaceCreateParams {
+                bounds: bounds(800.0, 450.0),
+                target_fps: 30,
+                source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        let quiet = PreviewSurfacePresentParams {
+            present_fps: Some(1.0),
+            interval_p95_ms: Some(1033.0),
+            interval_p99_ms: Some(1040.0),
+            ..native_presenter_report(1)
+        };
+        let set_compositor_rate = async || {
+            let mut stats = state.diagnostics.lock().await;
+            stats.preview_present_fps = Some(30.0);
+            stats.preview_render_frame_time_p95_ms = Some(0.1);
+            stats.preview_render_frame_time_p99_ms = Some(0.2);
+        };
+        let shown = async || {
+            let stats = state.diagnostics.lock().await;
+            (
+                stats.preview_present_fps,
+                stats.preview_render_frame_time_p95_ms,
+                stats.preview_render_frame_time_p99_ms,
+            )
+        };
+
+        set_compositor_rate().await;
+        state.preview_surface.lock().await.unchanged_picture_held_at = Some(Instant::now());
+        let status = update_preview_surface_present(&state, quiet.clone()).await;
+        assert_eq!(
+            status.present_fps,
+            Some(1.0),
+            "the surface says what it did"
+        );
+        assert_eq!(shown().await, (Some(30.0), Some(0.1), Some(0.2)));
+
+        // The same gaps with no hold behind them are slow frames.
+        state.preview_surface.lock().await.unchanged_picture_held_at = None;
+        update_preview_surface_present(&state, quiet).await;
+        assert_eq!(shown().await, (Some(1.0), Some(1033.0), Some(1040.0)));
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
     }
 
     #[tokio::test]
