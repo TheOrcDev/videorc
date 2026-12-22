@@ -1,9 +1,9 @@
 # Plan 283: Blind spots
 
-> **Executor instructions**: this is a plan. Nothing here is built yet, and
-> nothing starts until the owner answers the Live page (Q445). Once
-> approved, work the slices in [Slices](#slices) in order; each names its
-> **Done when** (unit and CI gates) and its **Prove it** (automated capture
+> **Executor instructions**: the owner decided Q445 on 2026-12-22 (D1–D4
+> below): dashed hairline + corners, always while recording or live, cameras
+> only in v1, free. Work the slices in [Slices](#slices) in order; each names
+> its **Done when** (unit and CI gates) and its **Prove it** (automated capture
 > smoke or manual check). PRs are drafts until their batch is done; one PR
 > per area (`AGENTS.md` batching rules apply, and go in every helper's
 > brief). Every cargo command goes through `node scripts/with-build-slot.mjs`,
@@ -18,8 +18,12 @@
 
 - **Asked by** the owner on 2026-12-22 (W71), picked from the round 3 ideas
   page ("New ideas nobody else has", Q443, `new-ideas.html`).
-- **State:** PLANNED 2026-12-22, awaiting owner answers on the Live page
-  (`Q445`, `Q445a`–`Q445c`). No product code.
+- **State:** DECIDED 2026-12-22, no product code in this PR. The owner
+  answered all four questions on the Live page (`Q445`, `Q445a`–`Q445c`),
+  each with the recommended choice: **dashed hairline + corners**, **always
+  while recording or live**, **cameras only** in v1, and **free** (see
+  [Owner decisions](#owner-decisions)). The slices are written for these
+  answers.
 - **Base:** `origin/main` `0c94bb2b0` (2026-12-22).
 - **Scope:** the native GPUI app (`apps/videorc`) on macOS, Windows, and
   Linux (KDE Plasma 6.6+ only, in a later slice). Not the retired Electron
@@ -651,16 +655,17 @@ HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)` check (zero
   added later with allowlist entries).
 - The retired Electron app.
 
-## Owner decisions (open on Live page Q445)
+## Owner decisions
 
-Nothing gets built until the owner answers these on the Live page.
+The owner answered all four questions on the plan's Live page on 2026-12-22,
+each with the recommended choice.
 
-| #   | Tag     | Decision                                        | Choices                                                                                                                                                            | Recommended                                                                                                                |
-| --- | ------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| D1  | `Q445`  | **How should the outline look on your screen?** | A. Dashed hairline + corner brackets (no fill) · B. Corner marks only · C. Dashed outline + faint tint                                                             | **A. Dashed hairline + corner brackets** (clear on light & dark apps, zero glare over code)                                |
-| D2  | `Q445a` | **When should it appear?**                      | A. Always while recording or live (plus a Peek key) · B. Only when your pointer moves near/under it · C. Only when you press a Peek key                            | **A. Always while recording or live** (catches keyboard scrolling and terminal output, zero polling, works on KDE Wayland) |
-| D3  | `Q445b` | **What should the first version outline?**      | A. Camera(s) only (Chat, Avatar, and vertical 9:16 right after) · B. Camera(s) + Chat box + Avatar from day one · C. Camera(s) + vertical 9:16 output from day one | **A. Camera(s) only** (smallest clean v1; multi-camera works automatically; overlays & 9:16 follow cleanly in B5–B6)       |
-| D4  | `Q445c` | **Free or Premium?**                            | A. Free · B. Premium                                                                                                                                               | **A. Free** (100% local, zero cloud cost, matches Ring light, Focus zoom, Notes, and Multi-camera)                         |
+| #   | Question (tag)                 | Owner's answer                     | What it means for the slices                                                                                                                                                                                                                                    |
+| --- | ------------------------------ | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | How the outline looks (`Q445`) | **Dashed hairline + corners**      | B2a and B3 draw a crisp 1.5 pt dual-stroke dashed outline with 14 pt L-shaped corner brackets (dashed circle / rounded outline for Circle / Rounded camera masks), zero interior fill, and a small muted `Camera` corner tag when the box is at least 120×80 pt |
+| D2  | When it appears (`Q445a`)      | **Always while recording or live** | Active automatically while recording or streaming (remembered across launches in `ui-local.json`, off while idle except a 2 s confirmation flash on toggle-on and an optional unset-by-default Peek shortcut in B2b); near-pointer reveal stays deferred to B8  |
+| D3  | First-version scope (`Q445b`)  | **Cameras only**                   | v1 (B1, B2a, B2b, B3, B4) outlines every visible `Camera` source above the screen (single camera today and multi-camera under plan 279); Chat & Avatar overlays follow in B5 and vertical 9:16 simulcast in B6                                                  |
+| D4  | Free or Premium (`Q445c`)      | **Free**                           | No entitlement gate in any slice; 100% local with zero cloud cost, matching Ring light, Focus zoom, Notes, and Multi-camera                                                                                                                                     |
 
 ## Slices
 

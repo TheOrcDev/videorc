@@ -4,8 +4,10 @@
   ideas Q443): **Blind spots**. While recording or streaming a screen (or a
   single window on macOS), Videorc draws a quiet, click-through outline on
   your own real screen showing where your camera covers the viewers' picture;
-  viewers never see it. PLANNED, no code, reviewed by Opus (`S4z:P7998:G7u20`,
-  all 8 findings folded in), awaiting owner answers on Live page Q445. Reuses
+  viewers never see it. DECIDED 2026-12-22, no code, reviewed by Opus
+  (`S4z:P7998:G7u20`, all 8 findings folded in). The owner took all four
+  recommended answers (`Q445`, `Q445a`–`Q445c`): dashed hairline + corners,
+  always while recording or live, cameras only in v1, and free. Reuses
   `compositor.rs`'s `f64` `source_fit` (extracted to `scene_geometry.rs` with
   a parity test against Windows D3D11), Point's coordinate mapping as the
   round-trip test oracle, Ring light's native click-through presenters, and
