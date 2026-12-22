@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "kind": "videorc-linux-beta-owner-waiver",
+  "status": "OWNER_WAIVED",
+  "app": "gpui",
+  "releaseId": "0.39.11-beta.1",
+  "sourceCommit": "64a4c1629f1d7f13e344a7c7e60693cacab80981",
+  "candidateIdentity": "linux:gpui:0.39.11-beta.1:64a4c1629f1d7f13e344a7c7e60693cacab80981:sha256:5f400cbdaf139e6d80404974cbdbee6bc1072435ead390ece332bd9da5cea7e3",
+  "candidateStoragePrefix": "candidates/linux-alpha/0.39.11-beta.1/64a4c1629f1d7f13e344a7c7e60693cacab80981/gpui",
+  "artifact": {
+    "filename": "Videorc-0.39.11-linux-x64.AppImage",
+    "sha256": "5f400cbdaf139e6d80404974cbdbee6bc1072435ead390ece332bd9da5cea7e3",
+    "sizeBytes": 212908536
+  },
+  "decidedAt": "2026-12-22T18:02:26.000Z",
+  "decidedBy": "release-owner",
+  "basis": "owner-declared-stable",
+  "statement": "Linux 0.39.11 is a Beta on the release owner's waiver. No physical acceptance pass ran on the Tier 1 boxes. The owner judged the Linux app stable from Alpha use.",
+  "physicalAcceptance": {
+    "performed": false
+  }
+}
