@@ -114,25 +114,19 @@ struct PcmDescription {
     frames: usize,
 }
 
+// These errors quote the record as it came: escaped or cut here, a device
+// name in it would no longer match its redaction (`record_assembler_failure`,
+// which also bounds them).
 fn word_after<'a>(line: &'a str, marker: &str) -> Result<&'a str> {
     line.split_whitespace()
         .find_map(|word| word.strip_prefix(marker.trim()))
         .filter(|word| !word.is_empty())
-        .with_context(|| {
-            format!(
-                "Capture metadata is missing field {marker:?}: {}",
-                line.chars().take(1024).collect::<String>()
-            )
-        })
+        .with_context(|| format!("Capture metadata is missing field {marker:?}: {line}"))
 }
 fn integer(line: &str, marker: &str) -> Result<i64> {
     let word = word_after(line, marker)?;
     word.parse().with_context(|| {
-        format!(
-            "Capture metadata field {marker:?} has malformed token {:?}: {}",
-            word.chars().take(80).collect::<String>(),
-            line.chars().take(1024).collect::<String>()
-        )
+        format!("Capture metadata field {marker:?} has malformed token \"{word}\": {line}")
     })
 }
 
@@ -540,10 +534,13 @@ struct PulseTimeline {
     /// instead of dropping audio 3 s into a take (USB microphone,
     /// 2026-12-21).
     lead: i64,
-    /// Packets the worker said it dropped ([`WORKER_RTBUFFER_DROP`]) since the
-    /// last jump. That audio is gone, not late, so the jump over it leaves no
-    /// `lead`: 47 of them in a 2 s pause (#3214) would let 0.9 s of good audio
-    /// be dropped at any later early stamp.
+    /// Packets the worker said it dropped ([`WORKER_RTBUFFER_DROP`]) that no
+    /// jump has accounted for yet. That audio is gone, not late, so the jump
+    /// over it leaves no `lead`: 47 of them in a 2 s pause (#3214) would let
+    /// 0.9 s of good audio be dropped at any later early stamp. The worker
+    /// prints a drop at once, ahead of the packets still queued in its full
+    /// buffer, so drops of several gaps can be waiting here before the first
+    /// of them, and even before the first packet: each jump takes its own.
     worker_drops: i64,
     /// What [`Self::place_delivery_stamped`] decided, for the worker's
     /// interval diagnostics line.
@@ -654,8 +651,11 @@ impl PulseTimeline {
             });
             if confirmed {
                 self.delivery.lost += 1;
-                let dropped = std::mem::take(&mut self.worker_drops) * frames as i64;
-                self.lead += (late - dropped).max(0);
+                let packet = frames as i64;
+                let dropped =
+                    ((late + dropout_frames.min(packet / 2)) / packet).clamp(0, self.worker_drops);
+                self.worker_drops -= dropped;
+                self.lead += (late - dropped * packet).max(0);
                 return Some(self.place_within(stamp, frames, dropout_frames));
             }
             self.delivery.held_late += 1;
@@ -1028,13 +1028,14 @@ pub(crate) struct WorkerStderrTail {
 pub(crate) type StderrTail = Arc<Mutex<WorkerStderrTail>>;
 
 impl WorkerStderrTail {
-    pub(crate) fn new(redact: Vec<String>) -> Self {
+    pub(crate) fn new(mut redact: Vec<String>) -> Self {
+        redact.retain(|needle| !needle.is_empty());
+        // Longest first: a friendly name that is part of the moniker ("usb")
+        // would break the moniker up, and leave the rest of it readable.
+        redact.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
         Self {
             lines: VecDeque::new(),
-            redact: redact
-                .into_iter()
-                .filter(|needle| !needle.is_empty())
-                .collect(),
+            redact,
         }
     }
 
@@ -1070,6 +1071,10 @@ impl WorkerStderrTail {
         Some(bounded_prefix(&joined, STDERR_TAIL_BYTES))
     }
 }
+
+/// How much of an assembler error, which can quote a whole stderr record, a
+/// stop reason keeps once it is redacted.
+const ASSEMBLER_REASON_BYTES: usize = 1024;
 
 /// The first `max_bytes` of `text` on a char boundary, with an ellipsis when
 /// anything was cut.
@@ -1921,7 +1926,7 @@ fn relay_stderr_line(
 }
 
 /// Records why the assembler stopped. Its error can quote a stderr record, so
-/// it is redacted like one.
+/// it is redacted like one, and cut to length only then.
 fn record_assembler_failure(
     error: &anyhow::Error,
     tail: &StderrTail,
@@ -1932,7 +1937,11 @@ fn record_assembler_failure(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .redact(&error.to_string());
-    fail_terminal(failure, stop_cause, reason);
+    fail_terminal(
+        failure,
+        stop_cause,
+        bounded_prefix(&reason, ASSEMBLER_REASON_BYTES),
+    );
 }
 
 pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
@@ -2802,6 +2811,45 @@ mod tests {
             let reason = slot.lock().unwrap().clone().unwrap();
             assert!(reason.contains("<device>"), "{reason}");
             assert!(!reason.contains("Cirrus"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn an_assembler_refusal_never_names_the_device_it_quotes() {
+        // #3214 review: a moniker's backslashes were escaped, and a long one
+        // cut, before the reason was redacted.
+        let pnp = format!(
+            "@device_pnp_\\\\?\\usb#vid_046d&pid_082d&mi_02#{}#{{65e8773d-8f56-11d0-a3b9-00a0c9223196}}\\global",
+            "7&2f1c9e5b&0&0002".repeat(4)
+        );
+        assert!(pnp.len() > 80);
+        // A friendly name that is part of the moniker is redacted after it.
+        for (name, moniker) in [
+            (TEST_DEVICE_NAME, TEST_DEVICE_MONIKER),
+            ("wave", TEST_DEVICE_MONIKER),
+            ("usb", pnp.as_str()),
+            ("global", pnp.as_str()),
+        ] {
+            for line in [
+                format!("rate={moniker}"),
+                format!("{} rate={moniker}", "x".repeat(1_000)),
+                format!("{} {moniker}", "x".repeat(1_000)),
+            ] {
+                let tail: StderrTail = Arc::new(Mutex::new(WorkerStderrTail::new(vec![
+                    name.into(),
+                    moniker.into(),
+                ])));
+                let (failure, stop_cause) = (Failure::default(), Failure::default());
+                let error = integer(&line, "rate=").unwrap_err();
+                record_assembler_failure(&error, &tail, &failure, &stop_cause);
+                for slot in [failure, stop_cause] {
+                    let reason = slot.lock().unwrap().clone().unwrap();
+                    for part in ["@device", "{ABC}", "vid_046d", "2f1c9e5b", "65e8773d"] {
+                        assert!(!reason.contains(part), "{name}: {reason}");
+                    }
+                    assert!(reason.len() <= ASSEMBLER_REASON_BYTES + '…'.len_utf8());
+                }
+            }
         }
     }
 
@@ -4072,6 +4120,40 @@ mod tests {
             let (placed, _, counts) = place((5 + LOST) * 960 + held - 720, 0);
             assert_eq!(placed.is_none(), held > 0);
             assert_eq!(counts.realigned, u64::from(held > 0));
+        }
+    }
+
+    #[test]
+    fn drops_logged_ahead_of_their_gaps_are_each_taken_from_their_own() {
+        // #3214 review: the full buffer's drop lines are printed at once,
+        // ahead of the packets still queued in it. Drops of several gaps, all
+        // of them reported, arrive before the first gap does, some even
+        // before the first packet, and none may leave a `lead`.
+        let burst = |k: i64| (2..22).contains(&k) || (24..51).contains(&k);
+        let steady = |k: i64| k > 2 && k % 5 < 2;
+        for (lost, queued) in [
+            (&burst as &dyn Fn(i64) -> bool, 60),
+            (&steady, 16),
+            (&steady, 1_000),
+        ] {
+            let mut timeline = PulseTimeline::default();
+            let captured: Vec<i64> = (0..200).filter(|k| !lost(*k)).collect();
+            let mut logged = 0;
+            for (index, k) in captured.iter().enumerate() {
+                // The newest packet captured when this one leaves the buffer.
+                let newest = captured.get(index + queued).copied().unwrap_or(200);
+                let drops = (0..newest).filter(|k| lost(*k)).count() as i64;
+                timeline.worker_drops += drops - logged;
+                logged = drops;
+                assert!(
+                    timeline
+                        .place_delivery_stamped(k * 960, 960, DSHOW_DROPOUT_FRAMES)
+                        .is_some()
+                );
+                assert_eq!(timeline.lead, 0, "queued {queued}, packet {k}");
+            }
+            assert!(timeline.delivery.lost > 0);
+            assert_eq!(timeline.worker_drops, 0, "queued {queued}");
         }
     }
 
