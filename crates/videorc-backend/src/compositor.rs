@@ -18487,6 +18487,169 @@ mod tests {
         }
     }
 
+    /// Load `sources` as the app does while nothing records
+    /// (`scene.load_from_capture_config`).
+    async fn load_idle(state: &AppState, sources: &SourceSelection) {
+        let picked = test_scene_snapshot_with_selection(LayoutPreset::ScreenOnly, sources.clone());
+        crate::live_layout::commit_idle_scene_with_layout(
+            state,
+            &picked.scene.expect("a scene"),
+            picked.layout,
+            None,
+            sources,
+        )
+        .await
+        .expect("an idle load");
+    }
+
+    /// Whose pointer the next tick reads, for Focus zoom and for the Point
+    /// here key: the two sources asked for.
+    async fn pointer_read_over(state: &AppState) -> [Option<SourceSelection>; 2] {
+        let compositor = state.compositor.lock().await;
+        let snapshot = compositor.scene.clone();
+        let zoom = crate::focus_zoom::FocusZoomControl::default();
+        zoom.set(crate::focus_zoom::FocusZoomRequest {
+            on: true,
+            ..Default::default()
+        });
+        let mut zoomed = None;
+        focus_zoom_legs(
+            &zoom,
+            false,
+            PointZoom::default(),
+            snapshot.clone(),
+            None,
+            Instant::now(),
+            |selection| {
+                zoomed = Some(selection.clone());
+                None
+            },
+        );
+        let point = crate::say_point::PointControl::default();
+        point.press(None);
+        let mut pointed = None;
+        point.tick(
+            crate::say_point::PointTick {
+                world: crate::say_point::PointWorld {
+                    pointer_readable: true,
+                    ..compositor.point_world(false)
+                },
+                selection: snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.selected_sources.as_ref()),
+                pointer_override: None,
+                capturing: false,
+                now: Instant::now(),
+            },
+            |selection| {
+                pointed = Some(selection.clone());
+                None
+            },
+        );
+        [zoomed, pointed]
+    }
+
+    fn picked(screen: Option<&str>, window: Option<&str>) -> SourceSelection {
+        SourceSelection {
+            screen_id: screen.map(ToString::to_string),
+            window_id: window.map(ToString::to_string),
+            camera_id: None,
+            microphone_id: None,
+            test_pattern: false,
+        }
+    }
+
+    /// Lab check (plan 274): while nothing recorded, the scene never said
+    /// which screen or window it showed. Focus zoom and Point had no pointer
+    /// in the Preview before the first session, and the last session's
+    /// screen after it.
+    #[tokio::test]
+    async fn an_idle_scene_reads_the_pointer_over_what_it_shows() {
+        let state = test_state();
+        let first = picked(Some("screen:1"), None);
+        load_idle(&state, &first).await;
+        let over = |sources: &SourceSelection| [Some(sources.clone()), Some(sources.clone())];
+        assert_eq!(pointer_read_over(&state).await, over(&first), "no session");
+
+        // A session on another screen, then the app's own pick again.
+        let session = picked(Some("screen:2"), None);
+        let recorded =
+            test_scene_snapshot_with_selection(LayoutPreset::ScreenOnly, session.clone());
+        let revision = state
+            .compositor
+            .lock()
+            .await
+            .status
+            .scene_revision
+            .unwrap_or(0)
+            + 1;
+        update_compositor_scene_with_selected_sources(
+            &state,
+            CompositorSceneUpdateParams {
+                revision,
+                scene: recorded.scene,
+                layout: recorded.layout,
+                active_screen: None,
+                transition_ms: None,
+            },
+            &session,
+        )
+        .await;
+        assert_eq!(pointer_read_over(&state).await, over(&session));
+        load_idle(&state, &first).await;
+        assert_eq!(pointer_read_over(&state).await, over(&first), "after one");
+
+        // Another screen, then a window, picked in the scene.
+        for next in [
+            picked(Some("screen:3"), None),
+            picked(None, Some("window:1")),
+        ] {
+            load_idle(&state, &next).await;
+            assert_eq!(pointer_read_over(&state).await, over(&next));
+        }
+
+        // Moving something in the scene is not a pick: it keeps the source.
+        let scene = state.scene.lock().await.clone();
+        crate::live_layout::commit_scene_with_current_layout(&state, &scene)
+            .await
+            .expect("an edit");
+        let window = picked(None, Some("window:1"));
+        assert_eq!(pointer_read_over(&state).await, over(&window));
+    }
+
+    /// A screen or window that disappears leaves the app's pick (it comes
+    /// back as `wanted…` or a stand-in), so the next load must drop it here.
+    #[tokio::test]
+    async fn an_idle_source_that_disappears_is_not_kept() {
+        let state = test_state();
+        for gone in [
+            picked(Some("screen:1"), None),
+            picked(None, Some("window:1")),
+        ] {
+            load_idle(&state, &gone).await;
+            assert_eq!(
+                pointer_read_over(&state).await,
+                [Some(gone.clone()), Some(gone)]
+            );
+            // Nothing stands in for it: the scene keeps an empty screen, and
+            // there is no pointer to read over that on any system.
+            let nothing = picked(None, None);
+            load_idle(&state, &nothing).await;
+            assert_eq!(
+                pointer_read_over(&state).await,
+                [Some(nothing.clone()), Some(nothing.clone())]
+            );
+            assert!(crate::focus_zoom_pointer::read_pointer(&nothing, None).is_none());
+            // Another screen stands in for it.
+            let stand_in = picked(Some("screen:2"), None);
+            load_idle(&state, &stand_in).await;
+            assert_eq!(
+                pointer_read_over(&state).await,
+                [Some(stand_in.clone()), Some(stand_in)]
+            );
+        }
+    }
+
     #[test]
     fn source_iso_capture_health_demand_tracks_selection_and_live_membership() {
         for preset in [LayoutPreset::CameraOnly, LayoutPreset::ScreenOnly] {
