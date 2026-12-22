@@ -2166,11 +2166,13 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    use crate::say_point_match::{NameQuery, OcrLine};
+    use crate::say_point_match::OcrLine;
 
     /// A read with no model that nobody gives up on (Windows and macOS).
     #[cfg(not(target_os = "linux"))]
     pub(super) fn ask() -> super::Ask<'static> {
+        use crate::say_point_match::NameQuery;
+
         static EVERYTHING: NameQuery = NameQuery {
             words: Vec::new(),
             kind: None,

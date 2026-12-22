@@ -225,6 +225,7 @@ impl NameQuery {
     /// Which of the `lines` on the screen, by their boxes, can change what
     /// [`find`] says: with a place, those that reach into it. A reader that
     /// pays for each line leaves the rest out.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn lines_that_matter(&self, lines: &[FracRect]) -> Vec<usize> {
         let Some(place) = self.place.filter(|_| self.place_narrows()) else {
             return (0..lines.len()).collect();
