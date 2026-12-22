@@ -313,6 +313,99 @@ pub enum PortalPixelLayout {
     Rgba,
 }
 
+/// Why a PipeWire buffer was not read. The producer (a desktop portal) fills
+/// every field, so a wrong one drops that frame with its reason and is never
+/// followed out of bounds.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameRefusal {
+    NoChunk,
+    Corrupted,
+    Empty,
+    NotMapped,
+    NotReadable,
+    FileTooShort,
+    OffsetOutside,
+    NegativeStride,
+    StrideTooSmall,
+    TooShort,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl FrameRefusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NoChunk => "the buffer does not describe its data",
+            Self::Corrupted => "the producer marked the frame as not to be read",
+            Self::Empty => "the frame carries no picture data",
+            Self::NotMapped => "the buffer's memory is not mapped (a GPU buffer, or none at all)",
+            Self::NotReadable => "the buffer's memory is mapped without read access",
+            Self::FileTooShort => "the buffer's file is shorter than the buffer claims",
+            Self::OffsetOutside => "the picture starts outside the buffer",
+            Self::NegativeStride => "the rows run backwards (negative stride)",
+            Self::StrideTooSmall => "the rows are shorter than the picture is wide",
+            Self::TooShort => "the data is too short for the picture's size",
+        }
+    }
+
+    /// Producers send these in normal use: a cursor that moved over an
+    /// unchanged screen, a frame the compositor did not finish.
+    pub fn is_routine(self) -> bool {
+        matches!(self, Self::Corrupted | Self::Empty)
+    }
+}
+
+/// One buffer's `spa_chunk`, copied out once: the producer can rewrite the
+/// original in shared memory at any time.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameChunk {
+    pub offset: u32,
+    pub size: u32,
+    pub stride: i32,
+    pub corrupted: bool,
+}
+
+/// Where a `width`x`height` picture of four bytes a pixel lies in a buffer of
+/// `buffer_len` bytes: the byte range its rows use, and its stride. A stride of
+/// zero means tightly packed rows, and a size past the buffer's end stops there.
+#[cfg(any(test, target_os = "linux"))]
+pub fn frame_span(
+    chunk: FrameChunk,
+    buffer_len: usize,
+    width: u32,
+    height: u32,
+) -> Result<(std::ops::Range<usize>, usize), FrameRefusal> {
+    if chunk.corrupted {
+        return Err(FrameRefusal::Corrupted);
+    }
+    if chunk.size == 0 || width == 0 || height == 0 {
+        return Err(FrameRefusal::Empty);
+    }
+    let start = chunk.offset as usize;
+    if start >= buffer_len {
+        return Err(FrameRefusal::OffsetOutside);
+    }
+    let end = start.saturating_add(chunk.size as usize).min(buffer_len);
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or(FrameRefusal::TooShort)?;
+    let stride = match usize::try_from(chunk.stride) {
+        Err(_) => return Err(FrameRefusal::NegativeStride),
+        Ok(0) => row_bytes,
+        Ok(stride) if stride < row_bytes => return Err(FrameRefusal::StrideTooSmall),
+        Ok(stride) => stride,
+    };
+    let needed = stride
+        .checked_mul(height as usize - 1)
+        .and_then(|rows| rows.checked_add(row_bytes))
+        .ok_or(FrameRefusal::TooShort)?;
+    if needed > end - start {
+        return Err(FrameRefusal::TooShort);
+    }
+    Ok((start..start + needed, stride))
+}
+
 /// Copies one PipeWire video buffer (`stride` bytes per row, possibly padded)
 /// into a tightly packed BGRA frame of `width`×`height`. Returns `false`
 /// when the buffer is too short for the claimed geometry (the frame is
@@ -568,6 +661,100 @@ mod tests {
                 ("DISPLAY", ":0")
             ]))
             .is_ok()
+        );
+    }
+
+    fn chunk(offset: u32, size: u32, stride: i32) -> FrameChunk {
+        FrameChunk {
+            offset,
+            size,
+            stride,
+            corrupted: false,
+        }
+    }
+
+    #[test]
+    fn frame_span_finds_a_normal_picture() {
+        // 4x2, tightly packed, padded, offset, and with no stride given.
+        assert_eq!(frame_span(chunk(0, 32, 16), 32, 4, 2), Ok((0..32, 16)));
+        assert_eq!(frame_span(chunk(0, 48, 24), 48, 4, 2), Ok((0..40, 24)));
+        assert_eq!(frame_span(chunk(8, 32, 16), 40, 4, 2), Ok((8..40, 16)));
+        assert_eq!(frame_span(chunk(0, 32, 0), 32, 4, 2), Ok((0..32, 16)));
+        // The last row's padding is never needed, so it may be missing.
+        assert_eq!(frame_span(chunk(0, 40, 24), 40, 4, 2), Ok((0..40, 24)));
+        // A size past the buffer's end stops at the buffer.
+        assert_eq!(
+            frame_span(chunk(0, u32::MAX, 16), 32, 4, 2),
+            Ok((0..32, 16))
+        );
+    }
+
+    #[test]
+    fn frame_span_refuses_what_it_cannot_read_safely() {
+        let refused = |chunk, len, width, height| frame_span(chunk, len, width, height).err();
+        assert_eq!(
+            refused(
+                FrameChunk {
+                    corrupted: true,
+                    ..chunk(0, 32, 16)
+                },
+                32,
+                4,
+                2
+            ),
+            Some(FrameRefusal::Corrupted)
+        );
+        assert_eq!(
+            refused(chunk(0, 0, 16), 32, 4, 2),
+            Some(FrameRefusal::Empty)
+        );
+        assert_eq!(
+            refused(chunk(0, 32, 16), 32, 0, 2),
+            Some(FrameRefusal::Empty)
+        );
+        assert_eq!(
+            refused(chunk(0, 32, 16), 32, 4, 0),
+            Some(FrameRefusal::Empty)
+        );
+        assert_eq!(
+            refused(chunk(32, 32, 16), 32, 4, 2),
+            Some(FrameRefusal::OffsetOutside)
+        );
+        assert_eq!(
+            refused(chunk(u32::MAX, u32::MAX, 16), 32, 4, 2),
+            Some(FrameRefusal::OffsetOutside)
+        );
+        // Read as tight rows before, which showed a skewed picture.
+        assert_eq!(
+            refused(chunk(0, 32, -16), 32, 4, 2),
+            Some(FrameRefusal::NegativeStride)
+        );
+        assert_eq!(
+            refused(chunk(0, 32, i32::MIN), 32, 4, 2),
+            Some(FrameRefusal::NegativeStride)
+        );
+        assert_eq!(
+            refused(chunk(0, 32, 12), 32, 4, 2),
+            Some(FrameRefusal::StrideTooSmall)
+        );
+        // An offset that leaves too little, and a size that says too little.
+        assert_eq!(
+            refused(chunk(4, 32, 16), 32, 4, 2),
+            Some(FrameRefusal::TooShort)
+        );
+        assert_eq!(
+            refused(chunk(0, 9, 16), 32, 4, 2),
+            Some(FrameRefusal::TooShort)
+        );
+        // The stream grew and this buffer is still the old size.
+        assert_eq!(
+            refused(chunk(0, 32, 0), 32, 8, 4),
+            Some(FrameRefusal::TooShort)
+        );
+        // A size whose byte count does not fit a usize.
+        assert_eq!(
+            refused(chunk(0, 32, 0), 32, u32::MAX, u32::MAX),
+            Some(FrameRefusal::TooShort)
         );
     }
 
