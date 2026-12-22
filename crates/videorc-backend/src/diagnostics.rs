@@ -3448,7 +3448,6 @@ mod tests {
         scratch_dir: Option<std::path::PathBuf>,
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     impl Drop for OwnedTestChild {
         fn drop(&mut self) {
             let _ = self.child.kill();
