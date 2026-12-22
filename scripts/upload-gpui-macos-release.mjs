@@ -30,9 +30,17 @@
 // record, all checked against each other before a plan is made. It writes
 // `updates/gpui/windows/` only. Authenticode is re-read when this runs on
 // Windows; elsewhere the signing job's record, bound by SHA-256, stands for it.
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { createFakeS3Target } from './lib/fake-s3-target.mjs'
+import { GPUI_RECORD_FILE } from './lib/gpui-release-record.mjs'
+import {
+  assertStoredSymbolsForPublish,
+  inspectStoredSymbolsForDryRun,
+  releaseRequiresStoredSymbols,
+  storedSymbolsPrefix
+} from './lib/gpui-release-symbols.mjs'
 import {
   describeGpuiUploadOrigins,
   formatGpuiUploadPlan,
@@ -89,9 +97,6 @@ async function main() {
   if (!options.dir) throw new Error(`--dir is required\n${USAGE}`)
   if (platform === 'windows' && options.allowUnnotarized) {
     throw new Error('--allow-unnotarized is a macOS flag: a Windows candidate has no ticket')
-  }
-  if (platform === 'macos' && options['release-id']) {
-    throw new Error('--release-id is for Windows: the macOS feed is named by its version')
   }
   if (options.upload && options['fake-target']) {
     throw new Error('--upload and --fake-target are different targets: pick one')
@@ -172,7 +177,53 @@ async function main() {
     return
   }
 
+  const resolveSymbolCoords = () => {
+    const dir = path.resolve(options.dir)
+    if (platform === 'windows') {
+      const manifest = JSON.parse(readFileSync(path.join(dir, 'release.json'), 'utf8'))
+      return {
+        releaseId: options['release-id'] ?? manifest.releaseId,
+        releaseIdDefaulted: false,
+        sourceCommit: manifest.sourceCommit,
+        binaryIds: manifest.binaryIds ?? null
+      }
+    }
+    const recordPath = path.join(dir, GPUI_RECORD_FILE)
+    if (!existsSync(recordPath)) {
+      throw new Error(
+        `refusing to publish macOS ${plan.version} without ${GPUI_RECORD_FILE} in ${dir} (needed to verify stored private symbols by sourceCommit)`
+      )
+    }
+    const record = JSON.parse(readFileSync(recordPath, 'utf8'))
+    return {
+      releaseId: options['release-id'] ?? `${plan.version}-beta.1`,
+      releaseIdDefaulted: !options['release-id'],
+      sourceCommit: record?.gpui?.sourceCommit ?? null,
+      binaryIds: null
+    }
+  }
+
+  const enforceStoredSymbols = async (targets) => {
+    if (!releaseRequiresStoredSymbols(plan.version)) return
+    const { releaseId, releaseIdDefaulted, sourceCommit, binaryIds } = resolveSymbolCoords()
+    const check = await assertStoredSymbolsForPublish({
+      platform,
+      version: plan.version,
+      releaseId,
+      releaseIdDefaulted,
+      sourceCommit,
+      artifactPath: platform === 'macos' ? plan.artifacts[0].path : null,
+      binaryIds,
+      targets,
+      transportFor
+    })
+    log(
+      `verified stored private symbols (${check.prefix}, ${Object.keys(check.binaryIds).length} binaries match)`
+    )
+  }
+
   if (fake) {
+    await enforceStoredSymbols(fakeTargets)
     await publishGpuiMacUpload({
       plan,
       targets: fakeTargets,
@@ -187,6 +238,36 @@ async function main() {
   }
 
   if (!options.upload) {
+    if (releaseRequiresStoredSymbols(plan.version)) {
+      try {
+        const { releaseId, releaseIdDefaulted, sourceCommit, binaryIds } = resolveSymbolCoords()
+        if ((originsInfo.origins ?? []).length > 0) {
+          const originPlan = await planReleaseUploadOrigins({ allowMirrorOnly: true })
+          const symDryRun = await inspectStoredSymbolsForDryRun({
+            platform,
+            version: plan.version,
+            releaseId,
+            releaseIdDefaulted,
+            sourceCommit,
+            artifactPath: platform === 'macos' ? plan.artifacts[0].path : null,
+            binaryIds,
+            targets: originPlan.reachable,
+            transportFor
+          })
+          log(symDryRun.summary)
+        } else {
+          const prefix =
+            releaseId && sourceCommit
+              ? storedSymbolsPrefix({ platform, releaseId, sourceCommit })
+              : '(missing releaseId/sourceCommit)'
+          log(
+            `symbols: required for ${plan.version} (unchecked: no origins configured; expected ${prefix})`
+          )
+        }
+      } catch (error) {
+        log(`symbols: NOT READY (${error instanceof Error ? error.message : error})`)
+      }
+    }
     log(
       `DRY RUN: nothing was uploaded. The owner publishes with --upload --confirm-version ${plan.version}`
     )
@@ -205,6 +286,7 @@ async function main() {
   for (const origin of originPlan.blocked) {
     log(`WARNING origin ${origin.name} is unreachable and is skipped (${origin.reason})`)
   }
+  await enforceStoredSymbols(originPlan.reachable)
   await publishGpuiMacUpload({
     plan,
     targets: originPlan.reachable,

@@ -6,7 +6,7 @@
 // nothing anywhere and never overwrites a file.
 //
 //   node scripts/write-gpui-windows-candidate.mjs --dir <dir> --release-id X.Y.Z-beta.N
-//        --source-commit <sha> --publisher <name> [--released-at ISO]
+//        --source-commit <sha> --publisher <name> [--staged <win-unpacked>] [--released-at ISO]
 import { resolve } from 'node:path'
 
 import {
@@ -16,7 +16,14 @@ import {
 } from './lib/gpui-windows-release.mjs'
 
 const log = (line) => console.log(`[gpui-windows-candidate] ${line}`)
-const VALUE_FLAGS = ['--dir', '--release-id', '--source-commit', '--publisher', '--released-at']
+const VALUE_FLAGS = [
+  '--dir',
+  '--release-id',
+  '--source-commit',
+  '--publisher',
+  '--staged',
+  '--released-at'
+]
 
 function parseArgs(argv) {
   const options = {}
@@ -42,6 +49,7 @@ try {
     publisherName: options.publisher,
     releaseId: options['release-id'],
     sourceCommit: options['source-commit'],
+    ...(options.staged ? { stagedDir: resolve(options.staged) } : {}),
     ...(options['released-at'] ? { releasedAt: options['released-at'] } : {})
   })
   const candidate = readGpuiWindowsCandidate(dir, {

@@ -18,18 +18,25 @@ use videorc_app_core::notices::{Effect, LAUNCH_QUIET_MS, Store, Tone};
 const CHILD_PATH_ENV: &str = "VIDEORC_TEST_APP_CRASH_LOG_PATH";
 const PANIC_SENTINEL: &str = "forced C7 panic verification";
 
+#[inline(never)]
+fn trigger_forced_panic_for_test() -> ! {
+    // Keep the panic! on its own line so the symbolication test can verify
+    // that the recorded call-site offset resolves to this exact file and line.
+    panic!("{PANIC_SENTINEL}");
+}
+
 #[test]
 fn forced_panic_writes_crash_log_and_next_launch_notifies_bell_only() {
     if let Ok(path) = std::env::var(CHILD_PATH_ENV) {
         install_panic_hook(PathBuf::from(path), "0.38.0-test".to_string());
-        panic!("{PANIC_SENTINEL}");
+        trigger_forced_panic_for_test();
     }
 
     let dir = tempfile::tempdir().expect("temp dir");
     let crash_path = dir.path().join("app-crashes.json");
     let exe = std::env::current_exe().expect("test binary path");
 
-    let output = Command::new(exe)
+    let output = Command::new(&exe)
         .arg("--exact")
         .arg("forced_panic_writes_crash_log_and_next_launch_notifies_bell_only")
         .arg("--nocapture")
@@ -64,6 +71,56 @@ fn forced_panic_writes_crash_log_and_next_launch_notifies_bell_only() {
         on_disk[0].location
     );
     assert!(!on_disk[0].notified);
+
+    // Plan 280: prove that feeding the recorded `[<exe>+0x<offset>]` directly
+    // into `addr2line` resolves the exact panicking function and line (verifies
+    // the `frame.ip() - 1` call-site adjustment for diverging `panic!` calls).
+    #[cfg(target_os = "linux")]
+    {
+        let exe_name = exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("test binary filename");
+        let prefix = format!("[{exe_name}+0x");
+        let offsets: Vec<String> = on_disk[0]
+            .backtrace
+            .iter()
+            .filter_map(|line| {
+                let start = line.rfind(&prefix)?;
+                let rest = &line[start + prefix.len()..];
+                let hex = rest.strip_suffix(']')?;
+                Some(format!("0x{hex}"))
+            })
+            .collect();
+        assert!(
+            !offsets.is_empty(),
+            "expected recorded module-relative offsets for {exe_name}, got:\n{}",
+            on_disk[0].backtrace.join("\n")
+        );
+        let expected_location = on_disk[0]
+            .location
+            .as_deref()
+            .expect("panic location")
+            .rsplit_once(':')
+            .map(|(file_and_line, _col)| file_and_line)
+            .expect("file:line:col");
+        let resolved = Command::new("addr2line")
+            .args(["-f", "-C", "-i", "-e"])
+            .arg(&exe)
+            .args(&offsets)
+            .output()
+            .expect("run addr2line on recorded offsets");
+        assert!(
+            resolved.status.success(),
+            "addr2line failed: {}",
+            String::from_utf8_lossy(&resolved.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&resolved.stdout);
+        assert!(
+            stdout.contains("trigger_forced_panic_for_test") && stdout.contains(expected_location),
+            "expected addr2line on recorded offsets ({offsets:?}) to resolve trigger_forced_panic_for_test at {expected_location}, got:\n{stdout}"
+        );
+    }
 
     // Next launch: take the unnotified crash and publish it into a fresh launch
     // notification store.
