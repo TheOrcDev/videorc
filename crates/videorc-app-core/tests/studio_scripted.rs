@@ -803,9 +803,11 @@ fn devices(ids: &[&str]) -> DeviceList {
                 id: id.to_string(),
                 name: id.to_string(),
                 // S3.1c: a display the reconcile keeps (a ScreenCaptureKit
-                // screen); every other id is a camera.
+                // screen); a microphone by its id; every other id is a camera.
                 kind: if id.starts_with("screen:") {
                     DeviceKind::Screen
+                } else if id.starts_with("microphone:") {
+                    DeviceKind::Microphone
                 } else {
                     DeviceKind::Camera
                 },
@@ -8428,6 +8430,46 @@ async fn a_microphone_muted_before_the_takeover_stays_muted_after_it() {
     .await;
     assert!(studio.snapshot().settings.capture.audio.microphone_muted);
     driver.abort();
+}
+
+/// 0.39.11 on a PC without a camera: Screen set to None and a microphone is a
+/// voice take, whether no camera was ever there or the saved one is
+/// unplugged. Record starts it with nobody picking Off for a camera.
+#[tokio::test]
+async fn a_voice_take_starts_on_a_computer_with_no_camera() {
+    for camera in [
+        json!({}),
+        json!({ "cameraId": "camera:gone", "cameraName": "Desk Cam" }),
+    ] {
+        let backend = Scripted::new();
+        let mut sources = json!({ "captureOff": true, "microphoneId": "microphone:1" });
+        sources
+            .as_object_mut()
+            .unwrap()
+            .extend(camera.as_object().unwrap().clone());
+        backend.with(|script| {
+            script.device_ids = Some(vec!["microphone:1".to_string()]);
+            script.settings.insert(
+                keys::CAPTURE_CONFIG.to_string(),
+                Value::String(
+                    json!({ "sources": sources, "layout": { "layoutPreset": "screen-camera" } })
+                        .to_string(),
+                ),
+            );
+        });
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        let snapshot = studio.snapshot();
+        let in_use = &snapshot.settings.capture_doc["sources"];
+        assert_eq!(in_use.get("cameraId").and_then(Value::as_str), None);
+        assert_ne!(in_use["cameraOff"], true, "nobody picked Off");
+        assert_eq!(
+            studio.start_recording().await,
+            StartOutcome::Started,
+            "{camera}"
+        );
+        assert_eq!(backend.count("session.start"), 1, "{camera}");
+    }
 }
 
 // Owner 2026-11-27: Images must answer a click even on a fresh profile.
