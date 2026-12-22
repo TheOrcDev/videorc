@@ -83,7 +83,20 @@ export function evaluatePackageSizeBudget({
   }
   if (files !== null && spec.files && typeof spec.files === 'object') {
     for (const [relative, ceiling] of Object.entries(spec.files)) {
-      if (!(relative in files)) continue
+      if (!(relative in files)) {
+        rows.push({
+          metric: relative,
+          actualBytes: null,
+          ceilingBytes: ceiling,
+          deltaBytes: null,
+          missing: true,
+          ok: false
+        })
+        problems.push(
+          `${platform} ${relative} is MISSING (budgeted <= ${formatMb(ceiling)}; update config/package-size-budgets.json if the file was intentionally renamed or removed)`
+        )
+        continue
+      }
       record(relative, files[relative], ceiling)
     }
   }
@@ -101,6 +114,12 @@ export function formatPackageSizeReport(evaluation) {
   const header = `Package size budget (${evaluation.platform}): ${evaluation.ok ? 'PASS' : 'FAIL'}`
   const lines = [header]
   for (const row of evaluation.rows) {
+    if (row.missing) {
+      lines.push(
+        `  [MISS] ${row.metric.padEnd(48)} ${'MISSING'.padStart(10)} / ${formatMb(row.ceilingBytes).padStart(10)}`
+      )
+      continue
+    }
     const sign = row.deltaBytes > 0 ? '+' : ''
     const status = row.ok ? 'OK  ' : 'OVER'
     lines.push(
