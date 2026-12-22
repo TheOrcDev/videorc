@@ -4,26 +4,50 @@
 //
 // Keys written (and nothing else, enforced by `assertPrivateSymbolsObjectKey`):
 //
-//   symbols/<platform>/<releaseId>/<sourceCommit>/<archive>          immutable
-//   symbols/<platform>/<releaseId>/<sourceCommit>/<archive>.sha256   immutable
-//   symbols/<platform>/<releaseId>/<sourceCommit>/symbols-manifest.json immutable
+//   macOS / Windows:
+//     symbols/<platform>/<releaseId>/<sourceCommit>/<archive>               immutable
+//     symbols/<platform>/<releaseId>/<sourceCommit>/<archive>.sha256        immutable
+//     symbols/<platform>/<releaseId>/<sourceCommit>/symbols-manifest.json   immutable
+//   Linux (stored by `release-linux-alpha.yml` candidate upload):
+//     candidates/linux-alpha/<releaseId>/<sourceCommit>/gpui/symbols/<archive>
+//     candidates/linux-alpha/<releaseId>/<sourceCommit>/gpui/symbols/symbols-manifest.json
 //
 // Never writes under `releases/`, `updates/`, `changelog/`, or any `latest*.yml`
 // or `release.json` key. `videorc-web` only presigns `releases/...` and
-// `updates/...`, so `symbols/...` stays permanently private and immutable.
+// `updates/...`, so symbols stay permanently private and immutable.
 
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
+import {
+  chmodSync,
+  copyFileSync,
+  createReadStream,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 
 import { parseGpuiReleaseId } from './gpui-download-publish.mjs'
+import { linuxCandidatePrefix } from './linux-release-candidate.mjs'
 import { RELEASE_BUNDLED_OAUTH_ENV } from './release-bundled-oauth.mjs'
 import { inspectReleaseUploadArtifact, publishReleaseUploadPhases } from './release-upload-s3.mjs'
+import { readRemoteTextObject } from './windows-release-publication.mjs'
 
 export const SYMBOLS_STORAGE_ROOT = 'symbols'
 export const SYMBOLS_MANIFEST_FILENAME = 'symbols-manifest.json'
 export const SYMBOLS_MANIFEST_SCHEMA_VERSION = 1
 export const SYMBOLS_PLATFORMS = Object.freeze(['macos', 'windows', 'linux'])
+
+/**
+ * First numeric version whose release publishers refuse to publish without
+ * matching private symbols stored and verified. Releases `0.39.11` and older
+ * predate symbol splitting and are exempted by version (never a skip flag).
+ */
+export const SYMBOLS_REQUIRED_FROM_VERSION = '0.39.12'
 
 export const EXPECTED_SYMBOL_BINARIES = Object.freeze({
   macos: Object.freeze(['Videorc', 'videorc-backend', 'videorc-mcp']),
@@ -64,6 +88,52 @@ export async function sha256FileStream(filePath) {
     hash.update(chunk)
   }
   return hash.digest('hex')
+}
+
+function parseVersionTriple(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(String(version ?? '').trim())
+  if (!match) return null
+  return [Number(match[1]), Number(match[2]), Number(match[3])]
+}
+
+/**
+ * Returns `true` when `version` is `>= SYMBOLS_REQUIRED_FROM_VERSION` (0.39.12).
+ * Builds at `0.39.11` and older predate split symbols and are exempted cleanly
+ * by version rather than a skip flag.
+ */
+export function releaseRequiresStoredSymbols(version) {
+  const actual = parseVersionTriple(version)
+  const floor = parseVersionTriple(SYMBOLS_REQUIRED_FROM_VERSION)
+  if (!actual) {
+    throw new Error(`cannot check symbol policy for invalid version ${JSON.stringify(version)}`)
+  }
+  for (let i = 0; i < 3; i += 1) {
+    if (actual[i] !== floor[i]) return actual[i] > floor[i]
+  }
+  return true
+}
+
+/** Resolves the 40-char lowercase Git SHA of `repoRoot` when available. */
+export function resolveBuildSourceCommit({ explicit = null, env = process.env, repoRoot = null }) {
+  const candidates = [explicit, env.VIDEORC_RELEASE_SOURCE_COMMIT, env.GITHUB_SHA]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && SOURCE_COMMIT.test(candidate.trim())) {
+      return candidate.trim()
+    }
+  }
+  if (repoRoot) {
+    try {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore']
+      }).trim()
+      if (SOURCE_COMMIT.test(sha)) return sha
+    } catch {
+      // Not a git checkout.
+    }
+  }
+  return null
 }
 
 // ---------------------------------------------------------------------------
@@ -171,22 +241,39 @@ export function parsePeCodeviewId(buf) {
 }
 
 // ---------------------------------------------------------------------------
-// Secret-leak guard for short-lived Actions handoff artifacts (Item 8)
+// Secret-leak guard for short-lived Actions handoff artifacts
 // ---------------------------------------------------------------------------
 
 /**
  * Verifies that none of the `VIDEORC_BUNDLED_*` OAuth secret values present
- * in `env` appear in any of `files`. Never prints or returns secret values.
+ * in `env` appear in any of `files`. When `requireAllOauthEnv` is true (release
+ * jobs), missing any of the 7 required OAuth env vars is itself a failure so
+ * the scan can never silently pass with `checkedEnvCount === 0`.
  */
-export async function scanFilesForBundledSecrets({ files, env = process.env }) {
+export async function scanFilesForBundledSecrets({
+  files,
+  env = process.env,
+  requireAllOauthEnv = false
+}) {
   const needles = []
+  const missingEnv = []
   for (const name of RELEASE_BUNDLED_OAUTH_ENV) {
     const value = env[name]?.trim()
     if (value && value.length >= 4) {
       needles.push({ name, bytes: Buffer.from(value, 'utf8') })
+    } else if (requireAllOauthEnv) {
+      missingEnv.push(name)
     }
   }
   const findings = []
+  if (missingEnv.length > 0) {
+    for (const name of missingEnv) {
+      findings.push(
+        `required OAuth env ${name} is missing or empty; cannot run release secret scan`
+      )
+    }
+    return { ok: false, checkedEnvCount: needles.length, findings }
+  }
   if (needles.length === 0) return { ok: true, checkedEnvCount: 0, findings }
   const maxNeedle = Math.max(...needles.map((n) => n.bytes.length))
 
@@ -246,6 +333,19 @@ export function privateSymbolsPrefix({ platform, releaseId, sourceCommit }) {
   return `${SYMBOLS_STORAGE_ROOT}/${platform}/${releaseId}/${sourceCommit}`
 }
 
+/**
+ * The private storage prefix where stored symbols live for `platform`:
+ * - Linux GPUI releases store symbols automatically under the private candidate
+ *   prefix `candidates/linux-alpha/<releaseId>/<sourceCommit>/gpui/symbols`.
+ * - macOS and Windows store symbols under `symbols/<platform>/<releaseId>/<sourceCommit>`.
+ */
+export function storedSymbolsPrefix({ platform, releaseId, sourceCommit }) {
+  if (platform === 'linux') {
+    return `${linuxCandidatePrefix({ app: 'gpui', releaseId, sourceCommit })}/symbols`
+  }
+  return privateSymbolsPrefix({ platform, releaseId, sourceCommit })
+}
+
 export function assertSymbolsArchiveFilename(platform, filename) {
   if (!SYMBOLS_PLATFORMS.includes(platform)) {
     throw new Error(`unsupported platform ${String(platform)}`)
@@ -277,6 +377,9 @@ export function buildSymbolsManifest({
   }
   if (!Number.isInteger(archiveSizeBytes) || archiveSizeBytes <= 0) {
     throw new Error(`invalid archiveSizeBytes: ${String(archiveSizeBytes)}`)
+  }
+  if (sourceCommit !== null && !SOURCE_COMMIT.test(sourceCommit)) {
+    throw new Error(`invalid sourceCommit: ${String(sourceCommit)}`)
   }
   if (!Array.isArray(entries) || entries.length === 0) {
     throw new Error('symbols manifest requires at least one binary entry')
@@ -321,6 +424,7 @@ export function verifyBinariesMatchSymbolsManifest({
   manifest,
   binaryIds,
   expectedPlatform,
+  expectedVersion = null,
   expectedReleaseId = null,
   expectedSourceCommit = null,
   requiredBinaries = null
@@ -337,7 +441,12 @@ export function verifyBinariesMatchSymbolsManifest({
       `symbols manifest platform is ${JSON.stringify(manifest.platform)}, expected ${JSON.stringify(expectedPlatform)}`
     )
   }
-  if (expectedReleaseId && manifest.releaseId !== expectedReleaseId) {
+  if (expectedVersion && manifest.version !== expectedVersion) {
+    problems.push(
+      `symbols manifest version is ${JSON.stringify(manifest.version)}, expected ${JSON.stringify(expectedVersion)}`
+    )
+  }
+  if (expectedReleaseId && manifest.releaseId && manifest.releaseId !== expectedReleaseId) {
     problems.push(
       `symbols manifest releaseId is ${JSON.stringify(manifest.releaseId)}, expected ${JSON.stringify(expectedReleaseId)}`
     )
@@ -370,7 +479,100 @@ export function verifyBinariesMatchSymbolsManifest({
 }
 
 // ---------------------------------------------------------------------------
-// Storage planning, upload, and remote verification
+// Packaged binary ID inspection (supports dirs, .app, .zip, .AppImage, .exe)
+// ---------------------------------------------------------------------------
+
+function readBinaryIdsFromDir(platform, dir) {
+  const ids = {}
+  const binaries = EXPECTED_SYMBOL_BINARIES[platform]
+  if (!binaries) throw new Error(`unsupported platform ${platform}`)
+  for (const name of binaries) {
+    const file = platform === 'macos' ? join(dir, 'Contents', 'MacOS', name) : join(dir, name)
+    if (!existsSync(file)) {
+      ids[name] = null
+      continue
+    }
+    if (platform === 'linux') {
+      const out = execFileSync('readelf', ['-n', file], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+      ids[name] = parseElfGnuBuildIdFromReadelf(out)
+    } else if (platform === 'macos') {
+      const out = execFileSync('/usr/bin/dwarfdump', ['--uuid', file], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+      ids[name] = parseMachoUuidFromDwarfdump(out)
+    } else {
+      ids[name] = parsePeCodeviewId(readFileSync(file))
+    }
+  }
+  return ids
+}
+
+function find7zCommand() {
+  for (const candidate of ['7za', '7z']) {
+    try {
+      execFileSync(candidate, ['--help'], { stdio: 'ignore' })
+      return candidate
+    } catch {
+      // try next
+    }
+  }
+  return null
+}
+
+/**
+ * Reads the build/symbol IDs out of a final packaged artifact:
+ * - macOS: `.app` bundle or update `.zip` (extracted with `/usr/bin/ditto -x -k`)
+ * - Linux: AppDir folder or `.AppImage` (extracted with `--appimage-extract`)
+ * - Windows: unpacked folder (`win-unpacked`) or NSIS `.exe` (extracted with `7za`/`7z`)
+ */
+export function readPackagedBinaryIds(platform, artifactPath) {
+  if (!existsSync(artifactPath)) {
+    throw new Error(`packaged artifact not found: ${artifactPath}`)
+  }
+  if (statSync(artifactPath).isDirectory()) {
+    return readBinaryIdsFromDir(platform, artifactPath)
+  }
+  const scratch = mkdtempSync(join(tmpdir(), `videorc-sym-check-${platform}-`))
+  try {
+    if (platform === 'macos' && artifactPath.endsWith('.zip')) {
+      execFileSync('/usr/bin/ditto', ['-x', '-k', artifactPath, scratch], { stdio: 'pipe' })
+      return readBinaryIdsFromDir('macos', join(scratch, 'Videorc.app'))
+    }
+    if (platform === 'linux' && artifactPath.endsWith('.AppImage')) {
+      // Downloaded candidate AppImages are written 0644; copy into scratch and
+      // mark executable before extracting without mutating the caller's file.
+      const execCopy = join(scratch, basename(artifactPath))
+      copyFileSync(artifactPath, execCopy)
+      chmodSync(execCopy, 0o755)
+      execFileSync(execCopy, ['--appimage-extract'], { cwd: scratch, stdio: 'pipe' })
+      return readBinaryIdsFromDir('linux', join(scratch, 'squashfs-root'))
+    }
+    if (platform === 'windows' && artifactPath.endsWith('.exe')) {
+      const sevenZip = find7zCommand()
+      if (!sevenZip) {
+        throw new Error(
+          `cannot unpack ${basename(artifactPath)} to verify PE symbol IDs: install 7z/7za or pass an unpacked folder`
+        )
+      }
+      execFileSync(
+        sevenZip,
+        ['x', '-y', `-o${scratch}`, artifactPath, ...EXPECTED_SYMBOL_BINARIES.windows],
+        { stdio: 'pipe' }
+      )
+      return readBinaryIdsFromDir('windows', scratch)
+    }
+    throw new Error(`unsupported ${platform} artifact for symbol verification: ${artifactPath}`)
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Storage planning, upload, and enforced pre-publish verification
 // ---------------------------------------------------------------------------
 
 export async function planPrivateSymbolsUpload({
@@ -381,6 +583,7 @@ export async function planPrivateSymbolsUpload({
   sourceCommit
 }) {
   const prefix = privateSymbolsPrefix({ platform, releaseId, sourceCommit })
+  const { version: releaseVersion } = parseGpuiReleaseId(platform, releaseId)
   if (!filePath || !existsSync(filePath)) {
     throw new Error(`symbols archive not found: ${filePath}`)
   }
@@ -399,6 +602,21 @@ export async function planPrivateSymbolsUpload({
   if (rawManifest.platform !== platform) {
     throw new Error(
       `symbols manifest platform ${rawManifest.platform} does not match --platform ${platform}`
+    )
+  }
+  if (rawManifest.version !== releaseVersion) {
+    throw new Error(
+      `symbols manifest version ${JSON.stringify(rawManifest.version)} does not match --release-id ${releaseId} (version ${releaseVersion})`
+    )
+  }
+  if (!rawManifest.sourceCommit || !SOURCE_COMMIT.test(rawManifest.sourceCommit)) {
+    throw new Error(
+      `symbols manifest is missing a valid build-time sourceCommit (rebuild with a git checkout or --source-commit)`
+    )
+  }
+  if (rawManifest.sourceCommit !== sourceCommit) {
+    throw new Error(
+      `symbols manifest sourceCommit ${rawManifest.sourceCommit} does not match --source-commit ${sourceCommit}`
     )
   }
   if (rawManifest.archive !== filename) {
@@ -549,4 +767,89 @@ export async function verifyPrivateSymbols({
     )
   }
   return findings
+}
+
+/**
+ * Enforced pre-publish symbol gate called directly by the macOS, Windows, and
+ * Linux GPUI publishers before their first write. Exempts `0.39.11` and older
+ * by version (`SYMBOLS_REQUIRED_FROM_VERSION`), never by a skip flag.
+ */
+export async function assertStoredSymbolsForPublish({
+  platform,
+  version,
+  releaseId,
+  sourceCommit,
+  artifactPath = null,
+  binaryIds = null,
+  targets,
+  transportFor = () => null,
+  readText = readRemoteTextObject,
+  inspect = inspectReleaseUploadArtifact,
+  readIds = readPackagedBinaryIds
+}) {
+  if (!releaseRequiresStoredSymbols(version)) {
+    return { required: false, reason: `version ${version} < ${SYMBOLS_REQUIRED_FROM_VERSION}` }
+  }
+  if (!releaseId || !sourceCommit) {
+    throw new Error(
+      `refusing to publish ${platform} ${version} without releaseId and sourceCommit to verify stored private symbols`
+    )
+  }
+  if (!targets.length) {
+    throw new Error(
+      `refusing to publish ${platform} ${releaseId}: no storage origin to verify stored symbols`
+    )
+  }
+  const prefix = storedSymbolsPrefix({ platform, releaseId, sourceCommit })
+  const manifestKey = `${prefix}/${SYMBOLS_MANIFEST_FILENAME}`
+  const resolvedIds = binaryIds ?? readIds(platform, artifactPath)
+
+  let verifiedManifest = null
+  for (const target of targets) {
+    const transport = transportFor(target)
+    const text = await readText({
+      config: target.config,
+      objectKey: manifestKey,
+      transport
+    })
+    if (text === null) {
+      throw new Error(
+        `refusing to publish ${platform} ${releaseId}: stored symbols manifest missing on ${target.name} (${manifestKey}). Archive symbols first with pnpm release:symbols:upload.`
+      )
+    }
+    const manifest = JSON.parse(text)
+    const verdict = verifyBinariesMatchSymbolsManifest({
+      manifest,
+      binaryIds: resolvedIds,
+      expectedPlatform: platform,
+      expectedVersion: version,
+      expectedReleaseId: platform === 'linux' ? null : releaseId,
+      expectedSourceCommit: sourceCommit
+    })
+    if (!verdict.ok) {
+      throw new Error(
+        `refusing to publish ${platform} ${releaseId}: stored symbols on ${target.name} do not match final binaries:\n- ${verdict.problems.join('\n- ')}`
+      )
+    }
+    const archiveKey = `${prefix}/${manifest.archive}`
+    const inspection = await inspect({
+      artifact: {
+        label: 'symbols-archive',
+        immutable: true,
+        contentType: CONTENT_TYPES[platform],
+        objectKey: archiveKey,
+        sha256: manifest.archiveSha256,
+        sizeBytes: manifest.archiveSizeBytes
+      },
+      config: target.config,
+      transport
+    })
+    if (inspection.state !== 'identical') {
+      throw new Error(
+        `refusing to publish ${platform} ${releaseId}: stored symbols archive check failed on ${target.name} (${archiveKey}): ${inspection.state}`
+      )
+    }
+    verifiedManifest = manifest
+  }
+  return { required: true, manifest: verifiedManifest, binaryIds: resolvedIds, prefix }
 }

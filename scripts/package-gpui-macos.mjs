@@ -46,7 +46,8 @@ import {
 import {
   SYMBOLS_MANIFEST_FILENAME,
   buildSymbolsManifest,
-  parseMachoUuidFromDwarfdump
+  parseMachoUuidFromDwarfdump,
+  resolveBuildSourceCommit
 } from './lib/gpui-release-symbols.mjs'
 import { minosProblems, minosSummary } from './lib/macos-minos.mjs'
 import { scanApp } from './check-macos-minos.mjs'
@@ -71,6 +72,7 @@ function parseArgs(argv) {
       case '--version':
       case '--bridge':
       case '--ffmpeg':
+      case '--source-commit':
         options[flag.slice(2)] = value()
         break
       case '-h':
@@ -280,9 +282,14 @@ function main() {
   })
   fs.renameSync(symbolsArchivePartial, symbolsArchive)
   const symbolsManifestPath = path.join(out, SYMBOLS_MANIFEST_FILENAME)
+  const sourceCommit = resolveBuildSourceCommit({
+    explicit: options['source-commit'] ?? null,
+    repoRoot: root
+  })
   const symbolsManifest = buildSymbolsManifest({
     platform: 'macos',
     version,
+    sourceCommit,
     archive: path.basename(symbolsArchive),
     archiveSha256: sha256File(symbolsArchive),
     archiveSizeBytes: fs.statSync(symbolsArchive).size,

@@ -260,9 +260,13 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
 - **Archive and verify private debug symbols first (Plan 280, before any cleanup or public upload).**
   `package:gpui:macos` splits `.dSYM` bundles into `<dir>/symbols/` and writes
   `<dir>/Videorc-<V'>-mac-arm64-symbols.tar.gz` plus `<dir>/symbols-manifest.json`
-  outside `Videorc.app`. Before cleaning `<dir>` or publishing the feed, store
-  them permanently in private release storage (never under `releases/`,
-  `updates/`, or `changelog/`) and verify the final signed/stapled binaries match:
+  (stamped with the build's `sourceCommit`) outside `Videorc.app`. Before
+  cleaning `<dir>` or publishing the feed, store them permanently in private
+  release storage (never under `releases/`, `updates/`, or `changelog/`) and
+  verify the final signed/stapled binaries match. From `0.39.12` onward,
+  `release:upload:gpui:macos`, `release:upload:gpui:windows`, and
+  `release:publish:gpui:linux-download` enforce this check before their first
+  write and refuse to publish if stored symbols are missing or IDs differ:
   ```sh
   pnpm release:symbols:upload -- --platform macos \
     --file <dir>/Videorc-<V'>-mac-arm64-symbols.tar.gz \
@@ -273,17 +277,29 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
     --app <dir>/Videorc.app \
     --release-id <V'>-beta.<N> --source-commit <sha>
   ```
-  - **Windows:** download the 1-day `gpui-windows-symbols-*` handoff artifact
-    from `sign-windows-alpha.yml` (`gpui-build`), archive it privately with
+  - **Windows:** download both the signed installer artifact (`gpui-windows-signed-*`)
+    and the 1-day `gpui-windows-symbols-*` handoff artifact from
+    `sign-windows-alpha.yml` (`gpui-build`), archive the symbols privately with
     `pnpm release:symbols:upload -- --platform windows --file <symbols-dir>/Videorc-<V>-win-x64-symbols.zip --manifest <symbols-dir>/symbols-manifest.json --release-id <V>-beta.<N> --source-commit <sha> --upload --confirm-release-id <V>-beta.<N>`,
-    and verify against the unpacked signed staging folder with
-    `pnpm release:symbols:verify -- --platform windows --app <dir> --release-id <V>-beta.<N> --source-commit <sha>`
-    before running `release:upload:gpui:windows`.
+    and verify directly against the signed NSIS installer (or unpack its three
+    executables with `7za x <signed-dir>/Videorc-<V>-win-x64.exe -o<unpack-dir> Videorc.exe videorc-backend.exe videorc-mcp.exe` and pass `--app <unpack-dir>`):
+    ```sh
+    pnpm release:symbols:verify -- --platform windows \
+      --app <signed-dir>/Videorc-<V>-win-x64.exe \
+      --release-id <V>-beta.<N> --source-commit <sha>
+    ```
   - **Linux:** `release-linux-alpha.yml` (`app=gpui`) automatically stores
     `symbols/Videorc-<V>-linux-x64-symbols.tar.gz` and `symbols/symbols-manifest.json`
     under the immutable private candidate prefix
     `candidates/linux-alpha/<releaseId>/<sourceCommit>/gpui/symbols/`; they are
-    never copied to public `releases/linux-*` downloads.
+    never copied to public `releases/linux-*` downloads. Verify against the
+    downloaded candidate AppImage before publishing (and enforced automatically
+    by `release:publish:gpui:linux-download` for `0.39.12+`):
+    ```sh
+    pnpm release:symbols:verify -- --platform linux \
+      --app <work-dir>/Videorc-<V>-linux-x64.AppImage \
+      --release-id <V>-beta.<N> --source-commit <sha>
+    ```
 
 - Credentials are the macOS release ones of this skill: `VIDEORC_RELEASE_UPLOAD_*`
   for every configured origin, host-only endpoints, mirrors first and the primary

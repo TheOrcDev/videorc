@@ -71,6 +71,7 @@ import {
   SYMBOLS_MANIFEST_FILENAME,
   buildSymbolsManifest,
   parseElfGnuBuildIdFromReadelf,
+  resolveBuildSourceCommit,
   scanFilesForBundledSecrets
 } from './lib/gpui-release-symbols.mjs'
 import { formatSha256File } from './lib/linux-alpha-release.mjs'
@@ -97,6 +98,7 @@ function parseArgs(argv) {
       case '--ffmpeg':
       case '--onnxruntime':
       case '--appimage-tools':
+      case '--source-commit':
         options[flag.slice(2)] = value()
         break
       case '--appimage':
@@ -365,9 +367,14 @@ async function main() {
       fs.rmSync(archivePartial, { force: true })
       run('tar', ['-czf', archivePartial, '-C', out, SYMBOLS_DIR])
       fs.renameSync(archivePartial, symbolsArchive)
+      const sourceCommit = resolveBuildSourceCommit({
+        explicit: options['source-commit'] ?? null,
+        repoRoot: root
+      })
       const manifest = buildSymbolsManifest({
         platform: 'linux',
         version,
+        sourceCommit,
         archive: path.basename(symbolsArchive),
         archiveSha256: sha256File(symbolsArchive),
         archiveSizeBytes: fs.statSync(symbolsArchive).size,

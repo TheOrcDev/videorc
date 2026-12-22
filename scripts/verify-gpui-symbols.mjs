@@ -7,21 +7,17 @@
 // or mismatched ID.
 //
 //   pnpm release:symbols:verify -- --platform macos|linux|windows \
-//     --app <Videorc.app|AppDir|win-unpacked> \
+//     --app <Videorc.app|.zip|AppDir|.AppImage|win-unpacked|installer.exe> \
 //     [--manifest <local symbols-manifest.json> | --release-id <id> --source-commit <sha> [--fake-target DIR]]
 
-import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 
 import { createFakeS3Target } from './lib/fake-s3-target.mjs'
 import {
-  EXPECTED_SYMBOL_BINARIES,
   SYMBOLS_MANIFEST_FILENAME,
-  parseElfGnuBuildIdFromReadelf,
-  parseMachoUuidFromDwarfdump,
-  parsePeCodeviewId,
-  privateSymbolsPrefix,
+  readPackagedBinaryIds,
+  storedSymbolsPrefix,
   verifyBinariesMatchSymbolsManifest
 } from './lib/gpui-release-symbols.mjs'
 import { planReleaseUploadOrigins } from './lib/release-upload-origins.mjs'
@@ -29,7 +25,7 @@ import { inspectReleaseUploadArtifact } from './lib/release-upload-s3.mjs'
 import { readRemoteTextObject } from './lib/windows-release-publication.mjs'
 
 const USAGE = [
-  'pnpm release:symbols:verify -- --platform macos|linux|windows --app <Videorc.app|AppDir|win-unpacked>',
+  'pnpm release:symbols:verify -- --platform macos|linux|windows --app <Videorc.app|.zip|AppDir|.AppImage|win-unpacked|installer.exe>',
   '  --manifest <symbols-manifest.json> | --release-id <id> --source-commit <sha> [--fake-target DIR]'
 ].join('\n')
 
@@ -56,37 +52,6 @@ function parseArgs(argv) {
   return options
 }
 
-function readPackagedBinaryIds(platform, appPath) {
-  const ids = {}
-  const binaries = EXPECTED_SYMBOL_BINARIES[platform]
-  if (!binaries) throw new Error(`unsupported platform ${platform}`)
-
-  for (const name of binaries) {
-    const file =
-      platform === 'macos' ? join(appPath, 'Contents', 'MacOS', name) : join(appPath, name)
-    if (!existsSync(file)) {
-      ids[name] = null
-      continue
-    }
-    if (platform === 'linux') {
-      const out = execFileSync('readelf', ['-n', file], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe']
-      })
-      ids[name] = parseElfGnuBuildIdFromReadelf(out)
-    } else if (platform === 'macos') {
-      const out = execFileSync('/usr/bin/dwarfdump', ['--uuid', file], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe']
-      })
-      ids[name] = parseMachoUuidFromDwarfdump(out)
-    } else {
-      ids[name] = parsePeCodeviewId(readFileSync(file))
-    }
-  }
-  return ids
-}
-
 async function loadManifestAndVerifyRemote(options) {
   if (options.manifest) {
     return JSON.parse(readFileSync(resolve(options.manifest), 'utf8'))
@@ -94,7 +59,7 @@ async function loadManifestAndVerifyRemote(options) {
   if (!options['release-id'] || !options['source-commit']) {
     throw new Error(`--manifest or (--release-id and --source-commit) is required\n${USAGE}`)
   }
-  const prefix = privateSymbolsPrefix({
+  const prefix = storedSymbolsPrefix({
     platform: options.platform,
     releaseId: options['release-id'],
     sourceCommit: options['source-commit']
@@ -159,7 +124,7 @@ async function main() {
     manifest,
     binaryIds,
     expectedPlatform: options.platform,
-    expectedReleaseId: options['release-id'] ?? null,
+    expectedReleaseId: options.platform === 'linux' ? null : (options['release-id'] ?? null),
     expectedSourceCommit: options['source-commit'] ?? null
   })
   if (!verdict.ok) {

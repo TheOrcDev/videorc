@@ -40,6 +40,10 @@ import { fileURLToPath } from 'node:url'
 
 import { createFakeS3Target } from './lib/fake-s3-target.mjs'
 import {
+  assertStoredSymbolsForPublish,
+  releaseRequiresStoredSymbols
+} from './lib/gpui-release-symbols.mjs'
+import {
   buildLinuxPublicManifest,
   fetchLinuxCandidateAppImage,
   formatLinuxPublicPlan,
@@ -239,8 +243,23 @@ async function main() {
       return
     }
 
-    // A fake target, or OWNER ONLY from here (--upload). The publisher inspects
-    // every key on every origin before its first write.
+    // A fake target, or OWNER ONLY from here (--upload). On real uploads for
+    // 0.39.12+ builds, verify stored private symbols match the AppImage before
+    // the first public write (never skippable).
+    if (options.upload && releaseRequiresStoredSymbols(manifest.bundleVersion)) {
+      const symCheck = await assertStoredSymbolsForPublish({
+        platform: 'linux',
+        version: manifest.bundleVersion,
+        releaseId,
+        sourceCommit: record.sourceCommit,
+        artifactPath: appImage.path,
+        targets: [source],
+        transportFor
+      })
+      log(
+        `verified stored private symbols on ${source.name} (${symCheck.prefix}, ${Object.keys(symCheck.binaryIds).length} binaries match)`
+      )
+    }
     await publishLinuxPublicRelease({
       onPublished: ({ target, artifact, result }) =>
         log(`[${target}] ${result.action} ${artifact.objectKey} ${artifact.sizeBytes} bytes`),

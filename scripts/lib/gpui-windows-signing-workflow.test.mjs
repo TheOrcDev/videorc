@@ -235,7 +235,15 @@ test('Plan 280: gpui-build archives secret-scanned PDB symbols outside win-unpac
     /^Build unsigned GPUI staging payload/.test(step.name)
   )
   assert.match(buildStep.run, /Videorc-\$\(\$env:VERSION\)-win-x64-symbols\.zip/)
-  assert.match(buildStep.run, /build-windows-symbols-manifest\.mjs/)
+  // Cargo writes underscore PDB filenames for hyphenated binaries on MSVC.
+  assert.match(buildStep.run, /target\/release\/Videorc\.pdb/)
+  assert.match(buildStep.run, /target\/release\/videorc_backend\.pdb/)
+  assert.match(buildStep.run, /target\/release\/videorc_mcp\.pdb/)
+  assert.doesNotMatch(buildStep.run, /videorc-backend\.pdb|videorc-mcp\.pdb/)
+  assert.match(
+    buildStep.run,
+    /build-windows-symbols-manifest\.mjs.*--source-commit \$env:SOURCE_SHA --require-oauth-env/
+  )
   const symUpload = build.steps.find((step) =>
     /^Upload one-day secret-scanned Windows GPUI PDB symbols handoff/.test(step.name)
   )

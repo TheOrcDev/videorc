@@ -72,7 +72,7 @@
     "package:gpui:linux": "node scripts/package-gpui-linux.mjs",
     "rehearse:gpui-crossover:linux": "node scripts/rehearse-gpui-linux-crossover.mjs",
     "package:gpui:windows": "node scripts/package-gpui-windows.mjs",
-    "package:backend:macos": "node scripts/wait-until-not-live.mjs && cargo build --release -p videorc-backend --bin videorc-backend --bin native_preview_host_helper --bin videorc-mcp && pnpm build:native-preview-addon:release && pnpm build:camera-extension",
+    "package:backend:macos": "node scripts/wait-until-not-live.mjs && node scripts/run-with-env.mjs --platform=darwin CARGO_PROFILE_RELEASE_DEBUG=0 -- cargo build --release -p videorc-backend --bin videorc-backend --bin native_preview_host_helper --bin videorc-mcp && pnpm build:native-preview-addon:release && pnpm build:camera-extension",
     "package:preflight:macos": "node scripts/preflight-macos-package.mjs",
     "package:preflight:windows": "node scripts/preflight-windows-package.mjs",
     "package:preflight:linux": "node scripts/preflight-linux-package.mjs",
