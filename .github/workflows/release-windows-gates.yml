@@ -67,15 +67,19 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value 'RUST_MIN_STACK=8388608'
 
       - name: Cache cargo build
-        # Plan 242 S6: one key for pull requests and main. Main pushes save
-        # it and pull requests restore it. Pull requests used their own key,
-        # which nothing ever saved, so every PR compiled all ~550
-        # dependencies from scratch. v2: the new profile changes debuginfo.
-        uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97 # v2.8.2
+        # Plan 242 S6: one key for pull requests and main. Only refs/heads/main
+        # saves it; PRs and workflow_dispatch runs on release/gate branches
+        # restore it without spending ~1 min saving unreadable branch-scoped
+        # caches or evicting main's cache against the 10 GB repo limit.
+        # v2.9.3 (PR #371 + #377): fixes Cargo V2 build-dir cleanup on Windows
+        # (v2.8.2 wiped build-script/proc-macro outputs and forced 135 external
+        # crates to recompile on every warm cache hit). v3 avoids colliding
+        # with broken v2.8.2 entries.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: windows-gates-v2
+          shared-key: windows-gates-v3
           cache-workspace-crates: false
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
 
       - name: Set up pnpm
         uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
@@ -113,10 +117,12 @@ jobs:
 
       - name: Preview bounds concurrency (25 stability passes)
         shell: pwsh
+        # Shares the --bin videorc-backend test binary compiled by the Point
+        # step above instead of building or launching other test targets 25x.
         run: |
           for ($pass = 1; $pass -le 25; $pass++) {
             Write-Host "Preview bounds concurrency pass $pass/25"
-            cargo test -p videorc-backend preview_surface::tests::superseded_bounds_reply_and_event_never_publish_captured_old_status -- --exact
+            cargo test -p videorc-backend --bin videorc-backend preview_surface::tests::superseded_bounds_reply_and_event_never_publish_captured_old_status -- --exact
             if ($LASTEXITCODE -ne 0) {
               exit $LASTEXITCODE
             }
@@ -157,6 +163,9 @@ jobs:
             throw 'Source ownership filters select no runnable test'
           }
           Write-Host "Source ownership: $($filters.Count) filters select $expected runnable tests per pass"
+          # Share the validated filter list with Test (3 stability passes) so
+          # passes 2-3 skip only the exact tests proved to run 25x here.
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'windows-ownership-filters.txt') -Value $filters -Encoding utf8NoBOM
           foreach ($pass in 1..25) {
             Write-Host "Source ownership pass $pass/25"
             $result = cargo test -p videorc-backend -- @filters 2>&1 | Out-String
@@ -214,17 +223,65 @@ jobs:
           }
 
       - name: Test (3 stability passes)
+        shell: pwsh
         # Executes the Windows-only unit tests (named pipes, process Job
         # Objects, dshow input builders) that `pnpm check:windows` can only
         # compile. ffmpeg-spawning tests are #[ignore]d, same as macOS CI.
         #
         # Process and lifecycle races have previously passed once on a fork
-        # before failing on the identical upstream commit. Repeating the full
-        # suite makes the Windows gate evidence stronger than a lucky run.
+        # before failing on the identical upstream commit. Pass 1 runs the
+        # entire suite (100% coverage). Passes 2 and 3 repeat every test except
+        # (a) pure-CPU deterministic math/raster/DSP modules with zero threads,
+        # timers, pipes, processes, or filesystem I/O (notably
+        # compositor::edge_snow_oracle, ~150 s/pass at opt-level 0) and
+        # (b) the validated Source and audio ownership filters, which already
+        # ran 25 passes above plus Pass 1 here (26 passes total).
         run: |
-          for ($pass = 1; $pass -le 3; $pass++) {
-            Write-Host "Windows Rust test pass $pass/3"
-            cargo test -p videorc-backend
+          Write-Host "Windows Rust test pass 1/3 (full suite)"
+          cargo test -p videorc-backend
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          $ownershipFiltersPath = Join-Path $env:RUNNER_TEMP 'windows-ownership-filters.txt'
+          if (-not (Test-Path $ownershipFiltersPath)) {
+            throw "Missing ownership filter list from Source and audio ownership step: $ownershipFiltersPath"
+          }
+          $ownershipFilters = @(Get-Content -Path $ownershipFiltersPath | Where-Object { $_ })
+          if ($ownershipFilters.Count -lt 1) {
+            throw 'Ownership filter list is empty'
+          }
+
+          $pureCpuSkips = @(
+            'compositor::edge_snow_oracle::',
+            'echo_guard::',
+            'overlay_raster::',
+            'preview_bmp::'
+          )
+          $listed = cargo test -p videorc-backend -- --list --format terse 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo test --list failed with exit code $LASTEXITCODE"
+          }
+          $allNames = @($listed | Where-Object { $_ -match ': test$' } | ForEach-Object { $_ -replace ': test$', '' })
+          foreach ($prefix in $pureCpuSkips) {
+            if (@($allNames | Where-Object { $_.Contains($prefix) }).Count -lt 1) {
+              throw "Pure-CPU pass 2/3 skip prefix selects no test: $prefix"
+            }
+          }
+
+          $allSkipPatterns = $pureCpuSkips + $ownershipFilters
+          $keptCount = @($allNames | Where-Object { $name = $_; @($allSkipPatterns | Where-Object { $name.Contains($_) }).Count -eq 0 }).Count
+          if ($keptCount -lt 1) {
+            throw 'Pass 2/3 skip list would skip every test'
+          }
+          $skipArgs = @()
+          foreach ($pattern in $allSkipPatterns) {
+            $skipArgs += @('--skip', $pattern)
+          }
+
+          for ($pass = 2; $pass -le 3; $pass++) {
+            Write-Host "Windows Rust test pass $pass/3 ($keptCount tests listed; skipping $($pureCpuSkips.Count) pure-CPU modules and $($ownershipFilters.Count) already-25x ownership filters)"
+            cargo test -p videorc-backend -- @skipArgs
             if ($LASTEXITCODE -ne 0) {
               exit $LASTEXITCODE
             }
