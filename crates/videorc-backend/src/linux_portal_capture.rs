@@ -317,6 +317,7 @@ pub enum PortalPixelLayout {
 /// every field, so a wrong one drops that frame with its reason and is never
 /// followed out of bounds.
 #[cfg(any(test, target_os = "linux"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only the PipeWire stream names them all
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameRefusal {
     NoChunk,
@@ -332,6 +333,7 @@ pub enum FrameRefusal {
 }
 
 #[cfg(any(test, target_os = "linux"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl FrameRefusal {
     pub fn reason(self) -> &'static str {
         match self {
