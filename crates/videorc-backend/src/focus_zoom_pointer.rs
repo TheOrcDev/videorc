@@ -168,7 +168,6 @@ pub fn point_in_frame(point: SourcePoint, content: ContentPlace) -> SourcePoint 
 /// one yet) isn't asked. A window may have been resized since its capture
 /// started, so it is where the capture `reported` it, and without a report
 /// its place is unknown.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS reports a place
 pub fn content_place(is_window: bool, reported: Option<ContentPlace>) -> Option<ContentPlace> {
     if is_window {
         reported
@@ -201,6 +200,28 @@ pub fn read_pointer(
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (selection, content);
+        None
+    }
+}
+
+/// Where a captured display or window is on the desktop (plan 283): global
+/// points on macOS, physical pixels on Windows. `None` when it can't be told,
+/// or a window isn't on screen now. Linux says nothing yet.
+pub fn source_place(
+    kind: &crate::protocol::SceneSourceKind,
+    device_id: &str,
+) -> Option<PointerRect> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::source_place(kind, device_id)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_pointer::source_place(kind, device_id)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (kind, device_id);
         None
     }
 }
@@ -271,11 +292,17 @@ mod macos {
         fn CFRelease(object: *const c_void);
     }
 
+    #[derive(Clone, Copy)]
+    struct WindowPlace {
+        rect: PointerRect,
+        on_screen: bool,
+    }
+
     /// `kCGWindowListOptionIncludingWindow`: just the window named.
     const INCLUDING_WINDOW: u32 = 1 << 3;
 
     thread_local! {
-        static WINDOW_BOUNDS: RefCell<Option<(u32, Instant, Option<PointerRect>)>> =
+        static WINDOW_BOUNDS: RefCell<Option<(u32, Instant, Option<WindowPlace>)>> =
             const { RefCell::new(None) };
     }
 
@@ -311,7 +338,7 @@ mod macos {
         }
     }
 
-    fn lookup_window_rect(window_id: u32) -> Option<PointerRect> {
+    fn lookup_window(window_id: u32) -> Option<WindowPlace> {
         crate::autorelease_pool::with_autorelease_pool(|| {
             // SAFETY: CG hands over the array under the copy rule; every
             // object read from it is a dictionary of the documented keys.
@@ -323,34 +350,56 @@ mod macos {
                     return None;
                 }
                 let window: Retained<AnyObject> = msg_send![&*windows, objectAtIndex: 0usize];
+                // The key is there only while the window is on screen (not
+                // minimized, hidden or on another Space).
+                let on_screen = number(&window, "kCGWindowIsOnscreen") == Some(1.0);
                 let bounds: Option<Retained<AnyObject>> = msg_send![
                     &*window,
                     objectForKey: &*NSString::from_str("kCGWindowBounds")
                 ];
                 let bounds = bounds?;
-                Some(PointerRect {
-                    x: number(&bounds, "X")?,
-                    y: number(&bounds, "Y")?,
-                    width: number(&bounds, "Width")?,
-                    height: number(&bounds, "Height")?,
+                Some(WindowPlace {
+                    rect: PointerRect {
+                        x: number(&bounds, "X")?,
+                        y: number(&bounds, "Y")?,
+                        width: number(&bounds, "Width")?,
+                        height: number(&bounds, "Height")?,
+                    },
+                    on_screen,
                 })
             }
         })
     }
 
-    fn window_rect(window_id: u32) -> Option<PointerRect> {
+    fn window_place(window_id: u32) -> Option<WindowPlace> {
         let now = Instant::now();
         WINDOW_BOUNDS.with_borrow_mut(|cache| {
-            if let Some((id, at, rect)) = *cache
+            if let Some((id, at, place)) = *cache
                 && id == window_id
                 && now.saturating_duration_since(at) < WINDOW_BOUNDS_REFRESH
             {
-                return rect;
+                return place;
             }
-            let rect = lookup_window_rect(window_id);
-            *cache = Some((window_id, now, rect));
-            rect
+            let place = lookup_window(window_id);
+            *cache = Some((window_id, now, place));
+            place
         })
+    }
+
+    pub(super) fn source_place(
+        kind: &crate::protocol::SceneSourceKind,
+        device_id: &str,
+    ) -> Option<PointerRect> {
+        use crate::protocol::SceneSourceKind;
+        match kind {
+            SceneSourceKind::Window => window_place(parse_screencapturekit_window_id(device_id)?)
+                .filter(|place| place.on_screen)
+                .map(|place| place.rect),
+            SceneSourceKind::Screen => {
+                Some(display_rect(parse_screencapturekit_display_id(device_id)?))
+            }
+            SceneSourceKind::Camera | SceneSourceKind::TestPattern => None,
+        }
     }
 
     pub(super) fn read_pointer(
@@ -363,7 +412,7 @@ mod macos {
             .and_then(parse_screencapturekit_window_id);
         let content = content_place(window_id.is_some(), content)?;
         let rect = match window_id {
-            Some(window_id) => window_rect(window_id)?,
+            Some(window_id) => window_place(window_id)?.rect,
             None => display_rect(
                 selection
                     .screen_id
@@ -528,6 +577,18 @@ mod windows_pointer {
             });
             rect
         })
+    }
+
+    /// A display's place. Windows captures no single window natively.
+    pub(super) fn source_place(
+        kind: &crate::protocol::SceneSourceKind,
+        device_id: &str,
+    ) -> Option<PointerRect> {
+        if *kind != crate::protocol::SceneSourceKind::Screen {
+            return None;
+        }
+        let _physical = PhysicalPixels::enter();
+        screen_rect(device_id)
     }
 
     pub(super) fn read_pointer(selection: &SourceSelection) -> Option<SourcePoint> {
