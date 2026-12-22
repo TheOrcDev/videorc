@@ -150,7 +150,10 @@ fn metadata_records(line: &str) -> Vec<String> {
             continue;
         }
         let tail = &line[index..];
-        if tail.starts_with("VIDEORC_AVF_CLOCK") || tail.starts_with("VIDEORC_DSHOW_CLOCK") {
+        if tail.starts_with("VIDEORC_AVF_CLOCK")
+            || tail.starts_with("VIDEORC_DSHOW_CLOCK")
+            || tail.starts_with(DSHOW_BUFFERS)
+        {
             starts.push((index, false));
         } else if tail.starts_with("n:") && line.contains("fmt:") && line.contains("nb_samples:") {
             starts.push((index, true));
@@ -269,6 +272,11 @@ const DSHOW_SLEW_BACK_FRAMES: i64 = 2;
 /// FFmpeg writes those as its demuxer thread reads each packet, so only this
 /// line tells a full buffer in the worker from audio the driver lost.
 const WORKER_RTBUFFER_DROP: &str = "VIDEORC_WORKER_NOTE rtbuffer-drop";
+/// What the patched worker prints when the DirectShow capture filter has chosen
+/// its allocator: how many buffers it fills in turn, and their size. Audio is
+/// lost, and nothing reports it, once a held-off capture thread leaves all of
+/// them full (#3214).
+const DSHOW_BUFFERS: &str = "VIDEORC_DSHOW_BUFFERS";
 
 /// The worker names the check a refused packet failed (`reason=wall-bracket
 /// sample_100ns=...`). A field stop 32 s into an idle session carried no
@@ -2386,6 +2394,16 @@ fn assemble_pcm_with(
             pulse.worker_drops += 1;
             continue;
         }
+        if line.starts_with(DSHOW_BUFFERS) {
+            // Once per open. The worker asks for 16 buffers; a driver may
+            // settle on fewer, and then a shorter stall loses audio (#3214).
+            tracing::info!(
+                count = integer(&line, "count=").unwrap_or_default(),
+                bytes = integer(&line, "bytes=").unwrap_or_default(),
+                "DirectShow microphone buffers"
+            );
+            continue;
+        }
         if line.contains("VIDEORC_DSHOW_CLOCK_INVALID") {
             bail!(
                 "DirectShow could not map the selected device capture clock{}",
@@ -4218,6 +4236,46 @@ mod tests {
         let (start_us, _) = clock.map_at(packet(2, 960), 960, read).unwrap().unwrap();
         assert_eq!(start_us, 20_000);
         assert!(clock.skip_realigned(packet(4, 0)).is_err());
+    }
+
+    #[test]
+    fn the_granted_buffer_count_is_logged_and_never_stops_the_worker() {
+        // #3214: the worker says what the capture filter settled on, before
+        // the first packet. It is a record, not a diagnostic for the tail.
+        let line = "[dshow @ 0x1] VIDEORC_DSHOW_BUFFERS count=16 bytes=3528";
+        let records = metadata_records(line);
+        assert_eq!(records, ["VIDEORC_DSHOW_BUFFERS count=16 bytes=3528"]);
+        assert_eq!(integer(&records[0], "count=").unwrap(), 16);
+        assert_eq!(stderr_line_failure(line), None);
+        let mut tail = WorkerStderrTail::new(Vec::new());
+        tail.push(line);
+        assert_eq!(tail.render(), None);
+
+        let (meta_tx, meta_rx) = mpsc::channel();
+        for record in [records[0].as_str(), "VIDEORC_DSHOW_BUFFERS count=?"] {
+            meta_tx.send(record.to_string()).unwrap();
+        }
+        drop(meta_tx);
+        let (raw_tx, raw_rx) = raw_pcm_queue();
+        drop(raw_tx);
+        let (out_tx, _out_rx) = mpsc::sync_channel(1);
+        let error = assemble_pcm(
+            CaptureProtocol::DirectShow,
+            pair(Instant::now()),
+            meta_rx,
+            raw_rx,
+            out_tx,
+            &AtomicBool::new(false),
+            &AudioCaptureStats::default(),
+        )
+        .unwrap_err();
+        // Both records passed; only the closed channel ended it.
+        assert!(
+            error
+                .to_string()
+                .contains("stopped producing timestamped PCM"),
+            "{error}"
+        );
     }
 
     #[test]
