@@ -928,6 +928,12 @@ impl PointControl {
         Heard::Marked
     }
 
+    /// Where the mark on air is, on the screen.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn mark_point(&self) -> Option<SourcePoint> {
+        self.lock().mark.map(|mark| mark.point)
+    }
+
     /// Plan 274 S3: the spot Focus zoom holds while a Zoom-look mark holds
     /// (the compositor asks before the zoom's tick). Nothing once it fades.
     pub fn zoom_target(&self, now: Instant) -> Option<crate::focus_zoom::FocusZoomTarget> {
@@ -1117,7 +1123,7 @@ impl PointControl {
                 .is_some_and(|mark| mark.opacity_at(now).is_some()),
             hearing: state.hearing.clone(),
             listen: state.settings.listen,
-            names_available: crate::say_point_ocr::AVAILABLE,
+            names_available: crate::say_point_ocr::available(),
         }
     }
 

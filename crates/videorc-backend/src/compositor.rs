@@ -3830,8 +3830,9 @@ pub async fn set_point(
     point.set(&params);
     // Plan 274 S4: the reader's first request compiles its model; do it
     // now, off the render and RPC paths, not when the first name is said.
-    if point.names_wanted() {
-        crate::say_point_ocr::warm();
+    // On Linux it also lets the model go once names are off.
+    if point.names_wanted() || cfg!(target_os = "linux") {
+        crate::say_point_ocr::warm(state);
     }
     // One `point.changed` for the whole change (Neon review, #3278).
     crate::captions::sync_listen_for_point_quiet(state).await;
@@ -24064,12 +24065,109 @@ mod tests {
             panic!("a name");
         };
         let named = crate::say_point_ocr::find_and_mark(&state, query, look).await;
-        let expected = if crate::say_point_ocr::AVAILABLE {
+        let expected = if crate::say_point_ocr::available() {
             crate::say_point_ocr::Named::OffAir
         } else {
             crate::say_point_ocr::Named::Ignored
         };
         assert_eq!(named, expected);
+    }
+
+    /// Plan 274 S5 on Linux, from what is said to the mark: the model from
+    /// the store, the capture's frame, the read, the match. The lab has no
+    /// screen share portal, so a fixture capture stands for the screen.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "timed: run it alone"]
+    async fn a_name_said_on_linux_marks_its_words() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../models/manifest.json")).unwrap();
+        let model = manifest["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["id"] == crate::say_point_ocr::MODEL)
+            .unwrap();
+        let data = std::env::temp_dir().join(format!("videorc-point-names-{}", std::process::id()));
+        let folder = data
+            .join("models")
+            .join(crate::say_point_ocr::MODEL)
+            .join(model["version"].as_str().unwrap());
+        std::fs::create_dir_all(&folder).unwrap();
+        let fetched =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/point-ocr");
+        for file in model["files"].as_array().unwrap() {
+            let name = file["name"].as_str().unwrap();
+            std::fs::copy(fetched.join(name), folder.join(name))
+                .expect("run `pnpm onnxruntime:fetch` and `pnpm point-ocr:fetch`");
+        }
+        let mut state = test_state();
+        state.models = crate::model_store::ModelStore::beside(&data.join("videorc.db"), |_| {});
+
+        let screen = "screen:portal:1";
+        let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
+        let mut shot = image::load_from_memory(png).unwrap().to_rgba8();
+        shot.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
+        let video = VideoSettings {
+            preset: VideoPreset::Custom,
+            width: shot.width(),
+            height: shot.height(),
+            fps: 30,
+            bitrate_kbps: 6000,
+        };
+        crate::preview_screen::test_install_live_screen_generation(&state, screen, 1, 1, &video)
+            .await;
+        assert!(
+            crate::preview_screen::test_publish_screen_bgra(
+                &state,
+                2,
+                shot.into_raw(),
+                Instant::now()
+            )
+            .await
+        );
+        let point = {
+            let mut compositor = state.compositor.lock().await;
+            compositor.scene = Some(test_scene_snapshot(
+                LayoutPreset::ScreenOnly,
+                Some(screen),
+                None,
+            ));
+            compositor.point.set(&crate::protocol::PointSetParams {
+                enabled: Some(true),
+                listen: Some(crate::protocol::PointListen::PointingAndNames),
+                ..Default::default()
+            });
+            compositor.point.clone()
+        };
+        let say = async |text: &str| {
+            let params = serde_json::from_value(serde_json::json!({ "text": text })).unwrap();
+            test_point_utterance(&state, params).await["heard"].clone()
+        };
+
+        // The first phrase may come while the model still loads.
+        let started = Instant::now();
+        let mut heard = say("the mismatched types error").await;
+        while heard == serde_json::json!(["TooSlow"]) && started.elapsed().as_secs() < 30 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            heard = say("the mismatched types error").await;
+        }
+        assert_eq!(heard, serde_json::json!(["Marked"]));
+        let mark = point.mark_point().expect("a mark");
+        assert!(mark.y < 0.12 && mark.x < 0.4, "{mark:?}");
+        // What is not on the screen marks nothing.
+        point.clear();
+        assert_eq!(
+            say("the frobnicate button").await,
+            serde_json::json!(["NotFound"])
+        );
+        // A model that was removed is not read with.
+        state.models.remove(crate::say_point_ocr::MODEL).await;
+        assert_eq!(
+            say("the mismatched types error").await,
+            serde_json::json!(["Failed"])
+        );
+        let _ = std::fs::remove_dir_all(data);
     }
 
     /// Plan 274 S1: the Point here key with the debug pointer at (0.25,

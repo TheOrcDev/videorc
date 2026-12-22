@@ -21,14 +21,21 @@
 //!   (`should_read_back_cpu_preview`), so no texture is read back. It is
 //!   box-filtered under `OcrEngine::MaxImageDimension` and copied into a
 //!   `SoftwareBitmap`; word boxes are `OcrWord::BoundingRect`.
-//! - **Linux** reads nothing yet (plan 274 S5, on plan 278 F3a and F3b).
+//! - **Linux** (plan 274 S5): the two PP-OCRv5 mobile networks on plan 278
+//!   F3a's ONNX Runtime, downloaded through F3b's model store once names are
+//!   chosen (`say_point_ppocr.rs` has the picture work). The frame is copied
+//!   and let go before the read starts, so the capture never waits for it.
+//!   At most [`platform::THREADS`] threads read, at a low priority, and they
+//!   stop once the budget has passed.
 //! - **A budget:** a read that takes longer than [`READ_BUDGET`] marks
-//!   nothing, as the plan's 300 ms says.
+//!   nothing: the plan's 300 ms, and 800 ms on Linux, where the processor
+//!   does all the work (the coordinator's decision, 2026-12-22).
 //!
 //! Privacy (plan 274 §5): the words live in memory for one match and are
 //! dropped; they are never logged, stored, sent, or shown. The private
 //! "Didn't find" line quotes only the spoken words.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::protocol::PointLook;
@@ -36,15 +43,29 @@ use crate::say_point_match::{NameQuery, OcrLine};
 use crate::screen_frames::{Refused, ScreenFrameView};
 use crate::state::AppState;
 
-/// Whether this computer can read the words on screen.
-pub const AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+/// Whether this computer can read the words on screen. On Linux, once its
+/// model is here too ([`MODEL`]).
+pub fn available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::ml_runtime::present()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(any(target_os = "macos", target_os = "windows"))
+    }
+}
+
+/// The model store's name for what Linux reads with.
+pub const MODEL: &str = "point-ocr";
 
 /// The private "Didn't find" event (`{ "words": … }`), which the app shows
 /// under the Point control for 3 s.
 pub const NOT_FOUND_EVENT: &str = "point.notFound";
 
 /// The longest a read may take before the phrase marks nothing.
-pub const READ_BUDGET: Duration = Duration::from_millis(300);
+pub const READ_BUDGET: Duration =
+    Duration::from_millis(if cfg!(target_os = "linux") { 800 } else { 300 });
 
 /// What came of a heard name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,17 +100,18 @@ async fn on_air(state: &AppState) -> bool {
 /// if Point, names or the screen on air went away during the read.
 pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<PointLook>) -> Named {
     let control = state.compositor.lock().await.point.clone();
-    if !AVAILABLE || !control.names_wanted() {
+    if !available() || !control.names_wanted() {
         return Named::Ignored;
     }
     if !on_air(state).await {
         return Named::OffAir;
     }
+    let model = model_folder(state).await;
     let view = match crate::screen_frames::read_latest_screen(state).await {
         Ok(view) => view,
         Err(refused) => return Named::Refused(refused),
     };
-    let read = match tokio::time::timeout(READ_BUDGET, read_words(view)).await {
+    let read = match tokio::time::timeout(READ_BUDGET, read_words(view, model)).await {
         Ok(Some(read)) => read,
         Ok(None) | Err(_) => return Named::TooSlow,
     };
@@ -137,31 +159,90 @@ struct Read {
 
 /// Read the words of `view` on the worker. `None` when a newer read took
 /// this one's place before it began.
-async fn read_words(view: ScreenFrameView) -> Option<Read> {
+async fn read_words(view: ScreenFrameView, model: Option<PathBuf>) -> Option<Read> {
     let (reply, answer) = tokio::sync::oneshot::channel();
-    worker::submit(view, reply);
+    let ask = Ask {
+        model,
+        until: Instant::now() + READ_BUDGET,
+    };
+    worker::submit(view, ask, reply);
     answer.await.ok()
 }
 
-/// Warm the reader (macOS compiles its model on the first request), when
-/// names are turned on. Off the caller's thread; once per process.
-pub fn warm() {
-    if AVAILABLE {
-        worker::warm();
+/// What a read needs besides the frame; only Linux looks at it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Ask {
+    /// The model's checked files, if they are here.
+    model: Option<PathBuf>,
+    /// Nobody waits for the words after this.
+    until: Instant,
+}
+
+async fn model_folder(state: &AppState) -> Option<PathBuf> {
+    if cfg!(target_os = "linux") {
+        state.models.verified_folder(MODEL).await
+    } else {
+        None
     }
+}
+
+/// Warm the reader (macOS compiles its model on the first request, Linux
+/// loads its files), when names are turned on and when Linux's model was
+/// asked for: that one is waited for. On Linux, names turned off or a model
+/// removed lets the loaded model go. Returns at once.
+pub fn warm(state: &AppState) {
+    if !available() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        if cfg!(target_os = "linux") {
+            state.models.settled(MODEL).await;
+        }
+        let model = model_folder(&state).await;
+        let wanted = state.compositor.lock().await.point.names_wanted();
+        if cfg!(target_os = "linux") {
+            worker::warm(model.filter(|_| wanted));
+        } else if wanted {
+            worker::warm(None);
+        }
+    });
+}
+
+/// A 1080p page with the line of `point-warm-up.png` all over it, for the
+/// first, throwaway read.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn warm_up_page() -> Option<crate::screen_frames::BgraImage> {
+    const SIZE: (u32, u32) = (1920, 1080);
+    /// The line alone, without the cut one under it.
+    const LINE: u32 = 30;
+    let words = image::load_from_memory(include_bytes!("../assets/point-warm-up.png")).ok()?;
+    // Grey, so its bytes are BGRA too.
+    let line = words.crop_imm(0, 0, words.width(), LINE).to_rgba8();
+    let mut page = image::RgbaImage::from_pixel(SIZE.0, SIZE.1, *line.get_pixel(0, 0));
+    for y in (0..SIZE.1).step_by(LINE as usize * 2) {
+        for x in (0..SIZE.0).step_by(line.width() as usize) {
+            image::imageops::replace(&mut page, &line, i64::from(x), i64::from(y));
+        }
+    }
+    Some(crate::screen_frames::BgraImage {
+        width: SIZE.0,
+        height: SIZE.1,
+        bytes: page.into_raw(),
+    })
 }
 
 mod worker {
     use std::sync::{Condvar, Mutex, OnceLock};
 
-    use super::Read;
+    use super::{Ask, Read};
     use crate::screen_frames::ScreenFrameView;
 
     type Reply = tokio::sync::oneshot::Sender<Read>;
 
     enum Job {
-        Read(ScreenFrameView, Reply),
-        Warm,
+        Read(ScreenFrameView, Ask, Reply),
+        Warm(Option<std::path::PathBuf>),
     }
 
     /// One waiting job: a newer one replaces it (latest wins).
@@ -195,13 +276,30 @@ mod worker {
         queue.ready.notify_one();
     }
 
-    pub(super) fn submit(view: ScreenFrameView, reply: Reply) {
-        put(Job::Read(view, reply));
+    pub(super) fn submit(view: ScreenFrameView, ask: Ask, reply: Reply) {
+        put(Job::Read(view, ask, reply));
     }
 
-    pub(super) fn warm() {
-        static WARMED: std::sync::Once = std::sync::Once::new();
-        WARMED.call_once(|| put(Job::Warm));
+    pub(super) fn warm(model: Option<std::path::PathBuf>) {
+        // Linux loads its model here, which can come or go; a reader that has
+        // it does nothing. The others warm once per process.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WARMED: AtomicBool = AtomicBool::new(false);
+        if cfg!(target_os = "linux") && model.is_none() {
+            // Nothing to load, and nothing to let go before the first warm-up.
+            if !WARMED.load(Ordering::Relaxed) {
+                return;
+            }
+        } else if WARMED.swap(true, Ordering::Relaxed) && cfg!(not(target_os = "linux")) {
+            return;
+        }
+        let queue = queue();
+        let mut waiting = queue.job.lock().unwrap_or_else(|p| p.into_inner());
+        // A phrase that waits warms the reader as it is read.
+        if waiting.is_none() {
+            *waiting = Some(Job::Warm(model));
+            queue.ready.notify_one();
+        }
     }
 
     fn run(queue: &'static Queue) {
@@ -217,12 +315,12 @@ mod worker {
                 }
             };
             match job {
-                Job::Warm => reader.warm(),
-                Job::Read(view, reply) => {
-                    let lines = reader.read(&view);
-                    let still_shown = view.still_shown();
-                    // The frame goes before the answer: nothing is kept.
-                    drop(view);
+                Job::Warm(model) => reader.warm(model.as_deref()),
+                Job::Read(view, ask, reply) => {
+                    let shown = view.shown();
+                    // The reader lets the frame go: nothing is kept.
+                    let lines = reader.read(view, &ask);
+                    let still_shown = shown.still_shown();
                     let _ = reply.send(Read { lines, still_shown });
                 }
             }
@@ -230,12 +328,12 @@ mod worker {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     use crate::say_point_match::OcrLine;
     use crate::screen_frames::ScreenFrameView;
 
-    /// No reader on this platform yet (plan 274 S5).
+    /// No reader on this platform.
     pub(super) struct Reader;
 
     impl Reader {
@@ -243,10 +341,349 @@ mod platform {
             Self
         }
 
-        pub(super) fn warm(&mut self) {}
+        pub(super) fn warm(&mut self, _model: Option<&std::path::Path>) {}
 
-        pub(super) fn read(&mut self, _view: &ScreenFrameView) -> Result<Vec<OcrLine>, String> {
-            Err("Reading the screen comes later on this computer.".to_string())
+        pub(super) fn read(
+            &mut self,
+            _view: ScreenFrameView,
+            _ask: &super::Ask,
+        ) -> Result<Vec<OcrLine>, String> {
+            Err("Videorc can't read the screen on this computer.".to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use ort::session::Session;
+    use ort::value::TensorRef;
+
+    use crate::say_point_match::OcrLine;
+    use crate::say_point_ppocr::{self as ppocr, Input};
+    use crate::screen_frames::{BgraImage, ScreenFrameView};
+
+    /// The most threads a read uses (the coordinator's decision, 2026-12-22).
+    pub(super) const THREADS: usize = 4;
+    /// Below the capture, the encoder and the app, which must not wait.
+    const NICE: libc::c_int = 10;
+    /// A 4K frame is read as it is; a larger one is box-filtered to this.
+    const MAX_READ_SIDE: u32 = 3840;
+
+    const FAILED: &str = "Reading the screen failed.";
+    const LATE: &str = "Reading the screen took too long.";
+    const NO_MODEL: &str = "What reads the screen isn't downloaded.";
+
+    struct Model {
+        folder: PathBuf,
+        detector: Session,
+        /// One for each thread: a session does one line at a time.
+        recognisers: Vec<Session>,
+        characters: Vec<String>,
+    }
+
+    impl Model {
+        fn load(folder: &Path) -> Result<Self, String> {
+            let runtime = crate::ml_runtime::runtime().map_err(|why| why.reason())?;
+            let threads =
+                std::thread::available_parallelism().map_or(1, |it| it.get().min(THREADS));
+            // The detector's threads are done before the lines are read.
+            let detector = runtime.file_session(&folder.join("det.onnx"), threads)?;
+            let recognisers = (0..threads)
+                .map(|_| runtime.file_session(&folder.join("rec.onnx"), 1))
+                .collect::<Result<Vec<_>, _>>()?;
+            let table = recognisers[0]
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.custom("character"))
+                .ok_or_else(|| "the model names no characters".to_string())?;
+            Ok(Self {
+                folder: folder.to_path_buf(),
+                detector,
+                recognisers,
+                characters: ppocr::characters(&table),
+            })
+        }
+
+        fn read(&mut self, frame: &BgraImage, until: Instant) -> Result<Vec<OcrLine>, String> {
+            let seen = ppocr::detect_input(frame).ok_or(FAILED)?;
+            let (shape, map) = run(&mut self.detector, &seen.input)?;
+            if shape.last() != Some(&(seen.input.width as i64)) {
+                return Err(FAILED.to_string());
+            }
+            let regions = ppocr::regions(&map, seen.input.width, seen.picture);
+            // The longest first, so no thread is left alone with one at the
+            // end.
+            let mut order: Vec<usize> = (0..regions.len()).collect();
+            order.sort_by(|&a, &b| regions[b].w.total_cmp(&regions[a].w));
+            let next = AtomicUsize::new(0);
+            let characters = &self.characters;
+            let read_some = |session: &mut Session| -> Result<Vec<(usize, OcrLine)>, String> {
+                let mut lines = Vec::new();
+                while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if Instant::now() >= until {
+                        return Err(LATE.to_string());
+                    }
+                    let region = &regions[index];
+                    let Some(input) = ppocr::recognise_input(frame, region) else {
+                        continue;
+                    };
+                    let (shape, scores) = run(session, &input)?;
+                    if shape.last() != Some(&(characters.len() as i64)) {
+                        return Err(FAILED.to_string());
+                    }
+                    if let Some(line) = ppocr::line(&scores, characters, region) {
+                        lines.push((index, line));
+                    }
+                }
+                Ok(lines)
+            };
+            let mut lines = std::thread::scope(|scope| {
+                let readers = self
+                    .recognisers
+                    .iter_mut()
+                    .map(|session| {
+                        std::thread::Builder::new()
+                            .name("videorc-point-line".to_string())
+                            .spawn_scoped(scope, || read_some(session))
+                            .map_err(|_| FAILED.to_string())
+                    })
+                    .collect::<Vec<_>>();
+                let mut lines = Vec::new();
+                for reader in readers {
+                    lines.extend(reader?.join().map_err(|_| FAILED.to_string())??);
+                }
+                Ok::<_, String>(lines)
+            })?;
+            // From the top down, as they were found.
+            lines.sort_by_key(|&(index, _)| index);
+            Ok(lines.into_iter().map(|(_, line)| line).collect())
+        }
+    }
+
+    /// The network's one answer to its one picture.
+    fn run(session: &mut Session, input: &Input) -> Result<(Vec<i64>, Vec<f32>), String> {
+        let shape = [1, 3, input.height, input.width];
+        let picture = TensorRef::from_array_view((shape, input.data.as_slice()))
+            .map_err(|_| FAILED.to_string())?;
+        let answer = session
+            .run(ort::inputs![picture])
+            .map_err(|_| FAILED.to_string())?;
+        let (shape, values) = answer[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|_| FAILED.to_string())?;
+        Ok((shape.to_vec(), values.to_vec()))
+    }
+
+    /// Lives on the word reader's own thread.
+    pub(super) struct Reader {
+        model: Option<Model>,
+    }
+
+    impl Reader {
+        pub(super) fn new() -> Self {
+            // SAFETY: no memory is involved. On Linux 0 is this thread alone;
+            // the threads it starts take its priority.
+            let set = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICE) };
+            if set != 0 {
+                tracing::debug!("Point's word reader kept the normal priority");
+            }
+            Self { model: None }
+        }
+
+        /// The model in `folder`, loaded once; a removed one is let go.
+        fn model(&mut self, folder: Option<&Path>) -> Result<&mut Model, String> {
+            let folder = match folder {
+                Some(folder) => folder,
+                None => {
+                    self.model = None;
+                    return Err(NO_MODEL.to_string());
+                }
+            };
+            if self
+                .model
+                .as_ref()
+                .is_none_or(|model| model.folder != folder)
+            {
+                self.model = None;
+                let model = Model::load(folder).inspect_err(|why| {
+                    tracing::warn!(%why, "Point's word reader did not load");
+                })?;
+                self.model = Some(model);
+            }
+            self.model.as_mut().ok_or_else(|| FAILED.to_string())
+        }
+
+        /// Loads the model before a phrase, and reads once with it. `None`
+        /// lets a loaded one go.
+        pub(super) fn warm(&mut self, folder: Option<&Path>) {
+            if self
+                .model
+                .as_ref()
+                .is_some_and(|model| Some(model.folder.as_path()) == folder)
+            {
+                return;
+            }
+            let until = Instant::now() + super::READ_BUDGET * 10;
+            if let (Ok(model), Some(picture)) = (self.model(folder), super::warm_up_page()) {
+                let _ = model.read(&picture, until);
+            }
+        }
+
+        pub(super) fn read(
+            &mut self,
+            view: ScreenFrameView,
+            ask: &super::Ask,
+        ) -> Result<Vec<OcrLine>, String> {
+            let model = self.model(ask.model.as_deref())?;
+            let frame = view
+                .bgra(MAX_READ_SIDE)
+                .map_err(|_| "The screen's frame could not be read.".to_string())?;
+            // The capture has its frame back before the read starts.
+            drop(view);
+            model.read(&frame, ask.until)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Set on the Linux CI job, where the runtime and the model must be.
+        const REQUIRE_ENV: &str = "VIDEORC_REQUIRE_POINT_OCR";
+
+        /// `pnpm point-ocr:fetch`'s copy, or `None` where it wasn't run.
+        fn model_folder() -> Option<PathBuf> {
+            let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/point-ocr");
+            let here = folder.join("rec.onnx").is_file() && crate::ml_runtime::present();
+            if !here {
+                assert!(
+                    std::env::var_os(REQUIRE_ENV).is_none(),
+                    "no model or runtime: run `pnpm onnxruntime:fetch` and `pnpm point-ocr:fetch`"
+                );
+                eprintln!("skipped: run `pnpm onnxruntime:fetch` and `pnpm point-ocr:fetch`");
+            }
+            here.then_some(folder)
+        }
+
+        fn terminal() -> BgraImage {
+            let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
+            let image = image::load_from_memory(png).expect("png").to_rgba8();
+            let (width, height) = image.dimensions();
+            let mut bytes = image.into_raw();
+            for pixel in bytes.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            BgraImage {
+                width,
+                height,
+                bytes,
+            }
+        }
+
+        fn later() -> Instant {
+            Instant::now() + std::time::Duration::from_secs(60)
+        }
+
+        /// The plan's adapter test on Linux: the checked-in 1080p terminal
+        /// error, read, finds rustc's error near the top left.
+        #[test]
+        fn the_terminal_screenshot_reads_its_error() {
+            let Some(folder) = model_folder() else {
+                return;
+            };
+            let mut model = Model::load(&folder).expect("model");
+            let lines = model.read(&terminal(), later()).expect("read");
+            super::super::tests::assert_the_mismatched_types_error(&lines);
+            assert!(model.recognisers.len() <= THREADS);
+            // Past its time it stops instead of finishing.
+            assert_eq!(
+                model.read(&terminal(), Instant::now()),
+                Err(LATE.to_string())
+            );
+        }
+
+        /// A read gives the capture's frame back before it starts, and works
+        /// below normal priority.
+        #[test]
+        fn a_captured_frame_is_read_from_a_copy() {
+            let Some(folder) = model_folder() else {
+                return;
+            };
+            let frame = terminal();
+            let mut store = crate::frame_store::FrameStore::<
+                crate::preview_screen::PreviewScreenPixelFormat,
+            >::new(1);
+            let frame = store.publish(
+                1,
+                frame.width,
+                frame.height,
+                crate::preview_screen::PreviewScreenPixelFormat::Bgra8,
+                Instant::now(),
+                frame.bytes,
+            );
+            let view = ScreenFrameView::new(
+                frame,
+                0,
+                std::sync::Arc::new(crate::screen_privacy::ScreenPrivacyGate::default()),
+            );
+            let mut reader = Reader::new();
+            // SAFETY: reads this thread's priority.
+            let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            assert!(nice >= NICE, "nice {nice}");
+            reader.warm(Some(&folder));
+            let ask = super::super::Ask {
+                model: Some(folder),
+                until: later(),
+            };
+            let lines = reader.read(view, &ask).expect("read");
+            super::super::tests::assert_the_mismatched_types_error(&lines);
+        }
+
+        #[test]
+        fn without_its_model_a_read_says_so() {
+            assert_eq!(
+                Reader { model: None }.model(None).err().as_deref(),
+                Some(NO_MODEL)
+            );
+        }
+
+        #[test]
+        fn a_model_that_is_removed_leaves_the_memory() {
+            let Some(folder) = model_folder() else {
+                return;
+            };
+            let mut reader = Reader { model: None };
+            reader.warm(Some(&folder));
+            assert!(reader.model.is_some());
+            reader.warm(None);
+            assert!(reader.model.is_none());
+        }
+
+        /// The first read after the warm-up is within the budget, as on
+        /// Windows: timed, so it runs alone in its own Linux CI step.
+        #[test]
+        #[ignore = "timed: run it alone"]
+        fn a_warm_read_alone_is_in_budget() {
+            let folder = model_folder().expect("the model");
+            let mut reader = Reader::new();
+            let started = Instant::now();
+            reader.warm(Some(&folder));
+            let warm = started.elapsed();
+            let frame = terminal();
+            let model = reader.model(Some(&folder)).expect("model");
+            let took: Vec<_> = (0..3)
+                .map(|_| {
+                    let started = Instant::now();
+                    model.read(&frame, later()).expect("read");
+                    started.elapsed()
+                })
+                .collect();
+            println!("Linux warmed in {warm:?}, then read the 1080p shot in {took:?}");
+            assert!(took[0] < super::super::READ_BUDGET, "took {took:?}");
         }
     }
 }
@@ -302,7 +739,7 @@ mod platform {
         /// Before a phrase: the language's dictionary is brought in from the
         /// disk, then a whole screen of words is read and thrown away, which
         /// loads the engine.
-        pub(super) fn warm(&mut self) {
+        pub(super) fn warm(&mut self, _model: Option<&std::path::Path>) {
             let _ = self.read_warm_up();
         }
 
@@ -314,12 +751,16 @@ mod platform {
                 .map(|tag| tag.to_string_lossy())
                 .unwrap_or_default();
             page_in_dictionary(&language);
-            let (width, height, page) =
-                warm_up_page().ok_or_else(|| "The warm-up picture did not open.".to_string())?;
-            self.read_bgra(width, height, &page)
+            let page = super::warm_up_page()
+                .ok_or_else(|| "The warm-up picture did not open.".to_string())?;
+            self.read_bgra(page.width, page.height, &page.bytes)
         }
 
-        pub(super) fn read(&mut self, view: &ScreenFrameView) -> Result<Vec<OcrLine>, String> {
+        pub(super) fn read(
+            &mut self,
+            view: ScreenFrameView,
+            _ask: &super::Ask,
+        ) -> Result<Vec<OcrLine>, String> {
             let largest = OcrEngine::MaxImageDimension()
                 .unwrap_or(MAX_READ_SIDE)
                 .clamp(64, MAX_READ_SIDE);
@@ -410,23 +851,6 @@ mod platform {
             .strip_prefix("mssp7")
             .and_then(|rest| rest.strip_suffix(".lex"));
         !language.is_empty() && of.is_some_and(|of| primary(of) == primary(language))
-    }
-
-    /// A 1080p page with the line of `point-warm-up.png` all over it.
-    fn warm_up_page() -> Option<(u32, u32, Vec<u8>)> {
-        const SIZE: (u32, u32) = (1920, 1080);
-        /// The line alone, without the cut one under it.
-        const LINE: u32 = 30;
-        let words = image::load_from_memory(include_bytes!("../assets/point-warm-up.png")).ok()?;
-        // Grey, so its bytes are BGRA too.
-        let line = words.crop_imm(0, 0, words.width(), LINE).to_rgba8();
-        let mut page = image::RgbaImage::from_pixel(SIZE.0, SIZE.1, *line.get_pixel(0, 0));
-        for y in (0..SIZE.1).step_by(LINE as usize * 2) {
-            for x in (0..SIZE.0).step_by(line.width() as usize) {
-                image::imageops::replace(&mut page, &line, i64::from(x), i64::from(y));
-            }
-        }
-        Some((SIZE.0, SIZE.1, page.into_raw()))
     }
 
     /// The box around every word of a line (Windows gives words, not lines).
@@ -592,7 +1016,9 @@ mod platform {
                 0,
                 std::sync::Arc::new(crate::screen_privacy::ScreenPrivacyGate::default()),
             );
-            let lines = Reader::new().read(&view).expect("read");
+            let lines = Reader::new()
+                .read(view, &super::super::tests::ask())
+                .expect("read");
             super::super::tests::assert_the_mismatched_types_error(&lines);
         }
 
@@ -726,14 +1152,18 @@ mod platform {
         }
 
         /// A first, throwaway read, so the model is ready before a phrase.
-        pub(super) fn warm(&mut self) {
+        pub(super) fn warm(&mut self, _model: Option<&std::path::Path>) {
             let blank = vec![0xFF_u8; 64 * 64 * 4];
             if let Some(buffer) = pixel_buffer_from_bgra(64, 64, &blank) {
                 let _ = self.read_buffer(&buffer);
             }
         }
 
-        pub(super) fn read(&mut self, view: &ScreenFrameView) -> Result<Vec<OcrLine>, String> {
+        pub(super) fn read(
+            &mut self,
+            view: ScreenFrameView,
+            _ask: &super::Ask,
+        ) -> Result<Vec<OcrLine>, String> {
             if let Some(buffer) = view.pixel_buffer() {
                 return self.read_buffer(buffer);
             }
@@ -907,7 +1337,7 @@ mod platform {
         /// A warmed read of the terminal shot: its time and its lines.
         fn timed_read(mut reader: Reader) -> (std::time::Duration, Vec<OcrLine>) {
             let buffer = terminal_buffer();
-            reader.warm();
+            reader.warm(None);
             let started = std::time::Instant::now();
             let lines = reader.read_buffer(&buffer).expect("read");
             (started.elapsed(), lines)
@@ -964,7 +1394,9 @@ mod platform {
             );
             let before = crate::screen_frames::cpu_reads();
             let mut reader = Reader::new();
-            reader.read(&view).expect("read");
+            reader
+                .read(view, &super::super::tests::ask())
+                .expect("read");
             assert_eq!(
                 crate::screen_frames::cpu_reads(),
                 before,
@@ -978,8 +1410,16 @@ mod platform {
 mod tests {
     use crate::say_point_match::OcrLine;
 
+    /// A read with no model that nobody gives up on (Windows and macOS).
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn ask() -> super::Ask {
+        super::Ask {
+            model: None,
+            until: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        }
+    }
+
     /// rustc's first error, named by its words, is near the top left.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub(super) fn assert_the_mismatched_types_error(lines: &[OcrLine]) {
         // What was read, for a failure on the runner (a test fixture,
         // never a user's screen).

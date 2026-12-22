@@ -266,6 +266,8 @@ mod resource_authority;
 mod say_point;
 mod say_point_match;
 mod say_point_ocr;
+#[cfg(any(target_os = "linux", test))]
+mod say_point_ppocr;
 mod scene;
 mod scene_geometry;
 mod scheduled_streams;
@@ -19249,7 +19251,13 @@ async fn handle_text_message_with_role(
         "models.ensure" => {
             match serde_json::from_value::<protocol::ModelIdParams>(command.params) {
                 Ok(params) => match state.models.ensure(&params.id).await {
-                    Some(models) => ServerResponse::ok(command.id, models),
+                    Some(models) => {
+                        if params.id == say_point_ocr::MODEL {
+                            // Plan 274 S5: ready to read once it is here.
+                            say_point_ocr::warm(state);
+                        }
+                        ServerResponse::ok(command.id, models)
+                    }
                     None => ServerResponse::error(
                         command.id,
                         "unknown-model",
@@ -19264,7 +19272,13 @@ async fn handle_text_message_with_role(
         "models.remove" => {
             match serde_json::from_value::<protocol::ModelIdParams>(command.params) {
                 Ok(params) => match state.models.remove(&params.id).await {
-                    Some(Ok(models)) => ServerResponse::ok(command.id, models),
+                    Some(Ok(models)) => {
+                        if params.id == say_point_ocr::MODEL {
+                            // Its reader lets the loaded copy go too.
+                            say_point_ocr::warm(state);
+                        }
+                        ServerResponse::ok(command.id, models)
+                    }
                     Some(Err(error)) => {
                         tracing::warn!("[models] remove failed: {}", error.kind());
                         ServerResponse::error(

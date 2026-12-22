@@ -135,6 +135,11 @@ jobs:
           node scripts/fetch-onnxruntime.mjs
           rm -rf vendor/onnxruntime/_build
 
+      - name: Fetch what Point reads the screen with
+        # Plan 274 S5: the two networks from where they were published, checked
+        # against the manifest compiled into the app.
+        run: node scripts/fetch-point-ocr.mjs
+
       - name: Test
         # Platform-neutral tests run normally. Tests that require Apple or
         # Windows frameworks remain gated at their implementation boundary.
@@ -149,7 +154,21 @@ jobs:
           # Plan 278 F3a: the identity model must run on the fetched runtime
           # here; elsewhere a missing runtime skips that one test.
           VIDEORC_REQUIRE_ONNXRUNTIME: '1'
+          VIDEORC_REQUIRE_POINT_OCR: '1'
         run: cargo test -p videorc-backend
+
+      - name: Point word reading budget (run alone)
+        # Plan 274 S5: a time limit means nothing beside the parallel suite, so
+        # the timed read is #[ignore]d there and runs here by itself.
+        env:
+          VIDEORC_REQUIRE_POINT_OCR: '1'
+        run: |
+          set -o pipefail
+          cargo test -p videorc-backend --bin videorc-backend -- --ignored --exact --nocapture \
+            --test-threads=1 \
+            say_point_ocr::platform::tests::a_warm_read_alone_is_in_budget \
+            compositor::tests::a_name_said_on_linux_marks_its_words 2>&1 | tee budget.log
+          grep -q 'test result: ok\. 2 passed' budget.log
 
       - name: PipeWire wrap post-link check
         # Review 2026-11-28 I10 (#2528): no libwebrtc pw_* stub may stay

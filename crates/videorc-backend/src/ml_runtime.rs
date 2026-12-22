@@ -177,6 +177,8 @@ pub const IDENTITY_MODEL: &[u8] = include_bytes!("../tests/fixtures/ml/identity.
 /// What the probe feeds it, and so what it must answer.
 pub const IDENTITY_INPUT: [f32; 4] = [0.25, -1.0, 3.5, 42.0];
 
+#[cfg(target_os = "linux")]
+pub use loaded::present;
 #[cfg(not(target_os = "macos"))]
 pub use loaded::runtime;
 
@@ -309,7 +311,46 @@ mod loaded {
         })
     }
 
+    /// Whether a library is where [`runtime`] would load it from, without
+    /// loading it.
+    #[cfg(target_os = "linux")]
+    pub fn present() -> bool {
+        static PRESENT: OnceLock<bool> = OnceLock::new();
+        *PRESENT.get_or_init(|| {
+            let named = std::env::var(super::ONNXRUNTIME_PATH_ENV).ok();
+            super::library_path(named.as_deref(), None, super::dev_copy().as_deref())
+                .is_ok_and(|path| path.is_file())
+        })
+    }
+
     impl Runtime {
+        /// A session for a model file from the store (plan 278 F3b), owned by
+        /// its one user. It has `threads` threads of its own, the caller's
+        /// included, instead of the shared pool: they start with the calling
+        /// thread's priority and sleep between runs. What a run used goes back
+        /// to the allocator, which may keep it for the process.
+        #[cfg(target_os = "linux")]
+        pub fn file_session(&self, model: &Path, threads: usize) -> Result<Session, String> {
+            // The error may name the path: it goes no further.
+            const FAILED: &str = "the model would not load";
+            let cpu = ort::ep::CPU::default().with_arena_allocator(false).build();
+            let mut builder = Session::builder(&self.environment)
+                .map_err(|_| FAILED)?
+                .with_independent_thread_pool()
+                .map_err(|_| FAILED)?
+                .with_intra_threads(threads)
+                .map_err(|_| FAILED)?
+                .with_inter_threads(1)
+                .map_err(|_| FAILED)?
+                .with_intra_op_spinning(false)
+                .map_err(|_| FAILED)?
+                .with_memory_pattern(false)
+                .map_err(|_| FAILED)?
+                .with_execution_providers([cpu])
+                .map_err(|_| FAILED)?;
+            Ok(builder.commit_from_file(model).map_err(|_| FAILED)?)
+        }
+
         pub fn version(&self) -> &str {
             &self.version
         }
