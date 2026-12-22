@@ -7758,7 +7758,7 @@ impl CompositorRuntime {
         true
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(target_os = "windows")]
     pub(crate) fn windows_takeover_active(&self) -> bool {
         self.scene
             .as_ref()
