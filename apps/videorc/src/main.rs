@@ -134,6 +134,8 @@ fn main() -> Result<()> {
     // physical DPI (platform/linux/x11_scale.rs). First, before any thread.
     #[cfg(target_os = "linux")]
     platform::linux::x11_scale::apply();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    platform::linux::memory::return_large_blocks();
     // Windows: set Electron's AppUserModelID and strip any operator pilot
     // bearer from the process env before spawning the backend or any helper.
     #[cfg(target_os = "windows")]

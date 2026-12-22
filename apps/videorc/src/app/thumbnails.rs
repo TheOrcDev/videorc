@@ -61,7 +61,9 @@ fn fitted(width: u32, height: u32, edge: u32) -> Option<(u32, u32)> {
     Some((scale(width), scale(height)))
 }
 
-fn shrunk(picture: Arc<RenderImage>, edge: u32) -> Arc<RenderImage> {
+/// `picture` no larger than `edge` on its longest side; the same picture when
+/// it fits already or moves.
+pub fn shrunk(picture: Arc<RenderImage>, edge: u32) -> Arc<RenderImage> {
     if picture.frame_count() != 1 {
         return picture;
     }
@@ -74,7 +76,28 @@ fn shrunk(picture: Arc<RenderImage>, edge: u32) -> Arc<RenderImage> {
             picture.as_bytes(0)?,
         )?;
         // The bytes are BGRA; an average per channel doesn't mind the order.
-        Some(image::imageops::thumbnail(&full, to_width, to_height))
+        if full.pixels().all(|pixel| pixel.0[3] == 255) {
+            return Some(image::imageops::thumbnail(&full, to_width, to_height));
+        }
+        // A cut-out: average colors by how much they show, or the hidden
+        // color of clear pixels would edge the picture.
+        let mut weighted = image::RgbaImage::from_raw(width, height, full.as_raw().to_vec())?;
+        for pixel in weighted.pixels_mut() {
+            let alpha = u32::from(pixel.0[3]);
+            for channel in &mut pixel.0[..3] {
+                *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
+        let mut small = image::imageops::thumbnail(&weighted, to_width, to_height);
+        for pixel in small.pixels_mut() {
+            let alpha = u32::from(pixel.0[3]);
+            for channel in &mut pixel.0[..3] {
+                *channel = (u32::from(*channel) * 255 + alpha / 2)
+                    .checked_div(alpha)
+                    .map_or(0, |value| value.min(255) as u8);
+            }
+        }
+        Some(small)
     });
     match small {
         Some(small) => Arc::new(RenderImage::new(vec![image::Frame::new(small)])),
@@ -117,6 +140,25 @@ mod tests {
     fn a_picture_that_fits_is_the_same_picture() {
         let full = picture(480, 270);
         assert!(Arc::ptr_eq(&shrunk(full.clone(), TILE_EDGE), &full));
+    }
+
+    /// A clear pixel's hidden color never edges a cut-out.
+    #[test]
+    fn a_cut_outs_edge_keeps_its_own_color() {
+        let pixels = image::RgbaImage::from_fn(4, 2, |x, _| {
+            if x % 2 == 0 {
+                image::Rgba([200, 100, 40, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        });
+        let cut_out = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+        let small = shrunk(cut_out, 2);
+        let pixel = &small.as_bytes(0).unwrap()[..4];
+        assert!((126..=129).contains(&pixel[3]), "half covered: {pixel:?}");
+        for (channel, own) in pixel.iter().zip([200_u8, 100, 40]) {
+            assert!(channel.abs_diff(own) <= 2, "{pixel:?}");
+        }
     }
 
     #[test]
