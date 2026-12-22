@@ -5,7 +5,7 @@
 //! only; DMA-BUF import is a follow-up.
 #![cfg(target_os = "linux")]
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::rc::Rc;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
@@ -15,7 +15,9 @@ use pw::spa;
 use pw::spa::param::video::VideoFormat;
 use pw::spa::pod::Pod;
 
-use crate::linux_portal_capture::{PortalPixelLayout, copy_to_bgra};
+use crate::linux_portal_capture::{
+    FrameChunk, FrameRefusal, PortalPixelLayout, copy_to_bgra, frame_span,
+};
 
 /// One negotiated frame, already converted to packed BGRA.
 ///
@@ -49,6 +51,118 @@ struct StreamUserData {
     dated_frames: u64,
     first_dated_latency: Option<Duration>,
     dating_logged: bool,
+    /// The refusals already logged: one line per reason and stream.
+    refusals_logged: Vec<FrameRefusal>,
+}
+
+impl StreamUserData {
+    fn log_refusal(&mut self, refusal: FrameRefusal) {
+        if self.refusals_logged.contains(&refusal) {
+            return;
+        }
+        self.refusals_logged.push(refusal);
+        let reason = refusal.reason();
+        if refusal.is_routine() {
+            tracing::info!(reason, "portal PipeWire stream: frame skipped");
+        } else {
+            tracing::warn!(reason, "portal PipeWire stream: frame refused");
+        }
+    }
+}
+
+/// Makes a new buffer's shared memory readable. libpipewire 1.6 maps a buffer
+/// with the access its flags name, and xdg-desktop-portal-hyprland up to
+/// 1.3.11 and xdg-desktop-portal-wlr up to 0.8.1 name none, so the first read
+/// of their picture was a segfault. Earlier libpipewire always mapped for
+/// reading. The READABLE flag, on this client's own copy of the `spa_data`,
+/// then says that `mapped_frame` may read it.
+///
+/// # Safety
+/// `data` is a buffer's `spa_data` as libpipewire handed it to `add_buffer`:
+/// its `data`, when set, is a live mapping of `maxsize` bytes.
+unsafe fn make_readable(data: &mut spa::sys::spa_data) {
+    if data.type_ != spa::sys::SPA_DATA_MemFd
+        || data.flags & spa::sys::SPA_DATA_FLAG_READABLE != 0
+        || data.data.is_null()
+        || data.maxsize == 0
+    {
+        return;
+    }
+    // The mapping starts at the page that holds `mapoffset`.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as usize;
+    let into_page = data.data as usize % page;
+    let start = data.data.wrapping_byte_sub(into_page);
+    let len = into_page + data.maxsize as usize;
+    // SAFETY: only pages of this buffer's own mapping, and read access is all
+    // this stream uses. The kernel refuses it for a file not opened to read.
+    if unsafe { libc::mprotect(start, len, libc::PROT_READ) } == 0 {
+        data.flags |= spa::sys::SPA_DATA_FLAG_READABLE;
+    } else {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "portal PipeWire stream: a buffer could not be made readable"
+        );
+    }
+}
+
+/// The bytes and stride of the `width`x`height` picture in one buffer, or why
+/// it can't be read.
+///
+/// # Safety
+/// `data` comes from a dequeued buffer, so its non-null pointers are live for
+/// as long as the buffer is held.
+unsafe fn mapped_frame(
+    data: &spa::sys::spa_data,
+    header_corrupted: bool,
+    width: u32,
+    height: u32,
+) -> Result<(&[u8], usize), FrameRefusal> {
+    if data.chunk.is_null() {
+        return Err(FrameRefusal::NoChunk);
+    }
+    // SAFETY: not null, and read once: it is shared with the producer.
+    let chunk = unsafe { data.chunk.read_volatile() };
+    let (range, stride) = frame_span(
+        FrameChunk {
+            offset: chunk.offset,
+            size: chunk.size,
+            stride: chunk.stride,
+            corrupted: header_corrupted
+                || chunk.flags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32 != 0,
+        },
+        data.maxsize as usize,
+        width,
+        height,
+    )?;
+    if data.data.is_null() {
+        return Err(FrameRefusal::NotMapped);
+    }
+    // MemPtr lies in libpipewire's own mapping, which it checked and mapped
+    // for reading; every other type is mapped with the access its flags name.
+    if data.type_ != spa::sys::SPA_DATA_MemPtr && data.flags & spa::sys::SPA_DATA_FLAG_READABLE == 0
+    {
+        return Err(FrameRefusal::NotReadable);
+    }
+    // Pages past a file's end map fine and raise SIGBUS when read. The kernel
+    // checks a DMA-BUF's size itself when it is mapped.
+    if data.type_ == spa::sys::SPA_DATA_MemFd {
+        let needed = u64::from(data.mapoffset) + range.end as u64;
+        if file_len(data.fd as RawFd).is_none_or(|len| len < needed) {
+            return Err(FrameRefusal::FileTooShort);
+        }
+    }
+    // SAFETY: mapped, readable, and `range` lies within its `maxsize` bytes.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(data.data.cast::<u8>().add(range.start), range.len()) };
+    Ok((bytes, stride))
+}
+
+fn file_len(fd: RawFd) -> Option<u64> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat only fills `stat`, which is read only when it did.
+    (unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0)
+        .then(|| unsafe { stat.assume_init() }.st_size)
+        .and_then(|len| u64::try_from(len).ok())
 }
 
 /// The `SPA_PARAM_Meta` param asking the producer for a `SPA_META_Header` on
@@ -126,10 +240,13 @@ pub fn run_pipewire_capture<T: 'static>(
     let _listener = stream
         .add_local_listener_with_user_data(StreamUserData::default())
         .param_changed(|stream, user_data, id, param| {
-            let Some(param) = param else { return };
             if id != spa::param::ParamType::Format.as_raw() {
                 return;
             }
+            // Whatever this says, the old format no longer describes the
+            // buffers: none is read until a format this stream knows is set.
+            user_data.layout = None;
+            let Some(param) = param else { return };
             let Ok((media_type, media_subtype)) = spa::param::format_utils::parse_format(param)
             else {
                 return;
@@ -164,43 +281,50 @@ pub fn run_pipewire_capture<T: 'static>(
                 Err(e) => tracing::warn!("portal PipeWire stream: {e}"),
             }
         })
+        .add_buffer(|_stream, _user_data, buffer| {
+            // SAFETY: libpipewire's own new buffer, on its loop's thread and
+            // before any frame is delivered in it.
+            unsafe {
+                let Some(buffer) = buffer.as_ref().and_then(|b| b.buffer.as_ref()) else {
+                    return;
+                };
+                if buffer.n_datas > 0
+                    && let Some(data) = buffer.datas.as_mut()
+                {
+                    make_readable(data);
+                }
+            }
+        })
         .process(move |stream, user_data| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
             let dequeued_at = Instant::now();
-            let captured_at = buffer
-                .find_meta::<spa::buffer::meta::MetaHeader>()
-                .and_then(|header| {
-                    crate::screen_privacy::linux_clock::instant_for_pts(header.pts(), dequeued_at)
-                });
+            let header = buffer.find_meta::<spa::buffer::meta::MetaHeader>();
+            let captured_at = header.and_then(|header| {
+                crate::screen_privacy::linux_clock::instant_for_pts(header.pts(), dequeued_at)
+            });
+            let header_corrupted = header.is_some_and(|header| {
+                header.as_raw().flags & spa::sys::SPA_META_HEADER_FLAG_CORRUPTED != 0
+            });
             let Some(layout) = user_data.layout else {
                 return;
             };
             let width = user_data.format.size().width;
             let height = user_data.format.size().height;
-            if width == 0 || height == 0 {
-                return;
-            }
-            let datas = buffer.datas_mut();
-            let Some(data) = datas.first_mut() else {
+            let Some(data) = buffer.datas_mut().first() else {
+                user_data.log_refusal(FrameRefusal::NotMapped);
                 return;
             };
-            let chunk = data.chunk();
-            let stride = chunk.stride().max(0) as usize;
-            let offset = chunk.offset() as usize;
-            let size = chunk.size() as usize;
-            let Some(slice) = data.data() else { return };
-            let end = offset.saturating_add(size).min(slice.len());
-            if end <= offset {
-                return;
-            }
-            let src = &slice[offset..end];
-            let stride = if stride == 0 {
-                width as usize * 4
-            } else {
-                stride
-            };
+            // SAFETY: `buffer` is dequeued and held until this callback ends.
+            let (src, stride) =
+                match unsafe { mapped_frame(data.as_raw(), header_corrupted, width, height) } {
+                    Ok(frame) => frame,
+                    Err(refusal) => {
+                        user_data.log_refusal(refusal);
+                        return;
+                    }
+                };
             let mut scratch = std::mem::take(&mut user_data.scratch);
             if copy_to_bgra(
                 layout,
@@ -342,4 +466,176 @@ pub fn run_pipewire_capture<T: 'static>(
 
     mainloop.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    use super::*;
+
+    const W: u32 = 4;
+    const H: u32 = 2;
+    const LEN: usize = 32;
+    const MEM_FD: u32 = spa::sys::SPA_DATA_MemFd;
+    const READABLE: u32 = spa::sys::SPA_DATA_FLAG_READABLE;
+
+    /// One buffer as libpipewire hands it over: a picture of bytes 0..32 at
+    /// `into_page` in a memfd, mapped with the access `prot` names.
+    struct TestBuffer {
+        file: OwnedFd,
+        map: *mut libc::c_void,
+        map_len: usize,
+        chunk: Box<spa::sys::spa_chunk>,
+        data: spa::sys::spa_data,
+    }
+
+    impl TestBuffer {
+        fn new(prot: libc::c_int, flags: u32, into_page: usize) -> Self {
+            let map_len = into_page + LEN;
+            let bytes: Vec<u8> = std::iter::repeat_n(0xee, into_page)
+                .chain(0..LEN as u8)
+                .collect();
+            let (file, map) = unsafe {
+                let fd = libc::memfd_create(c"videorc-frame-test".as_ptr(), libc::MFD_CLOEXEC);
+                assert!(fd >= 0);
+                let file = OwnedFd::from_raw_fd(fd);
+                assert_eq!(
+                    libc::write(fd, bytes.as_ptr().cast(), map_len),
+                    map_len as isize
+                );
+                let map = libc::mmap(std::ptr::null_mut(), map_len, prot, libc::MAP_SHARED, fd, 0);
+                assert_ne!(map, libc::MAP_FAILED);
+                (file, map)
+            };
+            let mut chunk = Box::new(spa::sys::spa_chunk {
+                offset: 0,
+                size: LEN as u32,
+                stride: 16,
+                flags: 0,
+            });
+            let data = spa::sys::spa_data {
+                type_: MEM_FD,
+                flags,
+                fd: i64::from(file.as_raw_fd()),
+                mapoffset: into_page as u32,
+                maxsize: LEN as u32,
+                data: map.wrapping_byte_add(into_page),
+                chunk: &mut *chunk,
+            };
+            Self {
+                file,
+                map,
+                map_len,
+                chunk,
+                data,
+            }
+        }
+
+        fn readable() -> Self {
+            Self::new(libc::PROT_READ, READABLE, 0)
+        }
+
+        fn read(&self) -> Result<(Vec<u8>, usize), FrameRefusal> {
+            unsafe { mapped_frame(&self.data, false, W, H) }
+                .map(|(bytes, stride)| (bytes.to_vec(), stride))
+        }
+    }
+
+    impl Drop for TestBuffer {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.map, self.map_len) };
+        }
+    }
+
+    fn picture() -> Result<(Vec<u8>, usize), FrameRefusal> {
+        Ok(((0..LEN as u8).collect(), 16))
+    }
+
+    /// The Hyprland and wlroots portals' buffers under libpipewire 1.6: no
+    /// READABLE flag, so mapped with no access at all. Reading one was the
+    /// segfault.
+    #[test]
+    fn a_buffer_mapped_without_read_access_is_opened_before_it_is_read() {
+        for into_page in [0, 64] {
+            let mut buffer = TestBuffer::new(libc::PROT_NONE, 0, into_page);
+            assert_eq!(buffer.read(), Err(FrameRefusal::NotReadable));
+            unsafe { make_readable(&mut buffer.data) };
+            assert_eq!(buffer.read(), picture());
+        }
+    }
+
+    #[test]
+    fn a_readable_buffer_is_read_as_it_is() {
+        let mut buffer = TestBuffer::readable();
+        unsafe { make_readable(&mut buffer.data) };
+        assert_eq!(buffer.data.flags, READABLE);
+        assert_eq!(buffer.read(), picture());
+        // libpipewire maps MemPtr memory itself, whatever its flags say.
+        buffer.data.type_ = spa::sys::SPA_DATA_MemPtr;
+        buffer.data.flags = 0;
+        assert_eq!(buffer.read(), picture());
+    }
+
+    #[test]
+    fn memory_that_cannot_be_opened_stays_refused() {
+        let mut buffer = TestBuffer::new(libc::PROT_NONE, 0, 0);
+        // Nothing is mapped at the first page, so the kernel refuses it.
+        buffer.data.data = std::ptr::without_provenance_mut(16);
+        unsafe { make_readable(&mut buffer.data) };
+        assert_eq!(buffer.read(), Err(FrameRefusal::NotReadable));
+        // Only shared memory files are opened: a GPU buffer is left alone.
+        let mut buffer = TestBuffer::new(libc::PROT_NONE, 0, 0);
+        buffer.data.type_ = spa::sys::SPA_DATA_DmaBuf;
+        unsafe { make_readable(&mut buffer.data) };
+        assert_eq!(buffer.read(), Err(FrameRefusal::NotReadable));
+    }
+
+    #[test]
+    fn a_buffer_without_memory_or_chunk_is_refused() {
+        let mut buffer = TestBuffer::readable();
+        buffer.data.data = std::ptr::null_mut();
+        unsafe { make_readable(&mut buffer.data) };
+        assert_eq!(buffer.read(), Err(FrameRefusal::NotMapped));
+        let mut buffer = TestBuffer::readable();
+        buffer.data.chunk = std::ptr::null_mut();
+        assert_eq!(buffer.read(), Err(FrameRefusal::NoChunk));
+    }
+
+    #[test]
+    fn a_frame_marked_corrupted_is_refused() {
+        let mut buffer = TestBuffer::readable();
+        assert_eq!(
+            unsafe { mapped_frame(&buffer.data, true, W, H) },
+            Err(FrameRefusal::Corrupted)
+        );
+        buffer.chunk.flags = spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+        assert_eq!(buffer.read(), Err(FrameRefusal::Corrupted));
+    }
+
+    /// Reading past a file's end raises SIGBUS, however large the mapping.
+    #[test]
+    fn a_file_shorter_than_its_buffer_is_refused() {
+        let buffer = TestBuffer::readable();
+        assert_eq!(
+            unsafe { libc::ftruncate(buffer.file.as_raw_fd(), LEN as i64 - 1) },
+            0
+        );
+        assert_eq!(buffer.read(), Err(FrameRefusal::FileTooShort));
+        let mut buffer = TestBuffer::readable();
+        buffer.data.fd = -1;
+        assert_eq!(buffer.read(), Err(FrameRefusal::FileTooShort));
+    }
+
+    #[test]
+    fn each_refusal_is_logged_once_per_stream() {
+        let mut user_data = StreamUserData::default();
+        user_data.log_refusal(FrameRefusal::Corrupted);
+        user_data.log_refusal(FrameRefusal::Corrupted);
+        user_data.log_refusal(FrameRefusal::TooShort);
+        assert_eq!(
+            user_data.refusals_logged,
+            [FrameRefusal::Corrupted, FrameRefusal::TooShort]
+        );
+    }
 }
