@@ -7080,6 +7080,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "preview.live.status"
         | "session.sources.get"
         | "recording.status"
+        | "session.start.ready"
         | "screen.privacy.get"
         | "virtualCamera.status"
         | "srtInput.get"
@@ -19864,6 +19865,10 @@ async fn handle_text_message_with_role(
             }
         },
         "recording.status" => ServerResponse::ok(command.id, current_recording_status(state).await),
+        // Asked before a start, so it never waits in the start's own queue.
+        "session.start.ready" => {
+            ServerResponse::ok(command.id, recording::session_start_readiness(state).await)
+        }
         "stream.targets.snapshot" => {
             if !rpc_params_are_empty(&command.params) {
                 ServerResponse::error(
@@ -28063,6 +28068,44 @@ mod tests {
             "scene.source.device.switch",
         )
         .await;
+    }
+
+    /// The app asks `session.start.ready` until the last session has ended,
+    /// and sends its start only then. Asking must hold nothing back: Hide
+    /// screen, a takeover, a mute and Stop sent meanwhile find no start to
+    /// wait for, and the question itself never waits for one.
+    #[tokio::test]
+    async fn asking_whether_a_start_is_ready_holds_no_command_back() {
+        let accept = |state: &AppState, method: &str| {
+            accept_websocket_command(
+                state,
+                json!({ "id": method, "method": method, "params": {} }).to_string(),
+            )
+        };
+        let state = test_state();
+        let asked = accept(&state, "session.start.ready");
+        assert!(asked.dispatch_fence.is_none());
+        for method in ["screen.hide", "screens.activate", "session.stop"] {
+            match accept(&state, method).dispatch_fence {
+                Some(
+                    WebSocketCommandDispatchFence::Bounded(fence)
+                    | WebSocketCommandDispatchFence::PriorSessionStart(fence),
+                ) => tokio::time::timeout(Duration::from_secs(1), fence.wait())
+                    .await
+                    .unwrap_or_else(|_| panic!("{method} waited")),
+                None => {}
+            }
+        }
+        // A mute goes through the ordered lane, which a read-only command
+        // never enters.
+        assert!(websocket_command_is_read_only(&asked.text));
+
+        let _running_start = accept(&state, "session.start");
+        assert!(
+            accept(&state, "session.start.ready")
+                .dispatch_fence
+                .is_none()
+        );
     }
 
     #[tokio::test(start_paused = true)]

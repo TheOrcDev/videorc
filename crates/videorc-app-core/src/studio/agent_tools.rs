@@ -209,7 +209,7 @@ impl<B: StudioBackend> Studio<B> {
             }
             StartOutcome::Busy => AgentIntentOutcome::refused(remote_copy::ALREADY_RUNNING),
             // `recordStart`: `recordBlockedReason ?? recordDidNotStart`.
-            StartOutcome::Refused { .. } => AgentIntentOutcome::refused(
+            StartOutcome::Refused { .. } | StartOutcome::Cancelled => AgentIntentOutcome::refused(
                 self.record_start_blocked_reason(
                     SessionStartIntent::RECORD,
                     StartRpc::SessionStart,
