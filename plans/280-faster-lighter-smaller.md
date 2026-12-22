@@ -221,21 +221,30 @@ installed. No Electron files and no fonts are left in the packages.
 
 | Slice | What                                                                                                                         | Download saved, Mac / Win / Linux (estimated) | Risk     | State                                                                                                             |
 | ----- | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------: | -------- | ----------------------------------------------------------------------------------------------------------------- |
-| B1    | Better package compression (Linux in CI: 212.90 to 183.41 MB)                                                                |                                32 / 3 / 29 MB | Very low | #3296, draft, for 0.39.11                                                                                         |
+| B1    | Better package compression: macOS ULMO, Windows with a 32 MiB dictionary                                                     |                                 32 / 3 / 0 MB | Very low | #3296, draft, for 0.39.11                                                                                         |
+| B1b   | Linux AppImage on zstd                                                                                                       |                           0 / 0 / 16 to 21 MB | Medium   | Later: see below                                                                                                  |
 | B2    | A size budget in CI                                                                                                          |                                             0 | Very low | #3297, draft, for 0.39.11                                                                                         |
 | B3    | A release profile: symbols split out, kept and checked before publishing, and `opt-level = "s"` for the app's interface code |                                12 / 5 / 11 MB | Low      | #3300, for the release after 0.39.11. Opus measures frame times first                                             |
 | B4    | A lighter `videorc-mcp`, smaller background posters                                                                          |                            2.5 / 2.2 / 2.2 MB | Low      | #3301, for 0.39.11                                                                                                |
 | B5    | A trimmed FFmpeg shared by `ffmpeg` and `ffprobe`                                                                            |                         16 to 20 / 65 / 85 MB | Medium   | Next size slice after 0.39.11. Needs the full recording, streaming, import and repair smokes on all three systems |
 | B6    | LTO and one codegen unit for the backend                                                                                     |                                3 / 4 / 2.4 MB | Medium   | Deferred: release builds take 4.5 times longer                                                                    |
 
+- **Linux stays on gzip for 0.39.11** (B1b). A zstd AppImage doesn't start
+  under AppImageLauncher 2.x ("this version supports only xz, zlib"), and the
+  1 MiB blocks first tried add about 40 MB of memory while the app runs. Once
+  AppImageLauncher has an answer, or the release notes can carry the advice,
+  the options are (Neon's measurements):
+  - 256 KiB blocks: 20.6 MB less to download, about 5 MB more memory, and
+    faster reads than gzip.
+  - 128 KiB blocks: 15.9 MB less to download, no extra memory.
 - **Limits**: `panic = "unwind"` stays (the app survives a worker's panic), and
   the hot crates stay at `opt-level = 3`. Symbols are kept beside the release so
   crash reports can still be read.
 - **Decided**: ONNX Runtime stays in the Linux package for 0.39.11. Fetching it
   on first use could come later: 8.88 MB less to download, against one download
   of about 9 to 12 MB for whoever turns such a feature on.
-- **Targets**: Mac 76 to 82 MB, Windows 128 to 131 MB and Linux about 170 MB to
-  download after B1 to B4.
+- **Targets** (estimated) to download after B1 to B4: Mac 76 to 82 MB, Windows
+  128 to 131 MB, and Linux about 200 MB, or 180 to 184 MB with B1b.
 
 ## Release split
 
