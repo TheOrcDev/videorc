@@ -614,11 +614,11 @@ describe('the GPUI macOS package', () => {
     assert.ok(problems[2].includes('stapler validate'))
   })
 
-  it("names the DMG as Electron's and makes it compressed and read-only", () => {
+  it("names the DMG as Electron's and makes it LZMA-compressed (ULMO) and read-only", () => {
     assert.equal(dmgFileName({ version: '0.38.0', arch: 'arm64' }), 'Videorc-0.38.0-mac-arm64.dmg')
     const args = dmgCreateArgs({ stagingDir: '/s', volumeName: 'Videorc 0.38.0', output: '/o.dmg' })
     assert.deepEqual(args.slice(0, 1), ['create'])
-    assert.ok(args.includes('UDZO'))
+    assert.ok(args.includes('ULMO'))
     assert.equal(args.at(-1), '/o.dmg')
   })
 })

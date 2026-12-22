@@ -851,3 +851,11 @@ test('formatLatestYml produces a canonical single-installer Windows feed', () =>
 test('the GPUI installer deletes the Windows Electron bridge marker (Windows gaps B3)', () => {
   assert.ok(LEGACY_ELECTRON_FILES.includes('resources\\bridge-to-gpui'))
 })
+
+test('NSIS uses solid LZMA with a 32 MiB dictionary (plan 280)', () => {
+  const nsi = renderMode(undefined)
+  const compIdx = nsi.indexOf('SetCompressor /SOLID lzma')
+  const dictIdx = nsi.indexOf('SetCompressorDictSize 32')
+  assert.ok(compIdx > 0, 'missing SetCompressor /SOLID lzma')
+  assert.ok(dictIdx > compIdx, 'SetCompressorDictSize 32 must follow SetCompressor /SOLID lzma')
+})

@@ -658,6 +658,10 @@ export function renderNsisScript({
     'ManifestDPIAware true',
     'RequestExecutionLevel user',
     'SetCompressor /SOLID lzma',
+    // Plan 280: 32 MiB solid dictionary (up from the 8 MiB default) improves
+    // cross-binary deduplication across Videorc.exe, videorc-backend.exe and
+    // FFmpeg while staying well within 32-bit makensis.exe's memory ceiling.
+    'SetCompressorDictSize 32',
     '',
     '!include "MUI2.nsh"',
     '!include "LogicLib.nsh"',
