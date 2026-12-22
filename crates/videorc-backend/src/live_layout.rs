@@ -1065,6 +1065,9 @@ pub(crate) async fn switch_session_video_source(
             .expect("validated under same source mutex");
             (status, snapshot)
         };
+        // Another screen or window can change whether the pointer is found
+        // (Neon review, #3337).
+        compositor.settle_and_tell(state);
         let committed_scene = scene.clone();
         drop(compositor);
         drop(screen);

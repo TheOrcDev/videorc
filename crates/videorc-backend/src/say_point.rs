@@ -790,8 +790,25 @@ struct PointState {
     /// The mark the last tick drew, which clients heard of.
     reported_mark: Option<u64>,
     /// Why a mark can't show, as clients last heard it (`Some(None)`: it
-    /// can; `None` before anyone asked and before the first tick).
+    /// can; `None` before anyone asked).
     reported_reason: Option<Option<&'static str>>,
+}
+
+impl PointState {
+    fn status(&self, reason: Option<&'static str>, now: Instant) -> PointStatus {
+        PointStatus {
+            enabled: self.settings.enabled,
+            look: self.settings.look,
+            hold_ms: self.settings.hold.as_millis() as u32,
+            reduce_motion: self.settings.reduce_motion,
+            available: reason.is_none(),
+            unavailable_reason: reason.map(str::to_string),
+            marking: self.mark.is_some_and(|mark| mark.opacity_at(now).is_some()),
+            hearing: self.hearing.clone(),
+            listen: self.settings.listen,
+            names_available: crate::say_point_ocr::available(),
+        }
+    }
 }
 
 /// Point's settings, its one mark and the pointer history, shared by the
@@ -833,10 +850,6 @@ pub struct PointFrame {
 pub struct PointTickResult {
     pub frame: Option<PointFrame>,
     pub marking_changed: bool,
-    /// Whether a mark could show, or why not, changed (Hide screen, a
-    /// takeover, a scene with or without a screen), so the app's honest
-    /// line follows.
-    pub available_changed: bool,
     /// A Zoom-look mark went with the screen it was on (another screen, Hide
     /// screen, a takeover, a check): the zoom it began ends at once rather
     /// than easing out over the new picture (Neon review, #3280).
@@ -999,12 +1012,6 @@ impl PointControl {
         let mut state = self.lock();
         let was_marked = state.reported_mark;
         let now = tick.now;
-        // The reason the app shows, not only whether: a scene that gains a
-        // screen on a computer whose pointer Videorc can't read swaps one
-        // line for another (lab check, plan 274 S2).
-        let reason = unavailable_reason(tick.world);
-        let available_changed = state.reported_reason.is_some_and(|was| was != reason);
-        state.reported_reason = Some(reason);
         if unavailable_reason(PointWorld {
             // The pointer check is the key's alone; the rest end a mark.
             pointer: PointerPlatform::Readable,
@@ -1025,7 +1032,6 @@ impl PointControl {
             return PointTickResult {
                 frame: None,
                 marking_changed: was_marked.is_some(),
-                available_changed,
                 zoom_cut,
             };
         }
@@ -1086,7 +1092,6 @@ impl PointControl {
         PointTickResult {
             frame,
             marking_changed: was_marked != state.reported_mark,
-            available_changed,
             zoom_cut,
         }
     }
@@ -1123,37 +1128,50 @@ impl PointControl {
         // Whoever asked first heard this one, so the next one is told. A
         // later answer to one client leaves it: the others still wait.
         state.reported_reason.get_or_insert(reason);
-        PointStatus {
-            enabled: state.settings.enabled,
-            look: state.settings.look,
-            hold_ms: state.settings.hold.as_millis() as u32,
-            reduce_motion: state.settings.reduce_motion,
-            available: reason.is_none(),
-            unavailable_reason: reason.map(str::to_string),
-            marking: state
-                .mark
-                .is_some_and(|mark| mark.opacity_at(now).is_some()),
-            hearing: state.hearing.clone(),
-            listen: state.settings.listen,
-            names_available: crate::say_point_ocr::available(),
-        }
+        state.status(reason, now)
+    }
+
+    /// Tell every client the status. Like every `point.changed`, it is sent
+    /// (`emit`) while the state is locked, so an older one never lands last
+    /// (Neon review, #3337).
+    pub fn tell(
+        &self,
+        world: PointWorld<'_>,
+        now: Instant,
+        emit: impl FnOnce(&PointStatus),
+    ) -> PointStatus {
+        let mut state = self.lock();
+        let reason = unavailable_reason(world);
+        state.reported_reason = Some(reason);
+        let status = state.status(reason, now);
+        emit(&status);
+        status
     }
 
     /// Tell clients a new reason a mark can't show right away, as Focus zoom
-    /// does: the next tick may never come while no run draws (lab check: a
-    /// window was shared and the app still said the scene had none). The
-    /// status, when clients have not heard its reason yet.
-    pub fn settle(&self, world: PointWorld<'_>, now: Instant) -> Option<PointStatus> {
+    /// does: a tick may never come while no run draws (lab check: a window
+    /// was shared and the app still said the scene had none). Everything
+    /// that changes the reason calls this with the runtime locked, and
+    /// nothing else tells one: a tick's world can be a moment old.
+    pub fn settle(&self, world: PointWorld<'_>, now: Instant, emit: impl FnOnce(&PointStatus)) {
+        let mut state = self.lock();
         let reason = unavailable_reason(world);
-        {
-            let mut state = self.lock();
-            // No client has asked yet: nothing to correct.
-            if state.reported_reason? == reason {
-                return None;
-            }
-            state.reported_reason = Some(reason);
+        // No client has asked yet: nothing to correct.
+        if state.reported_reason.is_none_or(|told| told == reason) {
+            return;
         }
-        Some(self.status(world, now))
+        state.reported_reason = Some(reason);
+        emit(&state.status(reason, now));
+    }
+
+    /// Tell clients a tick's mark came, went or took another's place, with
+    /// the reason they last heard and never the tick's own.
+    pub fn tell_mark(&self, world: PointWorld<'_>, now: Instant, emit: impl FnOnce(&PointStatus)) {
+        let state = self.lock();
+        let reason = state
+            .reported_reason
+            .unwrap_or_else(|| unavailable_reason(world));
+        emit(&state.status(reason, now));
     }
 
     #[cfg(test)]
@@ -2345,72 +2363,24 @@ mod tests {
         assert!(!control.purge_for_sign_out());
     }
 
-    #[test]
-    fn a_change_in_whether_a_mark_can_show_is_reported() {
-        let control = PointControl::default();
-        let s = scene(SceneSourceKind::Screen);
-        let tick = |hidden: bool| {
-            control.tick(
-                PointTick {
-                    world: PointWorld {
-                        hidden,
-                        ..world(&s)
-                    },
-                    selection: None,
-                    pointer_override: None,
-                    capturing: false,
-                    now: Instant::now(),
-                },
-                |_| None,
-            )
-        };
-        assert!(
-            !tick(false).available_changed,
-            "the first tick only notes it"
-        );
-        assert!(!tick(false).available_changed);
-        assert!(tick(true).available_changed);
-        assert!(!tick(true).available_changed);
-        assert!(tick(false).available_changed);
+    /// What `settle` tells clients of `world`, if anything.
+    fn settled(control: &PointControl, world: PointWorld<'_>) -> Option<Option<String>> {
+        let mut told = None;
+        control.settle(world, Instant::now(), |status| {
+            assert_eq!(status.available, status.unavailable_reason.is_none());
+            told = Some(status.unavailable_reason.clone());
+        });
+        told
     }
 
     #[test]
-    fn a_new_reason_a_mark_cant_show_is_reported() {
-        // Lab check (plan 274 S2): no pointer to read, and the scene gains
-        // a screen. A mark can't show either way, but the line changes.
-        let control = PointControl::default();
-        let screen = scene(SceneSourceKind::Screen);
-        let tick = |with_screen: bool| {
-            control.tick(
-                PointTick {
-                    world: PointWorld {
-                        scene: with_screen.then_some(&screen),
-                        pointer: PointerPlatform::Unsupported,
-                        ..world(&screen)
-                    },
-                    selection: None,
-                    pointer_override: None,
-                    capturing: false,
-                    now: Instant::now(),
-                },
-                |_| None,
-            )
-        };
-        assert!(
-            !tick(false).available_changed,
-            "the first tick only notes it"
-        );
-        assert!(tick(true).available_changed);
-        assert!(!tick(true).available_changed);
-    }
-
-    #[test]
-    fn a_new_reason_is_told_without_a_tick() {
-        // Lab check: the app asked with no screen in the scene, then a
-        // window was shared while no run drew.
+    fn a_new_reason_is_told_once_without_a_tick() {
+        // Lab checks: the app asked with no screen in the scene, then a
+        // window was shared while no run drew; and a scene that gains a
+        // screen where the pointer can't be read swaps one line for another
+        // (plan 274 S2).
         let control = PointControl::default();
         let screen = scene(SceneSourceKind::Window);
-        let now = Instant::now();
         let shared = PointWorld {
             pointer: PointerPlatform::SharedWindow,
             ..world(&screen)
@@ -2419,31 +2389,56 @@ mod tests {
             scene: None,
             ..shared
         };
-        assert!(control.settle(shared, now).is_none(), "no client asked yet");
-        let asked = control.status(empty, now);
+        assert_eq!(settled(&control, shared), None, "no client asked yet");
+        let asked = control.status(empty, Instant::now());
         assert_eq!(asked.unavailable_reason.as_deref(), Some(NO_SCREEN_REASON));
         // Another client's answer is not everyone's.
-        control.status(shared, now);
-        let told = control.settle(shared, now).expect("a new reason");
-        assert_eq!(
-            told.unavailable_reason.as_deref(),
-            Some(SHARED_WINDOW_REASON)
-        );
-        assert!(control.settle(shared, now).is_none(), "told once");
+        control.status(shared, Instant::now());
+        let line = Some(Some(SHARED_WINDOW_REASON.to_string()));
+        assert_eq!(settled(&control, shared), line);
+        assert_eq!(settled(&control, shared), None, "told once");
+        // It can show again: told too.
+        assert_eq!(settled(&control, world(&screen)), Some(None));
+        // What every client was told is not told again.
+        control.tell(shared, Instant::now(), |_| {});
+        assert_eq!(settled(&control, shared), None);
+    }
 
-        // The same when the first tick is what finds the new reason.
+    #[test]
+    fn a_tick_from_before_a_hide_never_tells_its_old_reason() {
+        // Neon review (#3337): a tick already under way holds the world of
+        // a moment ago. It ends or places its mark, and leaves the reason.
         let control = PointControl::default();
-        control.status(empty, now);
-        let tick = control.tick(
+        let screen = scene(SceneSourceKind::Screen);
+        let before = world(&screen);
+        let hidden = PointWorld {
+            hidden: true,
+            ..before
+        };
+        let now = Instant::now();
+        control.status(before, now);
+        assert_eq!(
+            settled(&control, hidden),
+            Some(Some(HIDDEN_REASON.to_string()))
+        );
+        control.press(None);
+        let stale = control.tick(
             PointTick {
-                world: shared,
+                world: before,
                 selection: None,
-                pointer_override: None,
+                pointer_override: Some(pt(0.5, 0.5)),
                 capturing: false,
                 now,
             },
             |_| None,
         );
-        assert!(tick.available_changed);
+        assert!(stale.marking_changed);
+        let mut told = None;
+        control.tell_mark(before, now, |status| told = Some(status.clone()));
+        let told = told.expect("the mark is told");
+        assert!(told.marking);
+        assert_eq!(told.unavailable_reason.as_deref(), Some(HIDDEN_REASON));
+        assert_eq!(settled(&control, hidden), None, "still the last one told");
+        assert_eq!(settled(&control, before), Some(None), "Show is told");
     }
 }
