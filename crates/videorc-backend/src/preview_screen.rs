@@ -770,6 +770,12 @@ pub struct PreviewScreenFrameSource {
 }
 
 impl PreviewScreenFrameSource {
+    /// Holds the store's lock, as a capture callback does while it publishes.
+    #[cfg(test)]
+    pub(crate) fn hold_store_for_test(&self) -> std::sync::MutexGuard<'_, PreviewScreenShared> {
+        self.shared.lock().expect("screen store")
+    }
+
     pub fn source_key(&self) -> Option<&SourceKey> {
         self.source_key.as_ref()
     }
