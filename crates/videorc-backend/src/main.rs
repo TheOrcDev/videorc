@@ -16167,6 +16167,7 @@ async fn handle_text_message_with_role(
                         &scene,
                         params.layout,
                         None,
+                        &params.sources,
                     )
                     .await
                     {
