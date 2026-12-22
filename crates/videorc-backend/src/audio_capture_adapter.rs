@@ -1152,12 +1152,26 @@ pub(crate) fn capture_command_snapshots() -> Vec<(String, Vec<String>)> {
     .collect()
 }
 
+/// No console window, and above-normal priority for the DirectShow worker.
+/// Windows gives a microphone's audio to threads inside the worker, and drops
+/// it unreported when they run late. On the #3214 laptop, with the GPU at
+/// 86 %, the worker lost 3.2 s of a 5 min take at normal priority, even with
+/// 16 capture buffers, and nothing at this priority with the GPU at 91 %.
+#[cfg(windows)]
+fn capture_creation_flags(protocol: CaptureProtocol) -> u32 {
+    use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+    match protocol {
+        CaptureProtocol::DirectShow => (CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS).0,
+        _ => CREATE_NO_WINDOW.0,
+    }
+}
+
 fn capture_command(ffmpeg: &str, device: &str, protocol: CaptureProtocol) -> Command {
     let mut command = Command::new(ffmpeg);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
+        command.creation_flags(capture_creation_flags(protocol));
     }
     command.env("TZ", "UTC0").args([
         "-hide_banner",
@@ -2012,6 +2026,9 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         thread::Builder::new()
             .name("capture-pcm-read".into())
             .spawn(move || {
+                // The worker blocks on its pipes once these threads run late.
+                #[cfg(windows)]
+                let _mmcss = crate::windows_mmcss::MmcssTask::join();
                 let mut stdout = stdout;
                 let mut bytes = [0u8; 8192];
                 while !read_stop.load(Ordering::Acquire) {
@@ -2050,6 +2067,8 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         thread::Builder::new()
             .name("capture-clock-read".into())
             .spawn(move || {
+                #[cfg(windows)]
+                let _mmcss = crate::windows_mmcss::MmcssTask::join();
                 let mut stderr = BufReader::new(stderr);
                 let mut bytes = [0u8; 1024];
                 let mut line = Vec::new();
@@ -2096,6 +2115,8 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         thread::Builder::new()
             .name("capture-clock-pcm".into())
             .spawn(move || {
+                #[cfg(windows)]
+                let _mmcss = crate::windows_mmcss::MmcssTask::join();
                 // The session reads a closed queue as the stop and the
                 // failure slot as its reason: the queue stays open until the
                 // reason is recorded.
@@ -5184,6 +5205,28 @@ mod tests {
             started.elapsed(),
             input.stats.dropped_frames()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_directshow_worker_runs_above_normal_priority() {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetPriorityClass};
+
+        // It waits on its open stdin until it is killed below.
+        let mut command = Command::new("cmd.exe");
+        command
+            .creation_flags(capture_creation_flags(CaptureProtocol::DirectShow))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = spawn_owned_std(&mut command).unwrap();
+        // SAFETY: the child's own process handle, open while `child` lives.
+        let class = unsafe { GetPriorityClass(HANDLE(child.as_raw_handle())) };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(class, ABOVE_NORMAL_PRIORITY_CLASS.0);
     }
 
     #[test]

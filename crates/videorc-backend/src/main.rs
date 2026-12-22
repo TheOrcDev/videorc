@@ -364,6 +364,8 @@ mod windows_mf_probe;
 mod windows_mf_rejections;
 #[cfg(target_os = "windows")]
 mod windows_mf_standby;
+#[cfg(target_os = "windows")]
+mod windows_mmcss;
 mod windows_sound_output;
 mod x_chat;
 mod x_live;
