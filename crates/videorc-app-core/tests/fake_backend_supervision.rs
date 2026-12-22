@@ -63,6 +63,14 @@ case "$1" in
       exit 3
     fi
     ;;
+  # The real backend's order: the preparation is answered first, then the
+  # teardown (a stream report sent, plan 237 D6), then the exit.
+  exits-after-prepare)
+    while [ ! -e "$FAKE_STATE/prepared" ]; do sleep 0.05; done
+    sleep 1
+    : > "$FAKE_STATE/torn-down"
+    exit 0
+    ;;
 esac
 while :; do sleep 0.1; done
 "#;
@@ -141,10 +149,12 @@ impl Fake {
         let prepares = Arc::new(AtomicUsize::new(0));
         let counted = prepares.clone();
         let pid_file = dir.path().join("backend.pid");
+        let prepared_file = dir.path().join("prepared");
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let counted = counted.clone();
                 let pid_file = pid_file.clone();
+                let prepared_file = prepared_file.clone();
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0_u8; 1024];
@@ -157,6 +167,7 @@ impl Fake {
                     let request = String::from_utf8_lossy(&request).to_string();
                     if request.starts_with("POST /process/shutdown/prepare?") {
                         counted.fetch_add(1, Ordering::SeqCst);
+                        let _ = std::fs::write(&prepared_file, b"");
                     }
                     let body = if request.starts_with("GET /supervisor/prove?") {
                         prove_body(&request, &pid_file)
@@ -303,6 +314,48 @@ async fn the_handshake_behind_a_wrapper_then_stop_leaves_nothing_running() {
     assert!(report.preparation.is_some(), "{report:?}");
     assert!(all_gone(&owned), "owned {owned:?} must all be gone");
     assert!(fake.ledger_pids().is_empty(), "the ledger is cleared");
+}
+
+/// Windows' stop, whose only signal is a hard kill: a backend that answered
+/// the preparation finishes its teardown and exits on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepared_backend_finishes_its_teardown_where_a_signal_is_a_hard_kill() {
+    let fake = Fake::new().await;
+    let launch = fake.launch("backend.sh", "exits-after-prepare", Duration::from_secs(20));
+    let backend = BackendProcess::spawn(launch).await.unwrap();
+    let owned: Vec<u32> = backend.owned_pids().collect();
+    let report = backend
+        .stop_signalling(Duration::from_secs(10), false)
+        .await
+        .unwrap();
+    assert!(report.preparation.is_some(), "{report:?}");
+    assert!(
+        fake.dir.path().join("torn-down").exists(),
+        "killed before its teardown: {report:?}"
+    );
+    assert!(!report.forced, "{report:?}");
+    assert_eq!(report.exit_status.and_then(|status| status.code()), Some(0));
+    assert!(all_gone(&owned), "{owned:?}");
+}
+
+/// The same stop on a backend that never goes: the kill still comes, after
+/// the grace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepared_backend_that_never_exits_is_killed_after_the_grace() {
+    let fake = Fake::new().await;
+    let launch = fake.launch("backend.sh", "normal", Duration::from_secs(20));
+    let backend = BackendProcess::spawn(launch).await.unwrap();
+    let owned: Vec<u32> = backend.owned_pids().collect();
+    let started = Instant::now();
+    let report = backend
+        .stop_signalling(Duration::from_secs(1), false)
+        .await
+        .unwrap();
+    assert!(report.forced, "{report:?}");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(report.stray_pids.is_empty(), "{report:?}");
+    assert!(all_gone(&owned), "{owned:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

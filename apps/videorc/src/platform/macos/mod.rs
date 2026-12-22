@@ -360,6 +360,16 @@ pub fn hide_window(window: &Window) {
     }
 }
 
+/// Commits pending window changes now (`+[CATransaction flush]`), for a caller
+/// about to block the main thread, whose run loop would otherwise do it.
+pub fn flush_window_changes() {
+    if let Some(class) = objc2::runtime::AnyClass::get(c"CATransaction") {
+        // SAFETY: a documented class method with no arguments, on the main
+        // thread.
+        let _: () = unsafe { objc2::msg_send![class, flush] };
+    }
+}
+
 /// Brings all Videorc windows in front of other applications' windows
 /// (`-[NSApplication arrangeInFront:]`, Window -> Bring All to Front, P1507).
 pub fn bring_all_to_front() {

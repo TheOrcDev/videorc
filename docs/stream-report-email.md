@@ -28,14 +28,24 @@ The web side (route, email, unsubscribe, privacy copy) is videorc-web's
    it.
 2. The sender takes due rows one at a time. It drops a row whose account is
    no longer the signed-in one (a sign-out drops every queued row at once),
-   and a row older than 3 days.
+   and a row older than 3 days. A server that ended the session (a 401) is
+   not a sign-out: the row waits for the same account to sign in again.
 3. It asks `GET /api/account/stream-report-email` first. An account that
    turned reports off sends nothing.
 4. It builds the report from the session's rows (`stream_report::load_report`)
    and posts it to `POST /api/desktop/stream-report` with the Bearer session.
-5. 2xx: done. 401, 400, 413, 415, 429: dropped. 404 (an older videorc.com):
+5. 2xx: done. 400, 413, 415, 429: dropped. 404 (an older videorc.com):
    dropped, and the sender stays quiet for the rest of the run. 408, 5xx or no
-   answer: retried at 1, 2, 4… up to 30 minutes, 10 tries.
+   answer: retried at 1, 2, 4… up to 30 minutes, until the 3 days are over.
+   401, or an account that can't be read: looked at again every 30 minutes.
+6. A clean quit sends what is still waiting, due or not, beside the backend's
+   teardown and for at most 5 s (`send_before_quit`). The 60 s only let the
+   last viewer and chat rows settle; before this, closing the app inside them
+   held the report until the next launch. The app takes its windows off
+   screen before it waits for the backend, and on Windows it lets a backend
+   that answered the shutdown preparation exit by itself before any kill. What the quit can't send (offline, a
+   slow videorc.com, a crash or a forced quit) stays queued for the next
+   launch under the same report id, which the web sends once.
 
 Peak and average follow the Stream Manager's history
 (`stream-manager-stats.ts`, `viewersItem`): the largest combined count of
