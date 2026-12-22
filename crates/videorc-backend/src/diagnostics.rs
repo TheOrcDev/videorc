@@ -3459,7 +3459,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn executable_file_name(command: &str) -> Option<&str> {
         std::path::Path::new(command)
             .file_name()
