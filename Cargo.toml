@@ -146,10 +146,13 @@ opt-level = 2
 [profile.dev.package."*"]
 opt-level = 2
 
-# Plan 280 (app size): keep line-table debuginfo in release builds so crash
-# reports stay symbolicatable after packaging splits symbols outside the
-# bundle (Windows emits .pdb beside the .exe; macOS and Linux packagers split
-# .dSYM / .debug into a sibling symbols/ folder and strip the shipped copies).
+# Plan 280 (app size): enable thin LTO with a single codegen unit so LLVM can
+# deduplicate and inline across crates (thin LTO with the default 16 CGUs made
+# stripped Linux binaries 4.7 MB larger). Keep line-table debuginfo in release
+# builds so crash reports stay symbolicatable after packaging splits symbols
+# outside the bundle (Windows emits .pdb beside the .exe; macOS and Linux
+# packagers split .dSYM / .debug into a sibling symbols/ folder and strip the
+# shipped copies).
 # Do NOT set split-debuginfo = "packed" here: on macOS Cargo writes <name>.dSYM
 # as a relative symlink with underscore DWARF filenames (videorc_backend,
 # videorc_mcp), which breaks package-gpui-macos.mjs's prebuilt dSYM copy.
@@ -158,6 +161,8 @@ opt-level = 2
 # backend child process.
 [profile.release]
 debug = "line-tables-only"
+lto = "thin"
+codegen-units = 1
 
 # Plan 280: optimize cold UI, view-model, design-kit and wire-protocol crates
 # for size ("s") while keeping hot media/compositor/preview/GPU crates
