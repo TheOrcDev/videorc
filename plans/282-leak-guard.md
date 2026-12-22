@@ -1,7 +1,7 @@
 # Plan 282: Leak guard
 
 > **Executor instructions**: this is a plan. Nothing here is built, and
-> nothing gets built until the owner answers the page (Q444). S0 is a
+> only S0 has the owner's go (2026-12-22). S0 is a
 > measurement with a stop rule: no later slice starts before its numbers are
 > in and passed. PRs are drafts until their batch is done, one PR per area
 > (`AGENTS.md`, and put that in any brief for a helper). On Warchief wrap
@@ -15,7 +15,7 @@
 - **Asked by** the owner on 2026-12-22 (W70), picked from the ideas page
   "New ideas nobody else has": a real key or password is on the creator's
   screen, and viewers see a fake one in its place.
-- **State:** PLAN ONLY, waiting for the owner (Q444). Reviewed by Neon, see
+- **State:** DECIDED 2026-12-22: the owner took all four recommended answers (see [Owner decisions](#owner-decisions)). Only S0, the measurement, may start. Nothing after it is built before the owner answers a second page with S0's numbers. Reviewed by Neon, see
   [Review changes](#review-changes).
 - **Base:** `origin/main` `0c94bb2b0` (2026-12-22).
 - **Scope:** the GPUI app and the backend. Not the Electron app.
@@ -204,7 +204,7 @@ Memory is arithmetic: width × height × 4 bytes × frames. Sound is nothing
 (0.2 MB for half a second).
 
 **What each means per output.** B and C put a finished picture in the one
-store every output reads, so there is no difference between outputs: recording,
+store every output reads, (and in the talk show's own capture, when it has one), so there is no difference between outputs: recording,
 stream, Clips and Preview get the same picture. A differs in how much the
 same leak hurts: a stream viewer has to be quick, a **recording or a Clip can be
 paused on it forever**. A must never be sold as hiding a key.
@@ -214,7 +214,8 @@ a fifth of the memory, without touching camera, sound, Start or Stop. What it
 costs is a choppier scroll and a screen that trails your voice by one read.
 Sound ahead of picture becomes noticeable at about 45 ms and annoying at about
 90 ms when you watch **a face speak**; the face here stays in sync, and what
-trails is text. ScreenRedactor uses C (400 ms by default).
+trails is text. A click or a key press can still be heard a little before it is
+seen: at a tenth of a second, some viewers will notice. ScreenRedactor uses C (400 ms by default).
 
 If S0 shows reads that are slow but steady, or if the owner prefers exact sync, C
 is built on B's parts: the store waits, `split_sync_offsets` already shifts
@@ -299,17 +300,18 @@ something was replaced, and in a tutorial it reads as a real key to copy.
 
 One picture is changed, before anything reads it. Checked in the code:
 
-| Output                                                                           | How it gets the picture                                          | Covered                                                                            |
-| -------------------------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Recording, every stream, vertical output, Clips, Videorc Camera, an agent's look | The compositor, from the screen store                            | Yes                                                                                |
-| Preview                                                                          | The same composed picture                                        | Yes, so the creator can check                                                      |
-| Separate Screen file                                                             | `source_iso_snapshot`, the same store                            | Yes. Unlike Focus zoom, this file is **not** clean: a clean one would hold the key |
-| Library pictures                                                                 | Cut from the finished file (`posters.rs`)                        | Yes, for what was recorded with it on                                              |
-| Guests and the talk show page                                                    | `room_screen.rs`, the same store                                 | Yes. A guest's own screen is theirs, not covered                                   |
-| Phone Remote                                                                     | Gets chat and buttons, no picture                                | Nothing to cover                                                                   |
-| Point's reader                                                                   | `read_latest_screen`, the same store                             | Reads the covered picture                                                          |
-| **Windows recording and streaming on the graphics card**                         | **Its own capture, past the store** (`windows_d3d11_session.rs`) | Only by moving to the store's picture while on, as Hide screen does. S5            |
-| **The legacy recording path**                                                    | FFmpeg reads the display itself                                  | Refused, like Hide screen: "Leak guard can't run with this recording setting."     |
+| Output                                                                           | How it gets the picture                                                                                                                                 | Covered                                                                                                                                                        |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Recording, every stream, vertical output, Clips, Videorc Camera, an agent's look | The compositor, from the screen store                                                                                                                   | Yes                                                                                                                                                            |
+| Preview                                                                          | The same composed picture                                                                                                                               | Yes, so the creator can check                                                                                                                                  |
+| Separate Screen file                                                             | `source_iso_snapshot`, the same store                                                                                                                   | Yes. Unlike Focus zoom, this file is **not** clean: a clean one would hold the key                                                                             |
+| Library pictures                                                                 | Cut from the finished file (`posters.rs`)                                                                                                               | Yes, for what was recorded with it on                                                                                                                          |
+| Guests and the talk show page, sharing the Studio's screen                       | `room_screen.rs`, the same store                                                                                                                        | Yes. A guest's own screen is theirs, not covered                                                                                                               |
+| **Guests and the talk show page, sharing another screen or window**              | **A second capture with its own store** (`RoomScreenCapture` in `preview_screen.rs`, opened at `room_screen.rs:382`); it shares only Hide screen's gate | Only if the guard sits at every capture's publish point, not at the Studio's one store. S2 puts it there, with one guard state for each capture and one reader |
+| Phone Remote                                                                     | Gets chat and buttons, no picture                                                                                                                       | Nothing to cover                                                                                                                                               |
+| Point's reader                                                                   | `read_latest_screen`, the same store                                                                                                                    | Reads the covered picture                                                                                                                                      |
+| **Windows recording and streaming on the graphics card**                         | **Its own capture, past the store** (`windows_d3d11_session.rs`)                                                                                        | Only by moving to the store's picture while on, as Hide screen does. S5                                                                                        |
+| **The legacy recording path**                                                    | FFmpeg reads the display itself                                                                                                                         | Refused, like Hide screen: "Leak guard can't run with this recording setting."                                                                                 |
 
 **Not an output, but raw:** on macOS the scene and source pickers show small
 pictures taken by their own screenshot call (`screen_capture.rs`
@@ -330,6 +332,9 @@ expensive on a small Intel chip (#3113). S5 measures it there or says it wasn't.
   and fingerprints of tiles with a random salt per run. Never the text, and
   no fingerprint of the secret itself (a short password could be guessed
   from it).
+- **Raw pictures too.** Buffers that held an uncovered picture are overwritten
+  before they go back to a pool, and dropped when Leak guard turns off
+  (`frame_store.rs` keeps spare buffers).
 - **No logs.** The types that hold read text have no `Debug`, `Display` or
   `Serialize`. Logs, the support bundle and usage numbers get counts and times:
   "3 covered, rule 2". Never the name next to the key, the app or the window.
@@ -382,9 +387,11 @@ One question: **can the built-in readers on a Mac and on Windows read a
 changed screen fast enough, and well enough on random strings?** No app
 change. The two readers run in a small test program over the test screens, on a
 hosted Mac and a hosted Windows machine. It needs the owner's yes first (this
-job was told to start no hosted runs), and hosted machines are slower than a
-real M-series Mac, so a narrow miss on time is repeated on a real one, with the
-owner's go.
+job was told to start no hosted runs), and hosted machines are virtual, shared and slower than a real M-series Mac. So S0
+records the processor time next to the clock time, and every time that is not a
+pass is **unsettled**, not a stop, until it is repeated on a real machine with
+the owner's go. Catch rate and false alarms don't depend on the machine, and stop
+the work wherever they are measured.
 
 |                                                                                                             | Pass                  | Stop             |
 | ----------------------------------------------------------------------------------------------------------- | --------------------- | ---------------- |
@@ -419,12 +426,15 @@ only the changed rows.
   number of screens, never one single percentage.
 - **The judge does not use a reader.** It knows where each secret is drawn, and
   compares the output's pixels there with a picture of the real secret and with
-  the cover. A judge that used OCR would miss what the feature misses.
+  the cover, with a tolerance set on pictures that went through the same video
+  encoder (colour is stored at half size there). A judge that used OCR would miss what the feature misses.
 - **The real-app smoke, `pnpm smoke:leak-guard`:** a fixture window shows
   invented secrets on a content clock (as `smoke:smart-scenes` does): appear at
   once, type, scroll, switch windows, drag, theme switch, a key that flashes for two frames, a password revealed by
   clicking an eye icon with the pointer resting on it, a faint log scrolling fast
-  in a dark terminal, and Leak guard turned on in the middle of a recording. It records, streams to a local FFmpeg sink, streams vertical,
+  in a dark terminal, Leak guard turned on in the middle of a recording with a secret on the next
+  picture, and a secret that appears while the screen is hidden, then Show. A
+  talk show shares a second screen with a secret on it. It records, streams to a local FFmpeg sink, streams vertical,
   saves a Clip and a Screen file, joins the test room as a guest and samples the
   Preview, then the judge checks **every frame** of each.
 - **Control runs, on every smoke run:**
@@ -440,9 +450,9 @@ only the changed rows.
 
 ## Owner decisions
 
-Open. On the page as Q444 and its sub-questions.
+Answered on the page on 2026-12-22, each as recommended. The answers are also the go for S0, and for nothing after it.
 
-| #          | Question         | Recommended                                                 | Why                                                                                             |
+| #          | Question         | Owner's answer                                              | Why                                                                                             |
 | ---------- | ---------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | D1 (Q444)  | What viewers see | **A joke value** (`sk-nice-try`), a plain cover when unsure | It is the idea, and it never passes for a real key                                              |
 | D2 (Q444a) | What waits       | **Only the screen, about a tenth of a second** (B)          | Same promise as half a second for everything, a fifth of the memory, camera and sound untouched |
@@ -489,7 +499,7 @@ text don't compile with `Debug`.
 ### Slice S2: Mac, read first, then show
 
 **Touches:** `preview_screen.rs` (the ScreenCaptureKit callback hands the frame
-to the guard; the guard publishes through the same gate), `leak_guard_stage.rs`
+to the guard; the guard publishes through the same gate, for `RoomScreenCapture` too), `leak_guard_stage.rs`
 (new: one low-priority worker of its own, latest frame wins), the pictures and covers on the **graphics card**: each changed frame is copied
 at once into our own pool of buffers (as `camera_effect_metal.rs` does), and the
 covers are drawn there with Metal, never into ScreenCaptureKit's buffer and never
@@ -581,19 +591,24 @@ Speech. Cleaning files that already exist. The Electron app.
 ## Review changes
 
 Neon (the planner of plan 283) read the plan against `origin/main` `0c94bb2b0`
-on 2026-12-22 and sent seven findings. Each was checked in the code; all seven
-held.
+on 2026-12-22 and sent seven findings, then a full review (NEEDS CHANGES, 12 findings, seven of them the same). Each was checked in the code, and all were folded in.
 
-| Finding                                                                                                 | Change                                                         |
-| ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| macOS frames have no CPU bytes; drawing covers through a new IOSurface is a full CPU round trip a frame | S2 copies and draws with Metal; the GPU row and budget say so  |
-| The capture queue depth is fixed when the stream starts, so turning on mid-recording would starve it    | S2 copies out at once instead of holding capture buffers       |
-| No changed-area hint is read today, and Windows has it only on newer builds                             | Rule 1, S2 and S5 say so; the full compare must fit the budget |
-| Windows: the session's own capture could put a raw frame out at the switch                              | S5 keeps the last picture on air until the first read one      |
-| The pointer rule could hide a password revealed under the pointer                                       | Only while the pointer moves; a smoke case and a bug put back  |
-| The playing-video rule could pass a faint scrolling log                                                 | Never where text or a cover was; in S0, the smoke and the bugs |
-| Apple's accurate level can stall 15 to 30 s at first use                                                | Warmed before it counts as on                                  |
-| Small: the pickers' screenshots need their own check                                                    | In S2 (found here too, before the review came in)              |
+| Finding                                                                                                 | Change                                                                             |
+| ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| macOS frames have no CPU bytes; drawing covers through a new IOSurface is a full CPU round trip a frame | S2 copies and draws with Metal; the GPU row and budget say so                      |
+| The capture queue depth is fixed when the stream starts, so turning on mid-recording would starve it    | S2 copies out at once instead of holding capture buffers                           |
+| No changed-area hint is read today, and Windows has it only on newer builds                             | Rule 1, S2 and S5 say so; the full compare must fit the budget                     |
+| Windows: the session's own capture could put a raw frame out at the switch                              | S5 keeps the last picture on air until the first read one                          |
+| The pointer rule could hide a password revealed under the pointer                                       | Only while the pointer moves; a smoke case and a bug put back                      |
+| The playing-video rule could pass a faint scrolling log                                                 | Never where text or a cover was; in S0, the smoke and the bugs                     |
+| Apple's accurate level can stall 15 to 30 s at first use                                                | Warmed before it counts as on                                                      |
+| Small: the pickers' screenshots need their own check                                                    | In S2 (found here too, before the review came in)                                  |
+| **High: a talk show that shares another screen opens its own capture with its own store**               | The guard sits at every capture's publish point; outputs table, S2 and the smoke   |
+| Hide, a secret appears, Show; turning on with a secret next                                             | Two more smoke cases                                                               |
+| The judge needs a tolerance for encoded colour                                                          | In the tests                                                                       |
+| Raw pictures can stay in spare buffers                                                                  | Overwritten and dropped                                                            |
+| A click can be heard before it is seen in B                                                             | Said next to the table                                                             |
+| Hosted machines are a poor judge of speed                                                               | S0 records processor time too; a time can pass there but never stop the work there |
 
 ## Sources
 
