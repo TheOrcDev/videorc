@@ -196,7 +196,7 @@ everything runs late, or the screen alone waits.
 | Fast scrolling              | Smooth                                                                                  | Fewer pictures a second (one per read) until S6                 | Same as B: an unread picture can't go out here either                     |
 | Extra memory, 1080p         | One frame, 8 MB                                                                         | Three frames, 25 MB                                             | 15 frames at 30 a second, 124 MB; 249 MB at 60; plus camera, 47 to 124 MB |
 | Extra memory, 4K            | 33 MB                                                                                   | 100 MB                                                          | 498 MB at 30 a second, 995 MB at 60; plus camera                          |
-| GPU                         | None                                                                                    | A copy only while something is covered                          | A copy of every frame, held on the graphics card                          |
+| GPU                         | None                                                                                    | One copy of each picture that changed                           | A copy of every frame, held on the graphics card                          |
 | Talk show with guests       | Works                                                                                   | Works                                                           | Doesn't: the host would answer half a second late                         |
 | Start, Stop and Hide screen | Unchanged                                                                               | Unchanged                                                       | Stop must wait for the buffer; sound from while you were muted sits in it |
 
@@ -225,11 +225,17 @@ sound by up to a second, and the camera needs a buffer of its own.
 1. A frame arrives. Compare it with the **last frame that was read**, tile by
    tile (64×16 px), only inside the areas the system says changed
    (ScreenCaptureKit's `dirtyRects`; Desktop Duplication's and, where the
-   property exists, Windows Graphics Capture's dirty regions). When that hint
-   is missing or the size changed, compare everything.
+   property exists, Windows Graphics Capture's dirty regions). When that hint is missing or the size changed, compare everything. None of
+   these hints is read on main today; S2 and S5 add them. Windows Graphics
+   Capture has them only on newer Windows 11 builds, and they can flag the whole
+   screen, so the full compare (about 2 ms a frame at 4K) must fit the budget by
+   itself.
 2. **Nothing changed, or only under the pointer:** publish now with the same
-   covers. "Under the pointer" is one pointer-sized box at the sampled
-   position, and only when the text there was read before.
+   covers. "Under the pointer" is a box no larger than the pointer, only **while the
+   pointer moves**, and only when the text there was read before. A change under
+   a resting pointer is read first: clicking an eye icon can reveal a short
+   password right there. The sampled position can trail the drawn pointer in a
+   fast move; that costs an extra read, never a skipped one.
 3. **Something changed:** read those rows, plus one row above and below. The
    newest waiting frame replaces an older waiting one. When the read ends,
    publish **the frame that was read**, with its covers. So a cover always
@@ -237,8 +243,10 @@ sound by up to a second, and the camera needs a buffer of its own.
    between two reads, because nothing between them is shown.
 4. **Areas that change all the time and hold no text** (a playing video): an
    area with fewer sharp edges than text has, changing on 10 frames in a row,
-   is passed through. It is still read twice a second. This is a hole, listed
-   above, and S0 measures it.
+   is passed through. It is still read twice a second. **Never** for an area where text was read or
+   a cover sat since the window there last changed: a fast, faint log in a dark
+   terminal also changes on every frame and has soft edges. This is a hole,
+   listed above, and S0 measures it with exactly that terminal.
 5. **A read that takes over 400 ms, or fails:** publish with a plain cover over
    every changed area that has not been read. Never raw, and never a picture
    frozen without an end.
@@ -247,8 +255,11 @@ sound by up to a second, and the camera needs a buffer of its own.
    secret there before the cover goes. One bad read never uncovers a key.
 7. **Hide screen wins.** A frame passes Hide screen's gate at its publish, after
    the read, with its own capture time, so a hide during a read holds it.
-8. **Turning on** covers from the next picture on; the first one waits for a
-   full read. **Turning off** is only ever the creator's click.
+8. **Turning on** covers from the next picture on; the first one waits for a full read. The reader is warmed **before** that, at
+   the level S0 picked: Apple's accurate level can take 15 to 30 s the first time
+   (plan 274), and rule 5 would cover the whole screen for that long. Until it is
+   ready the control says "Getting ready…", never "on". **Turning off** is only
+   ever the creator's click.
 
 ### Following a scroll (S6)
 
@@ -350,7 +361,7 @@ off.
 | Reader time, a few changed lines                   | 95 % within 40 ms                                                                                                 |
 | Reader time, a full editor page                    | 95 % within 120 ms at 1080p, 150 ms at 1440p                                                                      |
 | Extra memory                                       | Under 80 MB at 1080p, 150 MB at 4K, readers included. Back within 10 MB after turning it off                      |
-| GPU                                                | Under 0.5 ms a frame at 1080p60, only while something is covered                                                  |
+| GPU                                                | Under 0.5 ms a changed frame at 1080p60, 1.5 ms at 4K60, and nothing for an unchanged screen                      |
 | Recording                                          | No dropped frames, and `smoke:record-latency:gate` unchanged                                                      |
 
 A game or a video full screen is the worst case and gains nothing from this
@@ -411,8 +422,9 @@ only the changed rows.
   the cover. A judge that used OCR would miss what the feature misses.
 - **The real-app smoke, `pnpm smoke:leak-guard`:** a fixture window shows
   invented secrets on a content clock (as `smoke:smart-scenes` does): appear at
-  once, type, scroll, switch windows, drag, theme switch, and a key that flashes
-  for two frames. It records, streams to a local FFmpeg sink, streams vertical,
+  once, type, scroll, switch windows, drag, theme switch, a key that flashes for two frames, a password revealed by
+  clicking an eye icon with the pointer resting on it, a faint log scrolling fast
+  in a dark terminal, and Leak guard turned on in the middle of a recording. It records, streams to a local FFmpeg sink, streams vertical,
   saves a Clip and a Screen file, joins the test room as a guest and samples the
   Preview, then the judge checks **every frame** of each.
 - **Control runs, on every smoke run:**
@@ -421,7 +433,7 @@ only the changed rows.
   2. Leak guard on, but showing before reading (a debug switch): the judge must
      find leaked frames.
 - **Bugs put back, each must turn a test red:** publish an unread frame; drop a
-  cover after one bad read; skip the Windows route; leave the last wrapped line;
+  cover after one bad read; skip the Windows route; leave the last wrapped line; skip a change under a resting pointer; pass a scrolling log through as a video;
   let a late read publish after Hide screen; draw letters from the screen into
   the fake.
 - **The plain-text search** from [The secret stays put](#the-secret-stays-put).
@@ -478,14 +490,20 @@ text don't compile with `Debug`.
 
 **Touches:** `preview_screen.rs` (the ScreenCaptureKit callback hands the frame
 to the guard; the guard publishes through the same gate), `leak_guard_stage.rs`
-(new: one low-priority worker of its own, latest frame wins), the cover drawn on
-a **copy** (never into ScreenCaptureKit's buffer), `recording.rs` (the legacy
+(new: one low-priority worker of its own, latest frame wins), the pictures and covers on the **graphics card**: each changed frame is copied
+at once into our own pool of buffers (as `camera_effect_metal.rs` does), and the
+covers are drawn there with Metal, never into ScreenCaptureKit's buffer and never
+through `create_bgra_iosurface`, which would move 2 GB a second through the CPU at
+4K60; `dirtyRects`, not read today; `scene_pictures` in `screen_capture.rs` and
+its call in `main.rs`, which ask only Hide screen's gate today, `recording.rs` (the legacy
 refusal), the RPCs `leakGuard.set` and `leakGuard.status` (counts only),
 `capture_health.rs` (a held picture is not a freeze).
 **Watch:** the capture queue is 3 buffers deep
-(`PREVIEW_SCREEN_CAPTURE_QUEUE_DEPTH`). The guard keeps up to two more, so the
-depth goes up while it is on, 8 at most. A scene switch waits for one full read;
-D5's 150 ms budget in plan 210 is measured again.
+(`PREVIEW_SCREEN_CAPTURE_QUEUE_DEPTH`) and is set when the stream starts, so a
+switch in the middle of a recording can't rely on a deeper one. Copying out at
+once gives each buffer back before the read. The tile compare locks our copy, not
+the capture's: zero-copy frames have no CPU bytes. A scene switch waits for one
+full read, so plan 210's 150 ms switch budget is measured again.
 **Done when:** `pnpm smoke:leak-guard` passes on macOS with both control runs,
 `smoke:smart-scenes`, `smoke:recording-studio` and `smoke:record-latency:gate`
 pass with it off and on, and the budget table is filled in.
@@ -511,8 +529,12 @@ able to turn it off.
 
 ### Slice S5: Windows
 
-**Touches:** `windows_d3d11_session.rs` (stay on the store's picture while on,
-with no raw frame at either edge), both publish points (texture and CPU store:
+**Touches:** `windows_d3d11_session.rs` (stay on the store's picture while on. The session has its own capture, so
+turning on in the middle of a recording keeps the last picture already on air
+until the store has its first read one, 400 ms at most, then the plain cover;
+turning off goes back the way Show does. `capture_route_bgra` also empties the
+cursor facts in `recording.rs`, so check the pointer is drawn once), the
+changed-area hints, which nothing reads today, both publish points (texture and CPU store:
 one read, both covered), 4K read in halves, the crash dump fix above.
 **Done when:** the smoke passes on a Windows box on both the graphics card and
 the CPU route, and a forced crash dump holds no planted secret.
@@ -558,7 +580,20 @@ Speech. Cleaning files that already exist. The Electron app.
 
 ## Review changes
 
-Waiting for Neon's review.
+Neon (the planner of plan 283) read the plan against `origin/main` `0c94bb2b0`
+on 2026-12-22 and sent seven findings. Each was checked in the code; all seven
+held.
+
+| Finding                                                                                                 | Change                                                         |
+| ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| macOS frames have no CPU bytes; drawing covers through a new IOSurface is a full CPU round trip a frame | S2 copies and draws with Metal; the GPU row and budget say so  |
+| The capture queue depth is fixed when the stream starts, so turning on mid-recording would starve it    | S2 copies out at once instead of holding capture buffers       |
+| No changed-area hint is read today, and Windows has it only on newer builds                             | Rule 1, S2 and S5 say so; the full compare must fit the budget |
+| Windows: the session's own capture could put a raw frame out at the switch                              | S5 keeps the last picture on air until the first read one      |
+| The pointer rule could hide a password revealed under the pointer                                       | Only while the pointer moves; a smoke case and a bug put back  |
+| The playing-video rule could pass a faint scrolling log                                                 | Never where text or a cover was; in S0, the smoke and the bugs |
+| Apple's accurate level can stall 15 to 30 s at first use                                                | Warmed before it counts as on                                  |
+| Small: the pickers' screenshots need their own check                                                    | In S2 (found here too, before the review came in)              |
 
 ## Sources
 
