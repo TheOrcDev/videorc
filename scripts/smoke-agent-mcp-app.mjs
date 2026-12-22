@@ -76,6 +76,7 @@ import {
   resultImage,
   resultText
 } from './lib/agent-mcp-client.mjs'
+import { sceneListFault } from './lib/agent-scene-list.mjs'
 import { siblingFfprobePath } from './lib/ffmpeg-sibling-paths.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { connectRemote, remoteRequest } from './lib/remote-control-client.mjs'
@@ -709,19 +710,14 @@ try {
     fail(`agents.status after a call: ${JSON.stringify(connected)}`)
   const scenes = (await callOk(bridge, 'list_scenes')).structuredContent.scenes
   const active = scenes.find((scene) => scene.onStream)
-  if (
-    !active ||
-    scenes.length < 4 ||
-    scenes.some(
-      (scene, index) =>
-        Object.keys(scene).sort().join(',') !== 'id,key,name,onStream,position,shows' ||
-        scene.position !== index + 1 ||
-        typeof scene.key !== 'string' ||
-        typeof scene.shows !== 'string' ||
-        typeof scene.onStream !== 'boolean'
-    )
-  ) {
-    fail(`list_scenes: ${JSON.stringify(scenes)}`)
+  const sceneFault =
+    scenes.length < 4
+      ? `only ${scenes.length} scenes`
+      : active
+        ? sceneListFault(catalog, scenes, { gpui: gpuiApp })
+        : 'no scene is on stream'
+  if (sceneFault) {
+    fail(`list_scenes: ${sceneFault}: ${JSON.stringify(scenes)}`)
   }
   const sources = (await callOk(bridge, 'list_sources')).structuredContent
   if (!Array.isArray(sources.screens) || typeof sources.systemAudio?.available !== 'boolean') {
