@@ -9067,8 +9067,6 @@ async fn run_synthetic_compositor_loop(
                 let surface_status = match try_update_preview_surface_frames(
                     &state,
                     surface_sequence,
-                    published.held_unchanged,
-                    published.live_source,
                 ) {
                     Ok(Some(status)) => {
                         preview_surface_active = status.transport.is_surface();
@@ -9660,8 +9658,6 @@ struct CompositorPublishResult {
     /// Plan 261 S2: the tick held the last published picture (its inputs
     /// did not change): nothing composed, nothing published.
     held_unchanged: bool,
-    /// The scene draws a live camera, screen or window.
-    live_source: bool,
     fallback_frame_age_ms: u64,
     fingerprint: SourceFrameFingerprint,
     compositor_backend: CompositorBackend,
@@ -13194,7 +13190,6 @@ fn publish_compositor_frame(
         return CompositorPublishResult {
             primary_published: false,
             held_unchanged: true,
-            live_source,
             fallback_frame_age_ms: current_at.elapsed().as_millis() as u64,
             fingerprint,
             compositor_backend: echo.compositor_backend,
@@ -14061,7 +14056,6 @@ fn publish_compositor_frame(
     CompositorPublishResult {
         primary_published,
         held_unchanged: false,
-        live_source,
         fallback_frame_age_ms,
         fingerprint,
         compositor_backend,
@@ -15340,8 +15334,6 @@ fn render_unavailable_source_rect(
 fn try_update_preview_surface_frames(
     state: &AppState,
     frames_rendered: u64,
-    held_unchanged: bool,
-    live_source: bool,
 ) -> Result<Option<PreviewSurfaceStatus>, ()> {
     let Ok(mut surface) = state.preview_surface.try_lock() else {
         return Err(());
@@ -15356,11 +15348,6 @@ fn try_update_preview_surface_frames(
     // `max` is a no-op for them.
     surface.status.frames_rendered = surface.status.frames_rendered.max(frames_rendered);
     surface.status.updated_at = Utc::now().to_rfc3339();
-    // Not with a live source: macOS holds single ticks between its frames, and
-    // its presenter's gaps (a stalled app, a hung source) must reach Health.
-    if held_unchanged && !live_source {
-        surface.unchanged_picture_held_at = Some(Instant::now());
-    }
     Ok(Some(surface.status.clone()))
 }
 
@@ -25536,34 +25523,6 @@ mod tests {
             0,
             "released: metadata frames again"
         );
-    }
-
-    /// Plan 272: only a picture with no live source keeps the presenter's gaps
-    /// out of Health. A held tick beside a live one (macOS) says nothing.
-    #[tokio::test]
-    async fn only_a_held_static_picture_marks_the_surface_held() {
-        let state = test_state();
-        state.preview_surface.lock().await.status.state = PreviewSurfaceState::Live;
-        for (held_unchanged, live_source, marked) in [
-            (false, false, false),
-            (false, true, false),
-            (true, true, false),
-            (true, false, true),
-        ] {
-            state.preview_surface.lock().await.unchanged_picture_held_at = None;
-            let status = try_update_preview_surface_frames(&state, 1, held_unchanged, live_source);
-            assert!(matches!(status, Ok(Some(_))), "the surface is live");
-            assert_eq!(
-                state
-                    .preview_surface
-                    .lock()
-                    .await
-                    .unchanged_picture_held_at
-                    .is_some(),
-                marked,
-                "held {held_unchanged}, live source {live_source}"
-            );
-        }
     }
 
     /// Plan 272: the GPUI Preview's ring reads this run. A static picture is
