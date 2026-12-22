@@ -1065,6 +1065,7 @@ fn main() -> Result<()> {
         let window_opening = std::time::Instant::now();
         // The main window's dialogs, for the menu bar item's refused start.
         let status_item_dialogs = app::status_item::DialogsSlot::default();
+        let status_item_files = library_files.clone();
         let opened = cx.open_window(
             WindowOptions {
                 app_id: Some(APP_ID.into()),
@@ -1366,6 +1367,7 @@ fn main() -> Result<()> {
                 studio: studio.clone(),
                 runtime: core_handle.clone(),
                 dialogs: status_item_dialogs,
+                files: status_item_files,
             },
             cx,
         );

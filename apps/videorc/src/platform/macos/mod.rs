@@ -345,6 +345,19 @@ pub fn show_about_panel() {
     }
 }
 
+/// `platform::unminimized_on_screen`. A window held off screen (never shown
+/// yet) is neither minimized nor visible, and is left alone.
+pub fn unminimized_on_screen(window: &Window) -> bool {
+    let Ok(ns) = ns_window(window) else {
+        return false;
+    };
+    if ns.isMiniaturized() {
+        ns.deminiaturize(None);
+        return true;
+    }
+    ns.isVisible()
+}
+
 /// Takes the window off screen without closing it (`orderOut:`); GPUI's
 /// `activate_window` (`makeKeyAndOrderFront:`) brings it back.
 pub fn hide_window(window: &Window) {

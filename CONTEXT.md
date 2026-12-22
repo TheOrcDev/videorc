@@ -522,8 +522,10 @@ _Avoid_: Do not disturb, DND, focus mode
 Videorc's icon in the macOS menu bar (plan 265). A click opens its menu,
 never a recording: the status bar's words and clock ("Recording 2:05"),
 then "Start recording", or while something runs "Stop recording" or "End
-livestream" (a talk show's livestream ends in the Studio), then "Open
-Videorc" and "Quit Videorc". Its icon turns red
+livestream" (a talk show's livestream ends in the Studio), then the quick
+actions ("Hide screen", "Mute microphone", "Save clip", "Switch scene"), the
+doors ("Open Videorc", "Open Notes", "Open Stream Manager", "Show last
+recording") and "Quit Videorc". Its icon turns red
 only while a recording or a livestream runs. The switch is "Show Videorc in
 the menu bar" in Settings → General. When the ports land, Windows calls the
 same place the notification area and Linux the system tray; copy takes the

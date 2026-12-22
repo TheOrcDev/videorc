@@ -1,5 +1,5 @@
 //! The menu bar item (plan 265): an `NSStatusItem` with Videorc's state as
-//! its picture and a menu to start and stop recording. The model is the
+//! its picture and a menu of quick actions. The model is the
 //! core's (`videorc_app_core::desktop::status_item`); this module only hands
 //! it to AppKit and reads it back for the smokes.
 //!
@@ -8,11 +8,16 @@
 //!   recording entry.
 //! - Every entry that runs something has our own target
 //!   ([`StatusItemTarget`]) and our own selector (`statusItemCommand:`), with
-//!   the command in its `tag`. Never a nil target and never GPUI's
+//!   the command in its `tag` (and a scene's id in its `representedObject`).
+//!   Never a nil target and never GPUI's
 //!   `handleGPUIMenuItem:`: GPUI's delegate routes by tag into its own menu
 //!   actions and would run the wrong one.
 //! - The target only sends the command on a channel (`app::status_item`
 //!   runs it); it never calls back into GPUI.
+//! - While the menu is open its rows keep their places and what they do
+//!   (`StatusItemModel::held_open`), and nothing is rebuilt: a rebuild would
+//!   close the scenes' submenu and move the rows under the pointer. The
+//!   latest model waits for [`settle`].
 //!
 //! Main thread only: the item, its menu and its pictures live in a
 //! thread-local, which also keeps them retained (a released item leaves the
@@ -27,15 +32,15 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSColor, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength,
+    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate,
+    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSArray, NSNumber, NSString, NSUserDefaults};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use videorc_app_core::desktop::status_item::{
-    APP_NAME, OpenedStop, StatusItemClick, StatusItemCommand, StatusItemEntry, StatusItemIcon,
-    StatusItemModel, fallback_title,
+    APP_NAME, OpenedMenu, StatusItemClick, StatusItemCommand, StatusItemEntry, StatusItemEvent,
+    StatusItemIcon, StatusItemModel, StatusItemScene, fallback_title,
 };
 
 use crate::smoke::StatusItemClickPhase;
@@ -55,7 +60,7 @@ fn command_selector() -> Sel {
 }
 
 pub struct TargetIvars {
-    sender: UnboundedSender<StatusItemClick>,
+    sender: UnboundedSender<StatusItemEvent>,
 }
 
 define_class!(
@@ -77,28 +82,49 @@ define_class!(
             // `NSInteger` property.
             let tag: isize = unsafe { msg_send![sender, tag] };
             if let Some(command) = StatusItemCommand::from_tag(tag) {
+                // Only a scene's row carries an object: its id.
+                let scene = (command == StatusItemCommand::SwitchScene)
+                    .then(|| scene_of(sender))
+                    .flatten();
                 // What the menu's Stop was for as it opened: the Stop runs
                 // later, on the GPUI side, and must not reach a newer one.
-                let _ = self.ivars().sender.send(StatusItemClick {
-                    command,
-                    opened: opened_stop(),
-                });
+                let _ = self
+                    .ivars()
+                    .sender
+                    .send(StatusItemEvent::Click(StatusItemClick {
+                        command,
+                        opened: opened_menu(),
+                        scene,
+                    }));
             }
         }
     }
 );
 
 impl StatusItemTarget {
-    fn new(sender: UnboundedSender<StatusItemClick>) -> Retained<Self> {
+    fn new(sender: UnboundedSender<StatusItemEvent>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(TargetIvars { sender });
         // SAFETY: NSObject's designated initializer on a fresh allocation.
         unsafe { msg_send![super(this), init] }
     }
+
+    fn tell(&self, event: StatusItemEvent) {
+        let _ = self.ivars().sender.send(event);
+    }
+}
+
+/// The scene's id a Switch scene row carries (`representedObject`).
+fn scene_of(sender: &AnyObject) -> Option<String> {
+    // SAFETY: `sender` is the `NSMenuItem` that fired; the property is an
+    // object or nil, and only a string is read from it.
+    let object: Option<Retained<AnyObject>> = unsafe { msg_send![sender, representedObject] };
+    let id = object?.downcast::<NSString>().ok()?;
+    Some(id.to_string())
 }
 
 define_class!(
     /// The menu's delegate: AppKit asks it as the menu opens, and the Stop
-    /// entry stays with the session shown then ([`OpenedStop`]). GPUI's main
+    /// entry stays with the session shown then ([`OpenedMenu`]). GPUI's main
     /// queue runs while a menu tracks, so [`update`] can change the rows
     /// under the pointer.
     #[unsafe(super(NSObject))]
@@ -118,8 +144,25 @@ define_class!(
                     installed.opened = installed
                         .model
                         .as_ref()
-                        .map(OpenedStop::on)
+                        .map(OpenedMenu::on)
                         .unwrap_or_default();
+                    installed.open = true;
+                    installed.target.tell(StatusItemEvent::Opened);
+                }
+            });
+        }
+
+        /// AppKit closes the menu before it sends the picked row's action,
+        /// so nothing is rebuilt here: the app calls [`settle`] on a later
+        /// turn of the main queue. `opened` stays for that action.
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            INSTALLED.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && let Some(installed) = slot.as_mut()
+                {
+                    installed.open = false;
+                    installed.target.tell(StatusItemEvent::Closed);
                 }
             });
         }
@@ -142,7 +185,12 @@ struct Installed {
     /// Kept here: the menu holds its delegate weakly.
     _delegate: Retained<StatusItemMenuDelegate>,
     /// What the open menu's Stop is for.
-    opened: OpenedStop,
+    opened: OpenedMenu,
+    /// The menu is open.
+    open: bool,
+    /// The latest model, while the rows of a menu that opened on an earlier
+    /// one stay as they were.
+    waiting: Option<StatusItemModel>,
     /// The model the menu and the button show now.
     model: Option<StatusItemModel>,
     /// The picture's state, and whether an SF Symbol drew it (false: the
@@ -157,7 +205,7 @@ thread_local! {
 /// What the menu's Stop entry was for as it opened. Never panics on a
 /// borrowed slot (a click delivered while the item is being changed reads
 /// nothing, and a Stop then does nothing).
-fn opened_stop() -> OpenedStop {
+fn opened_menu() -> OpenedMenu {
     INSTALLED
         .with(|cell| Some(cell.try_borrow().ok()?.as_ref()?.opened.clone()))
         .unwrap_or_default()
@@ -169,7 +217,7 @@ static TINT_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Puts the item in the menu bar, its commands sent on `sender`. True when
 /// it shows (already showing included); false off the main thread.
-pub fn install(sender: UnboundedSender<StatusItemClick>) -> bool {
+pub fn install(sender: UnboundedSender<StatusItemEvent>) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
@@ -193,7 +241,9 @@ pub fn install(sender: UnboundedSender<StatusItemClick>) -> bool {
             menu,
             target,
             _delegate: delegate,
-            opened: OpenedStop::default(),
+            opened: OpenedMenu::default(),
+            open: false,
+            waiting: None,
             model: None,
             icon: None,
         });
@@ -201,9 +251,24 @@ pub fn install(sender: UnboundedSender<StatusItemClick>) -> bool {
     true
 }
 
+/// The menu closed: shows what changed while it was open.
+pub fn settle() {
+    let waiting = INSTALLED.with_borrow_mut(|slot| {
+        let installed = slot.as_mut()?;
+        // Opened again meanwhile: the next close settles it.
+        (!installed.open)
+            .then(|| installed.waiting.take())
+            .flatten()
+    });
+    if let Some(model) = waiting {
+        update(&model);
+    }
+}
+
 /// Shows `model`: the picture and the accessible name when they changed,
-/// the entries' words and enabled states, and a rebuilt menu only when its
-/// rows changed kind. Does nothing while the item is not installed.
+/// the entries' words, ticks and enabled states, and a rebuilt menu only when
+/// its rows changed kind, which waits while the menu is open. Does nothing
+/// while the item is not installed.
 pub fn update(model: &StatusItemModel) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -212,6 +277,17 @@ pub fn update(model: &StatusItemModel) {
         let Some(installed) = slot else {
             return;
         };
+        let held = match (&installed.model, installed.open) {
+            (Some(shown), true) => {
+                installed.waiting = Some(model.clone());
+                Some(shown.held_open(model))
+            }
+            _ => {
+                installed.waiting = None;
+                None
+            }
+        };
+        let model = held.as_ref().unwrap_or(model);
         if installed.model.as_ref() == Some(model) {
             return;
         }
@@ -251,10 +327,7 @@ pub fn update(model: &StatusItemModel) {
                         continue;
                     }
                     if let Some(item) = installed.menu.itemAtIndex(index as isize) {
-                        if let Some(title) = now.title() {
-                            item.setTitle(&NSString::from_str(title));
-                        }
-                        item.setEnabled(now.enabled());
+                        set_row(&item, now);
                     }
                 }
             }
@@ -317,6 +390,73 @@ pub fn is_installed() -> bool {
     INSTALLED.with_borrow(Option::is_some)
 }
 
+/// Sets a row's words, state, tick and command in place, on an item built
+/// for the same kind of entry.
+fn set_row(item: &NSMenuItem, entry: &StatusItemEntry) {
+    if let Some(title) = entry.title() {
+        item.setTitle(&NSString::from_str(title));
+    }
+    item.setEnabled(entry.enabled());
+    match entry {
+        StatusItemEntry::Action {
+            command, checked, ..
+        } => {
+            item.setTag(command.tag());
+            set_tick(item, *checked);
+        }
+        StatusItemEntry::Scenes { scenes, .. } => {
+            let Some(menu) = item.submenu() else {
+                return;
+            };
+            for (index, scene) in scenes.iter().enumerate() {
+                if let Some(item) = menu.itemAtIndex(index as isize) {
+                    set_scene(&item, scene);
+                }
+            }
+        }
+        StatusItemEntry::Line { .. } | StatusItemEntry::Separator => {}
+    }
+}
+
+fn set_scene(item: &NSMenuItem, scene: &StatusItemScene) {
+    item.setTitle(&NSString::from_str(&scene.name));
+    item.setEnabled(scene.enabled);
+    set_tick(item, scene.current);
+}
+
+/// The system's own tick, which VoiceOver reads too.
+fn set_tick(item: &NSMenuItem, on: bool) {
+    item.setState(if on {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+}
+
+/// A row that runs `command` on our target.
+fn command_item(
+    target: &StatusItemTarget,
+    title: &str,
+    command: StatusItemCommand,
+    mtm: MainThreadMarker,
+) -> Retained<NSMenuItem> {
+    // SAFETY: our selector, sent to our target (set below), which implements
+    // it; main thread.
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str(title),
+            Some(command_selector()),
+            &NSString::from_str(""),
+        )
+    };
+    // SAFETY: the target is retained by `Installed` for as long as the menu,
+    // which holds the item, is.
+    unsafe { item.setTarget(Some(target)) };
+    item.setTag(command.tag());
+    item
+}
+
 /// The menu's rows, built again: one `NSMenuItem` per entry.
 fn rebuild(
     menu: &NSMenu,
@@ -341,29 +481,36 @@ fn rebuild(
                 item.setEnabled(false);
                 item
             }
-            StatusItemEntry::Action {
-                title,
-                command,
-                enabled,
-            } => {
-                // SAFETY: our selector, sent to our target (set below), which
-                // implements it; main thread.
+            StatusItemEntry::Action { title, command, .. } => {
+                command_item(target, title, *command, mtm)
+            }
+            StatusItemEntry::Scenes { title, scenes, .. } => {
+                let submenu = NSMenu::new(mtm);
+                submenu.setAutoenablesItems(false);
+                for scene in scenes {
+                    let item =
+                        command_item(target, &scene.name, StatusItemCommand::SwitchScene, mtm);
+                    let id = NSString::from_str(&scene.id);
+                    // SAFETY: the property takes any object and retains it;
+                    // main thread.
+                    let _: () = unsafe { msg_send![&*item, setRepresentedObject: &*id] };
+                    set_scene(&item, scene);
+                    submenu.addItem(&item);
+                }
+                // SAFETY: a plain item with no action of its own; main thread.
                 let item = unsafe {
                     NSMenuItem::initWithTitle_action_keyEquivalent(
                         mtm.alloc(),
                         &NSString::from_str(title),
-                        Some(command_selector()),
+                        None,
                         &NSString::from_str(""),
                     )
                 };
-                // SAFETY: the target is retained by `Installed` for as long
-                // as the menu, which holds the item, is.
-                unsafe { item.setTarget(Some(target)) };
-                item.setTag(command.tag());
-                item.setEnabled(*enabled);
+                item.setSubmenu(Some(&submenu));
                 item
             }
         };
+        set_row(&item, entry);
         menu.addItem(&item);
     }
 }
@@ -524,7 +671,9 @@ fn read_entries(menu: &NSMenu, target: &StatusItemTarget) -> Value {
             "separator": false,
             "title": item.title().to_string(),
             "enabled": item.isEnabled(),
+            "checked": item.state() == NSControlStateValueOn,
             "command": command.map(StatusItemCommand::as_str),
+            "entries": item.submenu().map(|menu| read_entries(&menu, target)),
         }));
     }
     Value::Array(rows)
@@ -544,13 +693,19 @@ pub fn activate(title: &str, phase: StatusItemClickPhase) -> Result<Value, Strin
     let menu = INSTALLED
         .with_borrow(|slot| slot.as_ref().map(|installed| installed.menu.clone()))
         .ok_or("The menu bar item is not in the menu bar.")?;
-    for index in 0..menu.numberOfItems() {
-        let Some(item) = menu.itemAtIndex(index) else {
-            continue;
-        };
-        if item.isSeparatorItem() || item.title().to_string() != title {
-            continue;
-        }
+    // A scene is picked in its submenu, by its name.
+    let named = |menu: &NSMenu| {
+        (0..menu.numberOfItems()).find(|index| {
+            menu.itemAtIndex(*index)
+                .is_some_and(|item| !item.isSeparatorItem() && item.title().to_string() == title)
+        })
+    };
+    let holder = std::iter::once(menu.clone())
+        .chain((0..menu.numberOfItems()).filter_map(|index| menu.itemAtIndex(index)?.submenu()))
+        .find_map(|menu| named(&menu).map(|index| (menu, index)));
+    if let Some((holder, index)) = holder
+        && let Some(item) = holder.itemAtIndex(index)
+    {
         if !item.isEnabled() {
             return Err(format!(
                 "The menu bar item's \"{title}\" entry is disabled."
@@ -574,7 +729,12 @@ pub fn activate(title: &str, phase: StatusItemClickPhase) -> Result<Value, Strin
         if phase == StatusItemClickPhase::Open {
             return Ok(json!({ "opened": title, "command": command.as_str() }));
         }
-        menu.performActionForItemAtIndex(index);
+        holder.performActionForItemAtIndex(index);
+        // AppKit closes the menu around a pick; here nothing did.
+        if let Some(delegate) = menu.delegate() {
+            // SAFETY: our delegate implements it; main thread.
+            let _: () = unsafe { msg_send![&*delegate, menuDidClose: &*menu] };
+        }
         return Ok(json!({ "activated": title, "command": command.as_str() }));
     }
     Err(format!("The menu bar item has no \"{title}\" entry."))
@@ -589,6 +749,7 @@ mod tests {
 
     pub struct FakeItemIvars {
         tag: isize,
+        scene: Option<Retained<NSString>>,
     }
 
     define_class!(
@@ -604,11 +765,18 @@ mod tests {
             fn tag(&self) -> isize {
                 self.ivars().tag
             }
+
+            #[unsafe(method_id(representedObject))]
+            fn represented_object(&self) -> Option<Retained<NSString>> {
+                self.ivars().scene.clone()
+            }
         }
     );
 
     fn fake_item(tag: isize) -> Retained<FakeItem> {
-        let this = FakeItem::alloc().set_ivars(FakeItemIvars { tag });
+        // A scene's id on every item: only Switch scene may read it.
+        let scene = Some(NSString::from_str("scene-b"));
+        let this = FakeItem::alloc().set_ivars(FakeItemIvars { tag, scene });
         unsafe { msg_send![super(this), init] }
     }
 
@@ -623,11 +791,13 @@ mod tests {
             }
             assert_eq!(
                 commands.try_recv(),
-                Ok(StatusItemClick {
+                Ok(StatusItemEvent::Click(StatusItemClick {
                     command,
                     // No item in this thread: no session known.
-                    opened: OpenedStop::default(),
-                })
+                    opened: OpenedMenu::default(),
+                    scene: (command == StatusItemCommand::SwitchScene)
+                        .then(|| "scene-b".to_string()),
+                }))
             );
         }
     }
@@ -671,7 +841,9 @@ mod tests {
             stop_target: None,
             recording_run: None,
             offers_stop: false,
+            hidden_since: None,
         });
+        settle();
         remove();
         assert_eq!(
             state_json().unwrap_err(),

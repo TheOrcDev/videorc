@@ -120,8 +120,7 @@ pub mod copy {
     pub const ANIMATE_SCENE_CHANGES: &str = "Animate scene changes";
     /// The menu bar item's switch (macOS only).
     pub const MENU_BAR_ITEM: &str = "Show Videorc in the menu bar";
-    pub const MENU_BAR_ITEM_DESCRIPTION: &str =
-        "Start and stop recording from the menu bar, even when Videorc's window is closed.";
+    pub const MENU_BAR_ITEM_DESCRIPTION: &str = "Record, hide your screen, mute your microphone and more from the menu bar, even when Videorc's window is closed.";
 
     pub const CHAT: &str = "Chat";
     pub const CHAT_DESCRIPTION: &str =
@@ -632,7 +631,7 @@ mod tests {
         assert_eq!(copy::MENU_BAR_ITEM, "Show Videorc in the menu bar");
         assert_eq!(
             copy::MENU_BAR_ITEM_DESCRIPTION,
-            "Start and stop recording from the menu bar, even when Videorc's window is closed."
+            "Record, hide your screen, mute your microphone and more from the menu bar, even when Videorc's window is closed."
         );
         for words in [copy::MENU_BAR_ITEM, copy::MENU_BAR_ITEM_DESCRIPTION] {
             assert!(!words.contains('\u{2014}'), "no em dash: {words}");

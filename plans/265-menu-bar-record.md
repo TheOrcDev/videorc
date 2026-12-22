@@ -11,7 +11,8 @@
   Settings → General switch, two debug-only smoke commands and
   `pnpm smoke:status-item`.
 - **Out of scope here:** the Windows and Linux items (D6), Go Live from the
-  menu (it needs the Go Live dialog), Hide screen and Clips in the menu.
+  menu (it needs the Go Live dialog). Hide screen and Clips joined the menu
+  later (D10).
 - **Words:** the glossary entry "Menu bar item" in [`CONTEXT.md`](../CONTEXT.md)
   and "The menu bar item" in [`docs/ui-copy.md`](../docs/ui-copy.md).
 - **Amends:** plan 260 said a tray was "None needed"
@@ -143,8 +144,9 @@
     those ports.
 - **D7. The setting defaults on.** `showMenuBarItem` in the `videorc.settings`
   doc; missing or anything but `false` reads as on. Settings → General shows
-  "Show Videorc in the menu bar" · "Start and stop recording from the menu
-  bar, even when Videorc's window is closed." on macOS only (`None`
+  "Show Videorc in the menu bar" · "Record, hide your screen, mute your
+  microphone and more from the menu bar, even when Videorc's window is
+  closed." (D10's words) on macOS only (`None`
   elsewhere, as the SRT switch does). Turning it off removes the item at
   once; on adds it back. The ⌘-drag position is remembered
   (`setAutosaveName`). AppKit deletes that position
@@ -163,7 +165,55 @@
 - **D9. Push only what changed.** The status line's clock ticks once a second
   only while the state pulses; the model is rebuilt from `studio.watch()`,
   the room and Go Live's pending state, and AppKit is touched only when the
-  model differs. The menu's items are rebuilt only when their shape changes.
+  model differs. The menu's items are rebuilt only when their shape changes,
+  and never while the menu is open (D11).
+- **D10. The owner's seven quick actions (W62, 2026-12-22).** Open Notes,
+  Open Comments, Hide screen, Mute microphone, Save clip, Switch scene and
+  Show last recording. Not picked: a sound warning, viewer and comment
+  counts, the teleprompter.
+  - **One order in every state:** the status and the first action; Hide
+    screen, Mute microphone, Save clip, Switch scene; Open Videorc, Open
+    Notes, Open Stream Manager, Show last recording; Quit. Stopping, hiding
+    and muting come first because they are the urgent ones while live, and
+    an order that never changes is learned by hand.
+  - **Left out or dimmed, one rule:** nothing it could be about (no
+    microphone chosen, Clips off, fewer than two scenes, no recording yet)
+    leaves the entry out. Something there that can't run now dims it, with
+    the reason on the line under it. Reconnecting is said once, by the status
+    line.
+  - **Words are the app's:** "Open Comments" is "Open Stream Manager", the
+    window's one name; "Switch scene" is the watchdog's fix; the reasons are
+    Hide screen's refusal and the Library's "Saving MP4…" and "The local
+    recording file is missing."
+  - **Every action names what it does, never a toggle:** Hide and Show, Mute
+    and Unmute are separate commands, so a click never does the opposite of
+    what was read. Hide screen goes through `press_screen_privacy` and never
+    asks. Show screen is one deliberate click, as the Studio's button is, and
+    only ends the hide its menu opened on (`OpenedMenu::hidden_since`, the
+    backend's generation): a hide made since, by a password manager for one,
+    stays.
+  - **Save clip** is `mark_clip` with the shortcut's 30 seconds and the
+    shortcut's notices. It needs the ring on (or an open room, whose clips
+    are the cloud's): while recording with Clips off the shortcut only marks
+    the recording, so the menu offers nothing.
+  - **Switch scene** lists every scene; a long list scrolls, as any menu
+    does. A click on the ticked one does nothing, so unsaved changes stay.
+  - **Open Notes and Open Stream Manager** use each window's own `show`, so
+    whatever keeps Notes out of a capture while it opens applies here too.
+    AppKit raises the key window with the app, so the app comes forward only
+    once that window is on screen, and the main window stays where it is.
+  - **Show last recording** takes the newest finished recording made here
+    (not an import, a copy, a clean cut, or a Screen or Camera file beside a
+    Combined one) as the click lands. It is read when the connection comes
+    up, a session ends, an MP4 starts or finishes saving, and as the menu
+    opens. No timer.
+- **D11. An open menu holds still.** `StatusItemModel::held_open`: while the
+  menu is open its rows keep their places and what they do. A row that can't
+  run any more goes dim, a new one waits for the close, a line whose reason
+  is gone goes blank. The status line and the first action still follow the
+  Studio in place, under D4's rules. AppKit sends `menuDidClose:` before the
+  picked row's action, so the waiting model is applied on a later turn of the
+  main queue (`settle`).
 
 ## Slices
 

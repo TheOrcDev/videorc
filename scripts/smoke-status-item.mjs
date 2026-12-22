@@ -561,6 +561,117 @@ try {
     `recording -> idle; "${statusLine(item).title}"; a menu left open never stopped the next recording; start and stop with the main window closed left it closed`
   )
 
+  // ── S9: the quick actions and the doors (W62), the main window still
+  // closed. Fixture sources only: the synthetic microphone's id, the test
+  // pattern and copies of the profile's own scene. "Show last recording" is
+  // read, never clicked: it would open Finder. ──
+  const row = (title) => (i) => entry(i, title)
+  const activate = (title, phase) =>
+    smokeCommand('status-item-activate', { title, ...(phase ? { phase } : {}) })
+  await smokeCommand('studio-capture-configure', {
+    config: { sources: { microphoneId: 'microphone:coreaudio:4294967295' } }
+  })
+  const seeded = (await smokeCommand('studio-scenes-state')).library?.[0]
+  assert.ok(seeded, 'the fresh profile must hold a scene to copy')
+  await smokeCommand('studio-scene-insert', {
+    scenes: ['Menu one', 'Menu two'].map((name, index) => ({
+      ...seeded,
+      id: `menu-scene-${index}`,
+      name
+    }))
+  })
+  item = await waitItem(
+    (i) =>
+      row('Mute microphone')(i) &&
+      row('Switch scene')(i) &&
+      row('Show last recording')(i)?.enabled === true,
+    'the quick actions, and the finished recording'
+  )
+  const order = entries(item).map((e) => e.title)
+  assert.deepEqual(
+    order.slice(1),
+    [
+      'Start recording',
+      'Hide screen',
+      'Mute microphone',
+      'Switch scene',
+      'Open Videorc',
+      'Open Notes',
+      'Open Stream Manager',
+      'Show last recording',
+      'Quit Videorc'
+    ],
+    'the menu, with Clips off (no "Save clip")'
+  )
+
+  // Mute, then unmute: the tick follows, from the menu and from elsewhere.
+  assert.equal((await activate('Mute microphone')).command, 'muteMicrophone')
+  await waitItem((i) => row('Mute microphone')(i)?.checked === true, 'the tick while muted')
+  assert.equal((await studioState()).microphoneMuted, true, 'the Studio must be muted')
+  await smokeCommand('studio-capture-configure', { config: { audio: { microphoneMuted: false } } })
+  await waitItem((i) => row('Mute microphone')(i)?.checked === false, 'the tick gone from outside')
+
+  // Hide, then a menu left open over a hide made since: Show ends only the
+  // hide it opened on.
+  assert.equal((await activate('Hide screen')).command, 'hideScreen')
+  await waitItem((i) => row('Show screen')(i), '"Show screen" once hidden')
+  await activate('Show screen', 'open')
+  await smokeCommand('studio-screen-privacy', { hidden: false })
+  const again = await smokeCommand('studio-screen-privacy', { hidden: true })
+  assert.equal(again?.hidden, true, 'hidden again under the open menu')
+  await activate('Show screen', 'pick')
+  await sleep(700)
+  assert.ok(row('Show screen')(await itemState()), 'a later hide must survive an older menu')
+  await activate('Show screen')
+  await waitItem((i) => row('Hide screen')(i), '"Hide screen" once shown')
+  // Opened on Hide screen, hidden elsewhere meanwhile: the row holds still.
+  await activate('Hide screen', 'open')
+  await smokeCommand('studio-screen-privacy', { hidden: true })
+  await sleep(500)
+  assert.ok(row('Hide screen')(await itemState()), 'an open menu keeps "Hide screen"')
+  await activate('Hide screen', 'pick')
+  await waitItem((i) => row('Show screen')(i), 'the closed menu to say "Show screen"')
+  await activate('Show screen')
+  await waitItem((i) => row('Hide screen')(i), '"Hide screen" at the end')
+
+  // The scenes, and the tick.
+  const scenes = (i) => row('Switch scene')(i)?.entries ?? []
+  const stored = (await smokeCommand('studio-scenes-state')).scenes.map((scene) => scene.name)
+  assert.deepEqual(
+    scenes(await itemState()).map((scene) => scene.title),
+    stored,
+    "the scenes, in the Studio's order"
+  )
+  assert.equal((await activate('Menu two')).command, 'switchScene')
+  await waitItem(
+    (i) => scenes(i).find((scene) => scene.title === 'Menu two')?.checked === true,
+    'the tick on the scene the menu chose'
+  )
+  const onStream = (await smokeCommand('studio-scenes-state')).onStreamId
+  assert.equal(onStream, 'menu-scene-1', 'the Studio must be on the scene the menu chose')
+  await mainHidden('the quick actions')
+
+  // Both windows open without the main one.
+  for (const [title, name] of [
+    ['Open Notes', 'notes'],
+    ['Open Stream Manager', 'streamManager']
+  ]) {
+    await activate(title)
+    await until(
+      () => smokeCommand('os-integration-2-parity-seed'),
+      (s) => s?.windowProtection?.[name]?.open === true,
+      `"${title}" to open its window`
+    )
+    await sleep(500)
+    await mainHidden(`"${title}"`)
+  }
+  await smokeCommand('notes-window-close')
+  pass(
+    'S9',
+    'Quick actions and doors',
+    `${order.slice(1).join(' · ')}; tick, hide and show, scenes and both windows, with the main window closed throughout`
+  )
+
   // ── S6: on air, "End livestream" asks and never ends it silently ──
   // P1528's seed: a local session reading live, with no RTMP and no destination.
   await smokeCommand('os-integration-parity-seed', { liveSessionStopTest: true })
