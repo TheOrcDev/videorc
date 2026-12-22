@@ -300,6 +300,12 @@ One picture is changed, before anything reads it. Checked in the code:
 | **Windows recording and streaming on the graphics card**                         | **Its own capture, past the store** (`windows_d3d11_session.rs`) | Only by moving to the store's picture while on, as Hide screen does. S5            |
 | **The legacy recording path**                                                    | FFmpeg reads the display itself                                  | Refused, like Hide screen: "Leak guard can't run with this recording setting."     |
 
+**Not an output, but raw:** on macOS the scene and source pickers show small
+pictures taken by their own screenshot call (`screen_capture.rs`
+`scene_pictures`), past the store. Only the creator sees them, but Videorc's own
+window can be on the shared screen. While Leak guard is on they are refused, by
+the same check that refuses them while the screen is hidden. S2.
+
 The Windows move costs a copy per frame down and up, which was measured as
 expensive on a small Intel chip (#3113). S5 measures it there or says it wasn't.
 
@@ -424,12 +430,12 @@ only the changed rows.
 
 Open. On the page as Q444 and its sub-questions.
 
-| #           | Question         | Recommended                                                 | Why                                                                                             |
-| ----------- | ---------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| D1 (Q444)   | What viewers see | **A joke value** (`sk-nice-try`), a plain cover when unsure | It is the idea, and it never passes for a real key                                              |
-| D2 (Q444.2) | What waits       | **Only the screen, about a tenth of a second** (B)          | Same promise as half a second for everything, a fifth of the memory, camera and sound untouched |
-| D3 (Q444.3) | Free or Premium  | **Free**                                                    | It runs on the creator's computer and costs us nothing to serve; Hide screen is free too        |
-| D4 (Q444.4) | Where first      | **Mac first, Windows next**                                 | One route to prove, then the harder one. Linux waits for a faster reader                        |
+| #          | Question         | Recommended                                                 | Why                                                                                             |
+| ---------- | ---------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| D1 (Q444)  | What viewers see | **A joke value** (`sk-nice-try`), a plain cover when unsure | It is the idea, and it never passes for a real key                                              |
+| D2 (Q444a) | What waits       | **Only the screen, about a tenth of a second** (B)          | Same promise as half a second for everything, a fifth of the memory, camera and sound untouched |
+| D3 (Q444b) | Free or Premium  | **Free**                                                    | It runs on the creator's computer and costs us nothing to serve; Hide screen is free too        |
+| D4 (Q444c) | Where first      | **Mac first, Windows next**                                 | One route to prove, then the harder one. Linux waits for a faster reader                        |
 
 Settled here, not asked: off by default; the Screen file is covered too; no
 picture or text leaves the computer; "helps", never "protects".
