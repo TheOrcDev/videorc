@@ -175,7 +175,7 @@ supports it.
 - **Result on macOS** (measured, one launch each, before the review notes):
   46 s after leaving Avatar, 506 to **269 MB**. On the page itself 607 to
   495 MB. A minute after a fast tour of every page, 528 to 450 MB.
-- **State**: draft PR #3302, reviewed by Neon.
+- **State**: PR #3302, approved by Neon at `32a346468`.
 - **Follow-ups**:
   - macOS keeps some freed decode memory in its own cache, a different amount
     each run (25 to 165 MB seen). None of it is ours any more: `vmmap` shows it
@@ -252,13 +252,13 @@ installed. No Electron files and no fonts are left in the packages.
 
 | Slice | What                                                                                                                                   | Download saved, Mac / Win / Linux (estimated) | Risk     | State                                                                                                             |
 | ----- | -------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------: | -------- | ----------------------------------------------------------------------------------------------------------------- |
-| B1    | Better package compression: macOS ULMO, Windows with a 32 MiB dictionary                                                               |                      30 to 35 / 3 to 5 / 0 MB | Very low | #3296, for 0.39.11                                                                                                |
+| B1    | Better package compression: macOS ULMO, Windows with a 32 MiB dictionary                                                               |                   Measured: 33.5 / 4.3 / 0 MB | Very low | #3296, for 0.39.11. Mac 123.36 to 89.88 MB with its own script, Windows 140.37 to 136.05 MB                       |
 | B1b   | Linux AppImage on zstd                                                                                                                 |                           0 / 0 / 16 to 21 MB | Medium   | Later: see below                                                                                                  |
 | B2    | A size budget in CI                                                                                                                    |                                             0 | Very low | #3297, for 0.39.11, merges last                                                                                   |
-| B3    | A release profile: symbols split out, kept privately and checked before publishing, and `opt-level = "s"` for the app's interface code | Linux 15 to 16 MB; Mac and Windows 5 to 16 MB | Low      | #3300, for the release after 0.39.11. Opus measures frame times first                                             |
+| B3    | A release profile: symbols split out, kept privately and checked before publishing, and `opt-level = "s"` for the app's interface code | Linux 15 to 16 MB; Mac and Windows 5 to 16 MB | Low      | #3300, for the release after 0.39.11. No slowdown worth acting on, see below                                      |
 | B4    | A `videorc-mcp` without TLS (5.99 to 1.90 MB on Linux), icons recompressed without loss                                                |                                1 to 2 MB each | Low      | #3301, for 0.39.11. The backgrounds stay as they are                                                              |
 | B5    | A trimmed FFmpeg shared by `ffmpeg` and `ffprobe`                                                                                      |                         16 to 20 / 65 / 85 MB | Medium   | Next size slice after 0.39.11. Needs the full recording, streaming, import and repair smokes on all three systems |
-| B6    | LTO and one codegen unit for the backend                                                                                               |                                3 / 4 / 2.4 MB | Medium   | Deferred: release builds take 4.5 times longer                                                                    |
+| B6    | Thin LTO and one codegen unit                                                                                                          |                      Estimated 3 / 4 / 2.4 MB | Medium   | Worth another look, see below. Not for 0.39.11                                                                    |
 
 - **Linux stays on gzip for 0.39.11** (B1b). A zstd AppImage doesn't start
   under AppImageLauncher 2.x ("this version supports only xz, zlib"), and the
@@ -268,6 +268,22 @@ installed. No Electron files and no fonts are left in the packages.
   - 256 KiB blocks: 20.6 MB less to download, about 5 MB more memory, and
     faster reads than gzip.
   - 128 KiB blocks: 15.9 MB less to download, no extra memory.
+- **B3 and speed** (measured): on the Mac, one run of #3300 is inside the spread
+  of plain 0.39.10. On Linux, three alternating pairs with only the profile
+  changed: frame build 1.78 to 1.83 ms, page switch 10.6 to 11.0 ms, app CPU
+  while recording 1.70 to 1.77 %, and over ten pairs the first Preview frame 962
+  to 951 ms. Destinations, the slowest page, builds a frame about 3 % slower.
+  Windows wasn't measured.
+- **B6 on the Mac** (measured by G9p61 on 0.39.10, stripped, still at
+  `opt-level = 3`): app and backend together are 130.6 MB, against 202.6 MB as
+  shipped and 154.2 MB with B3. One full bench run is not slower, and several
+  values are a few percent better than every plain run (frame build 2.03 against
+  2.28 ms, first Preview frame 979 against 1,082 ms). One run can't tell that
+  from luck. The cost is the build: 1,342 s against 801 s for B3, and 7.5 GB of
+  compiler memory at its peak, which the hosted runners have to manage. Not
+  tried: together with B3's `opt-level = "s"`, on Windows, and reading a crash
+  report from such a build. Neon has it
+  ready as a branch on top of #3300 and builds it once 0.39.11 is out.
 - **Limits**: `panic = "unwind"` stays (the app survives a worker's panic), and
   the hot crates stay at `opt-level = 3`. Symbols are kept beside the release so
   crash reports can still be read.
@@ -278,8 +294,8 @@ installed. No Electron files and no fonts are left in the packages.
 
 | Package           | 0.39.10 | After 0.39.11 |    With B3 |                         With B5 |
 | ----------------- | ------: | ------------: | ---------: | ------------------------------: |
-| macOS DMG         |  123 MB |   88 to 93 MB |   72 to 78 |                        55 to 62 |
-| Windows installer |  140 MB | 134 to 137 MB | 125 to 130 |                        65 to 72 |
+| macOS DMG         |  123 MB |   about 90 MB |   72 to 78 |                        55 to 62 |
+| Windows installer |  140 MB |  about 136 MB | 125 to 130 |                        65 to 72 |
 | Linux AppImage    |  201 MB |  about 211 MB |  about 195 | about 110, or about 90 with B1b |
 
 Linux grows in 0.39.11 because ONNX Runtime comes with it.
