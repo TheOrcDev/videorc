@@ -1,40 +1,40 @@
 {
   "schemaVersion": 1,
-  "calibrationNote": "Plan 280 ceilings calibrated for post-#3296 (macOS ULMO, Windows 32 MiB NSIS, Linux gzip kept) and post-#3301 (loopback videorc-mcp + lossless icon). Tighten again when #3300 (stripped binaries) and FFmpeg trim land.",
+  "calibrationNote": "Plan 280 ceilings calibrated ~5% above real measured post-#3296/#3301 builds (macOS ULMO DMG 91.03 MB on Mac, Windows 32 MiB NSIS 136.05 MB in run 50930711670, Linux gzip+ONNX 212.90 MB) to leave room for 0.39.11 features (#3288/#3289/#3291/#3293) and signing. Tighten again when #3300 (stripped binaries) and FFmpeg trim land.",
   "platforms": {
     "linux": {
-      "packageBytes": 218000000,
-      "rawTotalBytes": 556000000,
+      "packageBytes": 224000000,
+      "rawTotalBytes": 574000000,
       "files": {
-        "Videorc": 142000000,
-        "videorc-backend": 144000000,
-        "videorc-mcp": 2200000,
+        "Videorc": 144000000,
+        "videorc-backend": 145000000,
+        "videorc-mcp": 2400000,
         "resources/ffmpeg/bin/ffmpeg": 120000000,
         "resources/ffmpeg/bin/ffprobe": 120000000,
         "resources/onnxruntime/libonnxruntime.so.1.31.1": 31000000
       }
     },
     "macos": {
-      "packageBytes": 105000000,
-      "rawTotalBytes": 280000000,
+      "packageBytes": 96000000,
+      "rawTotalBytes": 288000000,
       "files": {
-        "Contents/MacOS/Videorc": 94000000,
-        "Contents/MacOS/videorc-backend": 118000000,
-        "Contents/MacOS/videorc-mcp": 2200000,
+        "Contents/MacOS/Videorc": 95000000,
+        "Contents/MacOS/videorc-backend": 119000000,
+        "Contents/MacOS/videorc-mcp": 2400000,
         "Contents/Resources/ffmpeg/bin/ffmpeg": 28500000,
         "Contents/Resources/ffmpeg/bin/ffprobe": 28500000,
-        "Contents/Resources/libsrt/lib/libsrt.dylib": 5600000
+        "Contents/Resources/libsrt/lib/libsrt.dylib": 5800000
       }
     },
     "windows": {
-      "packageBytes": 142000000,
-      "rawTotalBytes": 470000000,
+      "packageBytes": 143000000,
+      "rawTotalBytes": 482000000,
       "files": {
-        "Videorc.exe": 100000000,
-        "videorc-backend.exe": 128000000,
-        "videorc-mcp.exe": 2200000,
-        "resources/ffmpeg/bin/ffmpeg.exe": 118000000,
-        "resources/ffmpeg/bin/ffprobe.exe": 118000000,
+        "Videorc.exe": 101000000,
+        "videorc-backend.exe": 130000000,
+        "videorc-mcp.exe": 2400000,
+        "resources/ffmpeg/bin/ffmpeg.exe": 119000000,
+        "resources/ffmpeg/bin/ffprobe.exe": 119000000,
         "resources/ffmpeg/bin/ffmpeg-capture.exe": 2500000
       }
     }
