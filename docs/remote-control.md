@@ -337,8 +337,11 @@ trade OBS WebSocket makes) and the security is in the application layer:
   Both sides _derive_ the long-lived device key from it.
 - **Mutual challenge-response** on every connection.
 - **Every client frame is MAC'd** with a strictly increasing sequence number:
-  a passive sniffer learns nothing reusable; an on-path attacker cannot inject
-  or replay an intent. Any frame that fails verification closes the socket.
+  a passive sniffer learns nothing reusable to forge or replay commands; an
+  on-path attacker cannot inject or replay an intent. Any frame that fails
+  verification closes the socket. Server-to-client content (chat and, when
+  enabled, Notes) crosses Wi-Fi in plain text, so Notes is off by default with
+  a trusted-Wi-Fi warning right at the switch.
 
 **Residual risk (accepted for the web page only):** an _active_ attacker on the
 user's own LAN could tamper with the page's JavaScript while it is being
@@ -670,11 +673,21 @@ their existing authenticated WebSocket:
   a `Full` phone gets read-only Notes unless hidden for that phone; a
   `Producer` phone (or unknown role) is denied by default and receives Notes
   only if the host explicitly allows that phone (`remote.lan.devices.notes`).
-  Demoting a phone to Producer clears any prior override.
+  Demoting a phone to Producer clears any prior `Some(true)` grant while
+  preserving an explicit `Some(false)` ("Hide notes").
+- **Transport confidentiality (plain HTTP/WS):** Because the phone remote runs
+  over plain HTTP and WebSocket on the local LAN (see **Why not TLS** above),
+  Notes text travels over your Wi-Fi without encryption. A passive listener on
+  the same Wi-Fi could read Notes while sharing is on, and an active on-path
+  attacker could tamper with the served web page. Notes is therefore off by
+  default and carries a plain trusted-Wi-Fi warning right at the switch in
+  Settings → Remote → Phone remote.
 - **Strictly read-only and immediate clear:** The phone has no RPC or intent
   that edits Notes (`remote_allowed_method` is unchanged). Turning Notes off,
   disabling Phone remote, hiding Notes on a phone, demoting a phone to
-  Producer, or revoking a phone immediately pushes
-  `{ allowed: false, cleared: true }` before closing/updating, and the phone
-  wipes its DOM and in-memory state immediately (never storing note text in
-  `localStorage`). Note text is rendered strictly via `textContent`, never HTML.
+  Producer, or revoking a phone immediately wipes/notifies phones before
+  persisting, flushes `{ allowed: false, cleared: true }` before closing the
+  socket, and on reconnect `ready.notesAllowed: false` clears any phone that
+  was offline when Notes went off. The phone wipes its DOM and in-memory state
+  immediately (never storing note text in `localStorage`) and renders text
+  strictly via `textContent`, never HTML.

@@ -90,7 +90,11 @@ test('fragments parse strictly', () => {
 })
 
 /** Minimal protocol-2 desktop, written against the docs with node:crypto. */
-async function fakeDesktop({ corruptReady = false, refuseWith = null } = {}) {
+async function fakeDesktop({
+  corruptReady = false,
+  refuseWith = null,
+  notesAllowed = false
+} = {}) {
   const server = new WebSocketServer({ port: 0, host: '127.0.0.1' })
   await new Promise((resolve) => server.once('listening', resolve))
   const desktop = {
@@ -100,6 +104,7 @@ async function fakeDesktop({ corruptReady = false, refuseWith = null } = {}) {
     sockets: [],
     commands: [],
     rejectedFrames: 0,
+    notesAllowed,
     close: () =>
       new Promise((resolve) => {
         for (const socket of server.clients) socket.terminate()
@@ -148,6 +153,7 @@ async function fakeDesktop({ corruptReady = false, refuseWith = null } = {}) {
             protocol: 2,
             deviceId,
             deviceName: 'Test',
+            notesAllowed: desktop.notesAllowed,
             mac: b64(readyMac)
           })
         )
@@ -359,5 +365,40 @@ test('forwards remote.notes updates and clears notes on fatal revoke', async () 
     assert.deepEqual(notes, [{ allowed: false, cleared: true }])
   } finally {
     await revokedDesktop.close()
+  }
+})
+
+test('forwards ready.notesAllowed on reconnect so an offline phone drops stale notes', async () => {
+  const desktop = await fakeDesktop({ notesAllowed: true })
+  let client = null
+  try {
+    client = new RemoteClient({
+      url: desktop.url,
+      credentials: parseFragment(`#p=${desktop.pairing.id}.${b64(desktop.pairing.secret)}`)
+    })
+    const connectedDetails = []
+    client.on('status', ({ status, detail }) => {
+      if (status === 'connected') connectedDetails.push(detail)
+    })
+    await client.connect()
+    assert.equal(connectedDetails.at(-1)?.notesAllowed, true)
+
+    // Phone drops offline while the desktop turns Notes off (no remote.notes
+    // frame will be sent on reconnect when notesAllowed is false).
+    desktop.notesAllowed = false
+    const reconnected = new Promise((resolve) => {
+      const off = client.on('status', ({ status, detail }) => {
+        if (status === 'connected') {
+          off()
+          resolve(detail)
+        }
+      })
+    })
+    desktop.sockets[0].terminate()
+    const detail = await reconnected
+    assert.equal(detail?.notesAllowed, false)
+  } finally {
+    client?.close()
+    await desktop.close()
   }
 })

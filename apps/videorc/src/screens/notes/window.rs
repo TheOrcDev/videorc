@@ -603,8 +603,13 @@ impl Notes {
     }
 
     /// The window is about to close: nothing typed is lost, nor the place.
-    fn closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_playing = self.play.is_some();
         self.flush_save(cx);
+        if was_playing && !self.load_failed {
+            let value = notes::clamp_text(&self.text.read(cx).value());
+            super::phone::publish_editor_now(&value, self.scale, cx);
+        }
         let place = self
             .played_place(window, cx)
             .unwrap_or_else(|| self.text.read(cx).cursor());

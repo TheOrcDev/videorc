@@ -129,7 +129,6 @@ function snack(message) {
 
 function showGate(title, text, { actions = false } = {}) {
   cancelHolds()
-  releaseWakeLock()
   $('gate-title').textContent = title
   $('gate-text').textContent = text
   $('gate-actions').hidden = !actions
@@ -154,12 +153,7 @@ function showView(view) {
     tab.setAttribute('aria-pressed', String(tab.dataset.view === view))
   }
   if (view === 'comments') scrollToBottom()
-  if (view === 'notes') {
-    void acquireWakeLock()
-    syncNotesPrompterScroll({ instant: true })
-  } else {
-    releaseWakeLock()
-  }
+  if (view === 'notes') syncNotesPrompterScroll({ instant: true })
 }
 
 const STATUS_TEXT = {
@@ -788,7 +782,6 @@ let notesFollowing = true
 let notesProgrammaticScrollUntil = 0
 let notesUserSize = readStoredNotesSize()
 let notesTheme = readStoredNotesTheme()
-let wakeLock = null
 
 function readStoredNotesSize() {
   try {
@@ -842,28 +835,6 @@ function setUserNotesSize(size) {
   syncNotesPrompterScroll({ instant: true })
 }
 
-async function acquireWakeLock() {
-  if (activeView !== 'notes' || !notesState.allowed || document.visibilityState !== 'visible') {
-    return
-  }
-  if (wakeLock || !navigator.wakeLock?.request) return
-  try {
-    wakeLock = await navigator.wakeLock.request('screen')
-    wakeLock.addEventListener?.('release', () => {
-      wakeLock = null
-    })
-  } catch {
-    // HTTP origins or older browsers may decline Wake Lock; the auto-lock tip
-    // already explains how to keep the screen on.
-  }
-}
-
-function releaseWakeLock() {
-  const held = wakeLock
-  wakeLock = null
-  if (held) void held.release?.().catch(() => {})
-}
-
 function clearNotesOnPhone({ notify = false } = {}) {
   const wasOnNotes = activeView === 'notes'
   const hadNotes = notesState.allowed || notesRenderedText !== null
@@ -879,7 +850,6 @@ function clearNotesOnPhone({ notify = false } = {}) {
   $('notes-follow').hidden = true
   $('tab-notes').hidden = true
   $('tabs').dataset.notes = 'false'
-  releaseWakeLock()
   if (wasOnNotes) showView('comments')
   if (notify && hadNotes && wasOnNotes) snack(NOTES_COPY.clearedSnack)
 }
@@ -949,7 +919,7 @@ function paintNotesPrompterLines() {
 function handleNotesUpdate(payload) {
   const wasAllowed = notesState.allowed
   const hadPrompter = Boolean(notesState.prompter)
-  const next = applyNotesPayload(payload)
+  const next = applyNotesPayload(payload, notesState)
   if (!next.allowed) {
     clearNotesOnPhone({ notify: wasAllowed })
     return
@@ -1052,7 +1022,7 @@ function start() {
       if (status === 'connected') {
         everConnected = true
         role = phoneRole(detail)
-        if (detail?.notesAllowed === false) clearNotesOnPhone()
+        if (detail?.notesAllowed !== true) clearNotesOnPhone()
       }
       paintConnection(status)
       renderDeck()
@@ -1159,19 +1129,12 @@ $('notes-scroll').addEventListener('touchmove', markNotesManualScroll, { passive
 
 // A phone that slept or changed network reconnects the moment it is looked at.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') {
-    cancelHolds()
-    releaseWakeLock()
-  }
-  if (document.visibilityState === 'visible') {
-    if (client?.status === 'reconnecting') client.reconnectNow()
-    if (activeView === 'notes') void acquireWakeLock()
+  if (document.visibilityState !== 'visible') cancelHolds()
+  if (document.visibilityState === 'visible' && client?.status === 'reconnecting') {
+    client.reconnectNow()
   }
 })
-window.addEventListener('pagehide', () => {
-  cancelHolds()
-  releaseWakeLock()
-})
+window.addEventListener('pagehide', () => cancelHolds())
 
 applyThemePreference(notesTheme)
 paintNotesSize()

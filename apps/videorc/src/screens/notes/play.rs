@@ -1415,4 +1415,37 @@ mod tests {
             keymap.bindings_for_input(&[Keystroke::parse("d").unwrap()], &context("Studio"));
         assert_eq!(theme.len(), 1, "and still does elsewhere");
     }
+
+    #[gpui::test]
+    fn closing_notes_while_playing_clears_prompter_on_phone(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = open(cx, &dir.0, TEXT);
+        let published = window.update(|_, cx| super::super::phone::install_test_recorder(cx));
+        handle
+            .update(window, |notes, window, cx| {
+                notes.play(window, cx);
+                assert!(notes.play.is_some());
+            })
+            .unwrap();
+        window.run_until_parked();
+        assert!(
+            published
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|payload| payload["prompter"].is_object()),
+            "starting teleprompter play should publish prompter state to the phone"
+        );
+
+        handle
+            .update(window, |notes, window, cx| notes.closing(window, cx))
+            .unwrap();
+        window.run_until_parked();
+        let last = published.lock().unwrap().last().cloned();
+        assert!(
+            last.as_ref()
+                .is_some_and(|payload| payload["prompter"].is_null()),
+            "closing Notes while playing must publish prompter: null so the phone leaves Playing, got {last:?}"
+        );
+    }
 }

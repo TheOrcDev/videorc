@@ -6294,7 +6294,8 @@ async fn run_websocket_writer(
             &telemetry,
         )
         .await;
-        if sender.send(message).await.is_err() {
+        let is_close = matches!(message, Message::Close(_));
+        if sender.send(message).await.is_err() || is_close {
             break;
         }
     }
@@ -10314,7 +10315,7 @@ async fn websocket_session_with_handler_role_and_redaction(
     // same reason as remote clients.
     let mut studio_socket_guard: Option<crate::agent_mcp::StudioSocketGuard> = None;
 
-    let writer_task = tokio::spawn(run_websocket_writer(
+    let mut writer_task = tokio::spawn(run_websocket_writer(
         sender,
         outgoing_rx,
         reliable_metrics.clone(),
@@ -10409,15 +10410,14 @@ async fn websocket_session_with_handler_role_and_redaction(
         .as_ref()
         .map(|_| state.remote_lan.notes_tx.subscribe());
     let mut lan_notes_sent_allowed = false;
+    let mut lan_notes_sent_text_revision: Option<u64> = None;
+    let mut lan_ever_sent_notes = false;
+    let mut lan_graceful_close = false;
     if let Some(session) = lan_session.as_ref()
         && crate::remote_lan_server::device_may_read_notes(&state, &session.device_id)
     {
-        let payload = state
-            .remote_lan
-            .notes_tx
-            .borrow()
-            .clone()
-            .to_allowed_payload();
+        let snap = state.remote_lan.notes_tx.borrow().clone();
+        let payload = snap.to_allowed_payload();
         if let Ok(text) = serde_json::to_string(&ServerEvent::new("remote.notes", payload))
             && !send_tracked_reliable_websocket_item(
                 &outgoing_tx,
@@ -10434,6 +10434,8 @@ async fn websocket_session_with_handler_role_and_redaction(
             return;
         }
         lan_notes_sent_allowed = true;
+        lan_notes_sent_text_revision = Some(snap.text_revision);
+        lan_ever_sent_notes = true;
     }
     let mut preview_frame_lease = None;
     // Plan 260 (L2): the macOS Library player's frame lease, socket-owned.
@@ -10499,15 +10501,21 @@ async fn websocket_session_with_handler_role_and_redaction(
                             &slow_pressure,
                         )
                         .await;
-                        // Give the writer task a brief chance to flush the clear
-                        // frame onto the wire before teardown aborts it.
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-                        while outgoing_tx.capacity() < outgoing_tx.max_capacity()
-                            && tokio::time::Instant::now() < deadline
-                        {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                        tokio::task::yield_now().await;
+                    }
+                    if lan_ever_sent_notes {
+                        // Queue a WebSocket Close sentinel behind any clear frame
+                        // (whether queued here or a moment earlier in
+                        // `notes_changed`), then await `writer_task` so the clear
+                        // frame is guaranteed to flush onto the socket before
+                        // teardown.
+                        let _ = send_tracked_reliable_websocket_item(
+                            &outgoing_tx,
+                            &reliable_metrics,
+                            Message::Close(None),
+                            &slow_pressure,
+                        )
+                        .await;
+                        lan_graceful_close = true;
                     }
                     tracing::info!("Phone remote disabled or device revoked; closing phone client.");
                     break;
@@ -10534,13 +10542,24 @@ async fn websocket_session_with_handler_role_and_redaction(
                             .as_ref()
                             .map(|rx| rx.borrow().clone())
                             .unwrap_or_default();
-                        Some((true, snap.to_allowed_payload()))
+                        let payload = if lan_notes_sent_allowed
+                            && lan_notes_sent_text_revision == Some(snap.text_revision)
+                        {
+                            snap.to_prompter_only_payload()
+                        } else {
+                            snap.to_allowed_payload()
+                        };
+                        Some((true, Some(snap.text_revision), payload))
                     } else if lan_notes_sent_allowed {
-                        Some((false, crate::remote_lan::LanNotesSnapshot::cleared_payload()))
+                        Some((
+                            false,
+                            None,
+                            crate::remote_lan::LanNotesSnapshot::cleared_payload(),
+                        ))
                     } else {
                         None
                     };
-                    if let Some((next_allowed, payload)) = next_payload {
+                    if let Some((next_allowed, next_text_rev, payload)) = next_payload {
                         if let Ok(text) =
                             serde_json::to_string(&ServerEvent::new("remote.notes", payload))
                             && !send_tracked_reliable_websocket_item(
@@ -10554,6 +10573,10 @@ async fn websocket_session_with_handler_role_and_redaction(
                             break;
                         }
                         lan_notes_sent_allowed = next_allowed;
+                        lan_notes_sent_text_revision = next_text_rev;
+                        if next_allowed {
+                            lan_ever_sent_notes = true;
+                        }
                     }
                 }
                 continue;
@@ -10923,8 +10946,18 @@ async fn websocket_session_with_handler_role_and_redaction(
     pressure_watchdog_task.abort();
     let _ = pressure_watchdog_task.await;
     drop(outgoing_tx);
-    writer_task.abort();
-    let _ = writer_task.await;
+    if lan_graceful_close {
+        if tokio::time::timeout(Duration::from_millis(250), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+            let _ = writer_task.await;
+        }
+    } else {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
     let (telemetry_depth, telemetry_coalesced, telemetry_evicted) = telemetry_observer.stats();
     tracing::debug!(
         telemetry_depth,

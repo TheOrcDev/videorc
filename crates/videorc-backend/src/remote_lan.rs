@@ -275,11 +275,6 @@ pub fn device_notes_allowed(device: &LanDevice) -> bool {
     }
 }
 
-/// Whether this device may receive Notes over the LAN socket right now.
-pub fn device_may_read_notes(notes_enabled: bool, device: &LanDevice) -> bool {
-    notes_enabled && device_notes_allowed(device)
-}
-
 impl LanPersisted {
     pub fn load_from_secrets() -> Self {
         secrets::try_get_secret(LAN_SECRET)
@@ -592,8 +587,9 @@ impl LanRuntime {
     }
 
     /// True when the device exists and its role changed. Downgrading a phone
-    /// to `Producer` clears any previous Notes access so a producer never
-    /// inherits Notes implicitly.
+    /// to `Producer` clears any previous `Some(true)` grant so a producer never
+    /// inherits Notes implicitly, while preserving an explicit `Some(false)`
+    /// ("Hide notes") if the phone is later promoted back to `Full`.
     pub fn set_device_role(&mut self, device_id: &str, role: LanRole) -> bool {
         match self
             .persisted
@@ -603,7 +599,7 @@ impl LanRuntime {
         {
             Some(device) if device.role != role => {
                 device.role = role;
-                if role == LanRole::Producer {
+                if role == LanRole::Producer && device.notes_allowed == Some(true) {
                     device.notes_allowed = None;
                 }
                 true
@@ -631,14 +627,17 @@ impl LanRuntime {
         device_notes_allowed(device) != was
     }
 
-    /// Whether a paired device may read Notes right now. Unknown (revoked)
-    /// devices always fail closed (`false`).
+    /// Whether a paired device may read Notes right now. Fails closed when
+    /// Phone remote is off, Notes sharing is off, or the device is unknown.
     pub fn device_may_read_notes(&self, device_id: &str) -> bool {
+        if !self.persisted.enabled || !self.persisted.notes_enabled {
+            return false;
+        }
         self.persisted
             .devices
             .iter()
             .find(|device| device.id == device_id)
-            .is_some_and(|device| device_may_read_notes(self.persisted.notes_enabled, device))
+            .is_some_and(device_notes_allowed)
     }
 
     pub fn rename_device(&mut self, device_id: &str, name: &str) -> bool {
@@ -729,7 +728,8 @@ pub const MAX_LAN_NOTES_CHARS: usize = 200_000;
 pub struct LanNotesPrompter {
     /// `"counting" | "playing" | "paused" | "ended"`
     pub state: String,
-    /// Character offset (`char` count from start of text) at the reading line.
+    /// UTF-16 code-unit offset from the start of text (matching JavaScript
+    /// `String.prototype.length`) at the reading line.
     pub place_chars: usize,
     /// Reading progress in permille (`0..=1000`).
     pub progress: u32,
@@ -744,6 +744,10 @@ pub struct LanNotesPrompter {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct LanNotesSnapshot {
     pub revision: u64,
+    /// Bumped only when `text`, `truncated`, or `font_scale` changes (or on
+    /// clear) so teleprompter position ticks can send a compact prompter-only
+    /// frame without re-sending the script body at 4 Hz.
+    pub text_revision: u64,
     pub text: String,
     pub truncated: bool,
     pub font_scale: String,
@@ -754,11 +758,32 @@ impl std::fmt::Debug for LanNotesSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LanNotesSnapshot")
             .field("revision", &self.revision)
+            .field("text_revision", &self.text_revision)
             .field("text_chars", &self.text.chars().count())
             .field("truncated", &self.truncated)
             .field("font_scale", &self.font_scale)
             .field("prompter", &self.prompter)
             .finish()
+    }
+}
+
+fn sanitize_notes_prompter(prompter: Option<LanNotesPrompter>) -> Option<LanNotesPrompter> {
+    prompter.and_then(|mut p| {
+        if !matches!(
+            p.state.as_str(),
+            "counting" | "playing" | "paused" | "ended"
+        ) {
+            return None;
+        }
+        p.progress = p.progress.min(1000);
+        Some(p)
+    })
+}
+
+fn sanitize_notes_font_scale(font_scale: &str) -> String {
+    match font_scale {
+        "sm" | "md" | "lg" | "xl" => font_scale.to_string(),
+        _ => "md".to_string(),
     }
 }
 
@@ -772,26 +797,13 @@ impl LanNotesSnapshot {
         let mut chars = raw_text.chars();
         let text: String = chars.by_ref().take(MAX_LAN_NOTES_CHARS).collect();
         let truncated = chars.next().is_some();
-        let font_scale = match font_scale {
-            "sm" | "md" | "lg" | "xl" => font_scale.to_string(),
-            _ => "md".to_string(),
-        };
-        let prompter = prompter.and_then(|mut p| {
-            if !matches!(
-                p.state.as_str(),
-                "counting" | "playing" | "paused" | "ended"
-            ) {
-                return None;
-            }
-            p.progress = p.progress.min(1000);
-            Some(p)
-        });
         Self {
             revision,
+            text_revision: revision,
             text,
             truncated,
-            font_scale,
-            prompter,
+            font_scale: sanitize_notes_font_scale(font_scale),
+            prompter: sanitize_notes_prompter(prompter),
         }
     }
 
@@ -803,6 +815,15 @@ impl LanNotesSnapshot {
             "text": self.text,
             "truncated": self.truncated,
             "fontScale": self.font_scale,
+            "prompter": self.prompter,
+        })
+    }
+
+    pub fn to_prompter_only_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "allowed": true,
+            "cleared": false,
+            "revision": self.revision,
             "prompter": self.prompter,
         })
     }
@@ -861,12 +882,48 @@ impl RemoteLanShared {
 
     pub fn publish_notes(
         &self,
-        raw_text: &str,
-        font_scale: &str,
+        raw_text: Option<&str>,
+        font_scale: Option<&str>,
         prompter: Option<LanNotesPrompter>,
     ) {
         let rev = self.next_notes_revision();
-        let snapshot = LanNotesSnapshot::build(rev, raw_text, font_scale, prompter);
+        let prev = self.notes_tx.borrow().clone();
+        let snapshot = match raw_text {
+            Some(raw_text) => {
+                let mut next = LanNotesSnapshot::build(
+                    rev,
+                    raw_text,
+                    font_scale.unwrap_or(prev.font_scale.as_str()),
+                    prompter,
+                );
+                if next.text == prev.text
+                    && next.truncated == prev.truncated
+                    && next.font_scale == prev.font_scale
+                    && prev.text_revision != 0
+                {
+                    next.text_revision = prev.text_revision;
+                }
+                next
+            }
+            None => {
+                let next_scale = font_scale
+                    .map(sanitize_notes_font_scale)
+                    .unwrap_or_else(|| prev.font_scale.clone());
+                let scale_changed = next_scale != prev.font_scale;
+                LanNotesSnapshot {
+                    revision: rev,
+                    text_revision: if scale_changed || prev.text_revision == 0 {
+                        rev
+                    } else {
+                        prev.text_revision
+                    },
+                    text: prev.text.clone(),
+                    truncated: prev.truncated,
+                    font_scale: next_scale,
+                    prompter: sanitize_notes_prompter(prompter),
+                }
+            }
+        };
         self.notes_tx.send_replace(Arc::new(snapshot));
     }
 
@@ -876,6 +933,7 @@ impl RemoteLanShared {
         let rev = self.next_notes_revision();
         self.notes_tx.send_replace(Arc::new(LanNotesSnapshot {
             revision: rev,
+            text_revision: rev,
             ..LanNotesSnapshot::default()
         }));
     }
@@ -1653,13 +1711,19 @@ mod tests {
             notes_allowed: None,
         });
 
-        // Master switch off: nobody gets Notes.
+        // Master switch off: nobody gets Notes (even when Phone remote is on).
+        runtime.persisted.enabled = true;
         assert!(!runtime.device_may_read_notes("full-1"));
         assert!(!runtime.device_may_read_notes("prod-1"));
         assert!(!runtime.device_may_read_notes("unknown"));
 
-        // Master switch on: Full gets Notes, Producer still does NOT.
+        // Master switch on, Phone remote off: still fails closed.
         runtime.persisted.notes_enabled = true;
+        runtime.persisted.enabled = false;
+        assert!(!runtime.device_may_read_notes("full-1"));
+
+        // Both on: Full gets Notes, Producer still does NOT.
+        runtime.persisted.enabled = true;
         assert!(runtime.device_may_read_notes("full-1"));
         assert!(!runtime.device_may_read_notes("prod-1"));
 
@@ -1675,6 +1739,19 @@ mod tests {
         // Downgrading Full -> Producer revokes Notes access immediately.
         assert!(runtime.set_device_role("full-1", LanRole::Producer));
         assert!(!runtime.device_may_read_notes("full-1"));
+
+        // Explicit "Hide notes" on Full survives Full -> Producer -> Full.
+        assert!(runtime.set_device_role("full-1", LanRole::Full));
+        assert!(runtime.device_may_read_notes("full-1"));
+        assert!(runtime.set_device_notes("full-1", false));
+        assert!(!runtime.device_may_read_notes("full-1"));
+        assert!(runtime.set_device_role("full-1", LanRole::Producer));
+        assert!(!runtime.device_may_read_notes("full-1"));
+        assert!(runtime.set_device_role("full-1", LanRole::Full));
+        assert!(
+            !runtime.device_may_read_notes("full-1"),
+            "explicit Hide notes must survive a round-trip through Producer"
+        );
     }
 
     #[test]

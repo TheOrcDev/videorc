@@ -1,12 +1,14 @@
 //! Live read-only Notes publishing to the paired Phone Remote (`remote_lan`).
 //!
-//! Off until the user enables "Show notes on phone" in Settings → Remote.
+//! Off until the user enables "Show notes on phone" in Settings -> Remote.
 //! When off, every hook below is a single boolean check with zero allocations
 //! and zero RPCs. When on, edits are debounced (~120 ms) and teleprompter
 //! playback ticks are throttled (~250 ms) while state transitions and jumps
-//! publish immediately. Note text is never written to logs.
+//! publish immediately. Publishes run strictly in order through one latest-wins
+//! worker, and teleprompter ticks omit unchanged note text so playback sends
+//! only the current reading offset. Note text is never written to logs.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Global, Task};
@@ -30,15 +32,125 @@ pub struct PrompterUpdate {
     pub count: Option<u32>,
 }
 
+struct PublishJob {
+    /// `Some` when text or font scale changed (or on initial/reconnect sync);
+    /// `None` for position-only teleprompter ticks.
+    full: Option<(String, FontScale)>,
+    prompter_wire: Option<serde_json::Value>,
+}
+
+impl PublishJob {
+    fn into_payload(self) -> serde_json::Value {
+        match self.full {
+            Some((text, scale)) => json!({
+                "text": text,
+                "fontScale": scale.id(),
+                "prompter": self.prompter_wire,
+            }),
+            None => json!({
+                "prompter": self.prompter_wire,
+            }),
+        }
+    }
+}
+
+struct PublishQueue {
+    pending: StdMutex<Option<PublishJob>>,
+    notify: tokio::sync::Notify,
+}
+
+impl PublishQueue {
+    fn new() -> Self {
+        Self {
+            pending: StdMutex::new(None),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Replace any unsent job with the latest snapshot, preserving an unsent
+    /// full-text change if a position-only prompter tick arrives before the
+    /// worker dispatches it.
+    fn push(&self, job: PublishJob) {
+        let mut slot = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let merged_full = job
+            .full
+            .or_else(|| slot.as_mut().and_then(|prev| prev.full.take()));
+        *slot = Some(PublishJob {
+            full: merged_full,
+            prompter_wire: job.prompter_wire,
+        });
+        drop(slot);
+        self.notify.notify_one();
+    }
+
+    fn clear(&self) {
+        let mut slot = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = None;
+    }
+
+    fn take(&self) -> Option<PublishJob> {
+        let mut slot = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.take()
+    }
+}
+
+enum PublishSink {
+    Backend {
+        studio: Arc<Studio<BackendClient>>,
+        runtime: tokio::runtime::Handle,
+        frame: NotesFrame,
+        queue: Arc<PublishQueue>,
+    },
+    #[cfg(test)]
+    TestRecorder(Arc<StdMutex<Vec<serde_json::Value>>>),
+}
+
+impl PublishSink {
+    fn backend_client(&self) -> Option<(Arc<BackendClient>, tokio::runtime::Handle)> {
+        match self {
+            Self::Backend {
+                studio, runtime, ..
+            } => Some((studio.backend().clone(), runtime.clone())),
+            #[cfg(test)]
+            Self::TestRecorder(_) => None,
+        }
+    }
+
+    fn frame(&self) -> Option<NotesFrame> {
+        match self {
+            Self::Backend { frame, .. } => Some(frame.clone()),
+            #[cfg(test)]
+            Self::TestRecorder(_) => None,
+        }
+    }
+
+    fn clear_queue(&self) {
+        match self {
+            Self::Backend { queue, .. } => queue.clear(),
+            #[cfg(test)]
+            Self::TestRecorder(_) => {}
+        }
+    }
+}
+
 struct PhoneNotes {
-    studio: Arc<Studio<BackendClient>>,
-    runtime: tokio::runtime::Handle,
-    frame: NotesFrame,
+    sink: PublishSink,
     enabled: bool,
     pending_edit: Option<Task<()>>,
     last_prompter_at: Option<Instant>,
     last_prompter_state: Option<PlayState>,
     last_prompter_count: Option<u32>,
+    last_queued_text: Option<String>,
+    last_queued_scale: Option<FontScale>,
 }
 
 impl Global for PhoneNotes {}
@@ -51,15 +163,37 @@ pub fn install(
     studio: Arc<Studio<BackendClient>>,
     runtime: tokio::runtime::Handle,
 ) {
+    let queue = Arc::new(PublishQueue::new());
+    let worker_queue = queue.clone();
+    let worker_client = studio.backend().clone();
+    runtime.spawn(async move {
+        loop {
+            let Some(job) = worker_queue.take() else {
+                worker_queue.notify.notified().await;
+                continue;
+            };
+            let payload = job.into_payload();
+            // Never log `payload` or `text`: Notes stay off disk logs.
+            let _ = worker_client
+                .request("remote.lan.notes.publish", payload)
+                .await;
+        }
+    });
+
     cx.set_global(PhoneNotes {
-        studio: studio.clone(),
-        runtime,
-        frame,
+        sink: PublishSink::Backend {
+            studio: studio.clone(),
+            runtime,
+            frame,
+            queue,
+        },
         enabled: false,
         pending_edit: None,
         last_prompter_at: None,
         last_prompter_state: None,
         last_prompter_count: None,
+        last_queued_text: None,
+        last_queued_scale: None,
     });
 
     // Initial read once the backend is connected, and again on reconnect.
@@ -99,12 +233,29 @@ pub fn install(
     .detach();
 }
 
+#[cfg(test)]
+pub(super) fn install_test_recorder(cx: &mut App) -> Arc<StdMutex<Vec<serde_json::Value>>> {
+    let recorded = Arc::new(StdMutex::new(Vec::new()));
+    cx.set_global(PhoneNotes {
+        sink: PublishSink::TestRecorder(recorded.clone()),
+        enabled: true,
+        pending_edit: None,
+        last_prompter_at: None,
+        last_prompter_state: None,
+        last_prompter_count: None,
+        last_queued_text: None,
+        last_queued_scale: None,
+    });
+    recorded
+}
+
 fn fetch_status(cx: &mut App) {
-    let Some(state) = cx.try_global::<PhoneNotes>() else {
+    let Some((client, runtime)) = cx
+        .try_global::<PhoneNotes>()
+        .and_then(|state| state.sink.backend_client())
+    else {
         return;
     };
-    let client = state.studio.backend().clone();
-    let runtime = state.runtime.clone();
     cx.spawn(async move |cx| {
         let answer = runtime
             .spawn(async move { client.request("remote.lan.status", json!({})).await })
@@ -140,17 +291,22 @@ fn set_enabled(next: bool, cx: &mut App) {
         state.last_prompter_at = None;
         state.last_prompter_state = None;
         state.last_prompter_count = None;
+        state.last_queued_text = None;
+        state.last_queued_scale = None;
+        state.sink.clear_queue();
         return;
     }
     if !was {
+        state.last_queued_text = None;
+        state.last_queued_scale = None;
         sync_current(cx);
     }
 }
 
 /// Push the current Notes text (and teleprompter position if playing) when
-/// sharing turns on or the backend reconnects. When the local note is empty
-/// and no teleprompter is active, nothing needs to be sent (the backend
-/// already starts empty when Notes turns on).
+/// sharing turns on or the backend reconnects. Always publishes even when the
+/// note is empty so a note cleared during a dropped socket never lingers on
+/// a backend that stayed up.
 fn sync_current(cx: &mut App) {
     if let Some(window) = super::window::view(cx) {
         let snapshot = window
@@ -158,19 +314,15 @@ fn sync_current(cx: &mut App) {
             .ok()
             .flatten();
         if let Some((text, scale, prompter)) = snapshot {
-            if !text.is_empty() || prompter.is_some() {
-                send_now(&text, scale, prompter, cx);
-            }
+            send_now(&text, scale, prompter, true, cx);
             return;
         }
     }
-    let Some(frame) = cx.try_global::<PhoneNotes>().map(|s| s.frame.clone()) else {
+    let Some(frame) = cx.try_global::<PhoneNotes>().and_then(|s| s.sink.frame()) else {
         return;
     };
-    if let Ok((text, scale)) = notes::load(&frame.prefs())
-        && !text.is_empty()
-    {
-        send_now(&text, scale, None, cx);
+    if let Ok((text, scale)) = notes::load(&frame.prefs()) {
+        send_now(&text, scale, None, true, cx);
     }
 }
 
@@ -207,7 +359,7 @@ pub fn publish_editor(text: &str, scale: FontScale, cx: &mut App) {
     let text = text.to_string();
     let task = cx.spawn(async move |cx| {
         cx.background_executor().timer(EDIT_DEBOUNCE).await;
-        cx.update(|cx| send_now(&text, scale, None, cx));
+        cx.update(|cx| send_now(&text, scale, None, false, cx));
     });
     if let Some(state) = state_mut(cx) {
         state.pending_edit = Some(task);
@@ -215,7 +367,7 @@ pub fn publish_editor(text: &str, scale: FontScale, cx: &mut App) {
 }
 
 /// Editor text or size changed and should reach the phone immediately (for
-/// example when leaving Play mode or after Retry).
+/// example when leaving Play mode, closing a playing Notes window, or Retry).
 pub fn publish_editor_now(text: &str, scale: FontScale, cx: &mut App) {
     let Some(state) = state_mut(cx) else {
         return;
@@ -227,7 +379,7 @@ pub fn publish_editor_now(text: &str, scale: FontScale, cx: &mut App) {
     state.last_prompter_at = None;
     state.last_prompter_state = None;
     state.last_prompter_count = None;
-    send_now(text, scale, None, cx);
+    send_now(text, scale, None, false, cx);
 }
 
 /// Teleprompter state or position changed. Set `force = true` for state
@@ -261,23 +413,44 @@ pub fn publish_prompter(
     state.last_prompter_at = Some(now);
     state.last_prompter_state = Some(update.state);
     state.last_prompter_count = update.count;
-    send_now(text, scale, Some(update), cx);
+    send_now(text, scale, Some(update), false, cx);
 }
 
-fn send_now(text: &str, scale: FontScale, prompter: Option<PrompterUpdate>, cx: &mut App) {
-    let Some(state) = cx.try_global::<PhoneNotes>() else {
+fn send_now(
+    text: &str,
+    scale: FontScale,
+    prompter: Option<PrompterUpdate>,
+    force_full: bool,
+    cx: &mut App,
+) {
+    let Some(state) = state_mut(cx) else {
         return;
     };
     if !state.enabled {
         return;
     }
-    let client = state.studio.backend().clone();
-    let runtime = state.runtime.clone();
-    let payload = build_payload(text, scale, prompter);
-    runtime.spawn(async move {
-        // Never log `payload` or `text`: Notes stay off disk logs.
-        let _ = client.request("remote.lan.notes.publish", payload).await;
-    });
+    let text_changed =
+        state.last_queued_text.as_deref() != Some(text) || state.last_queued_scale != Some(scale);
+    let include_full = force_full || text_changed || prompter.is_none();
+    if text_changed {
+        state.last_queued_text = Some(text.to_string());
+        state.last_queued_scale = Some(scale);
+    }
+    let prompter_wire = prompter.map(|p| build_prompter_wire(text, p));
+    let job = PublishJob {
+        full: include_full.then(|| (text.to_string(), scale)),
+        prompter_wire,
+    };
+    match &state.sink {
+        PublishSink::Backend { queue, .. } => queue.push(job),
+        #[cfg(test)]
+        PublishSink::TestRecorder(recorded) => {
+            recorded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(job.into_payload());
+        }
+    }
 }
 
 fn play_state_wire(state: PlayState) -> &'static str {
@@ -299,28 +472,30 @@ fn utf16_offset(text: &str, byte_offset: usize) -> usize {
     text[..end].encode_utf16().count()
 }
 
+fn build_prompter_wire(text: &str, p: PrompterUpdate) -> serde_json::Value {
+    let mut obj = json!({
+        "state": play_state_wire(p.state),
+        "placeChars": utf16_offset(text, p.place_bytes),
+        "progress": p.progress.min(1_000),
+        "wordsPerMinute": p.words_per_minute,
+    });
+    if let Some(count) = p.count {
+        obj["count"] = json!(count);
+    }
+    obj
+}
+
+#[cfg(test)]
 fn build_payload(
     text: &str,
     scale: FontScale,
     prompter: Option<PrompterUpdate>,
 ) -> serde_json::Value {
-    let prompter = prompter.map(|p| {
-        let mut obj = json!({
-            "state": play_state_wire(p.state),
-            "placeChars": utf16_offset(text, p.place_bytes),
-            "progress": p.progress.min(1_000),
-            "wordsPerMinute": p.words_per_minute,
-        });
-        if let Some(count) = p.count {
-            obj["count"] = json!(count);
-        }
-        obj
-    });
-    json!({
-        "text": text,
-        "fontScale": scale.id(),
-        "prompter": prompter,
-    })
+    PublishJob {
+        full: Some((text.to_string(), scale)),
+        prompter_wire: prompter.map(|p| build_prompter_wire(text, p)),
+    }
+    .into_payload()
 }
 
 #[cfg(test)]
@@ -361,5 +536,65 @@ mod tests {
         assert_eq!(playing["prompter"]["progress"], 500);
         assert_eq!(playing["prompter"]["wordsPerMinute"], 150);
         assert_eq!(playing["prompter"]["count"], 3);
+    }
+
+    #[test]
+    fn publish_queue_preserves_unsent_text_when_coalescing_position_tick() {
+        let queue = PublishQueue::new();
+        queue.push(PublishJob {
+            full: Some(("Updated script".into(), FontScale::Xl)),
+            prompter_wire: Some(json!({ "state": "playing", "placeChars": 0 })),
+        });
+        queue.push(PublishJob {
+            full: None,
+            prompter_wire: Some(json!({ "state": "playing", "placeChars": 12 })),
+        });
+        let payload = queue.take().expect("coalesced job").into_payload();
+        assert_eq!(payload["text"], "Updated script");
+        assert_eq!(payload["fontScale"], "xl");
+        assert_eq!(payload["prompter"]["placeChars"], 12);
+    }
+
+    #[gpui::test]
+    fn prompter_ticks_omit_unchanged_text_after_first_publish(cx: &mut gpui::TestAppContext) {
+        let recorded = cx.update(install_test_recorder);
+        let text = "Opening line\nSecond line";
+        cx.update(|cx| {
+            publish_prompter(
+                text,
+                FontScale::Lg,
+                PrompterUpdate {
+                    state: PlayState::Playing,
+                    place_bytes: 0,
+                    progress: 0,
+                    words_per_minute: 150,
+                    count: None,
+                },
+                true,
+                cx,
+            );
+            publish_prompter(
+                text,
+                FontScale::Lg,
+                PrompterUpdate {
+                    state: PlayState::Playing,
+                    place_bytes: 13,
+                    progress: 500,
+                    words_per_minute: 150,
+                    count: None,
+                },
+                true,
+                cx,
+            );
+        });
+        let frames = recorded.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["text"], text);
+        assert!(
+            frames[1].get("text").is_none(),
+            "second tick must omit unchanged text: {:?}",
+            frames[1]
+        );
+        assert_eq!(frames[1]["prompter"]["placeChars"], 13);
     }
 }

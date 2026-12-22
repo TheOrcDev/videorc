@@ -60,18 +60,35 @@ export function emptyNotesState() {
  * Fold an incoming `remote.notes` event payload into the phone's in-memory
  * state. Any refusal, turn-off, revoke or malformed payload wipes the text at
  * once so stale notes can never linger in memory or on screen.
+ *
+ * Position-only teleprompter ticks omit `text` to avoid resending the full
+ * script at 4 Hz; when `previous` is already allowed, keep its rendered text
+ * and font scale while updating `prompter`.
  */
-export function applyNotesPayload(payload) {
+export function applyNotesPayload(payload, previous = null) {
   if (!payload || payload.allowed !== true || payload.cleared === true) {
     return emptyNotesState()
   }
-  const text = typeof payload.text === 'string' ? payload.text : ''
+  const hasPrevious = previous?.allowed === true
+  const hasText = typeof payload.text === 'string'
+  const text = hasText ? payload.text : hasPrevious ? previous.text : ''
+  const truncated = hasText
+    ? Boolean(payload.truncated)
+    : hasPrevious
+      ? Boolean(previous.truncated)
+      : false
+  const fontScale =
+    payload.fontScale !== undefined
+      ? normalizeNotesSize(payload.fontScale, 'lg')
+      : hasPrevious
+        ? normalizeNotesSize(previous.fontScale, 'lg')
+        : 'lg'
   const prompter = normalizePrompter(payload.prompter)
   return {
     allowed: true,
     text,
-    truncated: Boolean(payload.truncated),
-    fontScale: normalizeNotesSize(payload.fontScale, 'lg'),
+    truncated,
+    fontScale,
     prompter
   }
 }

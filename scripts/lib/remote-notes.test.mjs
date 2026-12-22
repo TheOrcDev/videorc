@@ -57,6 +57,30 @@ test('allowed payload preserves text, size and prompter state', () => {
     wordsPerMinute: 165,
     count: null
   })
+
+  // Position-only teleprompter update omits text/fontScale and preserves the rendered script.
+  const moved = applyNotesPayload(
+    {
+      allowed: true,
+      cleared: false,
+      prompter: {
+        state: 'playing',
+        placeChars: 20,
+        progress: 800,
+        wordsPerMinute: 165
+      }
+    },
+    next
+  )
+  assert.equal(moved.allowed, true)
+  assert.equal(moved.text, 'Intro hook\n\nSecond line')
+  assert.equal(moved.truncated, true)
+  assert.equal(moved.fontScale, 'xl')
+  assert.equal(moved.prompter.placeChars, 20)
+  assert.equal(moved.prompter.progress, 800)
+
+  // Clearing still wipes everything even when previous state held notes.
+  assert.deepEqual(applyNotesPayload({ allowed: false, cleared: true }, moved), emptyNotesState())
 })
 
 test('splitNotesLines tracks exact character ranges and maps teleprompter offsets', () => {

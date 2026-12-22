@@ -24,8 +24,7 @@ pub const MAKE_PRODUCER: &str = "Make producer";
 pub const GIVE_FULL_CONTROL: &str = "Give full control";
 pub const PRODUCER_HINT: &str = "Layouts, guests, banners, comments and takeovers. It can't record, go live, end the show or touch your microphone.";
 pub const NOTES_ON_PHONE_LABEL: &str = "Show notes on phone";
-pub const NOTES_ON_PHONE_DESCRIPTION: &str =
-    "Read-only on paired phones over your Wi-Fi. Producers don't get notes unless you allow them.";
+pub const NOTES_ON_PHONE_DESCRIPTION: &str = "Read-only on paired phones over your Wi-Fi. Sent unencrypted; use only on a Wi-Fi you trust. Producers don't get notes unless you allow them.";
 pub const ALLOW_NOTES: &str = "Allow notes";
 pub const HIDE_NOTES: &str = "Hide notes";
 pub const NOTES_ACCESS_HINT: &str =
@@ -169,6 +168,11 @@ mod tests {
         assert_eq!(
             phone_activity_line_with_notes(&producer_with_notes, now(), true),
             "Producer · Notes · Connected"
+        );
+        assert!(
+            NOTES_ON_PHONE_DESCRIPTION.contains("unencrypted")
+                && NOTES_ON_PHONE_DESCRIPTION.contains("Wi-Fi you trust"),
+            "Settings switch description must warn that Notes travel unencrypted over Wi-Fi"
         );
     }
 }

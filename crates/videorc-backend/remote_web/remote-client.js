@@ -210,7 +210,11 @@ export class RemoteClient {
       this.attempt = 0
       this.lastChatSeq = null
       // Plan 267 P3: the role this phone has (an older desktop sends none).
-      this.setStatus('connected', { deviceName: message.deviceName, role: message.role })
+      this.setStatus('connected', {
+        deviceName: message.deviceName,
+        role: message.role,
+        notesAllowed: message.notesAllowed
+      })
       this.firstConnect?.resolve(this.credentials)
       this.firstConnect = null
     }
