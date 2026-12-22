@@ -2571,6 +2571,9 @@ pub struct ActiveRecording {
     /// W50: set for a take that started with camera and screen off, with the
     /// live sources that joined it since.
     voice_take: Option<VoiceTakeJoin>,
+    /// Plan 283: held while FFmpeg grabs a Mac's display itself, so the blind
+    /// spots outline stays dark.
+    _display_grab: Option<crate::compositor::blind_spots::DisplayGrab>,
     pub mode: String,
     pub audio_tracks: Vec<AudioTrack>,
     pub pipeline: RecordingPipeline,
@@ -2912,6 +2915,7 @@ pub(crate) fn test_active_recording_stub(session_id: &str) -> ActiveRecording {
         capture_epoch: Arc::new(std::sync::OnceLock::new()),
         capture_started_fallback: Instant::now(),
         voice_take: None,
+        _display_grab: None,
         mode: "record".to_string(),
         audio_tracks: Vec::new(),
         pipeline: RecordingPipeline::new(false, true, &[]),
@@ -5668,6 +5672,9 @@ async fn start_session_with_timeline(
     refuse_legacy_start_while_hidden(use_encoder_bridge, state.screen_privacy.view().hidden)?;
     refuse_legacy_start_with_camera_effect(use_encoder_bridge, &params)?;
     refuse_legacy_start_with_srt_camera(use_encoder_bridge, &params)?;
+    // Plan 283: FFmpeg's own display grab leaves no window out on macOS.
+    let display_grab = (cfg!(target_os = "macos") && !use_encoder_bridge)
+        .then(|| crate::compositor::blind_spots::hold_for_display_grab(&state));
     // Plan 258 S3: the session's layout carries the camera's background; the
     // live camera's stage takes it before the session reads a frame.
     crate::preview_camera::apply_camera_background(&state, &params.layout).await;
@@ -8439,6 +8446,7 @@ async fn start_session_with_timeline(
         capture_epoch: video_epoch.clone(),
         capture_started_fallback: Instant::now(),
         voice_take: (gate_still_by_design && output_path.is_some()).then(VoiceTakeJoin::default),
+        _display_grab: display_grab,
         mode: mode.to_string(),
         audio_tracks,
         pipeline,
@@ -42112,6 +42120,7 @@ mod tests {
             capture_epoch: Arc::new(std::sync::OnceLock::new()),
             capture_started_fallback: Instant::now(),
             voice_take: None,
+            _display_grab: None,
             mode: "stream".to_string(),
             audio_tracks: Vec::new(),
             pipeline: RecordingPipeline::new(false, true, &[]),
@@ -53724,6 +53733,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             capture_epoch: Arc::new(std::sync::OnceLock::new()),
             capture_started_fallback: Instant::now(),
             voice_take: None,
+            _display_grab: None,
             mode: "record".to_string(),
             audio_tracks: audio_tracks.clone(),
             pipeline: RecordingPipeline::new(true, false, &audio_tracks),

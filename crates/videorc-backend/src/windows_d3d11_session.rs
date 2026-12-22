@@ -1305,6 +1305,9 @@ mod runtime {
         live_background_budget_notice: bool,
         /// Plan 274 S5: Point's mark this tick, ticked with Focus zoom.
         point: Option<crate::say_point::PointFrame>,
+        /// Plan 283: a performance check or a scene glide, during which
+        /// nothing is said about what the camera covers.
+        blind_spots_paused: bool,
     }
     impl WindowsLiveSources {
         pub(crate) fn new(state: &crate::state::AppState, session_id: &str) -> Self {
@@ -1416,6 +1419,7 @@ mod runtime {
                 live_background_budget_notice,
                 // The session's tick sets it with the zoom (`snapshot`).
                 point: None,
+                blind_spots_paused: compositor.blind_spots_paused(Instant::now()),
                 camera,
                 capture,
                 confirmed,
@@ -3101,6 +3105,8 @@ mod runtime {
             hidden: false,
             span: screen_privacy.view().span,
         };
+        // Plan 283: from here on this loop's picture is the viewers' one.
+        let _blind_spots = live_sources.state.blind_spots.session_draws();
         let mut privacy_hidden = false;
         let mut privacy_resume_pending = false;
         let mut privacy_edge_hold_until: Option<Instant> = None;
@@ -3550,6 +3556,23 @@ mod runtime {
                     .as_ref()
                     .map(|frame| (frame.width, frame.height))
             };
+            // Plan 283: what the camera covers in this tick's picture.
+            if live_sources.state.blind_spots.enabled()
+                && let Some(committed) = committed.as_ref()
+            {
+                crate::compositor::blind_spots::publish_for_windows_tick(
+                    &live_sources.state,
+                    &committed.render_edit,
+                    (plan.primary.width, plan.primary.height),
+                    capture_dimensions,
+                    camera_frame
+                        .as_ref()
+                        .map(|frame| (frame.width, frame.height)),
+                    primary_live_background(committed).is_some()
+                        || committed.backgrounds.first().is_some_and(Option::is_some),
+                    committed.takeover_active || committed.blind_spots_paused,
+                );
+            }
             // Plan 274 S5: Point's mark under the banners, through the same
             // layers and uploads.
             let banner_frames = match committed.as_ref() {
@@ -4526,6 +4549,7 @@ mod runtime {
             live_background: None,
             live_background_budget_notice: false,
             point: None,
+            blind_spots_paused: false,
         };
         let primary = super::WindowsD3d11VideoPlan {
             width: 1280,
@@ -4719,6 +4743,7 @@ mod runtime {
                 live_background: Some(live_background.clone()),
                 live_background_budget_notice: false,
                 point: None,
+                blind_spots_paused: false,
             }
         };
         let primary = super::WindowsD3d11VideoPlan {
@@ -5514,6 +5539,7 @@ mod runtime {
             live_background: None,
             live_background_budget_notice: false,
             point: None,
+            blind_spots_paused: false,
         };
         let screen = Some((1920, 1080));
 
