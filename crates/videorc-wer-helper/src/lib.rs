@@ -168,14 +168,25 @@ fn write_cleanup_marker(marker: &std::path::Path) {
 
 /// One-time cleanup on the first start after updating past 0.39.11: removes
 /// only Videorc's own dump files (`videorc-backend-<pid>.dmp` and
-/// `videorc-backend-<pid>-wer.dmp`) directly inside `directory` whose `MDMP`
-/// header carries heap or indirectly-referenced-memory flags (written by
-/// versions without this fix).
+/// `videorc-backend-<pid>-wer.dmp`) directly inside `directory`, unless their
+/// 32-byte `MDMP` header is a valid header carrying none of the forbidden heap
+/// or indirectly-referenced-memory flags (so empty, truncated, or damaged
+/// legacy dumps are also removed, while clean dumps written by a fixed version
+/// stay).
 ///
-/// Never follows symlinks or reparse points, never recurses, leaves new dumps
-/// and foreign/text/JSON files intact, and swallows every I/O error so startup
-/// is never blocked. Returns the count of removed dump files.
+/// Never follows symlinks or reparse points, never recurses, leaves foreign
+/// and JSON/text files intact, retries at the next start if a matching file
+/// could not be opened or removed (for example while another process is still
+/// writing it), and swallows every I/O error so startup is never blocked.
+/// Returns the count of removed dump files.
 pub fn cleanup_legacy_dumps(directory: &std::path::Path) -> usize {
+    cleanup_legacy_dumps_with(directory, |path| std::fs::remove_file(path))
+}
+
+fn cleanup_legacy_dumps_with<F>(directory: &std::path::Path, mut remove: F) -> usize
+where
+    F: FnMut(&std::path::Path) -> std::io::Result<()>,
+{
     let Ok(dir_meta) = std::fs::symlink_metadata(directory) else {
         return 0;
     };
@@ -194,6 +205,7 @@ pub fn cleanup_legacy_dumps(directory: &std::path::Path) -> usize {
     let mut all_removed = true;
     for entry in entries {
         let Ok(entry) = entry else {
+            all_removed = false;
             continue;
         };
         let file_name = entry.file_name();
@@ -205,31 +217,32 @@ pub fn cleanup_legacy_dumps(directory: &std::path::Path) -> usize {
         }
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            all_removed = false;
             continue;
         };
         if !meta.file_type().is_file() || is_link_or_reparse_point(&meta) {
             continue;
         }
         let mut header = [0_u8; 32];
-        let is_legacy = match open_file_no_follow(&path) {
+        let keep_file = match open_file_no_follow(&path) {
             Ok(mut file) => {
                 let safe_handle = file.metadata().is_ok_and(|open_meta| {
                     open_meta.file_type().is_file() && !is_link_or_reparse_point(&open_meta)
                 });
                 if !safe_handle {
-                    false
+                    true
                 } else {
                     use std::io::Read;
                     file.read_exact(&mut header).is_ok()
-                        && minidump::is_legacy_leaky_dump_header(&header)
+                        && minidump::is_clean_fixed_dump_header(&header)
                 }
             }
             Err(_) => {
                 all_removed = false;
-                false
+                true
             }
         };
-        if !is_legacy {
+        if keep_file {
             continue;
         }
         // Re-check before unlinking so we never remove a symlink or directory.
@@ -239,7 +252,7 @@ pub fn cleanup_legacy_dumps(directory: &std::path::Path) -> usize {
         if !still_regular_file {
             continue;
         }
-        if std::fs::remove_file(&path).is_ok() {
+        if remove(&path).is_ok() {
             removed += 1;
         } else {
             all_removed = false;
@@ -315,6 +328,22 @@ pub mod minidump {
             return false;
         };
         flags & crate::FORBIDDEN_DUMP_MEMORY_BITS != 0
+    }
+
+    /// Whether the first 32 bytes are a valid `MDMP` minidump header whose
+    /// `Flags` carry none of the forbidden heap or indirectly-referenced-memory
+    /// bits (as written by versions with this fix).
+    pub fn is_clean_fixed_dump_header(header: &[u8]) -> bool {
+        let Some(signature) = read_u32(header, 0) else {
+            return false;
+        };
+        if signature != SIGNATURE {
+            return false;
+        }
+        let Some(flags) = read_u64(header, 24) else {
+            return false;
+        };
+        flags & crate::FORBIDDEN_DUMP_MEMORY_BITS == 0
     }
 
     /// Parses the header and key streams of a Windows minidump.
@@ -578,7 +607,7 @@ mod tests {
         let foreign_dmp = dir.join("other-app-3001.dmp");
         let wrong_pid = dir.join("videorc-backend-notapid.dmp");
         let text_report = dir.join("videorc-backend-3002.txt");
-        let non_mdmp = dir.join(in_process_dump_file_name(3003));
+        let extra_suffix = dir.join("videorc-backend-3003.dmp.bak");
         let nested_dir = dir.join(in_process_dump_file_name(3004));
         let nested_dump = nested_dir.join(in_process_dump_file_name(3005));
 
@@ -588,7 +617,7 @@ mod tests {
         std::fs::write(&foreign_dmp, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
         std::fs::write(&wrong_pid, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
         std::fs::write(&text_report, "crash summary").unwrap();
-        std::fs::write(&non_mdmp, b"plain text, not a minidump").unwrap();
+        std::fs::write(&extra_suffix, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
         std::fs::create_dir_all(&nested_dir).unwrap();
         std::fs::write(&nested_dump, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
 
@@ -599,9 +628,67 @@ mod tests {
         assert!(foreign_dmp.is_file());
         assert!(wrong_pid.is_file());
         assert!(text_report.is_file());
-        assert!(non_mdmp.is_file());
+        assert!(extra_suffix.is_file());
         assert!(nested_dir.is_dir());
         assert!(nested_dump.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_or_damaged_exact_name_dumps_are_removed() {
+        let fixed_flags = CRASH_DUMP_TYPE_BITS as u64;
+        let dir = temp_cleanup_dir("truncated");
+        let empty = dir.join(in_process_dump_file_name(3101));
+        let short = dir.join(in_process_dump_file_name(3102));
+        let damaged = dir.join(helper_dump_file_name(3103));
+        let clean_new = dir.join(in_process_dump_file_name(3104));
+
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&short, b"MDMPshort").unwrap();
+        std::fs::write(&damaged, [0_u8; 64]).unwrap();
+        std::fs::write(&clean_new, fake_mdmp_header(fixed_flags)).unwrap();
+
+        assert_eq!(cleanup_legacy_dumps(&dir), 3);
+        assert!(!empty.exists());
+        assert!(!short.exists());
+        assert!(!damaged.exists());
+        assert!(clean_new.is_file());
+        assert!(dir.join(LEGACY_DUMP_CLEANUP_MARKER).is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_legacy_dump_retries_on_next_start_while_keeping_new_dumps() {
+        const LEGACY_FLAGS: u64 = (CRASH_DUMP_TYPE_BITS as u64) | 0x40;
+        let fixed_flags = CRASH_DUMP_TYPE_BITS as u64;
+        let dir = temp_cleanup_dir("retry");
+        let legacy = dir.join(in_process_dump_file_name(3201));
+        let new_dump = dir.join(in_process_dump_file_name(3202));
+
+        std::fs::write(&legacy, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+        std::fs::write(&new_dump, fake_mdmp_header(fixed_flags)).unwrap();
+
+        // First start: removing the legacy dump fails (e.g., locked by another
+        // process). Cleanup leaves the marker unwritten so the next start retries.
+        let removed_first = cleanup_legacy_dumps_with(&dir, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated lock",
+            ))
+        });
+        assert_eq!(removed_first, 0);
+        assert!(legacy.is_file());
+        assert!(new_dump.is_file());
+        assert!(!dir.join(LEGACY_DUMP_CLEANUP_MARKER).exists());
+
+        // Second start: the lock is gone, so the legacy dump is removed, the
+        // marker is written, and the new dump stays intact.
+        assert_eq!(cleanup_legacy_dumps(&dir), 1);
+        assert!(!legacy.exists());
+        assert!(new_dump.is_file());
+        assert!(dir.join(LEGACY_DUMP_CLEANUP_MARKER).is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

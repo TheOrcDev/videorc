@@ -6,7 +6,9 @@
 //! containing neither marker.
 //!
 //! Ignored by default: it needs WER enabled on the host, crashes a process
-//! on purpose, and writes an HKCU value it removes again. Run it with
+//! on purpose, and writes an HKCU value it removes again. Start it from a
+//! logged-in Windows desktop session (WER does not report crashes started from
+//! a non-interactive SSH session / Session 0). Run it with
 //! `cargo test -p videorc-wer-helper --test heap_corruption_dump -- --ignored`
 //! after `cargo build -p videorc-wer-helper` built the DLL.
 #![cfg(windows)]
