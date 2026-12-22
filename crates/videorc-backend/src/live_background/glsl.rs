@@ -318,6 +318,11 @@ mod tests {
             assert!(body.contains(step), "{function}{body}");
             assert!(!body.contains("i + vec2(") && !body.contains("i + float2("));
         }
+        // A GLSL ES fragment shader's `int` is 16-bit unless it says so, and
+        // the cells pass 32,767 when a stream runs for hours.
+        for source in [SIDE_RAYS, LINE_WAVES] {
+            assert!(source.contains("\nprecision highp int;\n"));
+        }
     }
 
     #[test]
