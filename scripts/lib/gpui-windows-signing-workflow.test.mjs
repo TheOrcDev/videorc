@@ -229,8 +229,27 @@ test('NSIS is unpacked only with the lockfile’s 7zip-bin, itself hash-checked'
   )
 })
 
-test('Plan 280: gpui-build secret-scans, encrypts, deletes plain zip, and uploads only encrypted PDB symbols for 1 day', () => {
+test('Plan 280: gpui-build checks public key up front, secret-scans, encrypts, deletes plain zip, and uploads only encrypted PDB symbols for 1 day', () => {
   const build = sign.jobs['gpui-build']
+  const names = build.steps.map((step) => step.name)
+  const sourceStep = build.steps.find((step) =>
+    /^Verify the source is on protected main/.test(step.name)
+  )
+  assert.match(sourceStep.run, /config\/release-windows-symbols-public\.pem/)
+  assert.match(sourceStep.run, /PRIVATE\\s\+KEY/)
+  const checkKeyStep = build.steps.find((step) =>
+    /^Validate Windows symbols encryption public key/.test(step.name)
+  )
+  assert.ok(checkKeyStep, 'missing early public key validation step')
+  assert.ok(
+    names.indexOf(checkKeyStep.name) <
+      names.findIndex((name) => /^Build unsigned GPUI staging payload/.test(name)),
+    'public key validation must run before the Rust/FFmpeg build'
+  )
+  assert.match(
+    checkKeyStep.run,
+    /encrypt-gpui-symbols\.mjs --check-key --public-key config\/release-windows-symbols-public\.pem/
+  )
   const buildStep = build.steps.find((step) =>
     /^Build unsigned GPUI staging payload/.test(step.name)
   )

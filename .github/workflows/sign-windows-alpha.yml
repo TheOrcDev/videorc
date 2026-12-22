@@ -539,6 +539,16 @@ jobs:
           if ($env:VIDEORC_RELEASE_ID -cnotmatch "^$escaped-beta\.[1-9][0-9]*$") {
             throw "release_id $env:VIDEORC_RELEASE_ID does not name version $version as a GPUI Beta (use $version-beta.N)."
           }
+          # Plan 280: fail fast before tool setup or compilation if the Windows
+          # symbols public key is missing or contains private key material.
+          $pubKeyPath = 'config/release-windows-symbols-public.pem'
+          if (-not (Test-Path -LiteralPath $pubKeyPath)) {
+            throw "Missing Windows symbols public key: $pubKeyPath (refusing to build without encryption)."
+          }
+          $pubKeyText = Get-Content -Raw -LiteralPath $pubKeyPath
+          if ($pubKeyText -match 'PRIVATE\s+KEY') {
+            throw "Refusing private key material at $pubKeyPath."
+          }
           "source_sha=$actual" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Cache capture FFmpeg sources
@@ -558,6 +568,12 @@ jobs:
         with:
           node-version: 24.6.0
           cache: pnpm
+      - name: Validate Windows symbols encryption public key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/encrypt-gpui-symbols.mjs --check-key --public-key config/release-windows-symbols-public.pem
+          if ($LASTEXITCODE -ne 0) { throw 'Windows symbols public key validation failed.' }
       - name: Set up Rust
         shell: pwsh
         run: |

@@ -49,7 +49,7 @@ import {
   findOwnTextSymbolAddressesFromNm,
   parseMachoDebugLineSizeFromOtool,
   parseMachoUuidFromDwarfdump,
-  parseOwnSourceLocationFromDwarfdump,
+  parseOwnSourceLocationFromAtos,
   resolveBuildSourceCommit
 } from './lib/gpui-release-symbols.mjs'
 import { minosProblems, minosSummary } from './lib/macos-minos.mjs'
@@ -252,29 +252,29 @@ async function main() {
       )
     }
     // Confirm our own crate's functions (not just Rust's std library) resolve
-    // to a real apps/ or crates/ .rs file and positive line number.
+    // to a real apps/ or crates/ .rs file and positive line number using
+    // `atos -fullPath` (unlike `dwarfdump --lookup`, `atos -fullPath` prints
+    // the full source path).
     const sampleAddrs = await findOwnTextSymbolAddressesFromNm({
       nmCommand: '/usr/bin/nm',
       filePath: dwarfFile,
-      binaryName: name
+      binaryName: name,
+      limit: 128
     })
     if (sampleAddrs.length === 0) {
       throw new Error(
         `${dsymPath} has no Videorc text symbols in nm output (refusing to archive symbols)`
       )
     }
-    let ownLoc = null
-    for (const addr of sampleAddrs) {
-      const lookup = execFileSync('/usr/bin/dwarfdump', ['--lookup', addr, dsymPath], {
-        encoding: 'utf8',
-        stdio: 'pipe'
-      })
-      ownLoc = parseOwnSourceLocationFromDwarfdump(lookup)
-      if (ownLoc) break
-    }
+    const atosOut = execFileSync('/usr/bin/atos', ['-fullPath', '-o', dwarfFile, ...sampleAddrs], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+      maxBuffer: 16 * 1024 * 1024
+    })
+    const ownLoc = parseOwnSourceLocationFromAtos(atosOut)
     if (!ownLoc) {
       throw new Error(
-        `${dsymPath} failed own-crate line-number verification (dwarfdump --lookup resolved no apps/ or crates/ .rs:line for ${name})`
+        `${dsymPath} failed own-crate line-number verification (atos -fullPath resolved no apps/ or crates/ .rs:line for ${name})`
       )
     }
     manifestEntries.push({

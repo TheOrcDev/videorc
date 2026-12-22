@@ -21,7 +21,7 @@ import {
   parseMachoDebugLineSizeFromOtool,
   parseMachoUuidFromDwarfdump,
   parseOwnSourceLocationFromAddr2line,
-  parseOwnSourceLocationFromDwarfdump,
+  parseOwnSourceLocationFromAtos,
   parseOwnTextSymbolFromNmLine,
   parsePeCodeviewId,
   planPrivateSymbolsUpload,
@@ -211,22 +211,34 @@ test('own-crate symbol resolution accepts Videorc files:lines and rejects std-on
     ),
     null
   )
+  assert.equal(
+    parseOwnSourceLocationFromAddr2line(
+      'core_arch::x86::sse2\n/home/orcdev/.rustup/toolchains/stable/lib/rustlib/src/rust/library/stdarch/crates/core_arch/src/x86/sse2.rs:42\n'
+    ),
+    null
+  )
 
   assert.equal(
-    parseOwnSourceLocationFromDwarfdump(
-      "0x0000000100123456: Lookup 0x100123456:\n  Line info: file '/Users/orc/videorc/apps/videorc/src/main.rs', line 1071, column 5\n"
+    parseOwnSourceLocationFromAtos(
+      'videorc_app_core::app_crash_log::record_panic_info (in Videorc) (/Users/orc/videorc/crates/videorc-app-core/src/app_crash_log.rs:412)\n'
     ),
-    'apps/videorc/src/main.rs:1071'
+    'crates/videorc-app-core/src/app_crash_log.rs:412'
   )
   assert.equal(
-    parseOwnSourceLocationFromDwarfdump(
-      "  Line info: file '/rustc/abc123/library/std/src/panicking.rs', line 80\n"
+    parseOwnSourceLocationFromAtos(
+      'std::panicking::begin_panic (in Videorc) (/rustc/abc123/library/std/src/panicking.rs:80)\n'
     ),
     null
   )
   assert.equal(
-    parseOwnSourceLocationFromDwarfdump(
-      "  Line info: file '/Users/orc/videorc/apps/videorc/src/main.rs', line 0\n"
+    parseOwnSourceLocationFromAtos(
+      'core_arch::arm (in Videorc) (/Users/orc/.rustup/toolchains/stable/lib/rustlib/src/rust/library/stdarch/crates/core_arch/src/arm/neon.rs:12)\n'
+    ),
+    null
+  )
+  assert.equal(
+    parseOwnSourceLocationFromAtos(
+      'Videorc::main (in Videorc) (/Users/orc/videorc/apps/videorc/src/main.rs:0)\n'
     ),
     null
   )

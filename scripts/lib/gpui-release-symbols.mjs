@@ -243,9 +243,19 @@ export function parseMachoDebugLineSizeFromOtool(output) {
   return 0
 }
 
-const OWN_RS_PATH_WITH_LINE = /(?:^|[\\/])((?:apps|crates)[\\/][^:'"\s]+\.rs):([1-9]\d*)\b/
-const DWARFDUMP_LINE_INFO =
-  /file[:\s]+['"]([^'"]*(?:^|[\\/])((?:apps|crates)[\\/][^'"]+\.rs))['"],\s*line\s+([1-9]\d*)\b/i
+const OWN_RS_PATH_WITH_LINE = /(?:^|[\\/])((?:apps|crates)[\\/][^:'"()\s]+\.rs):([1-9]\d*)\b/
+const ATOS_FULL_PATH_WITH_LINE =
+  /\(([^()]*?(?:^|[\\/])((?:apps|crates)[\\/][^()':"\s]+\.rs):([1-9]\d*))\)/
+
+function isExcludedToolchainPath(text) {
+  const normalized = String(text ?? '').replaceAll('\\', '/')
+  return (
+    normalized.includes('/.cargo/') ||
+    normalized.includes('/.rustup/') ||
+    normalized.includes('/rustc/') ||
+    normalized.includes('/library/')
+  )
+}
 
 /**
  * Parses one line of `nm` output and returns `{ addr, symbol }` when it is a
@@ -262,13 +272,14 @@ export function parseOwnTextSymbolFromNmLine(line, needles) {
 /**
  * Streams `nm` over a `.debug` or `.dSYM` DWARF binary (avoiding multi-tens-of-MB
  * stdout buffering) and returns up to `limit` unique text-symbol addresses
- * belonging to our own crates.
+ * belonging to our own crates. Defaults to 128 samples so monomorphized std
+ * wrappers cannot crowd out our own source files.
  */
 export async function findOwnTextSymbolAddressesFromNm({
   nmCommand = 'nm',
   filePath,
   binaryName,
-  limit = 8
+  limit = 128
 }) {
   const needles = OWN_CRATE_SYMBOL_NEEDLES[binaryName]
   if (!needles) {
@@ -311,13 +322,13 @@ export async function findOwnTextSymbolAddressesFromNm({
 /**
  * Verifies that `addr2line` output contains at least one Videorc source file
  * (`apps/...` or `crates/...`) with a positive line number (never `:?`, `:0`,
- * or `std`-only `/rustc/...` paths). Returns `file:line` or `null`.
+ * `/library/...`, `/.cargo/...`, or `/rustc/...` paths). Returns `file:line`
+ * or `null`.
  */
 export function parseOwnSourceLocationFromAddr2line(output) {
   for (const rawLine of String(output ?? '').split(/\r?\n/)) {
     const line = rawLine.trim()
-    if (!line || line.includes('/.cargo/') || line.includes('\\.cargo\\')) continue
-    if (line.startsWith('/rustc/') || line.includes('/library/std/')) continue
+    if (!line || isExcludedToolchainPath(line)) continue
     const match = OWN_RS_PATH_WITH_LINE.exec(line)
     if (match) return `${match[1]}:${match[2]}`
   }
@@ -325,16 +336,20 @@ export function parseOwnSourceLocationFromAddr2line(output) {
 }
 
 /**
- * Verifies that macOS `dwarfdump --lookup <addr> <dsym>` output contains line
- * info for a Videorc source file (`apps/...` or `crates/...`) with a positive
- * line number. Returns `file:line` or `null`.
+ * Verifies that macOS `atos -fullPath -o <dSYM DWARF binary> <addrs...>` output
+ * contains at least one Videorc source file (`apps/...` or `crates/...`) with
+ * a positive line number (never `:0`, `/library/...`, `/.cargo/...`, or
+ * `/rustc/...`). Returns `file:line` or `null`.
  */
-export function parseOwnSourceLocationFromDwarfdump(output) {
+export function parseOwnSourceLocationFromAtos(output) {
   for (const rawLine of String(output ?? '').split(/\r?\n/)) {
     const line = rawLine.trim()
-    if (!line || line.includes('/.cargo/') || line.startsWith('/rustc/')) continue
-    const match = DWARFDUMP_LINE_INFO.exec(line)
-    if (match) return `${match[2]}:${match[3]}`
+    if (!line) continue
+    const match = ATOS_FULL_PATH_WITH_LINE.exec(line)
+    if (!match) continue
+    const fullPath = match[1]
+    if (isExcludedToolchainPath(fullPath)) continue
+    return `${match[2]}:${match[3]}`
   }
   return null
 }

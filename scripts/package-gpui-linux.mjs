@@ -360,7 +360,8 @@ async function main() {
       // to a real apps/ or crates/ .rs file and positive line number.
       const sampleAddrs = await findOwnTextSymbolAddressesFromNm({
         filePath: debugFile,
-        binaryName: name
+        binaryName: name,
+        limit: 128
       })
       if (sampleAddrs.length === 0) {
         throw new Error(

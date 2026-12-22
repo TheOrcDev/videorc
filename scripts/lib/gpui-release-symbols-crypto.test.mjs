@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { SYMBOLS_MANIFEST_FILENAME, buildSymbolsManifest } from './gpui-release-symbols.mjs'
 import {
@@ -74,7 +74,22 @@ test('encrypt/decrypt round trip succeeds and refuses wrong key, tampered bytes,
           outputPath: encPath,
           publicKeyPath: badPem
         }),
-      /expected an RSA PUBLIC KEY PEM/
+      /expected exactly one BEGIN PUBLIC KEY PEM block/
+    )
+    // Concatenated multi-block PEM must be refused.
+    const multiPem = join(dir, 'multi.pem')
+    writeFileSync(
+      multiPem,
+      `${readFileSync(keyA.publicKeyPath, 'utf8')}\n${readFileSync(keyB.publicKeyPath, 'utf8')}`
+    )
+    await assert.rejects(
+      () =>
+        encryptSymbolsArchive({
+          inputPath: plainPath,
+          outputPath: encPath,
+          publicKeyPath: multiPem
+        }),
+      /expected exactly one BEGIN PUBLIC KEY PEM block/
     )
     // A private key file passed to the public key loader MUST be refused.
     await assert.rejects(
@@ -229,6 +244,31 @@ test('CLI encrypt-gpui-symbols --delete-input -> decrypt-and-upload-gpui-symbols
     const manifestPath = join(dir, SYMBOLS_MANIFEST_FILENAME)
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
 
+    // 0. --check-key validates the public key and refuses private keys up front.
+    const okKeyRun = spawnSync(
+      process.execPath,
+      [
+        join(repoRoot, 'scripts/encrypt-gpui-symbols.mjs'),
+        '--check-key',
+        '--public-key',
+        key.publicKeyPath
+      ],
+      { encoding: 'utf8' }
+    )
+    assert.equal(okKeyRun.status, 0, okKeyRun.stderr + okKeyRun.stdout)
+    const badKeyRun = spawnSync(
+      process.execPath,
+      [
+        join(repoRoot, 'scripts/encrypt-gpui-symbols.mjs'),
+        '--check-key',
+        '--public-key',
+        key.privateKeyPath
+      ],
+      { encoding: 'utf8' }
+    )
+    assert.equal(badKeyRun.status, 1)
+    assert.match(badKeyRun.stderr, /refusing private key material/)
+
     // 1. Encrypt and delete plaintext zip + sidecar (as gpui-build does).
     const encRun = spawnSync(
       process.execPath,
@@ -332,5 +372,40 @@ test('CLI encrypt-gpui-symbols --delete-input -> decrypt-and-upload-gpui-symbols
   } finally {
     rmSync(dir, { recursive: true, force: true })
     rmSync(targetDir, { recursive: true, force: true })
+  }
+})
+
+test('withSignalCleanedTempDir removes plaintext temp folder on SIGTERM and SIGINT', async () => {
+  const cryptoUrl = pathToFileURL(
+    join(repoRoot, 'scripts/lib/gpui-release-symbols-crypto.mjs')
+  ).href
+  for (const [signal, expectedCode] of [
+    ['SIGTERM', 143],
+    ['SIGINT', 130]
+  ]) {
+    const child = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { writeFileSync } from 'node:fs'; import { join } from 'node:path'; import { withSignalCleanedTempDir } from ${JSON.stringify(cryptoUrl)}; await withSignalCleanedTempDir('videorc-sym-sig-', async (dir) => { writeFileSync(join(dir, 'plain.zip.partial'), 'secret-pdb-bytes'); console.log(dir); await new Promise((resolve) => setTimeout(resolve, 30_000)); });`
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    )
+    const tempDir = await new Promise((resolve, reject) => {
+      let out = ''
+      child.stdout.on('data', (chunk) => {
+        out += chunk.toString('utf8')
+        const line = out.trim()
+        if (line) resolve(line)
+      })
+      child.on('error', reject)
+      child.on('exit', (code) => reject(new Error(`child exited early (${code})`)))
+    })
+    assert.equal(existsSync(join(tempDir, 'plain.zip.partial')), true)
+    child.kill(signal)
+    const exitCode = await new Promise((resolve) => child.on('exit', resolve))
+    assert.equal(exitCode, expectedCode, signal)
+    assert.equal(existsSync(tempDir), false, `${signal} must delete temp directory`)
   }
 })

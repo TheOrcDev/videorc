@@ -16,11 +16,16 @@ import { resolve } from 'node:path'
 
 import {
   SYMBOLS_PUBLIC_KEY_REPO_PATH,
-  encryptSymbolsArchive
+  encryptSymbolsArchive,
+  loadSymbolsPublicKey
 } from './lib/gpui-release-symbols-crypto.mjs'
 
 function parseArgs(argv) {
-  const options = { 'public-key': SYMBOLS_PUBLIC_KEY_REPO_PATH, deleteInput: false }
+  const options = {
+    'public-key': SYMBOLS_PUBLIC_KEY_REPO_PATH,
+    deleteInput: false,
+    checkKey: false
+  }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--') continue
@@ -29,6 +34,8 @@ function parseArgs(argv) {
       options[arg.slice(2)] = argv[++i]
     } else if (arg === '--delete-input') {
       options.deleteInput = true
+    } else if (arg === '--check-key') {
+      options.checkKey = true
     } else if (arg === '-h' || arg === '--help') {
       options.help = true
     } else {
@@ -42,7 +49,15 @@ async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
     console.log(
-      'node scripts/encrypt-gpui-symbols.mjs --input <symbols.zip> --output <symbols.zip.enc> [--public-key <pem>] [--delete-input]'
+      'node scripts/encrypt-gpui-symbols.mjs (--check-key | --input <symbols.zip> --output <symbols.zip.enc> [--delete-input]) [--public-key <pem>]'
+    )
+    return
+  }
+  const publicKeyPath = resolve(options['public-key'])
+  if (options.checkKey) {
+    const key = loadSymbolsPublicKey(publicKeyPath)
+    console.log(
+      `[encrypt-gpui-symbols] OK public key ${publicKeyPath} (${key.asymmetricKeyDetails?.modulusLength}-bit RSA)`
     )
     return
   }
@@ -51,7 +66,6 @@ async function main() {
   }
   const inputPath = resolve(options.input)
   const outputPath = resolve(options.output)
-  const publicKeyPath = resolve(options['public-key'])
   const result = await encryptSymbolsArchive({ inputPath, outputPath, publicKeyPath })
   if (options.deleteInput) {
     rmSync(inputPath, { force: true })

@@ -26,19 +26,21 @@ import {
   randomBytes
 } from 'node:crypto'
 import {
+  closeSync,
   createReadStream,
   createWriteStream,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
   renameSync,
   rmSync,
-  statSync,
-  closeSync
+  statSync
 } from 'node:fs'
-import { dirname } from 'node:path'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 
 export const SYMBOLS_ENVELOPE_MAGIC = Buffer.from('VRCENC01', 'ascii')
@@ -65,8 +67,11 @@ export function loadSymbolsPublicKey(publicKeyPath) {
       `refusing private key material at public key path ${publicKeyPath} (a private key must never be stored in the repo)`
     )
   }
-  if (!/-----BEGIN (?:RSA )?PUBLIC KEY-----/.test(pem)) {
-    throw new Error(`expected an RSA PUBLIC KEY PEM at ${publicKeyPath}`)
+  const beginBlocks = pem.match(/-----BEGIN PUBLIC KEY-----/g) ?? []
+  const endBlocks = pem.match(/-----END PUBLIC KEY-----/g) ?? []
+  const anyBeginBlocks = pem.match(/-----BEGIN [A-Z0-9 ]+-----/g) ?? []
+  if (beginBlocks.length !== 1 || endBlocks.length !== 1 || anyBeginBlocks.length !== 1) {
+    throw new Error(`expected exactly one BEGIN PUBLIC KEY PEM block at ${publicKeyPath}`)
   }
   let key
   try {
@@ -321,5 +326,38 @@ export async function decryptSymbolsArchive({
     throw error
   } finally {
     dek.fill(0)
+  }
+}
+
+/**
+ * Creates a temporary directory and removes it on normal completion, errors,
+ * `SIGINT` (Ctrl-C), and `SIGTERM` so interrupted decryptions never leave
+ * plaintext symbol archives behind.
+ */
+export async function withSignalCleanedTempDir(prefix, fn) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const cleanup = () => {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // Best-effort cleanup on exit/signal.
+    }
+  }
+  const onSigint = () => {
+    cleanup()
+    process.exit(130)
+  }
+  const onSigterm = () => {
+    cleanup()
+    process.exit(143)
+  }
+  process.once('SIGINT', onSigint)
+  process.once('SIGTERM', onSigterm)
+  try {
+    return await fn(dir)
+  } finally {
+    process.removeListener('SIGINT', onSigint)
+    process.removeListener('SIGTERM', onSigterm)
+    cleanup()
   }
 }

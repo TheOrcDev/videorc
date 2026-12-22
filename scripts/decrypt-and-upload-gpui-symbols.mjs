@@ -13,8 +13,7 @@
 //       --release-id <V>-beta.<N> --source-commit <sha> \
 //       [--dry-run | --fake-target DIR | --upload --confirm-release-id <V>-beta.<N>]
 
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 import { createFakeS3Target } from './lib/fake-s3-target.mjs'
@@ -28,7 +27,8 @@ import {
 } from './lib/gpui-release-symbols.mjs'
 import {
   SYMBOLS_PRIVATE_KEY_ENV,
-  decryptSymbolsArchive
+  decryptSymbolsArchive,
+  withSignalCleanedTempDir
 } from './lib/gpui-release-symbols-crypto.mjs'
 import { planReleaseUploadOrigins } from './lib/release-upload-origins.mjs'
 
@@ -102,8 +102,7 @@ async function main() {
   }
   const archiveFilename = assertSymbolsArchiveFilename(options.platform, manifest.archive)
 
-  const scratchDir = mkdtempSync(join(tmpdir(), 'videorc-symbols-decrypt-'))
-  try {
+  await withSignalCleanedTempDir('videorc-symbols-decrypt-', async (scratchDir) => {
     const decryptedPath = join(scratchDir, archiveFilename)
     const decrypted = await decryptSymbolsArchive({
       inputPath: resolve(options.encrypted),
@@ -182,9 +181,7 @@ async function main() {
     console.log(
       `[release:symbols:decrypt-upload] PASS: archived privately under ${plan.prefix}/ on ${originPlan.reachable.map((o) => o.name).join(', ')}`
     )
-  } finally {
-    rmSync(scratchDir, { recursive: true, force: true })
-  }
+  })
 }
 
 main().catch((error) => {
