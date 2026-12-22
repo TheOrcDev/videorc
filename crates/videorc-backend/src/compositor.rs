@@ -2894,10 +2894,19 @@ fn focus_zoom_legs(
     }
 }
 
-/// Plan 274 S1: whether Point can read a pointer here (macOS, Windows,
-/// Linux X11; plan 269 S6), or the debug pointer (`test.focusZoom.pointer`) on any platform.
-fn point_pointer_readable(focus_zoom: &crate::focus_zoom::FocusZoomControl) -> bool {
-    crate::focus_zoom_pointer::platform_supported() || focus_zoom.pointer_override().is_some()
+/// Plan 274 S1: whether Point can place the pointer on what `snapshot`
+/// captures (plan 269 S6: as Focus zoom, not over a window shared through
+/// Linux's portal). The debug pointer (`test.focusZoom.pointer`) always can.
+fn point_pointer(
+    focus_zoom: &crate::focus_zoom::FocusZoomControl,
+    snapshot: Option<&CompositorSceneSnapshot>,
+) -> crate::focus_zoom_pointer::PointerPlatform {
+    if focus_zoom.pointer_override().is_some() {
+        return crate::focus_zoom_pointer::PointerPlatform::Readable;
+    }
+    crate::focus_zoom_pointer::availability_for(
+        snapshot.and_then(|snapshot| snapshot.selected_sources.as_ref()),
+    )
 }
 
 /// Plan 274 S1: advance Point one tick against the program scene (before
@@ -2924,7 +2933,7 @@ fn point_frame_for_tick(
         hidden: state.screen_privacy.view().hidden,
         takeover,
         benchmark,
-        pointer_readable: point_pointer_readable(focus_zoom),
+        pointer: point_pointer(focus_zoom, snapshot),
     };
     let result = control.tick(
         crate::say_point::PointTick {
@@ -3842,12 +3851,30 @@ impl CompositorRuntime {
 
 /// Plan 269 (Neon review): after Hide screen, Show, or anything else that
 /// changes whether a zoom can run, settle it at once and tell the app. A
-/// hide must not leave a zoom armed to come back on Show.
+/// hide must not leave a zoom armed to come back on Show. Point's reason
+/// turns on the same things, so it is told here too (plan 274).
 pub async fn settle_focus_zoom(state: &AppState) {
     let hidden = state.screen_privacy.view().hidden;
-    let status = state.compositor.lock().await.settle_focus_zoom(hidden);
-    if let Some(status) = status {
-        state.emit_event(crate::focus_zoom::CHANGED_EVENT, status);
+    let (zoom, point) = {
+        let compositor = state.compositor.lock().await;
+        (
+            compositor.settle_focus_zoom(hidden),
+            compositor.settle_point(hidden),
+        )
+    };
+    emit_settled(state, zoom, point);
+}
+
+fn emit_settled(
+    state: &AppState,
+    zoom: Option<crate::protocol::FocusZoomStatus>,
+    point: Option<crate::protocol::PointStatus>,
+) {
+    if let Some(zoom) = zoom {
+        state.emit_event(crate::focus_zoom::CHANGED_EVENT, zoom);
+    }
+    if let Some(point) = point {
+        state.emit_event(crate::say_point::CHANGED_EVENT, point);
     }
 }
 
@@ -3929,7 +3956,7 @@ impl CompositorRuntime {
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.active_screen.is_some()),
             benchmark: self.benchmark_scene.is_some(),
-            pointer_readable: point_pointer_readable(&self.focus_zoom),
+            pointer: point_pointer(&self.focus_zoom, self.scene.as_ref()),
         }
     }
 
@@ -3938,7 +3965,7 @@ impl CompositorRuntime {
     /// then (Neon review, #3282).
     pub(crate) fn point_marks_can_show(&self, hidden: bool) -> bool {
         crate::say_point::unavailable_reason(crate::say_point::PointWorld {
-            pointer_readable: true,
+            pointer: crate::focus_zoom_pointer::PointerPlatform::Readable,
             ..self.point_world(hidden)
         })
         .is_none()
@@ -3946,6 +3973,12 @@ impl CompositorRuntime {
 
     fn point_status(&self, hidden: bool) -> crate::protocol::PointStatus {
         self.point.status(self.point_world(hidden), Instant::now())
+    }
+
+    /// Point's status when why it can't mark changed and clients have not
+    /// heard it.
+    fn settle_point(&self, hidden: bool) -> Option<crate::protocol::PointStatus> {
+        self.point.settle(self.point_world(hidden), Instant::now())
     }
 }
 
@@ -7392,13 +7425,13 @@ async fn update_compositor_scene_with_selection_and_prepare_hook(
         compositor.reap_editor_draft(now);
         // Plan 269 (Neon review): a scene without a screen ends a zoom now,
         // and a scene edit that changes whether one can run is told.
-        let zoom = compositor.settle_focus_zoom(state.screen_privacy.view().hidden);
-        (compositor.status.clone(), zoom)
+        let hidden = state.screen_privacy.view().hidden;
+        let zoom = compositor.settle_focus_zoom(hidden);
+        let point = compositor.settle_point(hidden);
+        (compositor.status.clone(), zoom, point)
     };
-    let (status, zoom) = status;
-    if let Some(zoom) = zoom {
-        state.emit_event(crate::focus_zoom::CHANGED_EVENT, zoom);
-    }
+    let (status, zoom, point) = status;
+    emit_settled(state, zoom, point);
     state.emit_event("compositor.status", status.clone());
     status
 }
@@ -18751,7 +18784,7 @@ mod tests {
         point.tick(
             crate::say_point::PointTick {
                 world: crate::say_point::PointWorld {
-                    pointer_readable: true,
+                    pointer: crate::focus_zoom_pointer::PointerPlatform::Readable,
                     ..compositor.point_world(false)
                 },
                 selection: snapshot
@@ -24473,6 +24506,53 @@ mod tests {
             crate::say_point_ocr::Named::Ignored
         };
         assert_eq!(named, expected);
+    }
+
+    /// Point places the pointer where Focus zoom does: not over a window
+    /// shared on Linux, where it marked nothing and gave no reason.
+    #[test]
+    fn point_and_focus_zoom_place_the_pointer_alike() {
+        use crate::focus_zoom_pointer::{PointerPlatform, availability, availability_for};
+        let focus_zoom = crate::focus_zoom::FocusZoomControl::default();
+        let mut shared = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen:1"), None);
+        let sources = shared.selected_sources.as_mut().expect("sources");
+        sources.window_id = Some("window:portal:1".to_string());
+        let placed = point_pointer(&focus_zoom, Some(&shared));
+        assert_eq!(placed, availability_for(shared.selected_sources.as_ref()));
+        if cfg!(target_os = "linux") {
+            assert_ne!(placed, PointerPlatform::Readable);
+        } else {
+            assert_eq!(placed, availability());
+        }
+        focus_zoom.set_pointer_override(Some(crate::focus_zoom::SourcePoint { x: 0.5, y: 0.5 }));
+        assert_eq!(
+            point_pointer(&focus_zoom, Some(&shared)),
+            PointerPlatform::Readable
+        );
+    }
+
+    /// Lab check: a window picked while nothing draws. The app hears Point's
+    /// new reason with the scene, not on a later tick.
+    #[tokio::test]
+    async fn an_idle_scene_tells_points_new_reason() {
+        let state = test_state();
+        let before = point_status(&state).await;
+        assert_eq!(
+            before.unavailable_reason.as_deref(),
+            Some(crate::say_point::NO_SCREEN_REASON)
+        );
+        let mut events = state.events.subscribe();
+        load_idle(&state, &picked(None, Some("window:portal:window"))).await;
+        load_idle(&state, &picked(None, Some("window:portal:other"))).await;
+        let after = point_status(&state).await;
+        assert_ne!(after.unavailable_reason, before.unavailable_reason);
+        assert_eq!(after.available, focus_zoom_status(&state).await.available);
+        // Told once: the second window changes nothing for Point.
+        let told: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.event == crate::say_point::CHANGED_EVENT)
+            .map(|event| event.payload["unavailableReason"].clone())
+            .collect();
+        assert_eq!(told, [serde_json::json!(after.unavailable_reason)]);
     }
 
     /// The `point.notFound` payloads sent since the last call.

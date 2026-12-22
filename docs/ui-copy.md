@@ -222,7 +222,11 @@ setting's in `settings_page/mod.rs`.
   Premium and the key is not, so the Premium line adds one sentence:
   "Saying “look at this” is part of Videorc Premium. The Point here key
   works without it.", with "View Premium". Every line that says saying it
-  can't work ends by saying the key still does. A choice not built yet is
+  can't work ends by saying the key still does. Where the pointer can't be
+  found the popover says why in one line at its top, as Focus zoom's does:
+  over a window shared on Linux, "Point can't find the pointer over a shared
+  window here. Share the screen to point.", with "Naming things works."
+  where it does. A choice not built yet is
   shown off with "… comes in a later update." Names ("the Save button",
   "line 40", "where it says …", "the error at the bottom") need "Pointing
   and names"; where the screen can't be read yet that choice is off with

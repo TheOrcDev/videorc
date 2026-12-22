@@ -34,6 +34,7 @@ use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use crate::focus_zoom::{SourcePoint, base_source_index};
+use crate::focus_zoom_pointer::PointerPlatform;
 use crate::protocol::{
     PointHearing, PointListen, PointLook, PointSetParams, PointStatus, Scene, SourceSelection,
 };
@@ -66,6 +67,10 @@ pub const TAKEOVER_REASON: &str = "Point is off while a takeover screen is on ai
 pub const BENCHMARK_REASON: &str = "Point is off during a performance check.";
 pub const PLATFORM_REASON: &str =
     "Point here needs the pointer, and Videorc can't read it on this computer yet.";
+/// Shown for a window shared through the Linux desktop portal, which says
+/// nothing of where the window is, as Focus zoom's.
+pub const SHARED_WINDOW_REASON: &str =
+    "Point can't find the pointer over a shared window here. Share the screen to point.";
 
 // ---------------------------------------------------------------------------
 // Grammar
@@ -717,14 +722,14 @@ pub fn consent_to_store(consent: Option<bool>, signed_in: bool) -> Option<bool> 
 
 /// What decides whether a mark can show: the program scene, Hide screen, a
 /// takeover on air, a performance check, and whether the pointer can be
-/// read (macOS, or the debug pointer).
+/// placed on what the scene captures (always with the debug pointer).
 #[derive(Debug, Clone, Copy)]
 pub struct PointWorld<'a> {
     pub scene: Option<&'a Scene>,
     pub hidden: bool,
     pub takeover: bool,
     pub benchmark: bool,
-    pub pointer_readable: bool,
+    pub pointer: PointerPlatform,
 }
 
 /// Why a mark can't show right now, if it can't.
@@ -737,10 +742,13 @@ pub fn unavailable_reason(world: PointWorld<'_>) -> Option<&'static str> {
         Some(TAKEOVER_REASON)
     } else if world.scene.and_then(base_source_index).is_none() {
         Some(NO_SCREEN_REASON)
-    } else if !world.pointer_readable {
-        Some(PLATFORM_REASON)
     } else {
-        None
+        match world.pointer {
+            PointerPlatform::Readable => None,
+            PointerPlatform::SharedWindow => Some(SHARED_WINDOW_REASON),
+            // The app names Wayland itself.
+            PointerPlatform::Wayland | PointerPlatform::Unsupported => Some(PLATFORM_REASON),
+        }
     }
 }
 
@@ -781,8 +789,8 @@ struct PointState {
     hearing: PointHearing,
     /// The mark the last tick drew, which clients heard of.
     reported_mark: Option<u64>,
-    /// Why the last tick could not show a mark (`Some(None)`: it could;
-    /// `None` before the first tick).
+    /// Why a mark can't show, as clients last heard it (`Some(None)`: it
+    /// can; `None` before anyone asked and before the first tick).
     reported_reason: Option<Option<&'static str>>,
 }
 
@@ -999,7 +1007,7 @@ impl PointControl {
         state.reported_reason = Some(reason);
         if unavailable_reason(PointWorld {
             // The pointer check is the key's alone; the rest end a mark.
-            pointer_readable: true,
+            pointer: PointerPlatform::Readable,
             ..tick.world
         })
         .is_some()
@@ -1110,8 +1118,11 @@ impl PointControl {
 
     /// The status as clients see it.
     pub fn status(&self, world: PointWorld<'_>, now: Instant) -> PointStatus {
-        let state = self.lock();
+        let mut state = self.lock();
         let reason = unavailable_reason(world);
+        // Whoever asked first heard this one, so the next one is told. A
+        // later answer to one client leaves it: the others still wait.
+        state.reported_reason.get_or_insert(reason);
         PointStatus {
             enabled: state.settings.enabled,
             look: state.settings.look,
@@ -1126,6 +1137,23 @@ impl PointControl {
             listen: state.settings.listen,
             names_available: crate::say_point_ocr::available(),
         }
+    }
+
+    /// Tell clients a new reason a mark can't show right away, as Focus zoom
+    /// does: the next tick may never come while no run draws (lab check: a
+    /// window was shared and the app still said the scene had none). The
+    /// status, when clients have not heard its reason yet.
+    pub fn settle(&self, world: PointWorld<'_>, now: Instant) -> Option<PointStatus> {
+        let reason = unavailable_reason(world);
+        {
+            let mut state = self.lock();
+            // No client has asked yet: nothing to correct.
+            if state.reported_reason? == reason {
+                return None;
+            }
+            state.reported_reason = Some(reason);
+        }
+        Some(self.status(world, now))
     }
 
     #[cfg(test)]
@@ -1646,7 +1674,7 @@ mod tests {
             hidden: false,
             takeover: false,
             benchmark: false,
-            pointer_readable: true,
+            pointer: PointerPlatform::Readable,
         }
     }
 
@@ -2214,11 +2242,19 @@ mod tests {
         );
         assert_eq!(
             reason(PointWorld {
-                pointer_readable: false,
+                pointer: PointerPlatform::Unsupported,
                 ..world(&s)
             })
             .as_deref(),
             Some(PLATFORM_REASON)
+        );
+        assert_eq!(
+            reason(PointWorld {
+                pointer: PointerPlatform::SharedWindow,
+                ..world(&s)
+            })
+            .as_deref(),
+            Some(SHARED_WINDOW_REASON)
         );
         let ready = control.status(world(&s), now);
         assert!(ready.available && !ready.enabled && !ready.marking);
@@ -2349,7 +2385,7 @@ mod tests {
                 PointTick {
                     world: PointWorld {
                         scene: with_screen.then_some(&screen),
-                        pointer_readable: false,
+                        pointer: PointerPlatform::Unsupported,
                         ..world(&screen)
                     },
                     selection: None,
@@ -2366,5 +2402,48 @@ mod tests {
         );
         assert!(tick(true).available_changed);
         assert!(!tick(true).available_changed);
+    }
+
+    #[test]
+    fn a_new_reason_is_told_without_a_tick() {
+        // Lab check: the app asked with no screen in the scene, then a
+        // window was shared while no run drew.
+        let control = PointControl::default();
+        let screen = scene(SceneSourceKind::Window);
+        let now = Instant::now();
+        let shared = PointWorld {
+            pointer: PointerPlatform::SharedWindow,
+            ..world(&screen)
+        };
+        let empty = PointWorld {
+            scene: None,
+            ..shared
+        };
+        assert!(control.settle(shared, now).is_none(), "no client asked yet");
+        let asked = control.status(empty, now);
+        assert_eq!(asked.unavailable_reason.as_deref(), Some(NO_SCREEN_REASON));
+        // Another client's answer is not everyone's.
+        control.status(shared, now);
+        let told = control.settle(shared, now).expect("a new reason");
+        assert_eq!(
+            told.unavailable_reason.as_deref(),
+            Some(SHARED_WINDOW_REASON)
+        );
+        assert!(control.settle(shared, now).is_none(), "told once");
+
+        // The same when the first tick is what finds the new reason.
+        let control = PointControl::default();
+        control.status(empty, now);
+        let tick = control.tick(
+            PointTick {
+                world: shared,
+                selection: None,
+                pointer_override: None,
+                capturing: false,
+                now,
+            },
+            |_| None,
+        );
+        assert!(tick.available_changed);
     }
 }
