@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Role, ScrollEvent, StyleRefinement, Task,
-    WeakEntity, Window, WindowVisibility, actions, div, prelude::*, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Role, ScrollEvent, SharedString, StyleRefinement,
+    Task, WeakEntity, Window, WindowVisibility, actions, div, prelude::*, px,
 };
 use videorc_app_core::notes::{
     self, BACK_LINE, EDIT, FASTER, FontScale, HIDDEN_FROM_CAPTURE, MOTION, MOTION_LINES,
@@ -59,6 +59,11 @@ actions!(
 /// The play view's key context. The theme's plain D is off in it
 /// (`app::menus`): mid-take it would light up the reader's face.
 pub const PLAY_CONTEXT: &str = "NotesPlayer";
+/// The page itself, inside it: Space is Play and Pause there, and presses the
+/// button everywhere else.
+const PAGE_CONTEXT: &str = "NotesPage";
+/// The question before a text plays in a window that can't be hidden.
+const ASK_CONTEXT: &str = "NotesPlayAsk";
 /// The editor's side of the window, around its text field.
 pub const EDIT_CONTEXT: &str = "NotesEditor";
 
@@ -67,7 +72,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(secondary!("enter"), PlayNotes, Some("NotesEditor > Input")),
         KeyBinding::new(secondary!("enter"), PlayNotes, Some(EDIT_CONTEXT)),
-        KeyBinding::new("space", PlayOrPause, play),
+        KeyBinding::new("space", PlayOrPause, Some(PAGE_CONTEXT)),
         KeyBinding::new("up", LineBack, play),
         KeyBinding::new("down", LineForward, play),
         // Clickers send Page Up and Page Down, or the arrows.
@@ -78,9 +83,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("-", PaceDown, play),
         KeyBinding::new("=", PaceUp, play),
         KeyBinding::new("+", PaceUp, play),
+        KeyBinding::new("shift-=", PaceUp, play),
         KeyBinding::new("home", ToTheTop, play),
         KeyBinding::new(secondary!("up"), ToTheTop, play),
         KeyBinding::new("escape", BackToEditing, play),
+        KeyBinding::new("escape", BackToEditing, Some(ASK_CONTEXT)),
     ]);
 }
 
@@ -90,6 +97,10 @@ const CONTROLS_ROW: f32 = 44.0;
 const PROGRESS: f32 = 2.0;
 /// A press that moved less is a click.
 const CLICK: f32 = 4.0;
+/// A new pace is kept once the reader let go of the key.
+const SETTINGS_REST: Duration = Duration::from_millis(500);
+/// The most nodes a script is given to assistive technology in.
+const SPOKEN_PARTS: usize = 500;
 
 /// The play view's state, while it is up.
 pub struct Play {
@@ -98,6 +109,7 @@ pub struct Play {
     words: f32,
     header: Entity<Header>,
     controls: Entity<Controls>,
+    script: Entity<Script>,
     focus: FocusHandle,
     timer: Option<Task<()>>,
     /// Holds the display awake while the text moves.
@@ -107,6 +119,8 @@ pub struct Play {
     asks_first: bool,
     note: Option<&'static str>,
     controls_at: Instant,
+    /// Settings not on disk yet, and the wait before they are.
+    unsaved: Option<Task<()>>,
 }
 
 struct Press {
@@ -130,6 +144,40 @@ struct Shown {
     protected: bool,
     pinned: bool,
     wide: bool,
+}
+
+/// The script as assistive technology reads it: its paragraphs in order, as
+/// they stand. A view of its own, so a step of the text doesn't build it again.
+struct Script {
+    text: SharedString,
+}
+
+impl Render for Script {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let parts = spoken_parts(&self.text);
+        div()
+            .size_full()
+            .overflow_hidden()
+            .children(parts.into_iter().enumerate().map(|(index, words)| {
+                div()
+                    .id(("notes-paragraph", index))
+                    .role(Role::Paragraph)
+                    .aria_label(words)
+            }))
+    }
+}
+
+/// The paragraphs with words in them, a very long script's several to a part.
+fn spoken_parts(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines
+        .chunks(lines.len().div_ceil(SPOKEN_PARTS).max(1))
+        .map(|lines| lines.join("\n"))
+        .collect()
 }
 
 struct Header {
@@ -167,12 +215,14 @@ impl Play {
     ) -> Self {
         let words = notes::prompter::spoken_words(&text);
         let start = notes::prompter::start_from(&text, caret);
+        let text = SharedString::from(text);
+        let script = cx.new(|_| Script { text: text.clone() });
         let page = cx.new(|_| PrompterState::new(text));
         page.update(cx, |page, cx| {
             page.set_text_size(scale.px(), cx);
             page.set_place(start, window, cx);
         });
-        let focus = cx.focus_handle();
+        let focus = cx.focus_handle().tab_stop(true);
         window.focus(&focus, cx);
         let notes = cx.entity().downgrade();
         Self {
@@ -183,6 +233,7 @@ impl Play {
                 notes: notes.clone(),
             }),
             controls: cx.new(|_| Controls { notes, shown: None }),
+            script,
             focus,
             timer: None,
             awake: None,
@@ -190,6 +241,7 @@ impl Play {
             asks_first,
             note: None,
             controls_at: Instant::now(),
+            unsaved: None,
         }
     }
 
@@ -244,7 +296,7 @@ impl Notes {
         if text.trim().is_empty() {
             return;
         }
-        let settings = notes::prompter::load_settings(&self.frame.prefs());
+        let settings = notes::prompter::load_settings(&self.frame.prefs(), cx.reduce_motion());
         // Windows and a Mac hide the window; where nothing can, say so before
         // the first time.
         let asks_first = !self.capture_protected && !self.exposure_accepted;
@@ -267,6 +319,7 @@ impl Notes {
 
     /// Back to the editor, with the caret on the line that was being read.
     pub(super) fn stop_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_play_settings();
         let Some(play) = self.play.take() else {
             return;
         };
@@ -283,9 +336,16 @@ impl Notes {
         let Some(play) = &mut self.play else {
             return;
         };
-        let running = play.player.state().is_running();
-        play.awake = running.then(crate::app::sleep::Awake::hold);
-        play.timer = running.then(|| {
+        if !play.player.state().is_running() {
+            play.awake = None;
+            play.timer = None;
+            self.refresh_controls(window, cx);
+            return;
+        }
+        play.awake
+            .get_or_insert_with(crate::app::sleep::Awake::hold);
+        // A running one looks again soon enough by itself.
+        play.timer.get_or_insert_with(|| {
             cx.spawn_in(window, async move |this, cx| {
                 loop {
                     let again = this
@@ -334,13 +394,13 @@ impl Notes {
         let play = self.play.as_mut()?;
         if !play.player.state().is_running() {
             play.awake = None;
-            // The task ends by itself with this answer.
+            play.timer = None;
             return None;
         }
         tick.again
     }
 
-    fn refresh_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (scale, pinned) = (self.scale, self.pinned);
         let protected = self.capture_protected;
         let Some(play) = &mut self.play else {
@@ -406,13 +466,17 @@ impl Notes {
         cx.notify();
     }
 
-    pub(super) fn play_or_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The answer to the question, by its own button only.
+    fn play_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.play.as_ref().is_some_and(|play| play.asks_first) {
             self.exposure_accepted = true;
             self.start_playing(window, cx);
+            self.focus_page(window, cx);
             cx.notify();
-            return;
         }
+    }
+
+    pub(super) fn play_or_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reader(window, cx, |page, player, window| {
             if player.toggle(Instant::now()) {
                 return page.to_top(window);
@@ -438,7 +502,7 @@ impl Notes {
         self.go(window, cx, |page, window| page.step_rows(-1, window));
     }
 
-    pub(super) fn to_the_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn back_to_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.go(window, cx, |page, window| page.to_top(window));
     }
 
@@ -447,7 +511,7 @@ impl Notes {
             player.change_pace(steps, Instant::now());
             Moved::default()
         });
-        self.save_play_settings();
+        self.save_play_settings(cx);
     }
 
     fn set_motion(&mut self, motion: Motion, window: &mut Window, cx: &mut Context<Self>) {
@@ -455,14 +519,31 @@ impl Notes {
             player.set_motion(motion);
             Moved::default()
         });
-        self.save_play_settings();
+        self.save_play_settings(cx);
     }
 
-    fn save_play_settings(&self) {
-        if let Some(play) = &self.play {
+    fn save_play_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(play) = &mut self.play {
+            play.unsaved = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SETTINGS_REST).await;
+                let _ = this.update(cx, |notes, _| notes.flush_play_settings());
+            }));
+        }
+    }
+
+    pub(super) fn flush_play_settings(&mut self) {
+        if let Some(play) = &mut self.play
+            && play.unsaved.take().is_some()
+        {
             // A setting that isn't kept costs a click next time, no text.
             let _ = notes::prompter::save_settings(&self.frame.prefs(), play.settings());
         }
+    }
+
+    /// The byte the reader is at, for the caret.
+    pub(super) fn played_place(&self, window: &mut Window, cx: &mut App) -> Option<usize> {
+        let play = self.play.as_ref()?;
+        Some(play.page.update(cx, |page, _| page.place(window)))
     }
 
     /// The size control, here and in the editor: the same words stay on the
@@ -487,7 +568,17 @@ impl Notes {
         if *before == *text {
             return;
         }
+        // Nothing left to read: the empty editor says so.
+        if text.trim().is_empty() {
+            self.stop_playing(window, cx);
+            return;
+        }
         let added = text.starts_with(before.trim_end());
+        let text = SharedString::from(text);
+        play.script.update(cx, |script, cx| {
+            script.text = text.clone();
+            cx.notify();
+        });
         play.words = notes::prompter::spoken_words(&text);
         play.page
             .update(cx, |page, cx| page.set_text(text, added, window, cx));
@@ -595,7 +686,21 @@ impl Notes {
         let controls = PROGRESS + CONTROLS_ROW * rows + size::STATUS_BAR;
         let full = || StyleRefinement::default().w_full().flex_none();
         let count = play.player.count(Instant::now());
-        let words = play.page.read(cx).text().clone();
+        if play.asks_first {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .key_context(ASK_CONTEXT)
+                .track_focus(&play.focus)
+                .on_action(
+                    cx.listener(|this, _: &BackToEditing, window, cx| {
+                        this.stop_playing(window, cx)
+                    }),
+                )
+                .child(play.header.clone().cached(full().h(px(size::TOOLBAR))))
+                .child(self.asks_first(cx));
+        }
         let on = |act: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                 act(this, window, cx)
@@ -612,7 +717,6 @@ impl Notes {
             .flex()
             .flex_col()
             .key_context(PLAY_CONTEXT)
-            .track_focus(&play.focus)
             .on_action(key!(PlayOrPause, |this, window, cx| this
                 .play_or_pause(window, cx)))
             .on_action(key!(LineBack, |this, window, cx| this.line_back(window, cx)))
@@ -630,7 +734,7 @@ impl Notes {
             .on_action(key!(PaceDown, |this, window, cx| this
                 .change_pace(-1, window, cx)))
             .on_action(key!(PaceUp, |this, window, cx| this.change_pace(1, window, cx)))
-            .on_action(key!(ToTheTop, |this, window, cx| this.to_the_top(window, cx)))
+            .on_action(key!(ToTheTop, |this, window, cx| this.back_to_top(window, cx)))
             .on_action(key!(BackToEditing, |this, window, cx| this
                 .stop_playing(window, cx)))
             .child(play.header.clone().cached(full().h(px(size::TOOLBAR))))
@@ -639,8 +743,8 @@ impl Notes {
                     .id("notes-page")
                     .role(Role::Document)
                     .aria_label(PLAY_NAME)
-                    // Read as it stands: the moving lines are never announced.
-                    .aria_value(words)
+                    .key_context(PAGE_CONTEXT)
+                    .track_focus(&play.focus)
                     .relative()
                     .flex_1()
                     .min_h(px(0.))
@@ -650,11 +754,22 @@ impl Notes {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::page_pressed))
                     .on_mouse_move(cx.listener(Self::page_dragged))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::page_released))
+                    .child(
+                        play.script.clone().cached(
+                            StyleRefinement::default()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                        ),
+                    )
                     .child(play.page.clone())
                     .children(count.map(|count| {
                         div()
                             .absolute()
                             .inset_0()
+                            // Nobody moves a text they can't see.
+                            .occlude()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -663,27 +778,21 @@ impl Notes {
                             .text_color(hsla(t.foreground))
                             .tabular_nums()
                             .child(static_text_with_id("notes-count", count.to_string()))
-                    }))
-                    .children(
-                        play.asks_first
-                            .then(|| self.asks_first(hsla(t.glass_solid), cx)),
-                    ),
+                    })),
             )
             .child(play.controls.clone().cached(full().h(px(controls))))
     }
 
     /// Where the system can't hide the window: said once, before the text
     /// first plays.
-    fn asks_first(&self, ground: gpui::Hsla, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn asks_first(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         div()
-            .absolute()
-            .inset_0()
-            .occlude()
+            .flex_1()
+            .min_h(px(0.))
             .flex()
             .items_center()
             .justify_center()
             .p(px(24.))
-            .bg(ground)
             .child(
                 div()
                     .max_w(px(440.))
@@ -715,8 +824,7 @@ impl Notes {
                                 Button::new("notes-play-anyway")
                                     .label(PLAY_ANYWAY)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.play_or_pause(window, cx);
-                                        this.focus_page(window, cx);
+                                        this.play_anyway(window, cx);
                                     })),
                             ),
                     ),
@@ -733,11 +841,12 @@ impl Notes {
         match params.get("action").and_then(serde_json::Value::as_str) {
             None | Some("state") => {}
             Some("play") => self.play(window, cx),
+            Some("anyway") => self.play_anyway(window, cx),
             Some("toggle") => self.play_or_pause(window, cx),
             Some("edit") => self.stop_playing(window, cx),
             Some("back") => self.line_back(window, cx),
             Some("forward") => self.go(window, cx, |page, window| page.step_rows(1, window)),
-            Some("top") => self.to_the_top(window, cx),
+            Some("top") => self.back_to_top(window, cx),
             Some("faster") => self.change_pace(1, window, cx),
             Some("slower") => self.change_pace(-1, window, cx),
             Some("lines") => self.set_motion(Motion::Lines, window, cx),
@@ -758,16 +867,19 @@ struct Controls {
 }
 
 impl Controls {
-    /// A control's click, which then gives the keys back to the page.
+    /// A control's click, which then gives the keys back to the page. Pressed
+    /// with the keyboard, it keeps them.
     fn act(
         &self,
         act: impl Fn(&mut Notes, &mut Window, &mut Context<Notes>) + 'static,
-    ) -> impl Fn(&mut Window, &mut App) + 'static {
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
         let notes = self.notes.clone();
-        move |window, cx| {
+        move |click, window, cx| {
             let _ = notes.update(cx, |notes, cx| {
                 act(notes, window, cx);
-                notes.focus_page(window, cx);
+                if !click.is_keyboard() {
+                    notes.focus_page(window, cx);
+                }
             });
         }
     }
@@ -784,39 +896,36 @@ impl Render for Controls {
             PlayState::Paused => (PLAY, IconName::PlayFill),
             PlayState::Ended => (PLAY_AGAIN, IconName::PlayFill),
         };
-        let click = |act: Box<dyn Fn(&mut Window, &mut App)>| {
-            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| act(window, cx)
-        };
         let play = Button::new("notes-play")
             .label(word)
             .icon(icon)
             .tooltip_with_action(word, &PlayOrPause)
-            .on_click(click(Box::new(self.act(Notes::play_or_pause))));
+            .on_click(self.act(Notes::play_or_pause));
         let back = Button::new("notes-back")
             .icon(IconName::ArrowUp)
             .size(ButtonSize::Icon)
             .variant(ButtonVariant::Secondary)
             .accessibility_label(BACK_LINE)
             .tooltip_with_action(BACK_LINE, &LineBack)
-            .on_click(click(Box::new(self.act(Notes::line_back))));
+            .on_click(self.act(Notes::line_back));
         let slower = Button::new("notes-slower")
             .label("\u{2212}")
             .size(ButtonSize::Icon)
             .variant(ButtonVariant::Secondary)
             .accessibility_label(SLOWER)
             .tooltip_with_action(SLOWER, &PaceDown)
-            .on_click(click(Box::new(self.act(|notes, window, cx| {
+            .on_click(self.act(|notes, window, cx| {
                 notes.change_pace(-1, window, cx);
-            }))));
+            }));
         let faster = Button::new("notes-faster")
             .label("+")
             .size(ButtonSize::Icon)
             .variant(ButtonVariant::Secondary)
             .accessibility_label(FASTER)
             .tooltip_with_action(FASTER, &PaceUp)
-            .on_click(click(Box::new(self.act(|notes, window, cx| {
+            .on_click(self.act(|notes, window, cx| {
                 notes.change_pace(1, window, cx);
-            }))));
+            }));
         let pace = div()
             .id("notes-pace")
             .role(Role::Status)
@@ -1003,6 +1112,7 @@ mod tests {
         cx.update(|cx| {
             gpui_base::LayoutDirection::Ltr.set_global(cx);
             gpui_base::init(cx);
+            crate::app::tab_focus::init(cx);
             let _ = crate::app::hide::HideFromStream::install(cx);
             bind_keys(cx);
         });
@@ -1075,6 +1185,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_key_while_playing_keeps_the_timer_and_the_display_awake(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = open(cx, &dir.0, TEXT);
+        handle
+            .update(window, |notes, window, cx| notes.play(window, cx))
+            .unwrap();
+        for keys in ["space space", "=", "up", "down", "pagedown"] {
+            window.simulate_keystrokes(keys);
+            handle
+                .read_with(window, |notes, _| {
+                    let play = notes.play.as_ref().unwrap();
+                    assert_eq!(play.player.state(), PlayState::Playing, "{keys}");
+                    assert!(play.timer.is_some() && play.awake.is_some(), "{keys}");
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn space_presses_a_focused_button_and_plays_on_the_page(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = open(cx, &dir.0, TEXT);
+        handle
+            .update(window, |notes, window, cx| notes.play(window, cx))
+            .unwrap();
+        window.run_until_parked();
+        window.simulate_keystrokes("space");
+        assert_eq!(state(&handle, window), Some(PlayState::Paused));
+        // Edit, in the header before the page.
+        window.simulate_keystrokes("shift-tab space");
+        window.simulate_event(gpui::KeyUpEvent {
+            keystroke: Keystroke::parse("space").unwrap(),
+        });
+        window.run_until_parked();
+        assert_eq!(state(&handle, window), None, "back in the editor");
+    }
+
+    #[gpui::test]
+    fn the_last_words_going_away_ends_it(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = open(cx, &dir.0, TEXT);
+        handle
+            .update(window, |notes, window, cx| {
+                notes.play(window, cx);
+                notes.replace_text(" \n".into(), window, cx);
+                assert!(notes.play.is_none());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_long_script_is_spoken_in_a_few_hundred_parts() {
+        assert_eq!(spoken_parts("One.\n\n Two. \n"), ["One.", "Two."]);
+        assert!(spoken_parts(" \n").is_empty());
+        let parts = spoken_parts(&"A line.\n".repeat(50_000));
+        assert!(parts.len() <= SPOKEN_PARTS);
+        assert_eq!(
+            parts.iter().map(|part| part.lines().count()).sum::<usize>(),
+            50_000
+        );
+    }
+
+    #[gpui::test]
     fn nothing_to_read_and_no_word_from_the_user_never_play(cx: &mut TestAppContext) {
         let dir = Folder::new();
         let (handle, window) = open(cx, &dir.0, " \n ");
@@ -1094,8 +1267,10 @@ mod tests {
                 notes.play(window, cx);
                 assert!(notes.play.as_ref().unwrap().asks_first);
                 notes.line_back(window, cx);
-                assert!(notes.play.as_ref().unwrap().timer.is_none());
                 notes.play_or_pause(window, cx);
+                assert!(notes.play.as_ref().unwrap().timer.is_none());
+                assert!(!notes.exposure_accepted, "only its button says yes");
+                notes.play_anyway(window, cx);
                 assert!(notes.play.as_ref().unwrap().timer.is_some());
                 notes.stop_playing(window, cx);
                 notes.play(window, cx);
@@ -1147,10 +1322,13 @@ mod tests {
 
     /// The play view's plain keys reach no one else's action, and the app's
     /// plain keys do nothing in it (D flips the theme elsewhere).
-    #[test]
-    fn plain_keys_belong_to_the_play_view_there() {
+    #[gpui::test]
+    fn plain_keys_belong_to_the_play_view_there(cx: &mut TestAppContext) {
         let mut keymap = Keymap::default();
         keymap.add_bindings(crate::app::menus::shell_bindings());
+        keymap.add_bindings(cx.update(|cx| {
+            crate::app::menus::menu_less_bindings(cx, &crate::app::menus::windows(), true)
+        }));
         let context = |names: &str| {
             [
                 gpui::KeyContext::parse("TabRoot").unwrap(),

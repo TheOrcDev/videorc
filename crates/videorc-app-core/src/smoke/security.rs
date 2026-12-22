@@ -125,7 +125,6 @@ pub const ELECTRON_SMOKE_COMMAND_NAMES: &[&str] = &[
     "native-preview-surface-status",
     "notes-window-close",
     "notes-window-open",
-    "notes-window-play",
     "notes-window-save-document",
     "notes-window-set-bounds",
     "notes-window-state",
@@ -177,6 +176,8 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // debug builds only (a release build answers no handler), and never in
     // a packaged app's harness (not in PACKAGED_SMOKE_COMMAND_NAMES).
     "force-app-panic",
+    // Plan 281: Notes playing its text (`smoke:notes-prompter`, the bench).
+    "notes-window-play",
     // The Notes window turns its OS capture protection off for a debug smoke run only, so the parity sweep can take a
     // picture of it (it is hidden from capture by design, and the app's own capture-page goes through the same
     // screencapture). Compiled out of release builds: no handler, no name; never in PACKAGED_SMOKE_COMMAND_NAMES.

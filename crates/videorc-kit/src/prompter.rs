@@ -22,12 +22,12 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ContentMask, Context, Hsla, IntoElement, Pixels, Point, Render, ShapedLine,
-    SharedString, TextAlign, TextRun, TransformationMatrix, Window, WrappedLine, canvas, div, fill,
-    linear_color_stop, linear_gradient, point, prelude::*, px, size,
+    SharedString, TextAlign, TextRun, Transformation, Window, WrappedLine, canvas, div, fill,
+    linear_color_stop, linear_gradient, point, prelude::*, px, relative, size,
 };
 
 use crate::{
-    icon::IconName,
+    icon::{IconName, icon},
     theme::{Appearance, FONT, hsla, resolve},
 };
 
@@ -94,9 +94,20 @@ impl Wrapped {
     /// The row that holds a byte.
     fn row_of(&self, index: usize, line_height: Pixels) -> u32 {
         match self {
-            Self::Flow(line) => line
-                .position_for_index(index, line_height)
-                .map_or(0, |at| (at.y / line_height).round() as u32),
+            // By the rows' first bytes: GPUI's own answer for the byte a row
+            // starts with is the end of the row before.
+            Self::Flow(_) => {
+                let (mut low, mut high) = (0, self.rows());
+                while high - low > 1 {
+                    let middle = low + (high - low) / 2;
+                    if self.row_start(middle, line_height) <= index {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
+                }
+                low
+            }
             Self::Rows(rows) => rows
                 .partition_point(|(start, _)| *start <= index)
                 .saturating_sub(1) as u32,
@@ -131,11 +142,21 @@ impl Wrapped {
 struct Layout {
     width: f32,
     line_height: f32,
+    /// The line height in device pixels.
+    line_pixels: i64,
     text_size: f32,
     scale: f32,
     ink: Hsla,
     /// A letter's average width in this text.
     letter: f32,
+}
+
+impl Layout {
+    /// The line height in px, exact: at a scale like 1.75 the rounded one
+    /// falls a hair short of its device pixels, and the rows drift.
+    fn line(&self) -> f64 {
+        self.line_pixels as f64 / f64::from(self.scale)
+    }
 }
 
 /// A row to come back to after the text was wrapped again.
@@ -159,6 +180,8 @@ pub struct Moved {
 pub struct PrompterState {
     text: SharedString,
     blocks: Vec<Block>,
+    /// The letters in all paragraphs, for the pace.
+    chars: u32,
     text_size: f32,
     appearance: Option<Appearance>,
     layout: Option<Layout>,
@@ -175,13 +198,15 @@ pub struct PrompterState {
 impl PrompterState {
     pub fn new(text: impl Into<SharedString>) -> Self {
         let text = text.into();
+        let blocks = split(&text);
         PrompterState {
-            blocks: split(&text),
+            chars: letters(&blocks),
+            block: first_block(&blocks),
+            blocks,
             text,
             text_size: 32.0,
             appearance: None,
             layout: None,
-            block: 0,
             y: 0.0,
             anchor: None,
             wrapped: BTreeMap::new(),
@@ -213,8 +238,9 @@ impl PrompterState {
         let anchor = keep.then(|| self.anchor_now(window)).flatten();
         self.text = text.into();
         self.blocks = split(&self.text);
+        self.chars = letters(&self.blocks);
         self.wrapped.clear();
-        self.block = 0;
+        self.block = first_block(&self.blocks);
         self.y = 0.0;
         self.anchor = anchor;
         self.settle(window);
@@ -247,14 +273,16 @@ impl PrompterState {
     }
 
     /// How many of this text's words (`words` in all) fill one row, for the
-    /// pace. `None` until the text was laid out once.
+    /// pace. Text without a word (dashes, emoji) goes by six signs a word.
+    /// `None` until the text was laid out once.
     pub fn words_per_line(&self, words: f32) -> Option<f32> {
         let layout = self.layout?;
-        let chars: u32 = self.blocks.iter().map(|block| block.chars).sum();
-        if chars == 0 || words <= 0.0 {
+        let chars = self.chars as f32;
+        let words = if words > 0.0 { words } else { chars / 6.0 };
+        if words <= 0.0 {
             return None;
         }
-        let word = layout.letter * (chars as f32 + words) / words;
+        let word = layout.letter * (chars + words) / words;
         Some((layout.width / word).max(1.0))
     }
 
@@ -319,32 +347,25 @@ impl PrompterState {
         };
         let before = self.drawn_at();
         let row = self.row_now();
-        let (mut block, mut row) = (self.block, i64::from(row));
+        let (mut block, mut row) = (self.block, row);
         for _ in 0..rows.unsigned_abs() {
-            loop {
-                row += i64::from(rows.signum());
-                if row < 0 {
-                    if block == 0 {
-                        row = 0;
-                        break;
-                    }
-                    block -= 1;
-                    row = i64::from(self.rows(block, window)) - 1;
-                } else if row >= i64::from(self.rows(block, window)) {
-                    if block + 1 >= self.blocks.len() {
-                        row -= 1;
-                        break;
-                    }
-                    block += 1;
-                    row = 0;
+            let next = if rows > 0 {
+                if row + 1 < self.rows(block, window) {
+                    Some((block, row + 1))
+                } else {
+                    self.words_after(block).map(|block| (block, 0))
                 }
-                if !self.blocks[block].is_blank() {
-                    break;
-                }
-            }
+            } else if row > 0 {
+                Some((block, row - 1))
+            } else {
+                let before = self.words_before(block);
+                before.map(|block| (block, self.rows(block, window) - 1))
+            };
+            let Some(next) = next else { break };
+            (block, row) = next;
         }
         self.block = block;
-        self.y = row as f64 * f64::from(layout.line_height);
+        self.y = f64::from(row) * layout.line();
         self.moved_from(before, window)
     }
 
@@ -356,18 +377,13 @@ impl PrompterState {
         }
         let before = self.drawn_at();
         if forward {
-            if let Some(next) =
-                (self.block + 1..self.blocks.len()).find(|index| !self.blocks[*index].is_blank())
-            {
+            if let Some(next) = self.words_after(self.block) {
                 self.block = next;
                 self.y = 0.0;
             }
         } else {
             if self.row_now() == 0 {
-                self.block = (0..self.block)
-                    .rev()
-                    .find(|index| !self.blocks[*index].is_blank())
-                    .unwrap_or(0);
+                self.block = self.words_before(self.block).unwrap_or(self.block);
             }
             self.y = 0.0;
         }
@@ -376,7 +392,7 @@ impl PrompterState {
 
     pub fn to_top(&mut self, window: &mut Window) -> Moved {
         let before = self.drawn_at();
-        self.block = 0;
+        self.block = first_block(&self.blocks);
         self.y = 0.0;
         self.moved_from(before, window)
     }
@@ -388,12 +404,10 @@ impl PrompterState {
         };
         let before = self.drawn_at();
         self.advance(y - self.line_top(&layout), window);
-        self.y =
-            f64::from(layout.line_height) * (self.y / f64::from(layout.line_height) + 1e-6).floor();
+        self.y = layout.line() * (self.y / layout.line() + 1e-6).floor();
         // A blank line has nothing to read: the next one that has.
         if self.blocks[self.block].is_blank()
-            && let Some(next) =
-                (self.block..self.blocks.len()).find(|index| !self.blocks[*index].is_blank())
+            && let Some(next) = self.words_after(self.block)
         {
             self.block = next;
             self.y = 0.0;
@@ -428,7 +442,7 @@ impl PrompterState {
         let between: f64 = (self.block..last)
             .map(|index| f64::from(self.estimated_rows(index, &layout)))
             .sum();
-        (between * f64::from(layout.line_height) - self.y + end).max(0.0) as f32
+        (between * layout.line() - self.y + end).max(0.0) as f32
     }
 
     // --- layout ---
@@ -453,10 +467,19 @@ impl PrompterState {
 
     /// The row nearest the reading marks.
     fn row_now(&self) -> u32 {
-        let line = self
-            .layout
-            .map_or(1.0, |layout| f64::from(layout.line_height));
+        let line = self.layout.map_or(1.0, |layout| layout.line());
         (self.y / line + 0.5).floor().max(0.0) as u32
+    }
+
+    /// The next paragraph with something to read.
+    fn words_after(&self, block: usize) -> Option<usize> {
+        (block + 1..self.blocks.len()).find(|index| !self.blocks[*index].is_blank())
+    }
+
+    fn words_before(&self, block: usize) -> Option<usize> {
+        (0..block)
+            .rev()
+            .find(|index| !self.blocks[*index].is_blank())
     }
 
     fn last_block(&self) -> Option<usize> {
@@ -469,16 +492,16 @@ impl PrompterState {
         let Some(last) = self.last_block() else {
             return (0, 0.0);
         };
-        let line = self.layout.map_or(0.0, |layout| layout.line_height);
+        let line = self.layout.map_or(0.0, |layout| layout.line());
         let rows = self.rows(last, window);
         let scale = self.layout.map_or(1.0, |layout| f64::from(layout.scale));
-        let end = (f64::from(rows) - 0.5) * f64::from(line);
+        let end = (f64::from(rows) - 0.5) * line;
         (last, (end * scale).floor() / scale)
     }
 
     fn height(&mut self, block: usize, window: &mut Window) -> f64 {
-        let line = self.layout.map_or(0.0, |layout| layout.line_height);
-        f64::from(self.rows(block, window)) * f64::from(line)
+        let line = self.layout.map_or(0.0, |layout| layout.line());
+        f64::from(self.rows(block, window)) * line
     }
 
     fn rows(&mut self, block: usize, window: &mut Window) -> u32 {
@@ -538,7 +561,7 @@ impl PrompterState {
             return self.anchor;
         }
         let layout = self.layout?;
-        let line = f64::from(layout.line_height);
+        let line = layout.line();
         let row = self.row_now();
         let start = self.blocks.get(self.block)?.range.start;
         let wrapped = self.wrap(self.block, window)?;
@@ -567,7 +590,7 @@ impl PrompterState {
             .wrap(index, window)
             .map_or(0, |wrapped| wrapped.row_of(within, px(layout.line_height)))
             as f32;
-        self.y = f64::from((row + anchor.into).max(0.0)) * f64::from(layout.line_height);
+        self.y = f64::from((row + anchor.into).max(0.0)) * layout.line();
         self.advance(0.0, window);
     }
 
@@ -575,7 +598,7 @@ impl PrompterState {
     fn prepare(&mut self, bounds: Bounds<Pixels>, ink: Hsla, window: &mut Window) {
         let scale = window.scale_factor();
         let width = (f32::from(bounds.size.width) - MARK_GUTTER * 2.0).max(40.0);
-        let line_height = (self.text_size * LEADING * scale).round() / scale;
+        let line_pixels = (self.text_size * LEADING * scale).round() as i64;
         self.view_top = f32::from(bounds.origin.y);
         self.view_height = f32::from(bounds.size.height);
         let same = self.layout.is_some_and(|layout| {
@@ -589,7 +612,8 @@ impl PrompterState {
             let letter = self.letter(window);
             self.layout = Some(Layout {
                 width,
-                line_height,
+                line_height: line_pixels as f32 / scale,
+                line_pixels,
                 text_size: self.text_size,
                 scale,
                 ink,
@@ -632,28 +656,30 @@ impl PrompterState {
         let Some(layout) = self.layout else {
             return Vec::new();
         };
-        let (_, pixels) = self.drawn_at();
-        let top = self.line_top(&layout) - pixels as f32 / layout.scale;
+        // In whole device pixels, so no paragraph lands beside its row.
+        let (_, moved) = self.drawn_at();
+        let top = (self.line_top(&layout) * layout.scale).round() as i64 - moved;
+        let bottom = (self.view_height * layout.scale).ceil() as i64;
         let mut lines = Vec::new();
-        let mut place = |state: &mut Self, index: usize, y: f32, window: &mut Window| {
+        let mut place = |state: &mut Self, index: usize, y: i64, window: &mut Window| {
             if state.blocks[index].is_blank() {
                 return;
             }
             if let Some(line) = state.wrap(index, window) {
-                let origin = bounds.origin + point(px(MARK_GUTTER), px(y));
-                lines.push((line, origin));
+                let y = y as f32 / layout.scale;
+                lines.push((line, bounds.origin + point(px(MARK_GUTTER), px(y))));
             }
         };
         let (mut index, mut y) = (self.block, top);
-        while index < self.blocks.len() && y < self.view_height {
+        while index < self.blocks.len() && y < bottom {
             place(self, index, y, window);
-            y += self.height(index, window) as f32;
+            y += i64::from(self.rows(index, window)) * layout.line_pixels;
             index += 1;
         }
         let (mut index, mut y) = (self.block, top);
-        while index > 0 && y > 0.0 {
+        while index > 0 && y > 0 {
             index -= 1;
-            y -= self.height(index, window) as f32;
+            y -= i64::from(self.rows(index, window)) * layout.line_pixels;
             place(self, index, y, window);
         }
         let keep = self.block.saturating_sub(KEEP)..self.block + KEEP;
@@ -672,7 +698,23 @@ impl Render for PrompterState {
         let mark = hsla(t.muted_foreground);
         let read = read_veil(t.foreground, t.muted_foreground, t.glass_solid);
         let state = cx.entity();
-        div().size_full().overflow_hidden().font_family(FONT).child(
+        // The two reading marks, one in each gutter, at the row to read.
+        let line = self.text_size * LEADING;
+        let marks = [false, true].map(|mirrored| {
+            let mark = icon(IconName::PlayFill, MARK, mark)
+                .absolute()
+                .top(relative(READING_LINE))
+                .mt(px((line - MARK) / 2.0));
+            let gutter = px((MARK_GUTTER - MARK) / 2.0);
+            if mirrored {
+                mark.right(gutter)
+                    .with_transformation(Transformation::scale(size(-1.0, 1.0)))
+            } else {
+                mark.left(gutter)
+            }
+        });
+        let page = div().relative().size_full().overflow_hidden();
+        page.font_family(FONT).children(marks).child(
             canvas(
                 {
                     let state = state.clone();
@@ -711,7 +753,6 @@ impl Render for PrompterState {
                                 linear_color_stop(clear, 1.0),
                             ),
                         ));
-                        paint_marks(bounds, line_top + line / 2.0, mark, window, cx);
                     });
                 },
             )
@@ -720,35 +761,8 @@ impl Render for PrompterState {
     }
 }
 
-/// The two reading marks, one in each gutter, pointing at the row to read.
-fn paint_marks(bounds: Bounds<Pixels>, y: f32, ink: Hsla, window: &mut Window, cx: &App) {
-    let left = bounds.origin.x + px((MARK_GUTTER - MARK) / 2.0);
-    let right = bounds.origin.x + bounds.size.width - px((MARK_GUTTER + MARK) / 2.0);
-    let top = bounds.origin.y + px(y - MARK / 2.0);
-    let scale = window.scale_factor();
-    for (x, mirrored) in [(left, false), (right, true)] {
-        let at = Bounds::new(point(x, top), size(px(MARK), px(MARK)));
-        let turn = if mirrored {
-            let middle = at.center().scale(scale);
-            TransformationMatrix::unit()
-                .translate(middle)
-                .scale(size(-1.0, 1.0))
-                .translate(point(middle.x * -1.0, middle.y * -1.0))
-        } else {
-            TransformationMatrix::unit()
-        };
-        let _ = window.paint_svg(
-            at,
-            SharedString::new_static("prompter-mark"),
-            Some(IconName::PlayFill.bytes()),
-            turn,
-            ink,
-            cx,
-        );
-    }
-}
-
-/// The rows of a right-to-left paragraph, filled word by word.
+/// The rows of a right-to-left paragraph, filled word by word. A word wider
+/// than a row is cut between its letters.
 fn rows_by_word(text: &str, layout: &Layout, window: &Window) -> Vec<(usize, ShapedLine)> {
     let shape = |words: &str| {
         let run = text_run(words.len(), layout.ink);
@@ -757,20 +771,31 @@ fn rows_by_word(text: &str, layout: &Layout, window: &Window) -> Vec<(usize, Sha
             .text_system()
             .shape_line(words, px(layout.text_size), &[run], None)
     };
-    let space = f32::from(shape(" ").width());
+    // Measured as a row, not word by word: joined letters have other widths.
+    let fits = |words: &str| f32::from(shape(words.trim_end()).width()) <= layout.width;
     let mut rows = Vec::new();
-    let (mut start, mut end, mut width) = (0, 0, 0.0);
-    let mut at = 0;
+    let (mut start, mut end) = (0, 0);
     for word in text.split_inclusive(char::is_whitespace) {
-        let bare = word.trim_end();
-        let wide = f32::from(shape(bare).width());
-        if width > 0.0 && width + space + wide > layout.width {
+        let next = end + word.len();
+        if start < end && !fits(&text[start..next]) {
             rows.push((start, shape(text[start..end].trim_end())));
-            (start, width) = (at, 0.0);
+            start = end;
         }
-        width += if width > 0.0 { space + wide } else { wide };
-        at += word.len();
-        end = at;
+        // Only a word alone in its row can still be too wide.
+        while start == end && !fits(&text[start..next]) {
+            let letters: Vec<usize> = text[start..next]
+                .char_indices()
+                .map(|(at, _)| start + at)
+                .skip(1)
+                .collect();
+            let fitting = letters.partition_point(|cut| fits(&text[start..*cut]));
+            let Some(cut) = letters.get(fitting.max(1) - 1).copied() else {
+                break;
+            };
+            rows.push((start, shape(&text[start..cut])));
+            (start, end) = (cut, cut);
+        }
+        end = next;
     }
     rows.push((start, shape(text[start..end].trim_end())));
     rows
@@ -795,6 +820,18 @@ fn read_veil(ink: u32, muted: u32, ground: u32) -> f32 {
         return 0.0;
     }
     ((channel(ink) - channel(muted)) / span).clamp(0.0, 1.0)
+}
+
+fn letters(blocks: &[Block]) -> u32 {
+    blocks.iter().map(|block| block.chars).sum()
+}
+
+/// The first paragraph with something to read.
+fn first_block(blocks: &[Block]) -> usize {
+    blocks
+        .iter()
+        .position(|block| !block.is_blank())
+        .unwrap_or(0)
 }
 
 /// The paragraphs of a text: its lines, the very long ones in parts.
@@ -967,6 +1004,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn wrapping_again_the_same_way_moves_nothing(cx: &mut TestAppContext) {
+        let (_, page, window) = mount(cx, TEXT);
+        for rows in 0..3 {
+            let (block, row) = act(&page, window, |page, window, _| {
+                page.to_top(window);
+                page.step_rows(rows, window);
+                (page.block, page.row_now())
+            });
+            let place = act(&page, window, |page, window, _| page.place(window));
+            // As a theme, a display or an agent's added line does it.
+            act(&page, window, |page, window, cx| {
+                page.set_text(format!("{TEXT}More."), true, window, cx);
+            });
+            act(&page, window, |page, window, _| {
+                assert_eq!((page.block, page.row_now()), (block, row));
+                assert_eq!(page.place(window), place);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn blank_lines_at_the_start_are_not_read(cx: &mut TestAppContext) {
+        let (_, page, window) = mount(cx, "\n \nFirst.\nSecond.");
+        for go in [
+            (|_, _| Moved::default()) as fn(&mut PrompterState, &mut Window) -> Moved,
+            |page, window| page.step_rows(-1, window),
+            |page, window| page.step_paragraph(false, window),
+            |page, window| page.to_top(window),
+        ] {
+            act(&page, window, |page, window, _| go(page, window));
+            assert_eq!(word_at(&page, window), "First.");
+        }
+    }
+
+    #[gpui::test]
+    fn text_without_a_word_still_has_a_pace(cx: &mut TestAppContext) {
+        let (_, page, window) = mount(cx, "\u{2014} \u{2014} \u{2014}");
+        act(&page, window, |page, _, _| {
+            assert!(page.words_per_line(0.0).is_some_and(|words| words >= 1.0));
+        });
+        let (_, page, window) = mount(cx, " \n");
+        act(&page, window, |page, _, _| {
+            assert_eq!(page.words_per_line(0.0), None);
+        });
+    }
+
+    #[gpui::test]
     fn lines_and_paragraphs_skip_the_blank_ones(cx: &mut TestAppContext) {
         let (_, page, window) = mount(cx, TEXT);
         act(&page, window, |page, window, _| {
@@ -1078,6 +1162,20 @@ mod tests {
                 let start = wrapped.row_start(row, px(46.0));
                 assert_eq!(wrapped.row_of(start, px(46.0)), row);
             }
+        });
+        // One word wider than the page.
+        let (_, page, window) = mount(cx, &"\u{5d0}".repeat(300));
+        act(&page, window, |page, window, _| {
+            let wrapped = page.wrap(0, window).unwrap();
+            let Wrapped::Rows(rows) = &*wrapped else {
+                panic!("wrapped by position")
+            };
+            assert!(rows.len() > 1);
+            let width = page.layout.unwrap().width;
+            assert!(
+                rows.iter()
+                    .all(|(_, line)| f32::from(line.width()) <= width)
+            );
         });
         assert!(starts_right_to_left(
             "1. \u{645}\u{631}\u{62d}\u{628}\u{627}"

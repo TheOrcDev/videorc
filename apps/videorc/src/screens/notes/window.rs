@@ -38,6 +38,9 @@ struct Open {
     app_id: &'static str,
     window: Option<WindowHandle<Notes>>,
     quitting: bool,
+    /// The caret when it was last closed, or the line being read. Kept until
+    /// the app quits.
+    place: usize,
     #[cfg(debug_assertions)]
     last_flushed_text: Option<String>,
     #[cfg(debug_assertions)]
@@ -55,6 +58,7 @@ pub fn install(cx: &mut App, frame: NotesFrame, app_id: &'static str) {
         app_id,
         window: None,
         quitting: false,
+        place: 0,
         #[cfg(debug_assertions)]
         last_flushed_text: None,
         #[cfg(debug_assertions)]
@@ -191,7 +195,7 @@ pub fn toggle(cx: &mut App) {
     match open {
         Some(window) => {
             let _ = window.update(cx, |this, window, cx| {
-                this.flush_save(cx);
+                this.closing(window, cx);
                 window.remove_window();
             });
         }
@@ -305,6 +309,13 @@ impl Notes {
             if load_failed {
                 state.set_disabled(true, cx);
             }
+            let text = state.value();
+            let mut place = cx.try_global::<Open>().map_or(0, |open| open.place);
+            place = place.min(text.len());
+            while !text.is_char_boundary(place) {
+                place -= 1;
+            }
+            state.set_selected_range(place..place, cx);
             state
         });
         let focus = cx.focus_handle();
@@ -315,8 +326,8 @@ impl Notes {
             move |_, window, _| frame.moved(window)
         });
         let this = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = this.update(cx, |notes, cx| notes.flush_save(cx));
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = this.update(cx, |notes, cx| notes.closing(window, cx));
             true
         });
         let text_sub = cx.subscribe_in(
@@ -379,6 +390,7 @@ impl Notes {
             }
             window.activate_window();
         }
+        self.refresh_controls(window, cx);
         cx.notify();
     }
 
@@ -402,7 +414,19 @@ impl Notes {
         cx.notify();
     }
 
+    /// The window is about to close: nothing typed is lost, nor the place.
+    fn closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_save(cx);
+        let place = self
+            .played_place(window, cx)
+            .unwrap_or_else(|| self.text.read(cx).cursor());
+        if cx.has_global::<Open>() {
+            cx.global_mut::<Open>().place = place;
+        }
+    }
+
     fn flush_save(&mut self, cx: &mut Context<Self>) {
+        self.flush_play_settings();
         if self.load_failed {
             return;
         }
