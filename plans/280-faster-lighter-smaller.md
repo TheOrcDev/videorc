@@ -31,22 +31,22 @@ A change to how the app looks goes to the owner on a Live page first.
 
 Checked in the code of main `cd165f38f`, 2026-12-22.
 
-| Slice        | What                                                       | State on main                                                                    | Here              |
-| ------------ | ---------------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------- |
-| 261 S1       | The recording dot's ping redraws the whole window          | Done (#3081). Live still redrew 3.8 times a second; the cause was never found    | A, to be measured |
-| 261 S1b      | Cached page views (GPUI fork work)                         | Open. High risk; tried once and reverted                                         | Not planned       |
-| 261 S2 / 272 | An unchanged Preview composes and presents nothing         | macOS only (#3088). Linux and Windows still compose 30 frames a second when idle | A1                |
-| 261 S3       | Page switch inside two frames                              | Measured (#3087): the cost is the new page's first frame                         | Not planned       |
-| 261 S4       | Send the app fewer, smaller events                         | Open                                                                             | A, to be measured |
-| 261 S5       | First preview frame without waiting for the whole start-up | Open                                                                             | A, to be measured |
-| 261 S6       | Fewer background timers in the backend                     | Open                                                                             | A, to be measured |
-| 261 S7       | The Library draws only the rows in view                    | Open: `library/render.rs` still builds every loaded row on each frame            | A, to be measured |
-| 261 S8       | Know what the app's memory holds                           | Open                                                                             | A, to be measured |
-| 261 S9       | Record stop to finished file, the same for long takes      | Open. High risk (crash recovery)                                                 | Not planned       |
-| 261 S10      | The performance check runs nightly                         | Open                                                                             | Last              |
-| 270, 271     | Windows recording stages and preview pacing                | Open. Needs a physical Windows PC                                                | petercr's         |
-| 273          | Library playback reuses its frame buffers                  | Done (#3270)                                                                     |                   |
-| #3253, #3228 | Audio path (petercr)                                       | Open PRs                                                                         | Not touched       |
+| Slice        | What                                                       | State on main                                                                    | Here                                 |
+| ------------ | ---------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------ |
+| 261 S1       | The recording dot's ping redraws the whole window          | Done (#3081) for redraws. It still presents the window 15 times a second         | A6                                   |
+| 261 S1b      | Cached page views (GPUI fork work)                         | Open. High risk; tried once and reverted                                         | Not planned                          |
+| 261 S2 / 272 | An unchanged Preview composes and presents nothing         | macOS only (#3088). Linux and Windows still compose 30 frames a second when idle | A1                                   |
+| 261 S3       | Page switch inside two frames                              | Measured (#3087): the cost is the new page's first frame                         | Not planned                          |
+| 261 S4       | Send the app fewer, smaller events                         | Open                                                                             | Candidate                            |
+| 261 S5       | First preview frame without waiting for the whole start-up | Open                                                                             | Candidate                            |
+| 261 S6       | Fewer background timers in the backend                     | Open                                                                             | A2 for `ps`, the rest is a candidate |
+| 261 S7       | The Library draws only the rows in view                    | Open: `library/render.rs` still builds every loaded row on each frame            | Candidate                            |
+| 261 S8       | Know what the app's memory holds                           | Open                                                                             | A3                                   |
+| 261 S9       | Record stop to finished file, the same for long takes      | Open. High risk (crash recovery)                                                 | Not planned                          |
+| 261 S10      | The performance check runs nightly                         | Open                                                                             | Last                                 |
+| 270, 271     | Windows recording stages and preview pacing                | Open. Needs a physical Windows PC                                                | petercr's                            |
+| 273          | Library playback reuses its frame buffers                  | Done (#3270)                                                                     |                                      |
+| #3253, #3228 | Audio path (petercr)                                       | Open PRs                                                                         | Not touched                          |
 
 ## How it is measured
 
@@ -89,22 +89,25 @@ Windows is plan 270's run of 2026-12-19. Medians of three launches.
 | Record start / Stop to finished file | 83 / 223 ms | 202 / 341 ms | 195 / 360 ms |
 
 Memory is macOS's footprint and Linux's PSS, so compare it within a system
-only. **Not measured yet**: a moving camera or screen in the Preview, several
+only. Measured memory is in MiB (written MB, as Activity Monitor does); sizes
+worked out from a picture's pixels, and all of Part B, are decimal MB, about
+5 % larger numbers for the same bytes. **Not measured yet**: a moving camera or screen in the Preview, several
 destinations at once, captions, chroma key and camera effects, and a long
-session. The first Linux run was also taken without a real desktop's process
-list, which makes the `ps` in A2 look cheaper than it is.
+session. The Linux lab
+hides the machine's other processes, so the `ps` in A2 looks cheaper there
+(0.15 %) than on a desktop.
 
 ### What the numbers say, in order
 
-| #   | Finding                                                                                                                                                                                                                                                                     | Owner    | Expected gain (estimated)                       |
-| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----------------------------------------------- |
-| 1   | **The app never lets go of pictures.** One visit each to Images and Avatar takes the Mac app from 176 to 629 MB. A minute after leaving, 132 MB decoded and 171 MB on the GPU are still there. Ten backgrounds at 1672×941 and one 3200×5120 sheet are 128.5 MB, held twice | Opus, A3 | Mac: about 670 to 300 MB                        |
-| 2   | **Clips doubles or triples idle CPU.** On the Mac 2.7 to 9.0 %: the audio bus 2.2 % (it polls every 2 ms, with no microphone on), the compositor 1.4 %, the encoder bridge and its writer 1.8 %, the encode 0.8 %, FFmpeg 1.4 %                                             | Opus, A5 | Mac: 1 to 2 points from the audio bus           |
-| 3   | **Recording costs the Mac app 5.2 %** with one redraw a second. The main thread is 3.6 %: the display link stays awake. The recording dot, 30 presents a second, is the suspect; G9p61 is counting                                                                          | Opus, A6 | Up to 2 points, if it is the dot                |
-| 4   | **An unchanged Preview still composes on Linux and Windows**                                                                                                                                                                                                                | Opus, A1 | Linux: 10.7 to about 3 %. Windows: most of 26 % |
-| 5   | **The Linux backend starts `ps` every second**                                                                                                                                                                                                                              | Opus, A2 | 0.7 % of a core and 250 wakeups a second        |
-| 6   | **Scaling a frame for the Linux Preview uses slow code on six threads**                                                                                                                                                                                                     | Opus, A4 | With a moving picture: about 6 points           |
-| 7   | **Package size**                                                                                                                                                                                                                                                            | Neon, B  | See Part B                                      |
+| #   | Finding                                                                                                                                                                                                                                                                     | Owner    | Expected gain (estimated)                                                 |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------- |
+| 1   | **The app never lets go of pictures.** One visit each to Images and Avatar takes the Mac app from 176 to 629 MB. A minute after leaving, 132 MB decoded and 171 MB on the GPU are still there. Ten backgrounds at 1672×941 and one 3200×5120 sheet are 128.5 MB, held twice | Opus, A3 | Mac, after every page: 670 to about 410 MB. The rest is not explained yet |
+| 2   | **Clips doubles or triples idle CPU.** On the Mac 2.7 to 9.0 %: the audio bus 2.2 % (it polls every 2 ms, with no microphone on), the compositor 1.4 %, the encoder bridge and its writer 1.8 %, the encode 0.8 %, FFmpeg 1.4 %                                             | Opus, A5 | Mac: 1 to 2 points from the audio bus                                     |
+| 3   | **Recording costs the Mac app 5.2 %** with one redraw a second. Measured with Reduce Motion on and off: the recording dot's pulse is 2.9 points of it, because each of its 15 steps a second presents the whole window. 2.3 % stays without it, against 0.6 % idle          | Opus, A6 | Up to 2.9 points                                                          |
+| 4   | **An unchanged Preview still composes on Linux and Windows**                                                                                                                                                                                                                | Opus, A1 | Linux: 10.7 to about 3 %. Windows: most of 26 %                           |
+| 5   | **Linux works while idle, in two places**: the backend starts `ps` every second, and the app's Preview reader looks for a frame every 4 ms                                                                                                                                  | Opus, A2 | Backend: 0.7 % of a core. App: about 250 wakeups a second                 |
+| 6   | **Scaling a frame for the Linux Preview uses slow code on six threads**                                                                                                                                                                                                     | Opus, A4 | With a moving picture: about 6 points                                     |
+| 7   | **Package size**                                                                                                                                                                                                                                                            | Neon, B  | See Part B                                                                |
 
 ## Part A: slices
 
@@ -123,8 +126,8 @@ supports it.
   that opens is a new input, so its first tick always composes.
 - **Files**: `compositor_unchanged_tick.rs`, `compositor.rs`,
   `preview_cpu_ring.rs`, `virtual_camera.rs`.
-- **Expected** (estimated): most of the 26 % on Windows. Linux after its
-  baseline.
+- **Expected** (estimated): Linux from 10.7 to about 3 % (the conversion
+  threads alone are 6.6 to 7.1 % in the baseline). Windows: most of the 26 %.
 - **Risk**: medium. A layer that moves with no input changing would freeze.
   The list of those layers is macOS's, shipped since 0.38.4 Beta 5. Recording,
   streaming, Clips, Videorc Camera and an agent's look never hold.
@@ -157,19 +160,40 @@ supports it.
     of 63.
   - A poster the Library's cache drops is released in GPUI too.
   - Linux: glibc kept about 80 MB of freed picture memory in its heaps. The app
-    now has it return blocks of 1 MB and up when they are freed.
+    now has it return blocks of 4 MiB and up when they are freed, which leaves out the
+    frames some views copy on every draw.
 - **What the first try taught**: the tile copies alone moved nothing measurable
   on Linux (374 to 362 MB), because glibc kept the full-size pictures they
   were made from. Fixing that too made the difference.
-- **Result** (measured, Linux, two alternating pairs): the app after every page
-  goes from 350 and 353 MB to **157 and 160 MB**. Page switches and frame
-  builds stay within the noise. Both pages look the same. macOS is being
-  measured. **State**: draft PR #3302.
+- **Result on Linux** (measured, two runs each): the app after every page goes
+  from 350 and 353 MB to **167 and 171 MB**. Page switches and frame builds stay
+  within the noise. These runs use `--page-memory`: one slow visit a page, then
+  five fast ones, and a 40 s wait. So their switches are warm ones, and their
+  "before" is lower than the baseline table's 374 MB, which comes from the plain
+  tour with a 20 s wait. Why the order of visits is worth about 20 MB wasn't
+  looked into.
+- **Result on macOS** (measured, one launch each, before the review notes):
+  46 s after leaving Avatar, 506 to **269 MB**. On the page itself 607 to
+  495 MB. A minute after a fast tour of every page, 528 to 450 MB.
+- **State**: draft PR #3302, reviewed by Neon.
+- **Follow-ups**:
+  - macOS keeps some freed decode memory in its own cache, a different amount
+    each run (25 to 165 MB seen). None of it is ours any more: `vmmap` shows it
+    as empty, and `heap` finds no live sheet. One call after a decode
+    (`malloc_zone_pressure_relief`) should give it back. Judge it on several
+    visits, not on one end value.
+  - The first Avatar visit still decodes the whole sheet before it is shrunk.
+  - The copies assume a 2x display. On a 2.5x or 3x one they are scaled up a
+    little.
+  - A deleted or replaced custom background's tile stays in memory, and the
+    camera-background picker still loads the full file.
+  - Past 200 posters, the Library drops the ones on screen too, and they flash
+    as they load again. It did before; now they also leave the GPU.
 - **Files**: `avatar/preview.rs`, `app/thumbnails.rs`, `app/posters.rs`,
   `library/posters.rs`, `images_sounds/backgrounds.rs`,
   `platform/linux/memory.rs`.
 - **Risk**: low. App only; recording and streaming don't pass through it. Both
-  pages should look the same, and the screenshots decide.
+  pages look the same on macOS and Linux.
 
 ### A4. Linux: scaling a frame for the Preview, 9 times cheaper
 
@@ -186,12 +210,19 @@ supports it.
 
 ### A6. The app while recording
 
-- Waits for the count of what keeps the Mac's display link awake. If it is the
-  dot, slower or fewer presents change how it looks, so the owner decides.
+- **Why** (measured by G9p61, four 30 s recordings): with Reduce Motion off the
+  app uses 5.2 %, with it on 2.3 %. The window is presented 15 times a second
+  against once.
+- **Change**: the same pulse, without presenting the window for it. First try:
+  a small layer of its own that the system animates. Only if no way keeps the
+  look does the owner get a before and after page.
+- Then the redraw once a second for the clock: about 1 % of a core.
+- **Risk**: low to medium. For the next release.
 
-### Candidates, waiting for the baseline
+### Candidates, not measured on their own yet
 
-Found by reading the code. None is a slice until a measurement supports it.
+Found by reading the code. The baseline doesn't show what each costs, so none
+is a slice until its own measurement does.
 
 - **Library rows (261 S7).** A page is 50 rows, not 500: plan 261's 10.6 ms
   frame was most likely 50 loaded rows with 500 in the database. So the cost
@@ -219,15 +250,15 @@ Decimal MB, measured by unpacking the public 0.39.10 packages.
 Main adds ONNX Runtime on Linux (#3290): 11.66 MB to download, 30.48 MB
 installed. No Electron files and no fonts are left in the packages.
 
-| Slice | What                                                                                                                         | Download saved, Mac / Win / Linux (estimated) | Risk     | State                                                                                                             |
-| ----- | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------: | -------- | ----------------------------------------------------------------------------------------------------------------- |
-| B1    | Better package compression: macOS ULMO, Windows with a 32 MiB dictionary                                                     |                                 32 / 3 / 0 MB | Very low | #3296, draft, for 0.39.11                                                                                         |
-| B1b   | Linux AppImage on zstd                                                                                                       |                           0 / 0 / 16 to 21 MB | Medium   | Later: see below                                                                                                  |
-| B2    | A size budget in CI                                                                                                          |                                             0 | Very low | #3297, draft, for 0.39.11                                                                                         |
-| B3    | A release profile: symbols split out, kept and checked before publishing, and `opt-level = "s"` for the app's interface code |                                12 / 5 / 11 MB | Low      | #3300, for the release after 0.39.11. Opus measures frame times first                                             |
-| B4    | A lighter `videorc-mcp`, smaller background posters                                                                          |                            2.5 / 2.2 / 2.2 MB | Low      | #3301, for 0.39.11                                                                                                |
-| B5    | A trimmed FFmpeg shared by `ffmpeg` and `ffprobe`                                                                            |                         16 to 20 / 65 / 85 MB | Medium   | Next size slice after 0.39.11. Needs the full recording, streaming, import and repair smokes on all three systems |
-| B6    | LTO and one codegen unit for the backend                                                                                     |                                3 / 4 / 2.4 MB | Medium   | Deferred: release builds take 4.5 times longer                                                                    |
+| Slice | What                                                                                                                                   | Download saved, Mac / Win / Linux (estimated) | Risk     | State                                                                                                             |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------: | -------- | ----------------------------------------------------------------------------------------------------------------- |
+| B1    | Better package compression: macOS ULMO, Windows with a 32 MiB dictionary                                                               |                      30 to 35 / 3 to 5 / 0 MB | Very low | #3296, for 0.39.11                                                                                                |
+| B1b   | Linux AppImage on zstd                                                                                                                 |                           0 / 0 / 16 to 21 MB | Medium   | Later: see below                                                                                                  |
+| B2    | A size budget in CI                                                                                                                    |                                             0 | Very low | #3297, for 0.39.11, merges last                                                                                   |
+| B3    | A release profile: symbols split out, kept privately and checked before publishing, and `opt-level = "s"` for the app's interface code | Linux 15 to 16 MB; Mac and Windows 5 to 16 MB | Low      | #3300, for the release after 0.39.11. Opus measures frame times first                                             |
+| B4    | A `videorc-mcp` without TLS (5.99 to 1.90 MB on Linux), icons recompressed without loss                                                |                                1 to 2 MB each | Low      | #3301, for 0.39.11. The backgrounds stay as they are                                                              |
+| B5    | A trimmed FFmpeg shared by `ffmpeg` and `ffprobe`                                                                                      |                         16 to 20 / 65 / 85 MB | Medium   | Next size slice after 0.39.11. Needs the full recording, streaming, import and repair smokes on all three systems |
+| B6    | LTO and one codegen unit for the backend                                                                                               |                                3 / 4 / 2.4 MB | Medium   | Deferred: release builds take 4.5 times longer                                                                    |
 
 - **Linux stays on gzip for 0.39.11** (B1b). A zstd AppImage doesn't start
   under AppImageLauncher 2.x ("this version supports only xz, zlib"), and the
@@ -243,12 +274,19 @@ installed. No Electron files and no fonts are left in the packages.
 - **Decided**: ONNX Runtime stays in the Linux package for 0.39.11. Fetching it
   on first use could come later: 8.88 MB less to download, against one download
   of about 9 to 12 MB for whoever turns such a feature on.
-- **Targets** (estimated) to download after B1 to B4: Mac 76 to 82 MB, Windows
-  128 to 131 MB, and Linux about 200 MB, or 180 to 184 MB with B1b.
+- **Download targets** (Neon's estimates):
+
+| Package           | 0.39.10 | After 0.39.11 |    With B3 |                         With B5 |
+| ----------------- | ------: | ------------: | ---------: | ------------------------------: |
+| macOS DMG         |  123 MB |   88 to 93 MB |   72 to 78 |                        55 to 62 |
+| Windows installer |  140 MB | 134 to 137 MB | 125 to 130 |                        65 to 72 |
+| Linux AppImage    |  201 MB |  about 211 MB |  about 195 | about 110, or about 90 with B1b |
+
+Linux grows in 0.39.11 because ONNX Runtime comes with it.
 
 ## Release split
 
-- **0.39.11, only if measured and reviewed in time**: A3, A2, A4.
+- **0.39.11, only if measured and reviewed in time**: A3 first, then A4 and A2.
 - **Next release**: A1 (Linux first; Windows after a run on a real PC), A6.
 - **Later**: A5, 261 S9 (record start and stop) and 261 S1b (cached views).
 
