@@ -1196,8 +1196,11 @@ fn capture_command(ffmpeg: &str, device: &str, protocol: CaptureProtocol) -> Com
             "1",
             "-audio_buffer_size",
             "20",
+            // FFmpeg drops from 62 % full. That must hold all 16 capture
+            // buffers of 20 ms that the worker asks for, up to 48 kHz float
+            // stereo (123 KB), or a burst they saved is lost here.
             "-rtbufsize",
-            "65536",
+            "262144",
             "-i",
             &format!("audio={device}"),
         ]);

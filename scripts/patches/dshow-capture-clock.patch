@@ -58,7 +58,7 @@
 +    DShowPin *pin = (DShowPin *) ((uint8_t *) this - imemoffset);
 +    AVFormatContext *s = pin->filter->priv_data;
 +    struct dshow_ctx *ctx = s->priv_data;
-+    ALLOCATOR_PROPERTIES props;
++    ALLOCATOR_PROPERTIES props = {0};
 +
      dshowdebug("ff_dshow_meminputpin_NotifyAllocator(%p)\n", this);
 +    /* What the capture filter settled on, whatever it was asked for. */
@@ -227,18 +227,32 @@
      pktl_next->pkt.stream_index = index;
      pktl_next->pkt.pts = time;
      memcpy(pktl_next->pkt.data, buf, buf_size);
-@@ -1094,6 +1104,10 @@
+@@ -1094,11 +1104,22 @@
  
      props.cbBuffer = (((WAVEFORMATEX *) type->pbFormat)->nAvgBytesPerSec)
                     * ctx->audio_buffer_size / 1000;
 +    /* Unasked, the wave capture filter keeps a handful of buffers: a capture
 +     * thread held off for longer than those last loses microphone audio. */
-+    if (ctx->videorc_audio_clock)
++    if (ctx->videorc_audio_clock && ctx->videorc_audio_buffers > 0)
 +        props.cBuffers = ctx->videorc_audio_buffers;
  
      if (IPin_QueryInterface(pin, &IID_IAMBufferNegotiation, (void **) &buffer_negotiation) != S_OK)
          goto end;
-@@ -1885,12 +1899,39 @@
+-    if (IAMBufferNegotiation_SuggestAllocatorProperties(buffer_negotiation, &props) != S_OK)
+-        goto end;
++    if (IAMBufferNegotiation_SuggestAllocatorProperties(buffer_negotiation, &props) != S_OK) {
++        if (props.cBuffers == -1)
++            goto end;
++        /* A filter that refuses the count must still get the buffer size: its
++         * default can be 500 ms, which the backend drops as stale. */
++        props.cBuffers = -1;
++        if (IAMBufferNegotiation_SuggestAllocatorProperties(buffer_negotiation, &props) != S_OK)
++            goto end;
++    }
+ 
+     ret = 0;
+ 
+@@ -1885,12 +1906,39 @@
          }
      }
  
@@ -274,7 +288,7 @@
  #define DEC AV_OPT_FLAG_DECODING_PARAM
  static const AVOption options[] = {
 +    { "videorc_audio_clock", "export exact packet capture clock metadata (Videorc DShow clock protocol 1)", OFFSET(videorc_audio_clock), AV_OPT_TYPE_BOOL, {.i64=0}, 0, 1, DEC },
-+    { "videorc_audio_buffers", "how many audio buffers to ask the capture filter for, with videorc_audio_clock (-1: its default)", OFFSET(videorc_audio_buffers), AV_OPT_TYPE_INT, {.i64=16}, -1, 256, DEC },
++    { "videorc_audio_buffers", "how many audio buffers to ask the capture filter for, with videorc_audio_clock (0 or -1: its default)", OFFSET(videorc_audio_buffers), AV_OPT_TYPE_INT, {.i64=16}, -1, 256, DEC },
      { "video_size", "set video size given a string such as 640x480 or hd720.", OFFSET(requested_width), AV_OPT_TYPE_IMAGE_SIZE, {.str = NULL}, 0, 0, DEC },
      { "pixel_format", "set video pixel format", OFFSET(pixel_format), AV_OPT_TYPE_PIXEL_FMT, {.i64 = AV_PIX_FMT_NONE}, -1, INT_MAX, DEC },
      { "framerate", "set video frame rate", OFFSET(framerate), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, DEC },
