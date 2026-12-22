@@ -34,11 +34,16 @@ test('stale heads and closed PRs are retired, including detached PR associations
 
 test('release workflows, dispatches, tags, forks and unrelated PRs are never retired', () => {
   for (const changed of [
+    { path: '.github/workflows/release-macos.yml' },
     { path: '.github/workflows/release-windows-alpha.yml' },
     { path: '.github/workflows/release-windows-gates.yml' },
+    { path: '.github/workflows/release-linux-alpha.yml' },
     { path: '.github/workflows/sign-windows-alpha.yml' },
     { path: '.github/workflows/promote-windows-alpha.yml' },
+    { path: '.github/workflows/retire-obsolete-pr-runs.yml' },
     { event: 'workflow_dispatch' },
+    { event: 'workflow_dispatch', head_sha: 'current' },
+    { event: 'push', head_branch: 'main' },
     { event: 'push', head_branch: 'v0.38.0' },
     { head_repository: { id: 8 } },
     { head_repository: null },
@@ -78,17 +83,43 @@ test('cleanup reads fresh PR state and force-cancels only obsolete runs', async 
   assert.deepEqual(calls, [100, 102])
 })
 
-test('privileged cleanup checks out only trusted code and cannot start normal CI jobs', () => {
-  const workflow = load(
-    readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8')
+test('cleanup workflow avoids pull_request_target, checks out only default branch, and keeps minimal permissions', () => {
+  const ciRaw = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8')
+  const ci = load(ciRaw)
+  assert.equal(ci.on.pull_request_target, undefined)
+  assert.equal(ci.jobs['retire-obsolete-pr-runs'], undefined)
+  assert.equal(ci.jobs.scope.if, undefined)
+  assert.equal(ci.concurrency.group, 'ci-${{ github.ref }}')
+  assert.equal(ci.concurrency['cancel-in-progress'], true)
+  assert.ok(ci.jobs.js.if.includes('!cancelled()'))
+
+  const cleanupRaw = readFileSync(
+    new URL('../../.github/workflows/retire-obsolete-pr-runs.yml', import.meta.url),
+    'utf8'
   )
-  assert.deepEqual(workflow.on.pull_request_target.types, ['synchronize', 'closed'])
-  const cleanup = workflow.jobs['retire-obsolete-pr-runs']
-  assert.equal(cleanup.if, "github.event_name == 'pull_request_target'")
+  const cleanupWorkflow = load(cleanupRaw)
+  assert.equal(cleanupWorkflow.on.pull_request_target, undefined)
+  assert.deepEqual(cleanupWorkflow.on.pull_request.types, ['synchronize', 'closed'])
+  assert.deepEqual(cleanupWorkflow.on.pull_request.branches, ['main'])
+  assert.deepEqual(cleanupWorkflow.permissions, {})
+  assert.equal(cleanupWorkflow.concurrency['cancel-in-progress'], true)
+  assert.equal(
+    cleanupWorkflow.concurrency.group,
+    'retire-obsolete-pr-runs-${{ github.event.pull_request.number }}'
+  )
+
+  const cleanup = cleanupWorkflow.jobs['retire-obsolete-pr-runs']
+  assert.equal(cleanup.if, 'github.event.pull_request.head.repo.full_name == github.repository')
+  assert.deepEqual(cleanup.permissions, {
+    contents: 'read',
+    actions: 'write',
+    'pull-requests': 'read'
+  })
   assert.equal(cleanup.steps[0].with.ref, '${{ github.event.repository.default_branch }}')
   assert.equal(cleanup.steps[0].with['persist-credentials'], false)
-  assert.equal(workflow.jobs.scope.if, "github.event_name != 'pull_request_target'")
-  assert.ok(workflow.jobs.js.if.includes('!cancelled()'))
-  assert.equal(workflow.concurrency['cancel-in-progress'], true)
-  assert.ok(workflow.concurrency.group.includes('cleanup-pr-'))
+  assert.ok(
+    cleanup.steps.every((step) => step.run === undefined),
+    'cleanup workflow must not interpolate untrusted text into shell steps'
+  )
+  assert.doesNotMatch(cleanupRaw, /\bsecrets\./)
 })
