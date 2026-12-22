@@ -104,6 +104,10 @@ pub enum Command {
     RingLight(bool),
     /// Plan 263 R4: the Studio, with the ring light's popover open.
     RingLightSettings,
+    /// Plan 283.
+    BlindSpots(bool),
+    BlindSpotsPeek,
+    BlindSpotsSettings,
     /// Plan 269 S2: Focus zoom, to this state.
     FocusZoom(bool),
     /// Plan 269 S2: the Studio, with Focus zoom's popover open.
@@ -303,6 +307,51 @@ fn focus_zoom_rows(state: crate::focus_zoom::PaletteState) -> Vec<Row> {
     ]
 }
 
+/// Plan 283: Blind spots on or off, a look at it now, and its settings; none
+/// where the outline can't be drawn.
+fn blind_spots_rows(state: Option<bool>) -> Vec<Row> {
+    use videorc_app_core::blind_spots::copy;
+    const KEYWORDS: [&str; 6] = [
+        "blind spot",
+        "camera covers",
+        "outline",
+        "hidden behind camera",
+        "overlap",
+        "peek",
+    ];
+    let Some(on) = state else {
+        return Vec::new();
+    };
+    [
+        (
+            "blind-spots",
+            if on {
+                copy::PALETTE_OFF
+            } else {
+                copy::PALETTE_ON
+            },
+            Command::BlindSpots(!on),
+        ),
+        (
+            "blind-spots-peek",
+            copy::PEEK_LABEL,
+            Command::BlindSpotsPeek,
+        ),
+        (
+            "blind-spots-settings",
+            copy::SETTINGS_LABEL,
+            Command::BlindSpotsSettings,
+        ),
+    ]
+    .into_iter()
+    .map(|(id, words, command)| {
+        Row::new(id, "Session", words, command, true)
+            .keywords(&KEYWORDS)
+            .context("Studio")
+    })
+    .collect()
+}
+
 /// Plan 274 S2: "Turn Point on" or "Turn Point off", "Point here" (off
 /// while a mark can't show) and "Point settings".
 fn point_rows(state: crate::point::PaletteState) -> Vec<Row> {
@@ -500,6 +549,9 @@ fn command_icon(command: &Command) -> Option<IconName> {
         Command::SidekickTab(_) => IconName::UserSound,
         Command::VideorcCamera(_) | Command::CameraBackground(_) => IconName::VideoCamera,
         Command::RingLight(_) | Command::RingLightSettings => IconName::Lightbulb,
+        Command::BlindSpots(_) | Command::BlindSpotsPeek | Command::BlindSpotsSettings => {
+            IconName::FrameCorners
+        }
         Command::FocusZoom(_) | Command::FocusZoomSettings => IconName::MagnifyingGlassPlus,
         Command::Point(_) | Command::PointHere | Command::PointSettings => IconName::Crosshair,
         Command::StopAgents => IconName::Stop,
@@ -939,6 +991,7 @@ impl CommandPalette {
         // Plan 269 S2: Focus zoom in or out (off while nothing can be
         // zoomed), and its settings.
         rows.extend(focus_zoom_rows(crate::focus_zoom::palette_state()));
+        rows.extend(blind_spots_rows(crate::blind_spots::palette_state()));
         // Plan 274 S2: Point on or off, Point here and its settings.
         rows.extend(point_rows(crate::point::palette_state()));
         // Plan 214 E2 (`command-palette.tsx:356-380`): a mirror of Output →
@@ -1537,6 +1590,8 @@ impl CommandPalette {
                 .run(action);
             }
             Command::RingLight(on) => crate::ring_light::set_on(on, cx),
+            Command::BlindSpots(on) => crate::blind_spots::set_on(on, cx),
+            Command::BlindSpotsPeek => crate::blind_spots::peek(cx),
             Command::FocusZoom(on) => crate::focus_zoom::set_on(on, cx),
             Command::FocusZoomSettings => {
                 cx.emit(Command::Page(PageId::Studio));
@@ -1547,6 +1602,10 @@ impl CommandPalette {
             Command::PointSettings => {
                 cx.emit(Command::Page(PageId::Studio));
                 crate::point::request_settings(cx);
+            }
+            Command::BlindSpotsSettings => {
+                cx.emit(Command::Page(PageId::Studio));
+                crate::blind_spots::request_settings(cx);
             }
             Command::RingLightSettings => {
                 cx.emit(Command::Page(PageId::Studio));

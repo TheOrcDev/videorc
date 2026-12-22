@@ -87,6 +87,9 @@ pub fn supported(action: &str) -> bool {
         || ((action == videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE
             || action == videorc_app_core::desktop::global_shortcuts::POINT_HERE)
             && pointer_readable())
+        // Plan 283: only where the outline can be drawn.
+        || (action == videorc_app_core::desktop::global_shortcuts::BLIND_SPOTS_PEEK
+            && crate::blind_spots::supported())
         || videorc_app_core::desktop::global_shortcuts::scene_slot_position(action).is_some()
 }
 /// Plan 269 S6: where the backend can read the pointer: macOS, Windows and
@@ -118,6 +121,11 @@ impl ShortcutActions for StudioActions {
         // hops there (`ring_light::request_toggle`).
         if action == videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE {
             crate::ring_light::request_toggle();
+            return;
+        }
+        // Plan 283: the outline lives on GPUI's thread, as the ring light.
+        if action == videorc_app_core::desktop::global_shortcuts::BLIND_SPOTS_PEEK {
+            crate::blind_spots::request_peek();
             return;
         }
         // Plan 269 S1: Focus zoom is the backend's; the key only asks it.
@@ -845,6 +853,15 @@ mod tests {
             videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
         ));
         assert!(!super::supported("ring-light"));
+    }
+
+    /// Plan 283: the key is taken only where there is an outline to show.
+    #[test]
+    fn show_blind_spots_is_supported_where_it_can_be_drawn() {
+        assert_eq!(
+            super::supported(videorc_app_core::desktop::global_shortcuts::BLIND_SPOTS_PEEK),
+            crate::blind_spots::supported()
+        );
     }
 
     /// Plan 274 S1 and plan 269 S6: Point here and Focus zoom's key, where

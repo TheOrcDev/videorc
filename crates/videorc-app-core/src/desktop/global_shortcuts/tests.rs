@@ -204,13 +204,12 @@ fn the_entries_put_scenes_first_then_hide_screen_the_actions_and_the_nine_positi
     assert_eq!(entries[1], entry("screen-hide-toggle", "Control+Alt+H"));
     assert_eq!(entries[2], entry("record-toggle", "Cmd+Shift+R"));
     assert_eq!(entries.len(), 1 + 9 + 9 + GPUI_ACTIONS.len());
-    // Plan 263 R5 and plan 274 S1: the ring light's key and Point here,
-    // both unset by default, come last.
+    // Plan 263 R5, plan 274 S1 and plan 283: the ring light's key, Point
+    // here and Show blind spots, all unset by default, come last.
     assert_eq!(
-        entries[entries.len() - 2],
-        (RING_LIGHT_TOGGLE.to_string(), None)
+        entries[entries.len() - 3..],
+        [RING_LIGHT_TOGGLE, POINT_HERE, BLIND_SPOTS_PEEK].map(|key| (key.to_string(), None))
     );
-    assert_eq!(entries.last(), Some(&(POINT_HERE.to_string(), None)));
     // Layout keys are migration input only: never registered.
     assert!(
         entries
@@ -495,7 +494,29 @@ fn point_here_is_a_gpui_action_unset_by_default() {
     );
     let chosen = with_global_shortcut(&GlobalShortcutsConfig::default(), POINT_HERE, "F15");
     assert_eq!(chosen.point_here.as_deref(), Some("F15"));
-    assert_eq!(global_shortcut_rows(false, false).last(), Some(&POINT_HERE));
+    assert!(global_shortcut_rows(false, false).contains(&POINT_HERE));
+}
+
+/// Plan 283: Show blind spots is the GPUI app's own key, unset by default.
+#[test]
+fn show_blind_spots_is_a_gpui_action_unset_by_default() {
+    assert!(is_global_shortcut_action(BLIND_SPOTS_PEEK));
+    assert!(!FIXED_ACTIONS.contains(&BLIND_SPOTS_PEEK));
+    assert_eq!(
+        global_shortcut_label(BLIND_SPOTS_PEEK),
+        "Show blind spots for 3 seconds"
+    );
+    assert_eq!(GlobalShortcutsConfig::default().blind_spots_peek, None);
+    let chosen = with_global_shortcut(&GlobalShortcutsConfig::default(), BLIND_SPOTS_PEEK, "F16");
+    assert_eq!(chosen.blind_spots_peek.as_deref(), Some("F16"));
+    assert!(
+        global_shortcut_entries(&chosen, Some("darwin"))
+            .contains(&(BLIND_SPOTS_PEEK.to_string(), Some("F16".to_string())))
+    );
+    assert_eq!(
+        global_shortcut_rows(false, false).last(),
+        Some(&BLIND_SPOTS_PEEK)
+    );
 }
 
 /// Plan 269 S1: Focus zoom's key is the GPUI app's own, on ⌃⌥Z unless the
