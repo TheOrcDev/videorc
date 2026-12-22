@@ -609,7 +609,7 @@ impl PrompterState {
         });
         if !same {
             let anchor = self.anchor_now(window);
-            let letter = self.letter(window);
+            let letter = self.letter(ink, window);
             self.layout = Some(Layout {
                 width,
                 line_height: line_pixels as f32 / scale,
@@ -629,7 +629,7 @@ impl PrompterState {
     }
 
     /// A letter's average width in the first words of this text.
-    fn letter(&self, window: &mut Window) -> f32 {
+    fn letter(&self, ink: Hsla, window: &mut Window) -> f32 {
         let sample: String = self
             .text
             .chars()
@@ -640,7 +640,7 @@ impl PrompterState {
         if count == 0 {
             return self.text_size * 0.5;
         }
-        let run = text_run(sample.len(), gpui::black());
+        let run = text_run(sample.len(), ink);
         let line = window
             .text_system()
             .shape_line(sample.into(), px(self.text_size), &[run], None);
