@@ -50,8 +50,14 @@ pub const FIXED_ACTIONS: [&str; 9] = [
 
 /// The GPUI app's own actions, after Electron's (plan 263 R5: the ring
 /// light has no Electron twin, unset by default; plan 269: Focus zoom, on
-/// ⌃⌥Z by default; plan 274: Point here, unset by default).
-pub const GPUI_ACTIONS: [&str; 3] = [FOCUS_ZOOM_TOGGLE, RING_LIGHT_TOGGLE, POINT_HERE];
+/// ⌃⌥Z by default; plan 274: Point here, unset by default; plan 283: Show
+/// blind spots, unset by default).
+pub const GPUI_ACTIONS: [&str; 4] = [
+    FOCUS_ZOOM_TOGGLE,
+    RING_LIGHT_TOGGLE,
+    POINT_HERE,
+    BLIND_SPOTS_PEEK,
+];
 
 /// Plan 269 S1: Focus zoom in or out.
 pub const FOCUS_ZOOM_TOGGLE: &str = "focus-zoom-toggle";
@@ -65,6 +71,9 @@ pub const RING_LIGHT_TOGGLE: &str = "ring-light-toggle";
 /// Plan 274 S1: a Point mark at the pointer now. Unset by default, like
 /// the ring light (plan 274: "Point here").
 pub const POINT_HERE: &str = "point-here";
+
+/// Plan 283: shows the blind spots outline for a moment. Unset by default.
+pub const BLIND_SPOTS_PEEK: &str = "blind-spots-peek";
 
 /// `SCENE_SLOT_ACTIONS`: the nine scene positions (plan 231 D5).
 pub const SCENE_SLOT_ACTIONS: [&str; 9] = [
@@ -123,6 +132,9 @@ pub struct GlobalShortcutsConfig {
     /// Plan 274 S1: unset by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point_here: Option<String>,
+    /// Plan 283: unset by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind_spots_peek: Option<String>,
     #[serde(flatten)]
     pub rest: BTreeMap<String, Value>,
 }
@@ -151,6 +163,7 @@ impl GlobalShortcutsConfig {
             RING_LIGHT_TOGGLE => &mut self.ring_light_toggle,
             FOCUS_ZOOM_TOGGLE => &mut self.focus_zoom_toggle,
             POINT_HERE => &mut self.point_here,
+            BLIND_SPOTS_PEEK => &mut self.blind_spots_peek,
             _ => return None,
         })
     }
@@ -173,6 +186,7 @@ impl GlobalShortcutsConfig {
                     .unwrap_or_else(|| DEFAULT_FOCUS_ZOOM_SHORTCUT.to_string()),
             ),
             POINT_HERE => self.point_here.clone(),
+            BLIND_SPOTS_PEEK => self.blind_spots_peek.clone(),
             _ => None,
         }
     }
@@ -538,6 +552,7 @@ pub fn global_shortcut_label(action: &str) -> String {
         RING_LIGHT_TOGGLE => "Turn the ring light on or off",
         FOCUS_ZOOM_TOGGLE => "Focus zoom in or out",
         POINT_HERE => "Point here",
+        BLIND_SPOTS_PEEK => crate::blind_spots::copy::PEEK_LABEL,
         other => other,
     }
     .to_string()

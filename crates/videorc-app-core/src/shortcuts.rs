@@ -426,7 +426,8 @@ pub struct ShortcutsInput<'a> {
 pub fn shortcuts_view(input: ShortcutsInput<'_>) -> ShortcutsView {
     use crate::desktop::accelerator::global_shortcut_conflict_reason;
     use crate::desktop::global_shortcuts::{
-        global_shortcut_entries, global_shortcut_label, global_shortcut_rows, scene_shortcut_rows,
+        BLIND_SPOTS_PEEK, global_shortcut_entries, global_shortcut_label, global_shortcut_rows,
+        scene_shortcut_rows,
     };
     let entries = global_shortcut_entries(input.config, input.platform);
     let value_of = |action: &str| {
@@ -451,6 +452,11 @@ pub fn shortcuts_view(input: ShortcutsInput<'_>) -> ShortcutsView {
     let action_rows: Vec<RecorderRow> =
         global_shortcut_rows(input.system_audio_available, system_audio_bound)
             .into_iter()
+            // Plan 283: no key for an outline this platform doesn't draw.
+            .filter(|action| {
+                *action != BLIND_SPOTS_PEEK
+                    || input.platform.is_none_or(crate::blind_spots::drawn_on)
+            })
             .map(|action| row(action, global_shortcut_label(action), value_of(action)))
             .collect();
     let scene_rows: Vec<RecorderRow> =
@@ -783,11 +789,12 @@ mod tests {
         assert_eq!(view.global_description, GLOBAL_DESCRIPTION);
         // System audio is not here and nothing is bound to it.
         // Electron's eight here, then the GPUI app's own: Focus zoom (plan
-        // 269), the ring light (plan 263 R5) and Point here (plan 274 S1).
-        assert_eq!(view.action_rows.len(), 11);
+        // 269), the ring light (plan 263 R5), Point here (plan 274 S1) and,
+        // where the outline is drawn, Show blind spots (plan 283).
+        assert_eq!(view.action_rows.len(), 12);
         assert_eq!(
             view.action_rows.last().map(|row| row.label.as_str()),
-            Some("Point here")
+            Some("Show blind spots for 3 seconds")
         );
         let record = &view.action_rows[1];
         assert_eq!(record.label, "Record / stop recording");
@@ -820,8 +827,12 @@ mod tests {
         });
         assert_eq!(wayland.global_description, GLOBAL_DESCRIPTION_UNAVAILABLE);
         assert_eq!(wayland.unavailable.as_deref(), Some("No key grab here."));
-        // System audio is here this time: one row more.
+        // System audio is here this time, and Linux draws no blind spots.
         assert_eq!(wayland.action_rows.len(), 12);
+        assert_eq!(
+            wayland.action_rows.last().map(|row| row.label.as_str()),
+            Some("Point here")
+        );
         assert_eq!(
             wayland.scene_rows[0].value.as_deref(),
             Some("Control+Alt+Shift+1")

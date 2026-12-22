@@ -80,6 +80,7 @@ pub mod audio_mixer;
 pub mod audio_section;
 pub mod backend;
 pub mod backgrounds;
+pub mod blind_spots;
 pub mod camera_background;
 pub mod camera_background_art;
 pub mod camera_background_frames;
