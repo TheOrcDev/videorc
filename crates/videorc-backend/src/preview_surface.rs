@@ -721,6 +721,7 @@ async fn create_preview_surface_with_reconcile_hook(
             if let Some(run_id) = slot.run_id.take() {
                 queue_retiring_preview_run(&mut slot, run_id);
             }
+            slot.unchanged_picture_held_at = None;
             #[cfg(any(target_os = "windows", test))]
             {
                 slot.d3d11_compositor_suspension = None;
@@ -911,6 +912,7 @@ async fn destroy_preview_surface_with_reconcile_hook(
         next.message = Some("Native preview surface stopped.".to_string());
         slot.main_owned_bounds = None;
         slot.main_owned_host_bounds = None;
+        slot.unchanged_picture_held_at = None;
         slot.status = next;
         drop(slot);
         state.preview_cpu_ring.clear_target_size();
@@ -5461,9 +5463,16 @@ mod tests {
         state.preview_surface.lock().await.unchanged_picture_held_at = None;
         update_preview_surface_present(&state, quiet).await;
         assert_eq!(shown().await, (Some(1.0), Some(1033.0), Some(1040.0)));
+
+        // A closed surface takes its hold with it.
+        state.preview_surface.lock().await.unchanged_picture_held_at = Some(Instant::now());
         destroy_preview_surface(&state)
             .await
             .expect("preview surface lifecycle available");
+        assert_eq!(
+            state.preview_surface.lock().await.unchanged_picture_held_at,
+            None
+        );
     }
 
     #[tokio::test]

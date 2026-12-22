@@ -35,7 +35,7 @@ The last three rows are the controls: nothing is held there, and their ranges ov
 
 What it does not do: a scene with a live screen costs what it did. The app picks the first display itself on Windows, so that is what most idle Previews show, and a display that shows the Preview keeps moving. Plan 270's next step, cached views around the Preview, is the one that helps there.
 
-Found on the way: the presenter reports a held picture's 1 s gaps, and Health read them as "Slow frames", on and off about every second. While a picture is held, and for the 10 s its gaps stay in the presenter's window, Health keeps the compositor's own rate and frame times (`HELD_PRESENT_RATE_SETTLE`, `preview_surface.rs`, outside the three files above). macOS sends the same reports, so it gets the same rule; not measured there.
+Found on the way: the presenter reports a held picture's 1 s gaps, and Health read them as "Slow frames", on and off about every second. While a picture is held, and for the 10 s its gaps stay in the presenter's window, Health keeps the compositor's own rate and frame times (`HELD_PRESENT_RATE_SETTLE`, `preview_surface.rs`, outside the three files above). macOS sends the same reports, so it gets the same rule for a scene with no live source. With one it must not: macOS holds single ticks between a live source's frames, and the first version hid a real presenter stall there (0 of 3 runs reported it, against 3 of 3 on main; found in the #3312 review on an Apple Silicon Mac). A still live source on macOS can therefore still read as "Slow frames", as on main.
 
 ### Checks
 
