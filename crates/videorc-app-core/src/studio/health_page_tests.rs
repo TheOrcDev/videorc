@@ -1343,6 +1343,52 @@ fn the_linux_app_window_is_its_own_preview_path_and_speed() {
     assert_eq!(speed("linux", &stalled), words("Stalled", Tone::Warn));
 }
 
+/// A still Preview repeats every picture, and one tick skipped at Record stays
+/// in the total of dropped ones: both used to say "App busy" until the Preview
+/// closed. Only pictures the app is late with count, per second.
+#[test]
+fn a_still_preview_or_an_old_drop_is_not_a_busy_app() {
+    let speed = |extra: Value| {
+        let mut stats = json!({"previewTransport": "native-surface",
+            "previewSurfaceBacking": "cametal-layer", "previewTargetFps": 30,
+            "previewPresentFps": 30, "previewRenderFrameTimeP95Ms": 34,
+            "previewRepeatedFrames": 52_200, "previewDroppedFrames": 1});
+        for (key, value) in extra.as_object().unwrap() {
+            stats[key] = value.clone();
+        }
+        let surface = json!({"source": "screen", "nativePreviewHostKind": "in-process-napi"});
+        let screen = json!({"state": "live", "sourceFps": 30});
+        let live = json!({"state": "live"});
+        preview_speed_check(&PreviewInputs {
+            stats: f(&stats),
+            expects_camera: false,
+            expects_screen: true,
+            native_preview_surface_enabled: true,
+            platform: "darwin",
+            camera: f(&Value::Null),
+            live: f(&live),
+            screen: f(&screen),
+            surface: f(&surface),
+            camera_low: None,
+        })
+    };
+    let smooth = words("Smooth", Tone::Good);
+    let busy = words("App busy", Tone::Warn);
+    // An older backend sends no rate.
+    assert_eq!(speed(json!({})), smooth);
+    assert_eq!(speed(json!({"previewLateFps": 0.0})), smooth);
+    assert_eq!(speed(json!({"previewLateFps": 2.5})), smooth);
+    // More than a tenth of the pictures late.
+    assert_eq!(speed(json!({"previewLateFps": 3.5})), busy);
+    // The other signs of a busy app are unchanged.
+    assert_eq!(speed(json!({"previewCompositorFrameLag": 3})), busy);
+    assert_eq!(
+        speed(json!({"previewInputToPresentLatencyP95Ms": 51})),
+        busy
+    );
+    assert_eq!(speed(json!({"previewInputToPresentLatencyMs": 151})), busy);
+}
+
 #[test]
 fn the_preview_reads_the_surface_when_the_jpeg_fallback_isnt_running() {
     // ogre, 2026-11-26: the GPUI app's Preview presented on its surface while

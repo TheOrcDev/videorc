@@ -953,6 +953,7 @@ async fn destroy_preview_surface_with_reconcile_hook(
             next.native_preview_iosurface_import_ceiling =
                 current_status.native_preview_iosurface_import_ceiling;
             next.preview_repeated_frames = 0;
+            next.preview_late_fps = 0.0;
             next.preview_latency_ms = None;
             next.preview_dropped_frames = 0;
             // The retired compositor may never publish another sample. Clear

@@ -1025,8 +1025,11 @@ pub fn preview_speed_check(input: &PreviewInputs) -> CheckWords {
         .is_some_and(|fps| fps < minimum)
     {
         return words("Slow display", Tone::Warn);
-    } else if stats.count("previewDroppedFrames") > 0.0
-        || stats.count("previewRepeatedFrames") > target
+    // `previewLateFps` is how many pictures the app was late with, per second:
+    // more than the tenth that would also make the display slow. Never the
+    // totals of dropped and repeated pictures: one early drop, or a still
+    // screen, kept those over any limit until the Preview closed.
+    } else if stats.count("previewLateFps") > target - minimum
         || stats
             .num("previewCompositorFrameLag")
             .is_some_and(|lag| lag > 2.0)
@@ -2962,6 +2965,7 @@ const HEALTH_LOG_FIELDS: &[&str] = &[
     "compositorTickGapP95Ms",
     "compositorTickGapMaxMs",
     "previewRenderFrameTimeP95Ms",
+    "previewLateFps",
     "captureFps",
     "encoderSpeed",
     "droppedFrames",

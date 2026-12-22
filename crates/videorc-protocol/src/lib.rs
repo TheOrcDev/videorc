@@ -4232,6 +4232,11 @@ pub struct DiagnosticStats {
     #[serde(default, skip_serializing_if = "optional_duration_ms_is_unavailable")]
     pub capture_recovery_last_duration_ms: Option<f64>,
     pub preview_repeated_frames: u64,
+    /// Pictures the compositor was late with in the last window, per second:
+    /// ticks it skipped, or drew without the source's newest picture. A tick
+    /// with nothing new to show (a still screen, a held picture) is not late.
+    #[serde(default)]
+    pub preview_late_fps: f64,
     pub preview_surface_resize_count: u64,
     pub preview_latency_ms: Option<u64>,
     pub preview_dropped_frames: u64,

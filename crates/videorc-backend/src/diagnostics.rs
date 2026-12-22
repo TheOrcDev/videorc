@@ -1046,6 +1046,7 @@ pub fn idle_diagnostics() -> DiagnosticStats {
         capture_recovery_last_error: None,
         capture_recovery_last_duration_ms: None,
         preview_repeated_frames: 0,
+        preview_late_fps: 0.0,
         preview_surface_resize_count: 0,
         preview_latency_ms: None,
         preview_dropped_frames: 0,
@@ -2321,6 +2322,7 @@ pub fn apply_compositor_stats(
     render_fps: f64,
     frame_age_ms: u64,
     repeated_frames: u64,
+    late_fps: f64,
     dropped_frames: u64,
     render_frame_time_p50_ms: f64,
     render_frame_time_p95_ms: f64,
@@ -2356,18 +2358,23 @@ pub fn apply_compositor_stats(
     } else {
         0
     };
+    stats.preview_late_fps = if preview_presenting { late_fps } else { 0.0 };
     stats.preview_latency_ms = preview_presenting.then_some(frame_age_ms);
     stats.preview_dropped_frames = if preview_presenting {
         dropped_frames
     } else {
         0
     };
-    stats.bottleneck =
-        if preview_presenting && (render_fps < f64::from(target_fps) * 0.9 || dropped_frames > 0) {
-            DiagnosticBottleneck::Preview
-        } else {
-            DiagnosticBottleneck::None
-        };
+    // This window's rates, never the run's total: one skipped tick used to name
+    // the Preview as the slowdown until the run ended.
+    let slow_below = f64::from(target_fps) * 0.9;
+    stats.bottleneck = if preview_presenting
+        && (render_fps < slow_below || late_fps > f64::from(target_fps) - slow_below)
+    {
+        DiagnosticBottleneck::Preview
+    } else {
+        DiagnosticBottleneck::None
+    };
     stats.updated_at = Utc::now().to_rfc3339();
     stats
 }
@@ -4232,6 +4239,7 @@ mod tests {
             29.9,
             17,
             0,
+            0.0,
             0,
             4.0,
             8.0,
@@ -4285,6 +4293,7 @@ mod tests {
             59.5,
             17,
             0,
+            0.0,
             0,
             4.0,
             8.0,
@@ -5104,6 +5113,36 @@ mod tests {
         assert_eq!(stats.preview_camera_capability_error, None);
     }
 
+    /// One tick skipped at Record named the Preview as the slowdown for the
+    /// whole recording. It is one only while the app is late.
+    #[test]
+    fn an_old_skipped_tick_is_no_slowdown() {
+        let bottleneck = |render_fps, late_fps| {
+            apply_compositor_stats(
+                idle_diagnostics(),
+                30,
+                PreviewTransport::NativeSurface,
+                PreviewSurfaceBacking::CaMetalLayer,
+                CompositorBackend::Metal,
+                None,
+                CompositorCpuFrameCounts::default(),
+                render_fps,
+                12,
+                52_200,
+                late_fps,
+                1,
+                4.0,
+                8.0,
+                12.0,
+            )
+            .bottleneck
+        };
+        assert_eq!(bottleneck(30.0, 0.0), DiagnosticBottleneck::None);
+        assert_eq!(bottleneck(29.5, 0.5), DiagnosticBottleneck::None);
+        assert_eq!(bottleneck(28.0, 3.5), DiagnosticBottleneck::Preview);
+        assert_eq!(bottleneck(26.0, 0.0), DiagnosticBottleneck::Preview);
+    }
+
     #[test]
     fn compositor_stats_clear_preview_present_metrics_without_surface() {
         let visible = apply_compositor_stats(
@@ -5117,11 +5156,14 @@ mod tests {
             60.0,
             12,
             1,
+            1.5,
             2,
             4.0,
             8.0,
             12.0,
         );
+
+        assert_eq!(visible.preview_late_fps, 1.5);
 
         let hidden = apply_compositor_stats(
             visible,
@@ -5134,6 +5176,7 @@ mod tests {
             60.0,
             13,
             3,
+            2.5,
             4,
             5.0,
             9.0,
@@ -5150,6 +5193,7 @@ mod tests {
         assert_eq!(hidden.preview_input_to_present_latency_p99_ms, None);
         assert_eq!(hidden.preview_render_frame_time_p95_ms, None);
         assert_eq!(hidden.preview_repeated_frames, 0);
+        assert_eq!(hidden.preview_late_fps, 0.0);
         assert_eq!(hidden.preview_latency_ms, None);
         assert_eq!(hidden.preview_dropped_frames, 0);
     }
