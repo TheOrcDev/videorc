@@ -96,6 +96,7 @@
     "release:upload:gpui:macos": "node scripts/upload-gpui-macos-release.mjs",
     "release:upload:gpui:windows": "node scripts/upload-gpui-macos-release.mjs --platform windows",
     "release:symbols:upload": "node scripts/upload-gpui-symbols.mjs",
+    "release:symbols:decrypt-upload": "node scripts/decrypt-and-upload-gpui-symbols.mjs",
     "release:symbols:verify": "node scripts/verify-gpui-symbols.mjs",
     "release:validate:gpui:windows": "node scripts/validate-gpui-windows-release.mjs",
     "release:publish:gpui:macos": "node scripts/publish-gpui-release.mjs --platform macos",

@@ -624,6 +624,15 @@ jobs:
           Compress-Archive -Path $pdbFiles -DestinationPath $symbolsZip -CompressionLevel Optimal
           node scripts/build-windows-symbols-manifest.mjs --binaries target/release --staged target/gpui-package/windows/win-unpacked --archive $symbolsZip --out target/gpui-package/windows --version $env:VERSION --source-commit $env:SOURCE_SHA --require-oauth-env
           if ($LASTEXITCODE -ne 0) { throw 'Windows symbols manifest or secret scan failed.' }
+          # Encrypt the PDB zip with the repo's RSA public key (fresh random
+          # AES-256-GCM key per build) and delete the plaintext zip before the
+          # 1-day Actions handoff upload. Fails closed if the key is missing or
+          # invalid; never falls back to a plain upload.
+          $symbolsEnc = "$symbolsZip.enc"
+          if (Test-Path -LiteralPath $symbolsEnc) { Remove-Item -Force -LiteralPath $symbolsEnc }
+          node scripts/encrypt-gpui-symbols.mjs --input $symbolsZip --output $symbolsEnc --public-key config/release-windows-symbols-public.pem --delete-input
+          if ($LASTEXITCODE -ne 0) { throw 'Encrypting Windows PDB symbols failed.' }
+          if (Test-Path -LiteralPath $symbolsZip) { throw "Plaintext symbols zip still exists after encryption: $symbolsZip." }
       - name: Hash-bind the unsigned GPUI staging payload
         id: handoff
         shell: pwsh
@@ -683,13 +692,12 @@ jobs:
           include-hidden-files: true
           overwrite: false
           retention-days: 1
-      - name: Upload one-day secret-scanned Windows GPUI PDB symbols handoff
+      - name: Upload one-day encrypted Windows GPUI PDB symbols handoff
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: gpui-windows-symbols-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip
-            target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip.sha256
+            target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip.enc
             target/gpui-package/windows/symbols-manifest.json
           if-no-files-found: error
           compression-level: 0

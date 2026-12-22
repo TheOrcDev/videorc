@@ -229,7 +229,7 @@ test('NSIS is unpacked only with the lockfile’s 7zip-bin, itself hash-checked'
   )
 })
 
-test('Plan 280: gpui-build archives secret-scanned PDB symbols outside win-unpacked for 1 day only', () => {
+test('Plan 280: gpui-build secret-scans, encrypts, deletes plain zip, and uploads only encrypted PDB symbols for 1 day', () => {
   const build = sign.jobs['gpui-build']
   const buildStep = build.steps.find((step) =>
     /^Build unsigned GPUI staging payload/.test(step.name)
@@ -244,17 +244,26 @@ test('Plan 280: gpui-build archives secret-scanned PDB symbols outside win-unpac
     buildStep.run,
     /build-windows-symbols-manifest\.mjs.*--source-commit \$env:SOURCE_SHA --require-oauth-env/
   )
-  const symUpload = build.steps.find((step) =>
-    /^Upload one-day secret-scanned Windows GPUI PDB symbols handoff/.test(step.name)
+  assert.match(
+    buildStep.run,
+    /encrypt-gpui-symbols\.mjs --input \$symbolsZip --output \$symbolsEnc --public-key config\/release-windows-symbols-public\.pem --delete-input/
   )
-  assert.ok(symUpload, 'missing PDB symbols handoff upload step')
+  assert.match(buildStep.run, /Plaintext symbols zip still exists after encryption/)
+  const symUpload = build.steps.find((step) =>
+    /^Upload one-day encrypted Windows GPUI PDB symbols handoff/.test(step.name)
+  )
+  assert.ok(symUpload, 'missing encrypted PDB symbols handoff upload step')
   assert.equal(symUpload.with['retention-days'], 1)
   assert.equal(symUpload.with['if-no-files-found'], 'error')
-  assert.deepEqual(symUpload.with.path.trim().split('\n'), [
-    'target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip',
-    'target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip.sha256',
+  const uploadedPaths = symUpload.with.path.trim().split('\n')
+  assert.deepEqual(uploadedPaths, [
+    'target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip.enc',
     'target/gpui-package/windows/symbols-manifest.json'
   ])
+  for (const entry of uploadedPaths) {
+    assert.doesNotMatch(entry, /\.pdb$/i, 'must never upload raw .pdb files')
+    assert.doesNotMatch(entry, /\.zip$/i, 'must never upload unencrypted .zip files')
+  }
 })
 
 test('the signed upload names the exact installer, and no GPUI run block holds an expression', () => {

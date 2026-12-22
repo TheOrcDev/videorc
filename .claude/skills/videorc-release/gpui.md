@@ -280,16 +280,26 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
     --app <dir>/Videorc.app \
     --release-id <V'>-beta.<N> --source-commit <sha>
   ```
-  - **Windows:** `gpui-sign` reads the signed PE CodeView `RSDS` IDs from
-    `win-unpacked` and records them in `release.json` (`binaryIds`), so the
-    release Mac never needs to unpack the NSIS installer. Download both the
-    signed candidate artifact (`gpui-windows-signed-*`) and the 1-day
-    `gpui-windows-symbols-*` handoff artifact from `sign-windows-alpha.yml`,
-    archive the symbols privately with
-    `pnpm release:symbols:upload -- --platform windows --file <symbols-dir>/Videorc-<V>-win-x64-symbols.zip --manifest <symbols-dir>/symbols-manifest.json --release-id <V>-beta.<N> --source-commit <sha> --upload --confirm-release-id <V>-beta.<N>`,
-    and verify against `release.json` (also enforced automatically by
-    `release:upload:gpui:windows` for `0.39.12+`):
+  - **Windows:** `gpui-build` secret-scans the PDBs, encrypts the zip with
+    `config/release-windows-symbols-public.pem` (fresh random AES-256-GCM key
+    wrapped with RSA-OAEP), deletes the plain zip, and uploads only
+    `Videorc-<V>-win-x64-symbols.zip.enc` and `symbols-manifest.json` as a
+    **1-day** handoff artifact (`gpui-windows-symbols-*`). `gpui-sign` records
+    the signed PE CodeView `RSDS` IDs in `release.json` (`binaryIds`), so the
+    release Mac never needs to unpack the NSIS installer. **Within 1 day of the
+    build and BEFORE publishing the installer**, download both
+    `gpui-windows-signed-*` and `gpui-windows-symbols-*` on the release Mac,
+    point `VIDEORC_SYMBOLS_PRIVATE_KEY_FILE` at the release Mac private key
+    (never in GitHub, the repo, logs, or CLI args), decrypt/verify/archive the
+    symbols in one command, and verify against `release.json` (also enforced
+    automatically by `release:upload:gpui:windows` for `0.39.12+`):
     ```sh
+    VIDEORC_SYMBOLS_PRIVATE_KEY_FILE=/path/to/windows-symbols-private.pem \
+      pnpm release:symbols:decrypt-upload -- --platform windows \
+        --encrypted <symbols-dir>/Videorc-<V>-win-x64-symbols.zip.enc \
+        --manifest <symbols-dir>/symbols-manifest.json \
+        --release-id <V>-beta.<N> --source-commit <sha> \
+        --upload --confirm-release-id <V>-beta.<N>
     pnpm release:symbols:verify -- --platform windows \
       --release-manifest <signed-dir>/release.json \
       --release-id <V>-beta.<N> --source-commit <sha>
