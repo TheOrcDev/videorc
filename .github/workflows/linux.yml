@@ -176,8 +176,9 @@ jobs:
             say_point_ocr::platform::tests::a_warm_read_alone_is_in_budget \
             say_point_ocr::platform::tests::quitting_during_a_load_never_crashes \
             compositor::tests::a_name_said_on_linux_marks_its_words \
+            compositor::tests::a_full_screen_on_linux_says_it_ran_out_of_time \
             compositor::tests::names_turned_off_on_linux_give_their_memory_back 2>&1 | tee budget.log
-          grep -q 'test result: ok\. 4 passed' budget.log
+          grep -q 'test result: ok\. 5 passed' budget.log
 
       - name: PipeWire wrap post-link check
         # Review 2026-11-28 I10 (#2528): no libwebrtc pw_* stub may stay
