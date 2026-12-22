@@ -23960,7 +23960,7 @@ async fn hand_over_replay_only_session(
             if finishing {
                 bail!(LAST_SESSION_STILL_FINISHING);
             }
-            bail!("Clips are still starting. Try again in a moment.");
+            bail!(CLIPS_STILL_STARTING);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
@@ -24077,16 +24077,17 @@ const REPLAY_HANDOVER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 const LAST_SESSION_STILL_FINISHING: &str =
     "The last session is still finishing. Try again in a moment.";
+const CLIPS_STILL_STARTING: &str = "Clips are still starting. Try again in a moment.";
 
 /// How long the database may stay taken before a start counts it as held up:
 /// longer than any ordinary query, far shorter than a disk that stalls.
 const DATABASE_HELD_AFTER: Duration = Duration::from_millis(20);
 
 /// `session.start.ready`: whether a start sent now would sit waiting for the
-/// last session. The app asks this before it sends Record or Go Live, because
-/// a start holds back every command that arrives behind it (Hide screen, a
-/// takeover, a mute, its own Stop) until it answers. Only reads, and never
-/// waits for the disk itself.
+/// last session, or for Clips to come up first. The app asks this before it
+/// sends Record or Go Live, because a start holds back every command that
+/// arrives behind it (Hide screen, a takeover, a mute, its own Stop) until it
+/// answers. Only reads, and never waits for the disk itself.
 pub(crate) async fn session_start_readiness(
     state: &AppState,
 ) -> crate::protocol::SessionStartReadiness {
@@ -24097,10 +24098,17 @@ pub(crate) async fn session_start_readiness(
     };
     // A start stores its Library row first, behind whatever holds the
     // database (the ended session's notes on a busy disk).
-    let ready = !ending && !database_is_held(state).await;
+    let message = if ending || database_is_held(state).await {
+        Some(LAST_SESSION_STILL_FINISHING)
+    } else if crate::replay_buffer::start_in_flight(state) {
+        // The hand-over waits for that start to become its session.
+        Some(CLIPS_STILL_STARTING)
+    } else {
+        None
+    };
     crate::protocol::SessionStartReadiness {
-        ready,
-        message: (!ready).then(|| LAST_SESSION_STILL_FINISHING.to_string()),
+        ready: message.is_none(),
+        message: message.map(str::to_string),
     }
 }
 
@@ -42432,6 +42440,14 @@ mod tests {
         );
         release.send(()).expect("the writer still holds it");
         busy_disk.join().expect("the writer");
+        assert!(session_start_readiness(&state).await.ready);
+
+        // Clips coming back on: the hand-over would wait for that start.
+        let clips_starting = crate::replay_buffer::begin_start_in_flight(&state);
+        let waiting = session_start_readiness(&state).await;
+        assert!(!waiting.ready);
+        assert_eq!(waiting.message.as_deref(), Some(CLIPS_STILL_STARTING));
+        drop(clips_starting);
         assert!(session_start_readiness(&state).await.ready);
     }
 

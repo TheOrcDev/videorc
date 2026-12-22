@@ -360,7 +360,21 @@ impl<B: StudioBackend> Studio<B> {
             let current = inner.capture.view.config.audio.microphone_muted;
             let session_id = inner.session.status().session_id.clone();
             if idle {
-                (None, pick(current), current)
+                // Under the lock that saw it idle: a waiting start takes the
+                // same lock to read the config, so the mute is in what it
+                // sends, or the start was built first and this is not idle.
+                let muted = pick(current);
+                if let Err(error) = self.stage_capture_config(inner, |config| {
+                    capture_config::set_path(
+                        config,
+                        &["audio", "microphoneMuted"],
+                        Some(Value::Bool(muted)),
+                    );
+                }) {
+                    return super::settings_write_kept(&error);
+                }
+                self.stage_live_audio_and_kick(inner);
+                (None, muted, current)
             } else {
                 let Some(session_id) = session_id else {
                     return false;
@@ -380,7 +394,13 @@ impl<B: StudioBackend> Studio<B> {
             }
         };
         let Some(session_id) = session_id else {
-            return self.commit_microphone_muted(muted).await;
+            self.publish();
+            // True once the config holds it: landed, or journaled while the
+            // engine is away (the renderer's state changes at once too).
+            return match self.flush_settings().await {
+                Ok(()) => true,
+                Err(error) => super::settings_write_kept(&error),
+            };
         };
         // Saved first (`commitRequestedMute`), then the live sync sends it.
         let waiter = {

@@ -1942,6 +1942,7 @@ impl<B: StudioBackend> Studio<B> {
                 let (effects, state_changed, clips_woke) = {
                     let mut inner = self.lock();
                     let previous = inner.session.status().state.clone();
+                    let start_outlasts = inner.session.start_outlasts(&status);
                     let effects = inner
                         .session
                         .apply_reported_status(*status.clone(), Instant::now());
@@ -1949,7 +1950,12 @@ impl<B: StudioBackend> Studio<B> {
                         != std::mem::discriminant(&inner.session.status().state);
                     // S1.6a part 6c: a session ended or began; the switch
                     // decides what the ring does next.
-                    let clips_woke = inner.clips_on_recording_status(&previous);
+                    let heard = if start_outlasts {
+                        *status.clone()
+                    } else {
+                        inner.session.status().clone()
+                    };
+                    let clips_woke = inner.clips_on_recording_status(&previous, &heard);
                     (effects, state_changed, clips_woke)
                 };
                 let _ = self.handle_dashboard_event(
@@ -3212,6 +3218,14 @@ impl<B: StudioBackend> Studio<B> {
         let (params, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
+            // A Stop that came as the wait ended: the wait looks for one only
+            // now and then, and nothing may be sent (or refused) after it.
+            if inner.session.stop_pending() {
+                inner.session.abandon_start();
+                drop(guard);
+                self.publish();
+                return StartOutcome::Cancelled;
+            }
             inner.session.mark_start_built();
             let view = inner.settings_view();
             let streaming = if intent.stream {
@@ -3962,26 +3976,6 @@ impl<B: StudioBackend> Studio<B> {
     pub fn session_owns_transport(&self) -> bool {
         let inner = self.lock();
         inner.session.is_active() && !session_is_replay_only(inner.session.status())
-    }
-
-    /// `setCaptureConfig(current => ({...current, audio: {...current.audio,
-    /// microphoneMuted}}))`. True once the config holds it: landed, or
-    /// journaled while the engine is away (the renderer's state changes at
-    /// once too).
-    async fn commit_microphone_muted(&self, muted: bool) -> bool {
-        match self
-            .update_capture_config(|config| {
-                capture_config::set_path(
-                    config,
-                    &["audio", "microphoneMuted"],
-                    Some(Value::Bool(muted)),
-                );
-            })
-            .await
-        {
-            Ok(()) => true,
-            Err(error) => settings_write_kept(&error),
-        }
     }
 
     pub fn dismiss_notice(&self) {

@@ -58,6 +58,8 @@ struct Script {
     start_gate: Option<Arc<Semaphore>>,
     /// `session.start.ready` says the last session is still finishing.
     last_session_finishing: bool,
+    /// `session.start.ready` waits for a permit here when set.
+    start_ready_gate: Option<Arc<Semaphore>>,
     /// `session.stop` waits for a permit here when set.
     stop_gate: Option<Arc<Semaphore>>,
     /// The store, as the backend would hold it.
@@ -326,6 +328,11 @@ impl StudioBackend for Scripted {
     }
 
     async fn session_start_ready(&self) -> Result<SessionStartReadiness, RpcError> {
+        self.note("session.start.ready");
+        let gate = self.script.lock().unwrap().start_ready_gate.clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
         let finishing = self.script.lock().unwrap().last_session_finishing;
         Ok(SessionStartReadiness {
             ready: !finishing,
@@ -2099,6 +2106,80 @@ async fn stop_ends_a_record_that_still_waits() {
     // The next Record starts as ever.
     backend.with(|script| script.last_session_finishing = false);
     assert_eq!(studio.start_recording().await, StartOutcome::Started);
+}
+
+/// Paused time: the wait looks for a Stop on a timer, which never runs out
+/// here before the backend's answer does.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_comes_as_the_wait_ends_still_cancels_the_start() {
+    // The last answer says the session ended, or that it never will.
+    for finishing in [false, true] {
+        let backend = Scripted::new();
+        let (studio, starting) = record_behind_a_slow_session(&backend).await;
+        if finishing {
+            // Past the longest wait, so the next answer gives up.
+            tokio::time::sleep(std::time::Duration::from_millis(29_990)).await;
+        }
+        let gate = Arc::new(Semaphore::new(0));
+        backend.with(|script| script.start_ready_gate = Some(gate.clone()));
+        let asked = backend.count("session.start.ready");
+        eventually("the wait asks again", || {
+            backend.count("session.start.ready") > asked
+        })
+        .await;
+        backend.with(|script| script.last_session_finishing = finishing);
+        let stopping = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.request_stop(StopOrigin::Button).await }
+        });
+        while !studio.snapshot().session.stop_pending {
+            tokio::task::yield_now().await;
+        }
+        gate.add_permits(1);
+        assert_eq!(
+            starting.await.unwrap(),
+            StartOutcome::Cancelled,
+            "finishing: {finishing}"
+        );
+        stopping.await.unwrap();
+        assert_eq!(backend.count("session.start"), 0, "finishing: {finishing}");
+        let after = studio.snapshot().session;
+        assert_eq!(after.phase, SessionPhase::Idle);
+        assert!(after.start_failure.is_none(), "nothing failed");
+    }
+}
+
+/// The Clips buffer a start waits for reports its own end in the middle of
+/// the wait: the Studio keeps showing the start, and its Stop still works.
+#[tokio::test]
+async fn clips_ending_during_the_wait_leave_the_start_and_its_stop_in_place() {
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    for state in [
+        RecordingState::Recording,
+        RecordingState::Stopping,
+        RecordingState::Idle,
+        RecordingState::Failed,
+    ] {
+        studio
+            .handle_event(BackendEvent::RecordingStatus(Box::new(RecordingStatus {
+                replay_only: true,
+                ..status(state.clone(), Some("clips-1"))
+            })))
+            .await;
+        let session = studio.snapshot().session;
+        assert_eq!(session.status.state, RecordingState::Starting, "{state:?}");
+        assert_eq!(session.intent, Some(SessionStartIntent::RECORD));
+        assert!(studio.session_owns_transport(), "{state:?}");
+        let shown = transport(&studio);
+        assert!(shown.active && shown.record_enabled, "{state:?}");
+        assert_eq!(shown.stop_label, "Stop recording", "{state:?}");
+    }
+    // A remote's Stop is no "nothing is running".
+    let answer = press(&backend, &studio, json!({ "kind": "recordStop" })).await;
+    assert_eq!(answer, accepted_ack());
+    assert_eq!(starting.await.unwrap(), StartOutcome::Cancelled);
+    assert_eq!(backend.count("session.start"), 0);
 }
 
 #[tokio::test]
