@@ -228,7 +228,11 @@ setting's in `settings_page/mod.rs`.
   and names"; where the screen can't be read yet that choice is off with
   "Naming things on screen comes to this computer in a later update." A
   name that finds no single place marks nothing and shows "Didn’t find
-  ‘{words}’" under the Point control for 3 s, seen only by the creator. The words live in `crates/videorc-app-core/src/studio/point.rs`, and its
+  ‘{words}’" under the Point control for 3 s, seen only by the creator. A
+  screen that can't be read in time says "Too much text to read in time." in
+  the same place for 6 s, with "Say where, like “at the top”." where that
+  would help. Either goes sooner once a mark comes or names go off, and
+  neither is ever a toast. The words live in `crates/videorc-app-core/src/studio/point.rs`, and its
   tests pin them. Never "laser", "pointer mode", "annotate" or "wake word".
 - Premium, always the same sentence and action: "{Feature} is part of
   Videorc Premium." with one "View Premium" button.
