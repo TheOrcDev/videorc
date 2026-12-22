@@ -136,6 +136,16 @@ define_class!(
     unsafe impl NSObjectProtocol for StatusItemMenuDelegate {}
 
     unsafe impl NSMenuDelegate for StatusItemMenuDelegate {
+        /// AppKit asks this just before it opens the menu, the one moment
+        /// rows may change: a menu opened again before the app's [`settle`]
+        /// ran must not show the last opening's held rows.
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, _menu: &NSMenu) {
+            if INSTALLED.with(|cell| cell.try_borrow_mut().is_ok()) {
+                settle();
+            }
+        }
+
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, _menu: &NSMenu) {
             INSTALLED.with(|cell| {
@@ -147,7 +157,7 @@ define_class!(
                         .as_ref()
                         .map(OpenedMenu::on)
                         .unwrap_or_default();
-                    installed.open = true;
+                    installed.held = installed.model.clone();
                     installed.target.tell(StatusItemEvent::Opened);
                 }
             });
@@ -162,7 +172,7 @@ define_class!(
                 if let Ok(mut slot) = cell.try_borrow_mut()
                     && let Some(installed) = slot.as_mut()
                 {
-                    installed.open = false;
+                    installed.held = None;
                     installed.target.tell(StatusItemEvent::Closed);
                 }
             });
@@ -187,8 +197,8 @@ struct Installed {
     _delegate: Retained<StatusItemMenuDelegate>,
     /// What the open menu's Stop is for.
     opened: OpenedMenu,
-    /// The menu is open.
-    open: bool,
+    /// The model the menu opened on, while it is open.
+    held: Option<StatusItemModel>,
     /// The latest model, while the rows of a menu that opened on an earlier
     /// one stay as they were.
     waiting: Option<StatusItemModel>,
@@ -243,7 +253,7 @@ pub fn install(sender: UnboundedSender<StatusItemEvent>) -> bool {
             target,
             _delegate: delegate,
             opened: OpenedMenu::default(),
-            open: false,
+            held: None,
             waiting: None,
             model: None,
             icon: None,
@@ -257,7 +267,9 @@ pub fn settle() {
     let waiting = INSTALLED.with_borrow_mut(|slot| {
         let installed = slot.as_mut()?;
         // Opened again meanwhile: the next close settles it.
-        (!installed.open)
+        installed
+            .held
+            .is_none()
             .then(|| installed.waiting.take())
             .flatten()
     });
@@ -278,16 +290,8 @@ pub fn update(model: &StatusItemModel) {
         let Some(installed) = slot else {
             return;
         };
-        let held = match (&installed.model, installed.open) {
-            (Some(shown), true) => {
-                installed.waiting = Some(model.clone());
-                Some(shown.held_open(model))
-            }
-            _ => {
-                installed.waiting = None;
-                None
-            }
-        };
+        let held = installed.held.as_ref().map(|held| held.held_open(model));
+        installed.waiting = held.is_some().then(|| model.clone());
         let model = held.as_ref().unwrap_or(model);
         if installed.model.as_ref() == Some(model) {
             return;
@@ -353,6 +357,9 @@ pub fn remove() {
     let Some(installed) = INSTALLED.with_borrow_mut(Option::take) else {
         return;
     };
+    // An open menu goes with its item. The slot is empty already, so its
+    // delegate finds nothing to do.
+    installed.menu.cancelTrackingWithoutAnimation();
     let defaults = NSUserDefaults::standardUserDefaults();
     let key = preferred_position_key();
     let kept = defaults.objectForKey(&key);
@@ -721,6 +728,15 @@ pub fn activate(title: &str, phase: StatusItemClickPhase) -> Result<Value, Strin
     let menu = INSTALLED
         .with_borrow(|slot| slot.as_ref().map(|installed| installed.menu.clone()))
         .ok_or("The menu bar item is not in the menu bar.")?;
+    // `performActionForItemAtIndex:` opens and closes nothing, so the menu's
+    // own delegate hears of both from here, in AppKit's order.
+    let delegate = menu
+        .delegate()
+        .ok_or("The menu bar item's menu has no delegate.")?;
+    if phase != StatusItemClickPhase::Pick {
+        // SAFETY: our delegate implements it; main thread.
+        let _: () = unsafe { msg_send![&*delegate, menuNeedsUpdate: &*menu] };
+    }
     // A scene is picked in its submenu, by its name.
     let named = |menu: &NSMenu| {
         (0..menu.numberOfItems()).find(|index| {
@@ -746,23 +762,15 @@ pub fn activate(title: &str, phase: StatusItemClickPhase) -> Result<Value, Strin
         if phase != StatusItemClickPhase::Pick {
             // Only once the row is known to be there, so a refused request
             // leaves the last opening as it was.
-            // `performActionForItemAtIndex:` opens nothing, so AppKit asks the
-            // menu's own delegate nothing: ask it here.
-            let delegate = menu
-                .delegate()
-                .ok_or("The menu bar item's menu has no delegate.")?;
             // SAFETY: our delegate implements it; main thread.
             let _: () = unsafe { msg_send![&*delegate, menuWillOpen: &*menu] };
         }
         if phase == StatusItemClickPhase::Open {
             return Ok(json!({ "opened": title, "command": command.as_str() }));
         }
+        // SAFETY: our delegate implements it; main thread.
+        let _: () = unsafe { msg_send![&*delegate, menuDidClose: &*menu] };
         holder.performActionForItemAtIndex(index);
-        // AppKit closes the menu around a pick; here nothing did.
-        if let Some(delegate) = menu.delegate() {
-            // SAFETY: our delegate implements it; main thread.
-            let _: () = unsafe { msg_send![&*delegate, menuDidClose: &*menu] };
-        }
         return Ok(json!({ "activated": title, "command": command.as_str() }));
     }
     Err(format!("The menu bar item has no \"{title}\" entry."))

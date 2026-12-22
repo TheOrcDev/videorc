@@ -386,11 +386,10 @@ impl StatusItemEntry {
             ) => {
                 let mut held = self.clone();
                 // Hide screen stays Hide screen, and Mute microphone keeps
-                // its tick, whoever pressed meanwhile.
-                if command == now
-                    && let StatusItemEntry::Action { enabled: held, .. } = &mut held
-                {
-                    *held = *enabled;
+                // its tick, whoever pressed meanwhile; what the row does now
+                // can only take its click away, never give one.
+                if let StatusItemEntry::Action { enabled: held, .. } = &mut held {
+                    *held = *enabled && (command == now || *held);
                 }
                 held
             }
@@ -410,7 +409,7 @@ impl StatusItemEntry {
                         let now = now.iter().find(|now| now.id == scene.id);
                         StatusItemScene {
                             current: now.is_some_and(|now| now.current),
-                            enabled: now.is_some_and(|now| now.enabled),
+                            enabled: *enabled && now.is_some_and(|now| now.enabled),
                             ..scene.clone()
                         }
                     })
@@ -418,10 +417,18 @@ impl StatusItemEntry {
             },
             (held, _) => {
                 let mut held = held.clone();
-                if let StatusItemEntry::Action { enabled, .. }
-                | StatusItemEntry::Scenes { enabled, .. } = &mut held
-                {
-                    *enabled = false;
+                match &mut held {
+                    StatusItemEntry::Action { enabled, .. } => *enabled = false,
+                    // The list can be open: its rows go dim too.
+                    StatusItemEntry::Scenes {
+                        enabled, scenes, ..
+                    } => {
+                        *enabled = false;
+                        for scene in scenes {
+                            scene.enabled = false;
+                        }
+                    }
+                    StatusItemEntry::Line { .. } | StatusItemEntry::Separator => {}
                 }
                 held
             }
@@ -805,7 +812,7 @@ impl StatusItemModel {
             .get("sources")
             .and_then(|sources| sources.get("microphoneId"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|id| !id.is_empty());
+            .is_some_and(|id| !id.trim().is_empty());
         if microphone {
             let muted = microphone_muted(snapshot);
             actions.push(StatusItemEntry::Action {
@@ -838,7 +845,7 @@ impl StatusItemModel {
                         id: scene.id.clone(),
                         name: scene.name.clone(),
                         current: scenes.on_stream_id.as_deref() == Some(scene.id.as_str()),
-                        enabled: true,
+                        enabled: connected,
                     })
                     .collect(),
             });
@@ -890,8 +897,8 @@ impl StatusItemModel {
         self
     }
 
-    /// The menu that shows this model stays open while the Studio moves on to
-    /// `now`: the same rows in the same places, doing what they did when it
+    /// The menu that opened on this model stays open while the Studio moves on
+    /// to `now`: the same rows in the same places, doing what they did when it
     /// opened. A row that can't run any more goes dim; a new one waits until
     /// the menu closes. The status line, the first action and its note follow.
     pub fn held_open(&self, now: &Self) -> Self {
@@ -907,6 +914,8 @@ impl StatusItemModel {
             .collect();
         Self {
             entries,
+            // The hide its Show screen is for, never a newer one.
+            hidden_since: self.hidden_since,
             ..now.clone()
         }
     }
@@ -2247,10 +2256,68 @@ mod tests {
             panic!("no scenes");
         };
         assert!(scenes[1].current && !scenes[0].current, "the tick follows");
-        // Held again, it stays the same.
-        assert_eq!(held.held_open(&now), held);
         // Back as it was: everything works again.
-        assert_eq!(held.held_open(&opened).entries, opened.entries);
+        assert_eq!(opened.held_open(&opened), opened);
+    }
+
+    #[test]
+    fn an_open_menu_s_show_screen_stays_with_its_own_hide() {
+        let snapshot = set_up(ready_snapshot());
+        let hidden = |generation| {
+            let mut facts = facts();
+            facts.screen.hidden = true;
+            facts.screen.generation = generation;
+            full(&snapshot, &facts)
+        };
+        let held = hidden(3).held_open(&hidden(5));
+        assert_eq!(OpenedMenu::on(&held).hidden_since, Some(3));
+        let held = full(&snapshot, &facts()).held_open(&hidden(5));
+        assert_eq!(OpenedMenu::on(&held).hidden_since, None);
+    }
+
+    #[test]
+    fn an_open_menu_dims_every_row_that_needs_a_connection() {
+        let snapshot = set_up(ready_snapshot());
+        let opened = full(&snapshot, &facts());
+        // Hidden and muted elsewhere, then the connection drops.
+        let mut away = snapshot.clone();
+        away.settings.capture.audio.microphone_muted = true;
+        away.connection = Connection::Disconnected {
+            reason: "x".to_string(),
+        };
+        let mut later = facts();
+        later.screen.hidden = true;
+        let held = opened.held_open(&full(&away, &later));
+        for title in [
+            "Hide screen",
+            "Mute microphone",
+            "Save clip",
+            "Switch scene",
+            "Show last recording",
+        ] {
+            assert!(!entry(&held, title).unwrap().enabled(), "{title}");
+        }
+        assert_eq!(scenes_on(&held), [false, false], "the open list too");
+        // The connection is back: so are they.
+        let back = opened.held_open(&full(&snapshot, &later));
+        assert!(entry(&back, "Hide screen").unwrap().enabled());
+        assert_eq!(scenes_on(&back), [true, true]);
+        // One scene left: the menu will leave the list out, so none is picked.
+        let mut fewer = snapshot.clone();
+        fewer.scenes.scenes.pop();
+        assert_eq!(
+            scenes_on(&opened.held_open(&full(&fewer, &facts()))),
+            [false, false]
+        );
+    }
+
+    fn scenes_on(model: &StatusItemModel) -> Vec<bool> {
+        match entry(model, "Switch scene") {
+            Some(StatusItemEntry::Scenes { scenes, .. }) => {
+                scenes.iter().map(|scene| scene.enabled).collect()
+            }
+            other => panic!("no scenes: {other:?}"),
+        }
     }
 
     #[test]

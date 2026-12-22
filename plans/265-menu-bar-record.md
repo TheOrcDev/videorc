@@ -189,9 +189,9 @@
     and Unmute are separate commands, so a click never does the opposite of
     what was read. Hide screen goes through `press_screen_privacy` and never
     asks. Show screen is one deliberate click, as the Studio's button is, and
-    only ends the hide its menu opened on (`OpenedMenu::hidden_since`, the
-    backend's generation): a hide made since, by a password manager for one,
-    stays.
+    only ends the hide its menu opened on (`OpenedMenu::hidden_since`, checked
+    with the backend as the press's turn comes, `ShowGeneration`): a hide made
+    since, by a password manager for one, stays.
   - **Save clip** is `mark_clip` with the shortcut's 30 seconds and the
     shortcut's notices. It needs the ring on (or an open room, whose clips
     are the cloud's): while recording with Clips off the shortcut only marks
@@ -200,8 +200,8 @@
     does. A click on the ticked one does nothing, so unsaved changes stay.
   - **Open Notes and Open Stream Manager** use each window's own `show`, so
     whatever keeps Notes out of a capture while it opens applies here too.
-    AppKit raises the key window with the app, so the app comes forward only
-    once that window is on screen, and the main window stays where it is.
+    The app then comes forward with its key window only, once that window is
+    on screen, so the main window stays where it is.
   - **Show last recording** takes the newest finished recording made here
     (not an import, a copy, a clean cut, or a Screen or Camera file beside a
     Combined one) as the click lands. It is read when the connection comes
@@ -213,7 +213,7 @@
   is gone goes blank. The status line and the first action still follow the
   Studio in place, under D4's rules. AppKit sends `menuDidClose:` before the
   picked row's action, so the waiting model is applied on a later turn of the
-  main queue (`settle`).
+  main queue, or as the menu opens again (`settle`).
 
 ## Slices
 

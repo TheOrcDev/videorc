@@ -345,6 +345,25 @@ pub fn show_about_panel() {
     }
 }
 
+/// `platform::activate_with_key_window`. AppKit's own words for
+/// `activateWithOptions:` without `NSApplicationActivateAllWindows`: only the
+/// main and key windows come forward. `2` is
+/// `NSApplicationActivateIgnoringOtherApps`, as `front_app` passes it.
+pub fn activate_with_key_window() {
+    if objc2::MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: a class method that answers this running application, and its
+    // documented activation call; main thread.
+    unsafe {
+        let app: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> =
+            objc2::msg_send![objc2::class!(NSRunningApplication), currentApplication];
+        if let Some(app) = app {
+            let _: bool = objc2::msg_send![&*app, activateWithOptions: 2usize];
+        }
+    }
+}
+
 /// `platform::unminimized_on_screen`. A window held off screen (never shown
 /// yet) is neither minimized nor visible, and is left alone.
 pub fn unminimized_on_screen(window: &Window) -> bool {

@@ -27,6 +27,10 @@ pub enum ScreenPrivacyPress {
     /// Whichever the screen is not when the turn comes. A state that does
     /// not read hides.
     Toggle,
+    /// Show screen from a place that showed one hide and may be behind (the
+    /// menu bar's open menu): ends only the hide of this generation. One
+    /// made since, by anyone, stays.
+    ShowGeneration(u64),
     /// Follow, once the password manager is gone: shows the screen only if
     /// it is still hidden for that reason. A hide the streamer pressed in
     /// the meantime stays.
@@ -93,6 +97,13 @@ impl<B: StudioBackend> Studio<B> {
                 Ok((_, privacy)) if privacy.hidden => None,
                 _ => Some(ScreenPrivacyReason::You),
             },
+            ScreenPrivacyPress::ShowGeneration(generation) => {
+                let (answer, privacy) = self.read_screen_privacy().await?;
+                if !privacy.hidden || privacy.generation != generation {
+                    return Ok(answer);
+                }
+                None
+            }
             ScreenPrivacyPress::ShowAfterPasswordManager => {
                 let (answer, privacy) = self.read_screen_privacy().await?;
                 if !privacy.hidden || privacy.reason != Some(ScreenPrivacyReason::PasswordManager) {

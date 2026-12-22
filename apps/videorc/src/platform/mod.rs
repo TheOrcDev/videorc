@@ -483,6 +483,18 @@ pub fn settle_status_item() {
     macos::status_item::settle();
 }
 
+/// Brings the app forward with its key window only; the others stay where
+/// they are among the other apps' windows.
+pub fn activate_with_key_window(cx: &gpui::App) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        macos::activate_with_key_window();
+    }
+    #[cfg(not(target_os = "macos"))]
+    cx.activate(true);
+}
+
 /// Whether `window` is on screen, for a caller that then brings it and the
 /// app forward. A minimized one is taken out of the Dock and counts; one the
 /// app still holds off screen does not.

@@ -41,9 +41,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, watch};
 use videorc_app_core::desktop::menu::WindowId;
 use videorc_app_core::desktop::status_item::{
-    LastRecording, OpenedMenu, StatusItemClick, StatusItemCommand, StatusItemEvent,
-    StatusItemFacts, StatusItemModel, last_recording, newest_recording,
+    LAST_RECORDING_SAVING, LastRecording, OpenedMenu, StatusItemClick, StatusItemCommand,
+    StatusItemEvent, StatusItemFacts, StatusItemModel, last_recording, newest_recording,
 };
+use videorc_app_core::library::view::is_finalizing;
 use videorc_app_core::notices::{NoticeCommand, SESSION_LIST_PAGE_LIMIT, ToastRequest};
 use videorc_app_core::studio::clips::DEFAULT_CLIP_SECONDS;
 use videorc_app_core::studio::scene_on_stream::{HeardScreenPrivacy, screen_privacy_outcome};
@@ -336,8 +337,10 @@ async fn find_last_recording(
     let status = studio.snapshot().session.status;
     let newest = newest_recording(&sessions, status.session_id.as_deref());
     let path = match newest {
-        Some(session) => files.path(&session.id).await.ok(),
-        None => None,
+        // Until its MP4 is saved the file it would name is not the one to
+        // show.
+        Some(session) if !is_finalizing(session) => files.path(&session.id).await.ok(),
+        _ => None,
     };
     Ok((last_recording(newest, path.is_some()), path))
 }
@@ -428,8 +431,10 @@ enum MenuCall {
     Start,
     Stop(StopOrigin),
     StopCloudRecording,
-    /// Hide screen or Show screen by name, never a toggle.
-    Screen(ScreenPrivacyPress),
+    /// Hide screen: at once, whatever the state is by now.
+    HideScreen,
+    /// Show screen, for the hide the menu opened on only.
+    ShowScreen,
     /// Mute or unmute by name, never a toggle.
     Microphone(MicrophoneMode),
     /// Save clip, of the shortcut's length.
@@ -447,8 +452,8 @@ fn call_for(command: StatusItemCommand) -> MenuCall {
         StatusItemCommand::Record => MenuCall::Start,
         StatusItemCommand::Stop => MenuCall::Stop(StopOrigin::MenuBar),
         StatusItemCommand::StopCloudRecording => MenuCall::StopCloudRecording,
-        StatusItemCommand::HideScreen => MenuCall::Screen(ScreenPrivacyPress::hidden(true)),
-        StatusItemCommand::ShowScreen => MenuCall::Screen(ScreenPrivacyPress::hidden(false)),
+        StatusItemCommand::HideScreen => MenuCall::HideScreen,
+        StatusItemCommand::ShowScreen => MenuCall::ShowScreen,
         StatusItemCommand::MuteMicrophone => MenuCall::Microphone(MicrophoneMode::Mute),
         StatusItemCommand::UnmuteMicrophone => MenuCall::Microphone(MicrophoneMode::Unmute),
         StatusItemCommand::SaveClip => MenuCall::SaveClip(DEFAULT_CLIP_SECONDS),
@@ -468,16 +473,10 @@ fn call_for(command: StatusItemCommand) -> MenuCall {
 /// Stop recording for a local session or a show the menu did not name. Which
 /// session a Stop is for is the Studio's to check. `forces` is a Stop that is
 /// a Force stop by now: only for a menu that opened with a stop on offer, not
-/// one whose dimmed row it replaced. Show screen ends only the hide the menu
-/// opened on (`screen` is the state now): one made since, by a password
-/// manager or anyone else, stays. Every other row names what it does and
-/// keeps its place while the menu is open. Pure.
-fn click_means_its_row(
-    call: MenuCall,
-    opened: &OpenedMenu,
-    forces: bool,
-    screen: &ScreenPrivacy,
-) -> bool {
+/// one whose dimmed row it replaced. Show screen needs the hide its menu
+/// opened on, and the Studio ends only that one. Every other row names what it
+/// does and keeps its place while the menu is open. Pure.
+fn click_means_its_row(call: MenuCall, opened: &OpenedMenu, forces: bool) -> bool {
     match call {
         MenuCall::Start => !opened.offered,
         MenuCall::Stop(_) => {
@@ -488,10 +487,8 @@ fn click_means_its_row(
                 )
         }
         MenuCall::StopCloudRecording => matches!(opened.target, Some(StopTarget::Show(_))),
-        MenuCall::Screen(ScreenPrivacyPress::Show) => {
-            screen.hidden && opened.hidden_since == Some(screen.generation)
-        }
-        MenuCall::Screen(_)
+        MenuCall::ShowScreen => opened.hidden_since.is_some(),
+        MenuCall::HideScreen
         | MenuCall::Microphone(_)
         | MenuCall::SaveClip(_)
         | MenuCall::SwitchScene
@@ -512,7 +509,7 @@ fn run(click: StatusItemClick, setup: Setup, privacy: Entity<MenuPrivacy>, cx: &
     } = click;
     let call = call_for(command);
     let forces = setup.studio.snapshot().session.status.state == RecordingState::Stopping;
-    if !click_means_its_row(call, &opened, forces, privacy.read(cx).heard.now()) {
+    if !click_means_its_row(call, &opened, forces) {
         eprintln!(
             "[videorc-app] {}: the menu bar's row changed before the click; ignored",
             command.as_str()
@@ -581,7 +578,17 @@ fn run(click: StatusItemClick, setup: Setup, privacy: Entity<MenuPrivacy>, cx: &
                 );
             });
         }
-        MenuCall::Screen(press) => press_screen(press, setup, privacy, cx),
+        MenuCall::HideScreen => {
+            press_screen(ScreenPrivacyPress::hidden(true), setup, privacy, cx);
+        }
+        MenuCall::ShowScreen => {
+            // Checked with the engine as the press's turn comes: this app's
+            // own reading can be behind a hide made just now.
+            if let Some(generation) = opened.hidden_since {
+                let press = ScreenPrivacyPress::ShowGeneration(generation);
+                press_screen(press, setup, privacy, cx);
+            }
+        }
         MenuCall::Microphone(mode) => {
             let studio = setup.studio.clone();
             setup.runtime.spawn(async move {
@@ -640,7 +647,8 @@ fn press_screen(
         let Ok(answer) = job.await else {
             return;
         };
-        let outcome = screen_privacy_outcome(press != ScreenPrivacyPress::Show, answer);
+        let hiding = matches!(press, ScreenPrivacyPress::Hide(_));
+        let outcome = screen_privacy_outcome(hiding, answer);
         if let Some(notice) = outcome.notice {
             setup.studio.post_press_answers(vec![notice]);
         }
@@ -659,7 +667,7 @@ fn front<V: gpui::Render>(window: Option<WindowHandle<V>>, cx: &mut App) {
     let Some(window) = window else {
         return;
     };
-    if front_now(window, cx) {
+    if front_now(window, cx) != Front::Waiting {
         return;
     }
     let Ok(view) = window.entity(cx) else {
@@ -673,7 +681,7 @@ fn front<V: gpui::Render>(window: Option<WindowHandle<V>>, cx: &mut App) {
         // After the window's own `activate_window`, which is queued too.
         cx.spawn(async move |cx: &mut AsyncApp| {
             cx.update(|cx| {
-                if done.borrow().is_some() && front_now(window, cx) {
+                if done.borrow().is_some() && front_now(window, cx) != Front::Waiting {
                     done.borrow_mut().take();
                 }
             });
@@ -683,24 +691,34 @@ fn front<V: gpui::Render>(window: Option<WindowHandle<V>>, cx: &mut App) {
     *waiting.borrow_mut() = Some(subscription);
 }
 
-/// False while the window is held off screen.
-fn front_now<V: gpui::Render>(window: WindowHandle<V>, cx: &mut App) -> bool {
-    let shown = window
+/// What became of a window to bring forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Front {
+    Shown,
+    /// Still held off screen.
+    Waiting,
+    /// Closed before it came up: the app stays where it is.
+    Gone,
+}
+
+fn front_now<V: gpui::Render>(window: WindowHandle<V>, cx: &mut App) -> Front {
+    let front = window
         .update(cx, |_, window, _| {
-            let shown = crate::platform::unminimized_on_screen(window);
-            if shown {
-                window.activate_window();
+            if !crate::platform::unminimized_on_screen(window) {
+                return Front::Waiting;
             }
-            shown
+            window.activate_window();
+            Front::Shown
         })
-        // Closed meanwhile: nothing left to wait for.
-        .unwrap_or(true);
-    if shown {
+        .unwrap_or(Front::Gone);
+    if front == Front::Shown {
         // Queued behind `activate_window`, so that window is the key one.
-        cx.spawn(async move |cx: &mut AsyncApp| cx.update(|cx| cx.activate(true)))
-            .detach();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.update(|cx| crate::platform::activate_with_key_window(cx));
+        })
+        .detach();
     }
-    shown
+    front
 }
 
 /// Show last recording: the newest finished one as the click lands, in the
@@ -712,8 +730,13 @@ fn show_last_recording(setup: Setup, cx: &mut App) {
         .runtime
         .spawn(async move { find_last_recording(&studio, &files).await });
     cx.spawn(async move |cx: &mut AsyncApp| match job.await {
-        // Its MKV while the MP4 is saving, as the Library's Show original.
-        Ok(Ok((_, Some(path)))) => cx.update(|cx| cx.reveal_path(&path)),
+        Ok(Ok((LastRecording::Ready, Some(path)))) => cx.update(|cx| cx.reveal_path(&path)),
+        // Stopped since the menu opened.
+        Ok(Ok((LastRecording::Saving, _))) => {
+            setup.studio.post_press_answers(vec![NoticeCommand::Show(
+                ToastRequest::info(LAST_RECORDING_SAVING).finish(),
+            )]);
+        }
         other => {
             let found = other.map(|found| found.map(|(last, _)| last));
             eprintln!("[videorc-app] Show last recording: {found:?} (from the menu bar)");
@@ -951,9 +974,6 @@ mod tests {
             offered,
             hidden_since: None,
         };
-        let click_means_its_row = |call, opened: &OpenedMenu, forces| {
-            super::click_means_its_row(call, opened, forces, &ScreenPrivacy::default())
-        };
         let targets = [None, Some(&session), Some(&start), Some(&show)];
         let means = |call| {
             targets
@@ -1007,11 +1027,8 @@ mod tests {
     fn every_quick_action_names_what_it_does_never_a_toggle() {
         use StatusItemCommand as C;
         for (command, call) in [
-            (
-                C::HideScreen,
-                MenuCall::Screen(ScreenPrivacyPress::hidden(true)),
-            ),
-            (C::ShowScreen, MenuCall::Screen(ScreenPrivacyPress::Show)),
+            (C::HideScreen, MenuCall::HideScreen),
+            (C::ShowScreen, MenuCall::ShowScreen),
             (
                 C::MuteMicrophone,
                 MenuCall::Microphone(MicrophoneMode::Mute),
@@ -1032,31 +1049,17 @@ mod tests {
     }
 
     #[test]
-    fn show_screen_ends_only_the_hide_its_menu_opened_on() {
+    fn show_screen_needs_a_menu_that_opened_on_a_hide() {
         let opened = |hidden_since| OpenedMenu {
             hidden_since,
             ..OpenedMenu::default()
         };
-        let screen = |hidden, generation| ScreenPrivacy {
-            hidden,
-            generation,
-            ..ScreenPrivacy::default()
-        };
-        let show = MenuCall::Screen(ScreenPrivacyPress::Show);
-        let means = |opened: &OpenedMenu, now: &ScreenPrivacy| {
-            click_means_its_row(show, opened, false, now)
-        };
-        assert!(means(&opened(Some(3)), &screen(true, 3)));
-        // Shown and hidden again under the open menu, by anyone.
-        assert!(!means(&opened(Some(3)), &screen(true, 5)));
-        assert!(!means(&opened(Some(3)), &screen(false, 4)));
-        // Opened on Hide screen: never a show.
-        assert!(!means(&opened(None), &screen(true, 3)));
+        let means = |call, hidden| click_means_its_row(call, &opened(hidden), false);
+        assert!(means(MenuCall::ShowScreen, Some(3)));
+        assert!(!means(MenuCall::ShowScreen, None));
         // A hide always runs.
-        let hide = MenuCall::Screen(ScreenPrivacyPress::hidden(true));
-        for now in [screen(false, 0), screen(true, 5)] {
-            assert!(click_means_its_row(hide, &opened(None), false, &now));
-        }
+        assert!(means(MenuCall::HideScreen, None));
+        assert!(means(MenuCall::HideScreen, Some(3)));
     }
 
     #[test]
