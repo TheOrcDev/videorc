@@ -1,7 +1,7 @@
 # Plan 281: A teleprompter in Notes
 
-> **Executor instructions**: wait for the owner's word before any code (see
-> Status). Then work the slices in order. Each slice names its "Done when"
+> **Executor instructions**: the owner said to build it now (D4). Work the
+> slices in order. Each slice names its "Done when"
 > check and its "Prove it" step. PRs are drafts until their batch is done; one
 > PR per area (`AGENTS.md` batching rules apply, and they go in any brief
 > handed to a helper agent). Changes to shared components go to `videorc-ui`
@@ -13,9 +13,14 @@
   our notes, so we should be able to play it and letters going down, think
   about what good teleprompter apps have that we can implement, make a
   complete plan".
-- **State:** PLANNED 2026-12-22. Nothing built. Docs-only PR. Point (plan 274)
-  is the only new feature being built now; this one waits for the owner's word
-  (D4).
+- **State:** S1 BUILT 2026-12-22, not merged: videorc #3331, on top of
+  the Notes fix below, and its kit part videorc-ui #162. The owner answered the four
+  questions on the Live page (D1 to D4 below): inside Notes, everything free,
+  voice after the first version, and built **now, 2026-12-22**, not after Point.
+  Open for S1: the Mac and Windows checks, and the owner's look at it.
+- **Already fixed apart from this plan:** what S1a found about Notes as it is
+  today on the Mac has its own PR (#3329, branch `fix/notes-hidden-before-shown`), for
+  the release after 0.39.11.
 - **Base:** `origin/main` `64a4c1629` (2026-12-22, 0.39.11).
 - **Scope:** the GPUI app on macOS, Windows and Linux. Not the Electron app.
 - **Route:** Claude Hub Opus builds (UI, capture, risky parts); Neon reviews.
@@ -55,13 +60,13 @@ Read in the code of the base commit.
 
 ### What is really hidden, and where ("vampire notes")
 
-| Where you record or share                                | Notes in the picture?                                                     | How, and the evidence                                                                                                                                                                                                                                                                                                                                                                                                         |
-| -------------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Mac**, Videorc's own recording, stream, Clips, Preview | **Hidden**, with a possible gap while it opens (below)                    | Videorc's own ScreenCaptureKit filter leaves the window out by id: `crates/videorc-app-core/src/desktop/capture_protection.rs:126-144`, `apps/videorc/src/app/hide.rs:12-17`, `crates/videorc-backend/src/preview_screen.rs:8332`. The smoke `notes-window-invisible` is Mac only and still drives the **Electron** app (`scripts/real-source-baseline-app.mjs:1108`), so nothing automatic checks this in the GPUI app today |
-| **Mac**, other apps (Zoom, Meet, OBS, QuickTime)         | **Visible** on macOS 15 and later. Hidden from older capture methods only | `NSWindow.sharingType = .none` (`platform/macos/mod.rs:424`) no longer stops ScreenCaptureKit: `hide.rs:19-22`, plan 263, and [Electron's docs](https://www.electronjs.org/docs/latest/api/browser-window)                                                                                                                                                                                                                    |
-| **Mac**, FFmpeg's own display grab (fallback)            | **Not covered by our filter**                                             | The legacy graph grabs the display itself (`recording.rs:3780`; plan 263, "What it will still appear in")                                                                                                                                                                                                                                                                                                                     |
-| **Windows**, Videorc and every other app                 | **Hidden** (Windows 10 version 2004 and later)                            | `WDA_EXCLUDEFROMCAPTURE`, read back after it is set: `platform/windows/mod.rs:593-628`. Checked by hand as W09 and P1547 in `docs/gpui/parity.md`                                                                                                                                                                                                                                                                             |
-| **Linux**, everywhere                                    | **Visible.** Videorc can't hide it, and Notes says so in a red alert      | `platform/linux/mod.rs:307`; the alert at `notes/window.rs:685-700`; the screen portal has no way to leave a window out (`linux_portal_capture.rs`)                                                                                                                                                                                                                                                                           |
+| Where you record or share                                | Notes in the picture?                                                     | How, and the evidence                                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Mac**, Videorc's own recording, stream, Clips, Preview | **Hidden**, with a possible gap while it opens (below)                    | Videorc's own ScreenCaptureKit filter leaves the window out by id: `crates/videorc-app-core/src/desktop/capture_protection.rs:126-144`, `apps/videorc/src/app/hide.rs:12-17`, `crates/videorc-backend/src/preview_screen.rs:8332`. The smoke `notes-window-invisible` is Mac only, starts the **Electron** app unless `VIDEORC_APP=gpui` is set, and opens Notes only before the recording |
+| **Mac**, other apps (Zoom, Meet, OBS, QuickTime)         | **Visible** on macOS 15 and later. Hidden from older capture methods only | `NSWindow.sharingType = .none` (`platform/macos/mod.rs:424`) no longer stops ScreenCaptureKit: `hide.rs:19-22`, plan 263, and [Electron's docs](https://www.electronjs.org/docs/latest/api/browser-window)                                                                                                                                                                                 |
+| **Mac**, FFmpeg's own display grab (fallback)            | **Not covered by our filter**                                             | The legacy graph grabs the display itself (`recording.rs:3780`; plan 263, "What it will still appear in")                                                                                                                                                                                                                                                                                  |
+| **Windows**, Videorc and every other app                 | **Hidden** (Windows 10 version 2004 and later)                            | `WDA_EXCLUDEFROMCAPTURE`, read back after it is set: `platform/windows/mod.rs:593-628`. Checked by hand as W09 and P1547 in `docs/gpui/parity.md`                                                                                                                                                                                                                                          |
+| **Linux**, everywhere                                    | **Visible.** Videorc can't hide it, and Notes says so in a red alert      | `platform/linux/mod.rs:307`; the alert at `notes/window.rs:685-700`; the screen portal has no way to leave a window out (`linux_portal_capture.rs`)                                                                                                                                                                                                                                        |
 
 **Three weak spots on the Mac**, found by reading, not measured:
 
@@ -81,7 +86,8 @@ Read in the code of the base commit.
    it. Its id hasn't changed when it comes back, so nothing is sent again
    (`studio/mod.rs:3358-3360`). Neon found this one.
 
-A teleprompter makes people open Notes while recording, so S1 closes all three.
+A teleprompter makes people open Notes while recording, so all three are fixed first, in a
+PR of their own (Status).
 
 **Linux, honestly.** The text can't be kept out of a recording by Videorc.
 The desktop sometimes can, and a person has to set it:
@@ -497,17 +503,17 @@ The numbers above are starting values. S7 tunes them on the fixtures.
 
 ## Owner decisions
 
-Asked on the Live page "Teleprompter in Notes: the plan". Nothing is chosen
-yet.
+**Decided by the owner on 2026-12-22**, on the Live page "Teleprompter in
+Notes: the plan" (Q430 to Q433).
 
-| #   | Question        | Choices                                                                                        | Recommended                                                                                                                                       |
-| --- | --------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1  | Free or Premium | All free / Basics free, voice Premium / All Premium                                            | **All free.** It all runs on the creator's computer and costs us nothing to serve, which is Videorc's own line for free (`entitlements.rs:12-19`) |
-| D2  | Where it lives  | Inside Notes / Its own window                                                                  | **Inside Notes.** One window to hide, one to place, nothing to copy across                                                                        |
-| D3  | Voice           | After the first version / "Waits for me" in the first / Hold everything until it follows words | **After.** The first version is useful without it, and following words waits for on-device speech, which isn't built                              |
-| D4  | When to build   | After Point / Now / Not yet                                                                    | **After Point**                                                                                                                                   |
+| #   | Question        | Decided                                                                                                                                                                                 |
+| --- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | Free or Premium | **Everything is free, voice included.** No entitlement check, no lock, no Premium mention anywhere in the teleprompter. It runs on the creator's computer and costs us nothing to serve |
+| D2  | Where it lives  | **Inside Notes.** One window to hide and to place                                                                                                                                       |
+| D3  | Voice           | **After the first version.** S1 to S4 ship without it; S5 (waits when you stop talking) and S7 (follows your words) come after                                                          |
+| D4  | When to build   | **Now, 2026-12-22.** The first answer was after Point (plan 274); the owner changed it the same day                                                                                     |
 
-Taken here unless the owner says otherwise: the window stays called Notes and
+Taken here, not asked: the window stays called Notes and
 the button is Play; 150 WPM; the reading line at 30 %; Start with Record is a
 switch, off at first; global keys start unset; Line by line is a choice.
 
@@ -515,7 +521,7 @@ switch, off at first; global keys start unset; Line by line is a choice.
 
 Battle order. Sizes are S, M or L.
 
-1. **S1** Play (none). **L**, in two parts: S1a groundwork, S1b the feature
+1. **S1** Play (none). **M**: S1a groundwork, S1b the feature
 2. **S2** Hands free: Record, global keys, phone, Stream Deck, agents (S1).
    **M**, two PRs
 3. **S3** Look and place (S1). **S**
@@ -526,8 +532,9 @@ Battle order. Sizes are S, M or L.
 8. **S8** Glass prompter: mirror and second display (S3). **L**
 9. **S9** One build and one smoke per platform on main. **S**
 
-S1 alone is a teleprompter. S1 to S3 is one people would choose. S5 doesn't
-need S2 to S4, so voice can come forward if the owner wants it sooner.
+S1 is the first version, and has no voice in it (D3). S1 to S3 is a teleprompter
+people would choose. Voice starts at S5, after S4. Every slice is free (D1): a
+review refuses an entitlement check in any of them.
 
 ## Slice S1: Play
 
@@ -540,26 +547,26 @@ window that is really left out of the recording.
 `app/sleep.rs`, `scripts/perf-gpui-bench.mjs`, `docs/gpui/parity.md`,
 `CONTEXT.md` (Play, reading line).
 
-**S1a, groundwork (M).** Two PRs that are worth having even if the rest never
-ships.
+**S1a, groundwork (S).**
 
-1. **Measure first.** A bench window that moves 32 px text one device pixel
-   at a time at 18 px/s, with nothing else built. Record its cost idle and
-   while recording. Over budget: stop and use "Smooth, and cheap".
-2. **Hidden before it shows (macOS).** Follow the ring light's rule
-   (`exclusion_from_capture`): only when a screen capture runs **on Notes'
-   display** must the status carry its id in `matchedProtectedWindowIds`.
-   Until then the text is covered by its plain background; after 1 s without
-   it, the text shows with the red alert instead of the promise. A capture of
-   another display or of one window needs nothing, so a second screen never
-   gets a false alarm. When Notes comes back into sight or changes display and
-   its id isn't matched, the list is sent again even though it hasn't changed,
-   with the text covered meanwhile. The footer's words follow the
-   confirmation.
-3. **A real check in the GPUI app:** `pnpm smoke:notes-invisible:gpui`, on a
-   granted Mac and on Windows, with a negative control. Notes in its marker
-   colour is opened during a recording, minimized before one and restored in
-   it, and moved between displays.
+1. **Measured first: done 2026-12-22, inside the budget.** Warchief (Linux,
+   Ryzen 9 9950X, headless screen), release build, 640 × 420 window, one core:
+
+   | Text                 | 1x                            | 2x                            |
+   | -------------------- | ----------------------------- | ----------------------------- |
+   | Paused               | 0.01 %, no redraw             | 0.01 %, no redraw             |
+   | 32 px, 150 WPM       | 0.87 %, 17.9 redraws a second | 1.53 %, 35.9 redraws a second |
+   | 48 px, 150 WPM       | 1.24 %, 39.9 redraws a second | 1.37 %, 59.8 redraws a second |
+   | A redraw every frame | 2.0 %                         | not measured                  |
+
+   In the real app while recording a test pattern, playing cost 0.65 points
+   over paused (one run of 20 s, `perf:gpui --phases prompter`). The limit
+   there is 5. The Mac's 3 points and Windows are not measured yet.
+
+2. **Notes is really hidden on the Mac: done apart** (Status). Check that the
+   PR is merged and that `pnpm smoke:notes-capture` passed on a Mac. Its rules
+   hold for the play view too: Notes opens off screen until the capture knows
+   it, and no frame that could show it is published.
 
 **S1b, Play (M).**
 
@@ -583,8 +590,8 @@ the CPU budget holds; fmt, clippy, `pnpm ui:check`, `pnpm test:scripts` clean.
 **Prove it:** new `pnpm smoke:notes-prompter`: the app on an isolated profile
 plays a fixture script while recording a **fixture** screen, resizes, changes
 size and pace, pauses, ends, and reads place and redraw counts back; the take
-passes the analyzer. `smoke:notes-invisible:gpui` finds the marker colour in
-**no** frame on the Mac and on Windows. Then the owner reads a page aloud and
+passes the analyzer. `pnpm smoke:notes-capture` (attended, on a Mac) finds the
+marker colour in **no** frame with the play view up. Then the owner reads a page aloud and
 says if it feels smooth.
 **Out of scope:** starting with Record, global keys, voice.
 
@@ -737,7 +744,7 @@ Notes at the same word.
 ## Slice S9: One build and one smoke on main
 
 Build the GPUI app from main on the Mac, Warchief and a Windows box. Run
-`smoke:notes-prompter`, `smoke:notes-invisible:gpui`, `smoke:remote-lan`,
+`smoke:notes-prompter`, `smoke:notes-capture` (attended), `smoke:remote-lan`,
 `smoke:recording-studio` and `perf:gpui`. **Done when:** green, or a named
 reason for each box, and the owner has read one real script on the Mac.
 
@@ -746,8 +753,8 @@ reason for each box, and the owner has read one real script on the Mac.
 - **The cost is an estimate** until S1's first step. That is why it is first.
 - **Stepped motion**, most of all on normal displays with slow, small text.
   The owner's eye decides in S1; the fix is known and costs redraws.
-- **The opening moment on the Mac** is read from code, not seen. S1's smoke
-  opens Notes during a recording and settles it.
+- **The opening moment on the Mac** is fixed in a PR of its own; its check on a
+  real Mac settles it before S1b starts.
 - **People will trust "hidden" in Zoom.** On macOS 15 and later other apps can
   see it. The help text says so in one line.
 - **Reflections and eyes.** Glasses mirror a bright window and wide lines make
@@ -770,7 +777,7 @@ speech; rich text; script writing; prompting for guests in a talk show.
 **Neon (Gemini Neon, 2026-12-22), eleven findings, checked in the code and
 folded in:** the capture confirmation only when Notes' own display is captured,
 and sent again when Notes comes back; the GPUI app has no invisibility smoke
-yet; a separate agent tool, and agents never arm scene cues; the exceptions to
+for the opening moment; a separate agent tool, and agents never arm scene cues; the exceptions to
 "script text stays in Notes" said out loud; Wayland's global keys stay bound;
 cached header and status bar, no sliding of drawn text, a redraw gate that knows
 the 60 a second cap; visibility said per system; D switched off while reading;
