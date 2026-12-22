@@ -411,6 +411,16 @@ pub enum DeviceStatus {
     PermissionRequired,
 }
 
+/// `session.start.ready`: whether a start sent now would sit waiting for the
+/// last session to end, and what to say if it never does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStartReadiness {
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingStatus {

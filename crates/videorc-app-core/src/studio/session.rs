@@ -614,6 +614,9 @@ pub struct SessionState {
     /// resume the stream".
     start_resumes: bool,
     start_pending: bool,
+    /// The start in flight still waits for the last session; its request is
+    /// not built yet.
+    start_waits: bool,
     /// Counts this Studio's starts ([`StopTarget::Start`]).
     start_number: u64,
     /// What the last start asked for ([`Self::pending_intent`]).
@@ -692,6 +695,7 @@ impl SessionState {
             start_intent: None,
             started_session: None,
             start_sent: None,
+            start_waits: false,
             stop_pending: false,
             reports: 0,
             stop_sent: None,
@@ -858,6 +862,21 @@ impl SessionState {
 
     // --- the recording.status event ---
 
+    /// Whether `incoming` says nothing about the start in flight. A start
+    /// that still waits has sent nothing, so the Clips buffer's statuses and
+    /// the end of the last session are about what it waits for: the Studio
+    /// keeps showing the start, with its Stop.
+    pub fn start_outlasts(&self, incoming: &RecordingStatus) -> bool {
+        self.start_waits()
+            && matches!(self.status.state, RecordingState::Starting)
+            && self.status.session_id.is_none()
+            && (session_is_replay_only(incoming)
+                || matches!(
+                    incoming.state,
+                    RecordingState::Stopping | RecordingState::Idle | RecordingState::Failed
+                ))
+    }
+
     /// A status the backend pushed (`recording.status`), or read at
     /// bootstrap. The event handler's rules, then `applyRecordingStatus`.
     pub fn apply_reported_status(
@@ -866,6 +885,24 @@ impl SessionState {
         now: Instant,
     ) -> Vec<SessionEffect> {
         self.reports += 1;
+        if self.start_outlasts(&incoming) {
+            self.note_authoritative(&incoming);
+            self.last_reported_state = Some(incoming.state.clone());
+            if let Some(session_id) = &incoming.session_id {
+                self.last_session_id = Some(session_id.clone());
+            }
+            // The last session's failure is still news.
+            return if matches!(incoming.state, RecordingState::Failed)
+                && !session_is_replay_only(&incoming)
+            {
+                self.raise_failure(&incoming, now)
+                    .map(SessionEffect::RecordingFailed)
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        }
         // A `stopping` that arrives after the same session's terminal status
         // is the reordered tail of a stop (the event and the answer to
         // `session.stop` travel on different lanes): the terminal status
@@ -1103,6 +1140,7 @@ impl SessionState {
             return false;
         }
         self.start_pending = true;
+        self.start_waits = true;
         self.start_number += 1;
         self.start_intent = Some(intent);
         self.started_session = None;
@@ -1121,6 +1159,17 @@ impl SessionState {
         });
         self.apply_status(optimistic);
         true
+    }
+
+    /// Whether the start in flight still waits for the last session: what the
+    /// settings say now is what it will start with.
+    pub fn start_waits(&self) -> bool {
+        self.start_pending && self.start_waits
+    }
+
+    /// The start's request is read from the settings now.
+    pub fn mark_start_built(&mut self) {
+        self.start_waits = false;
     }
 
     /// Plan 184 C5b: the start in flight is the cloud's Resume
@@ -1147,6 +1196,8 @@ impl SessionState {
                 .cloned()
         });
         let resolution = reconcile_start_response(response, authoritative.as_ref());
+        // The start's own answer: nothing waits any more.
+        self.start_waits = false;
         let effects = self.apply_reported_status(resolution.status.clone(), now);
         self.started_session = resolution.status.session_id.clone();
         self.start_pending = false;
@@ -1158,7 +1209,10 @@ impl SessionState {
     /// `session.start` failed (`reportSessionStartFailure` and what follows
     /// it in the start flow's catch).
     pub fn fail_start(&mut self, message: String, now: Instant) -> Vec<SessionEffect> {
-        let intent = self.active_intent.unwrap_or(SessionStartIntent::RECORD);
+        let intent = self
+            .active_intent
+            .or(self.start_intent)
+            .unwrap_or(SessionStartIntent::RECORD);
         let kind = if std::mem::take(&mut self.start_resumes) {
             SessionStartFailureKind::Resume
         } else {
@@ -1184,6 +1238,7 @@ impl SessionState {
             self.active_intent = None;
         }
         self.start_pending = false;
+        self.start_waits = false;
         self.start_lifecycle = None;
         vec![SessionEffect::StartFailed(failure)]
     }
@@ -1213,6 +1268,7 @@ impl SessionState {
         }
         self.adopt_started_session();
         self.start_pending = false;
+        self.start_waits = false;
         self.start_resumes = false;
         self.start_lifecycle = None;
         true
@@ -2353,5 +2409,30 @@ mod tests {
         let notice =
             notice_of(idle.recover_failure(&failed("w4"), SessionActivity::Recording, now));
         assert_eq!(notice.title(), "Recording stopped unexpectedly");
+    }
+
+    /// A Go Live that gives up on the last session is a livestream that
+    /// failed, whatever the Clips buffer reported while it waited.
+    #[test]
+    fn a_go_live_that_gives_up_waiting_fails_as_a_livestream() {
+        let mut session = SessionState::new();
+        assert!(session.begin_start(SessionStartIntent::livestream(true)));
+        let mut clips = initial_status();
+        clips.replay_only = true;
+        clips.session_id = Some("clips-1".to_string());
+        assert_eq!(
+            session.apply_reported_status(clips, Instant::now()),
+            Vec::new()
+        );
+        assert_eq!(session.status().state, RecordingState::Starting);
+        let effects = session.fail_start("Still finishing.".to_string(), Instant::now());
+        let Some(SessionEffect::StartFailed(failure)) = effects.first() else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(
+            failure.kind,
+            SessionStartFailureKind::of_intent(SessionStartIntent::livestream(true))
+        );
+        assert!(!session.start_waits());
     }
 }

@@ -938,6 +938,7 @@ mod tests {
             };
             session.apply_reported_status(buffer(RecordingState::Recording), Instant::now());
             assert!(session.begin_start(intent));
+            session.mark_start_built();
             for state in [
                 RecordingState::Recording,
                 RecordingState::Stopping,

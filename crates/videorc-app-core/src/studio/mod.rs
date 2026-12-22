@@ -736,7 +736,27 @@ pub enum StartOutcome {
     Refused { message: String },
     /// A session is active or a start is in flight.
     Busy,
+    /// Stop ended it while it still waited for the last session: nothing
+    /// was sent, and there is nothing to say.
+    Cancelled,
 }
+
+/// How a start's wait for the last session ended
+/// ([`Studio::wait_for_last_session`]).
+enum LastSession {
+    Ended,
+    /// Still not over after [`LAST_SESSION_WAIT`]; the backend's words.
+    StillFinishing(String),
+    StopAsked,
+}
+
+/// How long a start waits for the last session to end. A slow disk held one
+/// for 9.5 s (2026-12-22).
+const LAST_SESSION_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often it asks, and looks for a Stop: at once at first, so a session
+/// about to end costs Record nothing, then less often.
+const LAST_SESSION_FIRST_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+const LAST_SESSION_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// `SessionStartRpc`: the request a start goes out as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1934,6 +1954,7 @@ impl<B: StudioBackend> Studio<B> {
                 let (effects, state_changed, clips_woke) = {
                     let mut inner = self.lock();
                     let previous = inner.session.status().state.clone();
+                    let start_outlasts = inner.session.start_outlasts(&status);
                     let effects = inner
                         .session
                         .apply_reported_status(*status.clone(), Instant::now());
@@ -1941,7 +1962,12 @@ impl<B: StudioBackend> Studio<B> {
                         != std::mem::discriminant(&inner.session.status().state);
                     // S1.6a part 6c: a session ended or began; the switch
                     // decides what the ring does next.
-                    let clips_woke = inner.clips_on_recording_status(&previous);
+                    let heard = if start_outlasts {
+                        *status.clone()
+                    } else {
+                        inner.session.status().clone()
+                    };
+                    let clips_woke = inner.clips_on_recording_status(&previous, &heard);
                     (effects, state_changed, clips_woke)
                 };
                 let _ = self.handle_dashboard_event(
@@ -3095,6 +3121,49 @@ impl<B: StudioBackend> Studio<B> {
         outcome
     }
 
+    /// Waits for the last session to end before a start is sent. The backend
+    /// holds every command behind a running start, so waiting there would
+    /// hold Hide screen, a takeover, a mute and this start's own Stop too;
+    /// here nothing is sent yet, so they all go through, Stop ends the wait,
+    /// and quitting leaves nothing behind.
+    async fn wait_for_last_session(&self) -> LastSession {
+        let asked_from = tokio::time::Instant::now();
+        let ended = async {
+            loop {
+                let message = match self.backend.session_start_ready().await {
+                    Ok(answer) if !answer.ready => answer.message,
+                    // Ended, or a backend that can't say: the start's own
+                    // answer tells the rest.
+                    Ok(_) | Err(_) => return LastSession::Ended,
+                };
+                let waited = asked_from.elapsed();
+                if waited >= LAST_SESSION_WAIT {
+                    return message.map_or(LastSession::Ended, LastSession::StillFinishing);
+                }
+                let pause = (waited / 10).clamp(LAST_SESSION_FIRST_POLL, LAST_SESSION_POLL);
+                tokio::time::sleep(pause).await;
+            }
+        };
+        let stop_asked = async {
+            while !self.lock().session.stop_pending() {
+                tokio::time::sleep(LAST_SESSION_POLL).await;
+            }
+            LastSession::StopAsked
+        };
+        let waited = tokio::select! {
+            ended = ended => ended,
+            stopped = stop_asked => stopped,
+        };
+        let took = asked_from.elapsed();
+        if took >= LAST_SESSION_FIRST_POLL {
+            self.config.logger.info(format!(
+                "Studio: the start waited {} ms for the last session.",
+                took.as_millis()
+            ));
+        }
+        waited
+    }
+
     async fn start_once(
         &self,
         intent: SessionStartIntent,
@@ -3122,9 +3191,8 @@ impl<B: StudioBackend> Studio<B> {
         let resuming = via.rpc == StartRpc::CloudShowResume;
         let shown = via.caller_shows_refusal;
         let output_video = via.output_video.clone();
-        let (params, attempted, start_sources) = {
-            let mut guard = self.lock();
-            let inner = &mut *guard;
+        let (attempted, requested_at_ms) = {
+            let mut inner = self.lock();
             if !inner.session.begin_start(intent) {
                 return StartOutcome::Busy;
             }
@@ -3143,6 +3211,40 @@ impl<B: StudioBackend> Studio<B> {
             // runtime notices go.
             let attempted = inner.notices.start_attempted();
             inner.last_error = None;
+            let requested_at_ms =
+                inner
+                    .latency
+                    .take_click_epoch_ms(LatencyKind::Start, Instant::now(), epoch_ms());
+            (attempted, requested_at_ms)
+        };
+        // From here every await may be the last one: a dropped start goes
+        // back to Idle.
+        let _abandon = AbandonStart(self);
+        self.publish();
+        self.post(attempted);
+        // Before the request is built, so a mute or a source changed during
+        // the wait is in it.
+        let still_finishing = match self.wait_for_last_session().await {
+            LastSession::Ended => None,
+            LastSession::StillFinishing(message) => Some(message),
+            LastSession::StopAsked => {
+                self.lock().session.abandon_start();
+                self.publish();
+                return StartOutcome::Cancelled;
+            }
+        };
+        let (params, start_sources) = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            // A Stop that came as the wait ended: the wait looks for one only
+            // now and then, and nothing may be sent (or refused) after it.
+            if inner.session.stop_pending() {
+                inner.session.abandon_start();
+                drop(guard);
+                self.publish();
+                return StartOutcome::Cancelled;
+            }
+            inner.session.mark_start_built();
             let view = inner.settings_view();
             let streaming = if intent.stream {
                 streaming.or_else(|| view.capture.streaming.clone())
@@ -3151,10 +3253,6 @@ impl<B: StudioBackend> Studio<B> {
             };
             inner.live_streaming = streaming.clone();
             inner.live_output_video = output_video.clone();
-            let requested_at_ms =
-                inner
-                    .latency
-                    .take_click_epoch_ms(LatencyKind::Start, Instant::now(), epoch_ms());
             // #1643: read while this start holds its scene, so it is the
             // scene the last switch left, with that switch's background.
             let scene = inner.start_scene().unwrap_or_else(|error| {
@@ -3209,16 +3307,13 @@ impl<B: StudioBackend> Studio<B> {
                         params
                     },
                 ),
-                attempted,
                 // `sessionCaptureConfig.sources`: what the window rebind reads.
                 view.capture_doc["sources"].clone(),
             )
         };
-        // From here every await may be the last one: a dropped start goes
-        // back to Idle.
-        let _abandon = AbandonStart(self);
-        self.publish();
-        self.post(attempted);
+        if let Some(message) = still_finishing {
+            return self.refuse_start(message, shown);
+        }
         let mut params = match params {
             Ok(params) => params,
             Err(message) => return self.refuse_start(message, shown),
@@ -3899,26 +3994,6 @@ impl<B: StudioBackend> Studio<B> {
     pub fn session_owns_transport(&self) -> bool {
         let inner = self.lock();
         inner.session.is_active() && !session_is_replay_only(inner.session.status())
-    }
-
-    /// `setCaptureConfig(current => ({...current, audio: {...current.audio,
-    /// microphoneMuted}}))`. True once the config holds it: landed, or
-    /// journaled while the engine is away (the renderer's state changes at
-    /// once too).
-    async fn commit_microphone_muted(&self, muted: bool) -> bool {
-        match self
-            .update_capture_config(|config| {
-                capture_config::set_path(
-                    config,
-                    &["audio", "microphoneMuted"],
-                    Some(Value::Bool(muted)),
-                );
-            })
-            .await
-        {
-            Ok(()) => true,
-            Err(error) => settings_write_kept(&error),
-        }
     }
 
     pub fn dismiss_notice(&self) {
