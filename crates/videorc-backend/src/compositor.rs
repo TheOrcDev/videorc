@@ -3865,16 +3865,12 @@ fn emit_point_changed(state: &AppState, status: &crate::protocol::PointStatus) {
 /// before it even when the Show came before this got the compositor's lock (a
 /// start can hold it).
 pub async fn settle_focus_zoom_after_hide(state: &AppState, hides: u64) {
-    let settled = {
-        let compositor = state.compositor.lock().await;
-        let hidden = state.screen_privacy.view().hidden;
-        compositor
-            .focus_zoom
-            .settle_after_hide(hides, compositor.focus_zoom_world(hidden))
-    };
-    if let Some(status) = settled {
-        state.emit_event(crate::focus_zoom::CHANGED_EVENT, status);
-    }
+    let compositor = state.compositor.lock().await;
+    let hidden = state.screen_privacy.view().hidden;
+    let zoom = compositor
+        .focus_zoom
+        .settle_after_hide(hides, compositor.focus_zoom_world(hidden));
+    compositor.tell_settled(state, hidden, zoom);
 }
 
 /// `compositor.focusZoom.set`: store the request and tell every client.
@@ -3966,7 +3962,18 @@ impl CompositorRuntime {
     /// #3337).
     pub(crate) fn settle_and_tell(&self, state: &AppState) {
         let hidden = state.screen_privacy.view().hidden;
-        if let Some(zoom) = self.settle_focus_zoom(hidden) {
+        self.tell_settled(state, hidden, self.settle_focus_zoom(hidden));
+    }
+
+    /// Tell clients the Focus zoom status that was just settled, and settle
+    /// Point for the same `hidden`.
+    fn tell_settled(
+        &self,
+        state: &AppState,
+        hidden: bool,
+        zoom: Option<crate::protocol::FocusZoomStatus>,
+    ) {
+        if let Some(zoom) = zoom {
             state.emit_event(crate::focus_zoom::CHANGED_EVENT, zoom);
         }
         self.point
@@ -24572,6 +24579,36 @@ mod tests {
         waiting.await;
         let hidden = serde_json::json!(crate::say_point::HIDDEN_REASON);
         assert_eq!(point_reasons(&mut events), [hidden]);
+    }
+
+    /// Hide screen and Show tell Point's reason at once, with nothing drawing.
+    #[tokio::test]
+    async fn the_hide_command_tells_points_reason_without_a_tick() {
+        let state = test_state();
+        load_idle(&state, &picked(Some("screen:1"), None)).await;
+        let before = point_status(&state).await;
+        let mut events = state.events.subscribe();
+        for (method, params, reason) in [
+            (
+                "screen.hide",
+                serde_json::json!({ "reason": "you" }),
+                serde_json::json!(crate::say_point::HIDDEN_REASON),
+            ),
+            (
+                "screen.show",
+                serde_json::json!({}),
+                serde_json::json!(before.unavailable_reason),
+            ),
+        ] {
+            let command = serde_json::from_value(serde_json::json!({
+                "id": method, "method": method, "params": params,
+            }))
+            .expect("a command");
+            crate::screen_privacy_rpc::apply(&state, command)
+                .finish(&state)
+                .await;
+            assert_eq!(point_reasons(&mut events), [reason], "{method}");
+        }
     }
 
     /// The debug pointer finds what the real one can't, and the app hears.
