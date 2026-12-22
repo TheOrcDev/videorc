@@ -570,6 +570,7 @@ fn main() -> Result<()> {
     // an already-safe backend can still exit if a device driver or render
     // owner ignores its cooperative shutdown signal.
     runtime.shutdown_timeout(PROCESS_RUNTIME_BLOCKING_TASK_SHUTDOWN_GRACE);
+    say_point_ocr::leave_if_still_reading(&result);
     result
 }
 
@@ -1212,6 +1213,8 @@ where
 const PROCESS_SHUTDOWN_MAINTENANCE_JOIN: Duration = Duration::from_secs(5);
 
 async fn cleanup_process_owners_after_finalization(state: AppState) {
+    // Point's word reader stops while the rest does; waited for below.
+    say_point_ocr::stop();
     // Quit and quit-and-update wait for the cancelled repair to exit.
     state.ffmpeg_work.cancel_maintenance_for_shutdown();
     if tokio::time::timeout(
@@ -1259,6 +1262,12 @@ async fn cleanup_process_owners_after_finalization(state: AppState) {
         }
     }
     captions::shutdown_caption_artifacts(&state).await;
+    if !say_point_ocr::stopped().await {
+        state.emit_log(
+            "warn",
+            "Point's word reader did not stop within the shutdown grace.",
+        );
+    }
 }
 
 async fn shutdown_signal(state: AppState) {
@@ -22390,6 +22399,8 @@ mod tests {
             .await
             .expect("detached production cleanup completes after admission release")
             .expect("detached production cleanup completion signal");
+        // Neon review (#3305): quitting stops Point's word reader too.
+        assert!(say_point_ocr::is_stopped());
     }
 
     #[test]

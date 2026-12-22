@@ -180,6 +180,54 @@ struct Ask<'a> {
     /// Whether nobody waits for the words any more: asked before each step
     /// that costs something.
     over: &'a (dyn Fn() -> bool + Sync),
+    /// Whether `model` is not to be held any more, or Videorc quits: a load
+    /// under way stops at its next file. A read that is only late lets it
+    /// end, for the next one.
+    unwanted: &'a (dyn Fn() -> bool + Sync),
+}
+
+/// The longest quitting waits for the word reader. It stops at its next
+/// step, most of which take well under 100 ms.
+const QUIT_WAIT: Duration = Duration::from_millis(500);
+
+/// Videorc quits: nothing is loaded or read from here on, and what runs
+/// stops at its next step.
+pub fn stop() {
+    worker::stop();
+}
+
+#[cfg(test)]
+pub fn is_stopped() -> bool {
+    worker::closed()
+}
+
+/// Waits a moment for the reader to have let its model go and ended, after
+/// [`stop`]. Whether it has. ONNX Runtime's own shutdown code runs as the
+/// process exits, and crashes under a thread that still loads a model (19 of
+/// 400 tries on Linux; Neon review, #3305).
+pub async fn stopped() -> bool {
+    tokio::task::spawn_blocking(|| worker::wait_stopped(QUIT_WAIT))
+        .await
+        .unwrap_or(false)
+}
+
+/// The last thing `main` does. With the word reader still at work inside
+/// ONNX Runtime (a slow computer, one long step), the process ends here,
+/// without the libraries' shutdown code. Everything is saved by now.
+pub fn leave_if_still_reading(result: &anyhow::Result<()>) {
+    #[cfg(target_os = "linux")]
+    if worker::running() {
+        // As `main` itself reports it.
+        if let Err(error) = result {
+            eprintln!("Error: {error:?}");
+        }
+        // SAFETY: ends the process; nothing of it runs after this.
+        unsafe { libc::_exit(i32::from(result.is_err())) };
+    }
+    // Windows stops the other threads before a library shuts down, and
+    // macOS's reader is the system's own.
+    #[cfg(not(target_os = "linux"))]
+    let _ = result;
 }
 
 /// Bring the reader in line with the settings, after names were turned on or
@@ -241,9 +289,10 @@ fn warm_up_page() -> Option<crate::screen_frames::BgraImage> {
 }
 
 mod worker {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{Condvar, Mutex, MutexGuard};
-    use std::time::Instant;
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
 
     use super::{Ask, Read};
     use crate::say_point_match::OcrLine;
@@ -275,8 +324,13 @@ mod worker {
         /// macOS and Windows warm once per process.
         warmed: bool,
         read: Option<ReadJob>,
-        /// The worker's thread runs.
+        /// The worker's thread runs, or ran.
         started: bool,
+        /// Videorc quits: nothing is taken any more.
+        closed: bool,
+        /// The thread has let everything go.
+        ended: bool,
+        thread: Option<JoinHandle<()>>,
     }
 
     /// What waits for the worker. The model to hold is apart from the one
@@ -286,6 +340,7 @@ mod worker {
         turns: std::sync::atomic::AtomicU64,
         waiting: Mutex<Waiting>,
         ready: Condvar,
+        done: Condvar,
     }
 
     static QUEUE: Queue = Queue::new();
@@ -301,8 +356,12 @@ mod worker {
                     warmed: false,
                     read: None,
                     started: false,
+                    closed: false,
+                    ended: false,
+                    thread: None,
                 }),
                 ready: Condvar::new(),
+                done: Condvar::new(),
             }
         }
 
@@ -321,7 +380,7 @@ mod worker {
         /// heard says nothing. Whether the worker has something to do.
         pub(super) fn hold(&self, turn: u64, model: Option<PathBuf>) -> bool {
             let mut waiting = self.waiting();
-            if turn < waiting.turn {
+            if waiting.closed || turn < waiting.turn {
                 return false;
             }
             waiting.turn = turn;
@@ -335,7 +394,7 @@ mod worker {
         /// macOS and Windows: warm the reader, once.
         pub(super) fn warm_once(&self) -> bool {
             let mut waiting = self.waiting();
-            if waiting.warmed {
+            if waiting.closed || waiting.warmed {
                 return false;
             }
             waiting.warmed = true;
@@ -347,33 +406,77 @@ mod worker {
         /// A newer read replaces the one that waits: its caller hears
         /// nothing back, since its phrase is stale.
         pub(super) fn submit(&self, job: ReadJob) {
-            self.waiting().read = Some(job);
-            self.ready.notify_one();
+            let mut waiting = self.waiting();
+            if !waiting.closed {
+                waiting.read = Some(job);
+                self.ready.notify_one();
+            }
         }
 
-        /// Waits until there is something to do.
-        pub(super) fn next(&self) -> Work {
+        /// Waits until there is something to do; `None` once closed.
+        pub(super) fn next(&self) -> Option<Work> {
             let mut waiting = self.waiting();
-            while !waiting.settle && waiting.read.is_none() {
+            loop {
+                if waiting.closed {
+                    return None;
+                }
+                if waiting.settle || waiting.read.is_some() {
+                    break;
+                }
                 waiting = self.ready.wait(waiting).unwrap_or_else(|p| p.into_inner());
             }
-            Work {
+            Some(Work {
                 model: waiting.model.clone(),
                 settle: std::mem::take(&mut waiting.settle),
                 read: waiting.read.take(),
+            })
+        }
+
+        /// Whether `model`, taken from [`Self::next`], is no longer the one
+        /// to hold.
+        fn unwanted(&self, model: Option<&Path>) -> bool {
+            let waiting = self.waiting();
+            waiting.closed || waiting.model.as_deref() != model
+        }
+
+        /// Takes nothing more; the thread ends at its next step.
+        pub(super) fn close(&self) {
+            let mut waiting = self.waiting();
+            waiting.closed = true;
+            waiting.model = None;
+            waiting.settle = false;
+            waiting.read = None;
+            self.ready.notify_one();
+        }
+
+        /// Whether the thread has ended, or never ran, within `limit`.
+        pub(super) fn wait_ended(&self, limit: Duration) -> bool {
+            let (mut waiting, _) = self
+                .done
+                .wait_timeout_while(self.waiting(), limit, |it| it.started && !it.ended)
+                .unwrap_or_else(|p| p.into_inner());
+            if waiting.started && !waiting.ended {
+                return false;
             }
+            let thread = waiting.thread.take();
+            drop(waiting);
+            // It has nothing left to do but end.
+            thread.is_none_or(|thread| thread.join().is_ok())
         }
 
         fn start(&'static self) {
             let mut waiting = self.waiting();
-            if waiting.started {
+            if waiting.started || waiting.closed {
                 return;
             }
             let spawned = std::thread::Builder::new()
                 .name("videorc-point-ocr".to_string())
-                .spawn(move || run(self));
+                .spawn(move || run(self, super::platform::Reader::new));
             match spawned {
-                Ok(_) => waiting.started = true,
+                Ok(thread) => {
+                    waiting.started = true;
+                    waiting.thread = Some(thread);
+                }
                 Err(error) => {
                     // The frame that waits is let go.
                     waiting.read = None;
@@ -404,22 +507,50 @@ mod worker {
         QUEUE.start();
     }
 
+    pub(super) fn stop() {
+        QUEUE.close();
+    }
+
+    #[cfg(test)]
+    pub(super) fn closed() -> bool {
+        QUEUE.waiting().closed
+    }
+
+    pub(super) fn wait_stopped(limit: Duration) -> bool {
+        QUEUE.wait_ended(limit)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn running() -> bool {
+        let waiting = QUEUE.waiting();
+        waiting.started && !waiting.ended
+    }
+
     /// Answers `job` with what `read` finds, unless nobody waits any more.
     pub(super) fn answer(
         job: ReadJob,
-        model: Option<&std::path::Path>,
+        model: Option<&Path>,
+        unwanted: &(dyn Fn() -> bool + Sync),
         read: impl FnOnce(ScreenFrameView, &Ask) -> Result<Vec<OcrLine>, String>,
     ) {
         let ReadJob { view, until, reply } = job;
-        let over = || reply.is_closed() || Instant::now() >= until;
+        let late = || reply.is_closed() || Instant::now() >= until;
+        let over = || late() || unwanted();
         if over() {
             return;
         }
         let shown = view.shown();
         // The reader lets the frame go: nothing is kept.
-        let lines = read(view, &Ask { model, over: &over });
+        let lines = read(
+            view,
+            &Ask {
+                model,
+                over: &over,
+                unwanted,
+            },
+        );
         let still_shown = shown.still_shown();
-        let late = lines.is_err() && over();
+        let late = lines.is_err() && late();
         let _ = reply.send(Read {
             lines,
             still_shown,
@@ -427,18 +558,56 @@ mod worker {
         });
     }
 
-    fn run(queue: &Queue) {
-        let mut reader = super::platform::Reader::new();
-        loop {
-            let work = queue.next();
+    /// What the thread does with its work ([`super::platform::Reader`]).
+    pub(super) trait Reads {
+        /// Hold `model`, warm, or none. Stops at its next step once it is
+        /// `unwanted`.
+        fn warm(&mut self, model: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync));
+        fn read(&mut self, view: ScreenFrameView, ask: &Ask) -> Result<Vec<OcrLine>, String>;
+    }
+
+    impl Reads for super::platform::Reader {
+        #[cfg(target_os = "linux")]
+        fn warm(&mut self, model: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync)) {
+            Self::warm(self, model, unwanted);
+        }
+
+        /// The system's own reader, warmed once: nothing to hold or cancel.
+        #[cfg(not(target_os = "linux"))]
+        fn warm(&mut self, model: Option<&Path>, _unwanted: &(dyn Fn() -> bool + Sync)) {
+            Self::warm(self, model);
+        }
+
+        fn read(&mut self, view: ScreenFrameView, ask: &Ask) -> Result<Vec<OcrLine>, String> {
+            Self::read(self, view, ask)
+        }
+    }
+
+    /// Says that the thread has ended, also after a panic.
+    struct Ends<'a>(&'a Queue);
+
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.waiting().ended = true;
+            self.0.done.notify_all();
+        }
+    }
+
+    /// Until the queue is closed. The reader lives, and is dropped, here.
+    fn run<R: Reads>(queue: &Queue, reader: impl FnOnce() -> R) {
+        let _ends = Ends(queue);
+        let mut reader = reader();
+        while let Some(work) = queue.next() {
             let model = work.model.as_deref();
+            let unwanted = || queue.unwanted(model);
             // A phrase first: reading it loads what it needs. With no model
             // it is refused at once.
             if let Some(job) = work.read {
-                answer(job, model, |view, ask| reader.read(view, ask));
+                answer(job, model, &unwanted, |view, ask| reader.read(view, ask));
             }
-            if work.settle {
-                reader.warm(model);
+            // A newer change comes with a turn of its own.
+            if work.settle && !unwanted() {
+                reader.warm(model, &unwanted);
             }
         }
     }
@@ -483,6 +652,120 @@ mod worker {
             Some(PathBuf::from("model"))
         }
 
+        fn wanted() -> bool {
+            false
+        }
+
+        /// A reader whose every step runs until it is told to stop, as the
+        /// slowest load would, and that says when it starts one and when it
+        /// is dropped.
+        struct Slow(std::sync::mpsc::Sender<&'static str>);
+
+        impl Slow {
+            /// Whether it was stopped before a (very late) end of its own.
+            fn step(&self, name: &'static str, over: &(dyn Fn() -> bool + Sync)) -> bool {
+                self.0.send(name).unwrap();
+                let end = later();
+                while !over() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                over()
+            }
+        }
+
+        impl Reads for Slow {
+            fn warm(&mut self, model: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync)) {
+                if model.is_none() {
+                    self.0.send("let go").unwrap();
+                } else {
+                    assert!(self.step("load", unwanted), "the load was not stopped");
+                }
+            }
+
+            fn read(&mut self, _: ScreenFrameView, ask: &Ask) -> Result<Vec<OcrLine>, String> {
+                assert!(self.step("read", ask.over), "the read was not stopped");
+                Err("stopped".to_string())
+            }
+        }
+
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let _ = self.0.send("dropped");
+            }
+        }
+
+        /// A queue with a [`Slow`] reader at work, and what it says.
+        fn at_work() -> (&'static Queue, impl Fn() -> &'static str) {
+            let queue: &'static Queue = Box::leak(Box::new(Queue::new()));
+            let (says, said) = std::sync::mpsc::channel();
+            let mut waiting = queue.waiting();
+            waiting.started = true;
+            waiting.thread = Some(std::thread::spawn(move || run(queue, || Slow(says))));
+            drop(waiting);
+            (queue, move || {
+                said.recv_timeout(Duration::from_secs(30)).expect("a step")
+            })
+        }
+
+        const LONG: Duration = Duration::from_secs(30);
+
+        /// Neon review (#3305): quitting left the thread inside ONNX Runtime
+        /// while the library shut down under it.
+        #[test]
+        fn quitting_during_a_load_ends_the_thread() {
+            let (queue, said) = at_work();
+            assert!(queue.hold(queue.turn(), model()));
+            assert_eq!(said(), "load");
+            assert!(!queue.wait_ended(Duration::from_millis(20)), "a load runs");
+            queue.close();
+            assert!(queue.wait_ended(LONG));
+            assert_eq!(said(), "dropped");
+            // Nothing starts again.
+            assert!(!queue.hold(queue.turn(), model()));
+            queue.submit(job(later()).0);
+            assert!(queue.next().is_none() && queue.wait_ended(Duration::ZERO));
+        }
+
+        #[test]
+        fn quitting_during_a_read_or_a_wait_ends_the_thread() {
+            let (queue, said) = at_work();
+            let (reading, _answer) = job(later());
+            queue.submit(reading);
+            assert_eq!(said(), "read");
+            queue.close();
+            assert!(queue.wait_ended(LONG));
+            assert_eq!(said(), "dropped");
+            let (idle, said) = at_work();
+            idle.close();
+            assert!(idle.wait_ended(LONG));
+            assert_eq!(said(), "dropped");
+            // With no thread there is nothing to wait for.
+            let never_used = Queue::new();
+            never_used.close();
+            assert!(never_used.wait_ended(LONG));
+        }
+
+        /// Neon review (#3305): names turned off waited for the whole load
+        /// and its warm-up read.
+        #[test]
+        fn names_turned_off_stop_a_load_and_a_read_under_way() {
+            let (queue, said) = at_work();
+            assert!(queue.hold(queue.turn(), model()));
+            assert_eq!(said(), "load");
+            // The same model again is no reason to stop.
+            assert!(!queue.unwanted(model().as_deref()));
+            assert!(queue.hold(queue.turn(), None));
+            assert_eq!(said(), "let go");
+            assert!(queue.hold(queue.turn(), model()));
+            assert_eq!(said(), "load");
+            assert!(queue.hold(queue.turn(), Some(PathBuf::from("newer"))));
+            assert_eq!(said(), "load");
+            assert!(queue.hold(queue.turn(), None));
+            assert_eq!(said(), "let go");
+            queue.close();
+            assert!(queue.wait_ended(LONG));
+        }
+
         /// Neon review (#3305): an unload was dropped while a phrase or a
         /// warm-up waited.
         #[test]
@@ -491,7 +774,7 @@ mod worker {
             assert!(queue.hold(queue.turn(), model()));
             queue.submit(job(later()).0);
             assert!(queue.hold(queue.turn(), None));
-            let work = queue.next();
+            let work = queue.next().expect("work");
             assert!(work.model.is_none() && work.settle && work.read.is_some());
         }
 
@@ -501,9 +784,9 @@ mod worker {
         fn names_turned_off_reach_a_reader_that_never_warmed_up() {
             let queue = running();
             queue.submit(job(later()).0);
-            assert!(!queue.next().settle);
+            assert!(!queue.next().expect("work").settle);
             assert!(queue.hold(queue.turn(), None));
-            let work = queue.next();
+            let work = queue.next().expect("work");
             assert!(work.model.is_none() && work.settle && work.read.is_none());
         }
 
@@ -515,7 +798,7 @@ mod worker {
             let (on, off) = (queue.turn(), queue.turn());
             assert!(queue.hold(off, None));
             assert!(!queue.hold(on, model()));
-            assert!(queue.next().model.is_none());
+            assert!(queue.next().expect("work").model.is_none());
             // Also when the newer one came before the worker's thread.
             let queue = Queue::new();
             let (on, off) = (queue.turn(), queue.turn());
@@ -529,7 +812,7 @@ mod worker {
             queue.submit(job(later()).0);
             assert!(queue.warm_once());
             queue.submit(job(later()).0);
-            let work = queue.next();
+            let work = queue.next().expect("work");
             assert!(work.settle && work.read.is_some());
             assert!(!queue.warm_once());
         }
@@ -541,18 +824,18 @@ mod worker {
                 panic!("it was read")
             };
             let (expired, mut answered) = job(Instant::now());
-            answer(expired, None, never);
+            answer(expired, None, &wanted, never);
             assert!(answered.try_recv().is_err());
             let (left, gone) = job(later());
             drop(gone);
-            answer(left, None, never);
+            answer(left, None, &wanted, never);
         }
 
         #[test]
         fn a_read_that_ran_out_of_time_is_late_and_not_failed() {
             let soon = Instant::now() + std::time::Duration::from_millis(50);
             let (slow, mut answered) = job(soon);
-            answer(slow, None, |_, ask| {
+            answer(slow, None, &wanted, |_, ask| {
                 while !(ask.over)() {
                     std::thread::yield_now();
                 }
@@ -560,7 +843,7 @@ mod worker {
             });
             assert!(answered.try_recv().is_ok_and(|read| read.late));
             let (broken, mut answered) = job(later());
-            answer(broken, None, |_, _| Err("broken".to_string()));
+            answer(broken, None, &wanted, |_, _| Err("broken".to_string()));
             assert!(answered.try_recv().is_ok_and(|read| !read.late));
         }
     }
@@ -621,17 +904,28 @@ mod platform {
         /// One for each thread: a session does one line at a time.
         recognisers: Vec<Session>,
         characters: Vec<String>,
+        /// It has read once: the first read is the slow one.
+        warm: bool,
     }
 
     impl Model {
-        fn load(folder: &Path) -> Result<Self, String> {
+        /// Stops with [`LATE`] before the next file once it is `unwanted`.
+        fn load(folder: &Path, unwanted: &(dyn Fn() -> bool + Sync)) -> Result<Self, String> {
             let runtime = crate::ml_runtime::runtime().map_err(|why| why.reason())?;
             let threads =
                 std::thread::available_parallelism().map_or(1, |it| it.get().min(THREADS));
+            let session = |file: &str, threads: usize| {
+                if unwanted() {
+                    return Err(LATE.to_string());
+                }
+                #[cfg(test)]
+                LOADS.set(LOADS.get() + 1);
+                runtime.file_session(&folder.join(file), threads)
+            };
             // The detector's threads are done before the lines are read.
-            let detector = runtime.file_session(&folder.join("det.onnx"), threads)?;
+            let detector = session("det.onnx", threads)?;
             let recognisers = (0..threads)
-                .map(|_| runtime.file_session(&folder.join("rec.onnx"), 1))
+                .map(|_| session("rec.onnx", 1))
                 .collect::<Result<Vec<_>, _>>()?;
             let table = recognisers[0]
                 .metadata()
@@ -643,6 +937,7 @@ mod platform {
                 detector,
                 recognisers,
                 characters: ppocr::characters(&table),
+                warm: false,
             })
         }
 
@@ -655,6 +950,7 @@ mod platform {
             let lines = self.lines(frame, over);
             // Between two names only the model itself is held.
             crate::ml_pages::release();
+            self.warm |= lines.is_ok();
             lines
         }
 
@@ -729,6 +1025,8 @@ mod platform {
     thread_local! {
         /// Network runs on this thread: a reader's own runs the detector.
         static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Networks loaded on this thread.
+        static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// The network's one answer to its one picture.
@@ -763,31 +1061,45 @@ mod platform {
             Self { model: None }
         }
 
-        /// The model in `folder`, loaded once; `None` lets a loaded one go,
-        /// and its memory with it.
-        fn model(&mut self, folder: Option<&Path>) -> Result<&mut Model, String> {
+        /// The model in `folder`, loaded once unless it is `unwanted`; `None`
+        /// lets a loaded one go, and its memory with it.
+        fn model(
+            &mut self,
+            folder: Option<&Path>,
+            unwanted: &(dyn Fn() -> bool + Sync),
+        ) -> Result<&mut Model, String> {
             if self.model.as_ref().map(|model| model.folder.as_path()) != folder {
                 self.model = None;
-                let loaded = folder.map(Model::load).transpose();
+                let loaded = folder.map(|it| Model::load(it, unwanted)).transpose();
                 // What loading, or the dropped one, has left behind.
                 crate::ml_pages::release();
                 crate::ml_pages::trim();
                 self.model = loaded.inspect_err(|why| {
-                    tracing::warn!(%why, "Point's word reader did not load");
+                    if why != LATE {
+                        tracing::warn!(%why, "Point's word reader did not load");
+                    }
                 })?;
             }
             self.model.as_mut().ok_or_else(|| NO_MODEL.to_string())
         }
 
         /// Loads the model before a phrase, and reads once with it. `None`
-        /// lets a loaded one go.
-        pub(super) fn warm(&mut self, folder: Option<&Path>) {
-            if folder.is_some() && self.model.as_ref().map(|it| it.folder.as_path()) == folder {
+        /// lets a loaded one go. Stops at the next step once it is
+        /// `unwanted`: names went off, the files went, or Videorc quits.
+        pub(super) fn warm(&mut self, folder: Option<&Path>, unwanted: &(dyn Fn() -> bool + Sync)) {
+            let held = self.model.as_ref();
+            if held.is_some_and(|it| it.warm && Some(it.folder.as_path()) == folder) {
                 return;
             }
             let until = Instant::now() + super::READ_BUDGET * 10;
-            if let (Ok(model), Some(picture)) = (self.model(folder), super::warm_up_page()) {
-                let _ = model.read(&picture, &|| Instant::now() >= until);
+            let Ok(model) = self.model(folder, unwanted) else {
+                return;
+            };
+            let over = || unwanted() || Instant::now() >= until;
+            if !over()
+                && let Some(picture) = super::warm_up_page()
+            {
+                let _ = model.read(&picture, &over);
             }
         }
 
@@ -797,7 +1109,7 @@ mod platform {
             ask: &super::Ask,
         ) -> Result<Vec<OcrLine>, String> {
             if ask.model.is_none() {
-                self.model(None)?;
+                self.model(None, ask.unwanted)?;
             }
             let frame = view
                 .bgra(MAX_READ_SIDE)
@@ -805,7 +1117,10 @@ mod platform {
             // The capture has its frame back before anything is loaded or
             // read.
             drop(view);
-            self.model(ask.model)?.read(&frame, ask.over)
+            if (ask.over)() {
+                return Err(LATE.to_string());
+            }
+            self.model(ask.model, ask.unwanted)?.read(&frame, ask.over)
         }
     }
 
@@ -815,6 +1130,8 @@ mod platform {
 
         /// Set on the Linux CI job, where the runtime and the model must be.
         const REQUIRE_ENV: &str = "VIDEORC_REQUIRE_POINT_OCR";
+
+        const NEVER: fn() -> bool = || false;
 
         /// `pnpm point-ocr:fetch`'s copy, or `None` where it wasn't run.
         fn model_folder() -> Option<PathBuf> {
@@ -852,7 +1169,7 @@ mod platform {
             let Some(folder) = model_folder() else {
                 return;
             };
-            let mut model = Model::load(&folder).expect("model");
+            let mut model = Model::load(&folder, &NEVER).expect("model");
             let lines = model.read(&terminal(), &|| false).expect("read");
             super::super::tests::assert_the_mismatched_types_error(&lines);
             assert!(model.recognisers.len() <= THREADS);
@@ -865,7 +1182,7 @@ mod platform {
             let Some(folder) = model_folder() else {
                 return;
             };
-            let mut model = Model::load(&folder).expect("model");
+            let mut model = Model::load(&folder, &NEVER).expect("model");
             // (asked, networks run on this thread) when it is over from the
             // `after`th time on that it asks.
             let mut stopped = |after: usize| {
@@ -907,10 +1224,11 @@ mod platform {
             // SAFETY: reads this thread's priority.
             let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
             assert!(nice >= NICE, "nice {nice}");
-            reader.warm(Some(&folder));
+            reader.warm(Some(&folder), &NEVER);
             let ask = super::super::Ask {
                 model: Some(&folder),
-                over: &|| false,
+                over: &NEVER,
+                unwanted: &NEVER,
             };
             let lines = reader.read(view, &ask).expect("read");
             super::super::tests::assert_the_mismatched_types_error(&lines);
@@ -919,9 +1237,38 @@ mod platform {
         #[test]
         fn without_its_model_a_read_says_so() {
             assert_eq!(
-                Reader { model: None }.model(None).err().as_deref(),
+                Reader { model: None }.model(None, &NEVER).err().as_deref(),
                 Some(NO_MODEL)
             );
+        }
+
+        /// Neon review (#3305): a load nobody wants any more read all five
+        /// networks, and then the warm-up page.
+        #[test]
+        fn an_unwanted_load_stops_at_its_next_step() {
+            let Some(folder) = model_folder() else {
+                return;
+            };
+            // (networks loaded, networks run) when it is unwanted from the
+            // `after`th time on that it asks.
+            let warmed = |after: usize| {
+                let (loads, runs) = (LOADS.get(), RUNS.get());
+                let asked = AtomicUsize::new(0);
+                let mut reader = Reader { model: None };
+                reader.warm(Some(&folder), &|| {
+                    asked.fetch_add(1, Ordering::Relaxed) + 1 >= after
+                });
+                (LOADS.get() - loads, RUNS.get() - runs)
+            };
+            assert_eq!(warmed(1), (0, 0));
+            assert_eq!(warmed(2), (1, 0));
+            let all =
+                1 + std::thread::available_parallelism().map_or(1, |it| it.get().min(THREADS));
+            assert_eq!(warmed(all), (all - 1, 0));
+            // Loaded, but not warmed up with.
+            assert_eq!(warmed(all + 1), (all, 0));
+            assert_eq!(warmed(all + 2), (all, 0));
+            assert_eq!(warmed(all + 3), (all, 1), "the lines were begun");
         }
 
         #[test]
@@ -930,10 +1277,50 @@ mod platform {
                 return;
             };
             let mut reader = Reader { model: None };
-            reader.warm(Some(&folder));
+            reader.warm(Some(&folder), &NEVER);
             assert!(reader.model.is_some());
-            reader.warm(None);
+            reader.warm(None, &NEVER);
             assert!(reader.model.is_none());
+        }
+
+        /// Neon review (#3305): quitting while the model loads crashed about
+        /// once in twenty times, in ONNX Runtime's own shutdown code. Here
+        /// the test starts itself again and again, and each one quits as
+        /// `main` does, a little later into the load.
+        #[test]
+        #[ignore = "timed: run it alone"]
+        fn quitting_during_a_load_never_crashes() {
+            const AFTER_ENV: &str = "VIDEORC_TEST_QUIT_AFTER_MS";
+            const TRIES: u64 = 60;
+            use super::super::worker;
+            let folder = model_folder().expect("the model");
+            if let Ok(after) = std::env::var(AFTER_ENV) {
+                worker::hold(worker::turn(), Some(folder));
+                std::thread::sleep(std::time::Duration::from_millis(after.parse().unwrap()));
+                let asked = Instant::now();
+                super::super::stop();
+                let stopped = worker::wait_stopped(super::super::QUIT_WAIT);
+                println!("QUIT {stopped} {}", asked.elapsed().as_millis());
+                super::super::leave_if_still_reading(&Ok(()));
+                std::process::exit(0);
+            }
+            let (mut stopped, mut longest) = (0, 0);
+            for after in 0..TRIES {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact", "--nocapture"])
+                    .arg("say_point_ocr::platform::tests::quitting_during_a_load_never_crashes")
+                    .env(AFTER_ENV, (after * 5).to_string())
+                    .output()
+                    .unwrap();
+                assert!(child.status.success(), "after {after}: {}", child.status);
+                let said = String::from_utf8_lossy(&child.stdout);
+                let mut quit = said.split_once("QUIT ").unwrap().1.split_whitespace();
+                stopped += u64::from(quit.next() == Some("true"));
+                longest = longest.max(quit.next().unwrap().parse::<u64>().unwrap());
+            }
+            println!(
+                "Quit {TRIES} times during a load: {stopped} stopped in time, {longest} ms at most"
+            );
         }
 
         /// The first read after the warm-up is within the budget, as on
@@ -944,10 +1331,10 @@ mod platform {
             let folder = model_folder().expect("the model");
             let mut reader = Reader::new();
             let started = Instant::now();
-            reader.warm(Some(&folder));
+            reader.warm(Some(&folder), &NEVER);
             let warm = started.elapsed();
             let frame = terminal();
-            let model = reader.model(Some(&folder)).expect("model");
+            let model = reader.model(Some(&folder), &NEVER).expect("model");
             let took: Vec<_> = (0..3)
                 .map(|_| {
                     let started = Instant::now();
@@ -1689,6 +2076,7 @@ mod tests {
         super::Ask {
             model: None,
             over: &|| false,
+            unwanted: &|| false,
         }
     }
 

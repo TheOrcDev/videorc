@@ -189,8 +189,12 @@ pub fn release() {
 /// go on: with 3 GB of freed memory in twelve busy threads, none of their
 /// allocations waited longer than half a millisecond.
 pub fn trim() {
+    // glibc's own; another C library keeps what it wants.
+    #[cfg(target_env = "gnu")]
     // SAFETY: only returns memory that `malloc` has free.
-    unsafe { libc::malloc_trim(0) };
+    unsafe {
+        libc::malloc_trim(0)
+    };
 }
 
 #[cfg(test)]
