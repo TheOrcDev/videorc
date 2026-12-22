@@ -169,6 +169,24 @@ export function parseElfGnuBuildIdFromReadelf(output) {
   return match ? match[1].toLowerCase() : null
 }
 
+/**
+ * Extracts the `.debug_line` section size in bytes from `readelf -S -W` output
+ * (`0` when absent or empty). Used to fail closed when an ELF `.debug` file
+ * lacks DWARF line tables.
+ */
+export function parseElfDebugLineSizeFromReadelf(output) {
+  for (const line of String(output ?? '').split(/\r?\n/)) {
+    const match = /\.debug_line\s+PROGBITS\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\b/.exec(
+      line
+    )
+    if (match) {
+      const size = Number.parseInt(match[1], 16)
+      return Number.isSafeInteger(size) && size > 0 ? size : 0
+    }
+  }
+  return 0
+}
+
 /** Extracts the uppercase Mach-O UUID from `dwarfdump --uuid` output. */
 export function parseMachoUuidFromDwarfdump(output) {
   const match =
@@ -176,6 +194,41 @@ export function parseMachoUuidFromDwarfdump(output) {
       String(output ?? '')
     )
   return match ? match[1].toUpperCase() : null
+}
+
+/**
+ * Extracts the `(__DWARF, __debug_line)` section size in bytes from macOS
+ * `otool -l <dSYM DWARF binary>` output (`0` when absent or empty). Fails
+ * closed when `dsymutil` wrote a UUID-only stub dSYM because `.o` files were
+ * missing or unreadable.
+ */
+export function parseMachoDebugLineSizeFromOtool(output) {
+  let inDebugLineSection = false
+  let hasDwarfSeg = false
+  for (const rawLine of String(output ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line === 'Section') {
+      inDebugLineSection = false
+      hasDwarfSeg = false
+      continue
+    }
+    if (line.startsWith('sectname ')) {
+      inDebugLineSection = line.slice('sectname '.length).trim() === '__debug_line'
+      continue
+    }
+    if (inDebugLineSection && line.startsWith('segname ')) {
+      hasDwarfSeg = line.slice('segname '.length).trim() === '__DWARF'
+      continue
+    }
+    if (inDebugLineSection && hasDwarfSeg && line.startsWith('size ')) {
+      const rawSize = line.slice('size '.length).trim()
+      const size = rawSize.startsWith('0x')
+        ? Number.parseInt(rawSize.slice(2), 16)
+        : Number.parseInt(rawSize, 10)
+      return Number.isSafeInteger(size) && size > 0 ? size : 0
+    }
+  }
+  return 0
 }
 
 /**

@@ -16,7 +16,9 @@ import {
   assertSymbolsArchiveFilename,
   buildSymbolsManifest,
   inspectStoredSymbolsForDryRun,
+  parseElfDebugLineSizeFromReadelf,
   parseElfGnuBuildIdFromReadelf,
+  parseMachoDebugLineSizeFromOtool,
   parseMachoUuidFromDwarfdump,
   parsePeCodeviewId,
   planPrivateSymbolsUpload,
@@ -123,6 +125,47 @@ test('parses ELF GNU Build ID, Mach-O UUID, and Windows PE CodeView RSDS IDs', (
   const pe = makeSyntheticPeWithRsds(guid, 1)
   assert.equal(parsePeCodeviewId(pe), '0123456789ABCDEFFEDCBA98765432101')
   assert.equal(parsePeCodeviewId(Buffer.from('not a pe')), null)
+})
+
+test('detects populated vs empty DWARF line tables on ELF and Mach-O', () => {
+  const realReadelf = [
+    '  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al',
+    '  [38] .debug_line       PROGBITS        0000000000000000 127a68b6 37a0c2e 00      0   0  1'
+  ].join('\n')
+  assert.equal(parseElfDebugLineSizeFromReadelf(realReadelf), 0x37a0c2e)
+  assert.equal(
+    parseElfDebugLineSizeFromReadelf(
+      '  [38] .debug_line       NOBITS          0000000000000000 00000000 0000000 00      0   0  1'
+    ),
+    0
+  )
+  assert.equal(parseElfDebugLineSizeFromReadelf(''), 0)
+
+  const realOtool = [
+    'Section',
+    '  sectname __text',
+    '   segname __TEXT',
+    '      size 0x0000000000001000',
+    'Section',
+    '  sectname __debug_line',
+    '   segname __DWARF',
+    '      addr 0x0000000105000000',
+    '      size 0x00000000037a0c2e',
+    '    offset 4096'
+  ].join('\n')
+  assert.equal(parseMachoDebugLineSizeFromOtool(realOtool), 0x37a0c2e)
+  assert.equal(
+    parseMachoDebugLineSizeFromOtool(
+      'Section\n  sectname __debug_line\n   segname __DWARF\n      size 0x0000000000000000\n'
+    ),
+    0
+  )
+  assert.equal(
+    parseMachoDebugLineSizeFromOtool(
+      'Section\n  sectname __text\n   segname __TEXT\n      size 0x100\n'
+    ),
+    0
+  )
 })
 
 test('scanFilesForBundledSecrets catches leaked OAuth values and fails closed when requireAllOauthEnv lacks vars', async () => {

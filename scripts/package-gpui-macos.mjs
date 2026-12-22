@@ -46,6 +46,7 @@ import {
 import {
   SYMBOLS_MANIFEST_FILENAME,
   buildSymbolsManifest,
+  parseMachoDebugLineSizeFromOtool,
   parseMachoUuidFromDwarfdump,
   resolveBuildSourceCommit
 } from './lib/gpui-release-symbols.mjs'
@@ -239,6 +240,14 @@ function main() {
     const dwarfFile = path.join(dsymPath, 'Contents', 'Resources', 'DWARF', name)
     if (!fs.existsSync(dwarfFile)) {
       throw new Error(`missing DWARF payload inside ${dsymPath}`)
+    }
+    const debugLineBytes = parseMachoDebugLineSizeFromOtool(
+      execFileSync('/usr/bin/otool', ['-l', dwarfFile], { encoding: 'utf8', stdio: 'pipe' })
+    )
+    if (debugLineBytes <= 0) {
+      throw new Error(
+        `${dsymPath} has no __DWARF,__debug_line line table (dsymutil could not read object files; refusing to archive empty symbols)`
+      )
     }
     manifestEntries.push({
       binary: name,

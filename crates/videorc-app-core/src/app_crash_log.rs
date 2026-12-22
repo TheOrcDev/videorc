@@ -222,7 +222,18 @@ pub fn take_unnotified_app_crash(path: &Path) -> Option<AppCrashRecord> {
     Some(latest)
 }
 
-/// Returns `(module_basename, offset_from_load_base)` for `ip`.
+/// Adjusts a backtrace frame's return address (`frame.ip()`) back by one byte
+/// so it points inside the `call` instruction that produced the frame rather
+/// than the instruction after it. For diverging calls such as `panic!`, the
+/// instruction after the call can belong to an unrelated basic block or
+/// function and lose its file/line mapping in `addr2line` and `atos`.
+#[inline]
+fn call_site_ip(return_ip: *mut c_void) -> *mut c_void {
+    (return_ip as usize).saturating_sub(1) as *mut c_void
+}
+
+/// Returns `(module_basename, offset_from_load_base)` for a call-site `ip`
+/// (`frame.ip() - 1`).
 ///
 /// On Unix, the offset is relative to `dladdr`'s `dli_fbase` (the module's
 /// runtime load address): feed it directly to `addr2line -f -C -i -e
@@ -325,7 +336,8 @@ fn format_backtrace_line(
 }
 
 /// Captures a bounded backtrace whose every line carries a module-relative
-/// offset (`[Videorc+0x...]`), so stripped release binaries remain
+/// call-site offset (`[Videorc+0x...]`, computed from `frame.ip() - 1` minus
+/// the module load base), so stripped release binaries remain
 /// offline-symbolicatable with their external `.debug` / `.dSYM` / `.pdb`.
 pub fn capture_backtrace_text() -> Option<String> {
     let bt = backtrace::Backtrace::new();
@@ -334,7 +346,7 @@ pub fn capture_backtrace_text() -> Option<String> {
         if lines.len() >= APP_CRASH_BACKTRACE_LINES {
             break;
         }
-        let location_tag = format_module_offset(frame.ip());
+        let location_tag = format_module_offset(call_site_ip(frame.ip()));
         let symbols = frame.symbols();
         if symbols.is_empty() {
             lines.push(format_backtrace_line(
@@ -742,6 +754,12 @@ mod tests {
         assert_eq!(panic_message(&*owned), "oops");
         let num: Box<dyn Any + Send> = Box::new(123usize);
         assert_eq!(panic_message(&*num), "unknown panic payload");
+    }
+
+    #[test]
+    fn call_site_ip_subtracts_one_without_underflow() {
+        assert_eq!(call_site_ip(std::ptr::null_mut()) as usize, 0);
+        assert_eq!(call_site_ip(0x1000 as *mut c_void) as usize, 0x0fff);
     }
 
     #[test]

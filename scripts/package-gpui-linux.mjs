@@ -70,6 +70,7 @@ import {
 import {
   SYMBOLS_MANIFEST_FILENAME,
   buildSymbolsManifest,
+  parseElfDebugLineSizeFromReadelf,
   parseElfGnuBuildIdFromReadelf,
   readPackagedBinaryIds,
   resolveBuildSourceCommit,
@@ -343,6 +344,14 @@ async function main() {
       if (!binaryId || binaryId !== debugId) {
         throw new Error(
           `${name} GNU Build ID mismatch after symbol split (binary=${binaryId}, debug=${debugId})`
+        )
+      }
+      const debugLineBytes = parseElfDebugLineSizeFromReadelf(
+        run('readelf', ['-S', '-W', debugFile]).stdout
+      )
+      if (debugLineBytes <= 0) {
+        throw new Error(
+          `${debugFile} has no .debug_line line table (refusing to archive empty symbols)`
         )
       }
       manifestEntries.push({

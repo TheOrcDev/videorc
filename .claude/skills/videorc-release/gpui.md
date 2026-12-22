@@ -308,6 +308,19 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
       --app <work-dir>/Videorc-<V>-linux-x64.AppImage \
       --release-id <V>-beta.<N> --source-commit <sha>
     ```
+  - **Symbolicating crash records:** match the record's `buildId` (`LC_UUID` on
+    macOS, ELF GNU Build ID on Linux) to `symbols-manifest.json` in private
+    storage, then feed the recorded `[<module>+0x<offset>]` (already adjusted to
+    `frame.ip() - 1` minus load base) directly to the platform tool. On macOS,
+    after `strip -x`, the inline symbol names printed by `backtrace` in the raw
+    crash log can name the nearest remaining exported symbol rather than the
+    stripped local function; always trust the offset and resolve it with `atos`:
+    ```sh
+    # macOS (dSYM matching buildId / LC_UUID)
+    atos -o symbols/Videorc.dSYM/Contents/Resources/DWARF/Videorc -offset 0x<offset>
+    # Linux (.debug matching buildId / GNU Build ID)
+    addr2line -f -C -i -e symbols/Videorc.debug 0x<offset>
+    ```
 
 - Credentials are the macOS release ones of this skill: `VIDEORC_RELEASE_UPLOAD_*`
   for every configured origin, host-only endpoints, mirrors first and the primary
