@@ -292,7 +292,7 @@ test('B1: the signing job writes and checks latest.yml, release.json and the .sh
   })
   assert.match(
     write.run,
-    /node scripts\/write-gpui-windows-candidate\.mjs --dir \$env:GPUI_PACKAGE_ROOT --release-id \$env:RELEASE_ID --source-commit \$env:SOURCE_SHA --publisher \$env:VIDEORC_WINDOWS_PUBLISHER_NAME\n\s*if \(\$LASTEXITCODE -ne 0\) \{ throw/
+    /node scripts\/write-gpui-windows-candidate\.mjs --dir \$env:GPUI_PACKAGE_ROOT --release-id \$env:RELEASE_ID --source-commit \$env:SOURCE_SHA --publisher \$env:VIDEORC_WINDOWS_PUBLISHER_NAME --staged \$stageRoot\n\s*if \(\$LASTEXITCODE -ne 0\) \{ throw/
   )
   assert.match(
     write.run,

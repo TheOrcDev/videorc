@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import { WINDOWS_PDB_BINARIES } from '../build-windows-symbols-manifest.mjs'
 import { createFakeS3Target } from './fake-s3-target.mjs'
@@ -12,12 +15,14 @@ import {
   assertStoredSymbolsForPublish,
   assertSymbolsArchiveFilename,
   buildSymbolsManifest,
+  inspectStoredSymbolsForDryRun,
   parseElfGnuBuildIdFromReadelf,
   parseMachoUuidFromDwarfdump,
   parsePeCodeviewId,
   planPrivateSymbolsUpload,
   privateSymbolsPrefix,
   publishPrivateSymbols,
+  readPackagedBinaryIds,
   releaseRequiresStoredSymbols,
   scanFilesForBundledSecrets,
   sha256FileStream,
@@ -25,7 +30,11 @@ import {
   verifyBinariesMatchSymbolsManifest,
   verifyPrivateSymbols
 } from './gpui-release-symbols.mjs'
+import { writeGpuiWindowsCandidate } from './gpui-windows-release.mjs'
 import { RELEASE_BUNDLED_OAUTH_ENV } from './release-bundled-oauth.mjs'
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
 const COMMIT = 'a'.repeat(40)
 const OTHER_COMMIT = 'b'.repeat(40)
@@ -346,12 +355,13 @@ test('plans, refuses mislabelled commit/version, uploads create-only, and enforc
           platform: 'macos',
           version: '0.39.12',
           releaseId: '0.39.12-beta.1',
+          releaseIdDefaulted: true,
           sourceCommit: COMMIT,
           binaryIds,
           targets,
           transportFor
         }),
-      /stored symbols manifest missing/
+      /stored symbols manifest missing.*pass --release-id 0\.39\.12-beta\.N for a later beta/
     )
 
     // After archiving symbols, matching IDs pass and mismatched IDs are refused.
@@ -396,6 +406,307 @@ test('plans, refuses mislabelled commit/version, uploads create-only, and enforc
         }),
       /ID mismatch/
     )
+
+    // Dry-run symbol inspection reports OK vs NOT READY without throwing.
+    const dryOk = await inspectStoredSymbolsForDryRun({
+      platform: 'macos',
+      version: '0.39.12',
+      releaseId: '0.39.12-beta.1',
+      sourceCommit: COMMIT,
+      binaryIds,
+      targets,
+      transportFor
+    })
+    assert.equal(dryOk.ok, true)
+    assert.match(dryOk.summary, /^symbols: OK/)
+
+    const dryBad = await inspectStoredSymbolsForDryRun({
+      platform: 'macos',
+      version: '0.39.12',
+      releaseId: '0.39.12-beta.2',
+      releaseIdDefaulted: false,
+      sourceCommit: COMMIT,
+      binaryIds,
+      targets,
+      transportFor
+    })
+    assert.equal(dryBad.ok, false)
+    assert.match(dryBad.summary, /^symbols: NOT READY/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(targetDir, { recursive: true, force: true })
+  }
+})
+
+test('Linux publisher gate verifies by build-time artifactSha256 without invoking readIds', async () => {
+  const targetDir = mkdtempSync(join(tmpdir(), 'videorc-sym-linux-hash-'))
+  try {
+    const fake = createFakeS3Target(targetDir)
+    const targets = [{ name: 'fake:origin', config: fake.config }]
+    const transportFor = () => fake.transport
+    const appSha = sha256(Buffer.from('linux appimage bytes'))
+    const archiveBytes = Buffer.from('fake linux symbols')
+    const archiveName = 'Videorc-0.39.12-linux-x64-symbols.tar.gz'
+    const manifest = buildSymbolsManifest({
+      platform: 'linux',
+      version: '0.39.12',
+      sourceCommit: COMMIT,
+      artifactSha256: appSha,
+      archive: archiveName,
+      archiveSha256: sha256(archiveBytes),
+      archiveSizeBytes: archiveBytes.length,
+      entries: [
+        {
+          binary: 'Videorc',
+          symbolFile: 'symbols/Videorc.debug',
+          idKind: 'elf-gnu-build-id',
+          id: '1'.repeat(40),
+          sizeBytes: 10,
+          sha256: sha256(Buffer.from('a'))
+        },
+        {
+          binary: 'videorc-backend',
+          symbolFile: 'symbols/videorc-backend.debug',
+          idKind: 'elf-gnu-build-id',
+          id: '2'.repeat(40),
+          sizeBytes: 10,
+          sha256: sha256(Buffer.from('b'))
+        },
+        {
+          binary: 'videorc-mcp',
+          symbolFile: 'symbols/videorc-mcp.debug',
+          idKind: 'elf-gnu-build-id',
+          id: '3'.repeat(40),
+          sizeBytes: 10,
+          sha256: sha256(Buffer.from('c'))
+        }
+      ]
+    })
+    const prefix = storedSymbolsPrefix({
+      platform: 'linux',
+      releaseId: '0.39.12-beta.1',
+      sourceCommit: COMMIT
+    })
+    const seedFake = (objectKey, bytes, contentType) => {
+      const buf = Buffer.from(bytes)
+      const digest = sha256(buf)
+      mkdirSync(dirname(join(targetDir, objectKey)), { recursive: true })
+      writeFileSync(join(targetDir, objectKey), buf)
+      mkdirSync(dirname(join(targetDir, '.fake-s3', `${objectKey}.json`)), { recursive: true })
+      writeFileSync(
+        join(targetDir, '.fake-s3', `${objectKey}.json`),
+        JSON.stringify({
+          checksumSha256: Buffer.from(digest, 'hex').toString('base64'),
+          contentDisposition: null,
+          contentType,
+          etag: `"${digest.slice(0, 32)}"`,
+          sha256: digest,
+          size: buf.length
+        })
+      )
+    }
+    seedFake(`${prefix}/${archiveName}`, archiveBytes, 'application/gzip')
+    seedFake(
+      `${prefix}/${SYMBOLS_MANIFEST_FILENAME}`,
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      'application/json'
+    )
+
+    const pass = await assertStoredSymbolsForPublish({
+      platform: 'linux',
+      version: '0.39.12',
+      releaseId: '0.39.12-beta.1',
+      sourceCommit: COMMIT,
+      artifactSha256: appSha,
+      targets,
+      transportFor,
+      readIds: () => {
+        throw new Error('must never unpack AppImage on Mac')
+      }
+    })
+    assert.equal(pass.required, true)
+    assert.equal(pass.artifactSha256, appSha)
+
+    await assert.rejects(
+      () =>
+        assertStoredSymbolsForPublish({
+          platform: 'linux',
+          version: '0.39.12',
+          releaseId: '0.39.12-beta.1',
+          sourceCommit: COMMIT,
+          artifactSha256: 'e'.repeat(64),
+          targets,
+          transportFor,
+          readIds: () => {
+            throw new Error('must never unpack AppImage on Mac')
+          }
+        }),
+      /artifact SHA-256 mismatch/
+    )
+  } finally {
+    rmSync(targetDir, { recursive: true, force: true })
+  }
+})
+
+test('Windows candidate writes signed binaryIds in release.json and upload --fake-target enforces stored symbols without 7za', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'videorc-win-sym-gate-'))
+  const targetDir = mkdtempSync(join(tmpdir(), 'videorc-win-sym-fake-'))
+  try {
+    // Passing an NSIS .exe directly to readPackagedBinaryIds refuses clearly (no 7za).
+    const installerPath = join(dir, 'Videorc-0.39.12-win-x64.exe')
+    const installerPe = makeSyntheticPeWithRsds(
+      Buffer.from('00112233445566778899aabbccddeeff', 'hex'),
+      1
+    )
+    writeFileSync(installerPath, installerPe)
+    assert.throws(
+      () => readPackagedBinaryIds('windows', installerPath),
+      /cannot unpack Windows NSIS installer/
+    )
+
+    const stagedDir = join(dir, 'win-unpacked')
+    mkdirSync(stagedDir, { recursive: true })
+    const guids = {
+      'Videorc.exe': Buffer.from('11111111222233334444555555555555', 'hex'),
+      'videorc-backend.exe': Buffer.from('22222222333344445555666666666666', 'hex'),
+      'videorc-mcp.exe': Buffer.from('33333333444455556666777777777777', 'hex')
+    }
+    for (const [name, guid] of Object.entries(guids)) {
+      writeFileSync(join(stagedDir, name), makeSyntheticPeWithRsds(guid, 1))
+    }
+    const signedRecord = {
+      schemaVersion: 1,
+      kind: 'videorc.gpui-windows-signed-installer',
+      version: '0.39.12',
+      sourceCommit: COMMIT,
+      workflowRunId: '1',
+      installer: 'Videorc-0.39.12-win-x64.exe',
+      installerSha256: sha256(installerPe),
+      installerSize: installerPe.byteLength,
+      authenticode: 'Valid',
+      signerSubject: 'CN=Uros Miric, O=Uros Miric',
+      productVersion: '0.39.12.0',
+      updaterCheck: 'pass'
+    }
+    writeFileSync(join(dir, 'gpui-signed-installer.json'), JSON.stringify(signedRecord, null, 2))
+    writeFileSync(
+      join(dir, 'gpui-unsigned-staging.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: 'videorc.gpui-windows-unsigned-staging',
+        version: '0.39.12',
+        sourceCommit: COMMIT,
+        workflowRunId: '1',
+        files: []
+      })
+    )
+    const { manifest } = await writeGpuiWindowsCandidate({
+      dir,
+      releaseId: '0.39.12-beta.1',
+      sourceCommit: COMMIT,
+      publisherName: 'Uros Miric',
+      releasedAt: '2026-12-22T01:00:00.000Z',
+      stagedDir
+    })
+    assert.ok(manifest.binaryIds)
+    assert.equal(Object.keys(manifest.binaryIds).length, 3)
+
+    const uploadScript = join(repoRoot, 'scripts/upload-gpui-macos-release.mjs')
+    const runUpload = (...args) =>
+      spawnSync(process.execPath, [uploadScript, '--platform', 'windows', '--dir', dir, ...args], {
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH }
+      })
+
+    // Dry run reports symbols requirement cleanly.
+    const dry = runUpload()
+    assert.equal(dry.status, 0, dry.stderr + dry.stdout)
+    assert.match(dry.stdout, /symbols: required for 0\.39\.12/)
+
+    // --fake-target refuses before writing when symbols are missing.
+    const refused = runUpload('--fake-target', targetDir)
+    assert.equal(refused.status, 1)
+    assert.match(refused.stderr, /stored symbols manifest missing/)
+    assert.equal(existsSync(join(targetDir, 'updates')), false)
+
+    // Archive matching Windows symbols into the same fake origin, then --fake-target passes.
+    const symArchivePath = join(dir, 'Videorc-0.39.12-win-x64-symbols.zip')
+    const symArchiveBytes = Buffer.from('fake win pdb zip')
+    writeFileSync(symArchivePath, symArchiveBytes)
+    const symManifest = buildSymbolsManifest({
+      platform: 'windows',
+      version: '0.39.12',
+      sourceCommit: COMMIT,
+      archive: 'Videorc-0.39.12-win-x64-symbols.zip',
+      archiveSha256: sha256(symArchiveBytes),
+      archiveSizeBytes: symArchiveBytes.length,
+      entries: [
+        {
+          binary: 'Videorc.exe',
+          symbolFile: 'Videorc.pdb',
+          idKind: 'pe-codeview-rsds',
+          id: manifest.binaryIds['Videorc.exe'],
+          sizeBytes: 100,
+          sha256: sha256(Buffer.from('p1'))
+        },
+        {
+          binary: 'videorc-backend.exe',
+          symbolFile: 'videorc_backend.pdb',
+          idKind: 'pe-codeview-rsds',
+          id: manifest.binaryIds['videorc-backend.exe'],
+          sizeBytes: 100,
+          sha256: sha256(Buffer.from('p2'))
+        },
+        {
+          binary: 'videorc-mcp.exe',
+          symbolFile: 'videorc_mcp.pdb',
+          idKind: 'pe-codeview-rsds',
+          id: manifest.binaryIds['videorc-mcp.exe'],
+          sizeBytes: 100,
+          sha256: sha256(Buffer.from('p3'))
+        }
+      ]
+    })
+    writeFileSync(join(dir, SYMBOLS_MANIFEST_FILENAME), `${JSON.stringify(symManifest, null, 2)}\n`)
+    const fake = createFakeS3Target(targetDir)
+    const symPlan = await planPrivateSymbolsUpload({
+      platform: 'windows',
+      filePath: symArchivePath,
+      releaseId: '0.39.12-beta.1',
+      sourceCommit: COMMIT
+    })
+    await publishPrivateSymbols({
+      plan: symPlan,
+      targets: [{ name: 'fake:origin', config: fake.config }],
+      transportFor: () => fake.transport
+    })
+
+    const passed = runUpload('--fake-target', targetDir)
+    assert.equal(passed.status, 0, passed.stderr + passed.stdout)
+    assert.match(passed.stdout, /verified stored private symbols.*3 binaries match/)
+    assert.match(passed.stdout, /FAKE TARGET: published/)
+
+    // Manual release:symbols:verify works with --release-manifest without unpacking the NSIS .exe.
+    const verifyScript = join(repoRoot, 'scripts/verify-gpui-symbols.mjs')
+    const verified = spawnSync(
+      process.execPath,
+      [
+        verifyScript,
+        '--platform',
+        'windows',
+        '--release-manifest',
+        join(dir, 'release.json'),
+        '--release-id',
+        '0.39.12-beta.1',
+        '--source-commit',
+        COMMIT,
+        '--fake-target',
+        targetDir
+      ],
+      { encoding: 'utf8', env: { PATH: process.env.PATH } }
+    )
+    assert.equal(verified.status, 0, verified.stderr + verified.stdout)
+    assert.match(verified.stdout, /PASS/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
     rmSync(targetDir, { recursive: true, force: true })

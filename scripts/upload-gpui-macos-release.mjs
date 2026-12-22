@@ -37,7 +37,9 @@ import { createFakeS3Target } from './lib/fake-s3-target.mjs'
 import { GPUI_RECORD_FILE } from './lib/gpui-release-record.mjs'
 import {
   assertStoredSymbolsForPublish,
-  releaseRequiresStoredSymbols
+  inspectStoredSymbolsForDryRun,
+  releaseRequiresStoredSymbols,
+  storedSymbolsPrefix
 } from './lib/gpui-release-symbols.mjs'
 import {
   describeGpuiUploadOrigins,
@@ -181,7 +183,9 @@ async function main() {
       const manifest = JSON.parse(readFileSync(path.join(dir, 'release.json'), 'utf8'))
       return {
         releaseId: options['release-id'] ?? manifest.releaseId,
-        sourceCommit: manifest.sourceCommit
+        releaseIdDefaulted: false,
+        sourceCommit: manifest.sourceCommit,
+        binaryIds: manifest.binaryIds ?? null
       }
     }
     const recordPath = path.join(dir, GPUI_RECORD_FILE)
@@ -193,19 +197,23 @@ async function main() {
     const record = JSON.parse(readFileSync(recordPath, 'utf8'))
     return {
       releaseId: options['release-id'] ?? `${plan.version}-beta.1`,
-      sourceCommit: record?.gpui?.sourceCommit ?? null
+      releaseIdDefaulted: !options['release-id'],
+      sourceCommit: record?.gpui?.sourceCommit ?? null,
+      binaryIds: null
     }
   }
 
   const enforceStoredSymbols = async (targets) => {
     if (!releaseRequiresStoredSymbols(plan.version)) return
-    const { releaseId, sourceCommit } = resolveSymbolCoords()
+    const { releaseId, releaseIdDefaulted, sourceCommit, binaryIds } = resolveSymbolCoords()
     const check = await assertStoredSymbolsForPublish({
       platform,
       version: plan.version,
       releaseId,
+      releaseIdDefaulted,
       sourceCommit,
-      artifactPath: plan.artifacts[0].path,
+      artifactPath: platform === 'macos' ? plan.artifacts[0].path : null,
+      binaryIds,
       targets,
       transportFor
     })
@@ -215,6 +223,7 @@ async function main() {
   }
 
   if (fake) {
+    await enforceStoredSymbols(fakeTargets)
     await publishGpuiMacUpload({
       plan,
       targets: fakeTargets,
@@ -229,6 +238,36 @@ async function main() {
   }
 
   if (!options.upload) {
+    if (releaseRequiresStoredSymbols(plan.version)) {
+      try {
+        const { releaseId, releaseIdDefaulted, sourceCommit, binaryIds } = resolveSymbolCoords()
+        if ((originsInfo.origins ?? []).length > 0) {
+          const originPlan = await planReleaseUploadOrigins({ allowMirrorOnly: true })
+          const symDryRun = await inspectStoredSymbolsForDryRun({
+            platform,
+            version: plan.version,
+            releaseId,
+            releaseIdDefaulted,
+            sourceCommit,
+            artifactPath: platform === 'macos' ? plan.artifacts[0].path : null,
+            binaryIds,
+            targets: originPlan.reachable,
+            transportFor
+          })
+          log(symDryRun.summary)
+        } else {
+          const prefix =
+            releaseId && sourceCommit
+              ? storedSymbolsPrefix({ platform, releaseId, sourceCommit })
+              : '(missing releaseId/sourceCommit)'
+          log(
+            `symbols: required for ${plan.version} (unchecked: no origins configured; expected ${prefix})`
+          )
+        }
+      } catch (error) {
+        log(`symbols: NOT READY (${error instanceof Error ? error.message : error})`)
+      }
+    }
     log(
       `DRY RUN: nothing was uploaded. The owner publishes with --upload --confirm-version ${plan.version}`
     )

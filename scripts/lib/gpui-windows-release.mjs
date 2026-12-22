@@ -25,6 +25,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 
+import { EXPECTED_SYMBOL_BINARIES, readPackagedBinaryIds } from './gpui-release-symbols.mjs'
 import {
   WINDOWS_FEED_FILE,
   buildWindowsUpdate,
@@ -68,6 +69,29 @@ export function sha256FileText({ sha256, filename }) {
   return `${sha256}  ${filename}\n`
 }
 
+const PE_CODEVIEW_ID = /^[A-F0-9]{33,}$/
+
+function normalizeWindowsBinaryIds(binaryIds) {
+  if (binaryIds === undefined) return undefined
+  if (!binaryIds || typeof binaryIds !== 'object' || Array.isArray(binaryIds)) {
+    throw new Error('binaryIds must be an object mapping each Windows binary to its CodeView ID')
+  }
+  const expected = EXPECTED_SYMBOL_BINARIES.windows
+  const keys = Object.keys(binaryIds)
+  if (keys.length !== expected.length || expected.some((name) => !Object.hasOwn(binaryIds, name))) {
+    throw new Error(`binaryIds must contain exact keys: ${expected.join(', ')}`)
+  }
+  const normalized = {}
+  for (const name of expected) {
+    const id = String(binaryIds[name] ?? '').trim()
+    if (!PE_CODEVIEW_ID.test(id)) {
+      throw new Error(`binaryIds[${JSON.stringify(name)}] is not an uppercase PE CodeView RSDS ID`)
+    }
+    normalized[name] = id
+  }
+  return normalized
+}
+
 /**
  * The download manifest: Electron's Windows `release.json` shape (what
  * videorc-web's download route reads) with `app: "gpui"`, the Beta channel and
@@ -80,7 +104,8 @@ export function buildGpuiWindowsReleaseManifest({
   sizeBytes,
   sourceCommit,
   publisherName,
-  releasedAt
+  releasedAt,
+  binaryIds = undefined
 }) {
   const { version, number } = parseGpuiWindowsReleaseId(releaseId)
   const filename = windowsUpdateFileName(version)
@@ -101,6 +126,7 @@ export function buildGpuiWindowsReleaseManifest({
   ) {
     throw new Error(`releasedAt ${JSON.stringify(releasedAt)} is not a canonical UTC ISO time`)
   }
+  const normalizedBinaryIds = normalizeWindowsBinaryIds(binaryIds)
   return {
     product: 'Videorc',
     app: 'gpui',
@@ -121,13 +147,18 @@ export function buildGpuiWindowsReleaseManifest({
     knownIssuesUrl: GPUI_WINDOWS_KNOWN_ISSUES_URL,
     signingStatus: 'signed',
     publisherName: publisherName.trim(),
-    sourceCommit
+    sourceCommit,
+    ...(normalizedBinaryIds ? { binaryIds: normalizedBinaryIds } : {})
   }
 }
 
 /**
  * The signing job's last write: `latest.yml`, `release.json` and the `.sha256`
- * beside the signed installer in `dir`. Never overwrites one of them.
+ * beside the signed installer in `dir`. Never overwrites one of them. When
+ * `stagedDir` (`win-unpacked`) is passed, reads the signed PE CodeView RSDS
+ * symbol IDs from `Videorc.exe`, `videorc-backend.exe` and `videorc-mcp.exe`
+ * and records them in `release.json` so the release Mac publisher can match
+ * stored symbols without unpacking the NSIS installer.
  */
 export async function writeGpuiWindowsCandidate({
   dir,
@@ -135,6 +166,7 @@ export async function writeGpuiWindowsCandidate({
   sourceCommit,
   publisherName,
   releasedAt = new Date().toISOString(),
+  stagedDir = null,
   log = () => {}
 }) {
   const { version } = parseGpuiWindowsReleaseId(releaseId)
@@ -155,13 +187,15 @@ export async function writeGpuiWindowsCandidate({
   })
   const bytes = readFileSync(installer)
   const sha256 = sha256Hex(bytes)
+  const binaryIds = stagedDir ? readPackagedBinaryIds('windows', stagedDir) : undefined
   const manifest = buildGpuiWindowsReleaseManifest({
     publisherName,
     releaseId,
     releasedAt,
     sha256,
     sizeBytes: bytes.byteLength,
-    sourceCommit
+    sourceCommit,
+    ...(binaryIds !== undefined ? { binaryIds } : {})
   })
   writeFileSync(join(dir, `${filename}.sha256`), sha256FileText({ sha256, filename }))
   writeFileSync(join(dir, GPUI_WINDOWS_MANIFEST_FILE), jsonText(manifest))

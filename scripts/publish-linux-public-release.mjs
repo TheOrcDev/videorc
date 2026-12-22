@@ -41,6 +41,7 @@ import { fileURLToPath } from 'node:url'
 import { createFakeS3Target } from './lib/fake-s3-target.mjs'
 import {
   assertStoredSymbolsForPublish,
+  inspectStoredSymbolsForDryRun,
   releaseRequiresStoredSymbols
 } from './lib/gpui-release-symbols.mjs'
 import {
@@ -236,6 +237,16 @@ async function main() {
       // 5. Every public key on every reachable origin; nothing is written.
       const states = await preflightLinuxPublicRelease({ plan, targets, transportFor })
       for (const state of states) log(`now [${state.target}] ${state.objectKey}: ${state.state}`)
+      const symDryRun = await inspectStoredSymbolsForDryRun({
+        platform: 'linux',
+        version: manifest.bundleVersion,
+        releaseId,
+        sourceCommit: record.sourceCommit,
+        artifactSha256: manifest.sha256,
+        targets: [source],
+        transportFor
+      })
+      log(symDryRun.summary)
       log(
         `DRY RUN: nothing was written${skipped.length ? `; NOT checked on ${skipped.join(', ')} (unreachable)` : ''}. The owner publishes with --upload --confirm-release-id ${releaseId}`
       )
@@ -243,21 +254,22 @@ async function main() {
       return
     }
 
-    // A fake target, or OWNER ONLY from here (--upload). On real uploads for
-    // 0.39.12+ builds, verify stored private symbols match the AppImage before
-    // the first public write (never skippable).
-    if (options.upload && releaseRequiresStoredSymbols(manifest.bundleVersion)) {
+    // A fake target, or OWNER ONLY from here (--upload). For 0.39.12+ builds,
+    // verify stored private symbols match the candidate AppImage's SHA-256
+    // before the first write (runs on both --fake-target and --upload; never
+    // skippable, and runs natively on the release Mac without unpacking).
+    if (releaseRequiresStoredSymbols(manifest.bundleVersion)) {
       const symCheck = await assertStoredSymbolsForPublish({
         platform: 'linux',
         version: manifest.bundleVersion,
         releaseId,
         sourceCommit: record.sourceCommit,
-        artifactPath: appImage.path,
+        artifactSha256: manifest.sha256,
         targets: [source],
         transportFor
       })
       log(
-        `verified stored private symbols on ${source.name} (${symCheck.prefix}, ${Object.keys(symCheck.binaryIds).length} binaries match)`
+        `verified stored private symbols on ${source.name} (${symCheck.prefix}, AppImage sha256 matches)`
       )
     }
     await publishLinuxPublicRelease({

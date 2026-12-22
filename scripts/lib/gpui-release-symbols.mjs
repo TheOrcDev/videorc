@@ -31,11 +31,34 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 
-import { parseGpuiReleaseId } from './gpui-download-publish.mjs'
 import { linuxCandidatePrefix } from './linux-release-candidate.mjs'
 import { RELEASE_BUNDLED_OAUTH_ENV } from './release-bundled-oauth.mjs'
 import { inspectReleaseUploadArtifact, publishReleaseUploadPhases } from './release-upload-s3.mjs'
 import { readRemoteTextObject } from './windows-release-publication.mjs'
+
+const RELEASE_ID_PATTERN = Object.freeze({
+  macos: /^(\d+\.\d+\.\d+)-beta\.([1-9]\d*)$/,
+  windows: /^(\d+\.\d+\.\d+)-beta\.([1-9]\d*)$/,
+  linux: /^(\d+\.\d+\.\d+)-(?:alpha|beta)\.([1-9]\d*)$/
+})
+const RELEASE_ID_HINT = Object.freeze({
+  macos: 'X.Y.Z-beta.N',
+  windows: 'X.Y.Z-beta.N',
+  linux: 'X.Y.Z-alpha.N or X.Y.Z-beta.N'
+})
+
+function parseSymbolReleaseId(platform, releaseId) {
+  if (!SYMBOLS_PLATFORMS.includes(platform)) {
+    throw new Error(`unsupported platform ${String(platform)}`)
+  }
+  const match = RELEASE_ID_PATTERN[platform].exec(String(releaseId ?? ''))
+  if (!match) {
+    throw new Error(
+      `${releaseId} is not a GPUI ${platform} release id (${RELEASE_ID_HINT[platform]})`
+    )
+  }
+  return { version: match[1], number: Number(match[2]) }
+}
 
 export const SYMBOLS_STORAGE_ROOT = 'symbols'
 export const SYMBOLS_MANIFEST_FILENAME = 'symbols-manifest.json'
@@ -326,7 +349,7 @@ export function privateSymbolsPrefix({ platform, releaseId, sourceCommit }) {
       `--platform must be one of ${SYMBOLS_PLATFORMS.join(', ')}, got ${String(platform)}`
     )
   }
-  parseGpuiReleaseId(platform, releaseId)
+  parseSymbolReleaseId(platform, releaseId)
   if (!SOURCE_COMMIT.test(sourceCommit ?? '')) {
     throw new Error(`sourceCommit must be a 40-char lowercase SHA, got ${String(sourceCommit)}`)
   }
@@ -366,7 +389,8 @@ export function buildSymbolsManifest({
   archiveSizeBytes,
   entries,
   releaseId = null,
-  sourceCommit = null
+  sourceCommit = null,
+  artifactSha256 = null
 }) {
   if (!SYMBOLS_PLATFORMS.includes(platform)) {
     throw new Error(`unsupported platform ${String(platform)}`)
@@ -380,6 +404,9 @@ export function buildSymbolsManifest({
   }
   if (sourceCommit !== null && !SOURCE_COMMIT.test(sourceCommit)) {
     throw new Error(`invalid sourceCommit: ${String(sourceCommit)}`)
+  }
+  if (artifactSha256 !== null && !/^[a-f0-9]{64}$/.test(artifactSha256)) {
+    throw new Error(`invalid artifactSha256: ${String(artifactSha256)}`)
   }
   if (!Array.isArray(entries) || entries.length === 0) {
     throw new Error('symbols manifest requires at least one binary entry')
@@ -409,6 +436,7 @@ export function buildSymbolsManifest({
     version,
     ...(releaseId ? { releaseId } : {}),
     ...(sourceCommit ? { sourceCommit } : {}),
+    ...(artifactSha256 ? { artifactSha256 } : {}),
     archive,
     archiveSha256,
     archiveSizeBytes,
@@ -417,16 +445,19 @@ export function buildSymbolsManifest({
 }
 
 /**
- * Pure pre-publish verification: compares IDs read from the final packaged or
- * signed binaries against the stored `symbols-manifest.json`.
+ * Pure pre-publish verification: compares either IDs read from the final
+ * packaged/signed binaries (`binaryIds`), or a build-time verified packaged
+ * artifact digest (`expectedArtifactSha256`, used for Linux AppImages when
+ * publishing from the release Mac), against the stored `symbols-manifest.json`.
  */
 export function verifyBinariesMatchSymbolsManifest({
   manifest,
-  binaryIds,
+  binaryIds = null,
   expectedPlatform,
   expectedVersion = null,
   expectedReleaseId = null,
   expectedSourceCommit = null,
+  expectedArtifactSha256 = null,
   requiredBinaries = null
 }) {
   const problems = []
@@ -456,24 +487,40 @@ export function verifyBinariesMatchSymbolsManifest({
       `symbols manifest sourceCommit is ${JSON.stringify(manifest.sourceCommit)}, expected ${JSON.stringify(expectedSourceCommit)}`
     )
   }
+  if (expectedArtifactSha256) {
+    if (!manifest.artifactSha256) {
+      problems.push(
+        'symbols manifest is missing artifactSha256 (must be bound to the finished AppImage at pack time)'
+      )
+    } else if (manifest.artifactSha256.toLowerCase() !== expectedArtifactSha256.toLowerCase()) {
+      problems.push(
+        `artifact SHA-256 mismatch: candidate has ${expectedArtifactSha256}, symbols manifest has ${manifest.artifactSha256}`
+      )
+    }
+  }
   const byBinary = new Map((manifest.entries ?? []).map((entry) => [entry.binary, entry]))
   const required = requiredBinaries ?? EXPECTED_SYMBOL_BINARIES[expectedPlatform] ?? []
   for (const name of required) {
     const manifestEntry = byBinary.get(name)
-    const actualId = binaryIds?.[name] ?? null
-    if (!manifestEntry) {
+    if (!manifestEntry || !manifestEntry.id) {
       problems.push(`symbols manifest is missing ${name}`)
       continue
     }
-    if (!actualId) {
-      problems.push(`packaged binary ${name} has no readable build/symbol ID`)
-      continue
+    if (binaryIds !== null) {
+      const actualId = binaryIds?.[name] ?? null
+      if (!actualId) {
+        problems.push(`packaged binary ${name} has no readable build/symbol ID`)
+        continue
+      }
+      if (manifestEntry.id.toLowerCase() !== actualId.toLowerCase()) {
+        problems.push(
+          `${name} ID mismatch: packaged binary has ${actualId}, symbols manifest has ${manifestEntry.id}`
+        )
+      }
     }
-    if (manifestEntry.id.toLowerCase() !== actualId.toLowerCase()) {
-      problems.push(
-        `${name} ID mismatch: packaged binary has ${actualId}, symbols manifest has ${manifestEntry.id}`
-      )
-    }
+  }
+  if (binaryIds === null && !expectedArtifactSha256) {
+    problems.push('neither binaryIds nor expectedArtifactSha256 was provided for verification')
   }
   return { ok: problems.length === 0, problems }
 }
@@ -511,23 +558,11 @@ function readBinaryIdsFromDir(platform, dir) {
   return ids
 }
 
-function find7zCommand() {
-  for (const candidate of ['7za', '7z']) {
-    try {
-      execFileSync(candidate, ['--help'], { stdio: 'ignore' })
-      return candidate
-    } catch {
-      // try next
-    }
-  }
-  return null
-}
-
 /**
- * Reads the build/symbol IDs out of a final packaged artifact:
+ * Reads the build/symbol IDs out of a local packaged artifact:
  * - macOS: `.app` bundle or update `.zip` (extracted with `/usr/bin/ditto -x -k`)
- * - Linux: AppDir folder or `.AppImage` (extracted with `--appimage-extract`)
- * - Windows: unpacked folder (`win-unpacked`) or NSIS `.exe` (extracted with `7za`/`7z`)
+ * - Linux: AppDir folder or `.AppImage` (extracted on Linux with `--appimage-extract` + `readelf`)
+ * - Windows: unpacked folder (`win-unpacked`, parsed directly with pure-JS PE CodeView reader)
  */
 export function readPackagedBinaryIds(platform, artifactPath) {
   if (!existsSync(artifactPath)) {
@@ -552,18 +587,9 @@ export function readPackagedBinaryIds(platform, artifactPath) {
       return readBinaryIdsFromDir('linux', join(scratch, 'squashfs-root'))
     }
     if (platform === 'windows' && artifactPath.endsWith('.exe')) {
-      const sevenZip = find7zCommand()
-      if (!sevenZip) {
-        throw new Error(
-          `cannot unpack ${basename(artifactPath)} to verify PE symbol IDs: install 7z/7za or pass an unpacked folder`
-        )
-      }
-      execFileSync(
-        sevenZip,
-        ['x', '-y', `-o${scratch}`, artifactPath, ...EXPECTED_SYMBOL_BINARIES.windows],
-        { stdio: 'pipe' }
+      throw new Error(
+        `cannot unpack Windows NSIS installer ${basename(artifactPath)} directly; pass win-unpacked (--app) or the signed candidate's release.json (--release-manifest)`
       )
-      return readBinaryIdsFromDir('windows', scratch)
     }
     throw new Error(`unsupported ${platform} artifact for symbol verification: ${artifactPath}`)
   } finally {
@@ -583,7 +609,7 @@ export async function planPrivateSymbolsUpload({
   sourceCommit
 }) {
   const prefix = privateSymbolsPrefix({ platform, releaseId, sourceCommit })
-  const { version: releaseVersion } = parseGpuiReleaseId(platform, releaseId)
+  const { version: releaseVersion } = parseSymbolReleaseId(platform, releaseId)
   if (!filePath || !existsSync(filePath)) {
     throw new Error(`symbols archive not found: ${filePath}`)
   }
@@ -771,15 +797,26 @@ export async function verifyPrivateSymbols({
 
 /**
  * Enforced pre-publish symbol gate called directly by the macOS, Windows, and
- * Linux GPUI publishers before their first write. Exempts `0.39.11` and older
- * by version (`SYMBOLS_REQUIRED_FROM_VERSION`), never by a skip flag.
+ * Linux GPUI publishers before their first write (on both `--upload` and
+ * `--fake-target`). Exempts `0.39.11` and older by version
+ * (`SYMBOLS_REQUIRED_FROM_VERSION`), never by a skip flag.
+ *
+ * Host compatibility when publishing all three platforms from the release Mac:
+ * - macOS: reads Mach-O `LC_UUID` out of the signed update `.zip` via `ditto` + `dwarfdump`.
+ * - Windows: compares signed PE CodeView IDs recorded in `release.json` (`binaryIds`)
+ *   by `gpui-sign` against the stored `symbols-manifest.json` (no NSIS unpacking).
+ * - Linux: compares the candidate AppImage's SHA-256 (`artifactSha256`) against
+ *   the build-time verified `symbols-manifest.json` stored beside the candidate
+ *   (no AppImage execution or `readelf` on macOS).
  */
 export async function assertStoredSymbolsForPublish({
   platform,
   version,
   releaseId,
+  releaseIdDefaulted = false,
   sourceCommit,
   artifactPath = null,
+  artifactSha256 = null,
   binaryIds = null,
   targets,
   transportFor = () => null,
@@ -802,7 +839,36 @@ export async function assertStoredSymbolsForPublish({
   }
   const prefix = storedSymbolsPrefix({ platform, releaseId, sourceCommit })
   const manifestKey = `${prefix}/${SYMBOLS_MANIFEST_FILENAME}`
-  const resolvedIds = binaryIds ?? readIds(platform, artifactPath)
+
+  let resolvedIds = binaryIds
+  let expectedArtifactSha256 = artifactSha256
+  if (platform === 'linux') {
+    if (!expectedArtifactSha256 && artifactPath) {
+      expectedArtifactSha256 = await sha256FileStream(artifactPath)
+    }
+    if (!expectedArtifactSha256 && !resolvedIds) {
+      throw new Error(
+        `refusing to publish linux ${releaseId}: missing candidate AppImage SHA-256 to verify stored symbols`
+      )
+    }
+  } else if (platform === 'windows') {
+    if (!resolvedIds) {
+      if (artifactPath && existsSync(artifactPath) && statSync(artifactPath).isDirectory()) {
+        resolvedIds = readIds('windows', artifactPath)
+      } else {
+        throw new Error(
+          `refusing to publish windows ${releaseId}: release.json is missing signed binaryIds (rebuild with gpui-sign --staged win-unpacked)`
+        )
+      }
+    }
+  } else if (!resolvedIds) {
+    resolvedIds = readIds(platform, artifactPath)
+  }
+
+  const macBetaHint =
+    platform === 'macos' && releaseIdDefaulted
+      ? ` (defaulted to ${releaseId}; pass --release-id ${version}-beta.N for a later beta)`
+      : ''
 
   let verifiedManifest = null
   for (const target of targets) {
@@ -813,8 +879,12 @@ export async function assertStoredSymbolsForPublish({
       transport
     })
     if (text === null) {
+      const remedy =
+        platform === 'linux'
+          ? 'Rebuild the Linux GPUI candidate with release-linux-alpha.yml.'
+          : 'Archive symbols first with pnpm release:symbols:upload.'
       throw new Error(
-        `refusing to publish ${platform} ${releaseId}: stored symbols manifest missing on ${target.name} (${manifestKey}). Archive symbols first with pnpm release:symbols:upload.`
+        `refusing to publish ${platform} ${releaseId}: stored symbols manifest missing on ${target.name} (${manifestKey})${macBetaHint}. ${remedy}`
       )
     }
     const manifest = JSON.parse(text)
@@ -824,11 +894,12 @@ export async function assertStoredSymbolsForPublish({
       expectedPlatform: platform,
       expectedVersion: version,
       expectedReleaseId: platform === 'linux' ? null : releaseId,
-      expectedSourceCommit: sourceCommit
+      expectedSourceCommit: sourceCommit,
+      expectedArtifactSha256
     })
     if (!verdict.ok) {
       throw new Error(
-        `refusing to publish ${platform} ${releaseId}: stored symbols on ${target.name} do not match final binaries:\n- ${verdict.problems.join('\n- ')}`
+        `refusing to publish ${platform} ${releaseId}: stored symbols on ${target.name} do not match final binaries${macBetaHint}:\n- ${verdict.problems.join('\n- ')}`
       )
     }
     const archiveKey = `${prefix}/${manifest.archive}`
@@ -851,5 +922,43 @@ export async function assertStoredSymbolsForPublish({
     }
     verifiedManifest = manifest
   }
-  return { required: true, manifest: verifiedManifest, binaryIds: resolvedIds, prefix }
+  return {
+    required: true,
+    manifest: verifiedManifest,
+    binaryIds: resolvedIds,
+    artifactSha256: expectedArtifactSha256,
+    prefix
+  }
+}
+
+/**
+ * Non-throwing status check for publisher dry runs so a dry run always reports
+ * whether stored private symbols are ready or whether `--upload` would refuse.
+ */
+export async function inspectStoredSymbolsForDryRun(options) {
+  if (!releaseRequiresStoredSymbols(options.version)) {
+    return {
+      required: false,
+      ok: true,
+      summary: `symbols: not required for ${options.version} (< ${SYMBOLS_REQUIRED_FROM_VERSION})`
+    }
+  }
+  try {
+    const result = await assertStoredSymbolsForPublish(options)
+    const detail = result.binaryIds
+      ? `${Object.keys(result.binaryIds).length} binaries match`
+      : `AppImage sha256 matches`
+    return {
+      required: true,
+      ok: true,
+      prefix: result.prefix,
+      summary: `symbols: OK (${result.prefix}, ${detail})`
+    }
+  } catch (error) {
+    return {
+      required: true,
+      ok: false,
+      summary: `symbols: NOT READY (${error instanceof Error ? error.message : error})`
+    }
+  }
 }

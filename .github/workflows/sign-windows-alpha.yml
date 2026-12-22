@@ -1258,7 +1258,8 @@ jobs:
           VIDEORC_WINDOWS_PUBLISHER_NAME: ${{ vars.VIDEORC_WINDOWS_PUBLISHER_NAME }}
         run: |
           $ErrorActionPreference = 'Stop'
-          node scripts/write-gpui-windows-candidate.mjs --dir $env:GPUI_PACKAGE_ROOT --release-id $env:RELEASE_ID --source-commit $env:SOURCE_SHA --publisher $env:VIDEORC_WINDOWS_PUBLISHER_NAME
+          $stageRoot = Join-Path $env:GPUI_PACKAGE_ROOT 'win-unpacked'
+          node scripts/write-gpui-windows-candidate.mjs --dir $env:GPUI_PACKAGE_ROOT --release-id $env:RELEASE_ID --source-commit $env:SOURCE_SHA --publisher $env:VIDEORC_WINDOWS_PUBLISHER_NAME --staged $stageRoot
           if ($LASTEXITCODE -ne 0) { throw 'Writing the GPUI candidate files failed.' }
           node scripts/validate-gpui-windows-release.mjs --dir $env:GPUI_PACKAGE_ROOT --release-id $env:RELEASE_ID --source-commit $env:SOURCE_SHA --publisher $env:VIDEORC_WINDOWS_PUBLISHER_NAME
           if ($LASTEXITCODE -ne 0) { throw 'The GPUI candidate failed release:validate:gpui:windows.' }

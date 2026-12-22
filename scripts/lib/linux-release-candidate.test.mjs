@@ -112,11 +112,19 @@ describe('Linux Alpha candidate storage', () => {
     await assert.rejects(
       () => buildLinuxCandidateStoragePlan({ ...seeded, manifest: gpuiManifest }),
       (error) =>
-        error instanceof LinuxReleaseCandidateError && error.code === 'missing-candidate-symbols'
+        error instanceof LinuxReleaseCandidateError &&
+        (error.code === 'missing-candidate-symbols' ||
+          error.code === 'missing-candidate-symbols-manifest')
     )
     await writeFile(
       join(seeded.releaseDir, 'Videorc-0.10.0-linux-x64-symbols.tar.gz'),
       'debug-tarball'
+    )
+    await assert.rejects(
+      () => buildLinuxCandidateStoragePlan({ ...seeded, manifest: gpuiManifest }),
+      (error) =>
+        error instanceof LinuxReleaseCandidateError &&
+        error.code === 'missing-candidate-symbols-manifest'
     )
     await writeFile(join(seeded.releaseDir, 'symbols-manifest.json'), '{"schemaVersion":1}\n')
     const gpuiPlan = await buildLinuxCandidateStoragePlan({ ...seeded, manifest: gpuiManifest })

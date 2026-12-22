@@ -7,16 +7,17 @@
 // or mismatched ID.
 //
 //   pnpm release:symbols:verify -- --platform macos|linux|windows \
-//     --app <Videorc.app|.zip|AppDir|.AppImage|win-unpacked|installer.exe> \
+//     [--app <Videorc.app|.zip|AppDir|.AppImage|win-unpacked> | --release-manifest <candidate/release.json>] \
 //     [--manifest <local symbols-manifest.json> | --release-id <id> --source-commit <sha> [--fake-target DIR]]
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 import { createFakeS3Target } from './lib/fake-s3-target.mjs'
 import {
   SYMBOLS_MANIFEST_FILENAME,
   readPackagedBinaryIds,
+  sha256FileStream,
   storedSymbolsPrefix,
   verifyBinariesMatchSymbolsManifest
 } from './lib/gpui-release-symbols.mjs'
@@ -25,7 +26,7 @@ import { inspectReleaseUploadArtifact } from './lib/release-upload-s3.mjs'
 import { readRemoteTextObject } from './lib/windows-release-publication.mjs'
 
 const USAGE = [
-  'pnpm release:symbols:verify -- --platform macos|linux|windows --app <Videorc.app|.zip|AppDir|.AppImage|win-unpacked|installer.exe>',
+  'pnpm release:symbols:verify -- --platform macos|linux|windows [--app <Videorc.app|.zip|AppDir|.AppImage|win-unpacked> | --release-manifest <release.json>]',
   '  --manifest <symbols-manifest.json> | --release-id <id> --source-commit <sha> [--fake-target DIR]'
 ].join('\n')
 
@@ -38,6 +39,7 @@ function parseArgs(argv) {
       [
         '--platform',
         '--app',
+        '--release-manifest',
         '--manifest',
         '--release-id',
         '--source-commit',
@@ -112,26 +114,74 @@ async function main() {
     console.log(USAGE)
     return
   }
-  if (!options.platform || !options.app) {
-    throw new Error(`--platform and --app are required\n${USAGE}`)
+  if (!options.platform || (!options.app && !options['release-manifest'])) {
+    throw new Error(`--platform and (--app or --release-manifest) are required\n${USAGE}`)
   }
-  const appPath = resolve(options.app)
-  if (!existsSync(appPath)) throw new Error(`packaged app not found: ${appPath}`)
+  if (options.app && options['release-manifest']) {
+    throw new Error(`pass either --app or --release-manifest, not both\n${USAGE}`)
+  }
 
   const manifest = await loadManifestAndVerifyRemote(options)
-  const binaryIds = readPackagedBinaryIds(options.platform, appPath)
+  let binaryIds = null
+  let expectedArtifactSha256 = null
+
+  if (options['release-manifest']) {
+    const releaseManifestPath = resolve(options['release-manifest'])
+    if (!existsSync(releaseManifestPath)) {
+      throw new Error(`release manifest not found: ${releaseManifestPath}`)
+    }
+    const releaseManifest = JSON.parse(readFileSync(releaseManifestPath, 'utf8'))
+    if (options.platform === 'windows') {
+      if (!releaseManifest.binaryIds) {
+        throw new Error(`${releaseManifestPath} has no binaryIds (rebuild with gpui-sign --staged)`)
+      }
+      binaryIds = releaseManifest.binaryIds
+    } else if (options.platform === 'linux') {
+      if (!releaseManifest.sha256) {
+        throw new Error(`${releaseManifestPath} has no AppImage sha256`)
+      }
+      expectedArtifactSha256 = releaseManifest.sha256
+    } else {
+      throw new Error('--release-manifest is supported for windows and linux; pass --app for macos')
+    }
+  } else {
+    const appPath = resolve(options.app)
+    if (!existsSync(appPath)) throw new Error(`packaged app not found: ${appPath}`)
+    const isLinuxAppImage =
+      options.platform === 'linux' &&
+      !statSync(appPath).isDirectory() &&
+      appPath.endsWith('.AppImage')
+    if (isLinuxAppImage) {
+      expectedArtifactSha256 = await sha256FileStream(appPath)
+      // On Linux extract and verify every ELF GNU Build ID too; on macOS/other
+      // hosts verify by build-time bound artifactSha256 without running AppImage.
+      if (process.platform === 'linux') {
+        binaryIds = readPackagedBinaryIds('linux', appPath)
+      }
+    } else {
+      binaryIds = readPackagedBinaryIds(options.platform, appPath)
+    }
+  }
+
   const verdict = verifyBinariesMatchSymbolsManifest({
     manifest,
     binaryIds,
     expectedPlatform: options.platform,
+    expectedVersion: manifest.version ?? null,
     expectedReleaseId: options.platform === 'linux' ? null : (options['release-id'] ?? null),
-    expectedSourceCommit: options['source-commit'] ?? null
+    expectedSourceCommit: options['source-commit'] ?? null,
+    expectedArtifactSha256
   })
   if (!verdict.ok) {
     throw new Error(`symbol verification failed:\n- ${verdict.problems.join('\n- ')}`)
   }
-  for (const [name, id] of Object.entries(binaryIds)) {
-    console.log(`[release:symbols:verify] OK ${name}: ${id}`)
+  if (binaryIds) {
+    for (const [name, id] of Object.entries(binaryIds)) {
+      console.log(`[release:symbols:verify] OK ${name}: ${id}`)
+    }
+  }
+  if (expectedArtifactSha256) {
+    console.log(`[release:symbols:verify] OK artifactSha256: ${expectedArtifactSha256}`)
   }
   console.log('[release:symbols:verify] PASS (final binaries match stored private symbols)')
 }

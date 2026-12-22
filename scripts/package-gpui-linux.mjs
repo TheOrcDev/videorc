@@ -71,8 +71,10 @@ import {
   SYMBOLS_MANIFEST_FILENAME,
   buildSymbolsManifest,
   parseElfGnuBuildIdFromReadelf,
+  readPackagedBinaryIds,
   resolveBuildSourceCommit,
-  scanFilesForBundledSecrets
+  scanFilesForBundledSecrets,
+  verifyBinariesMatchSymbolsManifest
 } from './lib/gpui-release-symbols.mjs'
 import { formatSha256File } from './lib/linux-alpha-release.mjs'
 
@@ -415,6 +417,34 @@ async function main() {
     version,
     toolsDir: options['appimage-tools'] ?? process.env.APPIMAGE_TOOLS_PATH?.trim() ?? null
   })
+  if (symbolsWritten && fs.existsSync(symbolsManifestPath)) {
+    // Plan 280: extract the packed AppImage right here on Linux, verify every
+    // binary's ELF GNU Build ID matches the symbols manifest, and bind the
+    // finished AppImage's SHA-256 into symbols-manifest.json so the release Mac
+    // publisher can verify symbols by hash without running the AppImage.
+    const packedIds = readPackagedBinaryIds('linux', appImage.output)
+    const rawManifest = JSON.parse(fs.readFileSync(symbolsManifestPath, 'utf8'))
+    const verdict = verifyBinariesMatchSymbolsManifest({
+      manifest: rawManifest,
+      binaryIds: packedIds,
+      expectedPlatform: 'linux',
+      expectedVersion: version,
+      expectedSourceCommit: rawManifest.sourceCommit ?? null
+    })
+    if (!verdict.ok) {
+      throw new Error(
+        `packed AppImage ELF build IDs do not match ${SYMBOLS_MANIFEST_FILENAME}:\n- ${verdict.problems.join('\n- ')}`
+      )
+    }
+    const boundManifest = buildSymbolsManifest({
+      ...rawManifest,
+      artifactSha256: appImage.sha256
+    })
+    fs.writeFileSync(symbolsManifestPath, `${JSON.stringify(boundManifest, null, 2)}\n`)
+    console.log(
+      `[package-gpui-linux] verified AppImage ELF build IDs and bound artifactSha256 into ${SYMBOLS_MANIFEST_FILENAME}`
+    )
+  }
   console.log(
     `[package-gpui-linux] ${appImage.output} (${appImage.size} bytes, sha256 ${appImage.sha256}, unsigned)`
   )

@@ -266,7 +266,10 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
   verify the final signed/stapled binaries match. From `0.39.12` onward,
   `release:upload:gpui:macos`, `release:upload:gpui:windows`, and
   `release:publish:gpui:linux-download` enforce this check before their first
-  write and refuse to publish if stored symbols are missing or IDs differ:
+  write on both `--fake-target` and `--upload` (dry runs report symbol readiness
+  without writing), and refuse to publish if stored symbols are missing or IDs
+  differ. For macOS betas after `-beta.1`, pass `--release-id <V'>-beta.<N>` to
+  `release:upload:gpui:macos`:
   ```sh
   pnpm release:symbols:upload -- --platform macos \
     --file <dir>/Videorc-<V'>-mac-arm64-symbols.tar.gz \
@@ -277,24 +280,29 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
     --app <dir>/Videorc.app \
     --release-id <V'>-beta.<N> --source-commit <sha>
   ```
-  - **Windows:** download both the signed installer artifact (`gpui-windows-signed-*`)
-    and the 1-day `gpui-windows-symbols-*` handoff artifact from
-    `sign-windows-alpha.yml` (`gpui-build`), archive the symbols privately with
+  - **Windows:** `gpui-sign` reads the signed PE CodeView `RSDS` IDs from
+    `win-unpacked` and records them in `release.json` (`binaryIds`), so the
+    release Mac never needs to unpack the NSIS installer. Download both the
+    signed candidate artifact (`gpui-windows-signed-*`) and the 1-day
+    `gpui-windows-symbols-*` handoff artifact from `sign-windows-alpha.yml`,
+    archive the symbols privately with
     `pnpm release:symbols:upload -- --platform windows --file <symbols-dir>/Videorc-<V>-win-x64-symbols.zip --manifest <symbols-dir>/symbols-manifest.json --release-id <V>-beta.<N> --source-commit <sha> --upload --confirm-release-id <V>-beta.<N>`,
-    and verify directly against the signed NSIS installer (or unpack its three
-    executables with `7za x <signed-dir>/Videorc-<V>-win-x64.exe -o<unpack-dir> Videorc.exe videorc-backend.exe videorc-mcp.exe` and pass `--app <unpack-dir>`):
+    and verify against `release.json` (also enforced automatically by
+    `release:upload:gpui:windows` for `0.39.12+`):
     ```sh
     pnpm release:symbols:verify -- --platform windows \
-      --app <signed-dir>/Videorc-<V>-win-x64.exe \
+      --release-manifest <signed-dir>/release.json \
       --release-id <V>-beta.<N> --source-commit <sha>
     ```
-  - **Linux:** `release-linux-alpha.yml` (`app=gpui`) automatically stores
-    `symbols/Videorc-<V>-linux-x64-symbols.tar.gz` and `symbols/symbols-manifest.json`
-    under the immutable private candidate prefix
-    `candidates/linux-alpha/<releaseId>/<sourceCommit>/gpui/symbols/`; they are
-    never copied to public `releases/linux-*` downloads. Verify against the
-    downloaded candidate AppImage before publishing (and enforced automatically
-    by `release:publish:gpui:linux-download` for `0.39.12+`):
+  - **Linux:** `package:gpui:linux --appimage` extracts the finished AppImage on
+    Ubuntu 24.04, verifies every binary's ELF GNU Build ID against the split
+    `.debug` files, and records the AppImage's `artifactSha256` in
+    `symbols-manifest.json`; `release-linux-alpha.yml` (`app=gpui`) stores both
+    under `candidates/linux-alpha/<releaseId>/<sourceCommit>/gpui/symbols/`
+    (never copied to public `releases/linux-*`). On the release Mac,
+    `release:publish:gpui:linux-download` (and `release:symbols:verify`) checks
+    stored symbols by AppImage SHA-256 without executing the AppImage or needing
+    `readelf`:
     ```sh
     pnpm release:symbols:verify -- --platform linux \
       --app <work-dir>/Videorc-<V>-linux-x64.AppImage \
