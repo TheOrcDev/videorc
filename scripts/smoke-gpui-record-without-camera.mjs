@@ -19,6 +19,9 @@
 // (d) A voice take the dev fixture camera joins while it records: the Library
 //     names the camera, not "Voice only", and the quality check finds no
 //     fault in the still opening.
+// (e) (b) on a computer with no camera: Screen None and no camera in use, with
+//     nobody having picked Off for one (blocked in 0.39.11). Record is enabled
+//     and the take is a voice take.
 //
 // `VIDEORC_W50_REPORT_ONLY=1` prints what happens instead of failing, for a
 // run against a build without the change (the "before" evidence).
@@ -208,6 +211,38 @@ async function main() {
       expect(
         a.take.streams?.includes('video') && a.take.streams?.includes('audio'),
         `(a) the take has a picture and sound (${JSON.stringify(a.take.streams)})`
+      )
+    }
+
+    // (e) No camera in use and Screen None, with no Off picked for a camera.
+    await configure({
+      testPattern: false,
+      screenId: null,
+      windowId: null,
+      captureOff: true,
+      cameraId: null,
+      cameraOff: null,
+      microphoneId: SYNTHETIC_MICROPHONE
+    })
+    await sleep(1500)
+    const e = { before: await recordFacts() }
+    await shot('w50-e-no-camera-studio')
+    report.cases.e = e
+    expect(
+      e.before.enabled,
+      `(e) Record is enabled with no camera and no Off picked (${JSON.stringify({ ...e.before, text: undefined })})`
+    )
+    expect(VOICE_LINE.test(e.before.text), '(e) the Studio says Record saves the voice')
+    e.take = await take('(e) no camera')
+    expect(e.take.started, '(e) the voice take started')
+    if (e.take.started) {
+      const page = await rpc('sessions.list', { limit: 20 })
+      const row = (page.items ?? page.sessions ?? page).find?.(
+        (item) => item.id === e.take.sessionId
+      )
+      expect(
+        row?.voiceOnly === true,
+        `(e) the Library row is a voice take (${JSON.stringify(row?.sceneLabel)})`
       )
     }
 
