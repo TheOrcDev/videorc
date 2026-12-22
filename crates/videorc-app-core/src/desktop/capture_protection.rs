@@ -11,7 +11,8 @@
 //!   out of every capture it starts, so content protection is never applied
 //!   there (it would hide the window from the streamer's own tools too). On
 //!   Windows content protection (`WDA_EXCLUDEFROMCAPTURE`) is the only route.
-//!   Linux has neither, and says so.
+//!   Linux has neither, and says so. Notes alone is hidden there where the
+//!   desktop can (`linux/capture_exclusion.rs`: KDE Plasma and Hyprland).
 //!
 //! [`CaptureProtection`] applies the window's protection once per window
 //! instance and releases only what it applied, so a Stream Manager toggle can

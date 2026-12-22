@@ -75,8 +75,12 @@ async function main() {
     await command('enable-synthetic-source', { settleMs: 500 })
     await command('notes-window-open')
     const opened = Date.now() + 5000
-    while ((await command('notes-window-state')).revealed === false && Date.now() < opened)
+    // Off screen on a Mac at first; on Linux once the desktop can hide it.
+    let notes = await command('notes-window-state')
+    while ((!notes.open || notes.revealed === false) && Date.now() < opened) {
       await sleep(50)
+      notes = await command('notes-window-state')
+    }
     await command('notes-window-save-document', { text: TEXT, fontScale: 'lg' })
     const quiet = await watch(3000).catch(() => null)
     const recording = await command('studio-record', { timeoutMs: 20000 }, 30000)
