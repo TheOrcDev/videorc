@@ -1964,7 +1964,8 @@ mod x11 {
 
     use super::{
         ChildSurfaceMapping, Command, Doorbell, IDLE_POLL, NativeHandles, Placement, RELEASE_WAIT,
-        RingMapping, SETUP_WAIT, SurfaceMappingAction, poll_readable, report, shutdown_socket,
+        ReleaseWake, RingMapping, SETUP_WAIT, SurfaceMappingAction, poll_readable, report,
+        shutdown_socket,
     };
 
     /// Zero-copy MIT-SHM segment attached directly to the shared-memory ring's
@@ -1975,6 +1976,9 @@ mod x11 {
         segment: u32,
         pixmap: u32,
         picture: u32,
+        /// The pixmap holds a picture: before the first put its content is
+        /// undefined, and nothing is painted from it.
+        painted: bool,
     }
 
     pub(super) struct Child {
@@ -1994,12 +1998,21 @@ mod x11 {
         /// still be reading it for. Cleared by its `ShmCompletion` or by the
         /// X error that refused the put; only a clear frame is written.
         busy: Vec<Option<u64>>,
+        /// Asks the reader for the newest picture again. A frame that came
+        /// while the child couldn't show it was dropped, and with an
+        /// unchanged Preview held the next one may be a second away.
+        ask_again: Option<ReleaseWake>,
     }
 
     impl Child {
         pub(super) fn build(handles: NativeHandles) -> Result<Self, String> {
+            Self::build_on(None, handles)
+        }
+
+        /// [`Self::build`] on a named display (`None`: `DISPLAY`'s).
+        fn build_on(display: Option<&str>, handles: NativeHandles) -> Result<Self, String> {
             let (conn, _screen) =
-                x11rb::connect(None).map_err(|error| format!("the X connection: {error}"))?;
+                x11rb::connect(display).map_err(|error| format!("the X connection: {error}"))?;
             let version = conn
                 .shm_query_version()
                 .map_err(|error| format!("MIT-SHM: {error}"))?
@@ -2057,7 +2070,12 @@ mod x11 {
                 0,
                 xproto::WindowClass::INPUT_OUTPUT,
                 x11rb::COPY_FROM_PARENT,
-                &xproto::CreateWindowAux::new().background_pixel(0),
+                // Expose: the server paints the background wherever the child
+                // comes into view (a restore, an uncover, a larger size), and
+                // an unchanged Preview sends no frame to cover it (plan 280).
+                &xproto::CreateWindowAux::new()
+                    .background_pixel(0)
+                    .event_mask(xproto::EventMask::EXPOSURE),
             )
             .map_err(|error| format!("create_window: {error}"))?;
             // Input goes through to the host: an empty input shape.
@@ -2096,6 +2114,7 @@ mod x11 {
                 child_size: (1, 1),
                 mapping: ChildSurfaceMapping::default(),
                 busy: Vec::new(),
+                ask_again: None,
             })
         }
 
@@ -2172,6 +2191,12 @@ mod x11 {
                             "[preview] x11 presenter: X error {:?} (request {}.{})",
                             error.error_kind, error.major_opcode, error.minor_opcode
                         );
+                    }
+                    // The last of a run of exposed parts: paint them all once.
+                    Event::Expose(exposed)
+                        if exposed.window == self.child && exposed.count == 0 =>
+                    {
+                        self.repaint()?;
                     }
                     _ => {}
                 }
@@ -2257,6 +2282,7 @@ mod x11 {
                 segment,
                 pixmap,
                 picture,
+                painted: false,
             });
             self.apply_transform()?;
             self.conn
@@ -2331,14 +2357,32 @@ mod x11 {
             self.child_size = (w, h);
             self.apply_transform()?;
             if action == SurfaceMappingAction::Map {
-                self.conn
-                    .map_window(self.child)
-                    .map_err(|error| format!("map_window: {error}"))?;
+                self.map()?;
             }
+            // A new size drew nothing yet, and the last picture still fits it.
+            self.repaint()
+        }
+
+        /// Shows the child: with the picture it has, and asking for the newest.
+        fn map(&self) -> Result<(), String> {
             self.conn
-                .flush()
-                .map_err(|error| format!("flush: {error}"))?;
+                .map_window(self.child)
+                .map_err(|error| format!("map_window: {error}"))?;
+            if let Some(ask_again) = &self.ask_again {
+                ask_again();
+            }
             Ok(())
+        }
+
+        /// Paints the picture the pixmap holds, when there is one and the
+        /// child is up.
+        fn repaint(&self) -> Result<(), String> {
+            if self.mapping.can_present()
+                && self.segment.as_ref().is_some_and(|segment| segment.painted)
+            {
+                self.composite()?;
+            }
+            self.conn.flush().map_err(|error| format!("flush: {error}"))
         }
 
         /// Waits for `slot` to be free on the X server (normally already free
@@ -2473,16 +2517,9 @@ mod x11 {
                                 }
                             }
                             SurfaceMappingAction::Map => {
-                                if let Err(error) = self
-                                    .conn
-                                    .map_window(self.child)
-                                    .map(|_| ())
-                                    .and_then(|_| self.conn.flush())
-                                {
+                                if let Err(error) = self.map().and_then(|()| self.repaint()) {
                                     eprintln!("[preview] x11 presenter: {error}");
                                 }
-                                let _ = self.composite();
-                                let _ = self.conn.flush();
                             }
                             SurfaceMappingAction::None => {}
                         },
@@ -2530,6 +2567,9 @@ mod x11 {
                                 if let Some(busy) = self.busy.get_mut(index) {
                                     *busy = Some(sequence);
                                 }
+                                if let Some(segment) = self.segment.as_mut() {
+                                    segment.painted = true;
+                                }
                                 self.composite()?;
                                 self.conn.flush().map_err(|error| format!("flush: {error}"))
                             });
@@ -2551,9 +2591,8 @@ mod x11 {
                         // canvas names its fallback to the schematic.
                         Command::Chrome(_) => {}
                         // No frame callbacks to judge by: never hidden.
-                        Command::Occlusion(_)
-                        | Command::ParentRedraw(_)
-                        | Command::WakeOnRelease(_) => {}
+                        Command::Occlusion(_) | Command::ParentRedraw(_) => {}
+                        Command::WakeOnRelease(ask_again) => self.ask_again = Some(ask_again),
                         Command::Quit => quit = true,
                     }
                 }
@@ -2576,6 +2615,289 @@ mod x11 {
             let _ = self.conn.free_gc(self.gc);
             let _ = self.conn.destroy_window(self.child);
             let _ = self.conn.flush();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        //! Against a real X server (Xvfb: no compositor, no backing store),
+        //! so what the server paints over is what a bare desktop would show.
+        //! Skipped where Xvfb isn't installed.
+
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child as Process, Command as Spawn, Stdio};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        use videorc_preview_ring::{RingReader, RingWriter};
+        use x11rb::wrapper::ConnectionExt as _;
+
+        use super::super::PresentReport;
+        use super::*;
+        use crate::linux::LayerRect;
+
+        const PICTURE: [u8; 4] = [10, 200, 30, 255]; // BGRA
+        const SHOWN: u32 = 0x001e_c80a;
+
+        struct Server(Process, String);
+
+        impl Server {
+            fn start() -> Option<Self> {
+                let mut process = Spawn::new("Xvfb")
+                    .args([
+                        "-displayfd",
+                        "1",
+                        "-screen",
+                        "0",
+                        "640x480x24",
+                        "-nolisten",
+                        "tcp",
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()?;
+                let mut number = String::new();
+                BufReader::new(process.stdout.take()?)
+                    .read_line(&mut number)
+                    .ok()?;
+                let server = Self(process, format!(":{}", number.trim()));
+                (!number.trim().is_empty()).then_some(server)
+            }
+        }
+
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        /// A host window with the Preview's child in it, showing one picture
+        /// that never changes.
+        struct Desk {
+            conn: RustConnection,
+            root: u32,
+            host: u32,
+            commands: mpsc::Sender<Command>,
+            bell: Arc<Doorbell>,
+            asked: Arc<AtomicUsize>,
+            thread: Option<std::thread::JoinHandle<()>>,
+            _writer: RingWriter,
+            slot: u32,
+            _server: Server,
+        }
+
+        impl Desk {
+            fn new(generation: u64) -> Option<Self> {
+                let server = Server::start()?;
+                let (conn, screen) = x11rb::connect(Some(&server.1)).expect("Xvfb answers");
+                let root = conn.setup().roots[screen].root;
+                let host = conn.generate_id().unwrap();
+                conn.create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    host,
+                    root,
+                    0,
+                    0,
+                    600,
+                    400,
+                    0,
+                    xproto::WindowClass::INPUT_OUTPUT,
+                    x11rb::COPY_FROM_PARENT,
+                    &xproto::CreateWindowAux::new().background_pixel(0x0040_4040),
+                )
+                .unwrap();
+                conn.map_window(host).unwrap();
+                conn.sync().unwrap();
+
+                let mut writer = RingWriter::create(generation, 64, 36, 4).expect("ring");
+                let mut frame = writer.begin().unwrap();
+                frame.pixels_mut().as_chunks_mut::<4>().0.fill(PICTURE);
+                frame.publish(1, 0);
+                let reader = RingReader::open(writer.handle()).unwrap();
+                let slot = reader.lease_latest().unwrap().slot();
+                let ring = RingMapping {
+                    fd: reader.fd().try_clone_to_owned().unwrap(),
+                    info: *reader.info(),
+                };
+
+                let handles = NativeHandles {
+                    wayland_display: 0,
+                    wayland_surface: 0,
+                    x11_window: host,
+                };
+                let child = Child::build_on(Some(&server.1), handles).expect("the child window");
+                let bell = Arc::new(Doorbell::new().unwrap());
+                let (commands, inbox) = mpsc::channel();
+                let thread_bell = bell.clone();
+                let thread = std::thread::spawn(move || child.run(inbox, &thread_bell));
+                let asked = Arc::new(AtomicUsize::new(0));
+                let count = asked.clone();
+                let desk = Self {
+                    conn,
+                    root,
+                    host,
+                    commands,
+                    bell,
+                    asked,
+                    thread: Some(thread),
+                    _writer: writer,
+                    slot,
+                    _server: server,
+                };
+                desk.send(Command::WakeOnRelease(Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                })));
+                desk.send(Command::Ring(Some(ring)));
+                Some(desk)
+            }
+
+            fn send(&self, command: Command) {
+                self.commands.send(command).unwrap();
+                self.bell.ring();
+            }
+
+            fn place(&self, width: f64, height: f64) {
+                self.send(Command::Place {
+                    placement: Placement {
+                        rect: LayerRect {
+                            x: 20.0,
+                            y: 20.0,
+                            width,
+                            height,
+                        },
+                        scale: 1.0,
+                    },
+                    force: false,
+                });
+            }
+
+            fn present(&self) -> PresentReport {
+                let (reply, answer) = mpsc::channel();
+                self.send(Command::Present {
+                    slot: self.slot,
+                    frame_id: 1,
+                    reply,
+                });
+                answer.recv_timeout(Duration::from_secs(5)).unwrap()
+            }
+
+            fn pixel(&self, x: i16, y: i16) -> u32 {
+                let image = self
+                    .conn
+                    .get_image(xproto::ImageFormat::Z_PIXMAP, self.root, x, y, 1, 1, !0)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                u32::from_le_bytes(image.data[..4].try_into().unwrap()) & 0x00ff_ffff
+            }
+
+            /// The picture is at each point soon, with no new frame sent.
+            fn shows(&self, points: &[(i16, i16)], when: &str) {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let seen: Vec<u32> = points.iter().map(|&(x, y)| self.pixel(x, y)).collect();
+                    if seen.iter().all(|&pixel| pixel == SHOWN) {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "{when}: {seen:06x?}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        impl Drop for Desk {
+            fn drop(&mut self) {
+                self.send(Command::Quit);
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+
+        /// Plan 280: an unchanged Preview sends one picture a second, so what
+        /// the server clears has to be painted again without a frame.
+        #[test]
+        fn a_still_picture_comes_back_without_a_new_frame() {
+            let Some(desk) = Desk::new(9_101) else {
+                eprintln!("skipping: Xvfb is not installed");
+                return;
+            };
+            desk.place(200.0, 100.0);
+            desk.present();
+            desk.shows(&[(30, 30), (210, 110)], "the first picture");
+
+            // Larger: the new part too.
+            desk.place(500.0, 300.0);
+            desk.shows(&[(30, 30), (400, 200), (510, 310)], "after a resize");
+
+            // Minimised and restored, as a window manager does it.
+            desk.conn.unmap_window(desk.host).unwrap();
+            desk.conn.sync().unwrap();
+            assert_ne!(desk.pixel(100, 100), SHOWN);
+            desk.conn.map_window(desk.host).unwrap();
+            desk.conn.sync().unwrap();
+            desk.shows(&[(30, 30), (400, 200)], "after a restore");
+
+            // Another window over it, then gone.
+            let cover = desk.conn.generate_id().unwrap();
+            desk.conn
+                .create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    cover,
+                    desk.root,
+                    100,
+                    100,
+                    200,
+                    100,
+                    0,
+                    xproto::WindowClass::INPUT_OUTPUT,
+                    x11rb::COPY_FROM_PARENT,
+                    &xproto::CreateWindowAux::new().background_pixel(0x00ff_0000),
+                )
+                .unwrap();
+            desk.conn.map_window(cover).unwrap();
+            desk.conn.sync().unwrap();
+            assert_eq!(desk.pixel(150, 150), 0x00ff_0000);
+            desk.conn.destroy_window(cover).unwrap();
+            desk.conn.sync().unwrap();
+            desk.shows(&[(150, 150), (290, 190)], "after an uncover");
+        }
+
+        /// A picture that came while the child was hidden or had no place was
+        /// dropped: coming into view asks for the newest one.
+        #[test]
+        fn a_child_that_comes_into_view_asks_for_the_newest_picture() {
+            let Some(desk) = Desk::new(9_102) else {
+                eprintln!("skipping: Xvfb is not installed");
+                return;
+            };
+            let asked = |times: usize| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while desk.asked.load(Ordering::SeqCst) < times {
+                    assert!(Instant::now() < deadline, "asked {times} times");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(desk.asked.load(Ordering::SeqCst), times);
+            };
+            // Sent before the slot was laid out: nowhere to show it.
+            desk.present();
+            desk.place(200.0, 100.0);
+            asked(1);
+            desk.present();
+            desk.shows(&[(30, 30)], "placed");
+
+            desk.send(Command::Hidden(true));
+            desk.present();
+            desk.send(Command::Hidden(false));
+            asked(2);
+            desk.shows(&[(30, 30)], "shown again, before the answer");
+            // A move or a resize is no new view: nothing to ask for.
+            desk.place(300.0, 100.0);
+            desk.shows(&[(310, 110)], "resized");
+            asked(2);
         }
     }
 }

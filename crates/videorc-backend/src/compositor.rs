@@ -24327,8 +24327,7 @@ mod tests {
 
     /// Plan 280 (plans 261 S2 and 272): with the Preview's ring open and
     /// nothing changing, the no-GPU preview publishes once and holds. A
-    /// reopened ring, a changed scene and Videorc Camera each get pixels at
-    /// once.
+    /// reopened ring and Videorc Camera each get pixels at once.
     #[tokio::test]
     async fn an_unchanged_preview_is_held_for_the_ring_but_not_for_a_cadence_reader() {
         let state = test_state();
@@ -24390,6 +24389,96 @@ mod tests {
         drop(ring);
         assert_eq!(pixel_demand(&state).await.count(), 0);
         assert_eq!(display_demand(&state).await.count(), 0);
+    }
+
+    /// Plan 280 and plan 210 D8: with a real capture bound and the real hide,
+    /// a held Preview drops the screen's picture on its very next tick, not at
+    /// the heartbeat. A changed scene does the same.
+    #[tokio::test]
+    async fn a_held_preview_drops_the_screen_the_tick_it_is_hidden() {
+        const SCREEN: &str = "screen:screencapturekit:hold-test";
+        let state = test_state();
+        let video = tiny_video();
+        crate::preview_screen::test_install_live_screen_generation(&state, SCREEN, 7, 1, &video)
+            .await;
+        // White: nothing the still or an empty canvas could be mistaken for.
+        let white = vec![255; (video.width * video.height * 4) as usize];
+        assert!(
+            crate::preview_screen::test_publish_screen_bgra(&state, 2, white, Instant::now()).await
+        );
+        let layout = crate::protocol::default_layout_settings();
+        let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
+            transition_ms: None,
+            sources: crate::protocol::SourceSelection {
+                screen_id: Some(SCREEN.to_string()),
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: false,
+            },
+            layout: layout.clone(),
+            video: Some(video),
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        state.compositor.lock().await.scene = Some(CompositorSceneSnapshot {
+            synthetic_hard_content: false,
+            selected_sources: None,
+            revision: 1,
+            scene: Some(scene),
+            layout,
+            active_screen: None,
+        });
+        let mut live_sources = CompositorLiveSources::refresh(&state).await;
+        live_sources.unchanged = unchanged_tick::UnchangedTicks::enabled_for_test();
+        let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+        let store = compositor_frame_store(&state).await;
+        let latest = || {
+            let frame = store.lock().unwrap().latest().expect("preview frame");
+            (frame.sequence, frame.bytes.clone())
+        };
+        // The canvas is 16x8; a preview tick without a GPU composes I420.
+        let brightest = |bytes: &[u8]| *bytes[..16 * 8].iter().max().expect("luma");
+
+        let _ring = display_demand(&state).await.hold();
+        for sequence in 1..4 {
+            publish_native_preview_tick_without_gpu(
+                &state,
+                sequence,
+                &mut live_sources,
+                &mut render_cache,
+            )
+            .await;
+        }
+        let (sequence, on_air) = latest();
+        assert_eq!(sequence, 1, "the still screen is held");
+        assert!(brightest(&on_air) > 200, "and it is the screen");
+
+        state
+            .screen_privacy
+            .hide(crate::protocol::ScreenPrivacyReason::You, "t".to_string());
+        assert!(crate::preview_screen::hold_screen_now(&state).await);
+        publish_native_preview_tick_without_gpu(&state, 4, &mut live_sources, &mut render_cache)
+            .await;
+        let (sequence, hidden) = latest();
+        assert_eq!(sequence, 4, "hidden at once, not at the heartbeat");
+        assert!(brightest(&hidden) < 200, "with nothing of the screen left");
+        publish_native_preview_tick_without_gpu(&state, 5, &mut live_sources, &mut render_cache)
+            .await;
+        assert_eq!(latest().0, 4, "the still is held like any other picture");
+
+        state
+            .compositor
+            .lock()
+            .await
+            .scene
+            .as_mut()
+            .expect("scene")
+            .revision = 2;
+        let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+        publish_native_preview_tick_without_gpu(&state, 6, &mut live_sources, &mut render_cache)
+            .await;
+        assert_eq!(latest().0, 6, "a changed scene composes at once");
     }
 
     #[tokio::test]
