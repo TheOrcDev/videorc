@@ -517,6 +517,7 @@ impl Notes {
             "fontScale": self.scale.id(),
             "text": self.text.read(cx).value().to_string(),
             "windowId": platform::current().capture_window_id(window),
+            "sharingType": smoke_sharing_type(window),
         })
     }
 
@@ -627,6 +628,17 @@ fn pin_error_for_platform() -> PinError {
         PinError::Failed
     } else {
         PinError::Unavailable
+    }
+}
+
+/// `NSWindow.sharingType` as it is now (debug builds on a Mac).
+fn smoke_sharing_type(window: &Window) -> Option<&'static str> {
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    return crate::platform::macos::window_sharing_type(window);
+    #[cfg(not(all(debug_assertions, target_os = "macos")))]
+    {
+        let _ = window;
+        None
     }
 }
 

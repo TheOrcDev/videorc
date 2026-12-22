@@ -25,6 +25,12 @@
 // is the negative control (VIDEORC_NOTES_NO_EXCLUSION=1): Notes is never
 // named to the capture and must be found, or the check proves nothing.
 //
+// In all four, Notes' own sharing type stays readable
+// (VIDEORC_NOTES_CAPTURABLE=1): on a macOS that keeps `sharingType = .none`
+// out of ScreenCaptureKit, Notes would be hidden with or without the filter.
+// Before anything is recorded, the window list must hold Notes in front of the
+// test picture; if not, the check stops there.
+//
 // The recording, the livestream, Clips and the Preview all read the one
 // capture source this judges. A third way, coming back from another Space,
 // has no API: the steps by hand are in docs/gpui/notes-capture-check.md.
@@ -37,7 +43,12 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 import { launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
-import { judgeNotesPass, readFrames } from './lib/notes-capture.mjs'
+import {
+  judgeNotesPass,
+  notesInSightFailures,
+  readFrames,
+  sharingTypeFailures
+} from './lib/notes-capture.mjs'
 import {
   launchScreenMotionStimulus,
   stimulusWindowOptionsForSource,
@@ -63,7 +74,29 @@ function frameBytes(file, ffmpeg) {
   return run.stdout
 }
 
-async function pass({ way, negative, screenId, outputDirectory, ffmpeg }) {
+/** The windows on screen, front to back: numbers, layers and sizes, no picture. */
+function windowsOnScreen() {
+  const source = `
+import CoreGraphics
+import Foundation
+let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+let windows: [[String: Any]] = list.map { info in
+  let bounds = info[kCGWindowBounds as String] as? [String: Any] ?? [:]
+  return [
+    "id": info[kCGWindowNumber as String] ?? 0,
+    "layer": info[kCGWindowLayer as String] ?? 0,
+    "width": bounds["Width"] ?? 0,
+    "height": bounds["Height"] ?? 0
+  ]
+}
+print(String(data: try! JSONSerialization.data(withJSONObject: windows), encoding: .utf8)!)
+`
+  const run = spawnSync('swift', ['-e', source], { encoding: 'utf8', timeout: 60000 })
+  if (run.status !== 0) throw new Error(`the window list could not be read: ${run.stderr}`)
+  return JSON.parse(run.stdout)
+}
+
+async function pass({ way, negative, dry, screenId, outputDirectory, ffmpeg }) {
   const label = `${way}${negative ? '-negative' : ''}`
   const stateDir = join(outputDirectory, label)
   mkdirSync(stateDir, { recursive: true })
@@ -77,6 +110,7 @@ async function pass({ way, negative, screenId, outputDirectory, ffmpeg }) {
       VIDEORC_SMOKE_OUTPUT_DIR: stateDir,
       VIDEORC_USER_DATA_DIR: join(stateDir, 'profile'),
       VIDEORC_NOTES_SMOKE_MARKER: '1',
+      VIDEORC_NOTES_CAPTURABLE: '1',
       ...(negative ? { VIDEORC_NOTES_NO_EXCLUSION: '1' } : {})
     }
   })
@@ -93,20 +127,23 @@ async function pass({ way, negative, screenId, outputDirectory, ffmpeg }) {
       outputDirectory: stateDir,
       ffmpegPath: ffmpeg
     })
-    await command('select-screen-device', { sourceId: source, settleMs: 0 })
-    const until = Date.now() + 15000
-    let capture = null
-    while (Date.now() < until) {
-      capture = (await command('ring-light-state')).capture
-      if (capture?.state === 'permission-needed')
-        return {
-          skip: 'the dev app has no Screen Recording grant (System Settings, Privacy & Security, Screen & System Audio Recording)'
-        }
-      if (capture?.state === 'live' && capture?.sourceId === source) break
-      await sleep(250)
+    // A dry run never captures the screen.
+    if (!dry) {
+      await command('select-screen-device', { sourceId: source, settleMs: 0 })
+      const until = Date.now() + 15000
+      let capture = null
+      while (Date.now() < until) {
+        capture = (await command('ring-light-state')).capture
+        if (capture?.state === 'permission-needed')
+          return {
+            skip: 'the dev app has no Screen Recording grant (System Settings, Privacy & Security, Screen & System Audio Recording)'
+          }
+        if (capture?.state === 'live' && capture?.sourceId === source) break
+        await sleep(250)
+      }
+      if (capture?.state !== 'live')
+        throw new Error(`no live capture of ${source}: ${JSON.stringify(capture)}`)
     }
-    if (capture?.state !== 'live')
-      throw new Error(`no live capture of ${source}: ${JSON.stringify(capture)}`)
 
     const open = async () => {
       await command('notes-window-open')
@@ -132,7 +169,15 @@ async function pass({ way, negative, screenId, outputDirectory, ffmpeg }) {
     }
     // Once before, so Notes opens on the captured screen from its first frame
     // (the app remembers the place).
-    await open()
+    const first = await open()
+    const setupNow = (state) => [
+      ...sharingTypeFailures(state.sharingType),
+      ...notesInSightFailures(windowsOnScreen(), state.windowId, place)
+    ]
+    const early = setupNow(first)
+    if (early.length > 0)
+      throw new Error(`${label}: nothing was recorded, it would prove nothing: ${early.join('; ')}`)
+    if (dry) return { label, dry, sharingType: first.sharingType }
     if (way === 'opened') {
       await command('notes-window-close')
       await sleep(500)
@@ -148,6 +193,7 @@ async function pass({ way, negative, screenId, outputDirectory, ffmpeg }) {
     const matched = (await command('ring-light-state')).capture?.matchedProtectedWindowIds ?? null
     const notes = await command('notes-window-state')
     const stopping = await command('studio-stop', { timeoutMs: 30000 }, 40000)
+    const setup = setupNow(notes)
     const file = await resolveFinalRecordingPath({
       started: recording.state?.status ?? {},
       stopped: stopping.state?.status ?? {},
@@ -162,9 +208,10 @@ async function pass({ way, negative, screenId, outputDirectory, ffmpeg }) {
       file,
       notesWindowId: notes.windowId,
       matched,
+      sharingType: notes.sharingType,
       ...seen,
       framesWithNotes: ratios.filter((ratio) => ratio >= 0.002).length,
-      ...judgeNotesPass({ negative, ...read, notesWindowId: notes.windowId, matched })
+      ...judgeNotesPass({ negative, ...read, notesWindowId: notes.windowId, matched, setup })
     }
   } finally {
     await command('notes-window-close').catch(() => undefined)
@@ -200,18 +247,26 @@ async function main() {
     process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? join(tmpdir(), `videorc-notes-capture-${Date.now()}`)
   )
   mkdirSync(outputDirectory, { recursive: true })
+  const dry = process.env.VIDEORC_NOTES_CAPTURE_DRY === '1'
   const results = []
   for (const way of ['opened', 'restored']) {
     for (const negative of [false, true]) {
       const result = await pass({
         way,
         negative,
+        dry,
         screenId,
         outputDirectory,
         ffmpeg
       })
       if (result.skip) {
         console.log(`SKIP smoke:notes-capture: ${result.skip}.`)
+        return
+      }
+      if (result.dry) {
+        console.log(
+          `DRY ${result.label}: Notes is in front of the test picture, sharing type ${result.sharingType}; the screen was not captured`
+        )
         return
       }
       results.push(result)

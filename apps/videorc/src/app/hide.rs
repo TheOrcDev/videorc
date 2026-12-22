@@ -49,6 +49,8 @@ use crate::platform;
 /// A GPUI window, as the core's protection sees it.
 struct NativeWindow<'a> {
     window: &'a Window,
+    /// [`NOTES_CAPTURABLE_ENV`].
+    stays_capturable: bool,
 }
 
 impl ContentProtectionWindow for NativeWindow<'_> {
@@ -58,7 +60,7 @@ impl ContentProtectionWindow for NativeWindow<'_> {
 
     fn set_content_protection(&mut self, on: bool) -> Result<(), String> {
         platform::current()
-            .set_hidden_from_capture(self.window, on)
+            .set_hidden_from_capture(self.window, on && !self.stays_capturable)
             .map(|_| ())
     }
 }
@@ -130,12 +132,32 @@ pub const ARM_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(debug_assertions)]
 pub const NOTES_NO_EXCLUSION_ENV: &str = "VIDEORC_NOTES_NO_EXCLUSION";
 
+/// Debug builds: every pass of `smoke:notes-capture`. Notes keeps a readable
+/// sharing type while the app believes it is hidden, so only Videorc's own
+/// filter can keep it out. A macOS that honours `sharingType = .none` in
+/// ScreenCaptureKit would otherwise hide Notes by itself, and the check would
+/// pass without the filter.
+#[cfg(debug_assertions)]
+pub const NOTES_CAPTURABLE_ENV: &str = "VIDEORC_NOTES_CAPTURABLE";
+
+#[cfg(debug_assertions)]
+fn notes_switch(role: WindowRole, name: &str) -> bool {
+    role == WindowRole::Notes && std::env::var(name).is_ok_and(|value| value == "1")
+}
+
 fn notes_exclusion_withheld(role: WindowRole) -> bool {
     #[cfg(debug_assertions)]
+    return notes_switch(role, NOTES_NO_EXCLUSION_ENV);
+    #[cfg(not(debug_assertions))]
     {
-        role == WindowRole::Notes
-            && std::env::var(NOTES_NO_EXCLUSION_ENV).is_ok_and(|value| value == "1")
+        let _ = role;
+        false
     }
+}
+
+fn notes_stays_capturable(role: WindowRole) -> bool {
+    #[cfg(debug_assertions)]
+    return notes_switch(role, NOTES_CAPTURABLE_ENV);
     #[cfg(not(debug_assertions))]
     {
         let _ = role;
@@ -227,7 +249,10 @@ impl HideFromStream {
     ) -> ProtectionResult {
         let platform_name = PermissionPlatform::current().as_str();
         let this = cx.global_mut::<Self>();
-        let mut native = NativeWindow { window };
+        let mut native = NativeWindow {
+            window,
+            stays_capturable: notes_stays_capturable(role),
+        };
         let result = this
             .protection
             .apply(&mut native, role, platform_name, hidden_from_stream);

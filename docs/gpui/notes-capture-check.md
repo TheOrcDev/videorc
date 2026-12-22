@@ -43,6 +43,11 @@ the Mac for about five seconds each time.
    pnpm smoke:notes-capture
    ```
 
+   Run it with `VIDEORC_NOTES_CAPTURE_DRY=1` first. That chooses no screen,
+   captures and records nothing, and only reads the window list (numbers,
+   layers and sizes). It says `DRY` when Notes is in front of the test picture
+   with a readable sharing type, and stops with the reason when it isn't.
+
 ## What a good run says
 
 ```text
@@ -57,6 +62,11 @@ PASS restored-negative: … (more than 0 frames show Notes)
 - The **negative** runs keep Notes out of the exclusion list on purpose. If
   they don't find it, the check can't see Notes and proves nothing: stop and
   say so.
+- In all four, Notes keeps a readable sharing type, so macOS can't hide it by
+  itself. On 2026-12-22 (macOS 26.5.1) the negative runs found no Notes while
+  it still had `sharingType = .none`, and that run proved nothing.
+- `proves nothing` names what was wrong with the setup: Notes behind the test
+  picture, not on screen, or not readable.
 - `did not come back` means the picture stayed held after Notes was filtered.
 
 Report the macOS version, the four lines, `notes-capture.json` from the report

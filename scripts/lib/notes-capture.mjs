@@ -38,6 +38,31 @@ function sameFrame(a, b) {
   return true
 }
 
+/**
+ * What stops Notes from being seen even with nothing hiding it, from the
+ * windows on screen, front to back (`CGWindowListCopyWindowInfo`, which reads
+ * no picture). `picture` is the test picture's size.
+ */
+export function notesInSightFailures(windows, notesWindowId, picture) {
+  const at = windows.findIndex((window) => window.id === notesWindowId)
+  if (at < 0) return [`Notes (window ${notesWindowId}) is not on screen`]
+  const covering = windows
+    .slice(0, at)
+    .find((window) => window.width === picture.width && window.height === picture.height)
+  return covering
+    ? [
+        `Notes (layer ${windows[at].layer}) is behind the test picture (window ${covering.id}, layer ${covering.layer})`
+      ]
+    : []
+}
+
+/** Only Videorc's filter may hide Notes here, or the check proves macOS. */
+export function sharingTypeFailures(sharingType) {
+  return sharingType === 'read-only'
+    ? []
+    : [`Notes' sharing type is ${sharingType}, not read-only: macOS could hide it by itself`]
+}
+
 /** A pass's verdict. One frame that shows Notes fails the real passes. */
 export function judgeNotesPass({
   negative,
@@ -46,9 +71,10 @@ export function judgeNotesPass({
   worst,
   moving,
   notesWindowId,
-  matched
+  matched,
+  setup = []
 }) {
-  const failures = []
+  const failures = setup.map((failure) => `proves nothing: ${failure}`)
   if (!(frames > 0)) failures.push('no frame could be read from the recording')
   if (negative) {
     if (!(worst > MIN_SEEN_RATIO))

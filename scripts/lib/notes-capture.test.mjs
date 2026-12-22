@@ -2,7 +2,13 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-import { NOTES_MARKER, judgeNotesPass, readFrames } from './notes-capture.mjs'
+import {
+  NOTES_MARKER,
+  judgeNotesPass,
+  notesInSightFailures,
+  readFrames,
+  sharingTypeFailures
+} from './notes-capture.mjs'
 
 const width = 20
 const height = 10
@@ -57,6 +63,21 @@ test('a negative control that never sees Notes stops the check', () => {
   assert.equal(judgeNotesPass({ negative: true, ...read([...clean, notes]) }).pass, true)
   assert.match(judgeNotesPass({ negative: true, ...read(clean) }).failures[0], /STOP/)
   assert.match(judgeNotesPass({ negative: false, ...read([]) }).failures[0], /no frame/)
+})
+
+test('a setup that hides Notes by itself fails every pass', () => {
+  const picture = { width: 1480, height: 924 }
+  const notesWindow = { id: 412, layer: 1000, width: 640, height: 420 }
+  const behind = { id: 9, layer: 1000, ...picture }
+  const cursor = { id: 1, layer: 2147483630, width: 30, height: 30 }
+  assert.deepEqual(notesInSightFailures([cursor, notesWindow, behind], 412, picture), [])
+  assert.match(notesInSightFailures([behind, notesWindow], 412, picture)[0], /behind the test/)
+  assert.match(notesInSightFailures([behind], 412, picture)[0], /not on screen/)
+  assert.deepEqual(sharingTypeFailures('read-only'), [])
+  for (const type of ['none', null]) assert.equal(sharingTypeFailures(type).length, 1)
+  const setup = sharingTypeFailures('none')
+  assert.equal(judgeNotesPass({ negative: false, ...read(clean), setup }).pass, false)
+  assert.equal(judgeNotesPass({ negative: true, ...read([...clean, notes]), setup }).pass, false)
 })
 
 test('the marker is the one the app paints', () => {
