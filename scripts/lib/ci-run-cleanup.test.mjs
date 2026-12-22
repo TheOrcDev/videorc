@@ -58,14 +58,21 @@ test('release workflows, dispatches, tags, forks and unrelated PRs are never ret
   }
 })
 
-test('cleanup reads fresh PR state and force-cancels only obsolete runs', async () => {
+test('cleanup lists runs before reading PR state and force-cancels only obsolete runs', async () => {
+  const order = []
   const calls = []
   const github = {
     rest: {
-      pulls: { get: async () => ({ data: pull }) },
+      pulls: {
+        get: async () => {
+          order.push('pulls.get')
+          return { data: pull }
+        }
+      },
       actions: { listWorkflowRunsForRepo: 'list' }
     },
     paginate: async (_, options) => {
+      order.push('runs.list')
       assert.equal(options.event, 'pull_request')
       assert.equal(options.branch, 'feature')
       return [run, { ...run, id: 101, head_sha: 'current' }, { ...run, id: 102 }]
@@ -77,10 +84,120 @@ test('cleanup reads fresh PR state and force-cancels only obsolete runs', async 
     }
   }
   assert.deepEqual(
-    await cancelObsoletePullRequestRuns({ github, owner: 'owner', repo: 'repo', pullNumber: 42 }),
+    await cancelObsoletePullRequestRuns({
+      github,
+      owner: 'owner',
+      repo: 'repo',
+      pullNumber: 42,
+      headRef: 'feature',
+      eventHeadSha: 'current'
+    }),
     [100]
   )
+  assert.deepEqual(order, ['runs.list', 'pulls.get'])
   assert.deepEqual(calls, [100, 102])
+})
+
+test('a push that lands between API reads never cancels the newest commit', async () => {
+  // Case 1: headRef provided — commit B lands before/during runs.list, so both
+  // runs.list and the subsequent pulls.get observe commit B (never stale A).
+  let headSha = 'commit-a'
+  const order = []
+  const cancelledWithRef = []
+  const githubWithRef = {
+    rest: {
+      pulls: {
+        get: async () => {
+          order.push(`pulls.get:${headSha}`)
+          return { data: { ...pull, head: { ...pull.head, sha: headSha } } }
+        }
+      },
+      actions: { listWorkflowRunsForRepo: 'list' }
+    },
+    paginate: async () => {
+      // Commit B is pushed before the PR state is read.
+      headSha = 'commit-b'
+      order.push(`runs.list:${headSha}`)
+      return [
+        { ...run, id: 200, head_sha: 'commit-old' },
+        { ...run, id: 201, head_sha: 'commit-a' },
+        { ...run, id: 202, head_sha: 'commit-b' }
+      ]
+    },
+    request: async (_, args) => {
+      cancelledWithRef.push(args.run_id)
+    }
+  }
+  assert.deepEqual(
+    await cancelObsoletePullRequestRuns({
+      github: githubWithRef,
+      owner: 'owner',
+      repo: 'repo',
+      pullNumber: 42,
+      headRef: 'feature',
+      eventHeadSha: 'commit-a'
+    }),
+    [200]
+  )
+  assert.deepEqual(order, ['runs.list:commit-b', 'pulls.get:commit-b'])
+  assert.deepEqual(cancelledWithRef, [200])
+
+  // Case 2: headRef omitted — initial pulls.get sees A, then B lands before
+  // runs.list; fresh pulls.get after runs.list sees B so B is never cancelled.
+  let fallbackHeadSha = 'commit-a'
+  let pullsGets = 0
+  const cancelledFallback = []
+  const githubFallback = {
+    rest: {
+      pulls: {
+        get: async () => {
+          pullsGets += 1
+          return { data: { ...pull, head: { ...pull.head, sha: fallbackHeadSha } } }
+        }
+      },
+      actions: { listWorkflowRunsForRepo: 'list' }
+    },
+    paginate: async () => {
+      fallbackHeadSha = 'commit-b'
+      return [
+        { ...run, id: 300, head_sha: 'commit-a' },
+        { ...run, id: 301, head_sha: 'commit-b' }
+      ]
+    },
+    request: async (_, args) => {
+      cancelledFallback.push(args.run_id)
+    }
+  }
+  assert.deepEqual(
+    await cancelObsoletePullRequestRuns({
+      github: githubFallback,
+      owner: 'owner',
+      repo: 'repo',
+      pullNumber: 42
+    }),
+    [300]
+  )
+  assert.equal(pullsGets, 2)
+  assert.deepEqual(cancelledFallback, [300])
+
+  // Case 3: delayed pulls.get still reports A while the event is for B on an
+  // open PR — eventHeadSha protects B; closing the PR still retires B.
+  assert.equal(
+    obsoletePullRequestRun(
+      { ...run, head_sha: 'commit-b' },
+      { ...pull, state: 'open', head: { ...pull.head, sha: 'commit-a' } },
+      { eventHeadSha: 'commit-b' }
+    ),
+    false
+  )
+  assert.equal(
+    obsoletePullRequestRun(
+      { ...run, head_sha: 'commit-b' },
+      { ...pull, state: 'closed', head: { ...pull.head, sha: 'commit-a' } },
+      { eventHeadSha: 'commit-b' }
+    ),
+    true
+  )
 })
 
 test('cleanup workflow avoids pull_request_target, checks out only default branch, and keeps minimal permissions', () => {
@@ -117,6 +234,14 @@ test('cleanup workflow avoids pull_request_target, checks out only default branc
   })
   assert.equal(cleanup.steps[0].with.ref, '${{ github.event.repository.default_branch }}')
   assert.equal(cleanup.steps[0].with['persist-credentials'], false)
+  assert.ok(
+    cleanup.steps.every((step) => /^[^@]+@[0-9a-f]{40}$/.test(step.uses ?? '')),
+    'every action in the cleanup workflow must be pinned to a full commit SHA'
+  )
+  assert.ok(cleanup.steps[1].with.script.includes('headRef: context.payload.pull_request.head.ref'))
+  assert.ok(
+    cleanup.steps[1].with.script.includes('eventHeadSha: context.payload.pull_request.head.sha')
+  )
   assert.ok(
     cleanup.steps.every((step) => step.run === undefined),
     'cleanup workflow must not interpolate untrusted text into shell steps'

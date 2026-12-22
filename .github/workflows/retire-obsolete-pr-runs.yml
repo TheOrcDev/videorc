@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
 
       - name: Cancel obsolete CI runs, including queued always summaries
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const { cancelObsoletePullRequestRuns } = await import(
@@ -47,6 +47,8 @@ jobs:
             const cancelled = await cancelObsoletePullRequestRuns({
               github,
               ...context.repo,
-              pullNumber: context.payload.pull_request.number
+              pullNumber: context.payload.pull_request.number,
+              headRef: context.payload.pull_request.head.ref,
+              eventHeadSha: context.payload.pull_request.head.sha
             })
             core.info(`Cancelled ${cancelled.length} obsolete PR runs: ${cancelled.join(', ')}`)
