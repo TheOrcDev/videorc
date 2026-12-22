@@ -50,6 +50,14 @@ impl TestUi {
             bubble: None,
         }
     }
+
+    /// The Avatar page shows, or was left with the dialog open: its preview
+    /// stops, and lets go of its sheet after a while.
+    pub(super) fn set_active(&self, active: bool, cx: &mut gpui::App) {
+        if let Some(preview) = &self.preview {
+            preview.update(cx, |preview, cx| preview.set_active(active, cx));
+        }
+    }
 }
 
 impl AvatarScreen {
@@ -321,6 +329,34 @@ fn release_bubble(test: &mut TestUi, cx: &mut gpui::App) {
 mod release_tests {
     use super::*;
     use crate::screens::chat_media::cached_test_image;
+
+    /// The page was left with Test open (from the system's menu, say): its
+    /// preview, which holds a pack's full-size sheet, lets go of it too.
+    #[gpui::test]
+    fn test_left_open_lets_go_of_its_sheet(cx: &mut gpui::TestAppContext) {
+        use super::super::preview::HIDDEN_KEEP;
+        cx.update(videorc_kit::init);
+        let (preview, window) =
+            cx.add_window_view(|_, _| PetPreview::new(PREVIEW_PX as f32, "Test"));
+        window.update(|_, cx| {
+            preview.update(cx, |preview, cx| {
+                preview.set_paused(true, cx);
+                preview.show_pack(std::path::Path::new("/none"), "p1", "bundled:buddy", cx);
+            })
+        });
+        let mut test = TestUi::new();
+        test.preview = Some(preview.clone());
+        let holds = |window: &mut gpui::VisualTestContext| {
+            window.run_until_parked();
+            preview.read_with(window, |preview, _| preview.holds_sheets())
+        };
+        assert!(holds(window));
+        window.update(|_, cx| test.set_active(false, cx));
+        window.executor().advance_clock(HIDDEN_KEEP * 2);
+        assert!(!holds(window));
+        window.update(|_, cx| test.set_active(true, cx));
+        assert!(holds(window));
+    }
 
     #[gpui::test]
     fn a_closed_test_dialogs_bubble_leaves_gpui(cx: &mut gpui::TestAppContext) {

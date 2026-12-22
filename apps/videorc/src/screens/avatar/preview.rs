@@ -45,7 +45,7 @@ const STILL_STATES: [(&str, bool); 4] = [
 const LOAD_FAILED: &str = "Couldn't load the preview.";
 /// How long a hidden preview keeps its sheets, so a quick look at another
 /// page doesn't read them again.
-const HIDDEN_KEEP: Duration = Duration::from_secs(30);
+pub(super) const HIDDEN_KEEP: Duration = Duration::from_secs(30);
 /// Pixels a cell keeps for each point it is drawn at: a 2x display's.
 const CELL_DENSITY: f32 = 2.0;
 /// A creation's built moves, as `files::creation_file` names them.
@@ -196,10 +196,17 @@ impl PetPreview {
         .detach();
     }
 
+    /// Reads the dropped sheets again. The player stays, so a pose Test holds
+    /// is still held.
     fn reload(&mut self, cx: &mut Context<Self>) {
-        if let (Some(key), Some(read)) = (self.key.take(), self.read_pack.clone()) {
-            self.load(key, read, cx);
+        if let (Some(key), Some(read)) = (self.key.clone(), self.read_pack.clone()) {
+            self.read(key, read, cx);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn holds_sheets(&self) -> bool {
+        matches!(self.art, Some(Art::Sheets { .. }))
     }
 
     /// Lets go of what is drawn, the window's own copies of the sheets too.
@@ -246,6 +253,7 @@ impl PetPreview {
         self.error = None;
         self.read_pack = None;
         self.unloaded = false;
+        self.player = None;
         self.start(Art::Still(art), pack, cx);
     }
 
@@ -317,14 +325,19 @@ impl PetPreview {
         self.load(key, read, cx);
     }
 
-    /// Reads a pack off the main thread and plays it, unless a newer choice
-    /// overtakes the read.
+    /// Shows a pack from the start.
     fn load(&mut self, key: String, read: ReadPack, cx: &mut Context<Self>) {
         self.key = Some(key.clone());
         self.read_pack = Some(read.clone());
         self.drop_art(cx);
         self.player = None;
         self.error = None;
+        self.read(key, read, cx);
+    }
+
+    /// Reads a pack off the main thread and plays it, unless a newer choice
+    /// overtakes the read.
+    fn read(&mut self, key: String, read: ReadPack, cx: &mut Context<Self>) {
         let svg = cx.svg_renderer();
         let read = cx.background_spawn(async move { read(&svg) });
         cx.spawn(async move |this, cx| {
@@ -339,6 +352,7 @@ impl PetPreview {
                         preview.start(Art::Sheets { cells, sheets }, pack, cx)
                     }
                     None => {
+                        preview.player = None;
                         preview.error = Some(LOAD_FAILED.into());
                         cx.notify();
                     }
@@ -369,7 +383,10 @@ impl PetPreview {
             (seed % 10_000) as f64 / 10_000.0
         });
         let now = self.now();
-        self.player = PetPlayer::new(pack, f64::from(self.size), self.motion, false, now, random);
+        if self.player.is_none() {
+            self.player =
+                PetPlayer::new(pack, f64::from(self.size), self.motion, false, now, random);
+        }
         if self.player.is_none() {
             self.error = Some(LOAD_FAILED.into());
         }
@@ -722,6 +739,32 @@ mod tests {
         window.executor().advance_clock(HIDDEN_KEEP);
         assert!(held(window));
 
+        // Test holds a pose; it is still held after the sheets come back.
+        let frame = |window: &mut gpui::VisualTestContext| {
+            preview.read_with(window, |preview, _| {
+                preview
+                    .player
+                    .as_ref()
+                    .map(|player| player.frame().to_string())
+            })
+        };
+        let neutral = frame(window);
+        let pose = preview.read_with(window, |preview, _| {
+            let Some(Art::Sheets { cells, .. }) = &preview.art else {
+                panic!("sheets are shown");
+            };
+            cells
+                .keys()
+                .find(|id| Some(id.as_str()) != neutral.as_deref())
+                .cloned()
+                .unwrap()
+        });
+        window.update(|_, cx| {
+            preview.update(cx, |preview, cx| preview.set_pose(Some(&pose), false, cx));
+        });
+        let posed = frame(window);
+        assert_ne!(posed, neutral);
+
         active(window, false);
         window
             .executor()
@@ -729,5 +772,43 @@ mod tests {
         assert!(!held(window), "hidden for good: the sheets went");
         active(window, true);
         assert!(held(window), "shown again: read again");
+        assert_eq!(frame(window), posed, "in the pose it was left in");
+    }
+
+    /// Left before the read finished (a quick look at the page): what arrives
+    /// while hidden goes after the same while.
+    #[gpui::test]
+    async fn sheets_read_while_hidden_go_too(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (preview, window) = cx.add_window_view(|_, _| PetPreview::new(16., "memory-test"));
+        window.update(|_, cx| {
+            preview.update(cx, |preview, cx| {
+                preview.set_paused(true, cx);
+                preview.show_pack(Path::new("/nonexistent"), "p1", "bundled:buddy", cx);
+                preview.set_active(false, cx);
+            })
+        });
+        let held = |window: &mut gpui::VisualTestContext| {
+            window.run_until_parked();
+            preview.read_with(window, |preview, _| preview.art.is_some())
+        };
+        assert!(held(window), "the read still lands");
+        window
+            .executor()
+            .advance_clock(HIDDEN_KEEP + Duration::from_secs(1));
+        assert!(!held(window));
+
+        // Shown again and left before that read lands, as a fast tour does.
+        window.update(|_, cx| {
+            preview.update(cx, |preview, cx| {
+                preview.set_active(true, cx);
+                preview.set_active(false, cx);
+            })
+        });
+        assert!(held(window));
+        window
+            .executor()
+            .advance_clock(HIDDEN_KEEP + Duration::from_secs(1));
+        assert!(!held(window));
     }
 }

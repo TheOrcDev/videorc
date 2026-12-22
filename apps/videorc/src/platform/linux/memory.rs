@@ -8,9 +8,14 @@
 //! about 80 MB of freed picture memory stayed with the app.
 
 /// Blocks from this size up are mapped on their own and returned when freed.
-/// Fixing the bar turns off glibc's raising of it. The app frees blocks this
-/// large only with a picture or a closed player, never per frame.
-const LARGE_BLOCK_BYTES: libc::c_int = 1 << 20;
+/// Fixing the bar turns off glibc's raising of it.
+///
+/// Every full-size background (6 MB) and avatar sheet is above it. The frames
+/// some views copy on every draw are below it (a docked Preview on the CPU
+/// route, a 720p talk-show feed, Quick settings' camera: 1.7 to 3.7 MB), so
+/// they don't map and unmap memory each time. Only a CPU-route Preview of
+/// 1080p or more is larger.
+const LARGE_BLOCK_BYTES: libc::c_int = 4 << 20;
 
 /// Call first in `main`, before any thread allocates.
 pub fn return_large_blocks() {

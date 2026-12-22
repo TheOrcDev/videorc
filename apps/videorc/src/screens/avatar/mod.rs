@@ -399,6 +399,9 @@ impl AvatarScreen {
             .update(cx, |preview, cx| preview.set_active(active, cx));
         self.draft_preview
             .update(cx, |preview, cx| preview.set_active(active, cx));
+        // A shortcut can leave the page with Test open: its preview holds the
+        // largest sheet of them all.
+        self.test.set_active(active, cx);
         self.sync_creator_preview(cx);
         if active {
             // Opening the page reads the persona and the greetings again,
