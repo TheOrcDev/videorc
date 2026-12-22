@@ -6,6 +6,7 @@
 //                     [--devguard <bin>] [--seed <sqlite>] [--budgets scripts/perf-gpui-budgets.json]
 //                     [--wait-min N]  (wait for another lane's Videorc to quit first)
 //                     [--camera fixture]  (dev backend beside the app: the fixture camera moves)
+//                     [--page-memory]  (Linux: the app's memory after each page's first visit)
 //                     [--ring-light on|visible]  (plan 263: the ring light on for every window;
 //                      `on` is the smoke's invisible presentation, `visible` draws it and is
 //                      attended only: it needs --attended)
@@ -86,7 +87,7 @@ import {
   pythonCommand,
   stopSpawnedChild
 } from './lib/perf-gpui-bench.mjs'
-import { linuxMeasurement, linuxSnapshot } from './lib/perf-gpui-linux.mjs'
+import { appMemoryMb, linuxMeasurement, linuxSnapshot } from './lib/perf-gpui-linux.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
@@ -120,6 +121,7 @@ function parseArgs(argv) {
     waitMin: 0,
     camera: 'none',
     ringLight: 'off',
+    pageMemory: false,
     attended: false
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -148,6 +150,7 @@ function parseArgs(argv) {
     else if (key === '--camera') args.camera = take()
     else if (key === '--ring-light') args.ringLight = take()
     else if (key === '--attended') args.attended = true
+    else if (key === '--page-memory') args.pageMemory = true
     else throw new Error(`perf:gpui: unknown argument ${key}`)
   }
   if (!args.binary) throw new Error('perf:gpui: --binary <release Videorc> is required')
@@ -984,6 +987,22 @@ async function uiRun({ args, runDir, results }) {
     const pages = await sidebarPages(ui)
     r.pageNames = pages
     const studio = pages.find((name) => /studio/i.test(name)) ?? 'Studio'
+    // One slow visit a page first, so what each page keeps has a name. Off by
+    // default: it warms every page the tour below times.
+    if (args.pageMemory && linux) {
+      const app = () => appMemoryMb(session.appPid)
+      r.pageMemoryMb = [{ page: 'launch', ...app() }]
+      for (const name of pages) {
+        await ui.click(navRow(name))
+        await sleep(2500)
+        r.pageMemoryMb.push({ page: name, ...app() })
+      }
+      await ui.click(navRow(studio))
+      await sleep(500)
+      log(
+        `ui: app memory by first visit: ${r.pageMemoryMb.map((m) => `${m.page} ${m.anonymous}`).join(', ')} MB anonymous`
+      )
+    }
     for (let repeat = 0; repeat < args.pageRepeats; repeat += 1) {
       for (const name of pages) {
         if (name === studio) continue

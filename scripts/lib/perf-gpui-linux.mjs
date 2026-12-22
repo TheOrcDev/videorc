@@ -143,6 +143,9 @@ export function threadsBetween(before, after, seconds, top = 12) {
   return { wakeupsPerSecond: round(switches / seconds, 1), threads }
 }
 
+/** One process's PSS, RSS and anonymous memory now, in MB. */
+export const appMemoryMb = (pid) => parseSmapsRollup(read(`/proc/${pid}/smaps_rollup`))
+
 /** CPU of the children `pid` reaped between two row lists, as % of one core. */
 export function reapedPct(before, after, pid, seconds) {
   const reaped = (rows) => rows.find((row) => row.pid === pid)?.reapedSeconds
@@ -160,7 +163,7 @@ export function linuxMeasurement(before, after, seconds, { appPid, backendPid })
   const reapedChildrenPct = {}
   const threads = {}
   for (const [role, pid] of Object.entries(roles)) {
-    const memory = parseSmapsRollup(read(`/proc/${pid}/smaps_rollup`))
+    const memory = appMemoryMb(pid)
     memoryMb[role] = memory.pss
     anonymousMb[role] = memory.anonymous
     const seen = threadsBetween(before.threads[pid] ?? [], after.threads[pid] ?? [], seconds)
