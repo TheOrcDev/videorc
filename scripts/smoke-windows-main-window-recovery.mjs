@@ -22,6 +22,12 @@ import { join, resolve } from 'node:path'
 import { performanceAppSpawnSpec } from './lib/app-launcher.mjs'
 import { readPackagedBuildFlags } from './lib/packaged-app-hardening.mjs'
 import {
+  crashMainRenderer,
+  parseWindowsChildProcesses,
+  selectMainRendererProcess,
+  windowsChildProcessesScript
+} from './lib/main-window-recovery-crash.mjs'
+import {
   evaluateBlankFallback,
   evaluateClearGlassLaunch,
   evaluateCrashRecovery,
@@ -112,19 +118,39 @@ function openSession(wsUrl) {
   return new Promise((done, fail) => {
     const socket = new WebSocket(wsUrl)
     const pending = new Map()
+    const eventListeners = []
     let nextId = 1
     let closed = false
     const closedWaiters = []
     const markClosed = () => {
       if (closed) return
       closed = true
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer)
+        entry.reject(new Error('CDP socket closed'))
+      }
+      pending.clear()
       for (const waiter of closedWaiters) waiter()
       closedWaiters.length = 0
     }
     socket.addEventListener('message', (event) => {
       const message = JSON.parse(event.data)
-      pending.get(message.id)?.(message)
-      pending.delete(message.id)
+      if (message.id !== undefined) {
+        const entry = pending.get(message.id)
+        if (entry) {
+          clearTimeout(entry.timer)
+          pending.delete(message.id)
+          entry.resolve(message)
+        }
+        return
+      }
+      for (const listener of eventListeners) {
+        try {
+          listener(message)
+        } catch {
+          // Listener errors never tear down the CDP socket.
+        }
+      }
     })
     socket.addEventListener('error', () => {
       if (socket.readyState === WebSocket.CONNECTING) {
@@ -136,18 +162,34 @@ function openSession(wsUrl) {
     socket.addEventListener('close', markClosed)
     socket.addEventListener('open', () =>
       done({
-        send(method, params = {}) {
+        send(method, params = {}, timeoutMs = 10_000) {
+          if (closed) {
+            return Promise.reject(new Error(`CDP ${method} failed: socket closed`))
+          }
           const id = nextId++
-          socket.send(JSON.stringify({ id, method, params }))
           return new Promise((resolveMessage, rejectMessage) => {
-            pending.set(id, resolveMessage)
-            setTimeout(() => rejectMessage(new Error(`CDP ${method} timed out`)), 10_000)
+            const timer = setTimeout(() => {
+              pending.delete(id)
+              rejectMessage(new Error(`CDP ${method} timed out after ${timeoutMs}ms`))
+            }, timeoutMs)
+            pending.set(id, { resolve: resolveMessage, reject: rejectMessage, timer })
+            try {
+              socket.send(JSON.stringify({ id, method, params }))
+            } catch (error) {
+              clearTimeout(timer)
+              pending.delete(id)
+              rejectMessage(error)
+            }
           })
+        },
+        onEvent(listener) {
+          eventListeners.push(listener)
         },
         waitClosed(timeoutMs) {
           if (closed) return Promise.resolve(true)
           return new Promise((resolveClosed) => {
             const timer = setTimeout(() => resolveClosed(false), timeoutMs)
+            timer.unref?.()
             closedWaiters.push(() => {
               clearTimeout(timer)
               resolveClosed(true)
@@ -158,6 +200,42 @@ function openSession(wsUrl) {
       })
     )
   })
+}
+
+function listWindowsChildProcesses(browserPid) {
+  const result = spawnSync(
+    'pwsh',
+    ['-NoProfile', '-NonInteractive', '-Command', windowsChildProcessesScript(browserPid)],
+    { encoding: 'utf8', windowsHide: true, timeout: 15_000 }
+  )
+  if (result.error) {
+    throw result.error
+  }
+  if (result.status !== 0) {
+    throw new Error(
+      `Win32_Process query failed (exit=${result.status}): ${(result.stderr ?? '').trim()}`
+    )
+  }
+  return parseWindowsChildProcesses(result.stdout)
+}
+
+function killExactWindowsProcess(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    throw new Error(`Refusing to kill invalid PID: ${pid}`)
+  }
+  // Force-kill ONLY the exact renderer PID (never /T), bypassing Crashpad/WER.
+  const result = spawnSync('taskkill', ['/PID', String(pid), '/F'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15_000
+  })
+  return {
+    ok: result.status === 0 && !result.error,
+    status: result.status,
+    stdout: (result.stdout ?? '').trim(),
+    stderr: (result.stderr ?? '').trim(),
+    error: result.error?.message ?? null
+  }
 }
 
 /** What the main renderer says it mounted, plus main's runtime info. */
@@ -181,49 +259,21 @@ async function readPage(port) {
 }
 
 /**
- * Crash the main renderer through CDP and prove the app saw it.
+ * Crash the main renderer and prove the app observed it.
  *
- * Do not require the CDP page target to stay gone: a successful recovery
- * remounts within seconds, so "/json has no page" is a race. PR 1855's
- * installer failure (run 45402234509) crashed three times that way, burned
- * ReloadBudget (max 2 automatic reloads), and then asked the user — so the
- * remount gate failed even though the first crash recovered.
- *
- * Success is backend.log containing "Renderer process gone". Retry only when
- * that line never appears (the fire-and-forget miss from run 45366114023).
+ * Records the exact main-window renderer PID first, tries CDP Page.crash once
+ * with full diagnostic logging, and falls back to killing that exact recorded
+ * PID when Page.crash hangs or fails on GitHub's Windows runner.
  */
-async function crashRenderer(port, readLog) {
-  const CRASH_ATTEMPTS = 3
-  const CRASH_WAIT_MS = 8_000
-  const sawCrash = () => /Renderer process gone \(/.test(readLog() ?? '')
-  for (let attempt = 1; attempt <= CRASH_ATTEMPTS; attempt += 1) {
-    if (sawCrash()) return true
-    let session
-    try {
-      const target = await mainTarget(port)
-      if (!target) {
-        const logged = await waitFor(async () => (sawCrash() ? true : null), CRASH_WAIT_MS)
-        if (logged) return true
-        continue
-      }
-      session = await openSession(target.webSocketDebuggerUrl)
-      await session.send('Page.enable').catch(() => undefined)
-      // Page.crash never answers when it works: the process that would reply is gone.
-      session.send('Page.crash').catch(() => undefined)
-      await session.waitClosed(CRASH_WAIT_MS)
-    } catch (error) {
-      console.warn(`crashRenderer attempt ${attempt}/${CRASH_ATTEMPTS}: ${error?.message ?? error}`)
-    } finally {
-      try {
-        session?.close()
-      } catch {
-        // Already dead with the renderer.
-      }
-    }
-    const logged = await waitFor(async () => (sawCrash() ? true : null), CRASH_WAIT_MS)
-    if (logged) return true
-  }
-  return sawCrash()
+async function crashRenderer(app) {
+  return crashMainRenderer({
+    browserPid: app.pid,
+    readLog: () => app.log(),
+    getMainTarget: () => mainTarget(app.port),
+    openSession,
+    listChildProcesses: async (browserPid) => listWindowsChildProcesses(browserPid),
+    killProcess: async (pid) => killExactWindowsProcess(pid)
+  })
 }
 
 async function launch(name, env, userData) {
@@ -249,6 +299,7 @@ async function launch(name, env, userData) {
   child.stderr.on('data', (chunk) => (output += chunk))
   const exited = new Promise((done) => child.once('exit', done))
   return {
+    pid: child.pid,
     dir,
     port,
     log: () => {
@@ -298,9 +349,9 @@ const CLEAR_GLASS = { VIDEORC_GLASS: 'clear' }
       evaluateDefaultLaunch({ mounted: isMounted, glass })
     )
 
-    const crashed = await crashRenderer(app.port, () => app.log())
+    const crashResult = await crashRenderer(app)
     // Always give remount a chance when the log already proves a crash, even
-    // if the CDP helper timed out — otherwise a late log line is discarded.
+    // if the crash helper timed out — otherwise a late log line is discarded.
     const recovered = await waitFor(
       async () =>
         /Reloading the main window/.test(app.log()) && (await readPage(app.port))?.mounted,
@@ -308,12 +359,31 @@ const CLEAR_GLASS = { VIDEORC_GLASS: 'clear' }
     )
     screenshot(join(app.dir, 'screen-2-after-renderer-crash.png'))
     const remounted = Boolean(recovered)
+    let recoveredRendererPid = null
+    if (remounted && app.pid) {
+      try {
+        recoveredRendererPid =
+          selectMainRendererProcess(listWindowsChildProcesses(app.pid), app.pid).process?.pid ??
+          null
+      } catch {
+        // Diagnostic-only; recovery gate relies on remount + backend.log.
+      }
+    }
     const log = app.log()
+    const crashed = crashResult.crashed || /Renderer process gone \(/.test(log)
     record(
       'crash-recovery',
-      { crashed: crashed || /Renderer process gone \(/.test(log), remounted },
+      {
+        crashed,
+        remounted,
+        method: crashResult.method,
+        rendererPid: crashResult.rendererPid,
+        recoveredRendererPid,
+        pidExited: crashResult.pidExited,
+        crashDiagnostics: crashResult.diagnostics
+      },
       evaluateCrashRecovery({
-        crashed: crashed || /Renderer process gone \(/.test(log),
+        crashed,
         remounted,
         log
       })
