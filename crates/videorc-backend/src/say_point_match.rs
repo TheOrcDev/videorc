@@ -80,7 +80,7 @@ impl FracRect {
 }
 
 /// Overwrite a string's initialized heap bytes with zeroes before freeing them
-/// so recognized screen text does not linger in freed allocator memory.
+/// so finalized screen-text buffers do not linger in freed allocator memory.
 pub(crate) fn wipe_string(text: &mut String) {
     // SAFETY: `0..text.len()` are initialized bytes owned exclusively by
     // `text`; zeroes are valid UTF-8, and volatile writes plus a compiler
@@ -299,27 +299,41 @@ fn is_error_word(word: &str) -> bool {
 }
 
 /// Fold a word for comparison: lower case, letters and digits only.
+/// Pre-computes the exact UTF-8 byte length so the buffer never reallocates
+/// and leaves unwiped intermediate copies on the heap.
 pub fn fold(word: &str) -> String {
-    word.chars()
+    let byte_len: usize = word
+        .chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
-        .collect()
+        .map(char::len_utf8)
+        .sum();
+    let mut out = String::with_capacity(byte_len);
+    for ch in word
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+    {
+        out.push(ch);
+    }
+    out
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
-    let mut b: Vec<char> = b.chars().collect();
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    let mut current = vec![0; b.len() + 1];
+    let mut b_chars = Vec::with_capacity(b.chars().count());
+    b_chars.extend(b.chars());
+    let mut previous: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut current = vec![0; b_chars.len() + 1];
     for (i, ca) in a.chars().enumerate() {
         current[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
+        for (j, cb) in b_chars.iter().enumerate() {
             let substitute = previous[j] + usize::from(ca != *cb);
             current[j + 1] = substitute.min(previous[j + 1] + 1).min(current[j] + 1);
         }
         std::mem::swap(&mut previous, &mut current);
     }
-    let distance = previous[b.len()];
-    wipe_chars(&mut b);
+    let distance = previous[b_chars.len()];
+    wipe_chars(&mut b_chars);
     distance
 }
 

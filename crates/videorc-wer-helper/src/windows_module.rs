@@ -77,9 +77,9 @@ pub fn register(helper_dll: &Path, dump_directory: &Path) -> Result<u32, String>
 /// Minidump flags shared by `windows_crash_dump.rs` and this WER helper.
 ///
 /// Omits `MiniDumpWithIndirectlyReferencedMemory` and all heap/data-segment
-/// flags so text read from the user's screen never lands in crash dumps while
-/// stacks, thread info, and loaded/unloaded modules (including CodeView PDB
-/// records) stay intact.
+/// flags so heap memory is left out of crash dumps while thread stacks, thread
+/// info, and loaded/unloaded modules (including CodeView PDB records) stay
+/// intact.
 pub const fn crash_dump_type() -> MINIDUMP_TYPE {
     let dump_type = MINIDUMP_TYPE(MiniDumpWithUnloadedModules.0 | MiniDumpWithThreadInfo.0);
     assert!(dump_type.0 == crate::CRASH_DUMP_TYPE_BITS);

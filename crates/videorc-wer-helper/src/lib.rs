@@ -35,11 +35,26 @@ pub const DUMP_DIRECTORY_CAPACITY: usize = 520;
 ///
 /// Heap and indirectly referenced memory flags (such as
 /// `MiniDumpWithIndirectlyReferencedMemory`, `MiniDumpWithFullMemory`, and
-/// `MiniDumpWithDataSegs`) are intentionally excluded so screen text read by
-/// Point (and other heap data) never lands in `backend-dumps\*.dmp`. Thread
-/// stacks, CPU contexts, exception records, loaded/unloaded modules, and
-/// CodeView PDB records stay intact so crashes still symbolicate.
+/// `MiniDumpWithDataSegs`) are intentionally excluded so heap memory—including
+/// text read from the user's screen—is left out of `backend-dumps\*.dmp`.
+/// Thread stacks, CPU contexts, exception records, loaded/unloaded modules,
+/// and CodeView PDB records stay intact so crashes still symbolicate.
 pub const CRASH_DUMP_TYPE_BITS: i32 = 0x0000_0020 | 0x0000_1000;
+
+/// `MINIDUMP_TYPE` bits that pull heap, data segments, or indirectly
+/// referenced memory into a minidump. Any dump whose header carries one of
+/// these bits was written without this fix (0.39.11 and older used
+/// `MiniDumpWithIndirectlyReferencedMemory`, `0x40`).
+pub const FORBIDDEN_DUMP_MEMORY_BITS: u64 = 0x0000_0001 // MiniDumpWithDataSegs
+    | 0x0000_0002 // MiniDumpWithFullMemory
+    | 0x0000_0040 // MiniDumpWithIndirectlyReferencedMemory
+    | 0x0000_0100 // MiniDumpWithProcessThreadData
+    | 0x0000_0200 // MiniDumpWithPrivateReadWriteMemory
+    | 0x0001_0000; // MiniDumpWithPrivateWriteCopyMemory
+
+/// One-time marker written in `backend-dumps` after removing legacy dumps from
+/// versions without this fix (0.39.11 and older).
+pub const LEGACY_DUMP_CLEANUP_MARKER: &str = ".legacy-dumps-cleaned-v1";
 
 /// `WerSetFlags` bits for `videorc-backend`: `WER_FAULT_REPORTING_FLAG_NOHEAP`
 /// (`0x1`) | `WER_FAULT_REPORTING_NO_UI` (`0x20`) |
@@ -99,6 +114,144 @@ pub fn helper_dump_file_name(pid: u32) -> String {
     format!("videorc-backend-{pid}-wer.dmp")
 }
 
+/// Whether `name` matches the exact file name pattern written by
+/// `windows_crash_dump.rs` (`videorc-backend-<pid>.dmp`) or
+/// `videorc_wer_helper.dll` (`videorc-backend-<pid>-wer.dmp`).
+pub fn is_backend_dump_file_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("videorc-backend-") else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".dmp") else {
+        return false;
+    };
+    let pid = stem.strip_suffix("-wer").unwrap_or(stem);
+    !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn open_file_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+fn write_cleanup_marker(marker: &std::path::Path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let _ = options.open(marker);
+}
+
+/// One-time cleanup on the first start after updating past 0.39.11: removes
+/// only Videorc's own dump files (`videorc-backend-<pid>.dmp` and
+/// `videorc-backend-<pid>-wer.dmp`) directly inside `directory` whose `MDMP`
+/// header carries heap or indirectly-referenced-memory flags (written by
+/// versions without this fix).
+///
+/// Never follows symlinks or reparse points, never recurses, leaves new dumps
+/// and foreign/text/JSON files intact, and swallows every I/O error so startup
+/// is never blocked. Returns the count of removed dump files.
+pub fn cleanup_legacy_dumps(directory: &std::path::Path) -> usize {
+    let Ok(dir_meta) = std::fs::symlink_metadata(directory) else {
+        return 0;
+    };
+    if !dir_meta.file_type().is_dir() || is_link_or_reparse_point(&dir_meta) {
+        return 0;
+    }
+    let marker = directory.join(LEGACY_DUMP_CLEANUP_MARKER);
+    if std::fs::symlink_metadata(&marker).is_ok() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+
+    let mut removed = 0usize;
+    let mut all_removed = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_backend_dump_file_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || is_link_or_reparse_point(&meta) {
+            continue;
+        }
+        let mut header = [0_u8; 32];
+        let is_legacy = match open_file_no_follow(&path) {
+            Ok(mut file) => {
+                let safe_handle = file.metadata().is_ok_and(|open_meta| {
+                    open_meta.file_type().is_file() && !is_link_or_reparse_point(&open_meta)
+                });
+                if !safe_handle {
+                    false
+                } else {
+                    use std::io::Read;
+                    file.read_exact(&mut header).is_ok()
+                        && minidump::is_legacy_leaky_dump_header(&header)
+                }
+            }
+            Err(_) => {
+                all_removed = false;
+                false
+            }
+        };
+        if !is_legacy {
+            continue;
+        }
+        // Re-check before unlinking so we never remove a symlink or directory.
+        let still_regular_file = std::fs::symlink_metadata(&path).is_ok_and(|current| {
+            current.file_type().is_file() && !is_link_or_reparse_point(&current)
+        });
+        if !still_regular_file {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        } else {
+            all_removed = false;
+        }
+    }
+
+    if all_removed {
+        write_cleanup_marker(&marker);
+    }
+    removed
+}
+
 #[cfg(windows)]
 mod windows_module;
 
@@ -146,6 +299,22 @@ pub mod minidump {
 
     fn has_range(bytes: &[u8], rva: usize, size: usize) -> bool {
         size > 0 && rva.checked_add(size).is_some_and(|end| end <= bytes.len())
+    }
+
+    /// Whether the first 32 bytes are a valid `MDMP` minidump header whose
+    /// `Flags` include heap or indirectly referenced memory (as written by
+    /// 0.39.11 and older).
+    pub fn is_legacy_leaky_dump_header(header: &[u8]) -> bool {
+        let Some(signature) = read_u32(header, 0) else {
+            return false;
+        };
+        if signature != SIGNATURE {
+            return false;
+        }
+        let Some(flags) = read_u64(header, 24) else {
+            return false;
+        };
+        flags & crate::FORBIDDEN_DUMP_MEMORY_BITS != 0
     }
 
     /// Parses the header and key streams of a Windows minidump.
@@ -297,6 +466,7 @@ mod tests {
             | MINI_DUMP_WITH_PROCESS_THREAD_DATA
             | MINI_DUMP_WITH_PRIVATE_READ_WRITE_MEMORY
             | MINI_DUMP_WITH_PRIVATE_WRITE_COPY_MEMORY;
+        assert_eq!(FORBIDDEN_DUMP_MEMORY_BITS, forbidden as u64);
         assert_eq!(CRASH_DUMP_TYPE_BITS & forbidden, 0);
         assert_ne!(CRASH_DUMP_TYPE_BITS & MINI_DUMP_WITH_UNLOADED_MODULES, 0);
         assert_ne!(CRASH_DUMP_TYPE_BITS & MINI_DUMP_WITH_THREAD_INFO, 0);
@@ -307,6 +477,180 @@ mod tests {
         assert_ne!(WER_NO_HEAP_FLAGS_BITS & WER_NOHEAP, 0);
         assert_ne!(WER_NO_HEAP_FLAGS_BITS & WER_NO_UI, 0);
         assert_ne!(WER_NO_HEAP_FLAGS_BITS & WER_NO_HEAP_ON_QUEUE, 0);
+    }
+
+    fn fake_mdmp_header(flags: u64) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(32);
+        bytes.extend_from_slice(b"MDMP");
+        bytes.extend_from_slice(&0xA793_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&32_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&flags.to_le_bytes());
+        bytes
+    }
+
+    fn temp_cleanup_dir(label: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "videorc-wer-cleanup-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn backend_dump_file_name_pattern_is_exact() {
+        assert!(is_backend_dump_file_name("videorc-backend-1234.dmp"));
+        assert!(is_backend_dump_file_name("videorc-backend-1234-wer.dmp"));
+        assert!(!is_backend_dump_file_name("videorc-backend-.dmp"));
+        assert!(!is_backend_dump_file_name("videorc-backend--wer.dmp"));
+        assert!(!is_backend_dump_file_name("videorc-backend-abc.dmp"));
+        assert!(!is_backend_dump_file_name(
+            "videorc-backend-1234-wer-wer.dmp"
+        ));
+        assert!(!is_backend_dump_file_name("videorc-backend-1234.dmp.bak"));
+        assert!(!is_backend_dump_file_name("backend-crashes.json"));
+        assert!(!is_backend_dump_file_name("app-crashes.json"));
+        assert!(!is_backend_dump_file_name("other-1234.dmp"));
+    }
+
+    #[test]
+    fn legacy_dump_cleanup_removes_old_dumps_once() {
+        const LEGACY_FLAGS: u64 = (CRASH_DUMP_TYPE_BITS as u64) | 0x40;
+        let dir = temp_cleanup_dir("once");
+        let old_in_process = dir.join(in_process_dump_file_name(1001));
+        let old_wer = dir.join(helper_dump_file_name(1002));
+        std::fs::write(&old_in_process, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+        std::fs::write(&old_wer, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+
+        assert_eq!(cleanup_legacy_dumps(&dir), 2);
+        assert!(!old_in_process.exists());
+        assert!(!old_wer.exists());
+        assert!(dir.join(LEGACY_DUMP_CLEANUP_MARKER).is_file());
+
+        // Second start: marker is already present, so cleanup does not run again.
+        let later = dir.join(in_process_dump_file_name(1003));
+        std::fs::write(&later, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+        assert_eq!(cleanup_legacy_dumps(&dir), 0);
+        assert!(later.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_dump_stays() {
+        const LEGACY_FLAGS: u64 = (CRASH_DUMP_TYPE_BITS as u64) | 0x40;
+        let fixed_flags = CRASH_DUMP_TYPE_BITS as u64;
+        let dir = temp_cleanup_dir("new-stays");
+        let legacy = dir.join(in_process_dump_file_name(2000));
+        let new_in_process = dir.join(in_process_dump_file_name(2001));
+        let new_wer = dir.join(helper_dump_file_name(2002));
+        std::fs::write(&legacy, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+        std::fs::write(&new_in_process, fake_mdmp_header(fixed_flags)).unwrap();
+        std::fs::write(&new_wer, fake_mdmp_header(fixed_flags)).unwrap();
+
+        assert_eq!(cleanup_legacy_dumps(&dir), 1);
+        assert!(!legacy.exists());
+        assert!(new_in_process.is_file());
+        assert!(new_wer.is_file());
+
+        // A dump written after the first start also stays on later starts.
+        let newer = dir.join(in_process_dump_file_name(2003));
+        std::fs::write(&newer, fake_mdmp_header(fixed_flags)).unwrap();
+        assert_eq!(cleanup_legacy_dumps(&dir), 0);
+        assert!(newer.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_foreign_file_stays() {
+        const LEGACY_FLAGS: u64 = (CRASH_DUMP_TYPE_BITS as u64) | 0x40;
+        let dir = temp_cleanup_dir("foreign-stays");
+        let legacy = dir.join(in_process_dump_file_name(3000));
+        let crash_json = dir.join("backend-crashes.json");
+        let app_json = dir.join("app-crashes.json");
+        let foreign_dmp = dir.join("other-app-3001.dmp");
+        let wrong_pid = dir.join("videorc-backend-notapid.dmp");
+        let text_report = dir.join("videorc-backend-3002.txt");
+        let non_mdmp = dir.join(in_process_dump_file_name(3003));
+        let nested_dir = dir.join(in_process_dump_file_name(3004));
+        let nested_dump = nested_dir.join(in_process_dump_file_name(3005));
+
+        std::fs::write(&legacy, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+        std::fs::write(&crash_json, r#"{"records":[]}"#).unwrap();
+        std::fs::write(&app_json, r#"{"records":[]}"#).unwrap();
+        std::fs::write(&foreign_dmp, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+        std::fs::write(&wrong_pid, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+        std::fs::write(&text_report, "crash summary").unwrap();
+        std::fs::write(&non_mdmp, b"plain text, not a minidump").unwrap();
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(&nested_dump, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+
+        assert_eq!(cleanup_legacy_dumps(&dir), 1);
+        assert!(!legacy.exists());
+        assert!(crash_json.is_file());
+        assert!(app_json.is_file());
+        assert!(foreign_dmp.is_file());
+        assert!(wrong_pid.is_file());
+        assert!(text_report.is_file());
+        assert!(non_mdmp.is_file());
+        assert!(nested_dir.is_dir());
+        assert!(nested_dump.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_ignores_missing_directory_without_error() {
+        let missing = std::env::temp_dir().join(format!(
+            "videorc-wer-cleanup-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert_eq!(cleanup_legacy_dumps(&missing), 0);
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_never_followed_or_removed() {
+        use std::os::unix::fs::symlink;
+
+        const LEGACY_FLAGS: u64 = (CRASH_DUMP_TYPE_BITS as u64) | 0x40;
+        let root = temp_cleanup_dir("symlinks");
+        let dump_dir = root.join("dumps");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&dump_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_dump = outside_dir.join("real.dmp");
+        std::fs::write(&outside_dump, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+        let file_link = dump_dir.join(in_process_dump_file_name(4001));
+        symlink(&outside_dump, &file_link).unwrap();
+
+        assert_eq!(cleanup_legacy_dumps(&dump_dir), 0);
+        assert!(std::fs::symlink_metadata(&file_link).is_ok());
+        assert!(outside_dump.is_file());
+
+        // A symlinked dump directory is also never traversed.
+        let dir_link = root.join("dir-link");
+        let target_dir = root.join("target-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target_dump = target_dir.join(in_process_dump_file_name(4002));
+        std::fs::write(&target_dump, fake_mdmp_header(LEGACY_FLAGS)).unwrap();
+        symlink(&target_dir, &dir_link).unwrap();
+
+        assert_eq!(cleanup_legacy_dumps(&dir_link), 0);
+        assert!(target_dump.is_file());
+        assert!(!target_dir.join(LEGACY_DUMP_CLEANUP_MARKER).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

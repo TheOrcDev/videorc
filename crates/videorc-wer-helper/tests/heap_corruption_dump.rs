@@ -12,7 +12,7 @@
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,23 @@ const CRASH_UTF8_SALT: u32 = 0x51A1_0001;
 const CRASH_UTF16_SALT: u32 = 0x51A1_0002;
 const WORKER_UTF8_SALT: u32 = 0x51A1_0003;
 const WORKER_UTF16_SALT: u32 = 0x51A1_0004;
+
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll WER helper test child") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("WER helper test child did not exit within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
 
 fn helper_dll() -> PathBuf {
     let deps = std::env::current_exe()
@@ -122,7 +139,7 @@ fn a_heap_corruption_crash_leaves_a_helper_dump() {
         .spawn()
         .unwrap();
     let pid = child.id();
-    let status = child.wait().unwrap();
+    let status = wait_with_timeout(&mut child, CHILD_WAIT_TIMEOUT);
     let dump = dump_dir.join(helper_dump_file_name(pid));
     let deadline = Instant::now() + Duration::from_secs(60);
     while !dump.metadata().is_ok_and(|metadata| metadata.len() > 0) && Instant::now() < deadline {

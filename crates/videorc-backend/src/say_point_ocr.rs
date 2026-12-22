@@ -1461,7 +1461,7 @@ mod platform {
                         continue;
                     };
                     words.push(OcrWord {
-                        text: text.to_string_lossy(),
+                        text: hstring_to_single_alloc_string(&text),
                         rect: frac(rect.X, rect.Y, rect.Width, rect.Height),
                     });
                 }
@@ -1471,6 +1471,20 @@ mod platform {
             }
             Ok(lines)
         }
+    }
+
+    /// Converts a WinRT `HSTRING` into a single exact-capacity `String` so no
+    /// intermediate reallocation leaves unwiped pieces on the heap.
+    fn hstring_to_single_alloc_string(text: &HSTRING) -> String {
+        let wide: &[u16] = text;
+        let byte_len: usize = char::decode_utf16(wide.iter().copied())
+            .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8())
+            .sum();
+        let mut out = String::with_capacity(byte_len);
+        for ch in char::decode_utf16(wide.iter().copied()) {
+            out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        out
     }
 
     /// Reads the language's spelling dictionary once, so it is in memory

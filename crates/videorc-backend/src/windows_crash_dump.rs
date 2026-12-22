@@ -7,12 +7,12 @@
 //! supervisor's crash record only has an exit code.
 //!
 //! This installs a top-level unhandled-exception filter that writes one
-//! minidump (stacks, thread info, loaded AND unloaded modules, without heap or
-//! indirectly referenced memory so text read from the user's screen never lands
-//! in the dump) to `%APPDATA%\Videorc\backend-dumps\videorc-backend-<pid>.dmp`,
-//! then returns `EXCEPTION_CONTINUE_SEARCH` so the process still terminates
-//! with the original exception code and the supervisor's restart/crash-record
-//! path is unchanged.
+//! minidump (stacks, thread info, loaded AND unloaded modules, leaving out
+//! heap and indirectly referenced memory) to
+//! `%APPDATA%\Videorc\backend-dumps\videorc-backend-<pid>.dmp`, then returns
+//! `EXCEPTION_CONTINUE_SEARCH` so the process still terminates with the
+//! original exception code and the supervisor's restart/crash-record path is
+//! unchanged.
 //!
 //! The filter never runs for fail-fast terminations (heap corruption,
 //! 0xC0000374), so `install` also registers `videorc_wer_helper.dll` with
@@ -56,10 +56,21 @@ pub fn dump_directory() -> Option<PathBuf> {
 
 /// Install once at startup. Best-effort: failures are logged and ignored.
 pub fn install() {
+    // Ask OS WER not to collect heap dumps even if APPDATA is unset or the
+    // dump directory cannot be created.
+    videorc_wer_helper::disable_wer_heap_dumps();
     let Some(directory) = dump_directory() else {
         tracing::warn!("[crash-dump] APPDATA is unset; native crash dumps disabled");
         return;
     };
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        tracing::warn!(error = %error, "[crash-dump] could not create dump directory");
+        return;
+    }
+    let removed = videorc_wer_helper::cleanup_legacy_dumps(&directory);
+    if removed > 0 {
+        tracing::info!(removed, "[crash-dump] removed legacy crash dumps");
+    }
     if !install_exception_filter(&directory) {
         return;
     }
@@ -80,7 +91,6 @@ fn install_exception_filter(directory: &Path) -> bool {
     if DUMP_PATH.set(wide).is_err() {
         return false; // already installed
     }
-    // Ask OS WER not to collect heap dumps even when the helper DLL is absent.
     videorc_wer_helper::disable_wer_heap_dumps();
     // SAFETY: installs a process-wide filter; the callback only reads statics
     // initialised above and calls async-signal-tolerant Win32 APIs.
@@ -196,9 +206,9 @@ unsafe extern "system" fn dump_writer_thread(_: *mut core::ffi::c_void) -> u32 {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Child, Command, ExitStatus};
     use std::sync::{Arc, Barrier};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use videorc_wer_helper::minidump::{
         build_test_marker, build_test_marker_utf16, contains_marker, parse_summary,
@@ -213,8 +223,13 @@ mod tests {
     use crate::say_point_match::{FracRect, OcrWord};
 
     const CHILD_DIR_ENV: &str = "VIDEORC_CRASH_DUMP_TEXT_TEST_DIR";
+    const CONTROL_DIR_ENV: &str = "VIDEORC_CRASH_DUMP_CONTROL_TEST_DIR";
     const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
     const EXCEPTION_NONCONTINUABLE: u32 = 0x0000_0001;
+    /// Longer than `DUMP_WRITE_TIMEOUT_MS` (20 s) so a healthy child finishes
+    /// its dump while a wedged child is killed and reaped instead of hanging
+    /// the Windows test suite.
+    const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(35);
 
     const CRASH_UTF8_SALT: u32 = 0x72A1_0001;
     const CRASH_UTF16_SALT: u32 = 0x72A1_0002;
@@ -222,6 +237,21 @@ mod tests {
     const WORKER_UTF16_SALT: u32 = 0x72A1_0004;
     const CONTROL_UTF8_SALT: u32 = 0x72A1_0005;
     const CONTROL_UTF16_SALT: u32 = 0x72A1_0006;
+
+    fn wait_with_timeout(child: &mut Child, timeout: Duration, label: &str) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().expect("poll crash test child") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label} did not exit within {timeout:?}");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
 
     fn build_hstring_marker(salt: u32) -> HSTRING {
         let mut wide = build_test_marker_utf16(salt);
@@ -330,11 +360,22 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let status = child.wait().unwrap();
+        let status = wait_with_timeout(&mut child, CHILD_WAIT_TIMEOUT, "crash dump child");
         let dump_path = dump_dir.join(videorc_wer_helper::in_process_dump_file_name(pid));
         let bytes = std::fs::read(&dump_path).unwrap_or_else(|error| {
             panic!("expected crash dump at {}: {error}", dump_path.display())
         });
+        assert!(
+            !videorc_wer_helper::minidump::is_legacy_leaky_dump_header(&bytes),
+            "new fixed-version dump must not be classified as legacy"
+        );
+        // Verify on a real Windows fixed-version dump that one-time legacy
+        // cleanup leaves it intact ("a new dump stays").
+        let foreign = dump_dir.join("backend-crashes.json");
+        std::fs::write(&foreign, r#"{"records":[]}"#).unwrap();
+        assert_eq!(videorc_wer_helper::cleanup_legacy_dumps(&dump_dir), 0);
+        assert!(dump_path.is_file(), "a new dump must stay");
+        assert!(foreign.is_file(), "a foreign file must stay");
         let _ = std::fs::remove_dir_all(&dump_dir);
 
         assert_eq!(
@@ -380,20 +421,8 @@ mod tests {
         }
     }
 
-    /// Positive control: proves that the previous flag
-    /// (`MiniDumpWithIndirectlyReferencedMemory`) captures both UTF-8
-    /// `OcrWord` and UTF-16LE `HSTRING` buffers referenced from a thread stack,
-    /// whereas `videorc_wer_helper::crash_dump_type()` excludes both.
-    #[test]
-    fn control_indirect_memory_flag_captures_live_screen_text_markers() {
-        let dir = std::env::temp_dir().join(format!(
-            "videorc-backend-crash-dump-control-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let control_path = dir.join("control-indirect.dmp");
-
+    fn run_control_child(dump_dir: &Path) -> ! {
+        let control_path = dump_dir.join("control-indirect.dmp");
         let holder_ready = Arc::new(Barrier::new(2));
         let dump_done = Arc::new(Barrier::new(2));
         let holder_ready_bg = Arc::clone(&holder_ready);
@@ -419,9 +448,9 @@ mod tests {
             .encode_wide()
             .chain(Some(0))
             .collect();
-        // SAFETY: writes a minidump of the current process to a fresh temp file
-        // while `holder` is parked with live stack pointers to `word` and
-        // `winrt_word`.
+        // SAFETY: isolated child process writes a minidump of itself to a
+        // fresh temp file while `holder` is parked with live stack pointers to
+        // `word` and `winrt_word`.
         unsafe {
             let file = CreateFileW(
                 PCWSTR(wide_path.as_ptr()),
@@ -450,10 +479,63 @@ mod tests {
         }
         dump_done.wait();
         holder.join().unwrap();
+        std::process::exit(0);
+    }
 
-        let bytes = std::fs::read(&control_path).unwrap();
+    /// Positive control: runs in its own isolated child process (so
+    /// `MiniDumpWriteDump` never suspends threads in the shared test runner)
+    /// and proves that the previous flag
+    /// (`MiniDumpWithIndirectlyReferencedMemory`) captures both UTF-8
+    /// `OcrWord` and UTF-16LE `HSTRING` buffers referenced from a thread stack.
+    #[test]
+    fn control_indirect_memory_flag_captures_live_screen_text_markers() {
+        if let Some(dir) = std::env::var_os(CONTROL_DIR_ENV) {
+            run_control_child(Path::new(&dir));
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "videorc-backend-crash-dump-control-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "windows_crash_dump::tests::control_indirect_memory_flag_captures_live_screen_text_markers",
+                "--nocapture",
+            ])
+            .env(CONTROL_DIR_ENV, &dir)
+            .spawn()
+            .unwrap();
+        let status = wait_with_timeout(&mut child, CHILD_WAIT_TIMEOUT, "control dump child");
+        let control_path = dir.join("control-indirect.dmp");
+        let bytes = std::fs::read(&control_path).unwrap_or_else(|error| {
+            panic!(
+                "expected control dump at {}: {error}",
+                control_path.display()
+            )
+        });
+        assert!(
+            videorc_wer_helper::minidump::is_legacy_leaky_dump_header(&bytes),
+            "real dump with MiniDumpWithIndirectlyReferencedMemory must be classified as legacy"
+        );
+        // Verify on a real Windows legacy dump that one-time cleanup removes
+        // Videorc's matching dump name while keeping foreign files.
+        let legacy_named = dir.join(videorc_wer_helper::in_process_dump_file_name(9001));
+        let foreign = dir.join("other-app-9001.dmp");
+        std::fs::write(&legacy_named, &bytes).unwrap();
+        std::fs::write(&foreign, &bytes).unwrap();
+        assert_eq!(videorc_wer_helper::cleanup_legacy_dumps(&dir), 1);
+        assert!(!legacy_named.exists(), "legacy dump must be removed once");
+        assert!(foreign.is_file(), "foreign dump file must stay");
         let _ = std::fs::remove_dir_all(&dir);
 
+        assert!(
+            status.success(),
+            "control dump child must exit cleanly, got {status}"
+        );
         let utf8_marker = build_test_marker(CONTROL_UTF8_SALT);
         let utf16_marker = build_test_marker(CONTROL_UTF16_SALT);
         assert!(
