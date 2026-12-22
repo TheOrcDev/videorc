@@ -758,6 +758,13 @@ fn record_screen_capture_callback_status(
     if status.counts_as_dropped_frame() {
         guard.dropped_frames = guard.dropped_frames.saturating_add(1);
     }
+    if !matches!(
+        status,
+        ScreenCaptureFrameStatus::Complete | ScreenCaptureFrameStatus::Idle
+    ) {
+        // Only Idle says the screen is as the last frame left it.
+        forget_kept_picture(&mut guard);
+    }
     status.is_valid_current_image()
 }
 
@@ -1472,6 +1479,16 @@ fn publish_gated_bgra_frame(
     )
 }
 
+/// The picture kept while hidden may not be the screen any more: it is never
+/// put on air (plan 210 D8). The still that stays after a Show is then not
+/// the screen either, so the capture vouches for nothing until its next frame
+/// ([`note_picture_current`]).
+fn forget_kept_picture(guard: &mut PreviewScreenShared) {
+    if guard.held_live.take().is_some() {
+        guard.newest_frame_lost = true;
+    }
+}
+
 /// The Notes gate (`protected_windows`) for one frame, before Hide screen's.
 /// A frame it drops still says the screen changed, so the picture kept while
 /// hidden is no longer the screen: it goes too. An idle callback after the
@@ -1486,7 +1503,7 @@ fn admit_past_protected_windows(
 ) -> FrameVerdict {
     let verdict = guard.protected.admit(captured_at, now, answer);
     if verdict != FrameVerdict::Publish {
-        guard.held_live = None;
+        forget_kept_picture(guard);
     }
     verdict
 }
@@ -1611,13 +1628,14 @@ fn frost_cpu_store_now(guard: &mut PreviewScreenShared) -> bool {
 }
 
 /// A complete picture the capture delivered but nobody can use: the stored
-/// one is no longer the newest.
+/// one is no longer the newest, nor is the one kept while hidden.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn lose_screen_frame(shared: &StdMutex<PreviewScreenShared>) {
     let mut guard = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+    guard.held_live = None;
     guard.newest_frame_lost = true;
 }
 
@@ -1630,6 +1648,7 @@ fn note_discarded_swap_frame(guard: &mut PreviewScreenShared) {
         .swap_attribution
         .is_some_and(|swap| guard.capture_generation != swap.next_generation)
     {
+        guard.held_live = None;
         guard.newest_frame_lost = true;
     }
 }
@@ -8382,7 +8401,7 @@ mod macos {
             CMClock, CMSampleTimingInfo, CMVideoFormatDescription,
             CMVideoFormatDescriptionCreateForImageBuffer, kCMTimeInvalid,
         };
-        use objc2_core_video::{CVPixelBuffer, CVPixelBufferCreate};
+        use objc2_core_video::{CVPixelBuffer, CVPixelBufferCreate, kCVPixelFormatType_32ARGB};
 
         use super::*;
         use crate::screen_privacy::ScreenPrivacyStore as _;
@@ -8395,16 +8414,13 @@ mod macos {
         /// A grey 64×36 picture ScreenCaptureKit would hand over now, with
         /// the frame status it would carry.
         fn sample(grey: u8, status: i64) -> CFRetained<CMSampleBuffer> {
+            sample_in(kCVPixelFormatType_32BGRA, grey, status)
+        }
+
+        fn sample_in(pixel_format: u32, grey: u8, status: i64) -> CFRetained<CMSampleBuffer> {
             let mut buffer: *mut CVPixelBuffer = std::ptr::null_mut();
             let made = unsafe {
-                CVPixelBufferCreate(
-                    None,
-                    64,
-                    36,
-                    kCVPixelFormatType_32BGRA,
-                    None,
-                    NonNull::from(&mut buffer),
-                )
+                CVPixelBufferCreate(None, 64, 36, pixel_format, None, NonNull::from(&mut buffer))
             };
             assert_eq!(made, 0);
             let buffer = unsafe { CFRetained::from_raw(NonNull::new(buffer).unwrap()) };
@@ -8471,10 +8487,18 @@ mod macos {
             Some(latest.storage_identity()) == guard.still_identity
         }
 
-        /// Hide, something private on screen, then (with `notes`) Notes opens
-        /// and the frame of that change is dropped; Show, and the screen
-        /// stands still. Whether the hidden still is on air after that.
-        fn show_on_a_screen_that_stands_still(notes: bool) -> bool {
+        #[derive(PartialEq)]
+        enum Between {
+            Nothing,
+            /// Notes opens, and the frame of that change is dropped.
+            NotesOpens,
+            /// A frame in a pixel format the capture can't read.
+            Unreadable,
+        }
+
+        /// Hide, something private on screen, then `between`; Show, and the
+        /// screen stands still. Whether the hidden still is on air after that.
+        fn show_on_a_screen_that_stands_still(between: Between) -> bool {
             let pause = || std::thread::sleep(Duration::from_millis(5));
             let gate = Arc::new(ScreenPrivacyGate::default());
             let windows = Arc::new(ProtectedWindows::default());
@@ -8493,7 +8517,7 @@ mod macos {
             copy_sample_buffer(&sample(0xff, COMPLETE), &shared);
             assert!(still_is_on_air(&shared));
             assert!(shared.lock().unwrap().held_live.is_some());
-            if notes {
+            if between == Between::NotesOpens {
                 // Notes opens and the filter has just taken it: a frame from
                 // now can still come from the old filter, so it is dropped.
                 windows.declare(vec![NOTES]);
@@ -8506,6 +8530,14 @@ mod macos {
                 drop(guard);
                 copy_sample_buffer(&sample(0x20, COMPLETE), &shared);
                 assert_eq!(shared.lock().unwrap().frames_captured, before, "dropped");
+            }
+            if between == Between::Unreadable {
+                let before = shared.lock().unwrap().dropped_frames;
+                copy_sample_buffer(
+                    &sample_in(kCVPixelFormatType_32ARGB, 0x20, COMPLETE),
+                    &shared,
+                );
+                assert_eq!(shared.lock().unwrap().dropped_frames, before + 1);
             }
             pause();
             gate.show();
@@ -8525,12 +8557,14 @@ mod macos {
         fn a_show_after_notes_opened_while_hidden_keeps_the_still_on_a_still_screen() {
             // The control: nothing was dropped, so the kept picture is the
             // screen, and the idle callback puts it back.
-            assert!(!show_on_a_screen_that_stands_still(false));
+            assert!(!show_on_a_screen_that_stands_still(Between::Nothing));
             // A frame was dropped: the kept picture is from the hidden time.
-            assert!(
-                show_on_a_screen_that_stands_still(true),
-                "a picture of the hidden span is on air after the show"
-            );
+            for between in [Between::NotesOpens, Between::Unreadable] {
+                assert!(
+                    show_on_a_screen_that_stands_still(between),
+                    "a picture of the hidden span is on air after the show"
+                );
+            }
         }
     }
 
@@ -11691,6 +11725,9 @@ mod tests {
             still,
             "a picture of the hidden span is on air after the show"
         );
+        // Nor does the capture vouch for the still that waits (#3319).
+        note_picture_current(&mut shared, after_show);
+        assert_ne!(shared.confirmed_current_at, Some(after_show));
         // The filter holds Notes: the next frame shows the screen again.
         shared.protected.change_done(Some(1), &[NOTES], after_show);
         let next = after_show + Duration::from_secs(1);
@@ -11702,6 +11739,84 @@ mod tests {
             shared.frame_store.latest().unwrap().bytes,
             privacy_stripes(1)
         );
+    }
+
+    /// The same for every other callback that is not "nothing changed": the
+    /// kept picture may not be the screen any more, so no idle callback after
+    /// the Show puts it back.
+    #[test]
+    fn a_dropped_or_unreadable_frame_never_lets_a_show_bring_back_the_hidden_span() {
+        use ScreenCaptureFrameStatus::{Blank, Idle, Started, Stopped, Suspended, Unknown};
+        type Between = Box<dyn Fn(&Arc<StdMutex<PreviewScreenShared>>)>;
+        let status = |status| -> Between {
+            Box::new(move |shared: &Arc<StdMutex<PreviewScreenShared>>| {
+                record_screen_capture_callback_status(shared, Instant::now(), status);
+            })
+        };
+        let cases: Vec<(&str, bool, Between)> = vec![
+            ("idle: the kept picture is the screen", true, status(Idle)),
+            ("blank", false, status(Blank)),
+            ("suspended", false, status(Suspended)),
+            ("started", false, status(Started)),
+            ("stopped", false, status(Stopped)),
+            ("unknown", false, status(Unknown)),
+            (
+                "unreadable",
+                false,
+                Box::new(|shared: &Arc<StdMutex<PreviewScreenShared>>| lose_screen_frame(shared)),
+            ),
+            (
+                "not known from which screen, in a switch",
+                false,
+                Box::new(|shared: &Arc<StdMutex<PreviewScreenShared>>| {
+                    let mut guard = shared.lock().unwrap();
+                    let previous = guard.capture_generation;
+                    guard.swap_attribution = Some(SwapAttribution {
+                        next_rect: Some((100.0, 0.0, 64.0, 36.0)),
+                        previous_rect: Some((0.0, 0.0, 64.0, 36.0)),
+                        next_generation: previous + 1,
+                        previous_generation: previous,
+                        frames_left: 5,
+                    });
+                    assert_eq!(frame_capture_generation(&mut guard, None), None);
+                    note_discarded_swap_frame(&mut guard);
+                    // The switch failed: the target before runs on.
+                    disarm_capture_generation(&mut guard);
+                }),
+            ),
+        ];
+        for (name, comes_back, between) in cases {
+            let gate = Arc::new(ScreenPrivacyGate::default());
+            let shared = PreviewScreenShared::with_privacy(Arc::clone(&gate)).into_shared();
+            let publish = |sequence, bytes| {
+                publish_gated_bgra_frame(
+                    &mut shared.lock().unwrap(),
+                    sequence,
+                    PRIVACY_W,
+                    PRIVACY_H,
+                    bytes,
+                    Instant::now(),
+                );
+            };
+            publish(1, privacy_stripes(0));
+            gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+            assert!(frost_cpu_store_now(&mut shared.lock().unwrap()));
+            publish(2, privacy_white());
+            assert!(shared.lock().unwrap().held_live.is_some(), "{name}");
+            between(&shared);
+            gate.show();
+            let after_show = gate.view().shown_at.unwrap() + Duration::from_millis(1);
+            confirm_screen_current_at(&shared, after_show);
+            let on_air = shared.lock().unwrap().frame_store.latest().unwrap();
+            assert_eq!(on_air.bytes == privacy_white(), comes_back, "{name}");
+            // The still is not the screen after a Show, so the capture's word
+            // is never taken for it (#3319).
+            assert_eq!(
+                shared.lock().unwrap().confirmed_current_at == Some(after_show),
+                comes_back,
+                "{name}"
+            );
+        }
     }
 
     /// The Show edge's other proof: the capture's first frame taken after
