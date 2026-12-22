@@ -75,6 +75,7 @@ jobs:
         uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97
         with:
           shared-key: gpui-windows-runner
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: true
 
       - name: Set up pnpm

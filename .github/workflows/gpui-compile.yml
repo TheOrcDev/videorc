@@ -58,6 +58,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: gpui-compile-linux
+          # Only main saves; PRs (including drafts) and non-main dispatches
+          # restore main's cache without burning GitHub's 10 GB cache limit.
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: true
 
       - name: Compile GPUI and test targets without running tests
@@ -134,6 +137,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: gpui-compile-windows
+          # Only main dispatches save; non-main test dispatches restore only.
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: true
 
       - name: Compile GPUI and test targets without running tests

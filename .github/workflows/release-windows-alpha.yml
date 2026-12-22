@@ -179,6 +179,7 @@ jobs:
         with:
           shared-key: release-windows-debug-gates-v1
           cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: false
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST
       - name: Set up Node
@@ -303,6 +304,7 @@ jobs:
         with:
           shared-key: release-windows-package-v1
           cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: false
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST
       - name: Install dependencies
