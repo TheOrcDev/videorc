@@ -150,6 +150,9 @@ opt-level = 2
 # reports stay symbolicatable after packaging splits symbols outside the
 # bundle (Windows emits .pdb beside the .exe; macOS and Linux packagers split
 # .dSYM / .debug into a sibling symbols/ folder and strip the shipped copies).
+# Do NOT set split-debuginfo = "packed" here: on macOS Cargo writes <name>.dSYM
+# as a relative symlink with underscore DWARF filenames (videorc_backend,
+# videorc_mcp), which breaks package-gpui-macos.mjs's prebuilt dSYM copy.
 # Keep panic = "unwind": app_crash_log.rs (panic_is_fatal) and process.rs rely
 # on tokio worker panics unwinding without killing the app or leaking the
 # backend child process.
