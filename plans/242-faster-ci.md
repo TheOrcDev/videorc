@@ -853,6 +853,15 @@ full. CI numbers come from the PR's own runs (below).
   jobs keep room for a cold cache): JS 15 -> 5 min, Windows JS 45 -> 10,
   Windows desktop shards 30 -> 10, Windows Rust 120 -> 80, installer 45 -> 35,
   Linux 75 -> 60, macOS sentinel 30 -> 20.
+  - **2026-12-22 adjustment (Windows Rust 80 -> 100 min, temporary):** hosted
+    runs grew to 60–77 min as the full suite x3 expanded from ~13 to ~25.1 min
+    (~500 s/pass) and the standalone Point word reading budget step added
+    ~12.3 min (with Clippy 6.5 min, Preview bounds 4 min, ownership loop
+    28.6 min, audits 1 min). Batch 4 (job `158007225217`) hit the 80 min
+    ceiling while saving the cargo cache after every test had passed. Raised
+    temporarily to 100 min so passing release-gate runs stop timing out red;
+    lower back to measured p95 + headroom once the follow-up speed-up PR
+    steadily reduces runtime.
 
 ### After (PR #1406, first run, all 22 checks green)
 
