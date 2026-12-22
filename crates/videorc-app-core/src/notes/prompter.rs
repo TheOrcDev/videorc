@@ -30,7 +30,8 @@ pub const HIDDEN_PAUSES: Duration = Duration::from_secs(1);
 const PACE_EASE: Duration = Duration::from_millis(200);
 /// Never more redraws than this.
 pub const FASTEST: Duration = Duration::from_micros(16_667);
-/// How often a waiting state looks again.
+/// The longest sleep between two looks: well under [`STALL`], or slow text on
+/// a wide page would count each of its own pauses as a stall.
 const WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,7 +339,9 @@ impl Player {
                 }
                 Tick {
                     page: Move::By(by),
-                    again: Some(Duration::from_secs_f32(step / speed.max(0.01)).max(FASTEST)),
+                    again: Some(
+                        Duration::from_secs_f32(step / speed.max(0.01)).clamp(FASTEST, WAIT),
+                    ),
                 }
             }
             Motion::Lines => {
@@ -352,10 +355,11 @@ impl Player {
                         again: Some(left.clamp(FASTEST, WAIT)),
                     };
                 }
-                self.line_time = Duration::ZERO;
+                // What a late timer ran over counts for the next line.
+                self.line_time = (self.line_time - line).min(line);
                 Tick {
                     page: Move::Line,
-                    again: Some(WAIT),
+                    again: Some((line - self.line_time).clamp(FASTEST, WAIT)),
                 }
             }
         }
@@ -393,7 +397,9 @@ impl Default for Settings {
     }
 }
 
-pub fn load_settings(prefs: &WindowPrefsFile) -> Settings {
+/// `reduce_motion` is the system's setting: line by line then, until the
+/// reader picks for themselves.
+pub fn load_settings(prefs: &WindowPrefsFile, reduce_motion: bool) -> Settings {
     let map = prefs.load();
     let wpm = map
         .get("playWordsPerMinute")
@@ -405,7 +411,11 @@ pub fn load_settings(prefs: &WindowPrefsFile) -> Settings {
         .get("playMotion")
         .and_then(Value::as_str)
         .and_then(Motion::parse)
-        .unwrap_or_default();
+        .unwrap_or(if reduce_motion {
+            Motion::Lines
+        } else {
+            Motion::Smooth
+        });
     Settings { wpm, motion }
 }
 
@@ -451,15 +461,22 @@ fn has_no_spaces(letter: char) -> bool {
     )
 }
 
-/// Where Play starts: the caret's line, or the top when the caret is at the
-/// very end (just typed) or only blank lines follow it.
+/// Where Play starts: the caret's line, or the next one with words when that
+/// is blank. The first when the caret is at the very end (just typed) or only
+/// blank lines follow it.
 pub fn start_from(text: &str, caret: usize) -> usize {
     let mut caret = caret.min(text.len());
     while !text.is_char_boundary(caret) {
         caret -= 1;
     }
     if text[caret..].trim().is_empty() {
-        0
+        caret = 0;
+    }
+    let line = text[..caret].rfind('\n').map_or(0, |end| end + 1);
+    let rest = &text[caret..];
+    let end = rest.find('\n').map_or(text.len(), |end| caret + end);
+    if text[line..end].trim().is_empty() {
+        caret + (rest.len() - rest.trim_start().len())
     } else {
         caret
     }
@@ -589,6 +606,52 @@ mod tests {
     }
 
     #[test]
+    fn the_slowest_text_on_a_wide_page_still_moves() {
+        let now = Instant::now();
+        // 60 words a minute, 21 a line, 26 px a line: a pixel in 0.8 s.
+        let page = Page {
+            line_height: 26.0,
+            words_per_line: 21.0,
+            to_next_step: 1.0,
+            step: 1.0,
+        };
+        let mut player = playing(now);
+        player.change_pace(-100, now);
+        let (mut at, mut moved) = (now, 0.0);
+        while at < now + ms(20_000) {
+            let tick = player.tick(Some(&page), true, at);
+            if let Move::By(by) = tick.page {
+                moved += by;
+            }
+            let again = tick.again.unwrap();
+            assert!(again <= WAIT);
+            // A timer that is late by as much as it slept.
+            at += again + ms(200);
+        }
+        assert!((moved - 24.8).abs() < 1.5, "{moved}");
+    }
+
+    #[test]
+    fn line_by_line_keeps_up_with_short_lines_and_late_timers() {
+        let now = Instant::now();
+        let mut player = playing(now);
+        player.set_motion(Motion::Lines);
+        // One word a line at 300 a minute: 0.2 s a line.
+        player.change_pace(100, now);
+        let page = Page {
+            words_per_line: 1.0,
+            ..PAGE
+        };
+        let (mut at, mut lines) = (now, 0);
+        while at < now + ms(20_000) {
+            let tick = player.tick(Some(&page), true, at);
+            lines += u32::from(tick.page == Move::Line);
+            at += tick.again.unwrap() + ms(8);
+        }
+        assert!((97..=101).contains(&lines), "{lines}");
+    }
+
+    #[test]
     fn a_stall_moves_nothing_and_sleep_pauses() {
         let now = Instant::now();
         let mut player = playing(now);
@@ -706,6 +769,9 @@ mod tests {
         assert_eq!(start_from(text, 7), 0, "only blank lines after it");
         assert_eq!(start_from("žluť", 1), 0, "inside a letter");
         assert_eq!(start_from("", 9), 0);
+        assert_eq!(start_from("\n\nHello", 0), 2, "blank lines at the start");
+        assert_eq!(start_from("\n\nHello", 7), 2);
+        assert_eq!(start_from("One\n\n\nTwo", 4), 6, "a blank line");
     }
 
     #[test]
@@ -721,14 +787,14 @@ mod tests {
     fn settings_round_trip_beside_the_text_and_never_touch_an_unreadable_file() {
         let dir = tempfile::tempdir().unwrap();
         let prefs = WindowPrefsFile::new(dir.path(), "notes-window.json", true);
-        assert_eq!(load_settings(&prefs), Settings::default());
+        assert_eq!(load_settings(&prefs, false), Settings::default());
         super::super::save(&prefs, "Hello", super::super::FontScale::Lg).unwrap();
         let settings = Settings {
             wpm: 185,
             motion: Motion::Lines,
         };
         save_settings(&prefs, settings).unwrap();
-        assert_eq!(load_settings(&prefs), settings);
+        assert_eq!(load_settings(&prefs, false), settings);
         assert_eq!(super::super::load(&prefs).unwrap().0, "Hello");
 
         std::fs::write(
@@ -737,12 +803,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            load_settings(&prefs),
+            load_settings(&prefs, false),
             Settings {
                 wpm: WPM_MAX,
                 motion: Motion::Smooth
             }
         );
+
+        std::fs::write(prefs.path(), "{}").unwrap();
+        assert_eq!(load_settings(&prefs, true).motion, Motion::Lines);
+        save_settings(&prefs, Settings::default()).unwrap();
+        assert_eq!(load_settings(&prefs, true).motion, Motion::Smooth, "picked");
 
         std::fs::write(prefs.path(), "{not json").unwrap();
         assert!(save_settings(&prefs, settings).is_err());
