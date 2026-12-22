@@ -880,6 +880,12 @@ fn main() -> Result<()> {
         cx.on_app_quit(move |cx| {
             // The ring light's panel goes at once, before anything slower.
             ring_light::quit(cx);
+            // The backend may take some seconds (a take to finalize, a stream
+            // report to send), and this thread waits for it: no window stays
+            // on screen frozen meanwhile. On Linux GPUI closes the windows
+            // when these observers return, so the wait comes after the run
+            // loop, below (a Wayland client can't hide a window itself).
+            app::exit::hide_windows_for_quit(cx);
             // The preview releases its lease and destroys its surface while
             // the backend still answers.
             app::remote_keys::stop_taken_preview(&quit_preview, |preview| {
@@ -890,15 +896,17 @@ fn main() -> Result<()> {
             // `removeStatusItem:`, which would forget its ⌘-drag position
             // (plan 265).
             sleep::release(&quit_guard);
-            let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
-            quit_instance.borrow_mut().take();
-            quit_permissions.relaunch_if_requested();
-            // A ready update installs once the app is gone, and never over a
-            // backend that didn't confirm its stop.
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            app::update_feed::apply_at_quit(backend_stopped);
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let _ = backend_stopped;
+            if !cfg!(target_os = "linux") {
+                let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
+                quit_instance.borrow_mut().take();
+                quit_permissions.relaunch_if_requested();
+                // A ready update installs once the app is gone, and never
+                // over a backend that didn't confirm its stop.
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                app::update_feed::apply_at_quit(backend_stopped);
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let _ = backend_stopped;
+            }
             async {}
         })
         .detach();

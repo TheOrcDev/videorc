@@ -976,6 +976,18 @@ pub(crate) fn drop_other_accounts(
     Ok(dropped)
 }
 
+/// The streamer signed out: no report waits for anyone. Done inside
+/// `account.sign_out`, so it holds even when the app quits right after.
+pub(crate) fn drop_at_sign_out(state: &AppState) {
+    match drop_other_accounts(&state.database, None, Utc::now()) {
+        Ok(0) => {}
+        Ok(dropped) => {
+            tracing::info!("Stream report: signed out; dropped {dropped} queued report(s).");
+        }
+        Err(error) => tracing::warn!("Stream report: {error:#}"),
+    }
+}
+
 /// The destinations a session went live to, when the observer saw them.
 fn saved_platforms(database: &Database, session_id: &str) -> Vec<StreamPlatform> {
     let Ok(conn) = database.lock() else {
@@ -1183,8 +1195,8 @@ pub(crate) async fn deliver(
         );
         Delivery::Wait(now + TimeDelta::from_std(RETRY_MAX).unwrap_or(TimeDelta::minutes(30)))
     };
-    // A sign-out already dropped the row (`account.changed`). Without one, the
-    // account or its token could not be read, which can pass.
+    // A sign-out already dropped the row (`drop_at_sign_out`). Without one,
+    // the account or its token could not be read, which can pass.
     let Some(web) = web else {
         return wait("the signed-in account could not be read");
     };
@@ -3291,5 +3303,21 @@ mod tests {
         let_observer_run().await;
         assert!(queued_reports(&state.database).unwrap().is_empty());
         observer.abort();
+    }
+
+    /// Signing out and quitting at once: no observer runs here, as when the
+    /// quit beats it to `account.changed`. The row must be gone already.
+    #[tokio::test]
+    async fn signing_out_right_before_a_quit_leaves_no_report_behind() {
+        crate::secrets::scope_memory_secret_store_for_tests();
+        let state = test_state();
+        signed_in_as(&state, "ada@example.com").await;
+        just_ended_interval(&state);
+        let command = json!({ "id": "1", "method": "account.sign_out", "params": {} });
+        let response = crate::handle_text_message(&state, &command.to_string()).await;
+        assert!(response.ok, "{response:?}");
+        assert!(queued_reports(&state.database).unwrap().is_empty());
+        crate::tear_down_after_finalization(&state, async {}).await;
+        assert!(queued_reports(&state.database).unwrap().is_empty());
     }
 }

@@ -12472,6 +12472,9 @@ async fn handle_text_message_with_role(
             }
             let signed_out = account::signed_out_account();
             *state.account_session.lock().await = Some(signed_out.clone());
+            // Here, not on `account.changed`: a quit right after may never
+            // run the observer that hears it.
+            stream_report_email::drop_at_sign_out(state);
             drop(account_transition);
             // Plan 215 A5: the account changed; the chat rows between
             // sessions read the new truth.

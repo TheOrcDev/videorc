@@ -455,3 +455,25 @@ fn publish_on_air(on_air: &tokio::sync::watch::Sender<bool>, guard: &LiveExitGua
     let now = guard.livestream_on_air();
     on_air.send_if_modified(|was| std::mem::replace(was, now) != now);
 }
+
+/// Takes every window off screen, for a quit that is certain: the main thread
+/// then waits for the backend to stop. Hidden, not closed: the windows' own
+/// quit observers still save what was open. Linux needs none of it
+/// (`main.rs` waits after GPUI closed the windows).
+pub fn hide_windows_for_quit(cx: &mut App) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| {
+                #[cfg(target_os = "macos")]
+                crate::platform::macos::hide_window(window);
+                #[cfg(target_os = "windows")]
+                crate::platform::windows::hide_window(window);
+            });
+        }
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::flush_window_changes();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = cx;
+}

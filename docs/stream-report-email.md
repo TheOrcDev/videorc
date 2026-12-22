@@ -41,7 +41,9 @@ The web side (route, email, unsubscribe, privacy copy) is videorc-web's
 6. A clean quit sends what is still waiting, due or not, beside the backend's
    teardown and for at most 5 s (`send_before_quit`). The 60 s only let the
    last viewer and chat rows settle; before this, closing the app inside them
-   held the report until the next launch. What the quit can't send (offline, a
+   held the report until the next launch. The app takes its windows off
+   screen before it waits for the backend, and on Windows it lets a backend
+   that answered the shutdown preparation exit by itself before any kill. What the quit can't send (offline, a
    slow videorc.com, a crash or a forced quit) stays queued for the next
    launch under the same report id, which the web sends once.
 
