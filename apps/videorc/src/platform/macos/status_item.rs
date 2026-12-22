@@ -32,8 +32,9 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate,
-    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu,
+    NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWindow,
+    NSWindowNumberListOptions,
 };
 use objc2_foundation::{NSArray, NSNumber, NSString, NSUserDefaults};
 use serde_json::{Value, json};
@@ -644,8 +645,35 @@ pub fn state_json() -> Result<Value, String> {
             "preferredPosition": preferred_position(),
             "defaultsDomain": defaults_domain(),
             "entries": read_entries(&installed.menu, &installed.target),
+            "app": windows_json(mtm),
         })
     }))
+}
+
+/// Videorc's windows and where they stand, for the smoke's Open Notes and Open
+/// Stream Manager: `order` is every app's window numbers on this Space, front
+/// to back. Numbers only: no other app's name or title is read.
+fn windows_json(mtm: MainThreadMarker) -> Value {
+    let app = NSApplication::sharedApplication(mtm);
+    let windows: Vec<Value> = app
+        .windows()
+        .iter()
+        .filter(|window| !window.title().is_empty())
+        .map(|window| {
+            json!({
+                "title": window.title().to_string(),
+                "number": window.windowNumber(),
+                "key": window.isKeyWindow(),
+                "visible": window.isVisible(),
+                "minimized": window.isMiniaturized(),
+            })
+        })
+        .collect();
+    let order: Vec<i64> =
+        NSWindow::windowNumbersWithOptions(NSWindowNumberListOptions::AllApplications, mtm)
+            .map(|numbers| numbers.iter().map(|number| number.as_i64()).collect())
+            .unwrap_or_default();
+    json!({ "active": app.isActive(), "windows": windows, "order": order })
 }
 
 /// The menu's rows as AppKit has them: words, enabled state, and the

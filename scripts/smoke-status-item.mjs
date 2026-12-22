@@ -664,19 +664,50 @@ try {
   assert.equal(onStream, 'menu-scene-1', 'the Studio must be on the scene the menu chose')
   await mainHidden('the quick actions')
 
-  // Both windows open without the main one.
+  // Each window comes to the front with the app, and only it: with the main
+  // window closed, from the Dock, and with the main window open.
+  const windowNamed = (i, title) => i?.app?.windows?.find((w) => w.title === title)
+  const inFront = (i, title) => {
+    const window = windowNamed(i, title)
+    return i?.app?.active === true && window?.key && window.visible && !window.minimized
+  }
   for (const [title, name] of [
-    ['Open Notes', 'notes'],
-    ['Open Stream Manager', 'streamManager']
+    ['Open Notes', 'Notes'],
+    ['Open Stream Manager', 'Stream Manager']
   ]) {
     await activate(title)
-    await until(
-      () => smokeCommand('os-integration-2-parity-seed'),
-      (s) => s?.windowProtection?.[name]?.open === true,
-      `"${title}" to open its window`
-    )
+    await waitItem((i) => inFront(i, name), `"${title}" to bring ${name} to the front`)
     await sleep(500)
     await mainHidden(`"${title}"`)
+
+    await smokeCommand('app-menu-activate', { path: ['Window', 'Minimize'] })
+    await waitItem((i) => windowNamed(i, name)?.minimized === true, `${name} in the Dock`)
+    await activate(title)
+    await waitItem((i) => inFront(i, name), `"${title}" to bring ${name} back from the Dock`)
+    await sleep(500)
+    await mainHidden(`"${title}" from the Dock`)
+
+    // The main window open: the window asked for comes over it. Whether the main
+    // one stays behind another app is a check by hand: it was just raised here.
+    await activate('Open Videorc')
+    const before = await waitItem(
+      (i) => i?.app?.windows?.some((w) => w.key && !['Notes', 'Stream Manager'].includes(w.title)),
+      'the main window in front'
+    )
+    const main = before.app.windows.find((w) => w.key)
+    await activate(title)
+    const after = await waitItem((i) => inFront(i, name), `"${title}" over the main window`)
+    const order = after.app.order
+    assert.ok(
+      order.indexOf(windowNamed(after, name).number) < order.indexOf(main.number),
+      `${name} must be in front of the main window`
+    )
+    await smokeCommand('os-integration-parity-seed', { closeMain: true })
+    await until(
+      () => smokeCommand('main-window-state'),
+      (s) => s?.visible === false,
+      'the main window closed again'
+    )
   }
   await smokeCommand('notes-window-close')
   await holdForEyes('idle: the menu, a recording from it, the windows, the keyboard and VoiceOver')

@@ -11,7 +11,12 @@ Library, never go live, and never run it while the owner records or streams.
 pnpm smoke:status-item -- --out <a folder of yours>
 ```
 
-It must end with `ALL 9/9 MENU BAR ITEM CHECKS PASSED`. S9 is the new step.
+It must end with `ALL 9/9 MENU BAR ITEM CHECKS PASSED`. S9 is the new step. It
+also covers most of step 2 below: which window is in front with the main window
+closed, with the window minimized, and with the main window open, read from
+AppKit by window number. It brings its own Videorc to the front to do so, as
+its older steps do. Whether the main window stays behind another app is for a
+person: "Open Videorc" has just raised it when the smoke looks.
 
 ## 2. By hand
 
