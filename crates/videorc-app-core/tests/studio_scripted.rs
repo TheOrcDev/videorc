@@ -71,6 +71,8 @@ struct Script {
     /// Every `screen.protectedWindows.set`, and whether it fails.
     protected_windows: Vec<Value>,
     protected_windows_fail: bool,
+    /// How many of the next ones fail.
+    protected_windows_failures: usize,
     /// Idle Camera picks start the picked camera, or stop it for Off.
     camera_requests: Vec<(String, Value)>,
     /// S3.5c: the livestream RPCs' answers by method (one each, in order;
@@ -642,6 +644,10 @@ impl StudioBackend for Scripted {
                     .ok_or_else(|| RpcError::not_connected(method))
             }
             "screen.protectedWindows.set" => {
+                if script.protected_windows_failures > 0 {
+                    script.protected_windows_failures -= 1;
+                    return Err(RpcError::not_connected(method));
+                }
                 if script.protected_windows_fail {
                     return Err(RpcError::not_connected(method));
                 }
@@ -2841,6 +2847,12 @@ async fn a_protected_window_is_told_to_every_backend_before_it_may_show() {
     studio.handle_event(ready()).await;
     assert_eq!(told(&backend).len(), before + 1);
     assert_eq!(told(&backend).last(), Some(&json!({ "windowIds": [9] })));
+
+    // One that stumbles still hears it before its bootstrap goes on.
+    let before = told(&backend).len();
+    backend.script.lock().unwrap().protected_windows_failures = 2;
+    studio.handle_event(ready()).await;
+    assert_eq!(told(&backend).len(), before + 1);
 
     // Nothing hidden any more: an empty list is a list.
     assert!(studio.declare_protected_windows(Vec::new()).await);

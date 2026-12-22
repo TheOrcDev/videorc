@@ -851,8 +851,9 @@ fn main() -> Result<()> {
         } = HideFromStream::install(cx);
         // First the word, which the backend answers at once: a hidden window
         // waits for it before it shows (`hide::when_armed`). On its own loop,
-        // so a filter that is slow to change never holds it up.
-        {
+        // so a filter that is slow to change never holds it up. Only a Mac's
+        // capture leaves windows out by number.
+        if cfg!(target_os = "macos") {
             let studio = studio.clone();
             let mut ids = capture_filter_ids.clone();
             core_handle.spawn(async move {

@@ -22,9 +22,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How long after the stream took a new filter a frame can still come from
-/// the old one.
-pub const FILTER_SETTLE: Duration = Duration::from_millis(50);
+/// How long after the stream said it took a new filter a frame can still come
+/// from the old one: three frames at 30 a second.
+pub const FILTER_SETTLE: Duration = Duration::from_millis(100);
 /// How long after a protected window was last seen on the display a frame is
 /// still held: longer than a frame takes to be handed over, so one captured
 /// just before the window went, and delivered after, never gets through.
@@ -107,8 +107,9 @@ pub struct Question {
 /// The window server's answer to a [`Question`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
-    /// The windows that were asked about.
+    /// The windows that were asked about, and the displays.
     pub windows: Vec<u32>,
+    pub displays: Vec<u32>,
     /// Whether any of them is on the captured display. Unknown is yes.
     pub on_display: bool,
 }
@@ -144,7 +145,8 @@ pub struct CaptureFilterGate {
     notice_sent: bool,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+// Only ScreenCaptureKit's capture asks it anything.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl CaptureFilterGate {
     pub fn new(wanted: Arc<ProtectedWindows>) -> Self {
         Self {
@@ -186,10 +188,13 @@ impl CaptureFilterGate {
     /// nothing: which filter runs is then unknown, and the gate stays at what
     /// both hold until a later change completes.
     pub fn change_done(&mut self, display: Option<u32>, filtered: &[u32], at: Instant) {
-        let gained = filtered.iter().any(|id| !self.filtered.contains(id));
+        // A late frame from before can show a window the old filter lacked,
+        // whatever the stream shows now (one window included).
+        let lacked =
+            self.question().is_some() || filtered.iter().any(|id| !self.filtered.contains(id));
         self.displays = display.into_iter().collect();
         self.filtered = filtered.to_vec();
-        if gained && !self.displays.is_empty() {
+        if lacked {
             self.distrust_until(at + FILTER_SETTLE);
         }
         // Nothing left to hold for: a screen that stands still sends no frame
@@ -221,11 +226,17 @@ impl CaptureFilterGate {
         now: Instant,
         answer: Option<&Answer>,
     ) -> FrameVerdict {
-        if self.displays.is_empty() {
-            return self.publish();
-        }
-        let exposed = self.unfiltered().iter().any(|id| {
-            answer.is_none_or(|answer| answer.on_display || !answer.windows.contains(id))
+        // The answer has to be about every display the stream may show now,
+        // not only the one it showed when the question was asked.
+        let answer = answer.filter(|answer| {
+            self.displays
+                .iter()
+                .all(|display| answer.displays.contains(display))
+        });
+        let exposed = self.question().is_some_and(|question| {
+            question.windows.iter().any(|id| {
+                answer.is_none_or(|answer| answer.on_display || !answer.windows.contains(id))
+            })
         });
         if exposed {
             self.distrust_until(now + SIGHTING_TAIL);
@@ -300,6 +311,7 @@ mod tests {
     fn answer(question: &Question, on_display: bool) -> Answer {
         Answer {
             windows: question.windows.clone(),
+            displays: question.displays.clone(),
             on_display,
         }
     }
@@ -346,6 +358,7 @@ mod tests {
         );
         let stale = Answer {
             windows: vec![7],
+            displays: vec![DISPLAY],
             on_display: false,
         };
         assert_eq!(
@@ -368,7 +381,12 @@ mod tests {
             FrameVerdict::Hold { refresh: false }
         );
         assert_eq!(
-            gate.admit(done + FILTER_SETTLE, done + ms(60), None),
+            gate.admit(done + FILTER_SETTLE, done + ms(110), None),
+            FrameVerdict::Hold { refresh: false }
+        );
+        // Two frames at 30 a second after the stream said it took the filter.
+        assert_eq!(
+            gate.admit(done + ms(67), done + ms(92), None),
             FrameVerdict::Hold { refresh: false }
         );
         let after = done + FILTER_SETTLE + ms(1);
@@ -410,6 +428,40 @@ mod tests {
         ));
         // The change failed: nothing is called, and it stays closed.
         assert!(gate.question().is_some());
+    }
+
+    #[test]
+    fn an_answer_about_the_old_screen_says_nothing_about_the_new_one() {
+        // Neon's review: Notes is on the second screen. The question was asked
+        // while the first was captured, and a switch began before the frame
+        // was judged.
+        let mut gate = gate(&[NOTES]);
+        gate.starts(Some(DISPLAY), &[]);
+        let question = gate.question().unwrap();
+        let not_on_the_first = answer(&question, false);
+        gate.change_begins(Some(SECOND), &[]);
+        let now = Instant::now();
+        assert!(matches!(
+            gate.admit(now, now, Some(&not_on_the_first)),
+            FrameVerdict::Hold { .. }
+        ));
+    }
+
+    #[test]
+    fn a_late_screen_frame_is_held_after_a_switch_to_one_window() {
+        // Neon's review: the window fills the screen, so nothing else tells
+        // the late frame apart.
+        let mut gate = gate(&[NOTES]);
+        gate.starts(Some(DISPLAY), &[]);
+        let captured = Instant::now();
+        gate.change_begins(None, &[]);
+        gate.change_done(None, &[], captured + ms(10));
+        assert_eq!(
+            gate.admit(captured, captured + ms(25), None),
+            FrameVerdict::Hold { refresh: false }
+        );
+        let after = captured + ms(10) + FILTER_SETTLE + ms(1);
+        assert_eq!(gate.admit(after, after, None), FrameVerdict::Publish);
     }
 
     #[test]
@@ -461,7 +513,7 @@ mod tests {
         assert_eq!(gate.take_notice(start + ms(3_000)), None);
         let done = start + ms(3_000);
         gate.change_done(Some(DISPLAY), &[NOTES], done);
-        let after = done + ms(100);
+        let after = done + FILTER_SETTLE + ms(1);
         assert_eq!(gate.admit(after, after, None), FrameVerdict::Publish);
         assert_eq!(gate.take_notice(after), Some(HoldNotice::Released));
         assert_eq!(gate.take_notice(after), None);
@@ -519,6 +571,8 @@ mod tests {
     const DELIVERY_MS: u64 = 25;
     const LIST_MS: u64 = 60;
     const APPLY_MS: u64 = 40;
+    /// The stream says it took a filter this long before frames show it.
+    const LAG_MS: u64 = 66;
 
     impl Capture {
         fn notes_on_screen(&self, at: u64) -> bool {
@@ -546,15 +600,13 @@ mod tests {
                         }
                     }
                     if t == *applied_at {
-                        self.filter_holds_notes = listed.unwrap_or(false);
-                        let filtered: &[u32] = if self.filter_holds_notes {
-                            &[NOTES]
-                        } else {
-                            &[]
-                        };
+                        let filtered: &[u32] = if *listed == Some(true) { &[NOTES] } else { &[] };
                         if let Some(gate) = self.gate.as_mut() {
                             gate.change_done(Some(DISPLAY), filtered, at(t));
                         }
+                    }
+                    if t == *applied_at + LAG_MS {
+                        self.filter_holds_notes = *listed == Some(true);
                         building = None;
                     }
                 }

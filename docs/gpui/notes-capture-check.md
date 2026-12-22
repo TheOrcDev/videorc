@@ -77,5 +77,15 @@ No API moves a window between Spaces, and two cases need eyes:
    either picture: say what they show.
 3. **Two screens.** Record one screen, open Notes on the other: the recording
    must keep moving without a pause, and Notes must show no red alert.
+   Then drag Notes slowly across onto the recorded screen, mid-recording: from
+   the first edge that crosses, no frame shows it.
 4. **Opening feels right.** Notes should come up at once with no capture
-   running, and within a moment during a recording.
+   running, and within a moment during a recording, also while another app is
+   in front (a Stream Deck key or an agent's `open_window`), and with no red
+   alert. Quit with Notes open and launch again: it comes back the same way.
+5. **30 frames a second.** Run the check again with Output at 30 fps. A Mac may
+   hand over a frame or two from the old filter after it says the new one is
+   in; the app allows 100 ms.
+6. **Cost while minimized.** Record at 60 fps with Notes minimized from before
+   Record, and compare the backend's CPU with Notes closed: the capture asks
+   the window server once per frame then, and must not slow down.

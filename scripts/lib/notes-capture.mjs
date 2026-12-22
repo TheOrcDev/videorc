@@ -39,7 +39,15 @@ function sameFrame(a, b) {
 }
 
 /** A pass's verdict. One frame that shows Notes fails the real passes. */
-export function judgeNotesPass({ negative, frames, ratios, worst, moving }) {
+export function judgeNotesPass({
+  negative,
+  frames,
+  ratios,
+  worst,
+  moving,
+  notesWindowId,
+  matched
+}) {
   const failures = []
   if (!(frames > 0)) failures.push('no frame could be read from the recording')
   if (negative) {
@@ -54,6 +62,10 @@ export function judgeNotesPass({ negative, frames, ratios, worst, moving }) {
     if (leaked.length > 0)
       failures.push(
         `${leaked.length} of ${frames} frames show Notes, first at frame ${leaked[0].index} (${leaked[0].ratio}, limit ${MAX_CLEAN_RATIO})`
+      )
+    if (typeof notesWindowId !== 'number' || !matched?.includes(notesWindowId))
+      failures.push(
+        `the capture's filter never took Notes (window ${notesWindowId}, filter holds ${JSON.stringify(matched ?? null)})`
       )
     if (moving < MIN_MOVING_FRAMES)
       failures.push(

@@ -15,7 +15,11 @@ const moved = (step) => frame((bytes) => bytes.fill(200, step * 30, step * 30 + 
 const notes = frame((bytes) => {
   for (let pixel = 0; pixel < 30; pixel += 1) bytes.set(NOTES_MARKER, pixel * 3)
 })
-const read = (frames) => readFrames(Buffer.concat(frames), { width, height, tail: 15 })
+const read = (frames) => ({
+  ...readFrames(Buffer.concat(frames), { width, height, tail: 15 }),
+  notesWindowId: 412,
+  matched: [7, 412]
+})
 const clean = Array.from({ length: 15 }, (_, step) => moved(step))
 
 test('a clean, moving recording passes', () => {
@@ -31,6 +35,14 @@ test('one single frame of Notes fails, and is named', () => {
   const verdict = judgeNotesPass({ negative: false, ...result })
   assert.equal(verdict.pass, false)
   assert.match(verdict.failures[0], /1 of 18 frames show Notes, first at frame 2/)
+})
+
+test('a filter that never took Notes fails, however clean the frames', () => {
+  for (const matched of [[7], null])
+    assert.match(
+      judgeNotesPass({ negative: false, ...read(clean), matched }).failures[0],
+      /never took Notes/
+    )
 })
 
 test('a picture that froze for good fails', () => {

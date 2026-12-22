@@ -1068,6 +1068,8 @@ struct Inner {
 
 /// [`Studio::declare_protected_windows`]'s request.
 pub const PROTECTED_WINDOWS_METHOD: &str = "screen.protectedWindows.set";
+const PROTECTED_WINDOWS_ATTEMPTS: usize = 5;
+const PROTECTED_WINDOWS_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// S2.6c: the exclusion list's bookkeeping.
 #[derive(Default)]
@@ -1921,9 +1923,7 @@ impl<B: StudioBackend> Studio<B> {
                 self.forget_session_output_checks(false);
                 self.publish();
                 // Before anything can start a capture on this backend.
-                if !self.lock().exclusion.declared.is_empty() {
-                    self.send_protected_windows().await;
-                }
+                self.tell_new_backend_protected_windows().await;
                 self.bootstrap(generation).await;
                 // The takeover on air on this backend: a relaunch reads none
                 // and releases a mute the last run left (`takeover_mute`).
@@ -3374,6 +3374,20 @@ impl<B: StudioBackend> Studio<B> {
             matches!(inner.connection, Connection::Connected { .. })
         };
         connected && self.send_protected_windows().await
+    }
+
+    /// A backend that was adopted holds the last app's list, and may be
+    /// recording: it hears this one's, tried a few times, before the
+    /// bootstrap goes on.
+    async fn tell_new_backend_protected_windows(&self) {
+        for attempt in 0..PROTECTED_WINDOWS_ATTEMPTS {
+            if self.lock().exclusion.declared.is_empty() || self.send_protected_windows().await {
+                return;
+            }
+            if attempt + 1 < PROTECTED_WINDOWS_ATTEMPTS {
+                tokio::time::sleep(PROTECTED_WINDOWS_RETRY).await;
+            }
+        }
     }
 
     async fn send_protected_windows(&self) -> bool {

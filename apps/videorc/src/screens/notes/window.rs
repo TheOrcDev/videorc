@@ -225,6 +225,7 @@ pub fn show(cx: &mut App) {
     // which exists only once the window does: open it off screen, and show it
     // when the capture knows it.
     options.show = !OPENS_OFF_SCREEN;
+    options.focus = !OPENS_OFF_SCREEN;
     let opened = cx.open_window(options, move |window, cx| {
         crate::platform::install_title_bar_appearance_sync(window, cx);
         cx.new(|cx| Notes::new(frame, window, cx))
@@ -353,6 +354,13 @@ impl Notes {
         self.capture_protected = self.system_protected && armed;
         if !self.revealed {
             self.revealed = true;
+            // The capture smoke's test picture covers every normal window:
+            // Notes has to come up above it from its first frame.
+            #[cfg(debug_assertions)]
+            if smoke_marker().is_some() {
+                let above = platform::SmokeWindowLevel::ScreenSaver;
+                let _ = platform::current().raise_window(window, above);
+            }
             window.activate_window();
         }
         cx.notify();

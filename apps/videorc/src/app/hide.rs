@@ -162,7 +162,9 @@ async fn wait_until_armed(
 /// `show(true)` whenever the answer does.
 pub fn when_armed(window: &Window, cx: &mut App, mut show: impl FnMut(bool, &mut App) + 'static) {
     let number = platform::current().capture_window_id(window);
-    let mut armed = cx.global::<HideFromStream>().armed.clone();
+    let hide = cx.global::<HideFromStream>();
+    let mut armed = hide.armed.clone();
+    let mut wanted = hide.filter_ids.subscribe();
     cx.spawn(async move |cx| {
         let Some(number) = number else {
             cx.update(|cx| show(false, cx));
@@ -171,7 +173,14 @@ pub fn when_armed(window: &Window, cx: &mut App, mut show: impl FnMut(bool, &mut
         let timeout = cx.background_executor().timer(ARM_TIMEOUT);
         let ready = wait_until_armed(&mut armed, number, timeout).await;
         cx.update(|cx| show(ready, cx));
-        if !ready && wait_until_armed(&mut armed, number, std::future::pending()).await {
+        if ready {
+            return;
+        }
+        // The answer can still come, until the window closes.
+        let closed = async move {
+            let _ = wanted.wait_for(|ids| !ids.contains(&number)).await;
+        };
+        if wait_until_armed(&mut armed, number, closed).await {
             cx.update(|cx| show(true, cx));
         }
     })

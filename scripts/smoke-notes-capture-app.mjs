@@ -125,7 +125,8 @@ async function pass({ way, negative, screenId, outputDirectory, ffmpeg }) {
         width: 640,
         height: 420
       })
-      // Above the test picture, or nothing could leak and nothing is proved.
+      // The app raised it above the test picture as it came up (the marker
+      // env): or nothing could leak and nothing is proved. Checked again.
       await command('raise-window', { role: 'notes', level: 'screen-saver', focus: false })
       return state
     }
@@ -163,7 +164,7 @@ async function pass({ way, negative, screenId, outputDirectory, ffmpeg }) {
       matched,
       ...seen,
       framesWithNotes: ratios.filter((ratio) => ratio >= 0.002).length,
-      ...judgeNotesPass({ negative, ...read })
+      ...judgeNotesPass({ negative, ...read, notesWindowId: notes.windowId, matched })
     }
   } finally {
     await command('notes-window-close').catch(() => undefined)

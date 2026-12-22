@@ -1174,6 +1174,9 @@ pub(crate) mod macos {
 
         use crate::protected_windows::{Rect, rects_overlap};
 
+        if displays.is_empty() {
+            return true;
+        }
         // The array holds the window numbers themselves, not objects: no
         // callbacks (`CGWindowListCreateDescriptionFromArray`).
         let mut numbers: Vec<*const std::ffi::c_void> =
@@ -1207,10 +1210,13 @@ pub(crate) mod macos {
             })
             .collect();
         for index in 0..list.count() {
+            // SAFETY: the index is within the array.
+            let described = unsafe { list.value_at_index(index) };
+            if described.is_null() {
+                return true;
+            }
             // SAFETY: as in `window_presence`: toll-free bridged dictionaries.
-            let window = unsafe {
-                &*(list.value_at_index(index) as *const NSDictionary<NSString, AnyObject>)
-            };
+            let window = unsafe { &*(described as *const NSDictionary<NSString, AnyObject>) };
             // The key is present (true) only while the window is on screen.
             let on_screen = window
                 .objectForKey(ns_string!("kCGWindowIsOnscreen"))
@@ -1245,10 +1251,9 @@ pub(crate) mod macos {
             let Some(place) = place else {
                 return true;
             };
-            if displays
-                .iter()
-                .any(|display| display.2 <= 0.0 || rects_overlap(place, *display))
-            {
+            if displays.iter().any(|display| {
+                display.2 <= 0.0 || display.3 <= 0.0 || rects_overlap(place, *display)
+            }) {
                 return true;
             }
         }

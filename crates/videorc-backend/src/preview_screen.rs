@@ -2020,7 +2020,8 @@ async fn start_preview_screen_with_restart_signal(
         .protected_windows
         .carried(&protected_overlay_window_ids);
     if let Some(window_id) = source.window_id
-        && protected_overlay_window_ids.contains(&window_id)
+        && (protected_overlay_window_ids.contains(&window_id)
+            || state.protected_windows.ids().contains(&window_id))
     {
         let status = status_for_missing_source(
             Some(source.source_id),
@@ -5471,7 +5472,10 @@ impl RoomScreenCapture {
                 .protected_overlay_window_ids
                 .clone(),
         );
-        if window_id.is_some_and(|id| protected_overlay_window_ids.contains(&id)) {
+        if window_id.is_some_and(|id| {
+            protected_overlay_window_ids.contains(&id)
+                || state.protected_windows.ids().contains(&id)
+        }) {
             return Err(
                 "This Videorc window is hidden from capture and cannot be shared.".to_string(),
             );
@@ -6382,6 +6386,10 @@ fn emit_screen_capture_health_event(
 /// A picture held for a private window for longer than a moment is a frozen
 /// recording: say so once, and say when it is over.
 fn say_protected_window_hold(state: &AppState, shared: &Arc<StdMutex<PreviewScreenShared>>) {
+    // Only ScreenCaptureKit's capture holds frames for one.
+    if !cfg!(target_os = "macos") {
+        return;
+    }
     let notice = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -8275,6 +8283,7 @@ mod macos {
         );
         Some(Answer {
             windows: question.windows,
+            displays: question.displays,
             on_display,
         })
     }
@@ -8399,6 +8408,25 @@ mod macos {
                 .as_deref()
                 .unwrap_or_default()
         }
+    }
+
+    /// Whether a protected window the filter doesn't hold is on the display
+    /// the filter is for.
+    fn lacks_a_window_in_sight(
+        config: &NativeScreenPreviewConfig,
+        selected: &SelectedContent,
+    ) -> bool {
+        let Some(display) = captured_display(config) else {
+            return false;
+        };
+        let missing: Vec<u32> = config
+            .protected_overlay_window_ids
+            .iter()
+            .copied()
+            .filter(|id| !selected.filtered_ids().contains(id))
+            .collect();
+        !missing.is_empty()
+            && crate::screen_capture::macos::windows_on_displays(&missing, &[display])
     }
 
     fn screen_rect_of(frame: &CGRect) -> ScreenRect {
@@ -8801,7 +8829,17 @@ mod macos {
                 ),
             };
         let content_ms = started_at.elapsed().as_millis() as u64;
-        let selected = select_content(&content, &config).map_err(startup_failure_reason)?;
+        let mut selected = select_content(&content, &config).map_err(startup_failure_reason)?;
+        if content_cached && lacks_a_window_in_sight(&config, &selected) {
+            // The cached list is from before Notes came up: a filter built
+            // from it would hold the new screen's first frames.
+            let content = load_shareable_content_once_within(
+                ShareableContentQuery::FullOnScreenContent,
+                SCREEN_SWAP_UPDATE_TIMEOUT,
+            )
+            .map_err(startup_failure_reason)?;
+            selected = select_content(&content, &config).map_err(startup_failure_reason)?;
+        }
         let capture_request = select_preview_screen_capture_request(
             &config.source_kind,
             selected.source_width,
