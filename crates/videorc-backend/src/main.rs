@@ -216,6 +216,7 @@ mod microphone_denoise;
 mod microphone_identity;
 mod microphone_reference;
 mod ml_runtime;
+mod model_store;
 mod moments;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod mpeg_ts;
@@ -6683,6 +6684,9 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "virtualCamera.platform.report"
         | "srtInput.set"
         | "srtInput.renewPassphrase"
+        // Plan 278 F3b: `ensure` only starts the download.
+        | "models.ensure"
+        | "models.remove"
         | "htmlOverlays.host.report"
         | "camera.lowLight.set"
         // Plan 258 S3: the smoke's segmentation stall (debug builds only).
@@ -7064,6 +7068,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "screen.privacy.get"
         | "virtualCamera.status"
         | "srtInput.get"
+        | "models.status"
         // Issue #1066: reads the camera control; never waits behind a set.
         | "camera.lowLight.get"
         | "watchdog.alerts.list"
@@ -19223,6 +19228,57 @@ async fn handle_text_message_with_role(
                         params.message,
                     ),
                 ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Plan 278 F3b: the on-device models. Progress and the end of a
+        // download ride `models.changed`. No path or URL is ever answered.
+        "models.status" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "models.status does not accept parameters",
+                )
+            } else {
+                ServerResponse::ok(command.id, state.models.state())
+            }
+        }
+        "models.ensure" => {
+            match serde_json::from_value::<protocol::ModelIdParams>(command.params) {
+                Ok(params) => match state.models.ensure(&params.id).await {
+                    Some(models) => ServerResponse::ok(command.id, models),
+                    None => ServerResponse::error(
+                        command.id,
+                        "unknown-model",
+                        "This version of Videorc has no such model.",
+                    ),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "models.remove" => {
+            match serde_json::from_value::<protocol::ModelIdParams>(command.params) {
+                Ok(params) => match state.models.remove(&params.id).await {
+                    Some(Ok(models)) => ServerResponse::ok(command.id, models),
+                    Some(Err(error)) => {
+                        tracing::warn!("[models] remove failed: {}", error.kind());
+                        ServerResponse::error(
+                            command.id,
+                            "model-remove",
+                            "Videorc couldn't delete this model. Try again.",
+                        )
+                    }
+                    None => ServerResponse::error(
+                        command.id,
+                        "unknown-model",
+                        "This version of Videorc has no such model.",
+                    ),
+                },
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }

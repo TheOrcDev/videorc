@@ -679,9 +679,24 @@ mod remote_role_tests {
         }
     }
 
+    /// Plan 278 F3b: no remote, phone or agent starts a download or reads
+    /// which models are here.
+    #[test]
+    fn the_model_store_is_on_no_allowlist() {
+        for method in ["models.status", "models.ensure", "models.remove"] {
+            assert!(!remote_allowed_method(method), "{method}");
+        }
+        assert!(!crate::remote_lan::LAN_EVENTS.contains(&crate::model_store::MODELS_CHANGED_EVENT));
+        let catalog = include_str!("../../../protocol-fixtures/agent-tools.json");
+        assert!(!catalog.contains("models."), "an agent tool names models.*");
+    }
+
     #[test]
     fn agent_role_reaches_no_websocket_method() {
         for method in [
+            "models.status",
+            "models.ensure",
+            "models.remove",
             "remote.describe",
             "remote.intent",
             "remote.chat.snapshot",

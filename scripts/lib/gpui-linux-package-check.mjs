@@ -205,12 +205,9 @@ export function glibcxxProblems(name, versions, floor = GLIBCXX_FLOOR) {
   if (!limit) throw new Error(`not a GLIBCXX version: ${floor}`)
   const newest = versions.at(-1)
   if (!newest) return []
-  const over =
-    newest[0] - limit[0] || newest[1] - limit[1] || newest[2] - limit[2]
+  const over = newest[0] - limit[0] || newest[1] - limit[1] || newest[2] - limit[2]
   return over > 0
-    ? [
-        `${name} needs GLIBCXX_${newest.join('.')}, newer than ${floor} (Ubuntu 24.04's libstdc++)`
-      ]
+    ? [`${name} needs GLIBCXX_${newest.join('.')}, newer than ${floor} (Ubuntu 24.04's libstdc++)`]
     : []
 }
 
@@ -246,17 +243,17 @@ export function elfSearchPaths(bytes) {
     if (dynamic.type !== SHT_DYNAMIC) continue
     if (dynamic.link >= sectionCount) return null
     const strings = section(dynamic.link)
-    const text = (offset) => {
-      const start = strings.offset + offset
-      const end = buffer.indexOf(0, start)
-      return buffer.subarray(start, end === -1 ? buffer.length : end).toString('utf8')
-    }
+    const inFile = ({ offset, size }) => offset + size <= buffer.length
+    if (!inFile(dynamic) || !inFile(strings)) return null
+    const table = buffer.subarray(strings.offset, strings.offset + strings.size)
     for (let at = dynamic.offset; at + 16 <= dynamic.offset + dynamic.size; at += 16) {
       const tag = buffer.readBigInt64LE(at)
       if (tag === DT_NULL) break
       if (tag !== DT_RUNPATH && tag !== DT_RPATH) continue
-      const value = Number(buffer.readBigUInt64LE(at + 8))
-      const entries = text(value).split(':').filter(Boolean)
+      const start = Number(buffer.readBigUInt64LE(at + 8))
+      const end = table.indexOf(0, start)
+      if (start >= table.length || end === -1) return null
+      const entries = table.toString('utf8', start, end).split(':').filter(Boolean)
       found[tag === DT_RUNPATH ? 'runpath' : 'rpath'].push(...entries)
     }
   }
@@ -269,7 +266,8 @@ export function searchPathProblems(name, paths) {
   const problems = []
   for (const [kind, entries] of Object.entries(paths)) {
     for (const entry of entries) {
-      if (!/^\$(ORIGIN|\{ORIGIN\})(\/|$)/.test(entry)) {
+      const inside = /^\$(ORIGIN|\{ORIGIN\})(\/|$)/.test(entry)
+      if (!inside || entry.split('/').includes('..')) {
         problems.push(
           `${name} has ${kind.toUpperCase()} ${entry}: a shipped library may only search $ORIGIN`
         )

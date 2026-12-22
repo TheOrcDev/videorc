@@ -154,6 +154,7 @@ pub struct SettingsScreen {
     usage: Loaded<UsageStats>,
     /// The SRT input switch's last refusal (plan 255).
     srt_error: Option<String>,
+    models_error: Option<String>,
     remote: Option<RemoteControlStatus>,
     phone: Option<RemoteLanStatus>,
     agents: Option<AgentsStatus>,
@@ -233,6 +234,7 @@ impl SettingsScreen {
                         .map(|scene| (scene.id.clone(), scene.name.clone()))
                         .collect::<Vec<_>>(),
                     state.srt_input.clone(),
+                    state.models.clone(),
                 )
             };
             let mut previous = relevant(&changes.borrow());
@@ -391,6 +393,7 @@ impl SettingsScreen {
             chat: Loaded::default(),
             usage: Loaded::default(),
             srt_error: None,
+            models_error: None,
             remote: None,
             phone: None,
             agents: None,
@@ -609,6 +612,28 @@ impl SettingsScreen {
             let result = job.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = entity.update(cx, |this, cx| {
                 this.srt_error = result.err();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// On-device models: Remove (or Cancel) deletes, Try again downloads.
+    fn change_model(&mut self, id: String, download: bool, cx: &mut Context<Self>) {
+        self.models_error = None;
+        let studio = self.studio.clone();
+        let job = self.runtime.spawn(async move {
+            if download {
+                studio.ensure_model(&id).await
+            } else {
+                studio.remove_model(&id).await
+            }
+        });
+        cx.spawn(async move |entity, cx| {
+            let result = job.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = entity.update(cx, |this, cx| {
+                this.models_error = result.err();
                 cx.notify();
             });
         })

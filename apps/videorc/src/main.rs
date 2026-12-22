@@ -1809,6 +1809,7 @@ mod backend_event_filter_tests {
             "session.log",
             "cohost.act.result",
             "srtInput.changed",
+            "models.changed",
             // Library -> Cloud -> Separate files' progress (bug hunt 3.1).
             "cloud.iso.import",
             "focusZoom.changed",

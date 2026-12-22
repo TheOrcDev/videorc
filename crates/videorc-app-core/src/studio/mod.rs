@@ -116,6 +116,7 @@ pub mod live_audio;
 pub mod live_chat;
 pub mod live_sources;
 pub mod local_storage_import;
+pub mod models;
 pub mod moderation;
 pub mod output_quality;
 pub mod performance_check;
@@ -273,7 +274,7 @@ const NOTICE_CHANNEL_CAPACITY: usize = 64;
 /// The events the Studio reads: the include list for its client socket
 /// (`backend.ready` always arrives, before any filter). The other areas add
 /// theirs as they land (S1.6b to S1.6e).
-pub const STUDIO_EVENTS: [&str; 59] = [
+pub const STUDIO_EVENTS: [&str; 60] = [
     crate::client::names::RECORDING_STATUS,
     crate::client::names::SCENE_CHANGED,
     crate::client::names::DEVICES_CHANGED,
@@ -362,6 +363,8 @@ pub const STUDIO_EVENTS: [&str; 59] = [
     crate::client::names::AGENTS_ACTIVITY,
     // The SRT Camera's signal, for the Go Live ask (`srt_input`).
     srt_input::CHANGED_EVENT,
+    // Settings' On-device models (plan 278 F3b).
+    models::CHANGED_EVENT,
 ];
 
 /// `agents.stop`, the Session line's Stop.
@@ -682,6 +685,8 @@ pub struct StudioSnapshot {
     pub camera_low_light: camera_low_light::CameraLowLightView,
     /// Plan 255: the SRT input setting and its camera's status.
     pub srt_input: srt_input::SrtInputView,
+    /// Plan 278 F3b: the on-device models; `None` until the backend answers.
+    pub models: Option<videorc_protocol::ModelsState>,
     /// The standing-by microphone's last answer (`audio.mic.arm`), while a
     /// meter page wants it: the Sources page's idle "Live level
     /// unavailable" line reads its failed open (P436).
@@ -1020,6 +1025,7 @@ struct Inner {
     entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     low_light: camera_low_light::LowLightCore,
     srt_input: srt_input::SrtInputCore,
+    models: models::ModelsCore,
     /// The standing-by microphone's effect (`audio.mic.arm`).
     warm_mic: warm_microphone::WarmMicCore,
     /// S1.6b part 5c: System audio's issue (by session) and its join latch.
@@ -1416,6 +1422,8 @@ pub struct Studio<B: StudioBackend> {
     remote_lists_kick: Notify,
     /// A new connection wants the SRT input read (`srt_input`).
     srt_input_kick: Notify,
+    /// A new connection wants the on-device models read (`models`).
+    models_kick: Notify,
     /// The takeover on air, for its microphone mute (`takeover_mute`).
     takeover_pending: Mutex<takeover_mute::TakeoverPending>,
     /// The takeover changed or wants reading; the driver commits it.
@@ -1506,6 +1514,7 @@ impl<B: StudioBackend> Studio<B> {
             entitlements: None,
             low_light: camera_low_light::LowLightCore::default(),
             srt_input: srt_input::SrtInputCore::default(),
+            models: models::ModelsCore::default(),
             warm_mic: warm_microphone::WarmMicCore::default(),
             system_audio_issue: None,
             system_audio_join: None,
@@ -1618,6 +1627,7 @@ impl<B: StudioBackend> Studio<B> {
             remote_intent_kick: Notify::new(),
             remote_lists_kick: Notify::new(),
             srt_input_kick: Notify::new(),
+            models_kick: Notify::new(),
             takeover_pending: Mutex::new(takeover_mute::TakeoverPending::default()),
             takeover_kick: Notify::new(),
             takeover_commit: tokio::sync::Mutex::new(()),
@@ -1740,6 +1750,7 @@ impl<B: StudioBackend> Studio<B> {
             () = self.run_remote_intents_when_kicked() => {}
             () = self.read_remote_lists_when_kicked() => {}
             () = self.read_srt_input_when_kicked() => {}
+            () = self.read_models_when_kicked() => {}
             () = self.drive_takeover_mute() => {}
             () = self.drive_chat_overlay() => {}
             () = self.connect_agent_link_when_kicked() => {}
@@ -1907,6 +1918,7 @@ impl<B: StudioBackend> Studio<B> {
                 // events (`remote_lists`).
                 self.kick_remote_lists(false);
                 self.srt_input_kick.notify_one();
+                self.models_kick.notify_one();
                 // Plan 209 S6: register this Studio socket as the agent-intent
                 // listener (`agent.intent.listen`) and read `agents.status`.
                 self.kick_agent_connect();
@@ -2006,8 +2018,10 @@ impl<B: StudioBackend> Studio<B> {
                 // State built from events must be read again. The SRT signal
                 // first: Go Live must not trust it while the rest reads.
                 self.lock().srt_input.mark_stale();
+                self.lock().models.mark_stale();
                 self.publish();
                 self.srt_input_kick.notify_one();
+                self.models_kick.notify_one();
                 let _ =
                     self.handle_dashboard_event(crate::client::names::EVENTS_LAGGED, &Value::Null);
                 self.resync().await;
@@ -2022,6 +2036,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.health.clear_backend();
                     inner.sources.forget_devices();
                     inner.srt_input.forget();
+                    inner.models.forget();
                 }
                 self.forget_remote_connection();
                 self.agent_lock().forget_connection();
@@ -2035,6 +2050,9 @@ impl<B: StudioBackend> Studio<B> {
             BackendEvent::RemoteIntent(envelope) => self.queue_remote_intent(*envelope),
             BackendEvent::Untyped { event, payload } if event == srt_input::CHANGED_EVENT => {
                 self.srt_input_changed(payload);
+            }
+            BackendEvent::Untyped { event, payload } if event == models::CHANGED_EVENT => {
+                self.models_changed(payload);
             }
             // L2's S1.4 adds `ui.settings.changed`; the client passes it on
             // as JSON until the protocol names it.
@@ -4772,6 +4790,7 @@ impl<B: StudioBackend> Studio<B> {
             entitlements: inner.entitlements.clone(),
             camera_low_light: inner.low_light.view.clone(),
             srt_input: inner.srt_input.view.clone(),
+            models: inner.models.state.clone(),
             warm_microphone: inner.warm_mic.status.clone(),
             system_audio,
             takeover_mute_ownership,
