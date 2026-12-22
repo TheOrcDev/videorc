@@ -199,6 +199,9 @@ mod loaded {
     pub struct Runtime {
         version: String,
         environment: Environment,
+        /// `ml_pages` is registered with the environment.
+        #[cfg(target_os = "linux")]
+        own_pages: bool,
         sessions: Mutex<HashMap<&'static str, Arc<Mutex<Session>>>>,
     }
 
@@ -304,9 +307,16 @@ mod loaded {
             .with_global_thread_pool(threads)
             .build()
             .map_err(|error| Unavailable::Broken(error.to_string()))?;
+        // Without it a downloaded model still runs, and holds more memory.
+        #[cfg(target_os = "linux")]
+        let own_pages = crate::ml_pages::register(&environment)
+            .inspect_err(|why| tracing::warn!(%why, "ONNX Runtime kept its own allocator"))
+            .is_ok();
         Ok(Runtime {
             version,
             environment,
+            #[cfg(target_os = "linux")]
+            own_pages,
             sessions: Mutex::new(HashMap::new()),
         })
     }
@@ -327,8 +337,9 @@ mod loaded {
         /// A session for a model file from the store (plan 278 F3b), owned by
         /// its one user. It has `threads` threads of its own, the caller's
         /// included, instead of the shared pool: they start with the calling
-        /// thread's priority and sleep between runs. What a run used goes back
-        /// to the allocator, which may keep it for the process.
+        /// thread's priority and sleep between runs. Its memory is
+        /// `ml_pages`'s: the user calls `ml_pages::release` after a run, and
+        /// `ml_pages::trim` after loading or dropping the session.
         #[cfg(target_os = "linux")]
         pub fn file_session(&self, model: &Path, threads: usize) -> Result<Session, String> {
             // The error may name the path: it goes no further.
@@ -348,6 +359,9 @@ mod loaded {
                 .map_err(|_| FAILED)?
                 .with_execution_providers([cpu])
                 .map_err(|_| FAILED)?;
+            if self.own_pages {
+                builder = builder.with_env_allocators().map_err(|_| FAILED)?;
+            }
             Ok(builder.commit_from_file(model).map_err(|_| FAILED)?)
         }
 

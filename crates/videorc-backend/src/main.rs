@@ -215,6 +215,8 @@ mod metrics_journal;
 mod microphone_denoise;
 mod microphone_identity;
 mod microphone_reference;
+#[cfg(target_os = "linux")]
+mod ml_pages;
 mod ml_runtime;
 mod model_store;
 mod moments;
