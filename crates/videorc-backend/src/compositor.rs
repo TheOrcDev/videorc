@@ -24346,7 +24346,7 @@ mod tests {
         sequence: u64,
         live_sources: &mut CompositorLiveSources,
         render_cache: &mut CompositorRenderCache,
-    ) {
+    ) -> CompositorPublishResult {
         publish_compositor_frame(
             state,
             "metadata-preview-picture-test",
@@ -24371,7 +24371,101 @@ mod tests {
             ChatOverlayLegs::OFF,
             LiveBackgroundLeg::unmeasured(&mut None),
             ProgramLeg::off(&mut ProgramLegState::default()),
+        )
+    }
+
+    /// A live source that hangs sends the same picture for ever, just like a
+    /// still one, so its ticks are held too. The hold must never make it look
+    /// healthy: every tick, held or not, reports how old the picture is, and
+    /// the source's delivery count stands still (Health and recovery read
+    /// these).
+    /// Only macOS holds a picture; elsewhere each tick publishes it again.
+    #[tokio::test]
+    async fn a_hung_live_source_is_never_hidden_by_a_held_picture() {
+        const SCREEN: &str = "screen:screencapturekit:hung";
+        let state = test_state();
+        let video = tiny_video();
+        crate::preview_screen::test_install_live_screen_generation(&state, SCREEN, 7, 1, &video)
+            .await;
+        // The capture's last picture came nine seconds ago.
+        let picture = vec![200; (video.width * video.height * 4) as usize];
+        let captured_at = Instant::now() - Duration::from_secs(9);
+        assert!(
+            crate::preview_screen::test_publish_screen_bgra(&state, 2, picture, captured_at).await
         );
+        let layout = crate::protocol::default_layout_settings();
+        let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
+            transition_ms: None,
+            sources: crate::protocol::SourceSelection {
+                screen_id: Some(SCREEN.to_string()),
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: false,
+            },
+            layout: layout.clone(),
+            video: Some(video),
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        {
+            let mut compositor = state.compositor.lock().await;
+            compositor.run_id = Some("metadata-preview-picture-test".to_string());
+            compositor.scene = Some(CompositorSceneSnapshot {
+                synthetic_hard_content: false,
+                selected_sources: None,
+                revision: 1,
+                scene: Some(scene),
+                layout,
+                active_screen: None,
+            });
+        }
+        let mut live_sources = CompositorLiveSources::refresh(&state).await;
+        live_sources.unchanged = unchanged_tick::UnchangedTicks::enabled_for_test();
+        let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+        let mut tick = async |sequence: u64| {
+            let result = publish_native_preview_tick_without_gpu(
+                &state,
+                sequence,
+                &mut live_sources,
+                &mut render_cache,
+            )
+            .await;
+            (
+                result.held_unchanged,
+                result.fallback_frame_age_ms,
+                live_sources.fetch_stats().screen_fresh_serves,
+            )
+        };
+
+        let (held, age_ms, _) = tick(1).await;
+        assert!(!held && age_ms >= 9_000, "{age_ms} ms");
+        for sequence in 2..5 {
+            let hung_for = captured_at.elapsed().as_millis() as u64;
+            let (held, age_ms, fresh) = tick(sequence).await;
+            assert_eq!(held, cfg!(target_os = "macos"), "tick {sequence}");
+            assert!(age_ms >= hung_for, "tick {sequence}: {age_ms} ms");
+            // The first read of the picture counts from the second tick on.
+            assert_eq!(fresh, 1, "tick {sequence} counted a delivery");
+        }
+        // What the Preview is handed says so too.
+        let evidence = compositor_latest_frame_evidence(&state)
+            .await
+            .expect("a published picture");
+        assert!(evidence.content_current_at.elapsed() >= Duration::from_secs(9));
+
+        // Only the capture's own word makes the picture current, and once it
+        // falls silent the delay grows from that word.
+        let said_at = Instant::now() - Duration::from_secs(2);
+        crate::preview_screen::test_confirm_screen_current(&state, said_at).await;
+        for sequence in 5..8 {
+            let silent_for = said_at.elapsed().as_millis() as u64;
+            let (_, age_ms, _) = tick(sequence).await;
+            assert!(
+                (silent_for..5_000).contains(&age_ms),
+                "tick {sequence}: {age_ms} ms"
+            );
+        }
     }
 
     fn latest_frame_bytes_len(store: &CompositorFrameStore) -> usize {
