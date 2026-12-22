@@ -12987,6 +12987,8 @@ mod mix_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_paused_backend_keeps_its_microphone() {
         const PAUSE_AT: usize = 72_000;
+        const PAUSE_MS: u64 = 2_500;
+        const CAUGHT_UP_MS: u64 = OUTPUT_CAUGHT_UP_FRAMES * 1_000 / 48_000;
         for hole in [120_000, 120_000 + 14_400] {
             let resumes_at = PAUSE_AT + hole;
             let epoch = Instant::now() + Duration::from_millis(100);
@@ -13002,37 +13004,68 @@ mod mix_tests {
             )
             .await;
             bus.session.handle.shared.lock().unwrap().bus_pause_fixture =
-                Some((PAUSE_AT as u64, Duration::from_millis(2_500)));
+                Some((PAUSE_AT as u64, Duration::from_millis(PAUSE_MS)));
             let (mut losses, mut recoveries, mut stalls) = (Vec::new(), Vec::new(), Vec::new());
-            let mut observe = || {
+            let observe = |losses: &mut Vec<SourceLoss>,
+                           recoveries: &mut Vec<SourceRecovery>,
+                           stalls: &mut Vec<OutputStallReport>| {
                 let observation = bus.session.observation(false);
                 losses.extend(observation.losses);
                 recoveries.extend(observation.recoveries);
                 stalls.extend(observation.output_stalls);
                 observation.input_state
             };
-            // A second of output past the pause.
+            // Wait for the pause stall report first, then a second of live
+            // output past both the microphone's hole and the stall episode.
             let deadline = Instant::now() + Duration::from_secs(20);
-            while *bus.progress.borrow() < resumes_at + 48_000 {
-                observe();
+            let pause_stall = loop {
+                observe(&mut losses, &mut recoveries, &mut stalls);
+                if let Some(stall) = stalls
+                    .iter()
+                    .find(|stall| stall.unwatched_ms >= PAUSE_MS)
+                    .cloned()
+                {
+                    break stall;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the pause stall was reported ({hole}): {stalls:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            let episode_end = PAUSE_AT + pause_stall.duration_ms as usize * 48;
+            let back_at = resumes_at.max(episode_end);
+            while *bus.progress.borrow() < back_at + 48_000 {
+                observe(&mut losses, &mut recoveries, &mut stalls);
                 assert!(Instant::now() < deadline, "the bus got past the pause");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let input_state = observe();
+            let input_state = observe(&mut losses, &mut recoveries, &mut stalls);
             assert!(bus.session.microphone_owner_present(), "never retired");
             let (bytes, _) = bus.finish();
             let samples = decode(&bytes);
             assert_eq!(losses, vec![], "not a source loss ({hole})");
             assert_eq!(recoveries, vec![], "not a timeline loss either ({hole})");
             assert_eq!(input_state, NativeAudioInputState::Live);
-            let unwatched: u64 = stalls.iter().map(|stall| stall.unwatched_ms).sum();
-            assert!(unwatched >= 2_500, "{stalls:?}");
             assert!(
-                // The episode ends within 100 ms of the wall clock.
-                stalls
-                    .iter()
-                    .any(|stall| (2_300..=2_600).contains(&stall.lost_ms)),
-                "the pause is reported as silent: {stalls:?}"
+                pause_stall.mostly_unwatched(),
+                "classified as a bus pause, not a reader stall ({hole}): {pause_stall:?}"
+            );
+            // The episode ends once the cursor catches up within
+            // OUTPUT_CAUGHT_UP_FRAMES (100 ms) of the wall clock. Under
+            // OutputStall::finish, lost_ms counts captured frames dropped while
+            // behind plus silence written during the pause (capped at
+            // unwatched_ms), so if thread::sleep(2.5 s) overshoots on a slow
+            // runner, lost_ms scales with the actual unwatched pause and stays
+            // bounded by the episode's own duration.
+            let hole_ms = (hole as u64) * 1_000 / 48_000;
+            let min_lost_ms = hole_ms
+                .min(pause_stall.unwatched_ms)
+                .saturating_sub(CAUGHT_UP_MS + 100);
+            assert!(
+                (min_lost_ms..=pause_stall.duration_ms).contains(&pause_stall.lost_ms),
+                "the pause is reported as silent within its episode bounds ({min_lost_ms}..={}, hole={hole}): {pause_stall:?}",
+                pause_stall.duration_ms
             );
             let tolerance = 2 * CHUNK_FRAMES;
             let before = frames_at(&samples, 24_000, PAUSE_AT, 0.2);
@@ -13042,7 +13075,7 @@ mod mix_tests {
                 silent >= resumes_at - PAUSE_AT - CHUNK_FRAMES - tolerance,
                 "the pause is silent: {silent}"
             );
-            let after = frames_at(&samples, resumes_at + 24_000, resumes_at + 48_000, 0.2);
+            let after = frames_at(&samples, back_at + 24_000, back_at + 48_000, 0.2);
             assert!(
                 after >= 24_000 - tolerance,
                 "the microphone is back: {after}"
@@ -13771,6 +13804,17 @@ mod mix_tests {
             .expect("caught up ends the episode");
         assert_eq!((report.unwatched_ms, report.lost_ms), (500, 0));
         assert!(report.mostly_unwatched());
+
+        // When catch-up writes more silence than the bus pause itself lasted
+        // and no captured audio was dropped while behind, lost_ms is capped at
+        // unwatched_ms rather than blaming later quiet time on the pause.
+        stall.note_pause(paused(t0 + ms(12_000), ms(2_000), before));
+        assert_eq!(stall.observe(t0 + ms(12_000), 96_480, before), None);
+        let report = stall
+            .observe(t0 + ms(12_900), 480, microphone_wrote(0, 134_400))
+            .expect("caught up ends the episode");
+        assert_eq!((report.unwatched_ms, report.lost_ms), (2_000, 2_000));
+        assert_eq!(report.duration_ms, 2_910);
     }
 
     /// System audio delivers nothing on Windows while the computer plays
