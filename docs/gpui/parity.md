@@ -1124,6 +1124,13 @@ Manager" with Ctrl+Shift+J as a key chip, and the proof's row reads "Chat, In St
 textarea, the word count, the save state ("Saved", and "Not saved" after the debug `notes-window-parity-seed`
 `saveFailed`) and "Hidden from recordings and streams". P1038 and P1042–P1044 are ticked on Windows.
 
+## Notes plays its text (2026-12-22, plan 281)
+
+New in the GPUI app, with no Electron twin and no row here: Play in the Notes header, the page with its reading line,
+pace, line by line, a fourth text size (XL, 48 px), and the keys (Space, the arrows, Page Up and Page Down, `-` and
+`=`, Home, Escape). `pnpm smoke:notes-prompter` holds it. Proven on Linux; the Mac steps are in
+`notes-capture-check.md`, Windows is open.
+
 ## Windows Sources page frame (2026-12-11, #2786)
 
 `scripts/lib/parity-proof-sources-page.mjs`: PASS 11/12 rows. P401, P402, P404, P407, P408 and P410 are ticked on
