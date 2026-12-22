@@ -15,12 +15,40 @@ use videorc_app_core::desktop::sleep_guard::DisplaySleepGuard;
 use crate::platform;
 
 /// The reason the OS lists the blocker under (`pmset -g assertions`).
-const REASON: &str = "Videorc is recording or streaming";
+const REASON: &str = "Videorc is recording, streaming or playing your notes";
 
 type Start = Box<dyn FnMut() -> Option<u32> + Send>;
 type Stop = Box<dyn FnMut(u32) + Send>;
 
 pub type Guard = Arc<Mutex<DisplaySleepGuard<Start, Stop>>>;
+
+/// The one guard, for [`Awake`].
+static GUARD: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
+
+/// Keeps the display awake while Notes plays (plan 281), until it is dropped.
+pub struct Awake(());
+
+impl Awake {
+    pub fn hold() -> Self {
+        set_playing(true);
+        Self(())
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        set_playing(false);
+    }
+}
+
+fn set_playing(playing: bool) {
+    if let Some(guard) = GUARD.get() {
+        guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_playing(playing);
+    }
+}
 
 /// Follows the session on the core's runtime; the guard is released at quit
 /// ([`release`]).
@@ -49,6 +77,7 @@ pub fn follow(
         },
     );
     let guard: Guard = Arc::new(Mutex::new(DisplaySleepGuard::new(start, stop)));
+    let _ = GUARD.set(guard.clone());
     let follower = guard.clone();
     runtime.spawn(async move {
         loop {

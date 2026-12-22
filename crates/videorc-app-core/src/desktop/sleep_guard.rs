@@ -23,6 +23,8 @@ where
     start: Start,
     stop: Stop,
     blocker: Option<u32>,
+    capturing: bool,
+    playing: bool,
 }
 
 impl<Start, Stop> DisplaySleepGuard<Start, Stop>
@@ -35,13 +37,27 @@ where
             start,
             stop,
             blocker: None,
+            capturing: false,
+            playing: false,
         }
     }
 
     /// Main's capture state after a status or a lost connection. A start the
     /// OS refused (`None`) is tried again on the next active update.
     pub fn update(&mut self, state: MainCaptureState) {
-        let wanted = state != MainCaptureState::Unknown && state.is_active();
+        self.capturing = state != MainCaptureState::Unknown && state.is_active();
+        self.apply();
+    }
+
+    /// Notes is playing its text (plan 281): the display stays awake for the
+    /// reader too. Either one ending never lets go of the other's.
+    pub fn set_playing(&mut self, playing: bool) {
+        self.playing = playing;
+        self.apply();
+    }
+
+    fn apply(&mut self) {
+        let wanted = self.capturing || self.playing;
         if wanted && self.blocker.is_none() {
             self.blocker = (self.start)();
         } else if !wanted && let Some(blocker) = self.blocker.take() {
@@ -157,5 +173,20 @@ mod tests {
         guard.release();
         assert_eq!(*released.borrow(), [42]);
         assert!(!guard.holding());
+    }
+
+    #[test]
+    fn a_recording_and_playing_notes_share_one_blocker() {
+        let (mut guard, calls) = guard();
+        guard.set_playing(true);
+        guard.update(Recording);
+        guard.set_playing(false);
+        assert!(guard.holding(), "still recording");
+        guard.set_playing(true);
+        guard.update(Idle);
+        assert!(guard.holding(), "still playing");
+        guard.set_playing(false);
+        assert!(!guard.holding());
+        assert_eq!(*calls.borrow(), ["start:7", "stop:7"]);
     }
 }

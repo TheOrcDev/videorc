@@ -43,9 +43,34 @@ pub const SAVE_FAILED_LABEL: &str = "Not saved";
 pub const FONT_SM: &str = "Small";
 pub const FONT_MD: &str = "Medium";
 pub const FONT_LG: &str = "Large";
+pub const FONT_XL: &str = "Extra large";
 pub const FONT_SM_ARIA: &str = "Small text";
 pub const FONT_MD_ARIA: &str = "Medium text";
 pub const FONT_LG_ARIA: &str = "Large text";
+
+pub const FONT_XL_ARIA: &str = "Extra large text";
+
+// Playing the text (plan 281). The window stays Notes; the button is Play.
+pub const PLAY: &str = "Play";
+pub const PAUSE: &str = "Pause";
+pub const PLAY_AGAIN: &str = "Play again";
+pub const EDIT: &str = "Edit";
+pub const PLAY_EMPTY: &str = "Write something first.";
+pub const PLAY_NAME: &str = "Your notes, read-only";
+pub const BACK_LINE: &str = "Back a line";
+pub const SLOWER: &str = "Slower";
+pub const FASTER: &str = "Faster";
+pub const PACE: &str = "Pace";
+pub const MOTION: &str = "How the text moves";
+pub const MOTION_SMOOTH: &str = "Smooth";
+pub const MOTION_LINES: &str = "Line by line";
+pub const NOTES_CHANGED: &str = "Notes changed";
+/// The status bar where the system can't hide the window.
+pub const VISIBLE_IN_CAPTURE: &str = "Shows in screen recordings";
+/// Before the first Play where the window can't be hidden (Linux).
+pub const PLAY_EXPOSED_TITLE: &str = "Your script can show in a recording";
+pub const PLAY_EXPOSED_BODY: &str = "Videorc can't hide this window on this system. Put Notes on a screen you don't record, or record one window instead of the screen.";
+pub const PLAY_ANYWAY: &str = "Play anyway";
 
 /// `PIN_ERROR_LABELS.failed`.
 pub const PIN_FAILED: &str = "Couldn't keep on top";
