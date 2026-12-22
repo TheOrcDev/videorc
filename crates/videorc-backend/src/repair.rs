@@ -787,8 +787,10 @@ pub struct FreezeSegment {
 
 /// Parses freeze segments from FFmpeg `freezedetect` output. Each freeze emits a
 /// `freeze_start: T` line followed by a `freeze_duration: D` line (the `freeze_end`
-/// line is ignored).
-pub fn parse_freezedetect(output: &str) -> Vec<FreezeSegment> {
+/// line is ignored). FFmpeg prints the duration only when the picture moves
+/// again, so a freeze that lasts to the end of the read has none: it runs to
+/// `read_end`, in the read's own time. Without a known end it is not counted.
+pub fn parse_freezedetect(output: &str, read_end: Option<f64>) -> Vec<FreezeSegment> {
     let mut segments = Vec::new();
     let mut pending_start: Option<f64> = None;
     for line in output.lines() {
@@ -801,7 +803,31 @@ pub fn parse_freezedetect(output: &str) -> Vec<FreezeSegment> {
             segments.push(FreezeSegment { start, duration });
         }
     }
+    if let (Some(start), Some(read_end)) = (pending_start, read_end)
+        && read_end > start
+    {
+        segments.push(FreezeSegment {
+            start,
+            duration: read_end - start,
+        });
+    }
     segments
+}
+
+/// Where one freezedetect read ends, in its own time (a window's times restart
+/// at zero): the end of the picture, or of the window when that is sooner.
+fn freeze_read_end(probe: &MediaProbe, window: Option<AnalysisWindow>) -> Option<f64> {
+    let picture_end = probe
+        .video
+        .as_ref()
+        .and_then(|video| video.duration)
+        .or(probe.format_duration)
+        .filter(|duration| duration.is_finite() && *duration > 0.0);
+    match (window, picture_end) {
+        (Some(window), Some(end)) => Some(window.duration.min(end - window.start)),
+        (Some(window), None) => Some(window.duration),
+        (None, end) => end,
+    }
 }
 
 /// Freezes over `min_freeze_seconds` — the user-visible long freezes.
@@ -843,6 +869,7 @@ pub fn detect_freezes_cancellable(
         noise_db,
         min_freeze_seconds,
         None,
+        None,
         is_cancelled,
     )
 }
@@ -853,6 +880,7 @@ fn detect_freezes_in(
     noise_db: f64,
     min_freeze_seconds: f64,
     window: Option<AnalysisWindow>,
+    read_end: Option<f64>,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<FreezeSegment>, String> {
     let filter = format!("freezedetect=n={noise_db}dB:d={min_freeze_seconds}");
@@ -872,7 +900,10 @@ fn detect_freezes_in(
     ]);
     let output = run_output_cancellable(&mut command, is_cancelled)
         .map_err(|error| format!("could not run freezedetect: {error}"))?;
-    Ok(parse_freezedetect(&String::from_utf8_lossy(&output.stderr)))
+    Ok(parse_freezedetect(
+        &String::from_utf8_lossy(&output.stderr),
+        read_end,
+    ))
 }
 
 /// Parse FFmpeg `-f framemd5` output into an ordered sequence of decoded-frame hashes.
@@ -1983,6 +2014,7 @@ fn analyze_probed_recording(
                 -60.0,
                 thresholds.min_freeze_seconds,
                 window,
+                freeze_read_end(&probe, window),
                 is_cancelled,
             )?;
             let freezes = long_freezes(&segments, thresholds.min_freeze_seconds);
@@ -3233,7 +3265,7 @@ mod tests {
 
     #[test]
     fn parses_freeze_segments() {
-        let segments = parse_freezedetect(FREEZEDETECT_OUTPUT);
+        let segments = parse_freezedetect(FREEZEDETECT_OUTPUT, Some(60.0));
         assert_eq!(segments.len(), 2);
         assert_eq!(
             segments[0],
@@ -3251,9 +3283,100 @@ mod tests {
         );
     }
 
+    /// A freeze that lasts to the end has a start and nothing else.
+    #[test]
+    fn a_freeze_that_lasts_to_the_end_runs_to_the_end_of_the_read() {
+        let open =
+            format!("{FREEZEDETECT_OUTPUT}[freezedetect] lavfi.freezedetect.freeze_start: 24\n");
+        let segments = parse_freezedetect(&open, Some(42.0));
+        assert_eq!(segments.len(), 3);
+        assert_eq!(
+            segments[2],
+            FreezeSegment {
+                start: 24.0,
+                duration: 18.0
+            }
+        );
+        assert_eq!(parse_freezedetect(&open, None).len(), 2, "no known end");
+        assert_eq!(parse_freezedetect(&open, Some(24.0)).len(), 2);
+    }
+
+    #[test]
+    fn a_freeze_read_ends_with_the_picture_or_its_window() {
+        let mut probe = parse_ffprobe_json(
+            r#"{"format":{"duration":"100.5"},
+                "streams":[{"codec_type":"video","duration":"100.0"}]}"#,
+        )
+        .unwrap();
+        let window = |start: f64, duration: f64| Some(AnalysisWindow { start, duration });
+        assert_eq!(freeze_read_end(&probe, None), Some(100.0));
+        assert_eq!(freeze_read_end(&probe, window(10.0, 30.0)), Some(30.0));
+        assert_eq!(freeze_read_end(&probe, window(80.0, 60.0)), Some(20.0));
+        // Matroska often stores no duration on the stream.
+        probe.video.as_mut().unwrap().duration = None;
+        assert_eq!(freeze_read_end(&probe, None), Some(100.5));
+        probe.format_duration = None;
+        assert_eq!(freeze_read_end(&probe, None), None);
+    }
+
+    /// Through the real FFmpeg: 2 s that move, then 3 s that don't. The same
+    /// frame again and again is a freeze; a still scene, whose frames each
+    /// differ a little, is only low motion unless the pipeline reported one.
+    #[test]
+    fn a_recording_that_ends_frozen_says_so_and_a_still_scene_stays_clean() {
+        let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
+        let ffprobe = crate::ffmpeg::ffprobe_path_for(&ffmpeg);
+        let temp = crate::test_temp_dir::TestTempDir::new("freeze-to-end");
+        let file = temp.join("take.mkv").display().to_string();
+        for (ending, pipeline_reported_freezes, frozen) in [
+            ("", false, true),
+            ("", true, true),
+            (",noise=c0s=1:c0f=t", false, false),
+            (",noise=c0s=1:c0f=t", true, true),
+        ] {
+            let made = Command::new(&ffmpeg)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!(
+                    "testsrc2=s=320x180:r=30:d=2,tpad=stop_mode=clone:stop_duration=3{ending}"
+                ))
+                .args(["-pix_fmt", "yuv420p", "-c:v", "ffv1", &file])
+                .output();
+            if !made.is_ok_and(|made| made.status.success()) {
+                eprintln!("skipping: no FFmpeg at {ffmpeg} on this machine");
+                return;
+            }
+            let (_, report) = assess_recording_after_capture_cancellable(
+                &ffmpeg,
+                &ffprobe,
+                &file,
+                &thresholds(),
+                &QualityExpectations {
+                    intended_fps: Some(30.0),
+                    expect_audio: false,
+                    pipeline_reported_freezes,
+                    ..QualityExpectations::default()
+                },
+                &never_cancelled,
+            )
+            .unwrap();
+            let named = report.issues.iter().any(|issue| match issue {
+                QualityIssue::FrozenSegments {
+                    longest_seconds, ..
+                } => frozen && (2.8..=3.2).contains(longest_seconds),
+                QualityIssue::LowMotionSegments {
+                    longest_seconds, ..
+                } => !frozen && (2.8..=3.2).contains(longest_seconds),
+                _ => false,
+            });
+            let case = format!("[{ending}] {pipeline_reported_freezes}: {report:?}");
+            assert!(named, "{case}");
+            assert_eq!(report.verdict == QualityVerdict::Clean, !frozen, "{case}");
+        }
+    }
+
     #[test]
     fn long_freezes_filters_by_duration() {
-        let segments = parse_freezedetect(FREEZEDETECT_OUTPUT);
+        let segments = parse_freezedetect(FREEZEDETECT_OUTPUT, Some(60.0));
         let long = long_freezes(&segments, 2.0);
         assert_eq!(long.len(), 1, "only the 3.5s freeze is long");
         assert_eq!(long[0].duration, 3.5);
