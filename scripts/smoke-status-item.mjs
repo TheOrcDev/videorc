@@ -28,7 +28,10 @@
 // there naming why. It never goes live and never opens a real camera or
 // microphone. Isolated temporary profile; only the app's own PIDs are reaped.
 //
-//   pnpm smoke:status-item [-- --out <dir>] [-- --debug]
+//   pnpm smoke:status-item [-- --out <dir>] [-- --debug] [-- --hold]
+//
+// `--hold` stops twice (idle, and on a seeded on-air session) for the by-hand
+// check in docs/gpui/menu-bar-check.md.
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -50,7 +53,8 @@ const { values } = parseArgs({
   args: process.argv.slice(2).filter((arg) => arg !== '--'),
   options: {
     out: { type: 'string' },
-    debug: { type: 'boolean', default: false }
+    debug: { type: 'boolean', default: false },
+    hold: { type: 'boolean', default: false }
   }
 })
 
@@ -119,6 +123,15 @@ function waitForExit(child, timeoutMs) {
       done(true)
     })
   })
+}
+
+/** `--hold`: the app stays as it is, for a person to look, until Enter. */
+const holdForEyes = async (what) => {
+  if (!values.hold) return
+  console.log(`\nHOLD ${what}. Leave it as you found it, then press Enter.`)
+  process.stdin.resume()
+  await new Promise((done) => process.stdin.once('data', done))
+  process.stdin.pause()
 }
 
 const stateDir = mkdtempSync(join(tmpdir(), 'smoke-status-item-'))
@@ -666,6 +679,8 @@ try {
     await mainHidden(`"${title}"`)
   }
   await smokeCommand('notes-window-close')
+  await holdForEyes('idle: the menu, a recording from it, the windows, the keyboard and VoiceOver')
+  await waitStudio(idle, 'idle again before the next step')
   pass(
     'S9',
     'Quick actions and doors',
@@ -694,6 +709,7 @@ try {
       `the status line "${statusLine(item).title}" must say On air`
     )
     assert.equal(item.accessibilityLabel, 'Videorc, On air')
+    await holdForEyes('on air (a seeded session, nothing is sent): the menu, without ending it')
     const ended = await smokeCommand('status-item-activate', { title: 'End livestream' })
     assert.equal(ended.command, 'stop', `"End livestream" ran ${JSON.stringify(ended)}`)
     await until(
