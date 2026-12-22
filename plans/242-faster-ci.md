@@ -903,11 +903,11 @@ batch 4 (`158007225217`) found four causes and three safe cuts:
    (while `Windows installer` and `Windows startup incident` on `@v2` =
    `v2.9.3` recompiled 0 external crates). Meanwhile, `save-if: github.event_name
    != 'pull_request'` saved ~600 MB branch-scoped caches on `workflow_dispatch`
-   gate branches, pushing the repo over GitHub's 10 GB cache cap (10.6 GB,
-   evicting `windows-gates-v2` before batch 4) and costing ~1 min at job end.
-   Fixed by upgrading to `Swatinem/rust-cache` `v2.9.3`, bumping
+   gate branches, adding to the 10 GB repo cache pressure and costing ~1 min at
+   job end. Fixed by upgrading to `Swatinem/rust-cache` `v2.9.3`, bumping
    `shared-key: windows-gates-v3`, and restricting `save-if` to
-   `refs/heads/main`.
+   `refs/heads/main` (other workflows still write branch-scoped caches / pin
+   `v2.8.2` and can follow separately).
 2. **Double compile of `videorc-backend` (~3.1–3.8 min every run):**
    `crates/videorc-backend/tests/content_length_wire.rs` was the sole file
    under `tests/`, so `cargo test -p videorc-backend` compiled the entire
@@ -915,16 +915,18 @@ batch 4 (`158007225217`) found four causes and three safe cuts:
    compiled the `--bin videorc-backend` test harness. Moving that test into
    `youtube::tests` and sharing `--bin videorc-backend` in `Preview bounds`
    eliminates the second compile without dropping the wire test.
-3. **Pure-CPU deterministic tests and already-25x ownership tests repeated in
-   `Test (3 stability passes)` (~7–8 min every run):** `Test (3 stability
-   passes)` grew from 14–15 min to 21–25 min primarily from
-   `compositor::edge_snow_oracle` (7 pure-CPU synthetic-frame chroma-key math
-   tests added/expanded in PRs #3126, #3129, #3145 taking 120–150 s/pass at
-   `opt-level = 0`), plus `echo_guard`, `overlay_raster`, and `preview_bmp`
-   (68 pure-CPU deterministic tests total), and re-running the 554 `Source and
-   audio ownership` tests for passes 26–28 right after their 25-pass loop.
-   Pass 1 still runs 100% of the suite; passes 2 and 3 skip only those four
-   validated pure-CPU modules and the shared 25x ownership filter list.
+3. **Deterministic slow modules repeated in `Test (3 stability passes)`
+   (~4.2–5.8 min every run):** `Test (3 stability passes)` grew from 14–15 min
+   to 21–25 min primarily from `compositor::edge_snow_oracle` (7 synthetic-frame
+   chroma-key math tests added/expanded in PRs #3126, #3129, #3145 taking
+   120–150 s/pass at `opt-level = 0`), plus `echo_guard`, `overlay_raster`, and
+   `preview_bmp` (68 deterministic, timing-independent tests total). Pass 1
+   still runs 100% of the suite; passes 2 and 3 skip only those four validated
+   modules and keep all 554 `Source and audio ownership` tests running under
+   full-suite CPU contention (job `144891228585` on 2026-12-04 caught a
+   `session_audio` failure only in full-suite pass 3 after passing all 25
+   ownership passes).
 
-Once hosted runs confirm steady lower times, lower `timeout-minutes` back from
-100 min to measured p95 + headroom.
+Once hosted runs confirm steady lower times (merge PR #3344 first so the cold
+first `v3` run has 100 min headroom), lower `timeout-minutes` back to measured
+p95 + headroom.

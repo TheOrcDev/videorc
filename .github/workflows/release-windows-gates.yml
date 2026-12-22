@@ -70,7 +70,8 @@ jobs:
         # Plan 242 S6: one key for pull requests and main. Only refs/heads/main
         # saves it; PRs and workflow_dispatch runs on release/gate branches
         # restore it without spending ~1 min saving unreadable branch-scoped
-        # caches or evicting main's cache against the 10 GB repo limit.
+        # caches or adding ~600 MB per branch toward the 10 GB repo cap (other
+        # workflows can still evict main's cache until updated separately).
         # v2.9.3 (PR #371 + #377): fixes Cargo V2 build-dir cleanup on Windows
         # (v2.8.2 wiped build-script/proc-macro outputs and forced 135 external
         # crates to recompile on every warm cache hit). v3 avoids colliding
@@ -163,9 +164,6 @@ jobs:
             throw 'Source ownership filters select no runnable test'
           }
           Write-Host "Source ownership: $($filters.Count) filters select $expected runnable tests per pass"
-          # Share the validated filter list with Test (3 stability passes) so
-          # passes 2-3 skip only the exact tests proved to run 25x here.
-          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'windows-ownership-filters.txt') -Value $filters -Encoding utf8NoBOM
           foreach ($pass in 1..25) {
             Write-Host "Source ownership pass $pass/25"
             $result = cargo test -p videorc-backend -- @filters 2>&1 | Out-String
@@ -229,27 +227,21 @@ jobs:
         # compile. ffmpeg-spawning tests are #[ignore]d, same as macOS CI.
         #
         # Process and lifecycle races have previously passed once on a fork
-        # before failing on the identical upstream commit. Pass 1 runs the
-        # entire suite (100% coverage). Passes 2 and 3 repeat every test except
-        # (a) pure-CPU deterministic math/raster/DSP modules with zero threads,
-        # timers, pipes, processes, or filesystem I/O (notably
-        # compositor::edge_snow_oracle, ~150 s/pass at opt-level 0) and
-        # (b) the validated Source and audio ownership filters, which already
-        # ran 25 passes above plus Pass 1 here (26 passes total).
+        # before failing on the identical upstream commit (and under full-suite
+        # CPU contention, e.g. job 144891228585 failed in pass 3 after passing
+        # the 25-pass ownership loop). Pass 1 runs the entire suite (100%
+        # coverage). Passes 2 and 3 repeat every test (including all ownership
+        # and session_audio tests under full-suite contention) except four
+        # slow modules whose assertions are deterministic and timing-independent
+        # (compositor::edge_snow_oracle runs ~120-150 s/pass at opt-level 0 in
+        # its own rayon pool; overlay_raster checks golden/raster output;
+        # echo_guard tests pure DSP correlation while its worker thread stays
+        # covered by session_audio; preview_bmp tests BGRA->BMP encoding).
         run: |
           Write-Host "Windows Rust test pass 1/3 (full suite)"
           cargo test -p videorc-backend
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
-          }
-
-          $ownershipFiltersPath = Join-Path $env:RUNNER_TEMP 'windows-ownership-filters.txt'
-          if (-not (Test-Path $ownershipFiltersPath)) {
-            throw "Missing ownership filter list from Source and audio ownership step: $ownershipFiltersPath"
-          }
-          $ownershipFilters = @(Get-Content -Path $ownershipFiltersPath | Where-Object { $_ })
-          if ($ownershipFilters.Count -lt 1) {
-            throw 'Ownership filter list is empty'
           }
 
           $pureCpuSkips = @(
@@ -269,18 +261,17 @@ jobs:
             }
           }
 
-          $allSkipPatterns = $pureCpuSkips + $ownershipFilters
-          $keptCount = @($allNames | Where-Object { $name = $_; @($allSkipPatterns | Where-Object { $name.Contains($_) }).Count -eq 0 }).Count
+          $keptCount = @($allNames | Where-Object { $name = $_; @($pureCpuSkips | Where-Object { $name.Contains($_) }).Count -eq 0 }).Count
           if ($keptCount -lt 1) {
             throw 'Pass 2/3 skip list would skip every test'
           }
           $skipArgs = @()
-          foreach ($pattern in $allSkipPatterns) {
+          foreach ($pattern in $pureCpuSkips) {
             $skipArgs += @('--skip', $pattern)
           }
 
           for ($pass = 2; $pass -le 3; $pass++) {
-            Write-Host "Windows Rust test pass $pass/3 ($keptCount tests listed; skipping $($pureCpuSkips.Count) pure-CPU modules and $($ownershipFilters.Count) already-25x ownership filters)"
+            Write-Host "Windows Rust test pass $pass/3 ($keptCount tests listed; skipping $($pureCpuSkips.Count) deterministic modules)"
             cargo test -p videorc-backend -- @skipArgs
             if ($LASTEXITCODE -ne 0) {
               exit $LASTEXITCODE

@@ -211,9 +211,9 @@ describe('release CI path-filter wiring', () => {
       /cargo test -p videorc-backend --bin videorc-backend preview_surface::tests::superseded_bounds_reply_and_event_never_publish_captured_old_status/
     )
     // Test (3 stability passes) runs the full suite on pass 1 and skips only
-    // validated pure-CPU deterministic modules + the shared 25x ownership list
-    // on passes 2-3.
-    assert.match(rust, /windows-ownership-filters\.txt/)
+    // four validated deterministic slow modules on passes 2-3, keeping all
+    // ownership and session_audio tests under full-suite CPU contention.
+    assert.doesNotMatch(rust, /windows-ownership-filters/)
     assert.match(rust, /Write-Host "Windows Rust test pass 1\/3 \(full suite\)"/)
     assert.match(rust, /cargo test -p videorc-backend -- @skipArgs/)
     assert.match(rust, /Pure-CPU pass 2\/3 skip prefix selects no test/)
