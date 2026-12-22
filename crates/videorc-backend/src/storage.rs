@@ -2310,6 +2310,43 @@ impl Database {
         })
     }
 
+    /// W50: a camera, screen, window or test pattern that joined a running
+    /// voice take. The row then names what the take shows (the Library's
+    /// Scene column and its picture), not only what it started with; its
+    /// microphone and any source it already names stay.
+    pub fn add_joined_session_sources(
+        &self,
+        session_id: &str,
+        joined: &SourceSelection,
+        layout: &LayoutSettings,
+    ) -> Result<()> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        let sources_json: String = transaction.query_row(
+            "SELECT sources_json FROM sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        let recorded: SourceSelection = serde_json::from_str(&sources_json)?;
+        let sources = SourceSelection {
+            screen_id: recorded.screen_id.or_else(|| joined.screen_id.clone()),
+            window_id: recorded.window_id.or_else(|| joined.window_id.clone()),
+            camera_id: recorded.camera_id.or_else(|| joined.camera_id.clone()),
+            microphone_id: recorded.microphone_id,
+            test_pattern: recorded.test_pattern || joined.test_pattern,
+        };
+        transaction.execute(
+            "UPDATE sessions SET sources_json = ?2, layout_json = ?3 WHERE id = ?1",
+            params![
+                session_id,
+                serde_json::to_string(&sources)?,
+                serde_json::to_string(layout)?,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn finish_session(
         &self,
         session_id: &str,
@@ -11058,7 +11095,8 @@ pub const VOICE_ONLY_SCENE_LABEL: &str = "Voice only";
 
 /// W50: a recording made with no camera, no screen or window and no test
 /// pattern: its picture is the scene's background held still, its sound the
-/// microphone. A take's sources are the ones it started with.
+/// microphone. A take's sources are the ones it started with, plus any that
+/// joined a voice take ([`Database::add_joined_session_sources`]).
 pub fn session_is_voice_take(
     sources: Option<&crate::protocol::SourceSelection>,
     mode: &str,
@@ -11909,6 +11947,7 @@ mod tests {
             camera_in_scene: false,
             screen_held_frames: 640,
             longest_screen_hold_frames: 0,
+            still_opening_ms: None,
         };
         let expected = crate::repair::QualityExpectations {
             still_source: Some(evidence),

@@ -403,6 +403,62 @@ pub struct StillSourceEvidence {
     /// `recording::still_source_evidence`).
     #[serde(default)]
     pub longest_screen_hold_frames: u64,
+    /// W50: a voice take that a camera or a screen joined, and when it did,
+    /// in the file's own time. Identical frames before it are the picture
+    /// held still on purpose ([`excuse_still_opening`]); after it the plain
+    /// rules stand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_opening_ms: Option<u64>,
+}
+
+/// W50: how far past the recorded join a still stretch may end and still be
+/// the opening: the join is timed at the scene commit, and its first frame
+/// reaches the file a little later. A freeze that begins at the join and
+/// lasts longer than this is still a freeze.
+const STILL_OPENING_SLACK_SECONDS: f64 = 1.0;
+
+/// W50: takes the still opening of a voice take that a source joined out of
+/// one window's reads: every freeze and repeat burst that ends by the join.
+/// A stretch that runs on past it is a freeze like any other. Returns the
+/// freezes left to judge, the excused ones (low motion) and the repeats left.
+/// `window_start` places a quick check's window, whose times restart at zero.
+fn excuse_still_opening(
+    freezes: Vec<FreezeSegment>,
+    mut repeats: RepeatedFrameSummary,
+    still_opening_ms: Option<u64>,
+    window_start: f64,
+    fps: Option<f64>,
+) -> (Vec<FreezeSegment>, Vec<FreezeSegment>, RepeatedFrameSummary) {
+    let Some(opening_ms) = still_opening_ms else {
+        return (freezes, Vec::new(), repeats);
+    };
+    let until = opening_ms as f64 / 1000.0 + STILL_OPENING_SLACK_SECONDS - window_start;
+    let (opening, judged) = freezes
+        .into_iter()
+        .partition(|freeze| freeze.start + freeze.duration <= until);
+    if let Some(fps) = fps.filter(|fps| fps.is_finite() && *fps > 0.0) {
+        let before = repeats.burst_runs.len();
+        let mut excused_frames = 0;
+        repeats.burst_runs.retain(|burst| {
+            let opening = (burst.start_index + burst.run) as f64 / fps <= until;
+            if opening {
+                excused_frames += burst.run.saturating_sub(1);
+            }
+            !opening
+        });
+        if repeats.burst_runs.len() != before {
+            repeats.repeated_frames = repeats.repeated_frames.saturating_sub(excused_frames);
+            repeats.bursts = repeats.burst_runs.len();
+            // Runs under the burst threshold are not listed and never count.
+            repeats.max_run = repeats
+                .burst_runs
+                .iter()
+                .map(|burst| burst.run)
+                .max()
+                .unwrap_or(1);
+        }
+    }
+    (judged, opening, repeats)
 }
 
 /// Win11 grind B7: whether a still screen explains the file's identical
@@ -1932,6 +1988,18 @@ fn analyze_probed_recording(
                 window,
                 is_cancelled,
             )?;
+            // W50: a freeze the pipeline reported itself always wins.
+            let still_opening_ms = expectations
+                .still_source
+                .filter(|_| !expectations.pipeline_reported_freezes)
+                .and_then(|evidence| evidence.still_opening_ms);
+            let (freezes, still_opening, repeats) = excuse_still_opening(
+                freezes,
+                repeats,
+                still_opening_ms,
+                window.map_or(0.0, |window| window.start),
+                container_fps,
+            );
             let (window_corroborated, window_similarity_only) =
                 if expectations.pipeline_reported_freezes {
                     (freezes, Vec::new())
@@ -1939,6 +2007,7 @@ fn analyze_probed_recording(
                     corroborated_freezes(&freezes, &repeats.burst_runs, container_fps)
                 };
             corroborated.extend(window_corroborated);
+            similarity_only.extend(still_opening);
             similarity_only.extend(window_similarity_only);
             repeated_frames = Some(match repeated_frames {
                 Some(mut total) => {
@@ -3356,6 +3425,75 @@ mod tests {
         })
     }
 
+    /// W50: a voice take a camera joined at 10 s, 30 fps.
+    #[test]
+    fn w50_only_the_still_opening_before_the_join_is_excused() {
+        let freeze = |start: f64, duration: f64| FreezeSegment { start, duration };
+        let summary = |runs: &[(usize, usize)]| RepeatedFrameSummary {
+            max_run: runs.iter().map(|run| run.1).max().unwrap_or(1),
+            bursts: runs.len(),
+            burst_runs: runs
+                .iter()
+                .map(|(start_index, run)| RepeatedFrameBurst {
+                    start_index: *start_index,
+                    run: *run,
+                })
+                .collect(),
+            repeated_frames: runs.iter().map(|run| run.1 - 1).sum(),
+        };
+        let judge = |freezes: Vec<FreezeSegment>, runs: &[(usize, usize)], window_start: f64| {
+            excuse_still_opening(
+                freezes,
+                summary(runs),
+                Some(10_000),
+                window_start,
+                Some(30.0),
+            )
+        };
+
+        // The opening alone: nothing left to flag.
+        let (judged, opening, repeats) = judge(vec![freeze(0.0, 10.1)], &[(0, 303)], 0.0);
+        assert!(judged.is_empty());
+        assert_eq!(opening, vec![freeze(0.0, 10.1)]);
+        assert_eq!(
+            (repeats.bursts, repeats.max_run, repeats.repeated_frames),
+            (0, 1, 0)
+        );
+
+        // A real freeze later in the take is still flagged.
+        let (judged, opening, repeats) = judge(
+            vec![freeze(0.0, 10.1), freeze(20.0, 3.0)],
+            &[(0, 303), (600, 90)],
+            0.0,
+        );
+        assert_eq!(judged, vec![freeze(20.0, 3.0)]);
+        assert_eq!(opening.len(), 1);
+        assert_eq!(
+            (repeats.bursts, repeats.max_run, repeats.repeated_frames),
+            (1, 90, 89)
+        );
+
+        // The joined source froze at once, or never drew: still flagged.
+        let (judged, _, repeats) = judge(vec![freeze(10.1, 5.0)], &[(303, 150)], 0.0);
+        assert_eq!((judged.len(), repeats.bursts), (1, 1));
+        let (judged, _, repeats) = judge(vec![freeze(0.0, 40.0)], &[(0, 1200)], 0.0);
+        assert_eq!((judged.len(), repeats.bursts), (1, 1));
+
+        // A quick check's later window restarts its times at zero.
+        let (judged, opening, repeats) = judge(vec![freeze(0.0, 3.0)], &[(0, 90)], 600.0);
+        assert_eq!((judged.len(), opening.len(), repeats.bursts), (1, 0, 1));
+
+        // No join recorded: nothing changes.
+        let (judged, opening, repeats) = excuse_still_opening(
+            vec![freeze(0.0, 10.1)],
+            summary(&[(0, 303)]),
+            None,
+            0.0,
+            Some(30.0),
+        );
+        assert_eq!((judged.len(), opening.len(), repeats.bursts), (1, 0, 1));
+    }
+
     #[test]
     fn b7_a_still_screen_with_no_camera_is_low_motion_not_a_freeze() {
         let expectations = expectations_with(
@@ -3363,6 +3501,7 @@ mod tests {
                 camera_in_scene: false,
                 screen_held_frames: 500,
                 longest_screen_hold_frames: 0,
+                still_opening_ms: None,
             }),
             false,
         );
@@ -3385,6 +3524,7 @@ mod tests {
                 camera_in_scene: true,
                 screen_held_frames: 500,
                 longest_screen_hold_frames: 0,
+                still_opening_ms: None,
             }),
             false,
         );
@@ -3451,6 +3591,7 @@ mod tests {
                 camera_in_scene: false,
                 screen_held_frames: 161,
                 longest_screen_hold_frames: 0,
+                still_opening_ms: None,
             }),
             false,
         );
@@ -3495,6 +3636,7 @@ mod tests {
                 camera_in_scene: false,
                 screen_held_frames: 10_000,
                 longest_screen_hold_frames: 0,
+                still_opening_ms: None,
             }),
             true,
         );
@@ -3514,6 +3656,7 @@ mod tests {
                 camera_in_scene: false,
                 screen_held_frames: 321,
                 longest_screen_hold_frames: 0,
+                still_opening_ms: None,
             }),
         };
         let job = RepairJob::pending(

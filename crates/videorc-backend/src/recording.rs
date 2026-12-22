@@ -2534,6 +2534,9 @@ pub struct ActiveRecording {
     capture_epoch: Arc<std::sync::OnceLock<Instant>>,
     /// Monotonic fallback for legacy paths that do not publish a video epoch.
     capture_started_fallback: Instant,
+    /// W50: set for a take that started with camera and screen off, with the
+    /// live sources that joined it since.
+    voice_take: Option<VoiceTakeJoin>,
     pub mode: String,
     pub audio_tracks: Vec<AudioTrack>,
     pub pipeline: RecordingPipeline,
@@ -2874,6 +2877,7 @@ pub(crate) fn test_active_recording_stub(session_id: &str) -> ActiveRecording {
         started_at: Utc::now().to_rfc3339(),
         capture_epoch: Arc::new(std::sync::OnceLock::new()),
         capture_started_fallback: Instant::now(),
+        voice_take: None,
         mode: "record".to_string(),
         audio_tracks: Vec::new(),
         pipeline: RecordingPipeline::new(false, true, &[]),
@@ -4776,6 +4780,83 @@ fn scene_source_draws_live_frames(source: &crate::protocol::SceneSource) -> bool
 /// picture and not as a freeze (`still_source_evidence`).
 fn scene_is_voice_take(scene: &Scene) -> bool {
     !scene.sources.iter().any(scene_source_draws_live_frames)
+}
+
+/// W50: what joined a voice take while it recorded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct VoiceTakeJoin {
+    /// When the first live source joined, in the file's own time.
+    joined_at_ms: Option<u64>,
+    camera: bool,
+    screen: bool,
+}
+
+impl VoiceTakeJoin {
+    /// The camera and the screen, window or test pattern `scene` shows live,
+    /// when one of them is new to this take; the take's picture is still on
+    /// purpose only until the first.
+    fn observe(
+        &mut self,
+        scene: &Scene,
+        elapsed_ms: u64,
+    ) -> Option<crate::protocol::SourceSelection> {
+        let live = |kind: SceneSourceKind| {
+            scene
+                .sources
+                .iter()
+                .find(|source| source.kind == kind && scene_source_draws_live_frames(source))
+        };
+        let device = |kind| live(kind).and_then(|source| source.device_id.clone());
+        let joined = crate::protocol::SourceSelection {
+            screen_id: device(SceneSourceKind::Screen),
+            window_id: device(SceneSourceKind::Window),
+            camera_id: device(SceneSourceKind::Camera),
+            microphone_id: None,
+            test_pattern: live(SceneSourceKind::TestPattern).is_some(),
+        };
+        let camera = joined.camera_id.is_some();
+        let screen =
+            joined.screen_id.is_some() || joined.window_id.is_some() || joined.test_pattern;
+        if !(camera && !self.camera || screen && !self.screen) {
+            return None;
+        }
+        self.camera |= camera;
+        self.screen |= screen;
+        self.joined_at_ms.get_or_insert(elapsed_ms);
+        Some(joined)
+    }
+}
+
+/// W50: called with every scene committed. A camera or a screen that joins a
+/// running voice take ends its still opening, and the take's Library row
+/// names it from then on.
+pub(crate) async fn note_live_sources_in_voice_take(
+    state: &AppState,
+    scene: &Scene,
+    layout: &LayoutSettings,
+) {
+    let joined = {
+        let mut recording = state.recording.lock().await;
+        let Some(active) = recording.as_mut() else {
+            return;
+        };
+        let elapsed_ms = (active.capture_elapsed_seconds() * 1000.0) as u64;
+        let session_id = active.session_id.clone();
+        active
+            .voice_take
+            .as_mut()
+            .and_then(|take| take.observe(scene, elapsed_ms))
+            .map(|sources| (session_id, sources))
+    };
+    if let Some((session_id, sources)) = joined
+        && let Err(error) = state
+            .database
+            .add_joined_session_sources(&session_id, &sources, layout)
+    {
+        // The recording is what matters: a label that stays "Voice only"
+        // never fails a scene change.
+        tracing::warn!(session = %session_id, "Could not store the source that joined a voice take: {error}");
+    }
 }
 
 pub(crate) const VOICE_TAKE_STREAM_REFUSAL: &str = "Camera and screen are off, so there is no picture to stream. Choose a camera or a screen to go live.";
@@ -8315,6 +8396,7 @@ async fn start_session_with_timeline(
         started_at: started_at.to_rfc3339(),
         capture_epoch: video_epoch.clone(),
         capture_started_fallback: Instant::now(),
+        voice_take: (gate_still_by_design && output_path.is_some()).then(VoiceTakeJoin::default),
         mode: mode.to_string(),
         audio_tracks,
         pipeline,
@@ -12781,6 +12863,7 @@ fn still_source_evidence(
             camera_in_scene: media.camera_upload_frames > 0,
             screen_held_frames: media.repeated_capture_frames,
             longest_screen_hold_frames,
+            still_opening_ms: None,
         });
     }
     let now = crate::diagnostics::SessionSourceServeBaseline::of(diagnostics);
@@ -12790,6 +12873,7 @@ fn still_source_evidence(
             .screen_held_serves
             .saturating_sub(watch.baseline.screen_held_serves),
         longest_screen_hold_frames,
+        still_opening_ms: None,
     })
 }
 
@@ -12805,12 +12889,32 @@ const BRIDGE_FREEZE_RUN_SECONDS: f64 = 0.5;
 fn session_still_source_evidence(
     diagnostics: &DiagnosticStats,
     still_by_design: bool,
+    joined_at_ms: Option<u64>,
 ) -> Option<StillSourceEvidence> {
     let watch = crate::diagnostics::session_still_source_watch();
-    if still_by_design && !live_source_joined_voice_take(diagnostics, watch.baseline) {
-        return voice_take_still_evidence(diagnostics);
+    let voice_take = still_by_design
+        .then(|| voice_take_still_evidence(diagnostics))
+        .flatten();
+    if still_by_design
+        && joined_at_ms.is_none()
+        && !live_source_joined_voice_take(diagnostics, watch.baseline)
+    {
+        return voice_take;
     }
-    still_source_evidence(diagnostics, watch, cfg!(target_os = "windows"))
+    let evidence = still_source_evidence(diagnostics, watch, cfg!(target_os = "windows"));
+    // A source joined: only the picture before it was still on purpose. The
+    // rest keeps this OS's own rule, which without evidence is that identical
+    // frames are a freeze.
+    match (voice_take, joined_at_ms) {
+        (Some(_), Some(joined_at_ms)) => Some(StillSourceEvidence {
+            still_opening_ms: Some(joined_at_ms),
+            ..evidence.unwrap_or(StillSourceEvidence {
+                camera_in_scene: true,
+                ..StillSourceEvidence::default()
+            })
+        }),
+        _ => evidence,
+    }
 }
 
 /// W50 review: live-source serves past this in a voice take mean a camera or
@@ -12870,6 +12974,7 @@ fn voice_take_still_evidence(diagnostics: &DiagnosticStats) -> Option<StillSourc
             camera_in_scene: false,
             screen_held_frames: 0,
             longest_screen_hold_frames: 0,
+            still_opening_ms: None,
         },
     )
 }
@@ -13195,6 +13300,7 @@ async fn monitor_session(
                 native_audio_stats,
                 records_file: active.output_path.is_some(),
                 replay_only: active.replay_only,
+                voice_take_joined_at_ms: active.voice_take.and_then(|take| take.joined_at_ms),
                 ffmpeg_evidence: active.ffmpeg_progress.evidence.clone(),
             }
         });
@@ -13943,6 +14049,7 @@ async fn monitor_session(
                                 still_source: session_still_source_evidence(
                                     &final_diagnostics,
                                     gate.still_by_design,
+                                    monitored_recording.voice_take_joined_at_ms,
                                 ),
                             },
                             control,
@@ -14214,6 +14321,7 @@ async fn monitor_session(
                             still_source: session_still_source_evidence(
                                 &final_diagnostics,
                                 gate.still_by_design,
+                                monitored_recording.voice_take_joined_at_ms,
                             ),
                         },
                         duration_ms.and_then(|ms| u64::try_from(ms).ok()),
@@ -16198,6 +16306,8 @@ struct MonitoredRecording {
     records_file: bool,
     /// Plan 181: a buffer-only session; its terminal status keeps the mark.
     replay_only: bool,
+    /// W50: when the first live source joined a voice take, in the file's time.
+    voice_take_joined_at_ms: Option<u64>,
     /// FFmpeg's stderr evidence, read at terminal time for the first fatal
     /// category (retest 154 A5: a full disk said only "exit status: 228").
     ffmpeg_evidence: Arc<StdMutex<FfmpegEvidenceSnapshot>>,
@@ -33734,6 +33844,7 @@ mod tests {
                 camera_in_scene: false,
                 screen_held_frames: 640,
                 longest_screen_hold_frames: 17,
+                still_opening_ms: None,
             }
         );
 
@@ -33774,6 +33885,7 @@ mod tests {
                 camera_in_scene: false,
                 screen_held_frames: 700,
                 longest_screen_hold_frames: 20,
+                still_opening_ms: None,
             })
         );
         stats.windows_d3d11_media.camera_upload_frames = 1;
@@ -33798,7 +33910,7 @@ mod tests {
         assert_eq!(still_source_evidence(&stats, watch, false), None);
         // This build's own answer off Windows.
         #[cfg(not(target_os = "windows"))]
-        assert_eq!(session_still_source_evidence(&stats, false), None);
+        assert_eq!(session_still_source_evidence(&stats, false, None), None);
     }
 
     #[test]
@@ -33807,7 +33919,8 @@ mod tests {
         // so identical frames are explained on macOS and Linux too.
         let mut stats = b7_screen_only_take();
         stats.compositor_backend = Some(CompositorBackend::Metal);
-        let evidence = session_still_source_evidence(&stats, true).expect("voice take evidence");
+        let evidence =
+            session_still_source_evidence(&stats, true, None).expect("voice take evidence");
         assert!(!evidence.camera_in_scene);
         assert!(crate::repair::still_screen_explains_repeats(
             &QualityExpectations {
@@ -33817,7 +33930,133 @@ mod tests {
         ));
         // A long bridge repeat run is still the compositor stalling.
         stats.encoder_bridge_max_repeated_frame_run = 30;
-        assert_eq!(session_still_source_evidence(&stats, true), None);
+        assert_eq!(session_still_source_evidence(&stats, true, None), None);
+    }
+
+    /// W50: a joined source limits "still by design" to the opening before it.
+    #[test]
+    fn w50_a_joined_source_leaves_only_the_opening_still_by_design() {
+        let mut stats = b7_screen_only_take();
+        stats.compositor_backend = Some(CompositorBackend::Metal);
+        let evidence =
+            session_still_source_evidence(&stats, true, Some(8_000)).expect("opening evidence");
+        assert_eq!(evidence.still_opening_ms, Some(8_000));
+        // Off Windows nothing explains identical frames after the join.
+        #[cfg(not(target_os = "windows"))]
+        assert!(!crate::repair::still_screen_explains_repeats(
+            &QualityExpectations {
+                still_source: Some(evidence),
+                ..QualityExpectations::default()
+            }
+        ));
+        // A stalled bridge excuses nothing, the opening included.
+        stats.encoder_bridge_max_repeated_frame_run = 30;
+        assert_eq!(
+            session_still_source_evidence(&stats, true, Some(8_000))
+                .and_then(|evidence| evidence.still_opening_ms),
+            None
+        );
+    }
+
+    #[test]
+    fn w50_a_voice_take_notes_each_kind_of_source_once_and_keeps_the_first_time() {
+        let source = |id: &str, kind: SceneSourceKind, device: Option<&str>| SceneSource {
+            device_id: device.map(str::to_string),
+            ..scene_source(id, kind, scene_transform(0.0, 0.0, 1.0, 1.0), true)
+        };
+        let mut take = VoiceTakeJoin::default();
+        let off = scene_with_sources(vec![
+            source("source:screen", SceneSourceKind::Screen, None),
+            source("source:camera", SceneSourceKind::Camera, None),
+        ]);
+        assert_eq!(take.observe(&off, 1_000), None);
+        assert_eq!(take.joined_at_ms, None);
+
+        let camera = scene_with_sources(vec![source(
+            "source:camera",
+            SceneSourceKind::Camera,
+            Some("camera:1"),
+        )]);
+        let joined = take.observe(&camera, 5_000).expect("the camera joined");
+        assert_eq!(joined.camera_id.as_deref(), Some("camera:1"));
+        assert_eq!(joined.screen_id, None);
+        assert_eq!(take.joined_at_ms, Some(5_000));
+        // The same kind again, or everything off again, is nothing new.
+        assert_eq!(take.observe(&camera, 6_000), None);
+        assert_eq!(take.observe(&off, 7_000), None);
+
+        let both = scene_with_sources(vec![
+            source("source:screen", SceneSourceKind::Screen, Some("screen:1")),
+            source("source:camera", SceneSourceKind::Camera, Some("camera:1")),
+        ]);
+        let joined = take.observe(&both, 9_000).expect("the screen joined");
+        assert_eq!(joined.screen_id.as_deref(), Some("screen:1"));
+        assert_eq!(take.joined_at_ms, Some(5_000));
+    }
+
+    /// W50: through the real scene commit: the Library row stops saying
+    /// "Voice only" when a camera joins, and a take that began with a camera
+    /// is left alone.
+    #[tokio::test]
+    async fn w50_a_camera_that_joins_a_voice_take_renames_its_library_row() {
+        for voice_take in [true, false] {
+            let state = test_state();
+            let mut params = base_params(true, false);
+            params.sources.screen_id = None;
+            params.sources.camera_id = None;
+            state
+                .database
+                .create_session(&crate::storage::NewSession {
+                    id: "voice".to_string(),
+                    title: "Voice".to_string(),
+                    started_at: Utc::now().to_rfc3339(),
+                    output_path: None,
+                    container: None,
+                    stream_preset: None,
+                    mode: "record".to_string(),
+                    sources: params.sources.clone(),
+                    layout: params.layout.clone(),
+                    output: params.output.clone(),
+                })
+                .unwrap();
+            let row = || {
+                let page = state.database.list_session_items_page(None, 5).unwrap();
+                let item = page.items.into_iter().next().expect("the take's row");
+                (item.voice_only, item.scene_label)
+            };
+            assert_eq!(row(), (true, Some("Voice only".to_string())));
+
+            let mut active = test_active_recording_stub("voice");
+            active.voice_take = voice_take.then(VoiceTakeJoin::default);
+            *state.recording.lock().await = Some(active);
+            params.sources.camera_id = Some("camera:avfoundation:0".to_string());
+            crate::live_layout::commit_scene_with_layout(
+                &state,
+                &requested_session_scene(&params),
+                params.layout.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+            let joined_at_ms = state
+                .recording
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|active| active.voice_take)
+                .and_then(|take| take.joined_at_ms);
+            assert_eq!(joined_at_ms.is_some(), voice_take);
+            if voice_take {
+                assert_eq!(row(), (false, Some("Camera only".to_string())));
+                let sources = &state.database.list_sessions(5).unwrap()[0].sources;
+                assert_eq!(
+                    sources.microphone_id, params.sources.microphone_id,
+                    "the microphone stays"
+                );
+            } else {
+                assert_eq!(row(), (true, Some("Voice only".to_string())));
+            }
+        }
     }
 
     /// W50 review: a camera or a screen turned on mid-take ends "still by
@@ -33938,6 +34177,7 @@ mod tests {
                 camera_in_scene: false,
                 screen_held_frames: 161,
                 longest_screen_hold_frames: 29,
+                still_opening_ms: None,
             })
         );
         assert!(b7_still_screen_explains(&stats, evidence));
@@ -41389,6 +41629,7 @@ mod tests {
             started_at: Utc::now().to_rfc3339(),
             capture_epoch: Arc::new(std::sync::OnceLock::new()),
             capture_started_fallback: Instant::now(),
+            voice_take: None,
             mode: "stream".to_string(),
             audio_tracks: Vec::new(),
             pipeline: RecordingPipeline::new(false, true, &[]),
@@ -52816,6 +53057,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             started_at: Utc::now().to_rfc3339(),
             capture_epoch: Arc::new(std::sync::OnceLock::new()),
             capture_started_fallback: Instant::now(),
+            voice_take: None,
             mode: "record".to_string(),
             audio_tracks: audio_tracks.clone(),
             pipeline: RecordingPipeline::new(true, false, &audio_tracks),

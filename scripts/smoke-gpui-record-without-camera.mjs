@@ -16,6 +16,9 @@
 //     and the Library lists it as a voice take ("Voice only", a waveform).
 // (c) Camera, screen and microphone all off: Record says there is nothing to
 //     record.
+// (d) A voice take the dev fixture camera joins while it records: the Library
+//     names the camera, not "Voice only", and the quality check finds no
+//     fault in the still opening.
 //
 // `VIDEORC_W50_REPORT_ONLY=1` prints what happens instead of failing, for a
 // run against a build without the change (the "before" evidence).
@@ -32,6 +35,7 @@ import { launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { nodeWords } from './lib/gpui-studio-smoke.mjs'
+import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
@@ -270,8 +274,57 @@ async function main() {
       await sleep(1000)
     }
 
+    // (d) A voice take the fixture camera joins: the Library names what the
+    // take shows, and only the still opening is excused by the quality check.
+    const d = {}
+    d.take = await take('(d) camera joins', async () => {
+      await sleep(5000)
+      d.joined = await command('select-camera-device').catch((error) => ({ error: error.message }))
+      if (/isn't available on Linux yet/.test(d.joined?.error ?? '')) {
+        // Linux refuses the picker's device switch in a session, but a scene
+        // that shows a camera can still be applied: the same commit.
+        const { sceneLayout } = await rpc('compositor.status')
+        const applied = await rpc('scene.layout.apply_live', {
+          sources: {
+            screenId: null,
+            windowId: null,
+            cameraId: FIXTURE_CAMERA_ID,
+            microphoneId: SYNTHETIC_MICROPHONE,
+            testPattern: false
+          },
+          layout: { ...sceneLayout, layoutPreset: 'camera-only' },
+          background: null,
+          protectedOverlayWindowIds: []
+        }).catch((error) => ({ error: error.message }))
+        d.joined = applied?.applied
+          ? { cameraId: FIXTURE_CAMERA_ID, via: 'scene.layout.apply_live' }
+          : { error: applied?.error ?? 'not applied' }
+      }
+      console.log(`gpui-record-without-camera: (d) camera ${JSON.stringify(d.joined)}`)
+      await sleep(4000)
+    })
+    report.cases.d = d
+    expect(d.take.started, '(d) the voice take started')
+    expect(Boolean(d.joined?.cameraId), '(d) the fixture camera joined the running take')
+    if (d.take.started) {
+      const page = await rpc('sessions.list', { limit: 20 })
+      const row = (page.items ?? page.sessions ?? page).find?.(
+        (item) => item.id === d.take.sessionId
+      )
+      d.libraryRow = row && { sceneLabel: row.sceneLabel, voiceOnly: row.voiceOnly ?? false }
+      expect(
+        row && !row.voiceOnly && row.sceneLabel === 'Camera only',
+        `(d) the Library row names the camera (${JSON.stringify(d.libraryRow)})`
+      )
+      await command('open-tab', { tab: 'library' })
+      await sleep(2500)
+      await shot('w50-d-library')
+      await command('open-tab', { tab: 'studio' })
+      await sleep(1000)
+    }
+
     // (c) The microphone off too: nothing to record.
-    await configure({ microphoneId: null })
+    await configure({ cameraId: null, cameraOff: true, microphoneId: null })
     await sleep(1500)
     const c = { before: await recordFacts() }
     await shot('w50-c-all-off-studio')
@@ -285,26 +338,30 @@ async function main() {
       '(c) the Studio says there is nothing to record'
     )
 
-    // (b) again: the post-recording quality check (it starts after 30 s
-    // idle) reads the voice take's still picture as still by design, never
-    // as a freeze.
-    if (b.take?.started) {
+    // (b) and (d) again: the post-recording quality check (it starts after
+    // 30 s idle) reads a picture held still on purpose as still, never as a
+    // freeze.
+    for (const [name, entry] of [
+      ['b', b],
+      ['d', d]
+    ]) {
+      if (!entry.take?.started) continue
       const until = Date.now() + Number(process.env.VIDEORC_W50_QUALITY_WAIT_MS ?? 180000)
       let quality = null
       while (!quality && Date.now() < until) {
         await sleep(5000)
         const page = await rpc('sessions.list', { limit: 20 })
         const row = (page.items ?? page.sessions ?? page).find?.(
-          (item) => item.id === b.take.sessionId
+          (item) => item.id === entry.take.sessionId
         )
         quality = row?.qualityStatus ?? null
       }
-      b.quality = quality
-      console.log(`gpui-record-without-camera: (b) quality ${JSON.stringify(quality)}`)
-      expect(quality !== null, '(b) the voice take got its quality verdict')
+      entry.quality = quality
+      console.log(`gpui-record-without-camera: (${name}) quality ${JSON.stringify(quality)}`)
+      expect(quality !== null, `(${name}) the take got its quality verdict`)
       expect(
-        quality !== null && !/froz|freeze|repeat/i.test(JSON.stringify(quality)),
-        '(b) the quality check does not call the still picture a freeze'
+        quality?.status === 'ready',
+        `(${name}) the quality check finds no fault in the still picture (${JSON.stringify(quality)})`
       )
     }
   } finally {
