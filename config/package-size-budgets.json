@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "calibrationNote": "Plan 280 ceilings calibrated ~5% above real measured post-#3296/#3301 builds (macOS ULMO DMG 91.03 MB on Mac, Windows 32 MiB NSIS 136.05 MB in run 50930711670, Linux gzip+ONNX 212.90 MB) to leave room for 0.39.11 features (#3288/#3289/#3291/#3293) and signing. Tighten again when #3300 (stripped binaries) and FFmpeg trim land.",
+  "calibrationNote": "Plan 280 ceilings calibrated ~5% above real measured post-#3296/#3301 builds (macOS ULMO DMG 89.88 MB, Windows 32 MiB NSIS 136.05 MB in run 50930711670, Linux gzip+ONNX 212.90 MB; videorc-mcp stays on reqwest at 4.44-5.94 MB until the hyper client PR lands). Tighten again when #3300 (stripped binaries), hyper videorc-mcp, and FFmpeg trim land.",
   "platforms": {
     "linux": {
       "packageBytes": 224000000,
@@ -8,7 +8,7 @@
       "files": {
         "Videorc": 144000000,
         "videorc-backend": 145000000,
-        "videorc-mcp": 2400000,
+        "videorc-mcp": 6500000,
         "resources/ffmpeg/bin/ffmpeg": 120000000,
         "resources/ffmpeg/bin/ffprobe": 120000000,
         "resources/onnxruntime/libonnxruntime.so.1.31.1": 31000000
@@ -20,7 +20,7 @@
       "files": {
         "Contents/MacOS/Videorc": 95000000,
         "Contents/MacOS/videorc-backend": 119000000,
-        "Contents/MacOS/videorc-mcp": 2400000,
+        "Contents/MacOS/videorc-mcp": 5500000,
         "Contents/Resources/ffmpeg/bin/ffmpeg": 28500000,
         "Contents/Resources/ffmpeg/bin/ffprobe": 28500000,
         "Contents/Resources/libsrt/lib/libsrt.dylib": 5800000
@@ -32,7 +32,7 @@
       "files": {
         "Videorc.exe": 101000000,
         "videorc-backend.exe": 130000000,
-        "videorc-mcp.exe": 2400000,
+        "videorc-mcp.exe": 5000000,
         "resources/ffmpeg/bin/ffmpeg.exe": 119000000,
         "resources/ffmpeg/bin/ffprobe.exe": 119000000,
         "resources/ffmpeg/bin/ffmpeg-capture.exe": 2500000
