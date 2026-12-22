@@ -348,19 +348,26 @@ pub fn system_audio(snapshot: &StudioSnapshot) -> (Option<DeviceStatus>, bool) {
     (status, shown)
 }
 
+/// Whether the microphone is muted, wherever that was pressed: what the
+/// running session applied, else the saved switch.
+pub fn microphone_muted(snapshot: &StudioSnapshot) -> bool {
+    let saved = snapshot.settings.capture.audio.microphone_muted;
+    if session_active(snapshot) {
+        snapshot
+            .system_audio
+            .applied_microphone_muted
+            .unwrap_or(saved)
+    } else {
+        saved
+    }
+}
+
 /// The surface of one snapshot.
 pub fn surface_of(snapshot: &StudioSnapshot, extras: &RemoteExtras) -> RemoteSurface {
     let active = session_active(snapshot);
     let outputs = output_intent(snapshot, active);
     let capture = &snapshot.settings.capture;
-    let mic_muted = if active {
-        snapshot
-            .system_audio
-            .applied_microphone_muted
-            .unwrap_or(capture.audio.microphone_muted)
-    } else {
-        capture.audio.microphone_muted
-    };
+    let mic_muted = microphone_muted(snapshot);
     let (status, shown) = system_audio(snapshot);
     let available = status == Some(DeviceStatus::Available);
     let connected = matches!(snapshot.connection, Connection::Connected { .. });

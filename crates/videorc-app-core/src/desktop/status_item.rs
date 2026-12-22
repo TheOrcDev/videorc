@@ -17,6 +17,19 @@
 //!   (`record_blocked`, verbatim), and End livestream says "Your recording
 //!   stops too." when it does.
 //!
+//! Under them, the Studio's own quick actions ([`StatusItemModel::with_actions`]):
+//! Hide screen or Show screen, Mute microphone (ticked while muted), Save
+//! clip and Switch scene, then the doors: Open Videorc, Open Notes, Open
+//! Stream Manager and Show last recording. The order never depends on the
+//! state. One rule says what shows: an entry with nothing it could be about
+//! is left out (Clips off, one scene, no microphone chosen, no recording
+//! yet); one that is there but can't run now is dimmed, and the line under
+//! it says why. While Videorc reconnects the status line is the reason.
+//!
+//! While the menu is open its rows stay where they are and keep what they do
+//! ([`StatusItemModel::held_open`]); what changed meanwhile shows once it is
+//! closed. Only the first action follows the Studio, as [`OpenedMenu`] says.
+//!
 //! A click on the item only opens its menu; nothing starts a recording but
 //! the Start recording entry. Stop goes through `StopOrigin::MenuBar`, which
 //! asks first while on air; Quit goes through the exit guard, which asks
@@ -24,13 +37,17 @@
 
 use chrono::{DateTime, Utc};
 
-use videorc_protocol::RecordingState;
 use videorc_protocol::cloud_recording_run::CloudRecordingRun;
+use videorc_protocol::{RecordingState, ReplayBufferState, ScreenPrivacy, SessionListItem};
 
+use crate::library::view::{is_finalizing, may_be_start_failed, session_mode_recorded};
 use crate::livestream::go_live_copy::START_RECORDING_COMMAND;
-use crate::studio::StudioSnapshot;
+use crate::studio::audio_mixer::copy::MUTE_MICROPHONE;
+use crate::studio::clips::copy::SAVE_CLIP;
 use crate::studio::cloud::CloudState;
 use crate::studio::inspector::StartGates;
+use crate::studio::remote::microphone_muted;
+use crate::studio::scene_on_stream::{screen_privacy_action_label, screen_privacy_disabled_reason};
 use crate::studio::screen_views::{STOP_CLOUD_RECORDING_LABEL, STOPPING_LABEL, TalkShowOutputs};
 use crate::studio::session::{StopTarget, session_is_live};
 use crate::studio::start_blocked_copy::ENGINE_STARTING;
@@ -38,6 +55,7 @@ use crate::studio::transport::{
     ALSO_RECORDS_LABEL, GoLiveButtonState, RecordButtonState, STARTING_LABEL, StatusBarView,
     TransportView,
 };
+use crate::studio::{Connection, StudioSnapshot};
 
 pub use crate::settings_page::copy::{
     MENU_BAR_ITEM as MENU_BAR_ITEM_SETTING_LABEL,
@@ -49,6 +67,18 @@ pub use crate::studio::settings::SHOW_MENU_BAR_ITEM_KEY;
 pub const APP_NAME: &str = "Videorc";
 /// The door to the main window ("Open {window}", `ExitGuard::show_main_window`).
 pub const OPEN_VIDEORC_LABEL: &str = "Open Videorc";
+/// ⌘K's "Open {window}", by the windows' own names.
+pub const OPEN_NOTES_LABEL: &str = "Open Notes";
+/// The comments' window; its name everywhere is Stream Manager.
+pub const OPEN_STREAM_MANAGER_LABEL: &str = "Open Stream Manager";
+/// The scenes' submenu, by the words of the watchdog's fix.
+pub const SWITCH_SCENE_LABEL: &str = "Switch scene";
+/// Show in Finder on the newest finished recording.
+pub const SHOW_LAST_RECORDING_LABEL: &str = "Show last recording";
+/// Why Show last recording waits: the Library's word on the row.
+pub const LAST_RECORDING_SAVING: &str = crate::library::copy::SAVING_MP4;
+/// Why it can't: the Library's reason for a take whose file is gone.
+pub const LAST_RECORDING_MISSING: &str = crate::library::noise::MISSING_REASON;
 /// Quit, as the App menu's role reads it (`MenuRole::Quit.title("Videorc")`).
 pub const QUIT_VIDEORC_LABEL: &str = "Quit Videorc";
 /// Why Start recording waits while Go Live's checks run: the Studio shows
@@ -113,19 +143,49 @@ pub enum StatusItemCommand {
     Stop,
     /// `Studio::stop_cloud_recording_of`: the talk-show room's recording.
     StopCloudRecording,
+    /// `ScreenPrivacyPress::hidden(true)`: at once, never asking.
+    HideScreen,
+    /// `ScreenPrivacyPress::hidden(false)`, only for a menu that opened on
+    /// this very hide ([`OpenedMenu::hidden_since`]).
+    ShowScreen,
+    /// Mute microphone while it is live. Mute and unmute are two commands, so
+    /// a click never does the opposite of the tick it was aimed at.
+    MuteMicrophone,
+    /// Mute microphone while it is ticked.
+    UnmuteMicrophone,
+    /// `Studio::mark_clip` with the shortcut's length.
+    SaveClip,
+    /// `Studio::apply_saved_scene_by_id` with the row's scene
+    /// ([`StatusItemClick::scene`]).
+    SwitchScene,
     /// `ExitGuard::show_main_window`.
     OpenVideorc,
+    /// The Notes window, and only it.
+    OpenNotes,
+    /// The Stream Manager window, and only it.
+    OpenStreamManager,
+    /// The newest finished recording in the file manager.
+    ShowLastRecording,
     /// `ExitGuard::request_quit`, which asks first while on air.
     Quit,
 }
 
 impl StatusItemCommand {
-    pub const ALL: [StatusItemCommand; 5] = [
+    pub const ALL: [StatusItemCommand; 14] = [
         StatusItemCommand::Record,
         StatusItemCommand::Stop,
         StatusItemCommand::StopCloudRecording,
         StatusItemCommand::OpenVideorc,
         StatusItemCommand::Quit,
+        StatusItemCommand::HideScreen,
+        StatusItemCommand::ShowScreen,
+        StatusItemCommand::MuteMicrophone,
+        StatusItemCommand::UnmuteMicrophone,
+        StatusItemCommand::SaveClip,
+        StatusItemCommand::SwitchScene,
+        StatusItemCommand::OpenNotes,
+        StatusItemCommand::OpenStreamManager,
+        StatusItemCommand::ShowLastRecording,
     ];
 
     /// The smoke read-back's word.
@@ -136,6 +196,15 @@ impl StatusItemCommand {
             StatusItemCommand::StopCloudRecording => "stopCloudRecording",
             StatusItemCommand::OpenVideorc => "openVideorc",
             StatusItemCommand::Quit => "quit",
+            StatusItemCommand::HideScreen => "hideScreen",
+            StatusItemCommand::ShowScreen => "showScreen",
+            StatusItemCommand::MuteMicrophone => "muteMicrophone",
+            StatusItemCommand::UnmuteMicrophone => "unmuteMicrophone",
+            StatusItemCommand::SaveClip => "saveClip",
+            StatusItemCommand::SwitchScene => "switchScene",
+            StatusItemCommand::OpenNotes => "openNotes",
+            StatusItemCommand::OpenStreamManager => "openStreamManager",
+            StatusItemCommand::ShowLastRecording => "showLastRecording",
         }
     }
 
@@ -148,6 +217,29 @@ impl StatusItemCommand {
             StatusItemCommand::StopCloudRecording => 3,
             StatusItemCommand::OpenVideorc => 4,
             StatusItemCommand::Quit => 5,
+            StatusItemCommand::HideScreen => 6,
+            StatusItemCommand::ShowScreen => 7,
+            StatusItemCommand::MuteMicrophone => 8,
+            StatusItemCommand::UnmuteMicrophone => 9,
+            StatusItemCommand::SaveClip => 10,
+            StatusItemCommand::SwitchScene => 11,
+            StatusItemCommand::OpenNotes => 12,
+            StatusItemCommand::OpenStreamManager => 13,
+            StatusItemCommand::ShowLastRecording => 14,
+        }
+    }
+
+    /// The row it stands on: commands that take each other's place share one.
+    fn row(self) -> Row {
+        match self {
+            StatusItemCommand::Record
+            | StatusItemCommand::Stop
+            | StatusItemCommand::StopCloudRecording => Row::Primary,
+            StatusItemCommand::HideScreen | StatusItemCommand::ShowScreen => Row::Screen,
+            StatusItemCommand::MuteMicrophone | StatusItemCommand::UnmuteMicrophone => {
+                Row::Microphone
+            }
+            other => Row::Command(other),
         }
     }
 
@@ -155,6 +247,27 @@ impl StatusItemCommand {
     pub fn from_tag(tag: isize) -> Option<Self> {
         Self::ALL.into_iter().find(|command| command.tag() == tag)
     }
+}
+
+/// A row's place in the menu, whatever it says now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Status,
+    Primary,
+    Screen,
+    Microphone,
+    Command(StatusItemCommand),
+    Separator,
+}
+
+/// One scene in Switch scene.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusItemScene {
+    pub id: String,
+    pub name: String,
+    /// On stream now: ticked.
+    pub current: bool,
+    pub enabled: bool,
 }
 
 /// One row of the item's menu.
@@ -168,6 +281,15 @@ pub enum StatusItemEntry {
     Action {
         title: String,
         command: StatusItemCommand,
+        enabled: bool,
+        /// Ticked (Mute microphone while muted).
+        checked: bool,
+    },
+    /// Switch scene: every scene in the Studio's order. A long list scrolls,
+    /// as any menu does.
+    Scenes {
+        title: String,
+        scenes: Vec<StatusItemScene>,
         enabled: bool,
     },
     Separator,
@@ -185,25 +307,34 @@ impl StatusItemEntry {
             title: title.into(),
             command,
             enabled,
+            checked: false,
         }
     }
 
     /// The words a person reads (`None` for a separator).
     pub fn title(&self) -> Option<&str> {
         match self {
-            StatusItemEntry::Line { title } | StatusItemEntry::Action { title, .. } => Some(title),
+            StatusItemEntry::Line { title }
+            | StatusItemEntry::Action { title, .. }
+            | StatusItemEntry::Scenes { title, .. } => Some(title),
             StatusItemEntry::Separator => None,
         }
     }
 
     /// Whether picking it runs something.
     pub fn enabled(&self) -> bool {
-        matches!(self, StatusItemEntry::Action { enabled: true, .. })
+        matches!(
+            self,
+            StatusItemEntry::Action { enabled: true, .. }
+                | StatusItemEntry::Scenes { enabled: true, .. }
+        )
     }
 
-    /// The same kind of row in the same place: a line, a separator, or an
-    /// action with the same command. A menu whose rows all keep their kind
-    /// only needs its titles and enabled states set, not rebuilding.
+    /// The same kind of row in the same place: a line, a separator, the same
+    /// scenes in the same order, or an action on the same row (Start
+    /// recording and Stop recording share one). A menu whose rows all keep
+    /// their kind has its words, ticks, states and commands set in place,
+    /// never rebuilt.
     fn same_kind(&self, other: &Self) -> bool {
         match (self, other) {
             (StatusItemEntry::Line { .. }, StatusItemEntry::Line { .. })
@@ -211,8 +342,96 @@ impl StatusItemEntry {
             (
                 StatusItemEntry::Action { command: a, .. },
                 StatusItemEntry::Action { command: b, .. },
-            ) => a == b,
+            ) => a.row() == b.row(),
+            (
+                StatusItemEntry::Scenes { scenes: a, .. },
+                StatusItemEntry::Scenes { scenes: b, .. },
+            ) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.id == b.id),
             _ => false,
+        }
+    }
+
+    /// The row this entry stands on (a line's is the row above it).
+    fn row(&self) -> Option<Row> {
+        match self {
+            StatusItemEntry::Line { .. } => None,
+            StatusItemEntry::Action { command, .. } => Some(command.row()),
+            StatusItemEntry::Scenes { .. } => Some(Row::Command(StatusItemCommand::SwitchScene)),
+            StatusItemEntry::Separator => Some(Row::Separator),
+        }
+    }
+
+    /// This entry in an open menu, now that its row reads `now` (nothing
+    /// there any more: None).
+    fn held(&self, now: Option<&Self>) -> Self {
+        match (self, now) {
+            (StatusItemEntry::Separator, _) => StatusItemEntry::Separator,
+            // The status and the reasons follow; one that no longer holds
+            // goes quiet but keeps its place.
+            (StatusItemEntry::Line { .. }, now) => {
+                StatusItemEntry::line(now.and_then(Self::title).unwrap_or_default())
+            }
+            (StatusItemEntry::Action { command, .. }, Some(now))
+                if command.row() == Row::Primary =>
+            {
+                now.clone()
+            }
+            (
+                StatusItemEntry::Action { command, .. },
+                Some(StatusItemEntry::Action {
+                    command: now,
+                    enabled,
+                    ..
+                }),
+            ) => {
+                let mut held = self.clone();
+                // Hide screen stays Hide screen, and Mute microphone keeps
+                // its tick, whoever pressed meanwhile; what the row does now
+                // can only take its click away, never give one.
+                if let StatusItemEntry::Action { enabled: held, .. } = &mut held {
+                    *held = *enabled && (command == now || *held);
+                }
+                held
+            }
+            (
+                StatusItemEntry::Scenes { title, scenes, .. },
+                Some(StatusItemEntry::Scenes {
+                    scenes: now,
+                    enabled,
+                    ..
+                }),
+            ) => StatusItemEntry::Scenes {
+                title: title.clone(),
+                enabled: *enabled,
+                scenes: scenes
+                    .iter()
+                    .map(|scene| {
+                        let now = now.iter().find(|now| now.id == scene.id);
+                        StatusItemScene {
+                            current: now.is_some_and(|now| now.current),
+                            enabled: *enabled && now.is_some_and(|now| now.enabled),
+                            ..scene.clone()
+                        }
+                    })
+                    .collect(),
+            },
+            (held, _) => {
+                let mut held = held.clone();
+                match &mut held {
+                    StatusItemEntry::Action { enabled, .. } => *enabled = false,
+                    // The list can be open: its rows go dim too.
+                    StatusItemEntry::Scenes {
+                        enabled, scenes, ..
+                    } => {
+                        *enabled = false;
+                        for scene in scenes {
+                            scene.enabled = false;
+                        }
+                    }
+                    StatusItemEntry::Line { .. } | StatusItemEntry::Separator => {}
+                }
+                held
+            }
         }
     }
 }
@@ -241,23 +460,102 @@ pub struct StatusItemModel {
     /// The primary row offers a stop. False while it is a dimmed "Starting…"
     /// or "Stopping…", which nobody opens the menu to pick.
     pub offers_stop: bool,
+    /// Show screen is on the menu, for the hide of this generation
+    /// (`ScreenPrivacy::generation`). None while it reads Hide screen.
+    pub hidden_since: Option<u64>,
 }
 
-/// A click on one of the menu's commands, with what the menu offered to stop
-/// when it opened ([`OpenedStop`]).
+/// What the menu tells the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusItemEvent {
+    /// It opens: the app looks at the last recording again.
+    Opened,
+    /// It closed: what changed while it was open can show.
+    Closed,
+    Click(StatusItemClick),
+}
+
+/// A click on one of the menu's commands, with what the menu offered when it
+/// opened ([`OpenedMenu`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusItemClick {
     pub command: StatusItemCommand,
-    pub opened: OpenedStop,
+    pub opened: OpenedMenu,
+    /// The scene's id, for Switch scene only.
+    pub scene: Option<String>,
 }
 
-/// What an open menu's Stop stays with. The menu's words follow the
+/// What the Studio's snapshot doesn't hold.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusItemFacts {
+    /// Hide screen's state, as every other view hears it.
+    pub screen: ScreenPrivacy,
+    pub last_recording: LastRecording,
+    /// The windows this copy of Videorc has (`window_enabled`).
+    pub notes: bool,
+    pub stream_manager: bool,
+    /// A talk show's room is open: its clips are saved in the cloud.
+    pub room_open: bool,
+}
+
+/// The newest finished recording, as Show last recording needs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LastRecording {
+    /// None yet, or not read yet.
+    #[default]
+    None,
+    Ready,
+    /// Its MP4 is being saved.
+    Saving,
+    /// Its file is not where it was.
+    Missing,
+}
+
+/// The newest recording that has ended, of the Library's rows: made here,
+/// with a file of its own. Never the one running (`live`), an import, a copy
+/// or a cut of another recording, or the Screen or Camera file beside a
+/// Combined one.
+pub fn newest_recording<'a>(
+    sessions: &'a [SessionListItem],
+    live: Option<&str>,
+) -> Option<&'a SessionListItem> {
+    sessions
+        .iter()
+        .filter(|session| {
+            session_mode_recorded(&session.mode)
+                && session.mode != "imported"
+                && session.status != "running"
+                && live != Some(session.id.as_str())
+                && (session.mp4_path.is_some() || session.output_path.is_some())
+                && !may_be_start_failed(session)
+                && session.derived_from_session_id.is_none()
+                && session.clean_cut_of_session_id.is_none()
+                && session
+                    .recording_role
+                    .as_deref()
+                    .is_none_or(|role| role == "combined")
+        })
+        .max_by(|a, b| a.started_at.cmp(&b.started_at))
+}
+
+/// What Show last recording says of `session`; `on_disk` is whether its file
+/// is there.
+pub fn last_recording(session: Option<&SessionListItem>, on_disk: bool) -> LastRecording {
+    match session {
+        None => LastRecording::None,
+        Some(session) if is_finalizing(session) => LastRecording::Saving,
+        Some(_) if on_disk => LastRecording::Ready,
+        Some(_) => LastRecording::Missing,
+    }
+}
+
+/// What an open menu's Stop and Show screen stay with. The menu's words follow the
 /// Studio while it is open, so a recording that ends and another that begins
 /// under the pointer read as one Stop row: the click means the one the person
 /// opened the menu on, never a later one. A menu opened on Start recording
 /// has none, so a Stop that shows up under the pointer stops nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OpenedStop {
+pub struct OpenedMenu {
     /// What its Stop row is for.
     pub target: Option<StopTarget>,
     /// [`StatusItemModel::recording_run`] as it opened.
@@ -266,15 +564,19 @@ pub struct OpenedStop {
     /// takes that row's place is not what the person came for, nor is a
     /// Force stop that takes a dimmed row's.
     pub offered: bool,
+    /// [`StatusItemModel::hidden_since`] as it opened: Show screen shows only
+    /// the hide the person saw, never one made since (a password manager's).
+    pub hidden_since: Option<u64>,
 }
 
-impl OpenedStop {
+impl OpenedMenu {
     /// The menu opens on `model`.
     pub fn on(model: &StatusItemModel) -> Self {
         Self {
             target: model.stop_target.clone(),
             recording_run: model.recording_run,
             offered: model.offers_stop,
+            hidden_since: model.hidden_since,
         }
     }
 }
@@ -477,7 +779,155 @@ impl StatusItemModel {
                 Some(outputs) => !outputs.stopping,
                 None => transport.record_state == RecordButtonState::Running,
             },
+            hidden_since: None,
         }
+    }
+
+    /// Adds the quick actions and the doors, in their one order.
+    pub fn with_actions(mut self, snapshot: &StudioSnapshot, facts: &StatusItemFacts) -> Self {
+        let connected = matches!(snapshot.connection, Connection::Connected { .. });
+        let action = StatusItemEntry::action;
+        let mut actions = Vec::new();
+
+        let blocked = screen_privacy_disabled_reason(&facts.screen, connected);
+        let hidden = facts.screen.hidden;
+        actions.push(action(
+            screen_privacy_action_label(hidden),
+            if hidden {
+                StatusItemCommand::ShowScreen
+            } else {
+                StatusItemCommand::HideScreen
+            },
+            blocked.is_none(),
+        ));
+        self.hidden_since = hidden.then_some(facts.screen.generation);
+        // Reconnecting is the status line's to say, once.
+        if let Some(reason) = blocked.filter(|_| connected) {
+            actions.push(StatusItemEntry::line(reason));
+        }
+
+        let microphone = snapshot
+            .settings
+            .capture_doc
+            .get("sources")
+            .and_then(|sources| sources.get("microphoneId"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        if microphone {
+            let muted = microphone_muted(snapshot);
+            actions.push(StatusItemEntry::Action {
+                title: MUTE_MICROPHONE.to_string(),
+                command: if muted {
+                    StatusItemCommand::UnmuteMicrophone
+                } else {
+                    StatusItemCommand::MuteMicrophone
+                },
+                enabled: connected,
+                checked: muted,
+            });
+        }
+
+        // Only a clip that can be saved: while recording with Clips off, the
+        // shortcut marks the recording and saves none.
+        if snapshot.clips.state == ReplayBufferState::On || facts.room_open {
+            actions.push(action(SAVE_CLIP, StatusItemCommand::SaveClip, connected));
+        }
+
+        let scenes = &snapshot.scenes;
+        if scenes.scenes.len() > 1 {
+            actions.push(StatusItemEntry::Scenes {
+                title: SWITCH_SCENE_LABEL.to_string(),
+                enabled: connected,
+                scenes: scenes
+                    .scenes
+                    .iter()
+                    .map(|scene| StatusItemScene {
+                        id: scene.id.clone(),
+                        name: scene.name.clone(),
+                        current: scenes.on_stream_id.as_deref() == Some(scene.id.as_str()),
+                        enabled: connected,
+                    })
+                    .collect(),
+            });
+        }
+
+        let mut doors = vec![action(
+            OPEN_VIDEORC_LABEL,
+            StatusItemCommand::OpenVideorc,
+            true,
+        )];
+        if facts.notes {
+            doors.push(action(OPEN_NOTES_LABEL, StatusItemCommand::OpenNotes, true));
+        }
+        if facts.stream_manager {
+            doors.push(action(
+                OPEN_STREAM_MANAGER_LABEL,
+                StatusItemCommand::OpenStreamManager,
+                true,
+            ));
+        }
+        if facts.last_recording != LastRecording::None {
+            doors.push(action(
+                SHOW_LAST_RECORDING_LABEL,
+                StatusItemCommand::ShowLastRecording,
+                connected && facts.last_recording == LastRecording::Ready,
+            ));
+            let reason = match facts.last_recording {
+                LastRecording::Saving => Some(LAST_RECORDING_SAVING),
+                LastRecording::Missing => Some(LAST_RECORDING_MISSING),
+                LastRecording::None | LastRecording::Ready => None,
+            };
+            doors.extend(reason.map(StatusItemEntry::line));
+        }
+
+        let head = self
+            .entries
+            .iter()
+            .position(|entry| *entry == StatusItemEntry::Separator)
+            .unwrap_or(self.entries.len());
+        self.entries.truncate(head);
+        self.entries.push(StatusItemEntry::Separator);
+        self.entries.append(&mut actions);
+        self.entries.push(StatusItemEntry::Separator);
+        self.entries.append(&mut doors);
+        self.entries.extend([
+            StatusItemEntry::Separator,
+            action(QUIT_VIDEORC_LABEL, StatusItemCommand::Quit, true),
+        ]);
+        self
+    }
+
+    /// The menu that opened on this model stays open while the Studio moves on
+    /// to `now`: the same rows in the same places, doing what they did when it
+    /// opened. A row that can't run any more goes dim; a new one waits until
+    /// the menu closes. The status line, the first action and its note follow.
+    pub fn held_open(&self, now: &Self) -> Self {
+        let mut row = Row::Status;
+        let entries = self
+            .entries
+            .iter()
+            .map(|entry| {
+                let is_line = entry.row().is_none();
+                row = entry.row().unwrap_or(row);
+                entry.held(now.entry_on(row, is_line))
+            })
+            .collect();
+        Self {
+            entries,
+            // The hide its Show screen is for, never a newer one.
+            hidden_since: self.hidden_since,
+            ..now.clone()
+        }
+    }
+
+    /// The entry on `row`, or the line under it (the status line itself for
+    /// [`Row::Status`]).
+    fn entry_on(&self, row: Row, line: bool) -> Option<&StatusItemEntry> {
+        let mut on = Row::Status;
+        self.entries.iter().find(|entry| {
+            on = entry.row().unwrap_or(on);
+            on == row && entry.row().is_none() == line
+        })
     }
 
     /// Names the cloud recording the room's Stop recording stops: its talk
@@ -657,6 +1107,7 @@ mod tests {
                     ..
                 } => title.clone(),
                 StatusItemEntry::Action { title, .. } => format!("{title} (off)"),
+                StatusItemEntry::Scenes { title, .. } => format!("{title} >"),
             })
             .collect()
     }
@@ -668,6 +1119,7 @@ mod tests {
                 title,
                 command,
                 enabled,
+                ..
             } => (title.as_str(), *command, *enabled),
             other => panic!("the second row is no action: {other:?}"),
         }
@@ -981,17 +1433,17 @@ mod tests {
 
     #[test]
     fn an_open_menu_s_stop_stays_with_the_session_it_opened_on() {
-        let opened = OpenedStop::on(&model(&running(RecordingState::Recording, false)));
+        let opened = OpenedMenu::on(&model(&running(RecordingState::Recording, false)));
         assert_eq!(opened.target, Some(StopTarget::Session("s".into())));
         assert!(opened.offered);
         // Opened on Start recording: no session, whatever begins since.
-        let opened = OpenedStop::on(&model(&ready_snapshot()));
-        assert_eq!(opened, OpenedStop::default());
+        let opened = OpenedMenu::on(&model(&ready_snapshot()));
+        assert_eq!(opened, OpenedMenu::default());
         // Opened while a stop runs: that session's, for the Stop recording a
         // failed stop brings back, but no stop on offer.
         let mut stopping = running(RecordingState::Recording, false);
         stopping.session.stop_pending = true;
-        let opened = OpenedStop::on(&model(&stopping));
+        let opened = OpenedMenu::on(&model(&stopping));
         assert_eq!(opened.target, Some(StopTarget::Session("s".into())));
         assert!(!opened.offered);
         // The room's the same.
@@ -1003,7 +1455,7 @@ mod tests {
             now(),
         )
         .with_room_recording(Some("show-a".into()), Some(THIRD_RUN));
-        let opened = OpenedStop::on(&item);
+        let opened = OpenedMenu::on(&item);
         assert_eq!(opened.target, Some(StopTarget::Show("show-a".into())));
         assert_eq!(opened.recording_run, Some(THIRD_RUN));
         assert!(!opened.offered);
@@ -1013,7 +1465,7 @@ mod tests {
             primary(&item),
             ("Force stop", StatusItemCommand::Stop, true)
         );
-        assert!(OpenedStop::on(&item).offered);
+        assert!(OpenedMenu::on(&item).offered);
     }
 
     #[test]
@@ -1347,12 +1799,12 @@ mod tests {
         let blocked = model(&blocked);
         assert!(idle.same_shape(&idle.clone()));
         assert!(
-            !idle.same_shape(&recording),
-            "Start becomes Stop: a new command"
+            idle.same_shape(&recording),
+            "Start becomes Stop on the same row"
         );
         assert!(!recording.same_shape(&live), "the note line comes");
         assert!(!idle.same_shape(&blocked), "the reason line comes");
-        assert!(!recording.same_shape(&room_recording));
+        assert!(recording.same_shape(&room_recording));
     }
 
     #[test]
@@ -1371,9 +1823,629 @@ mod tests {
                 "stop",
                 "stopCloudRecording",
                 "openVideorc",
-                "quit"
+                "quit",
+                "hideScreen",
+                "showScreen",
+                "muteMicrophone",
+                "unmuteMicrophone",
+                "saveClip",
+                "switchScene",
+                "openNotes",
+                "openStreamManager",
+                "showLastRecording"
             ]
         );
+    }
+
+    // --- the quick actions and the doors ---
+
+    use crate::scenes::model::SavedScene;
+
+    fn facts() -> StatusItemFacts {
+        StatusItemFacts {
+            notes: true,
+            stream_manager: true,
+            last_recording: LastRecording::Ready,
+            ..StatusItemFacts::default()
+        }
+    }
+
+    fn with_scenes(snapshot: &mut StudioSnapshot, names: &[&str], on: usize) {
+        snapshot.scenes.scenes = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| SavedScene {
+                id: format!("scene-{index}"),
+                name: name.to_string(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                visual: serde_json::Value::Null,
+                audio: None,
+                cloud: None,
+            })
+            .collect();
+        snapshot.scenes.on_stream_id = Some(format!("scene-{on}"));
+    }
+
+    /// A Studio with everything set up: a microphone, Clips on, two scenes.
+    fn set_up(mut snapshot: StudioSnapshot) -> StudioSnapshot {
+        snapshot.settings.capture_doc =
+            serde_json::json!({ "sources": { "microphoneId": "mic-1" } });
+        snapshot.clips.state = ReplayBufferState::On;
+        with_scenes(&mut snapshot, &["Screen", "Camera"], 0);
+        snapshot
+    }
+
+    fn full(snapshot: &StudioSnapshot, facts: &StatusItemFacts) -> StatusItemModel {
+        model(snapshot).with_actions(snapshot, facts)
+    }
+
+    const ACTIONS: [&str; 5] = [
+        "separator",
+        "Hide screen",
+        "Mute microphone",
+        "Save clip",
+        "Switch scene >",
+    ];
+    const DOORS: [&str; 7] = [
+        "separator",
+        "Open Videorc",
+        "Open Notes",
+        "Open Stream Manager",
+        "Show last recording",
+        "separator",
+        "Quit Videorc",
+    ];
+
+    fn rows(parts: &[&[&str]]) -> Vec<String> {
+        parts.concat().iter().map(|row| row.to_string()).collect()
+    }
+
+    fn entry<'a>(model: &'a StatusItemModel, title: &str) -> Option<&'a StatusItemEntry> {
+        model
+            .entries
+            .iter()
+            .find(|entry| entry.title() == Some(title))
+    }
+
+    fn checked(model: &StatusItemModel, title: &str) -> bool {
+        matches!(
+            entry(model, title),
+            Some(StatusItemEntry::Action { checked: true, .. })
+        )
+    }
+
+    #[test]
+    fn the_menu_keeps_one_order_idle_recording_and_live() {
+        let idle = full(&set_up(ready_snapshot()), &facts());
+        assert_eq!(
+            shape(&idle),
+            rows(&[&["[Ready]", "Start recording"], &ACTIONS, &DOORS])
+        );
+        let recording = full(&set_up(running(RecordingState::Recording, false)), &facts());
+        assert_eq!(
+            shape(&recording),
+            rows(&[&["[Recording 2:05]", "Stop recording"], &ACTIONS, &DOORS])
+        );
+        let live = full(&set_up(running(RecordingState::Recording, true)), &facts());
+        assert_eq!(
+            shape(&live),
+            rows(&[
+                &[
+                    "[On air · Rec 2:05]",
+                    "End livestream",
+                    "[Your recording stops too.]"
+                ],
+                &ACTIONS,
+                &DOORS
+            ])
+        );
+        for item in [&idle, &recording, &live] {
+            assert_eq!(
+                item.activate("Hide screen"),
+                Ok(StatusItemCommand::HideScreen)
+            );
+            assert_eq!(item.activate("Save clip"), Ok(StatusItemCommand::SaveClip));
+            assert_eq!(
+                item.activate("Open Notes"),
+                Ok(StatusItemCommand::OpenNotes)
+            );
+            assert_eq!(
+                item.activate("Open Stream Manager"),
+                Ok(StatusItemCommand::OpenStreamManager)
+            );
+            assert_eq!(
+                item.activate("Show last recording"),
+                Ok(StatusItemCommand::ShowLastRecording)
+            );
+        }
+    }
+
+    #[test]
+    fn what_there_is_nothing_for_is_left_out() {
+        // A fresh Videorc: no microphone, Clips off, one scene, no recording.
+        let mut snapshot = ready_snapshot();
+        with_scenes(&mut snapshot, &["Screen"], 0);
+        let item = full(
+            &snapshot,
+            &StatusItemFacts {
+                last_recording: LastRecording::None,
+                ..facts()
+            },
+        );
+        assert_eq!(
+            shape(&item),
+            [
+                "[Ready]",
+                "Start recording",
+                "separator",
+                "Hide screen",
+                "separator",
+                "Open Videorc",
+                "Open Notes",
+                "Open Stream Manager",
+                "separator",
+                "Quit Videorc"
+            ]
+        );
+        // A window this copy doesn't have.
+        let item = full(&snapshot, &StatusItemFacts::default());
+        assert!(entry(&item, "Open Notes").is_none());
+        assert!(entry(&item, "Open Stream Manager").is_none());
+        assert!(entry(&item, "Open Videorc").is_some());
+    }
+
+    #[test]
+    fn save_clip_is_there_only_while_a_clip_can_be_saved() {
+        let mut snapshot = set_up(running(RecordingState::Recording, false));
+        for (state, there) in [
+            (ReplayBufferState::Off, false),
+            (ReplayBufferState::Starting, false),
+            (ReplayBufferState::Error, false),
+            (ReplayBufferState::On, true),
+        ] {
+            snapshot.clips.state = state;
+            let item = full(&snapshot, &facts());
+            assert_eq!(entry(&item, "Save clip").is_some(), there, "{state:?}");
+        }
+        // An open room's clips are the cloud's.
+        snapshot.clips.state = ReplayBufferState::Off;
+        let room = StatusItemFacts {
+            room_open: true,
+            ..facts()
+        };
+        assert!(entry(&full(&snapshot, &room), "Save clip").is_some());
+    }
+
+    #[test]
+    fn mute_microphone_is_ticked_while_muted_wherever_that_was_pressed() {
+        let mut snapshot = set_up(ready_snapshot());
+        let item = full(&snapshot, &facts());
+        assert!(!checked(&item, "Mute microphone"));
+        assert_eq!(
+            item.activate("Mute microphone"),
+            Ok(StatusItemCommand::MuteMicrophone)
+        );
+        snapshot.settings.capture.audio.microphone_muted = true;
+        let item = full(&snapshot, &facts());
+        assert!(checked(&item, "Mute microphone"));
+        assert_eq!(
+            item.activate("Mute microphone"),
+            Ok(StatusItemCommand::UnmuteMicrophone)
+        );
+        // While a session runs, what it applied counts, not the saved switch.
+        let mut snapshot = set_up(running(RecordingState::Recording, false));
+        snapshot.system_audio.applied_microphone_muted = Some(true);
+        assert!(checked(&full(&snapshot, &facts()), "Mute microphone"));
+        snapshot.settings.capture.audio.microphone_muted = true;
+        snapshot.system_audio.applied_microphone_muted = Some(false);
+        assert!(!checked(&full(&snapshot, &facts()), "Mute microphone"));
+    }
+
+    #[test]
+    fn a_hidden_screen_reads_show_screen_for_that_hide() {
+        let snapshot = set_up(running(RecordingState::Recording, true));
+        let hidden = StatusItemFacts {
+            screen: ScreenPrivacy {
+                hidden: true,
+                generation: 7,
+                ..ScreenPrivacy::default()
+            },
+            ..facts()
+        };
+        let item = full(&snapshot, &hidden);
+        assert!(entry(&item, "Hide screen").is_none());
+        assert_eq!(
+            item.activate("Show screen"),
+            Ok(StatusItemCommand::ShowScreen)
+        );
+        assert_eq!(OpenedMenu::on(&item).hidden_since, Some(7));
+        assert_eq!(
+            OpenedMenu::on(&full(&snapshot, &facts())).hidden_since,
+            None
+        );
+    }
+
+    #[test]
+    fn a_hide_that_would_be_refused_is_dimmed_with_the_studio_s_reason() {
+        let reason = "Hide screen isn't available on this recording.";
+        let mut facts = facts();
+        facts.screen.unavailable = Some(reason.into());
+        let snapshot = set_up(running(RecordingState::Recording, false));
+        let item = full(&snapshot, &facts);
+        assert_eq!(
+            shape(&item)[2..5],
+            [
+                "separator".to_string(),
+                "Hide screen (off)".into(),
+                format!("[{reason}]")
+            ]
+        );
+        // A hidden screen is never stuck behind it.
+        facts.screen.hidden = true;
+        assert!(full(&snapshot, &facts).activate("Show screen").is_ok());
+    }
+
+    #[test]
+    fn switch_scene_lists_every_scene_in_order_with_the_one_on_stream_ticked() {
+        let mut snapshot = set_up(ready_snapshot());
+        let names: Vec<String> = (0..60).map(|index| format!("Scene {index}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        with_scenes(&mut snapshot, &names, 41);
+        let item = full(&snapshot, &facts());
+        let Some(StatusItemEntry::Scenes {
+            scenes, enabled, ..
+        }) = entry(&item, "Switch scene")
+        else {
+            panic!("no scenes: {:?}", shape(&item));
+        };
+        assert!(enabled);
+        assert_eq!(
+            scenes
+                .iter()
+                .map(|scene| scene.name.as_str())
+                .collect::<Vec<_>>(),
+            names,
+            "all of them, in the Studio's order"
+        );
+        let ticked: Vec<&str> = scenes
+            .iter()
+            .filter(|scene| scene.current)
+            .map(|scene| scene.id.as_str())
+            .collect();
+        assert_eq!(ticked, ["scene-41"]);
+        // None, or only one, is nothing to switch to.
+        for names in [&[][..], &["Only"][..]] {
+            with_scenes(&mut snapshot, names, 0);
+            assert!(entry(&full(&snapshot, &facts()), "Switch scene").is_none());
+        }
+    }
+
+    #[test]
+    fn show_last_recording_says_why_it_waits() {
+        let snapshot = set_up(ready_snapshot());
+        let tail = |last_recording| {
+            let rows = shape(&full(
+                &snapshot,
+                &StatusItemFacts {
+                    last_recording,
+                    ..facts()
+                },
+            ));
+            let from = rows.iter().position(|row| row == "Open Stream Manager");
+            rows[from.unwrap() + 1..rows.len() - 2].to_vec()
+        };
+        assert_eq!(tail(LastRecording::None), Vec::<String>::new());
+        assert_eq!(tail(LastRecording::Ready), ["Show last recording"]);
+        assert_eq!(
+            tail(LastRecording::Saving),
+            ["Show last recording (off)", "[Saving MP4…]"]
+        );
+        assert_eq!(
+            tail(LastRecording::Missing),
+            [
+                "Show last recording (off)",
+                "[The local recording file is missing.]"
+            ]
+        );
+    }
+
+    #[test]
+    fn while_videorc_reconnects_only_the_windows_and_quit_work() {
+        let mut snapshot = set_up(running(RecordingState::Recording, false));
+        snapshot.connection = Connection::Disconnected {
+            reason: "x".to_string(),
+        };
+        let item = full(&snapshot, &facts());
+        let on: Vec<&str> = item
+            .entries
+            .iter()
+            .filter(|entry| entry.enabled())
+            .filter_map(StatusItemEntry::title)
+            .filter(|title| *title != "Stop recording")
+            .collect();
+        assert_eq!(
+            on,
+            [
+                "Open Videorc",
+                "Open Notes",
+                "Open Stream Manager",
+                "Quit Videorc"
+            ]
+        );
+        let said = shape(&item)
+            .iter()
+            .filter(|row| row.contains("reconnecting"))
+            .count();
+        assert_eq!(said, 1, "the status line says it once: {:?}", shape(&item));
+    }
+
+    #[test]
+    fn the_cloud_room_s_menu_has_the_same_actions() {
+        let snapshot = set_up(ready_snapshot());
+        let item = StatusItemModel::from_snapshot(
+            &snapshot,
+            &CloudState::default(),
+            Some(&room(true, true, false)),
+            false,
+            now(),
+        )
+        .with_room_recording(Some("show-a".into()), Some(THIRD_RUN))
+        .with_actions(&snapshot, &facts());
+        assert_eq!(
+            shape(&item),
+            rows(&[&["[On air]", "Stop recording"], &ACTIONS, &DOORS])
+        );
+        assert_eq!(item.stop_target, Some(StopTarget::Show("show-a".into())));
+    }
+
+    // --- an open menu ---
+
+    #[test]
+    fn an_open_menu_keeps_its_rows_and_what_they_do() {
+        let opened = full(&set_up(ready_snapshot()), &facts());
+        // Meanwhile: live, with a note and a reason line, hidden and muted
+        // elsewhere, Clips gone, the recording's file gone.
+        let mut snapshot = set_up(running(RecordingState::Recording, true));
+        snapshot.clips.state = ReplayBufferState::Off;
+        snapshot.system_audio.applied_microphone_muted = Some(true);
+        snapshot.scenes.on_stream_id = Some("scene-1".into());
+        let mut later = facts();
+        later.screen.hidden = true;
+        later.screen.generation = 4;
+        later.last_recording = LastRecording::Missing;
+        let now = full(&snapshot, &later);
+        assert_ne!(now.entries.len(), opened.entries.len());
+
+        let held = opened.held_open(&now);
+        assert!(opened.same_shape(&held), "nothing moves or is rebuilt");
+        assert_eq!(
+            shape(&held),
+            rows(&[
+                &["[On air · Rec 2:05]", "End livestream"],
+                &[
+                    "separator",
+                    "Hide screen",
+                    "Mute microphone",
+                    "Save clip (off)",
+                    "Switch scene >"
+                ],
+                &[
+                    "separator",
+                    "Open Videorc",
+                    "Open Notes",
+                    "Open Stream Manager",
+                    "Show last recording (off)",
+                    "separator",
+                    "Quit Videorc"
+                ]
+            ])
+        );
+        // A click still hides and still mutes: never the opposite.
+        assert_eq!(
+            held.activate("Hide screen"),
+            Ok(StatusItemCommand::HideScreen)
+        );
+        assert_eq!(
+            held.activate("Mute microphone"),
+            Ok(StatusItemCommand::MuteMicrophone)
+        );
+        assert!(!checked(&held, "Mute microphone"));
+        assert_eq!(held.icon, StatusItemIcon::OnAir, "the picture follows");
+        let Some(StatusItemEntry::Scenes { scenes, .. }) = entry(&held, "Switch scene") else {
+            panic!("no scenes");
+        };
+        assert!(scenes[1].current && !scenes[0].current, "the tick follows");
+        // Back as it was: everything works again.
+        assert_eq!(opened.held_open(&opened), opened);
+    }
+
+    #[test]
+    fn an_open_menu_s_show_screen_stays_with_its_own_hide() {
+        let snapshot = set_up(ready_snapshot());
+        let hidden = |generation| {
+            let mut facts = facts();
+            facts.screen.hidden = true;
+            facts.screen.generation = generation;
+            full(&snapshot, &facts)
+        };
+        let held = hidden(3).held_open(&hidden(5));
+        assert_eq!(OpenedMenu::on(&held).hidden_since, Some(3));
+        let held = full(&snapshot, &facts()).held_open(&hidden(5));
+        assert_eq!(OpenedMenu::on(&held).hidden_since, None);
+    }
+
+    #[test]
+    fn an_open_menu_dims_every_row_that_needs_a_connection() {
+        let snapshot = set_up(ready_snapshot());
+        let opened = full(&snapshot, &facts());
+        // Hidden and muted elsewhere, then the connection drops.
+        let mut away = snapshot.clone();
+        away.settings.capture.audio.microphone_muted = true;
+        away.connection = Connection::Disconnected {
+            reason: "x".to_string(),
+        };
+        let mut later = facts();
+        later.screen.hidden = true;
+        let held = opened.held_open(&full(&away, &later));
+        for title in [
+            "Hide screen",
+            "Mute microphone",
+            "Save clip",
+            "Switch scene",
+            "Show last recording",
+        ] {
+            assert!(!entry(&held, title).unwrap().enabled(), "{title}");
+        }
+        assert_eq!(scenes_on(&held), [false, false], "the open list too");
+        // The connection is back: so are they.
+        let back = opened.held_open(&full(&snapshot, &later));
+        assert!(entry(&back, "Hide screen").unwrap().enabled());
+        assert_eq!(scenes_on(&back), [true, true]);
+        // One scene left: the menu will leave the list out, so none is picked.
+        let mut fewer = snapshot.clone();
+        fewer.scenes.scenes.pop();
+        assert_eq!(
+            scenes_on(&opened.held_open(&full(&fewer, &facts()))),
+            [false, false]
+        );
+    }
+
+    fn scenes_on(model: &StatusItemModel) -> Vec<bool> {
+        match entry(model, "Switch scene") {
+            Some(StatusItemEntry::Scenes { scenes, .. }) => {
+                scenes.iter().map(|scene| scene.enabled).collect()
+            }
+            other => panic!("no scenes: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_open_menu_s_lines_go_quiet_but_keep_their_place() {
+        let mut waiting = facts();
+        waiting.last_recording = LastRecording::Saving;
+        let opened = full(&set_up(running(RecordingState::Recording, true)), &waiting);
+        let now = full(&set_up(ready_snapshot()), &facts());
+        let held = opened.held_open(&now);
+        assert!(opened.same_shape(&held));
+        assert_eq!(shape(&held)[..3], ["[Ready]", "Start recording", "[]"]);
+        let rows = shape(&held);
+        assert_eq!(
+            rows[rows.len() - 4..],
+            ["Show last recording", "[]", "separator", "Quit Videorc"],
+            "saved meanwhile: it works, and says nothing false"
+        );
+    }
+
+    #[test]
+    fn an_open_scene_list_keeps_its_scenes_and_dims_a_deleted_one() {
+        let mut snapshot = set_up(ready_snapshot());
+        with_scenes(&mut snapshot, &["A", "B", "C"], 0);
+        let opened = full(&snapshot, &facts());
+        // B is gone and a new one came first.
+        snapshot.scenes.scenes.remove(1);
+        let mut new = snapshot.scenes.scenes[0].clone();
+        new.id = "scene-new".into();
+        snapshot.scenes.scenes.insert(0, new);
+        let held = opened.held_open(&full(&snapshot, &facts()));
+        let Some(StatusItemEntry::Scenes { scenes, .. }) = entry(&held, "Switch scene") else {
+            panic!("no scenes");
+        };
+        let read: Vec<(&str, bool)> = scenes
+            .iter()
+            .map(|scene| (scene.id.as_str(), scene.enabled))
+            .collect();
+        assert_eq!(
+            read,
+            [("scene-0", true), ("scene-1", false), ("scene-2", true)]
+        );
+    }
+
+    // --- the newest recording ---
+
+    fn take(id: &str, started_at: &str, overrides: serde_json::Value) -> SessionListItem {
+        let mut row = serde_json::json!({
+            "id": id,
+            "title": id,
+            "startedAt": started_at,
+            "status": "completed",
+            "mode": "record",
+            "outputPath": format!("/tmp/{id}.mkv"),
+            "healthEventCount": 0,
+            "sessionLogCount": 0,
+            "aiArtifactCount": 0,
+            "commentCount": 0,
+        });
+        for (key, value) in overrides.as_object().unwrap() {
+            row[key] = value.clone();
+        }
+        serde_json::from_value(row).unwrap()
+    }
+
+    #[test]
+    fn the_last_recording_is_the_newest_finished_one_made_here() {
+        use serde_json::json;
+        let old = take("old", "2026-12-01T10:00:00Z", json!({}));
+        let newest = |others: Vec<SessionListItem>| {
+            let rows: Vec<_> = others.into_iter().chain([old.clone()]).collect();
+            newest_recording(&rows, Some("live")).map(|row| row.id.clone())
+        };
+        let later = "2026-12-02T10:00:00Z";
+        assert_eq!(newest(vec![]).as_deref(), Some("old"));
+        for (why, overrides) in [
+            ("newer", json!({})),
+            (
+                "a livestream that records",
+                json!({ "mode": "record+stream" }),
+            ),
+            ("a Combined file", json!({ "recordingRole": "combined" })),
+        ] {
+            assert_eq!(
+                newest(vec![take("new", later, overrides)]).as_deref(),
+                Some("new"),
+                "{why}"
+            );
+        }
+        for (why, overrides) in [
+            ("running", json!({ "status": "running" })),
+            ("a livestream alone", json!({ "mode": "stream" })),
+            ("an import", json!({ "mode": "imported" })),
+            ("no file", json!({ "outputPath": null })),
+            (
+                "one that didn't start",
+                json!({ "status": "failed", "sessionLogCount": 1 }),
+            ),
+            ("a copy", json!({ "derivedFromSessionId": "old" })),
+            ("a clean cut", json!({ "cleanCutOfSessionId": "old" })),
+            ("a Camera file", json!({ "recordingRole": "camera" })),
+        ] {
+            assert_eq!(
+                newest(vec![take("new", later, overrides)]).as_deref(),
+                Some("old"),
+                "{why}"
+            );
+        }
+        assert_eq!(
+            newest(vec![take("live", later, json!({}))]).as_deref(),
+            Some("old"),
+            "the one being recorded is not finished"
+        );
+        assert!(newest_recording(&[], None).is_none());
+    }
+
+    #[test]
+    fn the_last_recording_waits_for_its_file() {
+        use serde_json::json;
+        let done = take("a", "2026-12-01T10:00:00Z", json!({}));
+        let saving = take(
+            "a",
+            "2026-12-01T10:00:00Z",
+            json!({ "finalizationState": "finalizing" }),
+        );
+        assert_eq!(last_recording(None, false), LastRecording::None);
+        assert_eq!(last_recording(Some(&done), true), LastRecording::Ready);
+        assert_eq!(last_recording(Some(&done), false), LastRecording::Missing);
+        assert_eq!(last_recording(Some(&saving), true), LastRecording::Saving);
     }
 
     #[test]
@@ -1401,6 +2473,12 @@ mod tests {
             [
                 MENU_BAR_ITEM_SETTING_LABEL,
                 MENU_BAR_ITEM_SETTING_DESCRIPTION,
+                OPEN_NOTES_LABEL,
+                OPEN_STREAM_MANAGER_LABEL,
+                SWITCH_SCENE_LABEL,
+                SHOW_LAST_RECORDING_LABEL,
+                LAST_RECORDING_SAVING,
+                LAST_RECORDING_MISSING,
             ]
             .map(str::to_string),
         );

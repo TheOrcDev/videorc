@@ -450,12 +450,12 @@ pub fn watch_increase_contrast(
     }
 }
 
-/// Puts the menu bar item in the menu bar, its menu's commands sent on
+/// Puts the menu bar item in the menu bar, its menu's events sent on
 /// `sender` (plan 265). True when it shows. macOS only so far: Windows'
 /// notification area and Linux's tray answer false until they land.
 pub fn install_status_item(
     sender: tokio::sync::mpsc::UnboundedSender<
-        videorc_app_core::desktop::status_item::StatusItemClick,
+        videorc_app_core::desktop::status_item::StatusItemEvent,
     >,
 ) -> bool {
     #[cfg(target_os = "macos")]
@@ -475,6 +475,39 @@ pub fn update_status_item(model: &videorc_app_core::desktop::status_item::Status
     macos::status_item::update(model);
     #[cfg(not(target_os = "macos"))]
     let _ = model;
+}
+
+/// The menu bar item's menu closed: shows what changed while it was open.
+pub fn settle_status_item() {
+    #[cfg(target_os = "macos")]
+    macos::status_item::settle();
+}
+
+/// Brings the app forward with its key window only; the others stay where
+/// they are among the other apps' windows.
+pub fn activate_with_key_window(cx: &gpui::App) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        macos::activate_with_key_window();
+    }
+    #[cfg(not(target_os = "macos"))]
+    cx.activate(true);
+}
+
+/// Whether `window` is on screen, for a caller that then brings it and the
+/// app forward. A minimized one is taken out of the Dock and counts; one the
+/// app still holds off screen does not.
+pub fn unminimized_on_screen(window: &gpui::Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::unminimized_on_screen(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        true
+    }
 }
 
 /// Takes the menu bar item out of the menu bar, when it is there.

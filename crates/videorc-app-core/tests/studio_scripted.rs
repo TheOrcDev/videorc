@@ -155,6 +155,8 @@ struct Script {
     takeovers: Vec<String>,
     sound_ids: Option<Vec<String>>,
     screen_hidden: bool,
+    /// Hides and shows asked, which the backend counts.
+    screen_presses: u64,
     /// Why it is hidden (`reason`), as the last hide said.
     screen_hidden_for: Value,
     /// A `screen.privacy.get` that read the state waits for a permit here
@@ -178,7 +180,10 @@ struct Scripted {
 impl Script {
     /// `screen.privacy.*`'s answer.
     fn screen_privacy(&self) -> Value {
-        let mut answer = json!({ "hidden": self.screen_hidden, "generation": 1 });
+        let mut answer = json!({
+            "hidden": self.screen_hidden,
+            "generation": 1 + self.screen_presses,
+        });
         if !self.screen_hidden_for.is_null() {
             answer["reason"] = self.screen_hidden_for.clone();
         }
@@ -621,6 +626,7 @@ impl StudioBackend for Scripted {
         let (answer, held) = {
             let mut script = self.script.lock().unwrap();
             script.screen_hidden = method == "screen.hide";
+            script.screen_presses += 1;
             script.screen_hidden_for = params["reason"].clone();
             script.remote_requests.push((method.to_string(), params));
             (script.screen_privacy(), script.privacy_answers_held.clone())
@@ -8459,6 +8465,30 @@ async fn follow_never_shows_the_screen_over_a_hide_the_streamer_pressed() {
     press(ScreenPrivacyPress::Show).await.unwrap();
     press(password_manager).await.unwrap();
     press(ScreenPrivacyPress::ShowAfterPasswordManager)
+        .await
+        .unwrap();
+    assert!(!backend.script.lock().unwrap().screen_hidden);
+}
+
+/// The menu bar's Show screen: the hide its menu opened on, never a newer one,
+/// however far behind the menu is.
+#[tokio::test]
+async fn a_show_for_one_hide_never_ends_a_later_one() {
+    let (backend, studio) = remote_studio(|_| {}).await;
+    let press = |press| {
+        let turn = studio.screen_privacy_turn();
+        studio.press_screen_privacy(turn, press)
+    };
+    let generation = |answer: Value| answer["generation"].as_u64().unwrap();
+    let first = generation(press(ScreenPrivacyPress::hidden(true)).await.unwrap());
+    press(ScreenPrivacyPress::Show).await.unwrap();
+    let second = generation(press(ScreenPrivacyPress::hidden(true)).await.unwrap());
+    assert_ne!(first, second);
+    press(ScreenPrivacyPress::ShowGeneration(first))
+        .await
+        .unwrap();
+    assert!(backend.script.lock().unwrap().screen_hidden, "still hidden");
+    press(ScreenPrivacyPress::ShowGeneration(second))
         .await
         .unwrap();
     assert!(!backend.script.lock().unwrap().screen_hidden);
