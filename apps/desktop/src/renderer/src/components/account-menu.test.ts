@@ -32,8 +32,9 @@ vi.mock('@/hooks/use-account', () => ({
 const toastError = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/toast', () => ({ toast: { error: toastError } }))
 
-// Counts how often the lazy chunk's module body evaluates (registered per test).
-const bodyEvaluations = vi.hoisted(() => ({ count: 0 }))
+// Counts how often the lazy chunk's module body evaluates (registered per test),
+// and says when that first happens.
+const bodyEvaluations = vi.hoisted(() => ({ count: 0, started: () => {} }))
 
 type AccountMenuModule = typeof import('./account-menu')
 
@@ -41,6 +42,7 @@ describe('AccountMenu', () => {
   let root: Root
   let container: HTMLDivElement
   let mod: AccountMenuModule
+  let bodyLoadStarted: Promise<void>
   let onOpenHealth: ReturnType<typeof vi.fn>
   let onOpenSettings: ReturnType<typeof vi.fn>
 
@@ -52,12 +54,16 @@ describe('AccountMenu', () => {
     account.signOut.mockClear()
     toastError.mockClear()
     bodyEvaluations.count = 0
+    bodyLoadStarted = new Promise((resolve) => {
+      bodyEvaluations.started = resolve
+    })
     onOpenHealth = vi.fn()
     onOpenSettings = vi.fn()
     // A fresh module per test: the chunk cache is module state.
     vi.resetModules()
     vi.doMock('./account-menu-body', async () => {
       bodyEvaluations.count += 1
+      bodyEvaluations.started()
       return vi.importActual('./account-menu-body')
     })
     mod = await import('./account-menu')
@@ -96,9 +102,19 @@ describe('AccountMenu', () => {
   const itemNames = (): string[] =>
     [...document.querySelectorAll('[role=menuitem]')].map((item) => item.textContent?.trim() ?? '')
 
-  // The lazy import (cold, it transforms Base UI) and the menu's open
-  // transition finish on their own clock: wait for them instead of a sleep.
-  async function settle(): Promise<void> {
+  // The lazy import (cold, it transforms Base UI) takes as long as the machine
+  // makes it: wait for the load the component started, never for a set time.
+  // This starts no load of its own, so a test whose component asked for
+  // nothing times out here.
+  async function bodyLoaded(): Promise<void> {
+    await act(async () => {
+      await bodyLoadStarted
+      await mod.loadAccountMenuBody()
+    })
+  }
+
+  // Only for what must NOT happen after the load: a slow machine cannot fail it.
+  async function pause(): Promise<void> {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50))
     })
@@ -108,7 +124,17 @@ describe('AccountMenu', () => {
     await act(async () => {
       ;(element as HTMLElement).click()
     })
-    await settle()
+  }
+
+  const menuOpened = (): Promise<void> =>
+    vi.waitFor(() => expect(menu()).not.toBeNull(), { timeout: 5000 })
+  const menuClosed = (): Promise<void> =>
+    vi.waitFor(() => expect(menu()).toBeNull(), { timeout: 5000 })
+
+  async function openMenu(): Promise<void> {
+    await click(trigger())
+    await bodyLoaded()
+    await menuOpened()
   }
 
   it('renders a closed trigger without loading the menu implementation', async () => {
@@ -127,7 +153,8 @@ describe('AccountMenu', () => {
       trigger()?.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
       trigger()?.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
     })
-    await settle()
+    await bodyLoaded()
+    await pause()
     expect(bodyEvaluations.count).toBe(1)
     expect(menu()).toBeNull()
     expect(trigger()?.getAttribute('aria-expanded')).toBe('false')
@@ -152,8 +179,7 @@ describe('AccountMenu', () => {
         new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 })
       )
     })
-    await settle()
-    expect(menu()).not.toBeNull()
+    await menuOpened()
   })
 
   it('does not swap the button under a press in flight, and the click still opens', async () => {
@@ -168,15 +194,15 @@ describe('AccountMenu', () => {
       )
     })
     // The chunk finishes loading while the button is still held down.
-    await settle()
-    await settle()
+    await bodyLoaded()
+    await pause()
     expect(bodyEvaluations.count).toBe(1)
     expect(trigger()).toBe(before)
     await act(async () => {
       window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse' }))
       before?.click()
     })
-    await vi.waitFor(() => expect(menu()).not.toBeNull(), { timeout: 5000 })
+    await menuOpened()
     expect(trigger()?.getAttribute('aria-expanded')).toBe('true')
   })
 
@@ -188,7 +214,8 @@ describe('AccountMenu', () => {
         new PointerEvent('pointerover', { bubbles: true, pointerType: 'touch' })
       )
     })
-    await settle()
+    await bodyLoaded()
+    await pause()
     expect(bodyEvaluations.count).toBe(1)
     expect(trigger()).toBe(before)
   })
@@ -210,7 +237,7 @@ describe('AccountMenu', () => {
   it('opens on the first click, cold, and shows the signed-out menu', async () => {
     await mount()
     await click(trigger())
-    await vi.waitFor(() => expect(menu()).not.toBeNull(), { timeout: 5000 })
+    await menuOpened()
     expect(bodyEvaluations.count).toBe(1)
     expect(trigger()?.getAttribute('aria-expanded')).toBe('true')
     expect(itemNames()).toEqual(['Sign in', 'View Premium', 'HealthReady', 'Settings'])
@@ -225,7 +252,7 @@ describe('AccountMenu', () => {
         new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
       )
     })
-    await vi.waitFor(() => expect(menu()).not.toBeNull(), { timeout: 5000 })
+    await menuOpened()
   })
 
   const activeRow = (): string =>
@@ -266,15 +293,15 @@ describe('AccountMenu', () => {
         new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 })
       )
     })
-    await vi.waitFor(() => expect(menu()).not.toBeNull(), { timeout: 5000 })
-    await settle()
+    await menuOpened()
+    await pause()
     expect(document.activeElement?.getAttribute('role')).not.toBe('menuitem')
   })
 
   it('shows the account rows and a sign-out the live session locks', async () => {
     account.value = { status: 'signed-in', username: 'orc', displayName: 'Orc Dev' }
     await mount({ live: true })
-    await click(trigger())
+    await openMenu()
     expect(trigger()?.textContent).toContain('Orc Dev')
     expect(itemNames()).toEqual(['Account', 'View Premium', 'HealthReady', 'Settings', 'Sign out'])
     const signOut = [...document.querySelectorAll('[role=menuitem]')].find((item) =>
@@ -287,7 +314,7 @@ describe('AccountMenu', () => {
   it('leaves sign-out enabled when nothing is live', async () => {
     account.value = { status: 'signed-in', username: 'orc' }
     await mount({ live: false })
-    await click(trigger())
+    await openMenu()
     const signOut = [...document.querySelectorAll('[role=menuitem]')].find((item) =>
       item.textContent?.includes('Sign out')
     ) as HTMLElement
@@ -299,19 +326,19 @@ describe('AccountMenu', () => {
 
   it('runs the row actions and closes the menu', async () => {
     await mount()
-    await click(trigger())
+    await openMenu()
     await click(
       [...document.querySelectorAll('[role=menuitem]')].find((item) =>
         item.textContent?.includes('Settings')
       ) ?? null
     )
     expect(onOpenSettings).toHaveBeenCalledTimes(1)
-    expect(menu()).toBeNull()
+    await menuClosed()
   })
 
   it('signs in from the signed-out row', async () => {
     await mount()
-    await click(trigger())
+    await openMenu()
     await click(
       [...document.querySelectorAll('[role=menuitem]')].find((item) =>
         item.textContent?.includes('Sign in')
@@ -322,43 +349,37 @@ describe('AccountMenu', () => {
 
   it('closes on Escape wherever focus sits', async () => {
     await mount()
-    await click(trigger())
-    expect(menu()).not.toBeNull()
+    await openMenu()
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     })
-    await settle()
-    expect(menu()).toBeNull()
+    await menuClosed()
     expect(trigger()?.getAttribute('aria-expanded')).toBe('false')
   })
 
   it('closes when the workspace navigates (FX5)', async () => {
     await mount()
-    await click(trigger())
-    expect(menu()).not.toBeNull()
+    await openMenu()
     await act(async () => {
       window.dispatchEvent(new Event(WORKSPACE_NAVIGATE_EVENT))
     })
-    await settle()
-    expect(menu()).toBeNull()
+    await menuClosed()
   })
 
   it('reopens from the real trigger after the first open', async () => {
     await mount()
-    await click(trigger())
+    await openMenu()
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     })
-    await settle()
-    expect(menu()).toBeNull()
-    await click(trigger())
-    expect(menu()).not.toBeNull()
+    await menuClosed()
+    await openMenu()
   })
 
   it('keeps the needs-sign-in dot on the trigger', async () => {
     await mount({ needsSignIn: true })
     expect(trigger()?.querySelector('[data-slot="account-needs-sign-in"]')).not.toBeNull()
-    await click(trigger())
+    await openMenu()
     expect(trigger()?.querySelector('[data-slot="account-needs-sign-in"]')).not.toBeNull()
   })
 
@@ -383,9 +404,11 @@ describe('AccountMenu', () => {
       )
     )
     await click(trigger())
+    await vi.waitFor(() => expect(trigger()?.getAttribute('aria-busy')).toBeNull(), {
+      timeout: 5000
+    })
     expect(toastError).toHaveBeenCalledTimes(1)
     expect(menu()).toBeNull()
-    expect(trigger()?.getAttribute('aria-busy')).toBeNull()
     consoleError.mockRestore()
     vi.doUnmock('./account-menu-body')
   })
