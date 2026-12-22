@@ -90,7 +90,11 @@ test('fragments parse strictly', () => {
 })
 
 /** Minimal protocol-2 desktop, written against the docs with node:crypto. */
-async function fakeDesktop({ corruptReady = false, refuseWith = null } = {}) {
+async function fakeDesktop({
+  corruptReady = false,
+  refuseWith = null,
+  notesAllowed = false
+} = {}) {
   const server = new WebSocketServer({ port: 0, host: '127.0.0.1' })
   await new Promise((resolve) => server.once('listening', resolve))
   const desktop = {
@@ -100,6 +104,7 @@ async function fakeDesktop({ corruptReady = false, refuseWith = null } = {}) {
     sockets: [],
     commands: [],
     rejectedFrames: 0,
+    notesAllowed,
     close: () =>
       new Promise((resolve) => {
         for (const socket of server.clients) socket.terminate()
@@ -148,6 +153,7 @@ async function fakeDesktop({ corruptReady = false, refuseWith = null } = {}) {
             protocol: 2,
             deviceId,
             deviceName: 'Test',
+            notesAllowed: desktop.notesAllowed,
             mac: b64(readyMac)
           })
         )
@@ -320,6 +326,79 @@ test('reconnects after a drop and re-authenticates with fresh nonces', async () 
     assert.equal(desktop.rejectedFrames, 0)
     client.close()
   } finally {
+    await desktop.close()
+  }
+})
+
+test('forwards remote.notes updates and clears notes on fatal revoke', async () => {
+  const desktop = await fakeDesktop()
+  try {
+    const client = new RemoteClient({
+      url: desktop.url,
+      credentials: parseFragment(`#p=${desktop.pairing.id}.${b64(desktop.pairing.secret)}`),
+      reconnect: false
+    })
+    const notes = []
+    client.on('notes', (payload) => notes.push(payload))
+    await client.connect()
+    push(desktop.sockets[0], 'remote.notes', {
+      allowed: true,
+      text: 'Hello stream',
+      fontScale: 'lg'
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.deepEqual(notes, [{ allowed: true, text: 'Hello stream', fontScale: 'lg' }])
+    client.close()
+  } finally {
+    await desktop.close()
+  }
+
+  const revokedDesktop = await fakeDesktop({ refuseWith: 'unknown-device' })
+  try {
+    const client = new RemoteClient({
+      url: revokedDesktop.url,
+      credentials: { kind: 'device', deviceId: 'gone', deviceKey: b64(randomBytes(32)) }
+    })
+    const notes = []
+    client.on('notes', (payload) => notes.push(payload))
+    await assert.rejects(client.connect(), { code: 'unknown-device' })
+    assert.deepEqual(notes, [{ allowed: false, cleared: true }])
+  } finally {
+    await revokedDesktop.close()
+  }
+})
+
+test('forwards ready.notesAllowed on reconnect so an offline phone drops stale notes', async () => {
+  const desktop = await fakeDesktop({ notesAllowed: true })
+  let client = null
+  try {
+    client = new RemoteClient({
+      url: desktop.url,
+      credentials: parseFragment(`#p=${desktop.pairing.id}.${b64(desktop.pairing.secret)}`)
+    })
+    const connectedDetails = []
+    client.on('status', ({ status, detail }) => {
+      if (status === 'connected') connectedDetails.push(detail)
+    })
+    await client.connect()
+    assert.equal(connectedDetails.at(-1)?.notesAllowed, true)
+
+    // Phone drops offline while the desktop turns Notes off (no remote.notes
+    // frame will be sent on reconnect when notesAllowed is false).
+    desktop.notesAllowed = false
+    const reconnected = new Promise((resolve) => {
+      const off = client.on('status', ({ status, detail }) => {
+        if (status === 'connected') {
+          off()
+          resolve(detail)
+        }
+      })
+    })
+    desktop.sockets[0].terminate()
+    const detail = await reconnected
+    assert.equal(detail?.notesAllowed, false)
+  } finally {
+    client?.close()
     await desktop.close()
   }
 })

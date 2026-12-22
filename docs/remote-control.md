@@ -337,8 +337,11 @@ trade OBS WebSocket makes) and the security is in the application layer:
   Both sides _derive_ the long-lived device key from it.
 - **Mutual challenge-response** on every connection.
 - **Every client frame is MAC'd** with a strictly increasing sequence number:
-  a passive sniffer learns nothing reusable; an on-path attacker cannot inject
-  or replay an intent. Any frame that fails verification closes the socket.
+  a passive sniffer learns nothing reusable to forge or replay commands; an
+  on-path attacker cannot inject or replay an intent. Any frame that fails
+  verification closes the socket. Server-to-client content (chat and, when
+  enabled, Notes) crosses Wi-Fi in plain text, so Notes is off by default with
+  a trusted-Wi-Fi warning right at the switch.
 
 **Residual risk (accepted for the web page only):** an _active_ attacker on the
 user's own LAN could tamper with the page's JavaScript while it is being
@@ -553,10 +556,12 @@ Chat text is attacker-controlled — render it as text, never as markup.
 `remote.lan.status | enable | disable`, `remote.lan.pairing.begin {address?}` →
 `{ url, address, addresses, expiresAt }`, `remote.lan.pairing.cancel`,
 `remote.lan.devices.revoke {id}`, `remote.lan.devices.rename {id,name}`,
-`remote.lan.devices.role {id, role: "full"|"producer"}` (plan 267).
+`remote.lan.devices.role {id, role: "full"|"producer"}` (plan 267),
+`remote.lan.notes.set {enabled}`, `remote.lan.devices.notes {id, allowed}`,
+`remote.lan.notes.publish {text, fontScale, prompter?}`.
 Pushed: `remote.lan.status` `{ enabled, port?, addresses, devices[{id,name,
-createdAt,lastSeenAt?,connected,role}], bindError?, pairingExpiresAt? }` (never any
-key material) and `remote.lan.paired {deviceId, deviceName}` (the renderer
+createdAt,lastSeenAt?,connected,role,notesAllowed}], bindError?, pairingExpiresAt?, notesEnabled }` (never any
+key material and never any note text) and `remote.lan.paired {deviceId, deviceName}` (the renderer
 toasts it — a new device on the control surface is never silent).
 
 A **producer** phone (plan 267 P3) runs the show's picture and never the
@@ -646,3 +651,43 @@ cloud output. Record Stop and Stream Stop end only that output in rooms.
 
 Leak argument: this extension contains fixed enums, booleans and null only. It
 adds no identifiers, paths, destinations, tokens, URLs, events or LAN routes.
+
+### Notes on the phone (leak argument)
+
+When the user turns on **Show notes on phone** in Settings → Remote → Phone
+remote (`notesEnabled`, **off by default**), Videorc pushes read-only Notes
+text and optional desktop teleprompter state (`state`, `placeChars`, `progress`,
+`wordsPerMinute`, `count`) to authorized paired phones on the same LAN over
+their existing authenticated WebSocket:
+
+- **Route added to the LAN router:** `GET /notes.js` — pure static ES module
+  containing read-only Notes formatting/teleprompter helpers, served under the
+  same strict `default-src 'self'` CSP as `/app.js` and `/stage.js`, carrying
+  zero secrets or user state.
+- **No change to `LAN_EVENTS` or `remote_allowed_method`:** `remote.notes` is
+  delivered on a dedicated per-LAN-socket watch channel (`RemoteLanShared.notes_tx`),
+  never emitted on the backend's global event bus. Loopback Stream Deck sockets,
+  MCP agents, logs, telemetry, support bundles, and cloud rooms never receive
+  note text. `LanNotesSnapshot`'s `Debug` implementation omits the note body.
+- **Role and device gating:** Off by default (`notesEnabled: false`). Once on,
+  a `Full` phone gets read-only Notes unless hidden for that phone; a
+  `Producer` phone (or unknown role) is denied by default and receives Notes
+  only if the host explicitly allows that phone (`remote.lan.devices.notes`).
+  Demoting a phone to Producer clears any prior `Some(true)` grant while
+  preserving an explicit `Some(false)` ("Hide notes").
+- **Transport confidentiality (plain HTTP/WS):** Because the phone remote runs
+  over plain HTTP and WebSocket on the local LAN (see **Why not TLS** above),
+  Notes text travels over your Wi-Fi without encryption. A passive listener on
+  the same Wi-Fi could read Notes while sharing is on, and an active on-path
+  attacker could tamper with the served web page. Notes is therefore off by
+  default and carries a plain trusted-Wi-Fi warning right at the switch in
+  Settings → Remote → Phone remote.
+- **Strictly read-only and immediate clear:** The phone has no RPC or intent
+  that edits Notes (`remote_allowed_method` is unchanged). Turning Notes off,
+  disabling Phone remote, hiding Notes on a phone, demoting a phone to
+  Producer, or revoking a phone immediately wipes/notifies phones before
+  persisting, flushes `{ allowed: false, cleared: true }` before closing the
+  socket, and on reconnect `ready.notesAllowed: false` clears any phone that
+  was offline when Notes went off. The phone wipes its DOM and in-memory state
+  immediately (never storing note text in `localStorage`) and renders text
+  strictly via `textContent`, never HTML.

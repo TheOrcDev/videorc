@@ -318,6 +318,7 @@ impl Notes {
             play.player.start(Instant::now());
         }
         self.run_timer(window, cx);
+        self.sync_phone_play(window, cx, true);
     }
 
     /// Back to the editor, with the caret on the line that was being read.
@@ -330,6 +331,10 @@ impl Notes {
         self.text.update(cx, |text, cx| {
             text.set_selected_range(place..place, cx);
         });
+        if super::phone::is_enabled(cx) {
+            let value = notes::clamp_text(&self.text.read(cx).value());
+            super::phone::publish_editor_now(&value, self.scale, cx);
+        }
         self.text.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -394,6 +399,7 @@ impl Notes {
         if state != before || count.is_some() {
             cx.notify();
         }
+        self.sync_phone_play(window, cx, state != before);
         let play = self.play.as_mut()?;
         if !play.player.state().is_running() {
             play.awake = None;
@@ -467,7 +473,57 @@ impl Notes {
             }
         });
         self.run_timer(window, cx);
+        self.sync_phone_play(window, cx, true);
         cx.notify();
+    }
+
+    /// Current text, font scale and (if actively playing) teleprompter state
+    /// for the paired Phone Remote.
+    pub(super) fn phone_snapshot(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, FontScale, Option<super::phone::PrompterUpdate>)> {
+        if self.load_failed {
+            return None;
+        }
+        let text = notes::clamp_text(&self.text.read(cx).value());
+        let prompter = self.play.as_ref().filter(|p| !p.asks_first).map(|play| {
+            let (place, length) = play.page.update(cx, |state, _| {
+                (state.place(window), state.text().trim_end().len())
+            });
+            let state = play.player.state();
+            let progress = match state {
+                PlayState::Ended => 1_000,
+                _ => (place * 1_000 / length.max(1)) as u32,
+            };
+            super::phone::PrompterUpdate {
+                state,
+                place_bytes: place,
+                progress,
+                words_per_minute: play.player.wpm(),
+                count: play.player.count(Instant::now()),
+            }
+        });
+        Some((text, self.scale, prompter))
+    }
+
+    fn sync_phone_play(&self, window: &mut Window, cx: &mut Context<Self>, force: bool) {
+        let Some(play) = self.play.as_ref().filter(|p| !p.asks_first) else {
+            return;
+        };
+        if !super::phone::wants_prompter_tick(
+            play.player.state(),
+            play.player.count(Instant::now()),
+            force,
+            cx,
+        ) {
+            return;
+        }
+        let Some((text, scale, Some(prompter))) = self.phone_snapshot(window, cx) else {
+            return;
+        };
+        super::phone::publish_prompter(&text, scale, prompter, force, cx);
     }
 
     /// The answer to the question, by its own button only.
@@ -602,6 +658,7 @@ impl Notes {
             play.note = Some(NOTES_CHANGED);
         }
         self.run_timer(window, cx);
+        self.sync_phone_play(window, cx, true);
         cx.notify();
     }
 
@@ -1357,5 +1414,38 @@ mod tests {
         let (theme, _) =
             keymap.bindings_for_input(&[Keystroke::parse("d").unwrap()], &context("Studio"));
         assert_eq!(theme.len(), 1, "and still does elsewhere");
+    }
+
+    #[gpui::test]
+    fn closing_notes_while_playing_clears_prompter_on_phone(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = open(cx, &dir.0, TEXT);
+        let published = window.update(|_, cx| super::super::phone::install_test_recorder(cx));
+        handle
+            .update(window, |notes, window, cx| {
+                notes.play(window, cx);
+                assert!(notes.play.is_some());
+            })
+            .unwrap();
+        window.run_until_parked();
+        assert!(
+            published
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|payload| payload["prompter"].is_object()),
+            "starting teleprompter play should publish prompter state to the phone"
+        );
+
+        handle
+            .update(window, |notes, window, cx| notes.closing(window, cx))
+            .unwrap();
+        window.run_until_parked();
+        let last = published.lock().unwrap().last().cloned();
+        assert!(
+            last.as_ref()
+                .is_some_and(|payload| payload["prompter"].is_null()),
+            "closing Notes while playing must publish prompter: null so the phone leaves Playing, got {last:?}"
+        );
     }
 }
