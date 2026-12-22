@@ -38515,6 +38515,7 @@ mod tests {
             has_image_source: false,
             published_at: Instant::now(),
             content_current_at: Instant::now(),
+            held_before_ms: 0,
         }
     }
 

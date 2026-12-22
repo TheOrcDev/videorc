@@ -1410,6 +1410,9 @@ pub struct CompositorFrameEvidence {
     /// When this picture's source was last known to look like this: what the
     /// Preview's delay is measured from (see [`content_current_at`]).
     pub content_current_at: Instant,
+    /// How long the picture before this one was held on purpose
+    /// ([`unchanged_tick::UnchangedTicks::take_held_time`]).
+    pub held_before_ms: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6746,15 +6749,15 @@ pub(crate) fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
 }
 
 impl CompositorRuntime {
-    /// The scene revision the program frame with this sequence was drawn from
-    /// (the CPU preview ring stamps it on the frame it publishes), while its
-    /// evidence is still kept.
-    pub(crate) fn scene_revision_of_frame(&self, sequence: u64) -> Option<u64> {
+    /// The scene revision the program frame with this sequence was drawn from,
+    /// and how long the one before it was held (the CPU preview ring stamps
+    /// both on the frame it publishes), while its evidence is still kept.
+    pub(crate) fn frame_facts(&self, sequence: u64) -> Option<(Option<u64>, u32)> {
         self.frame_evidence
             .iter()
             .rev()
             .find(|evidence| evidence.sequence == sequence)
-            .and_then(|evidence| evidence.scene_revision)
+            .map(|evidence| (evidence.scene_revision, evidence.held_before_ms))
     }
 }
 
@@ -12912,7 +12915,11 @@ fn publish_compositor_frame(
             )
         })
         .flatten();
-    if let Some(echo) = live_sources.unchanged.hold(hold_key.as_ref(), published_at) {
+    if let Some(echo) =
+        live_sources
+            .unchanged
+            .hold(hold_key.as_ref(), published_at, current_at.elapsed())
+    {
         return CompositorPublishResult {
             primary_published: false,
             held_unchanged: true,
@@ -13654,6 +13661,11 @@ fn publish_compositor_frame(
         has_image_source,
         published_at,
         content_current_at: current_at,
+        held_before_ms: if primary_published {
+            live_sources.unchanged.take_held_time().as_millis() as u32
+        } else {
+            0
+        },
     };
     if primary_published
         && let Ok(mut compositor) = state.compositor.try_lock()
@@ -15139,6 +15151,7 @@ fn try_update_compositor_frame_progress(
         metal_target_iosurface_id: compositor.status.metal_target_iosurface_id,
         metal_target_width: compositor.status.metal_target_width,
         metal_target_height: compositor.status.metal_target_height,
+        held_before_ms: None,
         updated_at: compositor.status.updated_at.clone(),
     })
 }
@@ -25908,6 +25921,7 @@ mod tests {
                     has_image_source: false,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
+                    held_before_ms: 0,
                 });
             compositor.run_id = Some("run".to_string());
         }
@@ -26036,6 +26050,7 @@ mod tests {
                     has_image_source: true,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
+                    held_before_ms: 0,
                 });
 
             let stale_updated = set_latest_frame_evidence_if_current_run(
@@ -26052,6 +26067,7 @@ mod tests {
                     has_image_source: true,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
+                    held_before_ms: 0,
                 },
             );
 
@@ -26078,6 +26094,7 @@ mod tests {
                     has_image_source: true,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
+                    held_before_ms: 0,
                 },
             );
 
@@ -26108,6 +26125,7 @@ mod tests {
             has_image_source: image,
             published_at: Instant::now(),
             content_current_at: Instant::now(),
+            held_before_ms: 0,
         };
         let params = |camera_required: bool| CompositorStartupBarrierParams {
             width: 1920,
@@ -26216,6 +26234,7 @@ mod tests {
                 // late the host runs them. On a running clock this is now.
                 published_at: tokio::time::Instant::now().into_std(),
                 content_current_at: tokio::time::Instant::now().into_std(),
+                held_before_ms: 0,
             });
     }
 
@@ -26768,6 +26787,7 @@ mod tests {
                 has_image_source: false,
                 published_at: now - Duration::from_millis(age_ms),
                 content_current_at: now - Duration::from_millis(age_ms),
+                held_before_ms: 0,
             };
 
         // Preview-sized frames followed by one capture-sized frame: the
@@ -26854,6 +26874,7 @@ mod tests {
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
                     content_current_at: now - Duration::from_millis(offset_ms),
+                    held_before_ms: 0,
                 },
             )
             .await;
@@ -26907,6 +26928,7 @@ mod tests {
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
                     content_current_at: now - Duration::from_millis(offset_ms),
+                    held_before_ms: 0,
                 },
             )
             .await;

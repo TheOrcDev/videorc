@@ -9697,7 +9697,9 @@ async function tryPresentNativePreviewRealSurfaceCompositor(
       },
       async (frame) => {
         if (!nativePreviewPresentationAllowedForGeneration(generation)) return null
-        status = { ...status, ...frame }
+        // `heldBeforeMs` is the frame's own, not part of the status.
+        const { heldBeforeMs, ...frameStatus } = frame
+        status = { ...status, ...frameStatus }
         const retainedHandoff = compositorStatusMetalTargetHandoff(status, {
           maxAgeMs: DEFAULT_NATIVE_PREVIEW_MAX_HANDOFF_AGE_MS
         })
@@ -9710,6 +9712,7 @@ async function tryPresentNativePreviewRealSurfaceCompositor(
           suppressFramePolling:
             nativePreviewSurfaceFramePollingSuppressed || status.suppressFramePolling === true,
           frameAgeMs: status.frameAgeMs ?? undefined,
+          heldBeforeMs,
           compositorUpdatedAt: status.updatedAt,
           frameSceneRevision: status.frameSceneRevision ?? status.sceneRevision ?? undefined
         })
