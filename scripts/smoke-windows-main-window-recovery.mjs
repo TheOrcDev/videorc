@@ -22,9 +22,11 @@ import { join, resolve } from 'node:path'
 import { performanceAppSpawnSpec } from './lib/app-launcher.mjs'
 import { readPackagedBuildFlags } from './lib/packaged-app-hardening.mjs'
 import {
+  countCrashDumpFiles,
   crashMainRenderer,
   parseWindowsChildProcesses,
   selectMainRendererProcess,
+  shouldForcePidFallback,
   windowsChildProcessesScript
 } from './lib/main-window-recovery-crash.mjs'
 import {
@@ -272,7 +274,8 @@ async function crashRenderer(app) {
     getMainTarget: () => mainTarget(app.port),
     openSession,
     listChildProcesses: async (browserPid) => listWindowsChildProcesses(browserPid),
-    killProcess: async (pid) => killExactWindowsProcess(pid)
+    killProcess: async (pid) => killExactWindowsProcess(pid),
+    forcePidFallback: shouldForcePidFallback(process.env)
   })
 }
 
@@ -337,7 +340,8 @@ const CLEAR_GLASS = { VIDEORC_GLASS: 'clear' }
 
 // 1 + 2: normal launch, then a renderer crash.
 {
-  const app = await launch('default', {}, join(outputDirectory, 'default-userdata'))
+  const defaultUserData = join(outputDirectory, 'default-userdata')
+  const app = await launch('default', {}, defaultUserData)
   try {
     const isMounted = Boolean(await mounted(app))
     const glass = (await settledGlass(app)) ?? (await readPage(app.port))?.runtimeInfo?.windowGlass
@@ -369,6 +373,7 @@ const CLEAR_GLASS = { VIDEORC_GLASS: 'clear' }
         // Diagnostic-only; recovery gate relies on remount + backend.log.
       }
     }
+    const crashDumps = countCrashDumpFiles(join(defaultUserData, 'Crashpad'))
     const log = app.log()
     const crashed = crashResult.crashed || /Renderer process gone \(/.test(log)
     record(
@@ -380,6 +385,8 @@ const CLEAR_GLASS = { VIDEORC_GLASS: 'clear' }
         rendererPid: crashResult.rendererPid,
         recoveredRendererPid,
         pidExited: crashResult.pidExited,
+        crashDumpCount: crashDumps.count,
+        crashDumpFiles: crashDumps.files,
         crashDiagnostics: crashResult.diagnostics
       },
       evaluateCrashRecovery({

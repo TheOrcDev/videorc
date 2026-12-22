@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
 import {
+  FORCE_PID_FALLBACK_ENV,
+  countCrashDumpFiles,
   crashMainRenderer,
   isRecordedProcessPresent,
   parseWindowsChildProcesses,
   selectMainRendererProcess,
+  shouldForcePidFallback,
   summarizeChildProcesses,
   windowsChildProcessesScript
 } from './main-window-recovery-crash.mjs'
@@ -65,12 +71,41 @@ function sampleChildren(browserPid = 1000, mainPid = 2001, createdAtMs = 1766390
   ]
 }
 
-test('windowsChildProcessesScript validates browser PID and emits CIM query', () => {
+test('windowsChildProcessesScript fails fast on CIM errors and validates browser PID', () => {
   const script = windowsChildProcessesScript(8788)
+  const lines = script.split('\n')
+  assert.equal(lines[0], "$ErrorActionPreference = 'Stop'")
   assert.match(script, /ParentProcessId = 8788/)
   assert.match(script, /ConvertTo-Json -InputObject \$rows -Compress/)
   for (const bad of [0, -1, 1.5, Number.NaN, '8788', null, undefined]) {
     assert.throws(() => windowsChildProcessesScript(bad), /Invalid browser PID/)
+  }
+})
+
+test('shouldForcePidFallback is strictly off by default and requires exact 1', () => {
+  assert.equal(shouldForcePidFallback({}), false)
+  assert.equal(shouldForcePidFallback({ [FORCE_PID_FALLBACK_ENV]: '' }), false)
+  assert.equal(shouldForcePidFallback({ [FORCE_PID_FALLBACK_ENV]: '0' }), false)
+  assert.equal(shouldForcePidFallback({ [FORCE_PID_FALLBACK_ENV]: 'true' }), false)
+  assert.equal(shouldForcePidFallback({ [FORCE_PID_FALLBACK_ENV]: '1' }), true)
+})
+
+test('countCrashDumpFiles counts nested .dmp files and ignores other files', () => {
+  assert.deepEqual(countCrashDumpFiles(join(tmpdir(), 'nonexistent-crashpad-dir-xyz')), {
+    count: 0,
+    files: []
+  })
+  const dir = mkdtempSync(join(tmpdir(), 'videorc-crashpad-count-'))
+  try {
+    assert.deepEqual(countCrashDumpFiles(dir), { count: 0, files: [] })
+    mkdirSync(join(dir, 'reports'), { recursive: true })
+    writeFileSync(join(dir, 'settings.dat'), 'x')
+    writeFileSync(join(dir, 'reports', 'b.dmp'), 'x')
+    writeFileSync(join(dir, 'reports', 'a.DMP'), 'x')
+    writeFileSync(join(dir, 'reports', 'notes.txt'), 'x')
+    assert.deepEqual(countCrashDumpFiles(dir), { count: 2, files: ['a.DMP', 'b.dmp'] })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 
@@ -111,7 +146,7 @@ test('parseWindowsChildProcesses handles empty, single object, and array JSON', 
   )
 })
 
-test('selectMainRendererProcess picks exact main-role renderer and refuses ambiguity', () => {
+test('selectMainRendererProcess requires --videorc-renderer-role=main and refuses untagged or duplicate renderers', () => {
   const children = sampleChildren(1000, 2001)
   const picked = selectMainRendererProcess(children, 1000)
   assert.equal(picked.error, null)
@@ -140,7 +175,7 @@ test('selectMainRendererProcess picks exact main-role renderer and refuses ambig
   assert.equal(ambiguous.process, null)
   assert.match(ambiguous.error ?? '', /multiple main-role renderers/)
 
-  // Falls back to sole unlabeled renderer only when no role-tagged renderers exist.
+  // An untagged renderer (e.g. spare renderer) must never be selected.
   const soleUnlabeled = selectMainRendererProcess(
     [
       {
@@ -153,8 +188,8 @@ test('selectMainRendererProcess picks exact main-role renderer and refuses ambig
     ],
     1000
   )
-  assert.equal(soleUnlabeled.matchedBy, 'sole-renderer')
-  assert.equal(soleUnlabeled.process?.pid, 3001)
+  assert.equal(soleUnlabeled.process, null)
+  assert.match(soleUnlabeled.error ?? '', /no --videorc-renderer-role=main/)
 
   // Refuses when the only renderer is an aux window (comments).
   const auxOnly = selectMainRendererProcess(
@@ -170,7 +205,7 @@ test('selectMainRendererProcess picks exact main-role renderer and refuses ambig
     1000
   )
   assert.equal(auxOnly.process, null)
-  assert.match(auxOnly.error ?? '', /could not uniquely identify/)
+  assert.match(auxOnly.error ?? '', /no --videorc-renderer-role=main/)
 })
 
 test('isRecordedProcessPresent rejects PID reuse with different creation time or parent', () => {
@@ -189,11 +224,12 @@ test('isRecordedProcessPresent rejects PID reuse with different creation time or
   )
 })
 
-test('crashMainRenderer succeeds via CDP Page.crash without calling killProcess', async () => {
+test('crashMainRenderer succeeds via CDP Page.crash without calling killProcess or emitting warning', async () => {
   const clock = makeClock()
   let logText = ''
   let children = sampleChildren(1000, 2001)
   const killedPids = []
+  const logs = []
   let closed = false
 
   const result = await crashMainRenderer({
@@ -220,7 +256,7 @@ test('crashMainRenderer succeeds via CDP Page.crash without calling killProcess'
       killedPids.push(pid)
       return { ok: true, status: 0, stdout: 'SUCCESS', stderr: '', error: null }
     },
-    log: () => {},
+    log: (line) => logs.push(line),
     ...clock
   })
 
@@ -231,9 +267,10 @@ test('crashMainRenderer succeeds via CDP Page.crash without calling killProcess'
   assert.equal(closed, true)
   assert.deepEqual(killedPids, [])
   assert.equal(result.diagnostics.fallback, null)
+  assert.ok(!logs.some((line) => line.startsWith('::warning::')))
 })
 
-test('crashMainRenderer falls back to killing exact recorded PID when Page.crash hangs renderer', async () => {
+test('crashMainRenderer falls back to killing exact recorded PID and emits warning when Page.crash hangs renderer', async () => {
   const clock = makeClock()
   let logText = ''
   let children = sampleChildren(1000, 2001)
@@ -249,7 +286,7 @@ test('crashMainRenderer falls back to killing exact recorded PID when Page.crash
       waitClosed: () => new Promise(() => {}),
       async send(method) {
         if (method === 'Page.crash') {
-          // Simulates Windows Crashpad/WER hang: renderer stops answering and never exits.
+          // Simulates Windows hang: renderer stops answering and never exits.
           return new Promise(() => {})
         }
         return { id: 1, result: {} }
@@ -291,7 +328,99 @@ test('crashMainRenderer falls back to killing exact recorded PID when Page.crash
     []
   )
   assert.ok(logs.some((line) => line.includes('pageCrash=no-reply')))
-  assert.ok(logs.some((line) => line.includes('force-killing exact renderer PID')))
+  assert.ok(
+    logs.some(
+      (line) => line.startsWith('::warning::') && line.includes('CDP Page.crash did not terminate')
+    )
+  )
+})
+
+test('crashMainRenderer forcePidFallback skips Page.crash and kills the recorded main renderer PID', async () => {
+  const clock = makeClock()
+  let logText = ''
+  let children = sampleChildren(1000, 2001)
+  let cdpTouched = false
+  const killedPids = []
+  const logs = []
+
+  const result = await crashMainRenderer({
+    browserPid: 1000,
+    forcePidFallback: true,
+    readLog: () => logText,
+    getMainTarget: async () => {
+      cdpTouched = true
+      return { webSocketDebuggerUrl: 'ws://127.0.0.1:9999/page/1' }
+    },
+    openSession: async () => {
+      cdpTouched = true
+      throw new Error('openSession must not be called when forcePidFallback is true')
+    },
+    listChildProcesses: async () => children,
+    killProcess: async (pid) => {
+      killedPids.push(pid)
+      children = children.filter((row) => row.pid !== pid)
+      logText = [
+        'Renderer process gone (killed, exit 1) for index.html.',
+        'Reloading the main window: its renderer process is gone (killed, exit 1) (capture state: idle).'
+      ].join('\n')
+      return { ok: true, status: 0, stdout: 'SUCCESS', stderr: '', error: null }
+    },
+    log: (line) => logs.push(line),
+    ...clock
+  })
+
+  assert.equal(cdpTouched, false)
+  assert.equal(result.crashed, true)
+  assert.equal(result.method, 'pid-kill-fallback')
+  assert.equal(result.rendererPid, 2001)
+  assert.equal(result.pidExited, true)
+  assert.deepEqual(killedPids, [2001])
+  assert.equal(result.diagnostics.forcePidFallback, true)
+  assert.equal(result.diagnostics.cdp.pageCrash, 'skipped (forced pid fallback)')
+  assert.equal(result.diagnostics.fallback?.reason, 'forced-pid-fallback')
+  assert.ok(logs.some((line) => line.startsWith('::warning::') && line.includes('forced via')))
+})
+
+test('crashMainRenderer labels self-exit right before taskkill as renderer-exited-before-kill', async () => {
+  const clock = makeClock()
+  let logText = ''
+  let children = sampleChildren(1000, 2001)
+  const logs = []
+
+  const result = await crashMainRenderer({
+    browserPid: 1000,
+    readLog: () => logText,
+    getMainTarget: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:9999/page/1' }),
+    openSession: async () => ({
+      onEvent() {},
+      waitClosed: () => new Promise(() => {}),
+      async send(method) {
+        if (method === 'Page.crash') return new Promise(() => {})
+        return { id: 1, result: {} }
+      },
+      close() {}
+    }),
+    listChildProcesses: async () => children,
+    killProcess: async (pid) => {
+      // Renderer exited by itself in the instant between aliveBeforeKill and taskkill.
+      children = children.filter((row) => row.pid !== pid)
+      logText = 'Renderer process gone (crashed, exit -2147483645) for index.html.\n'
+      return {
+        ok: false,
+        status: 128,
+        stdout: '',
+        stderr: `ERROR: The process "${pid}" not found.`,
+        error: null
+      }
+    },
+    log: (line) => logs.push(line),
+    ...clock
+  })
+
+  assert.equal(result.crashed, true)
+  assert.equal(result.method, 'renderer-exited-before-kill')
+  assert.equal(result.pidExited, true)
+  assert.ok(!logs.some((line) => line.startsWith('::warning::')))
 })
 
 test('crashMainRenderer logs CDP error from Page.crash, breaks early, and falls back to PID kill', async () => {
@@ -361,7 +490,6 @@ test('crashMainRenderer never kills a reloaded replacement renderer on a late Pa
         return sampleChildren(1000, 2001, 1_000)
       }
       // Original 2001 exited; replacement main renderer 2055 is already running!
-      // Flush backend.log on the next poll after we observe 2001 gone.
       logText = 'Renderer process gone (crashed, exit -2147483645) for index.html.\n'
       return sampleChildren(1000, 2055, 9_000)
     },
@@ -379,6 +507,43 @@ test('crashMainRenderer never kills a reloaded replacement renderer on a late Pa
   assert.equal(result.pidExited, true)
   assert.deepEqual(killedPids, [])
   assert.equal(result.diagnostics.fallback?.aliveBeforeKill, false)
+})
+
+test('crashMainRenderer fails honestly if the pre-kill process query errors instead of assuming renderer exited', async () => {
+  const clock = makeClock()
+  let calls = 0
+  const killedPids = []
+
+  const result = await crashMainRenderer({
+    browserPid: 1000,
+    readLog: () => '',
+    getMainTarget: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:9999/page/1' }),
+    openSession: async () => ({
+      onEvent() {},
+      waitClosed: () => new Promise(() => {}),
+      async send(method) {
+        if (method === 'Page.crash') return new Promise(() => {})
+        return { id: 1, result: {} }
+      },
+      close() {}
+    }),
+    listChildProcesses: async () => {
+      calls += 1
+      if (calls === 1) return sampleChildren(1000, 2001)
+      throw new Error('Win32_Process query failed (exit=1): CIM error')
+    },
+    killProcess: async (pid) => {
+      killedPids.push(pid)
+      return { ok: true, status: 0, stdout: '', stderr: '', error: null }
+    },
+    log: () => {},
+    ...clock
+  })
+
+  assert.equal(result.crashed, false)
+  assert.equal(result.pidExited, false)
+  assert.equal(result.diagnostics.fallback?.aliveBeforeKill, null)
+  assert.deepEqual(killedPids, [])
 })
 
 test('crashMainRenderer fails honestly if the renderer survives taskkill', async () => {
@@ -522,4 +687,19 @@ test('crashMainRenderer never treats a failed process-exit query as proof the re
 
   assert.equal(result.crashed, false)
   assert.equal(result.pidExited, false)
+})
+
+test('windows.yml keeps force_recovery_pid_fallback off by default and gated to non-main workflow_dispatch', () => {
+  const workflow = readFileSync(
+    new URL('../../.github/workflows/windows.yml', import.meta.url),
+    'utf8'
+  )
+  assert.match(
+    workflow,
+    /force_recovery_pid_fallback:\s*\n[\s\S]*?default:\s*false\s*\n\s*type:\s*boolean/
+  )
+  assert.match(
+    workflow,
+    /VIDEORC_SMOKE_RECOVERY_FORCE_PID_FALLBACK:\s*\$\{\{\s*github\.event_name == 'workflow_dispatch' && github\.ref != 'refs\/heads\/main'/
+  )
 })

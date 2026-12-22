@@ -1,29 +1,38 @@
 // Deterministic renderer crash & PID-kill fallback for
 // smoke-windows-main-window-recovery.mjs (plan 082).
 //
-// Chromium's CDP Page.crash raises an in-process STATUS_BREAKPOINT inside the
-// renderer. On GitHub's Windows runners with local Crashpad enabled, that
-// exception occasionally stalls the renderer thread inside exception handling
-// without terminating the OS process, so Electron never fires
-// render-process-gone and subsequent CDP calls time out.
+// Timing evidence from failing GitHub Windows runs (50991474292 attempt 1 and
+// 51009332452 attempt 1) shows the renderer stopped answering CDP after the
+// first Page.crash (subsequent Page.enable calls hit the 10 s timeout) yet
+// Electron never observed the OS process exit ("Renderer process gone" was
+// never logged). Because Page.crash raises an in-process STATUS_BREAKPOINT,
+// this is likely a Windows exception-handling / dump-capture stall leaving the
+// faulting renderer process suspended instead of terminated.
 //
 // This helper:
 //   1. Records the exact main-window renderer PID (direct child of the
 //      launched browser PID with --type=renderer and --videorc-renderer-role=main)
 //      before sending Page.crash.
 //   2. Attempts CDP Page.crash once while logging every CDP answer, error,
-//      timeout, and targetCrashed event (never swallowing replies).
+//      timeout, and targetCrashed event (never swallowing replies), unless the
+//      test-only forcePidFallback switch is explicitly enabled.
 //   3. If backend.log does not record "Renderer process gone (" promptly,
 //      falls back to force-terminating that exact pre-recorded renderer PID
 //      (never a newly reloaded replacement, never a process tree), waits for
 //      proof that the recorded PID actually exited, and waits for backend.log
-//      to record "Renderer process gone (".
+//      to record "Renderer process gone (". Emits a ::warning:: annotation when
+//      the fallback kill is used so unplanned occurrences remain visible.
 //   4. Returns crashed: false whenever the renderer was not proven dead and
 //      logged, so the recovery gate fails honestly.
+
+import { existsSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
 
 const RENDERER_GONE_RE = /Renderer process gone \(/
 const TYPE_FLAG_RE = /(?:^|[\s"])--type=([a-z0-9_-]+)(?:[\s"]|$)/i
 const ROLE_FLAG_RE = /(?:^|[\s"])--videorc-renderer-role=([a-z0-9_-]+)(?:[\s"]|$)/i
+
+export const FORCE_PID_FALLBACK_ENV = 'VIDEORC_SMOKE_RECOVERY_FORCE_PID_FALLBACK'
 
 const DEFAULT_CDP_ENABLE_TIMEOUT_MS = 5_000
 const DEFAULT_PAGE_CRASH_WAIT_MS = 6_000
@@ -57,14 +66,57 @@ function extractFlagValue(commandLine, regex) {
 }
 
 /**
+ * Test-only switch to skip CDP Page.crash and exercise the exact-PID kill
+ * fallback on Windows. Strictly off by default; requires exact `'1'`.
+ */
+export function shouldForcePidFallback(env = process.env) {
+  return env?.[FORCE_PID_FALLBACK_ENV] === '1'
+}
+
+/**
+ * Count Crashpad `.dmp` files under `<userData>/Crashpad` (basenames only).
+ * Used as report evidence since `*-userdata/` is not uploaded as an artifact.
+ */
+export function countCrashDumpFiles(crashpadDir) {
+  if (!crashpadDir || !existsSync(crashpadDir)) {
+    return { count: 0, files: [] }
+  }
+  const files = []
+  const stack = [crashpadDir]
+  while (stack.length > 0) {
+    const dir = stack.pop()
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        stack.push(fullPath)
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.dmp')) {
+        files.push(entry.name)
+      }
+    }
+  }
+  files.sort()
+  return { count: files.length, files }
+}
+
+/**
  * PowerShell script that lists direct Win32_Process children of one browser
  * PID with integer timestamps so the caller can match exact process identity.
+ *
+ * Uses `$ErrorActionPreference = 'Stop'` so a non-terminating Get-CimInstance
+ * error exits non-zero instead of printing `[]` and reading as "process gone".
  */
 export function windowsChildProcessesScript(browserPid) {
   if (!isPositiveSafeInteger(browserPid)) {
     throw new Error(`Invalid browser PID: ${browserPid}`)
   }
   return [
+    "$ErrorActionPreference = 'Stop'",
     `$rows = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${browserPid}" | ForEach-Object {`,
     '  [PSCustomObject]@{',
     '    pid = [int]$_.ProcessId',
@@ -122,10 +174,9 @@ export function summarizeChildProcesses(processes, browserPid) {
 /**
  * Identify the exact main-window renderer among direct children of `browserPid`.
  *
- * Prefers the unambiguous `--type=renderer --videorc-renderer-role=main`
- * process. Falls back to the sole unlabeled `--type=renderer` child only when
- * no role-tagged renderers exist at all. Refuses to guess when multiple
- * candidates exist.
+ * Requires an unambiguous `--type=renderer --videorc-renderer-role=main`
+ * process. Never matches an untagged renderer (which could be a spare
+ * renderer) and refuses to guess when multiple candidates exist.
  */
 export function selectMainRendererProcess(processes, browserPid) {
   if (!isPositiveSafeInteger(browserPid)) {
@@ -162,17 +213,6 @@ export function selectMainRendererProcess(processes, browserPid) {
       error: `multiple main-role renderers found (${mainRoleRenderers.map((r) => r.pid).join(', ')})`
     }
   }
-  const unlabeledRenderers = renderers.filter(
-    (row) => extractFlagValue(row.commandLine, ROLE_FLAG_RE) === null
-  )
-  if (renderers.length === 1 && unlabeledRenderers.length === 1) {
-    return {
-      process: unlabeledRenderers[0],
-      matchedBy: 'sole-renderer',
-      rendererCount: 1,
-      error: null
-    }
-  }
   return {
     process: null,
     matchedBy: null,
@@ -180,7 +220,7 @@ export function selectMainRendererProcess(processes, browserPid) {
     error:
       renderers.length === 0
         ? `no --type=renderer child found under browser pid=${browserPid}`
-        : `could not uniquely identify main renderer among ${renderers.length} renderer children (${renderers.map((r) => r.pid).join(', ')})`
+        : `no --videorc-renderer-role=main renderer found among ${renderers.length} renderer child(ren) (${renderers.map((r) => r.pid).join(', ')})`
   }
 }
 
@@ -248,9 +288,10 @@ async function waitForRecordedProcessExit(
  * Crash the main renderer and prove the app observed it.
  *
  * Records the exact main renderer PID up front, tries CDP Page.crash once with
- * full diagnostic logging, and if the renderer does not exit and log
- * "Renderer process gone (" promptly, force-terminates that exact recorded PID
- * and verifies both OS process exit and the backend.log crash line.
+ * full diagnostic logging (unless `forcePidFallback` is explicitly true), and
+ * if the renderer does not exit and log "Renderer process gone (" promptly,
+ * force-terminates that exact recorded PID and verifies both OS process exit
+ * and the backend.log crash line.
  */
 export async function crashMainRenderer({
   browserPid,
@@ -259,6 +300,7 @@ export async function crashMainRenderer({
   openSession,
   listChildProcesses,
   killProcess,
+  forcePidFallback = false,
   log = (message) => console.log(message),
   now = () => Date.now(),
   sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
@@ -279,6 +321,7 @@ export async function crashMainRenderer({
 
   const diagnostics = {
     browserPid,
+    forcePidFallback: Boolean(forcePidFallback),
     recordedRenderer: null,
     selectionError: null,
     initialChildren: [],
@@ -286,7 +329,7 @@ export async function crashMainRenderer({
       targetFound: false,
       inspectorEnable: 'skipped',
       pageEnable: 'skipped',
-      pageCrash: 'skipped',
+      pageCrash: forcePidFallback ? 'skipped (forced pid fallback)' : 'skipped',
       targetCrashedEvent: false,
       socketClosed: false,
       waitedMs: 0,
@@ -339,129 +382,138 @@ export async function crashMainRenderer({
     emit(`crashRenderer: ${diagnostics.selectionError}`)
   }
 
-  // Step 2: Try CDP Page.crash once and log every reply/error/event (never swallow).
-  let session = null
-  let closingByCaller = false
+  // Step 2: Try CDP Page.crash once and log every reply/error/event (never swallow),
+  // unless the test-only forced-fallback switch explicitly skips Page.crash.
   let cdpRefused = false
-  const cdpStartedAt = now()
-  try {
-    const target = await getMainTarget()
-    diagnostics.cdp.targetFound = Boolean(target)
-    if (!target) {
-      emit('crashRenderer: no main CDP page target found for Page.crash')
-    } else {
-      session = await openSession(target.webSocketDebuggerUrl)
-      if (typeof session.onEvent === 'function') {
-        session.onEvent((event) => {
-          if (event?.method === 'Inspector.targetCrashed') {
-            diagnostics.cdp.targetCrashedEvent = true
-          }
-        })
-      }
-      if (typeof session.waitClosed === 'function') {
-        void session.waitClosed(pageCrashWaitMs + cdpEnableTimeoutMs + 1_000).then((closed) => {
-          if (closed && !closingByCaller) {
-            diagnostics.cdp.socketClosed = true
-          }
-        })
-      }
-
-      try {
-        const inspectorReply = await session.send('Inspector.enable', {}, cdpEnableTimeoutMs)
-        diagnostics.cdp.inspectorEnable = formatCdpReply(inspectorReply)
-      } catch (error) {
-        diagnostics.cdp.inspectorEnable = `error: ${errorText(error)}`
-      }
-
-      try {
-        const pageEnableReply = await session.send('Page.enable', {}, cdpEnableTimeoutMs)
-        diagnostics.cdp.pageEnable = formatCdpReply(pageEnableReply)
-      } catch (error) {
-        diagnostics.cdp.pageEnable = `error: ${errorText(error)}`
-      }
-
-      diagnostics.cdp.pageCrash = 'pending'
-      const crashReplyPromise = session.send('Page.crash', {}, pageCrashWaitMs + 2_000)
-      crashReplyPromise.then(
-        (reply) => {
-          diagnostics.cdp.pageCrash = formatCdpReply(reply)
-          if (reply?.error) {
-            cdpRefused = true
-          }
-        },
-        (error) => {
-          if (closingByCaller) {
-            if (diagnostics.cdp.pageCrash === 'pending') {
-              diagnostics.cdp.pageCrash = 'no-reply'
-            }
-          } else {
-            diagnostics.cdp.pageCrash = `error: ${errorText(error)}`
-          }
-        }
-      )
-
-      await pollUntil(
-        async () => {
-          if (sawCrash()) return 'logged'
-          if (cdpRefused) return 'cdp-refused'
-          return null
-        },
-        pageCrashWaitMs,
-        timing
-      )
-    }
-  } catch (error) {
-    diagnostics.cdp.error = errorText(error)
-    emit(`crashRenderer: CDP Page.crash threw: ${diagnostics.cdp.error}`)
-  } finally {
-    closingByCaller = true
-    if (diagnostics.cdp.pageCrash === 'pending') {
-      diagnostics.cdp.pageCrash = 'no-reply'
-    }
+  if (forcePidFallback) {
+    emit(
+      `crashRenderer: skipping CDP Page.crash (${FORCE_PID_FALLBACK_ENV}=1); exercising exact-PID fallback`
+    )
+  } else {
+    let session = null
+    let closingByCaller = false
+    const cdpStartedAt = now()
     try {
-      session?.close()
-    } catch {
-      // Session already closed.
-    }
-    diagnostics.cdp.waitedMs = now() - cdpStartedAt
-  }
+      const target = await getMainTarget()
+      diagnostics.cdp.targetFound = Boolean(target)
+      if (!target) {
+        emit('crashRenderer: no main CDP page target found for Page.crash')
+      } else {
+        session = await openSession(target.webSocketDebuggerUrl)
+        if (typeof session.onEvent === 'function') {
+          session.onEvent((event) => {
+            if (event?.method === 'Inspector.targetCrashed') {
+              diagnostics.cdp.targetCrashedEvent = true
+            }
+          })
+        }
+        if (typeof session.waitClosed === 'function') {
+          void session.waitClosed(pageCrashWaitMs + cdpEnableTimeoutMs + 1_000).then((closed) => {
+            if (closed && !closingByCaller) {
+              diagnostics.cdp.socketClosed = true
+            }
+          })
+        }
 
-  emit(
-    `crashRenderer: CDP attempt finished in ${diagnostics.cdp.waitedMs}ms (target=${diagnostics.cdp.targetFound}, inspectorEnable=${diagnostics.cdp.inspectorEnable}, pageEnable=${diagnostics.cdp.pageEnable}, pageCrash=${diagnostics.cdp.pageCrash}, targetCrashed=${diagnostics.cdp.targetCrashedEvent}, socketClosed=${diagnostics.cdp.socketClosed}, sawCrashLog=${sawCrash()})`
-  )
+        try {
+          const inspectorReply = await session.send('Inspector.enable', {}, cdpEnableTimeoutMs)
+          diagnostics.cdp.inspectorEnable = formatCdpReply(inspectorReply)
+        } catch (error) {
+          diagnostics.cdp.inspectorEnable = `error: ${errorText(error)}`
+        }
 
-  if (sawCrash()) {
-    let pidExited = null
-    if (recordedRenderer) {
-      const exitCheck = await waitForRecordedProcessExit(
-        recordedRenderer,
-        browserPid,
-        listChildProcesses,
-        pidExitWaitMs,
-        timing,
-        emit
-      )
-      pidExited = exitCheck.exited
+        try {
+          const pageEnableReply = await session.send('Page.enable', {}, cdpEnableTimeoutMs)
+          diagnostics.cdp.pageEnable = formatCdpReply(pageEnableReply)
+        } catch (error) {
+          diagnostics.cdp.pageEnable = `error: ${errorText(error)}`
+        }
+
+        diagnostics.cdp.pageCrash = 'pending'
+        const crashReplyPromise = session.send('Page.crash', {}, pageCrashWaitMs + 2_000)
+        crashReplyPromise.then(
+          (reply) => {
+            diagnostics.cdp.pageCrash = formatCdpReply(reply)
+            if (reply?.error) {
+              cdpRefused = true
+            }
+          },
+          (error) => {
+            if (closingByCaller) {
+              if (diagnostics.cdp.pageCrash === 'pending') {
+                diagnostics.cdp.pageCrash = 'no-reply'
+              }
+            } else {
+              diagnostics.cdp.pageCrash = `error: ${errorText(error)}`
+            }
+          }
+        )
+
+        await pollUntil(
+          async () => {
+            if (sawCrash()) return 'logged'
+            if (cdpRefused) return 'cdp-refused'
+            return null
+          },
+          pageCrashWaitMs,
+          timing
+        )
+      }
+    } catch (error) {
+      diagnostics.cdp.error = errorText(error)
+      emit(`crashRenderer: CDP Page.crash threw: ${diagnostics.cdp.error}`)
+    } finally {
+      closingByCaller = true
+      if (diagnostics.cdp.pageCrash === 'pending') {
+        diagnostics.cdp.pageCrash = 'no-reply'
+      }
+      try {
+        session?.close()
+      } catch {
+        // Session already closed.
+      }
+      diagnostics.cdp.waitedMs = now() - cdpStartedAt
     }
-    return {
-      crashed: true,
-      method: 'cdp-page-crash',
-      rendererPid: recordedRenderer?.pid ?? null,
-      pidExited,
-      sawCrashLog: true,
-      elapsedMs: now() - startedAt,
-      diagnostics
+
+    emit(
+      `crashRenderer: CDP attempt finished in ${diagnostics.cdp.waitedMs}ms (target=${diagnostics.cdp.targetFound}, inspectorEnable=${diagnostics.cdp.inspectorEnable}, pageEnable=${diagnostics.cdp.pageEnable}, pageCrash=${diagnostics.cdp.pageCrash}, targetCrashed=${diagnostics.cdp.targetCrashedEvent}, socketClosed=${diagnostics.cdp.socketClosed}, sawCrashLog=${sawCrash()})`
+    )
+
+    if (sawCrash()) {
+      let pidExited = null
+      if (recordedRenderer) {
+        const exitCheck = await waitForRecordedProcessExit(
+          recordedRenderer,
+          browserPid,
+          listChildProcesses,
+          pidExitWaitMs,
+          timing,
+          emit
+        )
+        pidExited = exitCheck.exited
+      }
+      return {
+        crashed: true,
+        method: 'cdp-page-crash',
+        rendererPid: recordedRenderer?.pid ?? null,
+        pidExited,
+        sawCrashLog: true,
+        elapsedMs: now() - startedAt,
+        diagnostics
+      }
     }
   }
 
   // Step 3: Fallback to killing the exact pre-recorded main-window renderer PID.
   diagnostics.fallback = {
     triggered: true,
-    reason: cdpRefused
-      ? 'page-crash-cdp-error'
-      : diagnostics.cdp.targetFound
-        ? 'page-crash-did-not-terminate-renderer'
-        : 'no-main-cdp-target',
+    reason: forcePidFallback
+      ? 'forced-pid-fallback'
+      : cdpRefused
+        ? 'page-crash-cdp-error'
+        : diagnostics.cdp.targetFound
+          ? 'page-crash-did-not-terminate-renderer'
+          : 'no-main-cdp-target',
     pid: recordedRenderer?.pid ?? null,
     aliveBeforeKill: null,
     killResult: null,
@@ -575,7 +627,9 @@ export async function crashMainRenderer({
   }
 
   emit(
-    `crashRenderer: Page.crash did not terminate renderer pid=${recordedRenderer.pid}; force-killing exact renderer PID`
+    forcePidFallback
+      ? `crashRenderer: force-killing exact renderer pid=${recordedRenderer.pid} (${FORCE_PID_FALLBACK_ENV}=1)`
+      : `crashRenderer: Page.crash did not terminate renderer pid=${recordedRenderer.pid}; force-killing exact renderer PID`
   )
   let killResult
   try {
@@ -634,12 +688,25 @@ export async function crashMainRenderer({
     }
   }
 
+  const method = killResult.ok ? 'pid-kill-fallback' : 'renderer-exited-before-kill'
+  if (method === 'pid-kill-fallback') {
+    emit(
+      forcePidFallback
+        ? `::warning::Main-window recovery smoke used exact-PID fallback kill on pid=${recordedRenderer.pid} (forced via ${FORCE_PID_FALLBACK_ENV}=1).`
+        : `::warning::Main-window recovery smoke fell back to killing exact renderer pid=${recordedRenderer.pid} because CDP Page.crash did not terminate the renderer.`
+    )
+  } else {
+    emit(
+      `crashRenderer: taskkill did not terminate pid=${recordedRenderer.pid} (ok=false), so the renderer exited on its own just before kill`
+    )
+  }
+
   emit(
-    `crashRenderer: backend.log confirmed "Renderer process gone (" after killing pid=${recordedRenderer.pid}`
+    `crashRenderer: backend.log confirmed "Renderer process gone (" for pid=${recordedRenderer.pid} (method=${method})`
   )
   return {
     crashed: true,
-    method: 'pid-kill-fallback',
+    method,
     rendererPid: recordedRenderer.pid,
     pidExited: true,
     sawCrashLog: true,
