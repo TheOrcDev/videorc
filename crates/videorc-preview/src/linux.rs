@@ -423,10 +423,11 @@ impl PresenterClient {
         receiver
     }
 
+    /// How the child asks the reader for the newest picture again: when a
+    /// slot it had to pass over is free (Wayland), and when it comes into
+    /// view after a picture it couldn't show (both).
     pub(crate) fn wake_on_release(&self, wake: ReleaseWake) {
-        if self.backing == Backing::WaylandSubsurface {
-            self.send(Command::WakeOnRelease(wake));
-        }
+        self.send(Command::WakeOnRelease(wake));
     }
 
     pub fn backing(&self) -> Backing {
@@ -1162,6 +1163,9 @@ mod wayland {
         parent_redraw: Option<tokio::sync::mpsc::Sender<()>>,
         parent_redraw_pending: bool,
         wake_on_release: Option<ReleaseWake>,
+        /// A picture came while the child couldn't show it, so the one it
+        /// has is out of date (plan 280).
+        missed_a_picture: bool,
     }
 
     impl Child {
@@ -1229,6 +1233,7 @@ mod wayland {
                 parent_redraw: None,
                 parent_redraw_pending: false,
                 wake_on_release: None,
+                missed_a_picture: false,
             })
         }
 
@@ -1395,9 +1400,20 @@ mod wayland {
             if let Some(placement) = self.placement {
                 self.apply_visible_placement(placement, false);
             }
+            // An unchanged Preview sends one picture a second, so the newest
+            // one is asked for. It is here within a few milliseconds; until
+            // then a picture known to be out of date (from before a Hide
+            // screen, say) isn't put back.
+            let newest_is_coming = self.ring_ready
+                && self.wake_on_release.as_ref().is_some_and(|wake| {
+                    wake();
+                    true
+                });
             // When there is no saved frame, the next Present applies the
             // destination with its first buffer.
-            if let Some(index) = self.state.slots.last_attached {
+            if let Some(index) = self.state.slots.last_attached
+                && !(self.missed_a_picture && newest_is_coming)
+            {
                 self.attach_buffer(index);
             }
             self.chrome_hidden(false);
@@ -1518,6 +1534,7 @@ mod wayland {
                                 continue;
                             }
                             if !self.mapping.can_present() {
+                                self.missed_a_picture = true;
                                 let _ = reply.send(report(
                                     frame_id,
                                     started_at,
@@ -1573,6 +1590,7 @@ mod wayland {
                                 ));
                                 continue;
                             }
+                            self.missed_a_picture = false;
                             let committed_at = Instant::now();
                             let flushed = self.queue.flush();
                             let _ = reply.send(match flushed {
@@ -2002,6 +2020,9 @@ mod x11 {
         /// while the child couldn't show it was dropped, and with an
         /// unchanged Preview held the next one may be a second away.
         ask_again: Option<ReleaseWake>,
+        /// A picture came while the child couldn't show it, so the one in the
+        /// pixmap is out of date.
+        missed_a_picture: bool,
     }
 
     impl Child {
@@ -2115,6 +2136,7 @@ mod x11 {
                 mapping: ChildSurfaceMapping::default(),
                 busy: Vec::new(),
                 ask_again: None,
+                missed_a_picture: false,
             })
         }
 
@@ -2374,10 +2396,14 @@ mod x11 {
             Ok(())
         }
 
-        /// Paints the picture the pixmap holds, when there is one and the
-        /// child is up.
+        /// Paints the picture the pixmap holds, when there is one, the child is
+        /// up and no newer one was missed: that one was asked for when the
+        /// child came into view, and an old picture (from before a Hide
+        /// screen, say) isn't put back meanwhile.
         fn repaint(&self) -> Result<(), String> {
+            let newest_is_coming = self.missed_a_picture && self.ask_again.is_some();
             if self.mapping.can_present()
+                && !newest_is_coming
                 && self.segment.as_ref().is_some_and(|segment| segment.painted)
             {
                 self.composite()?;
@@ -2541,6 +2567,7 @@ mod x11 {
                                 continue;
                             }
                             if !self.mapping.can_present() {
+                                self.missed_a_picture = true;
                                 let _ = reply.send(report(
                                     frame_id,
                                     started_at,
@@ -2570,6 +2597,7 @@ mod x11 {
                                 if let Some(segment) = self.segment.as_mut() {
                                     segment.painted = true;
                                 }
+                                self.missed_a_picture = false;
                                 self.composite()?;
                                 self.conn.flush().map_err(|error| format!("flush: {error}"))
                             });
@@ -2633,12 +2661,14 @@ mod x11 {
         use videorc_preview_ring::{RingReader, RingWriter};
         use x11rb::wrapper::ConnectionExt as _;
 
-        use super::super::PresentReport;
+        use super::super::{Backing, PresentReport, PresenterClient};
         use super::*;
         use crate::linux::LayerRect;
 
         const PICTURE: [u8; 4] = [10, 200, 30, 255]; // BGRA
         const SHOWN: u32 = 0x001e_c80a;
+        const NEWER: [u8; 4] = [200, 40, 220, 255];
+        const NEWER_SHOWN: u32 = 0x00dc_28c8;
 
         struct Server(Process, String);
 
@@ -2680,12 +2710,12 @@ mod x11 {
             conn: RustConnection,
             root: u32,
             host: u32,
-            commands: mpsc::Sender<Command>,
-            bell: Arc<Doorbell>,
+            /// What the ring's reader talks through in the app.
+            client: PresenterClient,
             asked: Arc<AtomicUsize>,
             thread: Option<std::thread::JoinHandle<()>>,
-            _writer: RingWriter,
-            slot: u32,
+            writer: RingWriter,
+            reader: RingReader,
             _server: Server,
         }
 
@@ -2717,7 +2747,6 @@ mod x11 {
                 frame.pixels_mut().as_chunks_mut::<4>().0.fill(PICTURE);
                 frame.publish(1, 0);
                 let reader = RingReader::open(writer.handle()).unwrap();
-                let slot = reader.lease_latest().unwrap().slot();
                 let ring = RingMapping {
                     fd: reader.fd().try_clone_to_owned().unwrap(),
                     info: *reader.info(),
@@ -2735,32 +2764,36 @@ mod x11 {
                 let thread = std::thread::spawn(move || child.run(inbox, &thread_bell));
                 let asked = Arc::new(AtomicUsize::new(0));
                 let count = asked.clone();
-                let desk = Self {
+                let client = PresenterClient {
+                    commands,
+                    bell,
+                    backing: Backing::X11ChildWindow,
+                };
+                client.wake_on_release(Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }));
+                client.set_ring(Some(ring));
+                Some(Self {
                     conn,
                     root,
                     host,
-                    commands,
-                    bell,
+                    client,
                     asked,
                     thread: Some(thread),
-                    _writer: writer,
-                    slot,
+                    writer,
+                    reader,
                     _server: server,
-                };
-                desk.send(Command::WakeOnRelease(Arc::new(move || {
-                    count.fetch_add(1, Ordering::SeqCst);
-                })));
-                desk.send(Command::Ring(Some(ring)));
-                Some(desk)
+                })
             }
 
-            fn send(&self, command: Command) {
-                self.commands.send(command).unwrap();
-                self.bell.ring();
+            fn publish(&mut self, color: [u8; 4]) {
+                let mut frame = self.writer.begin().unwrap();
+                frame.pixels_mut().as_chunks_mut::<4>().0.fill(color);
+                frame.publish(2, 0);
             }
 
             fn place(&self, width: f64, height: f64) {
-                self.send(Command::Place {
+                self.client.send(Command::Place {
                     placement: Placement {
                         rect: LayerRect {
                             x: 20.0,
@@ -2774,14 +2807,22 @@ mod x11 {
                 });
             }
 
+            fn has_asked(&self, times: usize) {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while self.asked.load(Ordering::SeqCst) < times {
+                    assert!(Instant::now() < deadline, "asked {times} times");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(self.asked.load(Ordering::SeqCst), times);
+            }
+
+            /// The newest picture, as the reader hands it over.
             fn present(&self) -> PresentReport {
-                let (reply, answer) = mpsc::channel();
-                self.send(Command::Present {
-                    slot: self.slot,
-                    frame_id: 1,
-                    reply,
-                });
-                answer.recv_timeout(Duration::from_secs(5)).unwrap()
+                let leased = self.reader.lease_latest().unwrap();
+                self.client
+                    .present(leased.slot(), leased.frame_id)
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
             }
 
             fn pixel(&self, x: i16, y: i16) -> u32 {
@@ -2796,10 +2837,14 @@ mod x11 {
 
             /// The picture is at each point soon, with no new frame sent.
             fn shows(&self, points: &[(i16, i16)], when: &str) {
+                self.shows_color(SHOWN, points, when);
+            }
+
+            fn shows_color(&self, color: u32, points: &[(i16, i16)], when: &str) {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 loop {
                     let seen: Vec<u32> = points.iter().map(|&(x, y)| self.pixel(x, y)).collect();
-                    if seen.iter().all(|&pixel| pixel == SHOWN) {
+                    if seen.iter().all(|&pixel| pixel == color) {
                         return;
                     }
                     assert!(Instant::now() < deadline, "{when}: {seen:06x?}");
@@ -2810,7 +2855,7 @@ mod x11 {
 
         impl Drop for Desk {
             fn drop(&mut self) {
-                self.send(Command::Quit);
+                self.client.send(Command::Quit);
                 if let Some(thread) = self.thread.take() {
                     let _ = thread.join();
                 }
@@ -2870,34 +2915,42 @@ mod x11 {
         /// dropped: coming into view asks for the newest one.
         #[test]
         fn a_child_that_comes_into_view_asks_for_the_newest_picture() {
-            let Some(desk) = Desk::new(9_102) else {
+            let Some(mut desk) = Desk::new(9_102) else {
                 eprintln!("skipping: Xvfb is not installed");
                 return;
-            };
-            let asked = |times: usize| {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while desk.asked.load(Ordering::SeqCst) < times {
-                    assert!(Instant::now() < deadline, "asked {times} times");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                assert_eq!(desk.asked.load(Ordering::SeqCst), times);
             };
             // Sent before the slot was laid out: nowhere to show it.
             desk.present();
             desk.place(200.0, 100.0);
-            asked(1);
+            desk.has_asked(1);
             desk.present();
             desk.shows(&[(30, 30)], "placed");
 
-            desk.send(Command::Hidden(true));
+            // Hidden and shown with nothing new: the same picture is back
+            // without waiting for the answer.
+            desk.client.send(Command::Hidden(true));
+            desk.client.send(Command::Hidden(false));
+            desk.has_asked(2);
+            desk.shows(&[(30, 30)], "shown again");
+
+            // The screen was hidden meanwhile: the old picture never comes
+            // back, and the answer shows the new one.
+            desk.client.send(Command::Hidden(true));
+            desk.publish(NEWER);
             desk.present();
-            desk.send(Command::Hidden(false));
-            asked(2);
-            desk.shows(&[(30, 30)], "shown again, before the answer");
+            desk.client.send(Command::Hidden(false));
+            desk.has_asked(3);
+            desk.place(250.0, 100.0);
+            for _ in 0..20 {
+                assert_ne!(desk.pixel(30, 30), SHOWN, "the old picture came back");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            desk.present();
+            desk.shows_color(NEWER_SHOWN, &[(30, 30), (260, 110)], "the newest picture");
             // A move or a resize is no new view: nothing to ask for.
             desk.place(300.0, 100.0);
-            desk.shows(&[(310, 110)], "resized");
-            asked(2);
+            desk.shows_color(NEWER_SHOWN, &[(310, 110)], "resized");
+            desk.has_asked(3);
         }
     }
 }
