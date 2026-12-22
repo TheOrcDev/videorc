@@ -5420,7 +5420,7 @@ async fn start_synthetic_compositor_with_lifecycle(
             previous_scene_status.6,
         ));
         // Any other run starts without a check's scene.
-        compositor.settle_and_tell(&state);
+        compositor.settle_and_tell(state);
     }
 
     spawn_compositor_health_supervisor(
