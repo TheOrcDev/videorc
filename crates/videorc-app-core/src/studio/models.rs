@@ -44,7 +44,7 @@ pub fn needs_download(row: &ModelRow) -> String {
     format!("This needs a one-time download of {}.", size(row.bytes))
 }
 
-fn failure(reason: ModelFailure) -> &'static str {
+pub(super) fn failure(reason: ModelFailure) -> &'static str {
     match reason {
         ModelFailure::Offline => "The download stopped. Check your internet connection.",
         ModelFailure::Server => "The download isn't available right now.",

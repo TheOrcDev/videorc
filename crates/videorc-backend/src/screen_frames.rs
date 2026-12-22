@@ -95,9 +95,17 @@ impl ScreenFrameView {
     /// Whether the screen is still shown in the span this frame was read
     /// in. After a hide (even one already shown again) a caller drops
     /// whatever it found in the frame.
+    #[cfg(test)]
     pub(crate) fn still_shown(&self) -> bool {
-        let view = self.privacy.view();
-        !view.hidden && view.span == self.span
+        self.shown().still_shown()
+    }
+
+    /// [`Self::still_shown`] for after the frame itself was let go.
+    pub(crate) fn shown(&self) -> ShownCheck {
+        ShownCheck {
+            span: self.span,
+            privacy: Arc::clone(&self.privacy),
+        }
     }
 
     /// Whether the frame carries CPU bytes (otherwise it is zero-copy).
@@ -142,6 +150,19 @@ impl ScreenFrameView {
     /// The frame's luma (BT.709), at most `max_side` on its longer side.
     pub(crate) fn luma(&self, max_side: u32) -> Result<LumaImage, Refused> {
         self.bgra(max_side).map(|image| image.luma())
+    }
+}
+
+/// See [`ScreenFrameView::shown`].
+pub(crate) struct ShownCheck {
+    span: u64,
+    privacy: Arc<ScreenPrivacyGate>,
+}
+
+impl ShownCheck {
+    pub(crate) fn still_shown(&self) -> bool {
+        let view = self.privacy.view();
+        !view.hidden && view.span == self.span
     }
 }
 

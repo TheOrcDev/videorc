@@ -215,6 +215,8 @@ mod metrics_journal;
 mod microphone_denoise;
 mod microphone_identity;
 mod microphone_reference;
+#[cfg(target_os = "linux")]
+mod ml_pages;
 mod ml_runtime;
 mod model_store;
 mod moments;
@@ -266,6 +268,8 @@ mod resource_authority;
 mod say_point;
 mod say_point_match;
 mod say_point_ocr;
+#[cfg(any(target_os = "linux", test))]
+mod say_point_ppocr;
 mod scene;
 mod scene_geometry;
 mod scheduled_streams;
@@ -566,6 +570,7 @@ fn main() -> Result<()> {
     // an already-safe backend can still exit if a device driver or render
     // owner ignores its cooperative shutdown signal.
     runtime.shutdown_timeout(PROCESS_RUNTIME_BLOCKING_TASK_SHUTDOWN_GRACE);
+    say_point_ocr::leave_if_still_reading(&result);
     result
 }
 
@@ -1208,6 +1213,8 @@ where
 const PROCESS_SHUTDOWN_MAINTENANCE_JOIN: Duration = Duration::from_secs(5);
 
 async fn cleanup_process_owners_after_finalization(state: AppState) {
+    // Point's word reader stops while the rest does; waited for below.
+    say_point_ocr::stop();
     // Quit and quit-and-update wait for the cancelled repair to exit.
     state.ffmpeg_work.cancel_maintenance_for_shutdown();
     if tokio::time::timeout(
@@ -1255,6 +1262,12 @@ async fn cleanup_process_owners_after_finalization(state: AppState) {
         }
     }
     captions::shutdown_caption_artifacts(&state).await;
+    if !say_point_ocr::stopped().await {
+        state.emit_log(
+            "warn",
+            "Point's word reader did not stop within the shutdown grace.",
+        );
+    }
 }
 
 async fn shutdown_signal(state: AppState) {
@@ -19249,7 +19262,13 @@ async fn handle_text_message_with_role(
         "models.ensure" => {
             match serde_json::from_value::<protocol::ModelIdParams>(command.params) {
                 Ok(params) => match state.models.ensure(&params.id).await {
-                    Some(models) => ServerResponse::ok(command.id, models),
+                    Some(models) => {
+                        if params.id == say_point_ocr::MODEL {
+                            // Plan 274 S5: ready to read once it is here.
+                            say_point_ocr::warm(state);
+                        }
+                        ServerResponse::ok(command.id, models)
+                    }
                     None => ServerResponse::error(
                         command.id,
                         "unknown-model",
@@ -19264,7 +19283,13 @@ async fn handle_text_message_with_role(
         "models.remove" => {
             match serde_json::from_value::<protocol::ModelIdParams>(command.params) {
                 Ok(params) => match state.models.remove(&params.id).await {
-                    Some(Ok(models)) => ServerResponse::ok(command.id, models),
+                    Some(Ok(models)) => {
+                        if params.id == say_point_ocr::MODEL {
+                            // Its reader lets the loaded copy go too.
+                            say_point_ocr::warm(state);
+                        }
+                        ServerResponse::ok(command.id, models)
+                    }
                     Some(Err(error)) => {
                         tracing::warn!("[models] remove failed: {}", error.kind());
                         ServerResponse::error(
@@ -22374,6 +22399,8 @@ mod tests {
             .await
             .expect("detached production cleanup completes after admission release")
             .expect("detached production cleanup completion signal");
+        // Neon review (#3305): quitting stops Point's word reader too.
+        assert!(say_point_ocr::is_stopped());
     }
 
     #[test]

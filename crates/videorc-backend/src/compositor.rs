@@ -3878,8 +3878,9 @@ pub async fn set_point(
     point.set(&params);
     // Plan 274 S4: the reader's first request compiles its model; do it
     // now, off the render and RPC paths, not when the first name is said.
-    if point.names_wanted() {
-        crate::say_point_ocr::warm();
+    // On Linux it also lets the model go once names are off.
+    if point.names_wanted() || cfg!(target_os = "linux") {
+        crate::say_point_ocr::warm(state);
     }
     // One `point.changed` for the whole change (Neon review, #3278).
     crate::captions::sync_listen_for_point_quiet(state).await;
@@ -24145,12 +24146,183 @@ mod tests {
             panic!("a name");
         };
         let named = crate::say_point_ocr::find_and_mark(&state, query, look).await;
-        let expected = if crate::say_point_ocr::AVAILABLE {
+        let expected = if crate::say_point_ocr::available() {
             crate::say_point_ocr::Named::OffAir
         } else {
             crate::say_point_ocr::Named::Ignored
         };
         assert_eq!(named, expected);
+    }
+
+    /// A state for Point's names on Linux: the word reader's files in a store
+    /// of its own, and a fixture capture with the terminal shot on air (the
+    /// lab has no screen share portal). The folder is the caller's to remove.
+    #[cfg(target_os = "linux")]
+    async fn a_screen_to_name_on_linux(name: &str) -> (AppState, std::path::PathBuf) {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../models/manifest.json")).unwrap();
+        let model = manifest["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["id"] == crate::say_point_ocr::MODEL)
+            .unwrap();
+        let data = std::env::temp_dir().join(format!("videorc-{name}-{}", std::process::id()));
+        let folder = data
+            .join("models")
+            .join(crate::say_point_ocr::MODEL)
+            .join(model["version"].as_str().unwrap());
+        std::fs::create_dir_all(&folder).unwrap();
+        let fetched =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/point-ocr");
+        for file in model["files"].as_array().unwrap() {
+            let name = file["name"].as_str().unwrap();
+            std::fs::copy(fetched.join(name), folder.join(name))
+                .expect("run `pnpm onnxruntime:fetch` and `pnpm point-ocr:fetch`");
+        }
+        let mut state = test_state();
+        state.models = crate::model_store::ModelStore::beside(&data.join("videorc.db"), |_| {});
+
+        let screen = "screen:portal:1";
+        let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
+        let mut shot = image::load_from_memory(png).unwrap().to_rgba8();
+        shot.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
+        let video = VideoSettings {
+            preset: VideoPreset::Custom,
+            width: shot.width(),
+            height: shot.height(),
+            fps: 30,
+            bitrate_kbps: 6000,
+        };
+        crate::preview_screen::test_install_live_screen_generation(&state, screen, 1, 1, &video)
+            .await;
+        assert!(
+            crate::preview_screen::test_publish_screen_bgra(
+                &state,
+                2,
+                shot.into_raw(),
+                Instant::now()
+            )
+            .await
+        );
+        state.compositor.lock().await.scene = Some(test_scene_snapshot(
+            LayoutPreset::ScreenOnly,
+            Some(screen),
+            None,
+        ));
+        (state, data)
+    }
+
+    /// Names on or off, the way the app sets it.
+    #[cfg(target_os = "linux")]
+    async fn set_names(state: &AppState, on: bool) {
+        let params = crate::protocol::PointSetParams {
+            enabled: Some(on),
+            listen: Some(crate::protocol::PointListen::PointingAndNames),
+            ..Default::default()
+        };
+        set_point(state, params).await;
+    }
+
+    /// Says `text` until it is answered with something else than `not`: the
+    /// reader follows the settings and the store in its own time.
+    #[cfg(target_os = "linux")]
+    async fn say_until_not(state: &AppState, text: &str, not: &[&str]) -> String {
+        let started = Instant::now();
+        loop {
+            let params = serde_json::from_value(serde_json::json!({ "text": text })).unwrap();
+            let heard = test_point_utterance(state, params).await["heard"][0].clone();
+            let heard = heard.as_str().unwrap_or_default().to_string();
+            if !not.contains(&heard.as_str()) || started.elapsed().as_secs() > 30 {
+                return heard;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Plan 274 S5 on Linux, from what is said to the mark: the model from
+    /// the store, the capture's frame, the read, the match.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "timed: run it alone"]
+    async fn a_name_said_on_linux_marks_its_words() {
+        let (state, data) = a_screen_to_name_on_linux("point-names").await;
+        set_names(&state, true).await;
+        // The first phrase may come while the model still loads.
+        let error = "the mismatched types error";
+        assert_eq!(
+            say_until_not(&state, error, &["TooSlow", "Failed"]).await,
+            "Marked"
+        );
+        let point = state.compositor.lock().await.point.clone();
+        let mark = point.mark_point().expect("a mark");
+        assert!(mark.y < 0.12 && mark.x < 0.4, "{mark:?}");
+        // What is not on the screen marks nothing.
+        point.clear();
+        assert_eq!(
+            say_until_not(&state, "the frobnicate button", &[]).await,
+            "NotFound"
+        );
+        // A model that was removed is not read with (`models.remove`).
+        state.models.remove(crate::say_point_ocr::MODEL).await;
+        crate::say_point_ocr::warm(&state);
+        assert_eq!(say_until_not(&state, error, &["Marked"]).await, "Failed");
+        set_names(&state, false).await;
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// Neon review (#3305): with Point turned off, what names held goes back
+    /// to the system, also when a phrase and a warm-up still wait.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "timed: run it alone"]
+    async fn names_turned_off_on_linux_give_their_memory_back() {
+        /// ONNX Runtime itself stays loaded; the model's 100 MB must not.
+        const LEFT_MB: u64 = 60;
+        let held = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|line| line.starts_with("VmRSS:"));
+            let kb = line.and_then(|line| line.split_whitespace().nth(1));
+            kb.and_then(|kb| kb.parse::<u64>().ok()).unwrap() / 1024
+        };
+        let settled = async || {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            held()
+        };
+        let (state, data) = a_screen_to_name_on_linux("point-memory").await;
+        let error = "the mismatched types error";
+        let before = held();
+        set_names(&state, true).await;
+        assert_eq!(
+            say_until_not(&state, error, &["TooSlow", "Failed"]).await,
+            "Marked"
+        );
+        let on = settled().await;
+        set_names(&state, false).await;
+        let off = settled().await;
+        // Off again while the model loads and phrases wait for it.
+        let mut hurried = Vec::new();
+        for wait in [0, 20, 80, 200] {
+            set_names(&state, true).await;
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            let speaker = state.clone();
+            let said =
+                tokio::spawn(async move { say_until_not(&speaker, error, &["Failed"]).await });
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            set_names(&state, false).await;
+            let _ = said.await;
+            hurried.push(settled().await);
+        }
+        println!(
+            "Point's names: {before} MB before, {on} MB on, {off} MB off, {hurried:?} MB when \
+             turned off while loading"
+        );
+        assert!(off < before + LEFT_MB, "{off} MB, {before} before");
+        assert!(
+            hurried.iter().all(|&held| held < before + LEFT_MB),
+            "{hurried:?} MB, {before} before"
+        );
+        let _ = std::fs::remove_dir_all(data);
     }
 
     /// Plan 274 S1: the Point here key with the debug pointer at (0.25,
