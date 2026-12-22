@@ -1131,6 +1131,15 @@ pace, line by line, a fourth text size (XL, 48 px), and the keys (Space, the arr
 `=`, Home, Escape). `pnpm smoke:notes-prompter` holds it. Proven on Linux; the Mac steps are in
 `notes-capture-check.md`, Windows is open.
 
+## Notes hidden on KDE and Hyprland (2026-12-22)
+
+New in the GPUI app; Electron's Notes always shows on Linux. KDE Plasma 6.6 and later leaves Notes out of a capture and
+Hyprland 0.52 and later puts a black box in its place, and the status bar says which. Notes says "hidden" only while
+the desktop confirms it; GNOME, wlroots desktops, X11 and older versions keep P1039's red alert, with a body for Linux.
+`pnpm smoke:notes-hidden-linux` holds it. Run with the app on KWin 6.8.4 and 6.6.1 (6.5.3 stays exposed) and on
+Hyprland 0.57.2 (Lua), 0.54.0 and 0.52.1 (classic config). Only read in the source: Plasma 6.6.0, 6.6.5 and 6.7, and
+Hyprland 0.50 and 0.51 (exposed: one can't be checked, the other can't take back only our rule), 0.53, 0.55 and 0.56.
+
 ## Windows Sources page frame (2026-12-11, #2786)
 
 `scripts/lib/parity-proof-sources-page.mjs`: PASS 11/12 rows. P401, P402, P404, P407, P408 and P410 are ticked on
@@ -1700,7 +1709,7 @@ have a Windows dictionary (at most three; a word right in any of them isn't flag
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,479 | 1,420 | 1,409 |
+| Controls (P lines) | 1,534 | 1,479 | 1,420 | 1,410 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -3186,7 +3195,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1041 | "Couldn't save your notes…" + "Retry" | Save failure retry | `renderer/components/notes-window.tsx:289` | [x] | [x] | [x] |
 | P1042 | Word count | "N words" in footer | `renderer/components/notes-window.tsx:318` | [x] | [x] | [x] |
 | P1043 | Save state ("Saved"/"Saving…"/"Not saved") | Autosave status | `renderer/components/notes-window.tsx:320` | [x] | [x] | [x] |
-| P1044 | "Hidden from recordings and streams" | Capture protection holds *(macOS/Windows only (apps/desktop/src/main/window-capture-protection.ts:102))* | `renderer/components/notes-window.tsx:324` | [x] | [x] | n/a |
+| P1044 | "Hidden from recordings and streams" | Capture protection holds *(macOS/Windows only (apps/desktop/src/main/window-capture-protection.ts:102))*; Linux: "Notes hidden on KDE and Hyprland" | `renderer/components/notes-window.tsx:324` | [x] | [x] | [x] |
 | P1045 | "Text size" ("Small"/"Medium"/"Large") | 18/24/32 px text, saved | `renderer/components/notes-window.tsx:333` | [x] | [x] | [x] |
 | P1046 | Pin error ("Couldn't keep on top"/"Keep on top isn't available") | Why pin failed | `renderer/components/notes-window.tsx:348` | [x] | [x] | [x] |
 | P1047 | "Keep on top" pin | Always-on-top toggle | `renderer/components/notes-window.tsx:360` | [x] | [x] | [x] |

@@ -145,7 +145,7 @@ fn notes_switch(role: WindowRole, name: &str) -> bool {
     role == WindowRole::Notes && std::env::var(name).is_ok_and(|value| value == "1")
 }
 
-fn notes_exclusion_withheld(role: WindowRole) -> bool {
+pub fn notes_exclusion_withheld(role: WindowRole) -> bool {
     #[cfg(debug_assertions)]
     return notes_switch(role, NOTES_NO_EXCLUSION_ENV);
     #[cfg(not(debug_assertions))]

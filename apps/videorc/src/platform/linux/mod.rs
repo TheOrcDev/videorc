@@ -25,6 +25,7 @@ mod bus;
 pub mod contrast;
 pub mod desktop;
 pub mod front_app;
+pub mod hide_window;
 mod inhibit;
 #[cfg(target_env = "gnu")]
 pub mod memory;

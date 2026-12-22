@@ -140,7 +140,7 @@ fn window_front(window: RemoteWindow, cx: &mut App) -> bool {
     match window {
         RemoteWindow::Notes => {
             notes::window::show(cx);
-            notes::window::handle(cx).is_some()
+            notes::window::is_opening_or_open(cx)
         }
         // Electron's comments window is the Stream Manager.
         RemoteWindow::Comments => {
