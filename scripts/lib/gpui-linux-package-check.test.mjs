@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import {
   GLIBC_FLOOR,
@@ -10,8 +13,15 @@ import {
   elfFacts,
   elfProblems,
   extractRefusal,
+  GLIBCXX_FLOOR,
+  SHARED_LIBRARIES,
+  elfSearchPaths,
   glibcProblems,
   glibcVersions,
+  glibcxxProblems,
+  glibcxxVersions,
+  searchPathProblems,
+  sharedLibraryProblems,
   layoutProblems,
   linuxReleaseProblems,
   packageDesktopEntryProblems,
@@ -191,4 +201,156 @@ test('--release on Linux checks compiled-in bundled OAuth credentials and refuse
   })
   assert.equal(missingCredential.problems.length, RELEASE_BUNDLED_OAUTH_ENV.length)
   assert.doesNotMatch(JSON.stringify(missingCredential), /secret-token/)
+})
+
+/**
+ * A minimal ELF64 x86-64 shared library: a string table naming `needs`
+ * (version strings) and the search paths, and a dynamic section pointing at
+ * them (plan 278 F3a's fixture library).
+ */
+function fakeLibrary({ runpath = [], rpath = [], needs = [], machine = 0x3e } = {}) {
+  const strings = ['']
+  const offsetOf = (text) => {
+    const at = Buffer.from(strings.join('\0') + '\0').length
+    strings.push(text)
+    return at
+  }
+  const dynamic = []
+  if (runpath.length) dynamic.push([29n, offsetOf(runpath.join(':'))])
+  if (rpath.length) dynamic.push([15n, offsetOf(rpath.join(':'))])
+  for (const need of needs) offsetOf(need)
+  dynamic.push([0n, 0])
+  const strtab = Buffer.from(strings.join('\0') + '\0')
+  const dyn = Buffer.alloc(dynamic.length * 16)
+  dynamic.forEach(([tag, value], index) => {
+    dyn.writeBigInt64LE(tag, index * 16)
+    dyn.writeBigUInt64LE(BigInt(value), index * 16 + 8)
+  })
+  const strtabAt = 64
+  const dynAt = strtabAt + strtab.length
+  const sectionsAt = dynAt + dyn.length
+  const header = Buffer.alloc(64)
+  header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0)
+  header.writeUInt16LE(3, 16) // ET_DYN
+  header.writeUInt16LE(machine, 18)
+  header.writeBigUInt64LE(BigInt(sectionsAt), 0x28)
+  header.writeUInt16LE(64, 0x3a)
+  header.writeUInt16LE(3, 0x3c)
+  const section = (type, offset, size, link) => {
+    const entry = Buffer.alloc(64)
+    entry.writeUInt32LE(type, 4)
+    entry.writeBigUInt64LE(BigInt(offset), 24)
+    entry.writeBigUInt64LE(BigInt(size), 32)
+    entry.writeUInt32LE(link, 40)
+    return entry
+  }
+  return Buffer.concat([
+    header,
+    strtab,
+    dyn,
+    section(0, 0, 0, 0),
+    section(3, strtabAt, strtab.length, 0),
+    section(6, dynAt, dyn.length, 1)
+  ])
+}
+
+test('the package carries the ONNX Runtime and holds it to the floors', () => {
+  assert.deepEqual(SHARED_LIBRARIES, ['resources/onnxruntime/libonnxruntime.so.1.31.1'])
+  for (const file of SHARED_LIBRARIES) assert.ok(REQUIRED_FILES.includes(file), file)
+  const problems = layoutProblems(
+    WHOLE.filter((file) => !file.startsWith('resources/onnxruntime/'))
+  )
+  assert.ok(
+    problems.some((problem) => problem.includes('libonnxruntime.so.1.31.1')),
+    problems
+  )
+})
+
+test("a shipped library within Ubuntu 24.04's floors that searches only $ORIGIN passes", () => {
+  // Microsoft's 1.31.1 build, as measured on Warchief: GLIBC_2.28,
+  // GLIBCXX_3.4.22, RUNPATH $ORIGIN.
+  const library = fakeLibrary({
+    runpath: ['$ORIGIN'],
+    needs: ['GLIBC_2.17', 'GLIBC_2.28', 'GLIBCXX_3.4.19', 'GLIBCXX_3.4.22', 'CXXABI_1.3.11']
+  })
+  assert.deepEqual(elfSearchPaths(library), { runpath: ['$ORIGIN'], rpath: [] })
+  assert.deepEqual(sharedLibraryProblems('libonnxruntime.so.1.31.1', library), [])
+})
+
+test('a shipped library that needs a newer GLIBC or GLIBCXX is refused', () => {
+  const newer = fakeLibrary({ needs: ['GLIBC_2.40', 'GLIBCXX_3.4.34'] })
+  const problems = sharedLibraryProblems('libx.so', newer)
+  assert.ok(
+    problems.some((problem) => /needs GLIBC_2\.40, newer than 2\.39/.test(problem)),
+    problems
+  )
+  assert.ok(
+    problems.some((problem) => /needs GLIBCXX_3\.4\.34, newer than 3\.4\.33/.test(problem)),
+    problems
+  )
+  assert.equal(GLIBCXX_FLOOR, '3.4.33')
+  assert.deepEqual(glibcxxVersions(Buffer.from('GLIBCXX_3.4.33\0GLIBCXX_3.4\0', 'latin1')), [
+    [3, 4, 0],
+    [3, 4, 33]
+  ])
+  assert.deepEqual(glibcxxProblems('x', [[3, 4, 33]]), [])
+  assert.throws(() => glibcxxProblems('x', [[3, 4, 33]], '3.4'))
+})
+
+test('a shipped library that searches outside its own folder is refused', () => {
+  const absolute = fakeLibrary({ runpath: ['$ORIGIN', '/usr/local/lib'], rpath: ['/opt/x'] })
+  assert.deepEqual(elfSearchPaths(absolute), {
+    runpath: ['$ORIGIN', '/usr/local/lib'],
+    rpath: ['/opt/x']
+  })
+  const problems = searchPathProblems('libx.so', elfSearchPaths(absolute))
+  assert.equal(problems.length, 2, problems)
+  assert.match(problems[0], /RUNPATH \/usr\/local\/lib/)
+  assert.match(problems[1], /RPATH \/opt\/x/)
+  assert.deepEqual(
+    searchPathProblems('libx.so', elfSearchPaths(fakeLibrary({ runpath: ['${ORIGIN}/lib'] }))),
+    []
+  )
+  for (const climbs of ['$ORIGIN/..', '${ORIGIN}/lib/../../x']) {
+    const paths = elfSearchPaths(fakeLibrary({ runpath: [climbs] }))
+    assert.equal(searchPathProblems('libx.so', paths).length, 1, climbs)
+  }
+  assert.match(sharedLibraryProblems('libx.so', fakeLibrary({ machine: 0xb7 }))[0], /not x86-64/)
+  assert.deepEqual(sharedLibraryProblems('libx.so', Buffer.from('not elf')), [
+    'libx.so is not an ELF library'
+  ])
+})
+
+test('a library whose sections point past its end is refused, never thrown on', () => {
+  const whole = fakeLibrary({ runpath: ['$ORIGIN'] })
+  const sectionsAt = Number(whole.readBigUInt64LE(0x28))
+  const strings = sectionsAt + 64
+  const dynamic = sectionsAt + 128
+  const dynamicAt = Number(whole.readBigUInt64LE(dynamic + 24))
+  const broken = {
+    'the dynamic section starts past the end': [dynamic + 24, whole.length],
+    'the dynamic section ends past the end': [dynamic + 32, whole.length],
+    'the string table ends past the end': [strings + 32, whole.length],
+    'the string table is cut before its last name ends': [strings + 32, 3],
+    'the entry names a string past the table': [dynamicAt + 8, whole.length * 2]
+  }
+  for (const [what, [at, value]] of Object.entries(broken)) {
+    const library = Buffer.from(whole)
+    library.writeBigUInt64LE(BigInt(value), at)
+    assert.equal(elfSearchPaths(library), null, what)
+    assert.match(sharedLibraryProblems('libx.so', library).join(), /not a 64-bit/, what)
+  }
+  assert.equal(elfSearchPaths(whole.subarray(0, whole.length - 1)), null)
+})
+
+test('the fetched ONNX Runtime passes the floors, when this checkout has it', (t) => {
+  const staged = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../../vendor/onnxruntime/linux-x64/libonnxruntime.so.1.31.1'
+  )
+  if (!fs.existsSync(staged)) {
+    t.skip('no pnpm onnxruntime:fetch in this checkout')
+    return
+  }
+  assert.deepEqual(sharedLibraryProblems(path.basename(staged), fs.readFileSync(staged)), [])
 })

@@ -17,6 +17,12 @@ on:
     # workflow checks, so they skip it.
     branches: [main]
   workflow_dispatch:
+    inputs:
+      force_recovery_pid_fallback:
+        description: 'Test-only: skip CDP Page.crash in main-window recovery smoke to exercise the exact-PID kill fallback'
+        required: false
+        default: false
+        type: boolean
 concurrency:
   group: windows-${{ github.ref }}
   cancel-in-progress: true
@@ -59,7 +65,7 @@ jobs:
     runs-on: windows-latest
     # Recent green-step runs: 19-27 min (+~5 min for the separate recovery
     # test package). 45 keeps margin without an hour-long hang.
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -208,6 +214,11 @@ jobs:
         env:
           VIDEORC_PERF_APP_EXECUTABLE: apps/desktop/release/win-unpacked/Videorc.exe
           VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/videorc-windows-main-window-recovery
+          # Test-only switch to exercise the exact-PID fallback kill on Windows.
+          # Off by default; never activates on push, pull_request, or main.
+          # Accepts the workflow_dispatch input (once on main) or a SHA-pinned
+          # repo variable for pre-merge PR verification.
+          VIDEORC_SMOKE_RECOVERY_FORCE_PID_FALLBACK: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && (inputs.force_recovery_pid_fallback || vars.VIDEORC_SMOKE_RECOVERY_FORCE_PID_FALLBACK == github.sha) && '1' || '' }}
 
       - name: Upload main-window recovery evidence
         if: always()

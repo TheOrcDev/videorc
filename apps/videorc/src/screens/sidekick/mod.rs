@@ -915,10 +915,12 @@ impl SidekickScreen {
                         clean.sessions = sessions;
                         if let Some(posters) = screen.posters.clone() {
                             let listed = &clean.sessions;
-                            posters.update(cx, |posters, _| {
-                                posters.keep(clean_cut::POSTER_USER, |id| {
-                                    listed.iter().any(|session| session.id == id)
-                                })
+                            posters.update(cx, |posters, cx| {
+                                posters.keep(
+                                    clean_cut::POSTER_USER,
+                                    |id| listed.iter().any(|session| session.id == id),
+                                    cx,
+                                )
                             });
                         }
                     }

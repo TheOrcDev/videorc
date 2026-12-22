@@ -392,8 +392,11 @@ export function previewSpeedCheck({
   ) {
     return { value: 'Slow display', tone: 'warn' }
   } else if (
-    diagnosticStats.previewDroppedFrames > 0 ||
-    diagnosticStats.previewRepeatedFrames > targetFps ||
+    // How many pictures the app was late with, per second: more than the tenth
+    // that would also make the display slow. Never the totals of dropped and
+    // repeated pictures: one early drop, or a still screen, kept those over any
+    // limit until the Preview closed.
+    (diagnosticStats.previewLateFps ?? 0) > targetFps - minimumSourceFps ||
     (typeof diagnosticStats.previewCompositorFrameLag === 'number' &&
       diagnosticStats.previewCompositorFrameLag > 2) ||
     (typeof diagnosticStats.previewInputToPresentLatencyP95Ms === 'number' &&

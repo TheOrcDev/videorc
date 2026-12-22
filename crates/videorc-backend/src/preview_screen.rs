@@ -770,6 +770,12 @@ pub struct PreviewScreenFrameSource {
 }
 
 impl PreviewScreenFrameSource {
+    /// Holds the store's lock, as a capture callback does while it publishes.
+    #[cfg(test)]
+    pub(crate) fn hold_store_for_test(&self) -> std::sync::MutexGuard<'_, PreviewScreenShared> {
+        self.shared.lock().expect("screen store")
+    }
+
     pub fn source_key(&self) -> Option<&SourceKey> {
         self.source_key.as_ref()
     }
@@ -826,6 +832,34 @@ impl PreviewScreenFrameSource {
             Err(TryLockError::WouldBlock) => Err(()),
             Err(TryLockError::Poisoned(poisoned)) => Ok(still(&poisoned.into_inner())),
         }
+    }
+
+    /// Plan 278 F1's screen side: this capture's newest frame for a reader
+    /// that looks at the picture (Point's word reading). Refused while Hide
+    /// screen is on, which also covers the moment between the gate closing
+    /// and `screen.hide` frosting the store, so neither the still nor a
+    /// frame from before the hide is handed over. While the store still
+    /// shows the still after a Show there is nothing to read yet.
+    pub(crate) fn readable_frame(
+        &self,
+    ) -> Result<crate::screen_frames::ScreenFrameView, crate::screen_frames::Refused> {
+        use crate::screen_frames::{Refused, ScreenFrameView};
+        let guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let view = guard.privacy.view();
+        if view.hidden {
+            return Err(Refused::Hidden);
+        }
+        let frame = latest_frame_of_generation(&guard, self.generation)
+            .filter(|frame| Some(frame.storage_identity()) != guard.still_identity)
+            .ok_or(Refused::NoFrame)?;
+        Ok(ScreenFrameView::new(
+            frame,
+            view.span,
+            Arc::clone(&guard.privacy),
+        ))
     }
 
     pub fn latest_frame_blocking(&self) -> Option<FrameHandle<PreviewScreenPixelFormat>> {
@@ -6709,7 +6743,8 @@ mod linux {
     use super::*;
     use crate::linux_pipewire_stream::run_pipewire_capture;
     use crate::linux_portal_capture::{
-        PortalCaptureState, RestoreTokenStore, parse_portal_source_id, portal_environment_available,
+        PortalCaptureState, PortalSourceType, RestoreTokenStore, parse_portal_source_id,
+        portal_environment_available,
     };
     use crate::linux_portal_session::{
         PortalStart, portal_runtime, restore_token_refused, start_portal_session,
@@ -6808,8 +6843,15 @@ mod linux {
         tracing::info!(
             node_id = grant.node_id,
             size = ?grant.size,
+            position = ?grant.position,
             "portal screen capture: granted"
         );
+        // Plan 269 S6: Focus zoom and Point place the X11 pointer on the
+        // shared monitor; a shared window has no place. Held until the read
+        // ends: dropping it (also when unwinding) forgets the monitor (Neon
+        // review, #3286).
+        let monitor_share = (source_type == PortalSourceType::Monitor)
+            .then(|| crate::focus_zoom_pointer::portal_monitor_shared(grant.position, grant.size));
         let _ = startup_tx.send(NativeScreenStartup::ConsentGranted);
 
         let revoked = Arc::clone(&grant.revoked);
@@ -6862,6 +6904,7 @@ mod linux {
         // Keep the session alive until the read ends, then close it so the
         // compositor stops the share.
         let was_revoked = grant.revoked.load(Ordering::SeqCst);
+        drop(monitor_share);
         runtime.block_on(grant.close());
         match result {
             Ok(()) if was_revoked => {
@@ -10057,6 +10100,158 @@ mod tests {
             source.try_latest_frame_result().unwrap().unwrap().bytes,
             privacy_stripes(0)
         );
+    }
+
+    /// Plan 278 F1's screen side: a reader of the picture gets the newest
+    /// live frame, and nothing at all while the screen is hidden: not the
+    /// live frame still in the store before `screen.hide` frosts it, not the
+    /// still, and not the still left in the store after a Show.
+    #[test]
+    fn the_screen_reader_is_refused_while_hidden_and_never_gets_the_still() {
+        use crate::screen_frames::Refused;
+        let gate = Arc::new(ScreenPrivacyGate::default());
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::with_privacy(
+            Arc::clone(&gate),
+        )));
+        shared.lock().unwrap().capture_generation = 1;
+        let source = PreviewScreenFrameSource {
+            shared: Arc::clone(&shared),
+            source_key: None,
+            generation: 1,
+        };
+        assert_eq!(source.readable_frame().unwrap_err(), Refused::NoFrame);
+        let publish = |sequence: u64, bytes: Vec<u8>| {
+            let mut guard = shared.lock().unwrap();
+            guard.frames_captured = sequence;
+            publish_gated_bgra_frame(
+                &mut guard,
+                sequence,
+                PRIVACY_W,
+                PRIVACY_H,
+                bytes,
+                Instant::now(),
+            );
+        };
+        publish(1, privacy_stripes(0));
+        let first = source.readable_frame().expect("the live frame");
+        let reads = crate::screen_frames::cpu_reads();
+        assert_eq!(
+            first.bgra(PRIVACY_W).unwrap().bytes,
+            privacy_stripes(0),
+            "read at full size, as published"
+        );
+        assert!(
+            crate::screen_frames::cpu_reads() > reads,
+            "a CPU read is counted"
+        );
+        assert!(first.still_shown());
+
+        // The gate closed; the live frame is still in the store.
+        gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+        assert_eq!(source.readable_frame().unwrap_err(), Refused::Hidden);
+        assert!(
+            !first.still_shown(),
+            "a read that ends after a hide is dropped"
+        );
+        assert!(frost_cpu_store_now(&mut shared.lock().unwrap()));
+        assert_eq!(source.readable_frame().unwrap_err(), Refused::Hidden);
+        publish(2, privacy_white());
+        assert_eq!(source.readable_frame().unwrap_err(), Refused::Hidden);
+
+        // Shown again, the store still shows the still: nothing to read yet.
+        gate.show();
+        assert_eq!(source.readable_frame().unwrap_err(), Refused::NoFrame);
+        assert!(
+            !first.still_shown(),
+            "a frame read before a hide stays stale after the show"
+        );
+        assert!(release_cpu_store_now(&mut shared.lock().unwrap()));
+        let after = source.readable_frame().expect("the released live frame");
+        assert_eq!(after.bgra(PRIVACY_W).unwrap().bytes, privacy_white());
+        assert!(after.still_shown());
+
+        // Another target's frame is not this source's.
+        let next_source = PreviewScreenFrameSource {
+            shared: Arc::clone(&shared),
+            source_key: None,
+            generation: 2,
+        };
+        assert_eq!(next_source.readable_frame().unwrap_err(), Refused::NoFrame);
+    }
+
+    /// Plan 278 F1's screen side, macOS zero-copy: a frame with no CPU bytes
+    /// is read from its IOSurface, and from its pixel buffer when it has no
+    /// surface, equal to the same picture read from bytes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_zero_copy_screen_frame_reads_like_its_bytes() {
+        use objc2_core_video::{
+            CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetIOSurface,
+            CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+        };
+        let (w, h) = (64_u32, 36_u32);
+        let picture: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [(x * 4) as u8, (y * 7) as u8, ((x + y) * 3) as u8, 255]
+            })
+            .collect();
+        let buffer =
+            crate::metal_compositor::make_test_iosurface_bgra_pixel_buffer(w as usize, h as usize)
+                .expect("a pixel buffer");
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags(0)),
+                0
+            );
+            let base = CVPixelBufferGetBaseAddress(&buffer).cast::<u8>();
+            let pitch = CVPixelBufferGetBytesPerRow(&buffer);
+            for row in 0..h as usize {
+                std::ptr::copy_nonoverlapping(
+                    picture.as_ptr().add(row * w as usize * 4),
+                    base.add(row * pitch),
+                    w as usize * 4,
+                );
+            }
+            CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags(0));
+        }
+        let surface = CVPixelBufferGetIOSurface(Some(&buffer))
+            .map(crate::frame_store::RetainedIoSurface::new)
+            .expect("an IOSurface-backed buffer");
+        let gate = Arc::new(ScreenPrivacyGate::default());
+        let expected = crate::screen_frames::downscale_bgra(&picture, w, h, w as usize * 4, 16)
+            .unwrap()
+            .bytes;
+        let read = |surface: Option<crate::frame_store::RetainedIoSurface>| {
+            let mut store = FrameStore::<PreviewScreenPixelFormat>::new(1);
+            let frame = store.publish_with_source_handles(
+                1,
+                w,
+                h,
+                PreviewScreenPixelFormat::Bgra8,
+                Instant::now(),
+                Vec::new(),
+                surface,
+                Some(crate::frame_store::RetainedPixelBuffer::new(buffer.clone())),
+            );
+            let view = crate::screen_frames::ScreenFrameView::new(frame, 0, Arc::clone(&gate));
+            assert!(!view.has_cpu_bytes());
+            assert!(
+                view.pixel_buffer().is_some(),
+                "Vision gets the buffer as is"
+            );
+            view.bgra(16).expect("a zero-copy read").bytes
+        };
+        for (label, got) in [
+            ("surface", read(Some(surface))),
+            ("pixel buffer", read(None)),
+        ] {
+            assert_eq!(got.len(), expected.len(), "{label}");
+            assert!(
+                got.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1),
+                "{label} read differs from the bytes"
+            );
+        }
     }
 
     /// A show between the swap and the next target's first frame publishes

@@ -56,6 +56,9 @@ pub struct PortalGrant {
     pub fd: OwnedFd,
     pub restore_token: Option<String>,
     pub size: Option<(u32, u32)>,
+    /// A monitor stream's place in the compositor's space (root coordinates
+    /// on X11), for the pointer (plan 269 S6).
+    pub position: Option<(i32, i32)>,
     /// Set by the `Closed` signal watcher when the compositor ends the share.
     pub revoked: Arc<AtomicBool>,
     session: Arc<Session<Screencast>>,
@@ -337,6 +340,7 @@ async fn negotiate_stream(
     let size = stream.size().and_then(|(width, height)| {
         Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
     });
+    let position = stream.position();
     let restore_token = streams.restore_token().map(str::to_string);
     let fd = match proxy
         .open_pipe_wire_remote(session, OpenPipeWireRemoteOptions::default())
@@ -361,6 +365,7 @@ async fn negotiate_stream(
         fd,
         restore_token,
         size,
+        position,
         revoked,
         session: Arc::clone(session),
         watcher,

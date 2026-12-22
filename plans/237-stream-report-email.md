@@ -321,10 +321,11 @@ and says why there is no count.
 ### D6. Late sends ⚑
 
 The sender waits 60 s after the stream ends (the last viewer poll, the
-final chat totals and plan 225's community block settle), then sends. If
-the app quits first, the queue survives and sends on the next launch,
-within 3 days; the subject already carries the date. Older reports are
-dropped. A sign-out empties the queue, so one account's report never goes
+final chat totals and plan 225's community block settle), then sends. A
+clean quit inside that minute sends at once, for at most 5 s (21 Dec 2026).
+If it can't, the queue survives and sends on the next launch, within
+3 days; the subject already carries the date. Older reports are dropped. A
+sign-out empties the queue, so one account's report never goes
 to another account.
 
 ### D7. One switch, next to Phone alerts ⚑

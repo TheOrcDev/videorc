@@ -54,6 +54,7 @@ macro_rules! secondary {
 mod app;
 mod focus_zoom;
 mod platform;
+mod point;
 
 /// The version this build is released as: apps/desktop/package.json's, the
 /// one a release bumps (build.rs). The backend's `Videorc-Desktop/<version>`,
@@ -133,6 +134,8 @@ fn main() -> Result<()> {
     // physical DPI (platform/linux/x11_scale.rs). First, before any thread.
     #[cfg(target_os = "linux")]
     platform::linux::x11_scale::apply();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    platform::linux::memory::return_large_blocks();
     // Windows: set Electron's AppUserModelID and strip any operator pilot
     // bearer from the process env before spawning the backend or any helper.
     #[cfg(target_os = "windows")]
@@ -364,6 +367,17 @@ fn main() -> Result<()> {
         launch.extra_env.push((
             videorc_app_core::bundled::BUNDLED_LIBSRT_PATH_ENV.to_string(),
             libsrt.to_string_lossy().into_owned(),
+        ));
+    }
+    // Plan 278 F3a: the package's ONNX Runtime, by its exact path (the
+    // backend never loads one by name); a debug backend finds the checkout's.
+    if let Some(library) = resources
+        .as_deref()
+        .and_then(videorc_app_core::bundled::bundled_onnxruntime)
+    {
+        launch.extra_env.push((
+            videorc_app_core::bundled::BUNDLED_ONNXRUNTIME_PATH_ENV.to_string(),
+            library.to_string_lossy().into_owned(),
         ));
     }
     launch.path_prepend = bundled_ffmpeg
@@ -852,6 +866,8 @@ fn main() -> Result<()> {
         ring_light::follow_shortcut_and_session(&ring_light, ring_light_capture.clone(), cx);
         // Focus zoom (plan 269): the backend holds it; the control follows.
         focus_zoom::install(studio.clone(), &core_handle, cx);
+        // Point (plan 274): the backend holds it; the control follows.
+        point::install(studio.clone(), &core_handle, cx);
 
         // Only Studio-owned actions register; Settings keeps the bindings current.
         let global_keys = hotkeys::Hotkeys::install(
@@ -877,6 +893,12 @@ fn main() -> Result<()> {
         cx.on_app_quit(move |cx| {
             // The ring light's panel goes at once, before anything slower.
             ring_light::quit(cx);
+            // The backend may take some seconds (a take to finalize, a stream
+            // report to send), and this thread waits for it: no window stays
+            // on screen frozen meanwhile. On Linux GPUI closes the windows
+            // when these observers return, so the wait comes after the run
+            // loop, below (a Wayland client can't hide a window itself).
+            app::exit::hide_windows_for_quit(cx);
             // The preview releases its lease and destroys its surface while
             // the backend still answers.
             app::remote_keys::stop_taken_preview(&quit_preview, |preview| {
@@ -887,15 +909,17 @@ fn main() -> Result<()> {
             // `removeStatusItem:`, which would forget its ⌘-drag position
             // (plan 265).
             sleep::release(&quit_guard);
-            let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
-            quit_instance.borrow_mut().take();
-            quit_permissions.relaunch_if_requested();
-            // A ready update installs once the app is gone, and never over a
-            // backend that didn't confirm its stop.
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            app::update_feed::apply_at_quit(backend_stopped);
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let _ = backend_stopped;
+            if !cfg!(target_os = "linux") {
+                let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
+                quit_instance.borrow_mut().take();
+                quit_permissions.relaunch_if_requested();
+                // A ready update installs once the app is gone, and never
+                // over a backend that didn't confirm its stop.
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                app::update_feed::apply_at_quit(backend_stopped);
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let _ = backend_stopped;
+            }
             async {}
         })
         .detach();
@@ -1760,6 +1784,8 @@ fn backend_events() -> Vec<&'static str> {
         .chain(["screen.privacy.changed"])
         // Plan 269: Focus zoom's state, including the backend's own changes.
         .chain(focus_zoom::EVENTS)
+        // Plan 274 S2: Point's state and its private "Didn't find" line.
+        .chain(point::EVENTS)
         // The Videorc account and its plan (S1.6f).
         .chain(videorc_app_core::accounts::EVENTS)
         // The notification bell's own reads (a failed YouTube thumbnail,
@@ -1783,6 +1809,7 @@ mod backend_event_filter_tests {
             "session.log",
             "cohost.act.result",
             "srtInput.changed",
+            "models.changed",
             // Library -> Cloud -> Separate files' progress (bug hunt 3.1).
             "cloud.iso.import",
             "focusZoom.changed",

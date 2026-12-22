@@ -409,6 +409,15 @@ impl LibraryScreen {
             p::PosterView::Glyph => {
                 frame.child(icon(IconName::FileVideo, 16., hsla(t.muted_foreground)))
             }
+            // W50: a voice take's poster is the still background; say what
+            // it holds instead.
+            p::PosterView::Voice => frame.child(
+                div()
+                    .id(SharedString::from(format!("poster-voice-{}", row.id)))
+                    .role(Role::Image)
+                    .aria_label("Voice only")
+                    .child(icon(IconName::Waveform, 16., hsla(t.muted_foreground))),
+            ),
         }
     }
 }

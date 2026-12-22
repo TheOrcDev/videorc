@@ -6,7 +6,9 @@
 //! ([`videorc_app_core::library::posters`]); this module keeps them in one
 //! entity for the window ([`install`], [`shared`]), reads on the core's
 //! runtime, and draws the frame a poster sits in ([`frame`], [`picture`]).
-//! A page observes the entity to draw again when a poster arrives.
+//! A page observes the entity to draw again when a poster arrives. GPUI
+//! keeps its own copies of a poster it drew, so one the cache lets go of is
+//! released there too ([`Posters::release`], plan 280).
 
 use std::sync::Arc;
 
@@ -16,6 +18,7 @@ use videorc_kit::icon::{IconName, icon};
 use videorc_kit::theme::{hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius};
 
+use crate::screens::chat_media::release_replaced;
 use crate::screens::library::Core;
 
 /// The posters every page shares.
@@ -69,6 +72,7 @@ impl Posters {
         cx: &mut Context<Self>,
     ) {
         let needed = self.cache.want(user, keys);
+        self.release(cx);
         if needed.is_empty() {
             return;
         }
@@ -87,6 +91,7 @@ impl Posters {
                     });
                     this.cache.fill(key, picture);
                 }
+                this.release(cx);
                 cx.notify();
             });
         })
@@ -94,8 +99,23 @@ impl Posters {
     }
 
     /// `user` lets go of the sessions it no longer lists.
-    pub fn keep(&mut self, user: &'static str, listed: impl Fn(&str) -> bool) {
+    pub fn keep(
+        &mut self,
+        user: &'static str,
+        listed: impl Fn(&str) -> bool,
+        cx: &mut Context<Self>,
+    ) {
         self.cache.keep(user, listed);
+        self.release(cx);
+    }
+
+    /// Drops GPUI's copies of the posters the cache let go of, unless
+    /// another recording still shows the same picture.
+    fn release(&mut self, cx: &mut Context<Self>) {
+        let released = self.cache.take_released();
+        if !released.is_empty() {
+            release_replaced(released, self.cache.pictures(), cx);
+        }
     }
 }
 

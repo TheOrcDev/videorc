@@ -1214,6 +1214,24 @@ mod runtime {
     /// session's ring keeps the recording plan while the Preview shows the
     /// idle program, D2), ids 56.., laid out on the primary's canvas.
     const BANNER_PREVIEW_SOURCE_ID_BASE: u64 = 56;
+    /// Plan 274 S5: Point's mark per leg (the ring is one draw; the
+    /// Highlight is its plate in pieces plus its ring), above the scene and
+    /// under the banners, as the CPU and Metal paths stack it.
+    const POINT_LAYERS_PER_LEG: usize = 8;
+    const POINT_PRIMARY_SOURCE_ID_BASE: u64 = 64;
+    const POINT_AUXILIARY_SOURCE_ID_BASE: u64 = 72;
+    const POINT_MARK_Z_INDEX: i32 = 5;
+    const _: () = {
+        assert!(
+            BANNER_PREVIEW_SOURCE_ID_BASE + BANNER_LAYERS_PER_LEG as u64
+                <= POINT_PRIMARY_SOURCE_ID_BASE
+        );
+        assert!(
+            POINT_PRIMARY_SOURCE_ID_BASE + POINT_LAYERS_PER_LEG as u64
+                <= POINT_AUXILIARY_SOURCE_ID_BASE
+        );
+        assert!(POINT_MARK_Z_INDEX < super::WINDOWS_D3D11_BANNER_Z_INDEX_BASE);
+    };
     const _: () = assert!(super::WINDOWS_D3D11_BANNER_Z_INDEX_TOP < CAPTION_Z_INDEX);
     const _: () = assert!(
         BANNER_PRIMARY_SOURCE_ID_BASE + BANNER_LAYERS_PER_LEG as u64
@@ -1260,6 +1278,8 @@ mod runtime {
         live_background: Option<crate::live_background::LiveBackgroundFrameInput>,
         /// The guard just fell back to the poster: the pump says so once.
         live_background_budget_notice: bool,
+        /// Plan 274 S5: Point's mark this tick, ticked with Focus zoom.
+        point: Option<crate::say_point::PointFrame>,
     }
     impl WindowsLiveSources {
         pub(crate) fn new(state: &crate::state::AppState, session_id: &str) -> Self {
@@ -1318,13 +1338,20 @@ mod runtime {
             }) {
                 return None;
             }
-            Self::snapshot_locked(
+            let mut snapshot = Self::snapshot_locked(
                 &camera,
                 &capture,
                 &mut compositor,
                 confirmed.confirmed,
                 confirmed.source_revision,
-            )
+            )?;
+            // Plan 269 S6 (Neon review, #3286): this is the session's tick,
+            // so Point and Focus zoom tick here and the legs are drawn
+            // zoomed, as the CPU tick draws them; Point's mark is drawn on
+            // them too (plan 274 S5).
+            (snapshot.render_edit, snapshot.point) =
+                compositor.focus_zoomed_render_edit(&self.state, snapshot.render_edit);
+            Some(snapshot)
         }
         fn snapshot_locked(
             camera: &crate::preview_camera::PreviewCameraRuntime,
@@ -1362,6 +1389,8 @@ mod runtime {
                 banners: compositor.windows_banner_set(),
                 live_background,
                 live_background_budget_notice,
+                // The session's tick sets it with the zoom (`snapshot`).
+                point: None,
                 camera,
                 capture,
                 confirmed,
@@ -2748,6 +2777,73 @@ mod runtime {
         Ok(frames)
     }
 
+    /// Plan 274 S5: Point's mark on each leg this tick, as banner layers
+    /// (the same upload and layer path), drawn between the scene and the
+    /// banners. The draws are the CPU and Metal paths' own
+    /// (`windows_point_mark_draws`): each leg's zoomed scene, on its stage
+    /// when its background draws (as `build_scene_plan` stages it), against
+    /// the captured screen's size. Each leg's mark goes where that leg's
+    /// scene goes (`build_scene_plan`'s targets); a takeover draws none.
+    fn current_point_mark_frames(
+        plan: &WindowsD3d11SessionPlan,
+        committed: &WindowsLiveSnapshot,
+        capture_dimensions: Option<(u32, u32)>,
+    ) -> Result<Vec<WindowsD3d11BannerFrame>, String> {
+        let Some(frame) = committed.point.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if committed.takeover_active {
+            return Ok(Vec::new());
+        }
+        let legs = committed.render_edit.legs().count();
+        let mut frames = Vec::new();
+        for index in 0..legs {
+            let (video, output_targets, base) = if index == 0 {
+                let targets = if legs == 1 {
+                    WindowsD3d11SceneOutputTargets::ALL
+                } else {
+                    WindowsD3d11SceneOutputTargets::PRIMARY
+                        .union(WindowsD3d11SceneOutputTargets::PREVIEW)
+                };
+                (plan.primary, targets, POINT_PRIMARY_SOURCE_ID_BASE)
+            } else {
+                let Some(video) = plan.auxiliary else {
+                    break;
+                };
+                (
+                    video,
+                    WindowsD3d11SceneOutputTargets::AUXILIARY,
+                    POINT_AUXILIARY_SOURCE_ID_BASE,
+                )
+            };
+            let background_drawn = (index == 0 && primary_live_background(committed).is_some())
+                || committed
+                    .backgrounds
+                    .get(index)
+                    .is_some_and(Option::is_some);
+            let draws = crate::compositor::windows_point_mark_draws(
+                Some(frame),
+                &committed.render_edit,
+                index,
+                (video.width, video.height),
+                capture_dimensions,
+                background_drawn,
+            );
+            let output_dimensions = WindowsD3d11OutputDimensions::new(video.width, video.height)
+                .map_err(|error| error.to_string())?;
+            for (offset, draw) in draws.into_iter().take(POINT_LAYERS_PER_LEG).enumerate() {
+                frames.push(WindowsD3d11BannerFrame {
+                    source_id: base + offset as u64,
+                    draw,
+                    output_targets,
+                    output_dimensions,
+                    z_index: POINT_MARK_Z_INDEX,
+                });
+            }
+        }
+        Ok(frames)
+    }
+
     /// The captions, the Buddy's bubble and the highlight card per leg this
     /// tick, each on the targets `windows_d3d11_item_targets` gives it (plan
     /// 205 S8): the encoded legs keep their own plans, the Preview draws the
@@ -3415,6 +3511,30 @@ mod runtime {
                 }
                 None => Vec::new(),
             };
+            let capture_dimensions = if retained_capture_ticket.is_some() {
+                Some((plan.source_width, plan.source_height))
+            } else {
+                capture_frame
+                    .as_ref()
+                    .map(|frame| (frame.width, frame.height))
+            };
+            // Plan 274 S5: Point's mark under the banners, through the same
+            // layers and uploads.
+            let banner_frames = match committed.as_ref() {
+                Some(committed) => {
+                    match current_point_mark_frames(&plan, committed, capture_dimensions) {
+                        Ok(mut marks) => {
+                            marks.extend(banner_frames);
+                            marks
+                        }
+                        Err(error) => {
+                            finish_with_error(&snapshot, &mut startup_tx, error);
+                            break;
+                        }
+                    }
+                }
+                None => banner_frames,
+            };
             let scene = match build_scene_plan(
                 &plan,
                 tick.output_sequence,
@@ -3427,13 +3547,7 @@ mod runtime {
                 &sprite_frames,
                 &banner_frames,
                 committed.as_ref(),
-                if retained_capture_ticket.is_some() {
-                    Some((plan.source_width, plan.source_height))
-                } else {
-                    capture_frame
-                        .as_ref()
-                        .map(|frame| (frame.width, frame.height))
-                },
+                capture_dimensions,
             ) {
                 Ok(scene) => scene,
                 Err(error) => {
@@ -4379,6 +4493,7 @@ mod runtime {
             banners: Arc::new(crate::banners::BannerSet::default()),
             live_background: None,
             live_background_budget_notice: false,
+            point: None,
         };
         let primary = super::WindowsD3d11VideoPlan {
             width: 1280,
@@ -4571,6 +4686,7 @@ mod runtime {
                 banners: Arc::new(crate::banners::BannerSet::default()),
                 live_background: Some(live_background.clone()),
                 live_background_budget_notice: false,
+                point: None,
             }
         };
         let primary = super::WindowsD3d11VideoPlan {
@@ -5314,6 +5430,162 @@ mod runtime {
         overlay_ids.sort_unstable();
         overlay_ids.dedup();
         assert_eq!(overlay_ids.len(), 4);
+    }
+
+    /// Plan 274 S5: Point's mark draws on the D3D11 session where the CPU
+    /// and Metal paths draw it: the ring at the same canvas point on each
+    /// leg (the primary with the Preview, the auxiliary alone), between the
+    /// scene and the banners, uploaded once per ring; nothing without a
+    /// mark or under a takeover.
+    #[cfg(test)]
+    #[test]
+    fn windows_point_mark_draws_on_each_leg_between_scene_and_banners() {
+        use crate::windows_d3d11_compositor::WindowsD3d11SceneOutputTarget;
+
+        let video = super::WindowsD3d11VideoPlan {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_kbps: 4500,
+        };
+        let plan = WindowsD3d11SessionPlan {
+            screen_id: "screen:dxgi:00000000000003f1:2".into(),
+            source_width: 1920,
+            source_height: 1080,
+            primary: video,
+            auxiliary: Some(video),
+            camera_required: false,
+            preview_required_at_startup: false,
+            primary_role: WindowsD3d11MediaRole::Record,
+            roles: [WindowsD3d11MediaRole::Record, WindowsD3d11MediaRole::Stream]
+                .into_iter()
+                .collect(),
+        };
+        let edit = crate::compositor::CompositorSourceEdit::test_screen_only();
+        let mut committed = WindowsLiveSnapshot {
+            render_edit: edit.clone(),
+            edit,
+            camera: None,
+            capture: None,
+            confirmed: crate::protocol::SourceSelection {
+                screen_id: Some("screen-1".into()),
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: false,
+            },
+            source_revision: 1,
+            takeover: None,
+            takeover_active: false,
+            backgrounds: vec![None, None],
+            banners: Arc::new(crate::banners::BannerSet::default()),
+            live_background: None,
+            live_background_budget_notice: false,
+            point: None,
+        };
+        let screen = Some((1920, 1080));
+
+        // No mark: nothing drawn.
+        assert!(
+            current_point_mark_frames(&plan, &committed, screen)
+                .unwrap()
+                .is_empty()
+        );
+
+        committed.point = Some(crate::say_point::PointFrame {
+            id: 1,
+            point: crate::focus_zoom::SourcePoint { x: 0.5, y: 0.75 },
+            size: None,
+            look: crate::protocol::PointLook::Circle,
+            opacity: 1.0,
+        });
+        let frames = current_point_mark_frames(&plan, &committed, screen).unwrap();
+        assert_eq!(frames.len(), 2, "one ring per leg");
+        let centre = |frame: &WindowsD3d11BannerFrame| {
+            let (x, y, w, h) = frame.draw.draw_rect(1280, 720);
+            (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0)
+        };
+        for frame in &frames {
+            // The screen fills the canvas: (0.5, 0.75) of it is (640, 540).
+            assert_eq!(centre(frame), (640.0, 540.0));
+            assert_eq!(frame.z_index, POINT_MARK_Z_INDEX);
+        }
+        assert_eq!(frames[0].source_id, POINT_PRIMARY_SOURCE_ID_BASE);
+        assert_eq!(frames[1].source_id, POINT_AUXILIARY_SOURCE_ID_BASE);
+        // The same ring the CPU and Metal paths draw, uploaded once.
+        assert!(Arc::ptr_eq(&frames[0].draw.bitmap, &frames[1].draw.bitmap));
+        let upload = banner_upload_source(&frames[0]).unwrap();
+        assert!(matches!(
+            upload,
+            WindowsD3d11CompositionSource::BgraUpload {
+                immutable: true,
+                ..
+            }
+        ));
+
+        let scene = build_scene_plan(
+            &plan,
+            1,
+            1,
+            None,
+            None,
+            &[],
+            &[],
+            &frames,
+            Some(&committed),
+            screen,
+        )
+        .unwrap();
+        let on = |target: WindowsD3d11SceneOutputTarget| {
+            scene
+                .layers
+                .iter()
+                .filter(|layer| layer.applies_to(target))
+                .map(|layer| (layer.source_id, layer.z_index))
+                .collect::<Vec<_>>()
+        };
+        for (target, mark) in [
+            (
+                WindowsD3d11SceneOutputTarget::Encoded(WindowsD3d11EncodedOutputRole::Primary),
+                POINT_PRIMARY_SOURCE_ID_BASE,
+            ),
+            (
+                WindowsD3d11SceneOutputTarget::Preview,
+                POINT_PRIMARY_SOURCE_ID_BASE,
+            ),
+            (
+                WindowsD3d11SceneOutputTarget::Encoded(WindowsD3d11EncodedOutputRole::Auxiliary),
+                POINT_AUXILIARY_SOURCE_ID_BASE,
+            ),
+        ] {
+            let layers = on(target);
+            let screen_at = layers
+                .iter()
+                .position(|(id, _)| *id == CAPTURE_SOURCE_ID)
+                .unwrap_or_else(|| panic!("no screen on {target:?}: {layers:?}"));
+            let mark_at = layers
+                .iter()
+                .position(|(id, _)| *id == mark)
+                .unwrap_or_else(|| panic!("no mark on {target:?}: {layers:?}"));
+            assert!(screen_at < mark_at, "{target:?}: {layers:?}");
+            let others = [POINT_PRIMARY_SOURCE_ID_BASE, POINT_AUXILIARY_SOURCE_ID_BASE]
+                .into_iter()
+                .filter(|id| *id != mark);
+            for other in others {
+                assert!(
+                    !layers.iter().any(|(id, _)| *id == other),
+                    "{target:?} carries the other leg's mark: {layers:?}"
+                );
+            }
+        }
+
+        // A takeover hides the scene, and the mark with it.
+        committed.takeover_active = true;
+        assert!(
+            current_point_mark_frames(&plan, &committed, screen)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Plan 232 S11: an HTML banner draws on the D3D11 session as an image

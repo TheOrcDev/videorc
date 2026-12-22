@@ -349,6 +349,47 @@ describe('healthChecks on Linux (plan 257 S18)', () => {
 
 // Plan 257 S3: the Linux Preview's speed is measured on the proof surface's
 // own presented rate instead of being called a fallback.
+// A still Preview repeats every picture, and one tick skipped at Record stays in
+// the total of dropped ones: both used to say "App busy" until the Preview
+// closed. Only pictures the app is late with count, per second.
+describe('previewSpeedCheck on a still Mac Preview', () => {
+  const speed = (stats: Partial<PreviewSpeedInput['diagnosticStats']>) =>
+    previewSpeedCheck({
+      diagnosticStats: {
+        previewTransport: 'native-surface',
+        previewSurfaceBacking: 'cametal-layer',
+        previewTargetFps: 30,
+        previewPresentFps: 30,
+        previewRenderFrameTimeP95Ms: 34,
+        previewRepeatedFrames: 52_200,
+        previewDroppedFrames: 1,
+        ...stats
+      },
+      expectsCamera: false,
+      expectsScreen: true,
+      nativePreviewSurfaceEnabled: true,
+      platform: 'darwin',
+      previewCameraStatus: { state: 'idle' },
+      previewLiveStatus: { state: 'live' },
+      previewScreenStatus: { state: 'live', sourceFps: 30 },
+      previewSurfaceStatus: { source: 'screen', targetFps: 30 }
+    } as unknown as PreviewSpeedInput)
+
+  it('is smooth however many pictures it repeated or once dropped', () => {
+    const smooth = { value: 'Smooth', tone: 'good' }
+    expect(speed({})).toEqual(smooth)
+    expect(speed({ previewLateFps: 0 })).toEqual(smooth)
+    expect(speed({ previewLateFps: 2.5 })).toEqual(smooth)
+  })
+
+  it('still names a busy app', () => {
+    const busy = { value: 'App busy', tone: 'warn' }
+    expect(speed({ previewLateFps: 3.5 })).toEqual(busy)
+    expect(speed({ previewCompositorFrameLag: 3 })).toEqual(busy)
+    expect(speed({ previewInputToPresentLatencyP95Ms: 51 })).toEqual(busy)
+  })
+})
+
 describe('previewSpeedCheck on the Linux proof surface', () => {
   function input(overrides: {
     proofSourceFps?: number

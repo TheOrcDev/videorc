@@ -27,6 +27,7 @@ import {
   mksquashfsArgs,
   packageCopies
 } from './gpui-linux-package.mjs'
+import { LINUX_LIBRARY, LINUX_STAGED_FILES } from './onnxruntime-pin.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -100,6 +101,20 @@ test('the layout is where the app looks', () => {
     assert.ok(to[folder]?.required, folder)
   }
   assert.equal(to['resources/ffmpeg'].required, false)
+  // Plan 278 F3a: the fetched ONNX Runtime, its library and notices.
+  assert.equal(to['resources/onnxruntime'].from, path.join('/repo', 'vendor/onnxruntime/linux-x64'))
+  assert.equal(to['resources/onnxruntime'].required, false)
+  assert.deepEqual(to['resources/onnxruntime'].files, LINUX_STAGED_FILES)
+  assert.equal(
+    packageCopies({
+      root: '/repo',
+      binaries,
+      bridge: '/b/m',
+      ffmpeg: '/f',
+      onnxruntime: '/ort'
+    }).find((copy) => copy.to === 'resources/onnxruntime').from,
+    '/ort'
+  )
   assert.ok(to['resources/videorc-logo.png']?.required)
   assert.ok(to[DESKTOP_ICON_FILE]?.required)
   // Every required source exists in this checkout.
@@ -124,16 +139,19 @@ test('the bundled names match the app core', () => {
     'BACKGROUNDS_IN_RESOURCES',
     'BUDDY_IN_RESOURCES',
     'STARTER_SOUNDS_IN_RESOURCES',
-    'FFMPEG_IN_RESOURCES'
+    'FFMPEG_IN_RESOURCES',
+    'ONNXRUNTIME_IN_RESOURCES'
   ]) {
     const match = bundled.match(new RegExp(`${constant}: &str = "([^"]+)"`))
     assert.ok(match, constant)
-    const folder = match[1].split('/bin/')[0]
+    const folder = match[1].split('/bin/')[0].replace(/\/libonnxruntime\.so\.[0-9.]+$/, '')
     assert.ok(
       tos.includes(`resources/${folder}`),
       `${constant} (${match[1]}) is not in the package`
     )
   }
+  const library = bundled.match(/ONNXRUNTIME_IN_RESOURCES: &str = "onnxruntime\/([^"]+)"/)
+  assert.equal(library?.[1], path.basename(LINUX_LIBRARY))
 })
 
 test('desktop and AppRun names stay stable for AppImage tooling', () => {

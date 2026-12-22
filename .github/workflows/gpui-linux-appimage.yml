@@ -127,6 +127,12 @@ jobs:
           pnpm ffmpeg:fetch:linux
           rm -rf vendor/ffmpeg/_build
 
+      - name: Fetch the pinned ONNX Runtime
+        # Plan 278 F3a: --appimage refuses a package without it.
+        run: |
+          pnpm onnxruntime:fetch
+          rm -rf vendor/onnxruntime/_build
+
       - name: Build release app, backend and MCP bridge
         # Separate invocations, as gpui-compile.yml (no feature unification
         # between the backend's tokio stack and GPUI's async-io). Intentionally

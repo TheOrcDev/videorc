@@ -99,6 +99,18 @@ jobs:
         # cfg at its definition, so a new unfenced helper fails here.
         run: cargo clippy -p videorc-backend -- -D warnings
 
+      - name: Point word reading budget (run alone)
+        shell: pwsh
+        # Plan 274 S5: a time limit means nothing beside the parallel suite,
+        # so the timed read is #[ignore]d there and runs here by itself.
+        run: |
+          $result = cargo test -p videorc-backend --bin videorc-backend -- --ignored --exact --nocapture say_point_ocr::platform::tests::a_warm_read_alone_is_in_budget 2>&1 | Out-String
+          $status = $LASTEXITCODE
+          Write-Host $result
+          if ($status -ne 0 -or $result -notmatch 'test result: ok\. 1 passed') {
+            throw 'The timed Point read failed or did not run'
+          }
+
       - name: Preview bounds concurrency (25 stability passes)
         shell: pwsh
         run: |

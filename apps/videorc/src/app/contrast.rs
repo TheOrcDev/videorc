@@ -63,7 +63,12 @@ pub fn install(cx: &mut App) {
 fn follow(mut receiver: UnboundedReceiver<ContrastReading>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(reading) = receiver.recv().await {
-            cx.update(|cx| set_os(reading, cx));
+            cx.update(|cx| {
+                set_os(reading, cx);
+                // The same OS notification covers Reduce Motion, which
+                // Point reads (plan 274 S4).
+                crate::point::display_options_changed(cx);
+            });
         }
     })
     .detach();

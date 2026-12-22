@@ -2310,6 +2310,72 @@ impl Database {
         })
     }
 
+    /// W50: a camera, screen, window or test pattern that joined a running
+    /// voice take. The row then names what the take shows (the Library's
+    /// Scene column and its picture), not only what it started with; its
+    /// microphone and any source it already names stay, and once it has both a
+    /// camera and a screen the layout it is labelled by is one that shows both.
+    /// `joined_at_ms` is the file's own time of the first join, for the row's
+    /// picture ([`Database::session_joined_at_ms`]).
+    pub fn add_joined_session_sources(
+        &self,
+        session_id: &str,
+        joined: &SourceSelection,
+        layout: &LayoutSettings,
+        joined_at_ms: u64,
+    ) -> Result<()> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        let sources_json: String = transaction.query_row(
+            "SELECT sources_json FROM sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        let recorded: SourceSelection = serde_json::from_str(&sources_json)?;
+        let sources = SourceSelection {
+            screen_id: recorded.screen_id.or_else(|| joined.screen_id.clone()),
+            window_id: recorded.window_id.or_else(|| joined.window_id.clone()),
+            camera_id: recorded.camera_id.or_else(|| joined.camera_id.clone()),
+            microphone_id: recorded.microphone_id,
+            test_pattern: recorded.test_pattern || joined.test_pattern,
+        };
+        let mut layout = layout.clone();
+        if sources.camera_id.is_some()
+            && (sources.screen_id.is_some() || sources.window_id.is_some() || sources.test_pattern)
+        {
+            layout.layout_preset = preset_naming_both_sources(layout.layout_preset);
+        }
+        transaction.execute(
+            "UPDATE sessions
+             SET sources_json = ?2, layout_json = ?3,
+                 sources_joined_at_ms = COALESCE(sources_joined_at_ms, ?4)
+             WHERE id = ?1",
+            params![
+                session_id,
+                serde_json::to_string(&sources)?,
+                serde_json::to_string(&layout)?,
+                i64::try_from(joined_at_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// When a camera or a screen first joined this voice take, in the file's
+    /// own time. `None` for every other session, and for one recorded before
+    /// the time was kept.
+    pub fn session_joined_at_ms(&self, session_id: &str) -> Result<Option<i64>> {
+        let conn = self.lock()?;
+        let joined = conn
+            .query_row(
+                "SELECT sources_joined_at_ms FROM sessions WHERE id = ?1",
+                params![session_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        Ok(joined.flatten())
+    }
+
     pub fn finish_session(
         &self,
         session_id: &str,
@@ -5757,6 +5823,10 @@ impl Database {
                     .filter_map(|value| serde_json::from_str(value).ok())
                     .collect();
                 let quality_json: Option<String> = row.get(16)?;
+                let sources: Option<crate::protocol::SourceSelection> = row
+                    .get::<_, Option<String>>(26)?
+                    .and_then(|json| serde_json::from_str(&json).ok());
+                let voice_only = session_is_voice_take(sources.as_ref(), &mode);
                 Ok(SessionListItem {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -5772,9 +5842,7 @@ impl Database {
                     file_size_bytes: row.get(12)?,
                     scene_label: session_scene_label(
                         &layout,
-                        row.get::<_, Option<String>>(26)?
-                            .and_then(|json| serde_json::from_str(&json).ok())
-                            .as_ref(),
+                        sources.as_ref(),
                         stream_preset.as_deref(),
                         &mode,
                     ),
@@ -5802,6 +5870,7 @@ impl Database {
                     interruption_recovery: row
                         .get::<_, Option<String>>(29)?
                         .filter(|value| matches!(value.as_str(), "recovered" | "failed")),
+                    voice_only,
                 })
             })?;
         let mut items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -9676,6 +9745,15 @@ impl Database {
             "still_source_json",
             "still_source_json TEXT",
         )?;
+        // W50: when a camera or a screen joined a voice take, so its Library
+        // picture comes from after the join. Older readers name their columns
+        // and never see it.
+        ensure_column(
+            &conn,
+            "sessions",
+            "sources_joined_at_ms",
+            "sources_joined_at_ms INTEGER",
+        )?;
         // Plan 232: what a banner's picture is. Every row an older build
         // wrote is an image; an older build reading a newer database names
         // its columns and never sees this one (it would draw nothing for an
@@ -11050,6 +11128,41 @@ fn latest_quality_status_for_path_locked(
 /// preset name, or the stream preset for stream-only sessions. A two-source
 /// preset recorded with one of its sources off says what was recorded (ogre
 /// 2026-10-13: camera Off, every take read "Screen + Camera"). Pure + tested.
+/// The Library's Scene column for a voice take.
+pub const VOICE_ONLY_SCENE_LABEL: &str = "Voice only";
+
+/// W50: a recording made with no camera, no screen or window and no test
+/// pattern: its picture is the scene's background held still, its sound the
+/// microphone. A take's sources are the ones it started with, plus any that
+/// joined a voice take ([`Database::add_joined_session_sources`]).
+pub fn session_is_voice_take(
+    sources: Option<&crate::protocol::SourceSelection>,
+    mode: &str,
+) -> bool {
+    mode == "record"
+        && sources.is_some_and(|sources| {
+            sources.camera_id.is_none()
+                && sources.screen_id.is_none()
+                && sources.window_id.is_none()
+                && !sources.test_pattern
+        })
+}
+
+/// W50: a voice take that a camera and a screen joined one after the other
+/// has both in the file, whatever the last layout showed.
+fn preset_naming_both_sources(
+    preset: crate::protocol::LayoutPreset,
+) -> crate::protocol::LayoutPreset {
+    use crate::protocol::LayoutPreset;
+    match preset {
+        LayoutPreset::ScreenOnly | LayoutPreset::CameraOnly => LayoutPreset::ScreenCamera,
+        LayoutPreset::VerticalScreenOnly | LayoutPreset::VerticalCameraOnly => {
+            LayoutPreset::VerticalScreenCamera
+        }
+        shows_both => shows_both,
+    }
+}
+
 pub fn session_scene_label(
     layout: &LayoutSettings,
     sources: Option<&crate::protocol::SourceSelection>,
@@ -11063,6 +11176,9 @@ pub fn session_scene_label(
             .filter(|value| !value.is_empty())
     {
         return Some(preset.to_string());
+    }
+    if session_is_voice_take(sources, mode) {
+        return Some(VOICE_ONLY_SCENE_LABEL.to_string());
     }
     if let Some(sources) = sources {
         let has_camera = sources.camera_id.is_some();
@@ -11884,6 +12000,7 @@ mod tests {
             camera_in_scene: false,
             screen_held_frames: 640,
             longest_screen_hold_frames: 0,
+            still_opening_ms: None,
         };
         let expected = crate::repair::QualityExpectations {
             still_source: Some(evidence),
@@ -12667,6 +12784,125 @@ mod tests {
             label(&layout, &sources(false, false, false)).as_deref(),
             Some("Screen + Camera")
         );
+    }
+
+    /// W50 review: a camera and a screen that join a voice take one after the
+    /// other, each on its own layout, are both named, in either order.
+    #[test]
+    fn w50_a_voice_take_joined_by_a_camera_then_a_screen_names_both() {
+        use crate::protocol::{LayoutPreset, SourceSelection};
+        let voice = SourceSelection {
+            screen_id: None,
+            window_id: None,
+            camera_id: None,
+            microphone_id: Some("microphone:1".to_string()),
+            test_pattern: false,
+        };
+        let camera = SourceSelection {
+            camera_id: Some("camera:1".to_string()),
+            microphone_id: None,
+            ..voice.clone()
+        };
+        let screen = SourceSelection {
+            screen_id: Some("screen:1".to_string()),
+            microphone_id: None,
+            ..voice.clone()
+        };
+        let camera_only = (&camera, LayoutPreset::CameraOnly, "Camera only");
+        let screen_only = (&screen, LayoutPreset::ScreenOnly, "Screen only");
+        let vertical_camera = (
+            &camera,
+            LayoutPreset::VerticalCameraOnly,
+            "Vertical · Camera only",
+        );
+        let vertical_screen = (&screen, LayoutPreset::VerticalScreenOnly, "");
+        for (first, second, both) in [
+            (camera_only.clone(), screen_only.clone(), "Screen + Camera"),
+            (screen_only, camera_only.clone(), "Screen + Camera"),
+            (
+                vertical_camera,
+                vertical_screen,
+                "Vertical · Screen + Camera",
+            ),
+            (
+                camera_only,
+                (&screen, LayoutPreset::SideBySide, ""),
+                "Side by side",
+            ),
+        ] {
+            let database = Database::open_in_memory_for_tests();
+            let mut session = sample_session("take");
+            session.mode = "record".to_string();
+            session.sources = voice.clone();
+            database.create_session(&session).unwrap();
+            assert_eq!(database.session_joined_at_ms("take").unwrap(), None);
+            let join = |(sources, preset, _): (&SourceSelection, LayoutPreset, &str),
+                        joined_at_ms| {
+                let mut layout = crate::protocol::default_layout_settings();
+                layout.layout_preset = preset;
+                database
+                    .add_joined_session_sources("take", sources, &layout, joined_at_ms)
+                    .unwrap();
+                let page = database.list_session_items_page(None, 5).unwrap();
+                page.items[0].scene_label.clone()
+            };
+            let named = first.2;
+            assert_eq!(join(first, 5_000).as_deref(), Some(named));
+            assert_eq!(join(second, 9_000).as_deref(), Some(both));
+            assert_eq!(
+                database.session_joined_at_ms("take").unwrap(),
+                Some(5_000),
+                "the first join"
+            );
+        }
+    }
+
+    #[test]
+    fn w50_a_take_with_no_camera_and_no_screen_is_a_voice_take() {
+        use crate::protocol::{LayoutPreset, SourceSelection};
+        let voice = SourceSelection {
+            screen_id: None,
+            window_id: None,
+            camera_id: None,
+            microphone_id: Some("microphone:1".to_string()),
+            test_pattern: false,
+        };
+        let mut layout = crate::protocol::default_layout_settings();
+        for preset in [
+            LayoutPreset::ScreenCamera,
+            LayoutPreset::CameraOnly,
+            LayoutPreset::ScreenOnly,
+        ] {
+            layout.layout_preset = preset;
+            assert_eq!(
+                session_scene_label(&layout, Some(&voice), None, "record").as_deref(),
+                Some(VOICE_ONLY_SCENE_LABEL)
+            );
+        }
+        assert!(session_is_voice_take(Some(&voice), "record"));
+        // A stream, a camera, a screen or the test pattern is not one.
+        assert!(!session_is_voice_take(Some(&voice), "record+stream"));
+        assert!(!session_is_voice_take(None, "record"));
+        for other in [
+            SourceSelection {
+                camera_id: Some("camera:1".to_string()),
+                ..voice.clone()
+            },
+            SourceSelection {
+                screen_id: Some("screen:1".to_string()),
+                ..voice.clone()
+            },
+            SourceSelection {
+                window_id: Some("window:1".to_string()),
+                ..voice.clone()
+            },
+            SourceSelection {
+                test_pattern: true,
+                ..voice.clone()
+            },
+        ] {
+            assert!(!session_is_voice_take(Some(&other), "record"), "{other:?}");
+        }
     }
 
     use super::*;

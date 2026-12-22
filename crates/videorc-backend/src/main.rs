@@ -119,6 +119,8 @@ mod gpu_engine_usage;
 mod html_overlay;
 mod join_chime;
 mod output_session;
+// Issue #3214: why FFmpeg stopped reading the session audio FIFO.
+mod output_stall_cause;
 mod preview_debug_sample;
 mod provider_output;
 mod room_audio_bridge;
@@ -213,6 +215,8 @@ mod metrics_journal;
 mod microphone_denoise;
 mod microphone_identity;
 mod microphone_reference;
+mod ml_runtime;
+mod model_store;
 mod moments;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod mpeg_ts;
@@ -259,6 +263,9 @@ mod repair;
 mod repair_service;
 mod replay_buffer;
 mod resource_authority;
+mod say_point;
+mod say_point_match;
+mod say_point_ocr;
 mod scene;
 mod scene_geometry;
 mod scheduled_streams;
@@ -266,6 +273,7 @@ mod scheduled_streams_service;
 mod scheduled_x;
 mod scheduled_youtube;
 mod screen_capture;
+mod screen_frames;
 mod screen_privacy;
 mod secrets;
 #[cfg(test)]
@@ -1325,12 +1333,25 @@ async fn shutdown_signal(state: AppState) {
         "info",
         "Backend recording finalization is safe; stopping caption, capture, and artifact processes.",
     );
-    if !run_process_cleanup_with_deadline(
+    tear_down_after_finalization(
+        &state,
         cleanup_process_owners_after_finalization(state.clone()),
-        PROCESS_SHUTDOWN_CLEANUP_GRACE,
     )
-    .await
-    {
+    .await;
+}
+
+/// The last step of a clean exit: the owned processes go, and a stream report
+/// still waiting out its minute is sent beside them (plan 237 D6), inside its
+/// own shorter budget.
+async fn tear_down_after_finalization<Cleanup>(state: &AppState, cleanup: Cleanup)
+where
+    Cleanup: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (cleaned, ()) = tokio::join!(
+        run_process_cleanup_with_deadline(cleanup, PROCESS_SHUTDOWN_CLEANUP_GRACE),
+        stream_report_email::send_before_quit(state),
+    );
+    if !cleaned {
         state.emit_log(
             "warn",
             format!(
@@ -6598,6 +6619,16 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         // Plan 269 S1: Focus zoom in and out, and the debug pointer.
         | "compositor.focusZoom.set"
         | "test.focusZoom.pointer"
+        // Plan 274 S1: Point's settings, the Point here key, the clear, and
+        // the debug utterance.
+        | "point.set"
+        | "point.mark"
+        | "point.clear"
+        | "test.point.utterance"
+        // Plan 278 F1's screen side: the debug one-frame probe.
+        | "test.screenFrames.probe"
+        // Plan 278 F3a: the debug ONNX Runtime probe.
+        | "test.mlRuntime.probe"
         | "sessions.rename"
         | "sessions.duplicate"
         | "liveChat.start"
@@ -6655,6 +6686,9 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "virtualCamera.platform.report"
         | "srtInput.set"
         | "srtInput.renewPassphrase"
+        // Plan 278 F3b: `ensure` only starts the download.
+        | "models.ensure"
+        | "models.remove"
         | "htmlOverlays.host.report"
         | "camera.lowLight.set"
         // Plan 258 S3: the smoke's segmentation stall (debug builds only).
@@ -6953,6 +6987,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "compositor.status"
         // Plan 269 S1: Focus zoom as the backend holds it.
         | "compositor.focusZoom.get"
+        // Plan 274 S1: Point as the backend holds it.
+        | "point.get"
         | "preview.debug.sample"
         | "preview.camera.status"
         | "preview.screen.status"
@@ -7034,6 +7070,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "screen.privacy.get"
         | "virtualCamera.status"
         | "srtInput.get"
+        | "models.status"
         // Issue #1066: reads the camera control; never waits behind a set.
         | "camera.lowLight.get"
         | "watchdog.alerts.list"
@@ -12447,6 +12484,9 @@ async fn handle_text_message_with_role(
             }
             let signed_out = account::signed_out_account();
             *state.account_session.lock().await = Some(signed_out.clone());
+            // Here, not on `account.changed`: a quit right after may never
+            // run the observer that hears it.
+            stream_report_email::drop_at_sign_out(state);
             drop(account_transition);
             // Plan 215 A5: the account changed; the chat rows between
             // sessions read the new truth.
@@ -16298,6 +16338,82 @@ async fn handle_text_message_with_role(
                 ServerResponse::ok(command.id, compositor::focus_zoom_status(state).await)
             }
         }
+        "point.set" => match serde_json::from_value::<protocol::PointSetParams>(command.params) {
+            Ok(params) => {
+                ServerResponse::ok(command.id, compositor::set_point(state, params).await)
+            }
+            Err(error) => ServerResponse::error(command.id, "invalid-params", error.to_string()),
+        },
+        "point.get" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "point.get does not accept parameters.",
+                )
+            } else {
+                ServerResponse::ok(command.id, compositor::point_status(state).await)
+            }
+        }
+        "point.mark" => {
+            let params = if rpc_params_are_empty(&command.params) {
+                Ok(protocol::PointMarkParams::default())
+            } else {
+                serde_json::from_value::<protocol::PointMarkParams>(command.params)
+            };
+            match params {
+                Ok(params) => match compositor::point_mark(state, params).await {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err(refusal) => {
+                        ServerResponse::error(command.id, refusal.code, refusal.message)
+                    }
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "point.clear" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "point.clear does not accept parameters.",
+                )
+            } else {
+                ServerResponse::ok(command.id, compositor::point_clear(state).await)
+            }
+        }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.point.utterance" => {
+            match serde_json::from_value::<protocol::PointUtteranceParams>(command.params) {
+                Ok(params) => ServerResponse::ok(
+                    command.id,
+                    compositor::test_point_utterance(state, params).await,
+                ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.mlRuntime.probe" => ServerResponse::ok(command.id, ml_runtime::probe().await),
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.screenFrames.probe" => {
+            let params = if command.params.is_null() {
+                serde_json::json!({})
+            } else {
+                command.params
+            };
+            match serde_json::from_value::<protocol::ScreenFramesProbeParams>(params) {
+                Ok(params) => {
+                    ServerResponse::ok(command.id, screen_frames::probe(state, params).await)
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         // Debug builds with the smoke switch only (`smoke_or_test_method`).
         "test.focusZoom.pointer" => {
             match serde_json::from_value::<protocol::FocusZoomPointerParams>(command.params) {
@@ -19114,6 +19230,57 @@ async fn handle_text_message_with_role(
                         params.message,
                     ),
                 ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Plan 278 F3b: the on-device models. Progress and the end of a
+        // download ride `models.changed`. No path or URL is ever answered.
+        "models.status" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "models.status does not accept parameters",
+                )
+            } else {
+                ServerResponse::ok(command.id, state.models.state())
+            }
+        }
+        "models.ensure" => {
+            match serde_json::from_value::<protocol::ModelIdParams>(command.params) {
+                Ok(params) => match state.models.ensure(&params.id).await {
+                    Some(models) => ServerResponse::ok(command.id, models),
+                    None => ServerResponse::error(
+                        command.id,
+                        "unknown-model",
+                        "This version of Videorc has no such model.",
+                    ),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "models.remove" => {
+            match serde_json::from_value::<protocol::ModelIdParams>(command.params) {
+                Ok(params) => match state.models.remove(&params.id).await {
+                    Some(Ok(models)) => ServerResponse::ok(command.id, models),
+                    Some(Err(error)) => {
+                        tracing::warn!("[models] remove failed: {}", error.kind());
+                        ServerResponse::error(
+                            command.id,
+                            "model-remove",
+                            "Videorc couldn't delete this model. Try again.",
+                        )
+                    }
+                    None => ServerResponse::error(
+                        command.id,
+                        "unknown-model",
+                        "This version of Videorc has no such model.",
+                    ),
+                },
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }

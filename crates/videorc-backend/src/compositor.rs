@@ -490,6 +490,9 @@ pub struct CompositorRuntime {
     /// render loop (which advances it once per tick at the same choke point
     /// as `scene_transition`) and the `compositor.focusZoom.*` RPCs.
     pub(crate) focus_zoom: Arc<crate::focus_zoom::FocusZoomControl>,
+    /// Plan 274 S1: Point's settings, its one mark and the pointer history,
+    /// shared with the render loop, the `point.*` RPCs and the listening.
+    pub(crate) point: Arc<crate::say_point::PointControl>,
     /// Plan 269 S4: the vertical leg's own scene motion, installed with its
     /// scene like `scene_transition`, so a dual-orientation stream glides on
     /// both legs.
@@ -1563,6 +1566,8 @@ struct LiveSourceFetchState {
     held_serves: u64,
     served_age_max_ms: u64,
     last_served_frame: Option<*const ()>,
+    /// This tick's read missed the newest frame and was not repeated.
+    late_read: bool,
     /// B7: the screen's consecutive held serves this session (unused for
     /// the camera).
     hold_streak: crate::diagnostics::ScreenHoldStreak,
@@ -1580,6 +1585,12 @@ impl LiveSourceFetchState {
     fn record_try_lock_miss(&mut self) {
         self.consecutive_try_lock_misses = self.consecutive_try_lock_misses.saturating_add(1);
         self.try_lock_misses = self.try_lock_misses.saturating_add(1);
+    }
+
+    /// The capture held its lock and the tick went on with the frame before.
+    /// A miss a blocking read made good in the same tick is not one.
+    fn note_late_read(&mut self) {
+        self.late_read = true;
     }
 
     fn record_blocking_refresh(&mut self) {
@@ -1601,6 +1612,34 @@ impl LiveSourceFetchState {
     }
 }
 
+/// Health's "App busy": the ticks the app was late with, counted per window.
+/// Late is a tick the loop skipped, one where the graphics card was behind and
+/// the previous picture stayed, or one that drew without a source's newest
+/// picture ([`LiveSourceFetchState::note_late_read`]). A picture with nothing
+/// new to show is not late: a still screen, a source slower than the canvas.
+#[derive(Debug, Default)]
+struct LatePictures {
+    in_window: u64,
+}
+
+impl LatePictures {
+    fn note_tick(&mut self, previous_picture_stayed: bool, missed_newest: bool) {
+        self.note_skipped(u64::from(previous_picture_stayed || missed_newest));
+    }
+
+    fn note_skipped(&mut self, ticks: u64) {
+        self.in_window = self.in_window.saturating_add(ticks);
+    }
+
+    fn per_second(&self, window_secs: f64) -> f64 {
+        self.in_window as f64 / window_secs.max(0.001)
+    }
+
+    fn start_window(&mut self) {
+        self.in_window = 0;
+    }
+}
+
 #[derive(Clone)]
 struct CompositorRenderCache {
     frame_store: CompositorFrameStore,
@@ -1618,6 +1657,8 @@ struct CompositorRenderCache {
     transition: Option<SceneTransition>,
     /// Plan 269 S1: the runtime's Focus zoom control (one `Arc` clone).
     focus_zoom: Arc<crate::focus_zoom::FocusZoomControl>,
+    /// Plan 274 S1: the runtime's Point control (one `Arc` clone).
+    point: Arc<crate::say_point::PointControl>,
     /// Plan 269 S4: the vertical leg's scene motion.
     simulcast_transition: Option<SceneTransition>,
     /// The editor draft as of the last refresh; `None` while a recording or a
@@ -1742,6 +1783,7 @@ impl CompositorRenderCache {
             simulcast_snapshot: compositor.simulcast_scene.clone(),
             transition: compositor.scene_transition.clone().filter(|_| !benchmark),
             focus_zoom: compositor.focus_zoom.clone(),
+            point: compositor.point.clone(),
             simulcast_transition: compositor
                 .simulcast_transition
                 .clone()
@@ -1990,6 +2032,14 @@ impl CompositorLiveSources {
         *self = refreshed;
     }
 
+    /// Whether this tick drew without the newest frame of either source, held
+    /// or not: an unread frame can't tell a held tick that it is out of date.
+    fn take_late_read(&mut self) -> bool {
+        let camera = std::mem::take(&mut self.camera_fetch.late_read);
+        let screen = std::mem::take(&mut self.screen_fetch.late_read);
+        camera || screen
+    }
+
     fn fetch_stats(&self) -> CompositorLiveSourceFetchStats {
         CompositorLiveSourceFetchStats {
             camera_try_lock_misses: self.camera_fetch.try_lock_misses,
@@ -2037,6 +2087,8 @@ impl CompositorLiveSources {
                         self.last_camera_frame = Some(frame);
                     }
                     self.camera_fetch.record_blocking_refresh();
+                } else {
+                    self.camera_fetch.note_late_read();
                 }
             }
         }
@@ -2096,6 +2148,8 @@ impl CompositorLiveSources {
                         self.last_screen_frame_generation = Some(generation);
                     }
                     self.screen_fetch.record_blocking_refresh();
+                } else {
+                    self.screen_fetch.note_late_read();
                 }
             }
         }
@@ -2639,6 +2693,7 @@ fn snapshot_with_transition(
 fn apply_focus_zoom_for_tick(
     state: &AppState,
     control: &crate::focus_zoom::FocusZoomControl,
+    point: PointZoom,
     benchmark: bool,
     last_screen_frame_size: Option<(u32, u32)>,
     snapshot: Option<CompositorSceneSnapshot>,
@@ -2648,11 +2703,16 @@ fn apply_focus_zoom_for_tick(
     Option<CompositorSceneSnapshot>,
 ) {
     let hidden = state.screen_privacy.view().hidden;
+    let pointer = crate::focus_zoom_pointer::availability_for(
+        snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.selected_sources.as_ref()),
+    );
     let world = |scene| crate::focus_zoom::FocusZoomWorld {
         scene,
         hidden,
         benchmark,
-        platform_supported: crate::focus_zoom_pointer::PLATFORM_SUPPORTED,
+        pointer,
     };
     if benchmark {
         // A performance check composes its own scene: a zoom that was on
@@ -2667,12 +2727,14 @@ fn apply_focus_zoom_for_tick(
     // Plan 269 (Neon review): a window capture fits the window into its
     // buffer, so the pointer is placed by the last frame's size.
     let frame_size = last_screen_frame_size;
+    let now = Instant::now();
     let legs = focus_zoom_legs(
         control,
         hidden,
+        point,
         snapshot,
         simulcast,
-        Instant::now(),
+        now,
         |selection| crate::focus_zoom_pointer::read_pointer(selection, frame_size),
     );
     if legs.turned_off {
@@ -2687,6 +2749,16 @@ fn apply_focus_zoom_for_tick(
     (legs.primary, legs.simulcast)
 }
 
+/// Plan 274 S3: what Point asks of this tick's zoom. Point ticked first, so
+/// this is this tick's mark (Neon review, #3280).
+#[derive(Debug, Clone, Copy, Default)]
+struct PointZoom {
+    /// A Zoom-look mark holds the zoom on its spot.
+    target: Option<crate::focus_zoom::FocusZoomTarget>,
+    /// A Zoom-look mark went with its screen: the zoom it began cuts out.
+    cut_out: bool,
+}
+
 struct FocusZoomLegs {
     primary: Option<CompositorSceneSnapshot>,
     simulcast: Option<CompositorSceneSnapshot>,
@@ -2699,6 +2771,7 @@ struct FocusZoomLegs {
 fn focus_zoom_legs(
     control: &crate::focus_zoom::FocusZoomControl,
     hidden: bool,
+    point: PointZoom,
     snapshot: Option<CompositorSceneSnapshot>,
     simulcast: Option<CompositorSceneSnapshot>,
     now: Instant,
@@ -2715,6 +2788,8 @@ fn focus_zoom_legs(
                 .as_ref()
                 .and_then(|snapshot| snapshot.selected_sources.as_ref()),
             hidden,
+            target: point.target,
+            cut_out: point.cut_out,
             now,
         },
         read_pointer,
@@ -2737,6 +2812,616 @@ fn focus_zoom_legs(
         simulcast: simulcast.map(zoom),
         turned_off: result.turned_off,
     }
+}
+
+/// Plan 274 S1: whether Point can read a pointer here (macOS, Windows,
+/// Linux X11; plan 269 S6), or the debug pointer (`test.focusZoom.pointer`) on any platform.
+fn point_pointer_readable(focus_zoom: &crate::focus_zoom::FocusZoomControl) -> bool {
+    crate::focus_zoom_pointer::platform_supported() || focus_zoom.pointer_override().is_some()
+}
+
+/// Plan 274 S1: advance Point one tick against the program scene (before
+/// Focus zoom, which reads this tick's Zoom-look mark) and return the mark to
+/// draw, and whether a Zoom-look mark went with its screen (the zoom cuts).
+/// Hide screen, a takeover on air, a performance check or a scene without a
+/// screen removes it now. When a mark comes or goes the app hears it
+/// (`point.changed`, the "Pointing" chip).
+// Render-loop plumbing: the tick's working set, not an API.
+#[allow(clippy::too_many_arguments)]
+fn point_frame_for_tick(
+    state: &AppState,
+    control: &crate::say_point::PointControl,
+    focus_zoom: &crate::focus_zoom::FocusZoomControl,
+    benchmark: bool,
+    takeover: bool,
+    capturing: bool,
+    last_screen_frame_size: Option<(u32, u32)>,
+    snapshot: Option<&CompositorSceneSnapshot>,
+) -> (Option<crate::say_point::PointFrame>, bool) {
+    let now = Instant::now();
+    let world = crate::say_point::PointWorld {
+        scene: snapshot.and_then(|snapshot| snapshot.scene.as_ref()),
+        hidden: state.screen_privacy.view().hidden,
+        takeover,
+        benchmark,
+        pointer_readable: point_pointer_readable(focus_zoom),
+    };
+    let result = control.tick(
+        crate::say_point::PointTick {
+            world,
+            selection: snapshot.and_then(|snapshot| snapshot.selected_sources.as_ref()),
+            pointer_override: focus_zoom.pointer_override(),
+            capturing,
+            now,
+        },
+        |selection| crate::focus_zoom_pointer::read_pointer(selection, last_screen_frame_size),
+    );
+    if result.marking_changed || result.available_changed {
+        state.emit_event(crate::say_point::CHANGED_EVENT, control.status(world, now));
+    }
+    (result.frame, result.zoom_cut)
+}
+
+/// The Metal slot the Point ring draws from, beside the banners' (namespace
+/// 9 holds the shown banners plus this one).
+fn point_mark_metal_slot() -> u64 {
+    crate::banners::banner_metal_slot("point:mark")
+}
+
+/// The Point ring for a canvas, drawn once per ring size and kept.
+fn point_ring_bitmap(canvas: (u32, u32)) -> Option<Arc<BannerBitmap>> {
+    type Rings = StdMutex<Vec<(u32, Arc<BannerBitmap>)>>;
+    static RINGS: std::sync::LazyLock<Rings> = std::sync::LazyLock::new(StdMutex::default);
+    let side = crate::overlay_raster::point_ring::point_ring_size(canvas.0, canvas.1).side;
+    let mut rings = RINGS.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, bitmap)) = rings.iter().find(|(cached, _)| *cached == side) {
+        return Some(Arc::clone(bitmap));
+    }
+    let image = crate::overlay_raster::point_ring::point_ring(canvas.0, canvas.1)?;
+    let mut bgra = image.rgba;
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let bitmap = Arc::new(BannerBitmap {
+        width: image.width,
+        height: image.height,
+        bgra: Arc::new(bgra),
+        revision: 0x504f_494e_0000_0000 | u64::from(side),
+    });
+    if rings.len() >= 4 {
+        rings.remove(0);
+    }
+    rings.push((side, Arc::clone(&bitmap)));
+    Some(bitmap)
+}
+
+/// Where a point of the scene's base capture source lands on a `canvas`,
+/// through the source's stage, box, crop (Focus zoom's included) and fit,
+/// exactly as the CPU and Metal paths draw it. `None` when the point is
+/// cropped away or off the canvas. `screen` is the captured frame's size.
+fn point_canvas_position(
+    snapshot: &CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+    point: crate::focus_zoom::SourcePoint,
+) -> Option<(f64, f64)> {
+    let (x, y, visible) = point_canvas_mapping(snapshot, canvas, screen, background_drawn, point)?;
+    visible.then_some((x, y))
+}
+
+/// [`point_canvas_position`]'s mapping, for any point of the source: where
+/// it lands on the canvas, and whether it is shown there (inside the crop
+/// and on the canvas). A named thing's corners may be cropped away while
+/// its middle shows (plan 274 S4).
+fn point_canvas_mapping(
+    snapshot: &CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+    point: crate::focus_zoom::SourcePoint,
+) -> Option<(f64, f64, bool)> {
+    let scene = snapshot.scene.as_ref()?;
+    let source = &scene.sources[crate::focus_zoom::base_source_index(scene)?];
+    let (width, height) = canvas;
+    let margin = if background_drawn && scene.background.is_some() {
+        background_stage_margin(scene.background.as_ref())
+    } else {
+        0.0
+    };
+    let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
+    let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
+    let rect = scene_source_rect_pixels(&transform, width, height)?;
+    let options = scene_blit_options(
+        &source.kind,
+        &snapshot.layout,
+        scene_crop_from_transform(&transform),
+    );
+    // The test pattern draws whole into its box on every path, never
+    // cropped (Metal and CPU alike), so Focus zoom's crop doesn't move what
+    // it shows and must not move the ring either (Mac check G9p61 on
+    // #3278). A screen or window is drawn through its crop.
+    let (source_width, source_height, crop) = match source.kind {
+        SceneSourceKind::TestPattern => (rect.width, rect.height, SceneCrop::none()),
+        _ => {
+            let (width, height) = screen
+                .filter(|(w, h)| *w > 0 && *h > 0)
+                .unwrap_or((rect.width, rect.height));
+            (width, height, options.crop)
+        }
+    };
+    let fit = source_fit(
+        source_width,
+        source_height,
+        rect,
+        options.contain,
+        crop,
+        options.pan,
+    )?;
+    let x = point.x * f64::from(source_width);
+    let y = point.y * f64::from(source_height);
+    let slack = 0.5;
+    let in_crop = x >= fit.source_x - slack
+        && y >= fit.source_y - slack
+        && x <= fit.source_x + fit.source_width + slack
+        && y <= fit.source_y + fit.source_height + slack;
+    let mut canvas_x = fit.x as f64 + (x - fit.source_x) * f64::from(fit.width) / fit.source_width;
+    if options.mirror_x {
+        canvas_x = 2.0 * fit.x as f64 + f64::from(fit.width) - canvas_x;
+    }
+    let canvas_y = fit.y as f64 + (y - fit.source_y) * f64::from(fit.height) / fit.source_height;
+    let on_canvas = (0.0..=f64::from(width)).contains(&canvas_x)
+        && (0.0..=f64::from(height)).contains(&canvas_y);
+    Some((canvas_x, canvas_y, in_crop && on_canvas))
+}
+
+/// Plan 274 S4: how far a named thing's box is padded, in canvas pixels:
+/// 12 at 1080p, by the shorter side as the ring is.
+fn point_box_padding(canvas: (u32, u32)) -> f64 {
+    12.0 * (f64::from(canvas.0.min(canvas.1).max(1)) / 1080.0).clamp(0.25, 4.0)
+}
+
+/// Plan 274 S4: a named thing's box on a canvas, in whole canvas pixels
+/// (left, top, width, height): its corners mapped as a point is, padded,
+/// and kept `inset` pixels inside the canvas so what is drawn around it
+/// fits. `None` for a mark at the pointer, or when the box's middle is
+/// cropped away or off the canvas.
+fn point_canvas_box(
+    frame: &crate::say_point::PointFrame,
+    snapshot: &CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+    inset: f64,
+) -> Option<(i64, i64, i64, i64)> {
+    let (width, height) = frame.size?;
+    point_canvas_position(snapshot, canvas, screen, background_drawn, frame.point)?;
+    let corner = |dx: f64, dy: f64| {
+        point_canvas_mapping(
+            snapshot,
+            canvas,
+            screen,
+            background_drawn,
+            crate::focus_zoom::SourcePoint {
+                x: frame.point.x + dx * width / 2.0,
+                y: frame.point.y + dy * height / 2.0,
+            },
+        )
+        .map(|(x, y, _)| (x, y))
+    };
+    let (x0, y0) = corner(-1.0, -1.0)?;
+    let (x1, y1) = corner(1.0, 1.0)?;
+    let pad = point_box_padding(canvas);
+    let (canvas_width, canvas_height) = (f64::from(canvas.0), f64::from(canvas.1));
+    let left = (x0.min(x1) - pad).max(inset);
+    let right = (x0.max(x1) + pad).min(canvas_width - inset);
+    let top = (y0.min(y1) - pad).max(inset);
+    let bottom = (y0.max(y1) + pad).min(canvas_height - inset);
+    let (left, top) = (left.round() as i64, top.round() as i64);
+    let (box_width, box_height) = (right.round() as i64 - left, bottom.round() as i64 - top);
+    (box_width >= 2 && box_height >= 2).then_some((left, top, box_width, box_height))
+}
+
+/// Plan 274 S4: a bitmap drawn for one named box on one canvas, kept while
+/// the next marks may reuse it. The canvas is part of the key: the stroke,
+/// glow and feather scale with it, so two legs at different sizes with the
+/// same box never share a bitmap (Neon review, #3282).
+fn point_sized_bitmap(
+    tag: u64,
+    canvas: (u32, u32),
+    size: (u32, u32),
+    draw: impl FnOnce() -> Option<crate::overlay_raster::OverlayImage>,
+    swap_to_bgra: bool,
+) -> Option<Arc<BannerBitmap>> {
+    type Key = (u64, (u32, u32), (u32, u32));
+    type Sized = StdMutex<Vec<(Key, Arc<BannerBitmap>)>>;
+    static SIZED: std::sync::LazyLock<Sized> = std::sync::LazyLock::new(StdMutex::default);
+    // Every bitmap drawn gets its own revision, so a texture slot never
+    // keeps one bitmap's pixels for another.
+    static DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let key = (tag, canvas, size);
+    let mut cache = SIZED.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, bitmap)) = cache.iter().find(|(cached, _)| *cached == key) {
+        return Some(Arc::clone(bitmap));
+    }
+    let image = draw()?;
+    let mut bgra = image.rgba;
+    if swap_to_bgra {
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    }
+    let bitmap = Arc::new(BannerBitmap {
+        width: image.width,
+        height: image.height,
+        bgra: Arc::new(bgra),
+        revision: tag | (DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF),
+    });
+    // A few legs, each with a ring and a box at most.
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push((key, Arc::clone(&bitmap)));
+    Some(bitmap)
+}
+
+/// Plan 274 S4: the ring around a named thing on one leg.
+fn point_box_ring_draw(
+    frame: &crate::say_point::PointFrame,
+    snapshot: &CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+) -> Option<BannerDraw> {
+    use crate::overlay_raster::point_ring::{point_box_ring, point_box_ring_size};
+    // The ring's reach around the box: kept on the canvas whole, so the
+    // ring sits exactly on the box at an edge too.
+    let reach = {
+        let size = point_box_ring_size(canvas.0, canvas.1, 2, 2);
+        f64::from(size.width - 2) / 2.0
+    };
+    let (left, top, box_width, box_height) =
+        point_canvas_box(frame, snapshot, canvas, screen, background_drawn, reach)?;
+    let size = (box_width as u32, box_height as u32);
+    let bitmap = point_sized_bitmap(
+        0x504f_4252_0000_0000,
+        canvas,
+        size,
+        || point_box_ring(canvas.0, canvas.1, size.0, size.1),
+        true,
+    )?;
+    let (canvas_width, canvas_height) = (f64::from(canvas.0.max(1)), f64::from(canvas.1.max(1)));
+    // Never a clamp with its bounds crossed (Neon review, #3282).
+    if f64::from(bitmap.width) > canvas_width || f64::from(bitmap.height) > canvas_height {
+        return None;
+    }
+    let x = left as f64 + box_width as f64 / 2.0 - f64::from(bitmap.width) / 2.0;
+    let y = top as f64 + box_height as f64 / 2.0 - f64::from(bitmap.height) / 2.0;
+    let (x, y) = (
+        x.round().clamp(0.0, canvas_width - f64::from(bitmap.width)),
+        y.round()
+            .clamp(0.0, canvas_height - f64::from(bitmap.height)),
+    );
+    Some(BannerDraw {
+        image: (bitmap.width, bitmap.height),
+        slot: point_mark_metal_slot(),
+        rect: OverlayRect::new(
+            x / canvas_width,
+            y / canvas_height,
+            f64::from(bitmap.width) / canvas_width,
+            f64::from(bitmap.height) / canvas_height,
+        ),
+        bitmap,
+        opacity: frame.opacity,
+        scales_to_rect: false,
+    })
+}
+
+/// Plan 274 S1: the Point ring a leg draws this tick, as the first (lowest)
+/// of its banner draws: after the scene and the takeover, under banners,
+/// captions and cards, on every render path that draws banners (Metal, the
+/// CPU compositor, and Linux, whose GLES path hands a frame with banners to
+/// the CPU). The ISO legs draw no banners, so the Screen file stays clean
+/// (D6). A ring that would cross the canvas edge is kept whole on it.
+fn point_mark_draw(
+    frame: Option<&crate::say_point::PointFrame>,
+    snapshot: Option<&CompositorSceneSnapshot>,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+) -> Option<BannerDraw> {
+    let frame = frame?;
+    if frame.size.is_some() {
+        return point_box_ring_draw(frame, snapshot?, canvas, screen, background_drawn);
+    }
+    let (centre_x, centre_y) =
+        point_canvas_position(snapshot?, canvas, screen, background_drawn, frame.point)?;
+    let bitmap = point_ring_bitmap(canvas)?;
+    let side = f64::from(bitmap.width);
+    let (width, height) = (f64::from(canvas.0.max(1)), f64::from(canvas.1.max(1)));
+    if side >= width || side >= height {
+        return None;
+    }
+    let x = (centre_x - side / 2.0).round().clamp(0.0, width - side);
+    let y = (centre_y - side / 2.0).round().clamp(0.0, height - side);
+    Some(BannerDraw {
+        image: (bitmap.width, bitmap.height),
+        bitmap,
+        slot: point_mark_metal_slot(),
+        rect: OverlayRect::new(x / width, y / height, side / width, side / height),
+        opacity: frame.opacity,
+        scales_to_rect: false,
+    })
+}
+
+/// What an ISO leg draws: its one source, alone. A source take is the
+/// source alone: no captions, no Buddy, no banners and no Point mark (plan
+/// 157, plan 274 D6), whatever the Combined legs carry.
+fn source_iso_render_inputs<'a>(
+    sequence: u64,
+    (width, height): (u32, u32),
+    snapshot: Option<&'a CompositorSceneSnapshot>,
+    image_source: Option<&'a CompositorImageSource>,
+    camera_frame: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    screen_frame: Option<&'a FrameHandle<PreviewScreenPixelFormat>>,
+) -> CompositorRenderInputs<'a> {
+    CompositorRenderInputs {
+        sequence,
+        width: width.max(1),
+        height: height.max(1),
+        snapshot,
+        active_image_source: image_source,
+        background_image_source: None,
+        camera_frame,
+        screen_frame,
+        caption_overlay: None,
+        highlight_overlay: None,
+        chat_overlay: None,
+        buddy_overlay: None,
+        buddy_leg: None,
+        banners: &[],
+        live_background: None,
+        shared_live_frame: None,
+        shared_live_output: None,
+    }
+}
+
+/// The Metal slot the Highlight look's dim bands share (plan 274 S3): one
+/// 1×1 texture, drawn four times. The box itself is drawn from the mark's
+/// slot, which the ring and the box never need at once.
+fn point_dim_metal_slot() -> u64 {
+    crate::banners::banner_metal_slot("point:dim")
+}
+
+/// The Highlight look's clear box for a canvas, drawn once per size and kept.
+fn point_highlight_bitmap(canvas: (u32, u32)) -> Option<Arc<BannerBitmap>> {
+    type Boxes = StdMutex<Vec<(u32, Arc<BannerBitmap>)>>;
+    static BOXES: std::sync::LazyLock<Boxes> = std::sync::LazyLock::new(StdMutex::default);
+    let width =
+        crate::overlay_raster::point_highlight::point_highlight_size(canvas.0, canvas.1).width;
+    let mut boxes = BOXES.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, bitmap)) = boxes.iter().find(|(cached, _)| *cached == width) {
+        return Some(Arc::clone(bitmap));
+    }
+    // Black: the RGBA bytes are BGRA too.
+    let image = crate::overlay_raster::point_highlight::point_highlight(canvas.0, canvas.1)?;
+    let bitmap = Arc::new(BannerBitmap {
+        width: image.width,
+        height: image.height,
+        bgra: Arc::new(image.rgba),
+        revision: 0x504f_4849_0000_0000 | u64::from(width),
+    });
+    if boxes.len() >= 4 {
+        boxes.remove(0);
+    }
+    boxes.push((width, Arc::clone(&bitmap)));
+    Some(bitmap)
+}
+
+/// The Highlight look's dim: one 40 % black pixel, stretched over a band.
+fn point_dim_bitmap() -> Arc<BannerBitmap> {
+    static DIM: std::sync::LazyLock<Arc<BannerBitmap>> = std::sync::LazyLock::new(|| {
+        Arc::new(BannerBitmap {
+            width: 1,
+            height: 1,
+            bgra: Arc::new(vec![
+                0,
+                0,
+                0,
+                crate::overlay_raster::point_highlight::DIM_ALPHA,
+            ]),
+            revision: 0x504f_4449_4d00_0001,
+        })
+    });
+    Arc::clone(&DIM)
+}
+
+/// Plan 274 S3: the Highlight look on one leg: the clear box at the mark,
+/// and four 40 % bands that dim the rest of the canvas around it, all
+/// fading together. The box keeps whole on the canvas (nudged in at an
+/// edge, as the ring is), and the bands meet it exactly.
+fn point_highlight_draws(
+    frame: &crate::say_point::PointFrame,
+    snapshot: &CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+) -> Vec<BannerDraw> {
+    // Plan 274 S4: a named thing gets a box its own size, kept far enough
+    // inside the canvas that its soft edge fits too: a full-width error
+    // line is clamped, never dropped (Neon review, #3282). One more pixel
+    // covers the box's rounding and the even size.
+    let (centre, hole) = if frame.size.is_some() {
+        let reach = {
+            let size = crate::overlay_raster::point_highlight::point_highlight_box_size(
+                canvas.0, canvas.1, 2, 2,
+            );
+            f64::from(size.width - 2) / 2.0 + 1.0
+        };
+        let Some((left, top, box_width, box_height)) =
+            point_canvas_box(frame, snapshot, canvas, screen, background_drawn, reach)
+        else {
+            return Vec::new();
+        };
+        let size = (box_width as u32, box_height as u32);
+        let hole = point_sized_bitmap(
+            0x504f_4842_0000_0000,
+            canvas,
+            size,
+            || {
+                crate::overlay_raster::point_highlight::point_highlight_box(
+                    canvas.0, canvas.1, size.0, size.1,
+                )
+            },
+            false,
+        );
+        (
+            Some((
+                left as f64 + box_width as f64 / 2.0,
+                top as f64 + box_height as f64 / 2.0,
+            )),
+            hole,
+        )
+    } else {
+        (
+            point_canvas_position(snapshot, canvas, screen, background_drawn, frame.point),
+            point_highlight_bitmap(canvas),
+        )
+    };
+    let (Some((centre_x, centre_y)), Some(hole)) = (centre, hole) else {
+        return Vec::new();
+    };
+    let (canvas_width, canvas_height) = (i64::from(canvas.0.max(1)), i64::from(canvas.1.max(1)));
+    let (hole_width, hole_height) = (i64::from(hole.width), i64::from(hole.height));
+    if hole_width > canvas_width || hole_height > canvas_height {
+        return Vec::new();
+    }
+    // Even pixels, as the box's size is: on the CPU path's 4:2:0 canvas an
+    // odd edge would share chroma blocks with the bands and blend them twice
+    // (Neon review, #3280).
+    let even = |value: f64, max: i64| ((value.round() as i64) & !1).clamp(0, max & !1);
+    let x = even(
+        centre_x - hole_width as f64 / 2.0,
+        canvas_width - hole_width,
+    );
+    let y = even(
+        centre_y - hole_height as f64 / 2.0,
+        canvas_height - hole_height,
+    );
+    let rect = |left: i64, top: i64, width: i64, height: i64| {
+        OverlayRect::new(
+            left as f64 / canvas_width as f64,
+            top as f64 / canvas_height as f64,
+            width as f64 / canvas_width as f64,
+            height as f64 / canvas_height as f64,
+        )
+    };
+    let dim = point_dim_bitmap();
+    let mut draws: Vec<BannerDraw> = [
+        (0, 0, canvas_width, y),
+        (
+            0,
+            y + hole_height,
+            canvas_width,
+            canvas_height - y - hole_height,
+        ),
+        (0, y, x, hole_height),
+        (
+            x + hole_width,
+            y,
+            canvas_width - x - hole_width,
+            hole_height,
+        ),
+    ]
+    .into_iter()
+    .filter(|&(_, _, width, height)| width > 0 && height > 0)
+    .map(|(left, top, width, height)| BannerDraw {
+        bitmap: Arc::clone(&dim),
+        slot: point_dim_metal_slot(),
+        // The band's own size, so the fit is the band exactly.
+        image: (width as u32, height as u32),
+        rect: rect(left, top, width, height),
+        opacity: frame.opacity,
+        scales_to_rect: true,
+    })
+    .collect();
+    draws.push(BannerDraw {
+        image: (hole.width, hole.height),
+        bitmap: hole,
+        slot: point_mark_metal_slot(),
+        rect: rect(x, y, hole_width, hole_height),
+        opacity: frame.opacity,
+        scales_to_rect: false,
+    });
+    draws
+}
+
+/// Plan 274 S3: what the mark draws on one leg, by its look: the ring
+/// (Circle), the dimmed picture around a clear box (Highlight), or nothing
+/// (Zoom: Focus zoom easing onto the spot is the mark).
+fn point_mark_draws(
+    frame: Option<&crate::say_point::PointFrame>,
+    snapshot: Option<&CompositorSceneSnapshot>,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+) -> Vec<BannerDraw> {
+    use crate::protocol::PointLook;
+    match frame.map(|frame| frame.look) {
+        None | Some(PointLook::Zoom) => Vec::new(),
+        Some(PointLook::Circle) => {
+            point_mark_draw(frame, snapshot, canvas, screen, background_drawn)
+                .into_iter()
+                .collect()
+        }
+        Some(PointLook::Highlight) => match (frame, snapshot) {
+            (Some(frame), Some(snapshot)) => {
+                point_highlight_draws(frame, snapshot, canvas, screen, background_drawn)
+            }
+            _ => Vec::new(),
+        },
+    }
+}
+
+/// Whether a background picture draws: its pixels are loaded. A leg's
+/// sources sit on the background's inset stage only when its scene has a
+/// background and it draws, the rule the CPU (`render_scene_background`)
+/// and Metal paths follow (Neon review, #3278: the ring sat off the pointer
+/// on a leg that drew no background). The D3D11 session asks its own
+/// background layers instead (plan 274 S5).
+fn picture_drawn(background_image_source: Option<&CompositorImageSource>) -> bool {
+    background_image_source.is_some_and(|image| image.bgra.is_some() || image.rgba.is_some())
+}
+
+/// `banners` with the Point mark's draws under them, in their order.
+fn with_point_mark(banners: Vec<BannerDraw>, mark: Vec<BannerDraw>) -> Vec<BannerDraw> {
+    if mark.is_empty() {
+        return banners;
+    }
+    let mut draws = mark;
+    draws.extend(banners);
+    draws
+}
+
+/// Plan 274 S5: Point's mark on one leg of a Windows D3D11 session (the
+/// `index`th of [`CompositorSourceEdit::legs`]), from the same draws the CPU
+/// and Metal paths make: mapped through that leg's zoomed scene, its stage
+/// (when its background picture draws), crop and fit against the captured
+/// screen's size. The session lays them out as banner layers.
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_point_mark_draws(
+    frame: Option<&crate::say_point::PointFrame>,
+    edit: &CompositorSourceEdit,
+    index: usize,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+) -> Vec<BannerDraw> {
+    let snapshot = std::iter::once(&edit.primary)
+        .chain(edit.auxiliary.iter())
+        .filter(|snapshot| snapshot.scene.is_some())
+        .nth(index);
+    point_mark_draws(frame, snapshot, canvas, screen, background_drawn)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3056,7 +3741,11 @@ impl CompositorRuntime {
             scene: self.composed_program_scene(),
             hidden,
             benchmark: self.benchmark_scene.is_some(),
-            platform_supported: crate::focus_zoom_pointer::PLATFORM_SUPPORTED,
+            pointer: crate::focus_zoom_pointer::availability_for(
+                self.scene
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.selected_sources.as_ref()),
+            ),
         }
     }
 
@@ -3128,6 +3817,156 @@ pub async fn set_focus_zoom_pointer_override(
     let compositor = state.compositor.lock().await;
     compositor.focus_zoom.set_pointer_override(pointer);
     compositor.focus_zoom_status(hidden)
+}
+
+impl CompositorRuntime {
+    /// Plan 274 S1: what decides whether a Point mark can show now.
+    fn point_world(&self, hidden: bool) -> crate::say_point::PointWorld<'_> {
+        crate::say_point::PointWorld {
+            scene: self.composed_program_scene(),
+            hidden,
+            takeover: self
+                .scene
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.active_screen.is_some()),
+            benchmark: self.benchmark_scene.is_some(),
+            pointer_readable: point_pointer_readable(&self.focus_zoom),
+        }
+    }
+
+    /// Plan 274 S4: whether a mark could show on air now, the pointer
+    /// aside (a name needs none): a named thing is read and marked only
+    /// then (Neon review, #3282).
+    pub(crate) fn point_marks_can_show(&self, hidden: bool) -> bool {
+        crate::say_point::unavailable_reason(crate::say_point::PointWorld {
+            pointer_readable: true,
+            ..self.point_world(hidden)
+        })
+        .is_none()
+    }
+
+    fn point_status(&self, hidden: bool) -> crate::protocol::PointStatus {
+        self.point.status(self.point_world(hidden), Instant::now())
+    }
+}
+
+/// Plan 274 S1: tell every client Point's status (`point.changed`).
+pub async fn emit_point_status(state: &AppState) {
+    let status = point_status(state).await;
+    state.emit_event(crate::say_point::CHANGED_EVENT, status);
+}
+
+/// `point.get`.
+pub async fn point_status(state: &AppState) -> crate::protocol::PointStatus {
+    let hidden = state.screen_privacy.view().hidden;
+    state.compositor.lock().await.point_status(hidden)
+}
+
+/// `point.set`: store the settings, bring Sidekick's listening in line
+/// (`captions::sync_listen_for_point`) and tell every client.
+pub async fn set_point(
+    state: &AppState,
+    mut params: crate::protocol::PointSetParams,
+) -> crate::protocol::PointStatus {
+    // Neon review (#3279): consent is a signed-in account's. A client that
+    // re-syncs while signed out never undoes the sign-out purge.
+    params.consent = crate::say_point::consent_to_store(
+        params.consent,
+        crate::account::stored_session_token().is_some(),
+    );
+    let point = state.compositor.lock().await.point.clone();
+    point.set(&params);
+    // Plan 274 S4: the reader's first request compiles its model; do it
+    // now, off the render and RPC paths, not when the first name is said.
+    if point.names_wanted() {
+        crate::say_point_ocr::warm();
+    }
+    // One `point.changed` for the whole change (Neon review, #3278).
+    crate::captions::sync_listen_for_point_quiet(state).await;
+    let status = point_status(state).await;
+    state.emit_event(crate::say_point::CHANGED_EVENT, &status);
+    status
+}
+
+/// Why `point.mark` refused.
+pub struct PointRefusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// `point.mark` (the Point here key): a mark at the pointer on the next
+/// tick. Free (D5): no entitlement is checked. Refused, with the reason,
+/// while a mark can't show (Hide screen, a takeover on air, a check, no
+/// screen in the scene, no pointer on this computer).
+pub async fn point_mark(
+    state: &AppState,
+    params: crate::protocol::PointMarkParams,
+) -> Result<crate::protocol::PointStatus, PointRefusal> {
+    let hidden = state.screen_privacy.view().hidden;
+    let compositor = state.compositor.lock().await;
+    let status = compositor.point_status(hidden);
+    if let Some(reason) = status.unavailable_reason.clone() {
+        return Err(PointRefusal {
+            code: "point-unavailable",
+            message: reason,
+        });
+    }
+    compositor.point.press(params.look);
+    Ok(status)
+}
+
+/// `point.clear`: remove the mark now.
+pub async fn point_clear(state: &AppState) -> crate::protocol::PointStatus {
+    let hidden = state.screen_privacy.view().hidden;
+    let status = {
+        let compositor = state.compositor.lock().await;
+        compositor.point.clear();
+        compositor.point_status(hidden)
+    };
+    state.emit_event(crate::say_point::CHANGED_EVENT, &status);
+    status
+}
+
+/// `test.point.utterance` (debug builds with the smoke switch only): hear
+/// a phrase as the listening would, without the gateway or its gates, so a
+/// smoke can drive Point. Answers what each command did.
+pub async fn test_point_utterance(
+    state: &AppState,
+    params: crate::protocol::PointUtteranceParams,
+) -> serde_json::Value {
+    let control = state.compositor.lock().await.point.clone();
+    let words = params.text.split_whitespace().count().max(1) as f64;
+    let duration = params
+        .duration_seconds
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .unwrap_or((words * 0.4).max(0.5));
+    let ago = params
+        .ago_seconds
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .unwrap_or(0.5);
+    // The utterance began `ago` seconds before now on a timeline whose
+    // "now" is 0.
+    let start = -ago;
+    let end = start + duration;
+    let now = Instant::now();
+    let mut heard = Vec::new();
+    for phrase in crate::say_point::parse(&params.text) {
+        // Plan 274 S4: a name is looked for now, and its outcome answered.
+        if let crate::say_point::PointCommand::Name { query, look } = phrase.command {
+            let named = crate::say_point_ocr::find_and_mark(state, query, look).await;
+            heard.push(format!("{named:?}"));
+            continue;
+        }
+        let offset =
+            crate::say_point::estimate_word_offset(start, end, &params.text, phrase.anchor);
+        let outcome = control.hear(
+            phrase.command,
+            crate::say_point::said_at(now, 0.0, offset),
+            now,
+        );
+        heard.push(format!("{outcome:?}"));
+    }
+    serde_json::json!({ "heard": heard })
 }
 
 #[cfg(test)]
@@ -4238,6 +5077,7 @@ pub fn initial_compositor_state() -> CompositorRuntime {
         pending_scene_request: None,
         scene_transition: None,
         focus_zoom: Arc::default(),
+        point: Arc::default(),
         simulcast_transition: None,
         editor_draft: None,
         editor_draft_generation: 0,
@@ -6497,6 +7337,16 @@ impl CompositorSourceEdit {
         }
     }
 
+    /// A full-screen screen scene on both legs, for the D3D11 session's tests.
+    #[cfg(all(target_os = "windows", test))]
+    pub(crate) fn test_screen_only() -> Self {
+        let snapshot = tests::test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        Self {
+            primary: snapshot.clone(),
+            auxiliary: Some(snapshot),
+        }
+    }
+
     pub(crate) fn primary(&self) -> &Scene {
         self.primary.scene.as_ref().expect("source edit scene")
     }
@@ -6776,7 +7626,7 @@ impl CompositorRuntime {
         true
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     pub(crate) fn windows_takeover_active(&self) -> bool {
         self.scene
             .as_ref()
@@ -6846,6 +7696,50 @@ impl CompositorRuntime {
         edit.auxiliary =
             snapshot_with_transition(edit.auxiliary, self.simulcast_transition.as_ref(), now);
         Some(edit)
+    }
+
+    /// Plan 269 S6 (Neon review, #3286): the Windows D3D11 session draws
+    /// `source_render_edit`, which the CPU tick's Focus zoom never touches.
+    /// This ticks Point and Focus zoom for one session tick, as the CPU tick
+    /// does (Point first, so its Zoom look steers this tick's zoom), and
+    /// crops both legs the same way. A window capture is never placed on
+    /// Windows, so no frame size is needed. Returns Point's mark for this
+    /// tick too, which the session draws on each leg
+    /// ([`windows_point_mark_draws`], plan 274 S5).
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn focus_zoomed_render_edit(
+        &self,
+        state: &AppState,
+        mut edit: CompositorSourceEdit,
+    ) -> (CompositorSourceEdit, Option<crate::say_point::PointFrame>) {
+        let benchmark = self.benchmark_scene.is_some();
+        let (mark, cut_out) = point_frame_for_tick(
+            state,
+            &self.point,
+            &self.focus_zoom,
+            benchmark,
+            self.windows_takeover_active(),
+            true,
+            None,
+            Some(&edit.primary),
+        );
+        let (primary, auxiliary) = apply_focus_zoom_for_tick(
+            state,
+            &self.focus_zoom,
+            PointZoom {
+                target: self.point.zoom_target(Instant::now()),
+                cut_out,
+            },
+            benchmark,
+            None,
+            Some(edit.primary.clone()),
+            edit.auxiliary.take(),
+        );
+        if let Some(primary) = primary {
+            edit.primary = primary;
+        }
+        edit.auxiliary = auxiliary;
+        (edit, mark)
     }
 
     /// The program scene the compositor composes right now, if one is
@@ -7567,6 +8461,7 @@ async fn run_synthetic_compositor_loop(
     let mut latest_published_sequence = 0_u64;
     let mut frames_in_window = 0_u64;
     let mut repeated_frames = 0_u64;
+    let mut late_pictures = LatePictures::default();
     let mut dropped_frames = 0_u64;
     let mut window_started_at = Instant::now();
     let mut previous_tick_at: Option<Instant> = None;
@@ -7609,6 +8504,7 @@ async fn run_synthetic_compositor_loop(
                 // Measure the next diagnostic window purely at the new cadence
                 // so the rate-collapse watchdog never compares mixed windows.
                 frames_in_window = 0;
+                late_pictures.start_window();
                 window_started_at = Instant::now();
                 previous_tick_at = None;
             }
@@ -7672,6 +8568,7 @@ async fn run_synthetic_compositor_loop(
                     if expected_frames > 1 {
                         skipped_intervals = expected_frames - 1;
                         dropped_frames = dropped_frames.saturating_add(skipped_intervals);
+                        late_pictures.note_skipped(skipped_intervals);
                     }
                 }
                 previous_tick_at = Some(ticked_at);
@@ -7835,7 +8732,7 @@ async fn run_synthetic_compositor_loop(
                 // Plan 261 S2: a held tick keeps the cadence (its picture is
                 // the last one, unchanged), so the rate-collapse watchdog
                 // never reads a quiet Preview as a collapsed pipeline. It is
-                // counted as a repeated frame below, as before.
+                // not counted as a repeated frame below: nothing was composed.
                 if published.primary_published || published.held_unchanged {
                     frames_in_window = frames_in_window.saturating_add(1);
                 }
@@ -7847,9 +8744,15 @@ async fn run_synthetic_compositor_loop(
                 } else {
                     previous_fingerprint.unwrap_or(published.fingerprint)
                 };
-                if !published.primary_published || is_repeated_compositor_frame(previous_fingerprint, fingerprint) {
+                let previous_picture_stayed =
+                    !published.primary_published && !published.held_unchanged;
+                if previous_picture_stayed
+                    || (!published.held_unchanged
+                        && is_repeated_compositor_frame(previous_fingerprint, fingerprint))
+                {
                     repeated_frames = repeated_frames.saturating_add(1);
                 }
+                late_pictures.note_tick(previous_picture_stayed, live_sources.take_late_read());
                 previous_fingerprint = Some(fingerprint);
                 let render_ms = render_started_at.elapsed().as_secs_f64() * 1000.0;
                 last_render_ms = Some(render_ms);
@@ -8315,6 +9218,7 @@ async fn run_synthetic_compositor_loop(
                                 compositor_status_lock_contentions.saturating_add(1);
                             window_started_at = Instant::now();
                             frames_in_window = 0;
+                            late_pictures.start_window();
                             frame_times_ms.clear();
                             source_fetch_times_ms.clear();
                             scene_snapshot_times_ms.clear();
@@ -8345,6 +9249,7 @@ async fn run_synthetic_compositor_loop(
                         let Ok(mut diagnostics) = state.diagnostics.try_lock() else {
                             window_started_at = Instant::now();
                             frames_in_window = 0;
+                            late_pictures.start_window();
                             frame_times_ms.clear();
                             source_fetch_times_ms.clear();
                             scene_snapshot_times_ms.clear();
@@ -8381,6 +9286,7 @@ async fn run_synthetic_compositor_loop(
                             measured_fps,
                             frame_age_ms,
                             repeated_frames,
+                            late_pictures.per_second(elapsed),
                             dropped_frames,
                             p50,
                             p95,
@@ -8431,6 +9337,7 @@ async fn run_synthetic_compositor_loop(
                     emit_runtime_diagnostics_event(&state, diagnostic_stats);
                     window_started_at = Instant::now();
                     frames_in_window = 0;
+                    late_pictures.start_window();
                     // repeated_frames and dropped_frames accumulate over the whole run
                     // (cumulative totals, like dropped_frames) — not reset per window.
                     frame_times_ms.clear();
@@ -9426,12 +10333,14 @@ const _: () = assert!(
 );
 
 // The banners' key-addressed slots (plan 186 S3) must be the namespace they
-// are keyed with, and hold the four that may show at once.
+// are keyed with, and hold the four that may show at once plus the Point
+// mark's two (plan 274: the ring or the highlight's box, and its dim).
 #[cfg(target_os = "macos")]
 const _: () = assert!(
     crate::metal_compositor::KEYED_TEXTURE_NAMESPACES[1]
         == crate::banner_prepare::BANNER_METAL_NAMESPACE
-        && crate::metal_compositor::BANNER_KEYED_TEXTURE_SLOTS == crate::banners::BANNER_MAX_SHOWN
+        && crate::metal_compositor::BANNER_KEYED_TEXTURE_SLOTS
+            == crate::banners::BANNER_MAX_SHOWN + 2
 );
 
 /// Banners on the Metal path (plan 186 S3): one blended quad per banner from
@@ -11478,12 +12387,36 @@ fn publish_compositor_frame(
     let iso_camera_snapshot = source_iso_frame_stores
         .as_ref()
         .and_then(|_| source_iso_snapshot(snapshot.as_ref(), SourceIsoRole::Camera));
+    // Plan 274 S1: Point's mark for this tick. It ticks before Focus zoom
+    // so a Zoom-look mark placed, moved or ended this tick (the key, a
+    // scene switch, a takeover) steers this tick's zoom, never the next
+    // (Neon review, #3280). Its tick reads only the scene's base source and
+    // the pointer, which the zoom's crop does not change; the mark is drawn
+    // later against the zoomed snapshot, so it rides Focus zoom and a glide.
+    // The ISO legs took their copies above and never carry it (D6).
+    let (point_frame, point_cut) = point_frame_for_tick(
+        state,
+        &render_cache.point,
+        &render_cache.focus_zoom,
+        render_cache.benchmark,
+        active_image_source.is_some(),
+        render_cache.capture_leased,
+        live_sources
+            .last_screen_frame
+            .as_ref()
+            .map(|frame| (frame.width, frame.height)),
+        snapshot.as_ref(),
+    );
     // Plan 269 S1: Focus zoom crops the base capture source of both legs,
     // after scene motion and the editor draft, and after the ISO legs took
     // their full-frame copies above (the Screen file stays the whole screen).
     let (snapshot, simulcast_snapshot) = apply_focus_zoom_for_tick(
         state,
         &render_cache.focus_zoom,
+        PointZoom {
+            target: render_cache.point.zoom_target(Instant::now()),
+            cut_out: point_cut,
+        },
         render_cache.benchmark,
         live_sources
             .last_screen_frame
@@ -11758,14 +12691,23 @@ fn publish_compositor_frame(
     // Plan 186 S3: the banners each leg carries, fades at `published_at`
     // (both legs share the clock). A `banner:<id>` draft moves its picture on
     // the idle preview only (`editor_draft` is already gated to that run).
-    let primary_banners = banner_draws_for_leg(
-        &render_cache.banners,
-        render_cache.banner_session_shape,
-        BannerLeg::Primary,
-        (width, height),
-        published_at,
-        banner_draft_of(editor_draft),
-        BannerPixels::of(state),
+    let primary_banners = with_point_mark(
+        banner_draws_for_leg(
+            &render_cache.banners,
+            render_cache.banner_session_shape,
+            BannerLeg::Primary,
+            (width, height),
+            published_at,
+            banner_draft_of(editor_draft),
+            BannerPixels::of(state),
+        ),
+        point_mark_draws(
+            point_frame.as_ref(),
+            snapshot.as_ref(),
+            (width, height),
+            primary_screen_frame.map(|frame| (frame.width, frame.height)),
+            picture_drawn(background_image_source.as_ref()),
+        ),
     );
     // What the primary leg draws above the scene: its compose reads these,
     // and so does the question of whether another leg repeats it (PH-01).
@@ -11842,14 +12784,23 @@ fn publish_compositor_frame(
                 buddy_editor_place(editor_draft).flatten(),
             )
         });
-        let banners = banner_draws_for_leg(
-            &render_cache.banners,
-            preview_shape,
-            BannerLeg::Program,
-            (width, height),
-            published_at,
-            banner_draft_of(editor_draft),
-            BannerPixels::of(state),
+        let banners = with_point_mark(
+            banner_draws_for_leg(
+                &render_cache.banners,
+                preview_shape,
+                BannerLeg::Program,
+                (width, height),
+                published_at,
+                banner_draft_of(editor_draft),
+                BannerPixels::of(state),
+            ),
+            point_mark_draws(
+                point_frame.as_ref(),
+                snapshot.as_ref(),
+                (width, height),
+                primary_screen_frame.map(|frame| (frame.width, frame.height)),
+                picture_drawn(background_image_source.as_ref()),
+            ),
         );
         ProgramLegDraws {
             caption,
@@ -12263,27 +13214,14 @@ fn publish_compositor_frame(
                 leg_screen_frame,
                 published_at,
             );
-            let inputs = CompositorRenderInputs {
+            let inputs = source_iso_render_inputs(
                 sequence,
-                width: leg_width.max(1),
-                height: leg_height.max(1),
-                snapshot: leg_snapshot,
-                active_image_source: image_source,
-                background_image_source: None,
-                camera_frame: leg_camera_frame,
-                screen_frame: leg_screen_frame,
-                caption_overlay: None,
-                highlight_overlay: None,
-                chat_overlay: None,
-                // A source take is the source alone: no Buddy and no banners
-                // either (plan 157), whatever the Combined legs carry.
-                buddy_overlay: None,
-                buddy_leg: None,
-                banners: &[],
-                live_background: None,
-                shared_live_frame: None,
-                shared_live_output: None,
-            };
+                (leg_width, leg_height),
+                leg_snapshot,
+                image_source,
+                leg_camera_frame,
+                leg_screen_frame,
+            );
             #[cfg(test)]
             let trace_role = leg_index + 1;
             let iso_leg_started_at = Instant::now();
@@ -12365,14 +13303,28 @@ fn publish_compositor_frame(
         });
         // The auxiliary leg picks each banner's rect by its own canvas (the
         // vertical rect on the simulcast leg); drafts never reach it.
-        let aux_banners = banner_draws_for_leg(
-            &render_cache.banners,
-            render_cache.banner_session_shape,
-            BannerLeg::Auxiliary,
-            (stream_output.width.max(1), stream_output.height.max(1)),
-            published_at,
-            None,
-            BannerPixels::of(state),
+        let aux_banners = with_point_mark(
+            banner_draws_for_leg(
+                &render_cache.banners,
+                render_cache.banner_session_shape,
+                BannerLeg::Auxiliary,
+                (stream_output.width.max(1), stream_output.height.max(1)),
+                published_at,
+                None,
+                BannerPixels::of(state),
+            ),
+            point_mark_draws(
+                point_frame.as_ref(),
+                aux_snapshot,
+                (stream_output.width.max(1), stream_output.height.max(1)),
+                if stream_output.composes_simulcast_scene {
+                    simulcast_screen_frame
+                } else {
+                    primary_screen_frame
+                }
+                .map(|frame| (frame.width, frame.height)),
+                picture_drawn(background_image_source.as_ref()),
+            ),
         );
         // Plan 193 (D1): the stream leg draws the live frame the primary leg
         // rendered at `live_at`, never one of its own; the vertical simulcast
@@ -13506,6 +14458,20 @@ fn composite_banners(inputs: &CompositorRenderInputs<'_>, dest: &mut [u8]) {
     for draw in inputs.banners {
         let bitmap = &*draw.bitmap;
         let (x, y, rect_width, rect_height) = draw.draw_rect(inputs.width, inputs.height);
+        // Plan 274 S3: one pixel stretched over a rect (the Highlight look's
+        // dim bands) is a solid blend, never a canvas-sized scaled copy.
+        if draw.scales_to_rect && (bitmap.width, bitmap.height) == (1, 1) {
+            if let Some(&[blue, green, red, alpha]) = bitmap.bgra.get(..4) {
+                composite_solid_at(
+                    [red, green, blue, alpha],
+                    (inputs.width, inputs.height),
+                    dest,
+                    (x, y, rect_width, rect_height),
+                    draw.opacity,
+                );
+            }
+            continue;
+        }
         // Plan 232: an HTML overlay frame made for another canvas is scaled
         // to this leg's rect (nearest neighbour: this is the fallback path).
         let scaled = (draw.scales_to_rect
@@ -15074,6 +16040,77 @@ fn composite_straight_alpha_at(
 }
 
 const CPU_PARALLEL_BLIT_PIXELS: usize = 65_536;
+
+/// One straight-alpha colour (`[r, g, b, a]`) blended over a rect
+/// `(left, top, width, height)` of the YUV 4:2:0 canvas, clipped to it, as
+/// [`composite_straight_alpha_at`] blends a bitmap (chroma from each 2×2
+/// block the rect touches). Plan 274 S3: the Highlight look's dim bands.
+fn composite_solid_at(
+    [red, green, blue, alpha]: [u8; 4],
+    (canvas_width, canvas_height): (u32, u32),
+    dest: &mut [u8],
+    (left, top, width, height): (usize, usize, usize, usize),
+    opacity: f32,
+) {
+    let canvas_width = canvas_width.max(1) as usize;
+    let canvas_height = canvas_height.max(1) as usize;
+    if dest.len() < raw_yuv420p_len(canvas_width as u32, canvas_height as u32)
+        || left >= canvas_width
+        || top >= canvas_height
+    {
+        return;
+    }
+    let width = width.min(canvas_width - left);
+    let height = height.min(canvas_height - top);
+    let alpha = u16::from(scaled_alpha(alpha, opacity_scale(opacity)));
+    if width == 0 || height == 0 || alpha == 0 {
+        return;
+    }
+    let luma = rgb_to_y(red, green, blue);
+    let (u_value, v_value) = rgb_to_uv(red, green, blue);
+    let y_len = canvas_width * canvas_height;
+    let uv_width = canvas_width.div_ceil(2);
+    let uv_height = canvas_height.div_ceil(2);
+    let (uv_top, uv_bottom) = (top / 2, (top + height).div_ceil(2));
+    let (uv_left, uv_right) = (left / 2, (left + width).div_ceil(2));
+    let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
+    let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
+    let y_rows = &mut y_plane[top * canvas_width..(top + height) * canvas_width];
+    let u_rows = &mut u_plane[uv_top * uv_width..uv_bottom * uv_width];
+    let v_rows = &mut v_plane[uv_top * uv_width..uv_bottom * uv_width];
+    let luma_row = |row: &mut [u8]| {
+        for output in &mut row[left..left + width] {
+            *output = alpha_blend_channel(luma, *output, alpha);
+        }
+    };
+    let chroma_row = |u_row: &mut [u8], v_row: &mut [u8]| {
+        for (u_out, v_out) in u_row[uv_left..uv_right]
+            .iter_mut()
+            .zip(&mut v_row[uv_left..uv_right])
+        {
+            *u_out = alpha_blend_channel(u_value, *u_out, alpha);
+            *v_out = alpha_blend_channel(v_value, *v_out, alpha);
+        }
+    };
+    if width * height >= CPU_PARALLEL_BLIT_PIXELS {
+        compositor_cpu_pool().install(|| {
+            rayon::join(
+                || y_rows.par_chunks_mut(canvas_width).for_each(luma_row),
+                || {
+                    u_rows
+                        .par_chunks_mut(uv_width)
+                        .zip(v_rows.par_chunks_mut(uv_width))
+                        .for_each(|(u, v)| chroma_row(u, v));
+                },
+            );
+        });
+    } else {
+        y_rows.chunks_mut(canvas_width).for_each(luma_row);
+        for (u, v) in u_rows.chunks_mut(uv_width).zip(v_rows.chunks_mut(uv_width)) {
+            chroma_row(u, v);
+        }
+    }
+}
 
 /// The CPU compositor's default worker count for `cores` available cores.
 ///
@@ -17464,7 +18501,7 @@ mod tests {
         }
     }
 
-    fn test_scene_snapshot(
+    pub(super) fn test_scene_snapshot(
         layout_preset: LayoutPreset,
         screen_id: Option<&str>,
         camera_id: Option<&str>,
@@ -17535,6 +18572,7 @@ mod tests {
                 simulcast_snapshot: None,
                 transition: None,
                 focus_zoom: Arc::default(),
+                point: Arc::default(),
                 simulcast_transition: None,
                 editor_draft: None,
                 active_image_source: None,
@@ -17627,6 +18665,7 @@ mod tests {
         let idle = focus_zoom_legs(
             &control,
             false,
+            PointZoom::default(),
             Some(primary.clone()),
             Some(vertical.clone()),
             Instant::now(),
@@ -17642,6 +18681,7 @@ mod tests {
         let zoomed = focus_zoom_legs(
             &control,
             false,
+            PointZoom::default(),
             Some(primary.clone()),
             Some(vertical.clone()),
             Instant::now(),
@@ -17680,6 +18720,7 @@ mod tests {
         let hidden = focus_zoom_legs(
             &control,
             true,
+            PointZoom::default(),
             Some(primary.clone()),
             None,
             Instant::now(),
@@ -17687,6 +18728,541 @@ mod tests {
         );
         assert!(hidden.turned_off);
         assert_eq!(hidden.primary.as_ref(), Some(&primary));
+    }
+
+    /// Plan 269 S6 (Neon review, #3286): the Windows D3D11 session's edit
+    /// is drawn zoomed like the CPU tick's, while the committed edit stays
+    /// as it was.
+    #[tokio::test]
+    async fn the_d3d11_edit_is_drawn_zoomed() {
+        use crate::focus_zoom::{FocusZoomRequest, SourcePoint};
+        let state = test_state();
+        let compositor = &mut *state.compositor.lock().await;
+        compositor.scene = Some(test_scene_snapshot(
+            LayoutPreset::ScreenOnly,
+            Some("screen-1"),
+            None,
+        ));
+        let edit = compositor
+            .source_render_edit(Instant::now())
+            .expect("an edit");
+        // Off: drawn as committed.
+        let (plain, mark) = compositor.focus_zoomed_render_edit(&state, edit.clone());
+        assert!(mark.is_none(), "Point is off");
+        assert_eq!(plain.primary, edit.primary);
+        compositor.focus_zoom.set(FocusZoomRequest {
+            on: true,
+            instant: true,
+            ..FocusZoomRequest::default()
+        });
+        compositor
+            .focus_zoom
+            .set_pointer_override(Some(SourcePoint { x: 0.25, y: 0.25 }));
+        let (zoomed, _) = compositor.focus_zoomed_render_edit(&state, edit.clone());
+        assert_ne!(zoomed.primary, edit.primary, "the screen is cropped");
+        assert_eq!(zoomed.primary.revision, edit.primary.revision);
+        // The committed scene itself is untouched.
+        assert!(compositor.source_render_edit(Instant::now()) == Some(edit));
+    }
+
+    /// Plan 274 S1: the Point ring lands on the same point of the screen on
+    /// the landscape leg and the vertical leg, each through its own framing.
+    #[test]
+    fn point_mark_lands_on_the_same_source_point_on_both_legs() {
+        use crate::focus_zoom::SourcePoint;
+        let snapshot = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        let frame = crate::say_point::PointFrame {
+            id: 1,
+            point: SourcePoint { x: 0.5, y: 0.75 },
+            size: None,
+            look: crate::protocol::PointLook::Circle,
+            opacity: 1.0,
+        };
+        let screen = Some((1920, 1080));
+        let centre = |draw: &BannerDraw, canvas: (u32, u32)| {
+            let (x, y, w, h) = draw.draw_rect(canvas.0, canvas.1);
+            (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0)
+        };
+        let landscape = point_mark_draw(Some(&frame), Some(&snapshot), (1920, 1080), screen, false)
+            .expect("drawn");
+        assert_eq!(centre(&landscape, (1920, 1080)), (960.0, 810.0));
+        assert_eq!(landscape.opacity, 1.0);
+        assert!(landscape.is_exact_on(1920, 1080));
+        // The vertical canvas frames the same screen by the layout's fit.
+        let vertical = point_mark_draw(Some(&frame), Some(&snapshot), (1080, 1920), screen, false)
+            .expect("drawn");
+        let scene = snapshot.scene.as_ref().unwrap();
+        let source = &scene.sources[crate::focus_zoom::base_source_index(scene).unwrap()];
+        let contain = scene_blit_options(
+            &source.kind,
+            &snapshot.layout,
+            scene_crop_from_transform(&source.transform),
+        )
+        .contain;
+        let expected = if contain {
+            // 1080 × 607.5 between bars: 656.25 + 0.75 × 607.5.
+            (540.0, 1111.875)
+        } else {
+            // Cover: the middle 607.5 px of the screen's width fill the leg.
+            (540.0, 1440.0)
+        };
+        let (x, y) = centre(&vertical, (1080, 1920));
+        assert!(
+            (x - expected.0).abs() <= 1.0 && (y - expected.1).abs() <= 1.0,
+            "{x},{y} vs {expected:?}"
+        );
+        // The same ring size on both (the shorter side is 1080 on each).
+        assert_eq!(landscape.bitmap.width, vertical.bitmap.width);
+        assert_eq!(landscape.slot, point_mark_metal_slot());
+        // Nothing to draw without a mark or a scene.
+        assert!(point_mark_draw(None, Some(&snapshot), (1920, 1080), screen, false).is_none());
+        assert!(point_mark_draw(Some(&frame), None, (1920, 1080), screen, false).is_none());
+    }
+
+    /// Plan 274 S3: the Highlight look's clear box lands where the ring
+    /// would, on the landscape and the vertical leg alike, and its four dim
+    /// bands tile the rest of each canvas exactly: no gap, no overlap. The
+    /// Zoom look draws nothing (the zoom is the mark).
+    #[test]
+    fn point_highlight_lands_on_the_same_rect_on_both_legs() {
+        use crate::focus_zoom::SourcePoint;
+        use crate::protocol::PointLook;
+        let snapshot = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        let frame = |look, x, y| crate::say_point::PointFrame {
+            id: 1,
+            point: SourcePoint { x, y },
+            size: None,
+            look,
+            opacity: 0.6,
+        };
+        let screen = Some((1920, 1080));
+        let centre = |draw: &BannerDraw, canvas: (u32, u32)| {
+            let (x, y, w, h) = draw.draw_rect(canvas.0, canvas.1);
+            (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0)
+        };
+        let area = |draw: &BannerDraw, canvas: (u32, u32)| {
+            let (_, _, w, h) = draw.draw_rect(canvas.0, canvas.1);
+            w * h
+        };
+        let overlaps = |a: &BannerDraw, b: &BannerDraw, canvas: (u32, u32)| {
+            let (ax, ay, aw, ah) = a.draw_rect(canvas.0, canvas.1);
+            let (bx, by, bw, bh) = b.draw_rect(canvas.0, canvas.1);
+            ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+        };
+        for canvas in [(1920, 1080), (1080, 1920)] {
+            let highlight = frame(PointLook::Highlight, 0.5, 0.75);
+            let draws = point_mark_draws(Some(&highlight), Some(&snapshot), canvas, screen, false);
+            assert_eq!(draws.len(), 5, "{canvas:?}");
+            let (hole, bands) = draws.split_last().unwrap();
+            let ring = point_mark_draw(
+                Some(&frame(PointLook::Circle, 0.5, 0.75)),
+                Some(&snapshot),
+                canvas,
+                screen,
+                false,
+            )
+            .expect("ring");
+            let (hx, hy) = centre(hole, canvas);
+            let (rx, ry) = centre(&ring, canvas);
+            // Within the even snap (and the ring's own rounding).
+            assert!(
+                (hx - rx).abs() <= 2.0 && (hy - ry).abs() <= 2.0,
+                "{canvas:?}"
+            );
+            let (hole_x, hole_y, _, _) = hole.draw_rect(canvas.0, canvas.1);
+            assert!(
+                hole_x % 2 == 0 && hole_y % 2 == 0,
+                "even, for 4:2:0: {canvas:?}"
+            );
+            assert_eq!(hole.slot, point_mark_metal_slot());
+            assert!(hole.is_exact_on(canvas.0, canvas.1));
+            assert_eq!(hole.opacity, 0.6);
+            for band in bands {
+                assert_eq!(band.slot, point_dim_metal_slot());
+                assert!(band.scales_to_rect);
+                assert_eq!((band.bitmap.width, band.bitmap.height), (1, 1));
+                assert_eq!(band.opacity, 0.6);
+            }
+            let total: usize = draws.iter().map(|draw| area(draw, canvas)).sum();
+            assert_eq!(total, canvas.0 as usize * canvas.1 as usize, "{canvas:?}");
+            for (index, a) in draws.iter().enumerate() {
+                for b in &draws[index + 1..] {
+                    assert!(!overlaps(a, b, canvas), "{canvas:?}");
+                }
+            }
+        }
+        // In a corner the box keeps whole and only two bands remain.
+        let corner = point_mark_draws(
+            Some(&frame(PointLook::Highlight, 0.0, 0.0)),
+            Some(&snapshot),
+            (1920, 1080),
+            screen,
+            false,
+        );
+        assert_eq!(corner.len(), 3);
+        assert_eq!(corner[2].draw_rect(1920, 1080).0, 0);
+        assert_eq!(corner[2].draw_rect(1920, 1080).1, 0);
+        // Zoom draws nothing; nothing without a mark.
+        assert!(
+            point_mark_draws(
+                Some(&frame(PointLook::Zoom, 0.5, 0.5)),
+                Some(&snapshot),
+                (1920, 1080),
+                screen,
+                false
+            )
+            .is_empty()
+        );
+        assert!(point_mark_draws(None, Some(&snapshot), (1920, 1080), screen, false).is_empty());
+    }
+
+    /// Neon review (#3282): a named box's bitmap belongs to its canvas, so
+    /// legs at different sizes never share one, and a box as wide as the
+    /// picture is kept on every leg (clamped, never dropped, never a panic).
+    #[test]
+    fn named_box_marks_belong_to_their_canvas_and_keep_on_it() {
+        use crate::focus_zoom::SourcePoint;
+        use crate::protocol::PointLook;
+        let drawn = std::cell::Cell::new(0);
+        let draw = || {
+            drawn.set(drawn.get() + 1);
+            crate::overlay_raster::point_ring::point_box_ring(1920, 1080, 100, 40)
+        };
+        let tag = 0x504f_5445_0000_0000;
+        let hd = point_sized_bitmap(tag, (1920, 1080), (100, 40), draw, true).unwrap();
+        let again = point_sized_bitmap(tag, (1920, 1080), (100, 40), draw, true).unwrap();
+        assert!(Arc::ptr_eq(&hd, &again));
+        assert_eq!(drawn.get(), 1);
+        let uhd = point_sized_bitmap(tag, (3840, 2160), (100, 40), draw, true).unwrap();
+        assert!(!Arc::ptr_eq(&hd, &uhd));
+        assert_ne!(hd.revision, uhd.revision);
+        assert_eq!(drawn.get(), 2);
+
+        let snapshot = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        let screen = Some((1920, 1080));
+        // A line across the whole screen.
+        let line = |look| crate::say_point::PointFrame {
+            id: 1,
+            point: SourcePoint { x: 0.5, y: 0.5 },
+            size: Some((1.0, 0.05)),
+            look,
+            opacity: 1.0,
+        };
+        for canvas in [
+            (1920, 1080),
+            (1080, 1920),
+            (3840, 2160),
+            (1279, 719),
+            (640, 360),
+        ] {
+            let highlight = point_mark_draws(
+                Some(&line(PointLook::Highlight)),
+                Some(&snapshot),
+                canvas,
+                screen,
+                false,
+            );
+            let hole = highlight
+                .last()
+                .unwrap_or_else(|| panic!("Highlight drawn: {canvas:?}"));
+            assert_eq!(hole.slot, point_mark_metal_slot(), "{canvas:?}");
+            let (x, y, w, h) = hole.draw_rect(canvas.0, canvas.1);
+            assert!(
+                x + w <= canvas.0 as usize && y + h <= canvas.1 as usize,
+                "{canvas:?}"
+            );
+            if let Some(ring) = point_mark_draw(
+                Some(&line(PointLook::Circle)),
+                Some(&snapshot),
+                canvas,
+                screen,
+                false,
+            ) {
+                let (x, y, w, h) = ring.draw_rect(canvas.0, canvas.1);
+                assert!(
+                    x + w <= canvas.0 as usize && y + h <= canvas.1 as usize,
+                    "{canvas:?}"
+                );
+            }
+        }
+    }
+
+    /// Plan 274 S3: the solid blend dims exactly its rect, luma and chroma,
+    /// and leaves the rest of the canvas as it was.
+    #[test]
+    fn a_solid_blend_dims_only_its_rect() {
+        let (width, height) = (8_u32, 4_u32);
+        let mut canvas = vec![0_u8; raw_yuv420p_len(width, height)];
+        let y_len = (width * height) as usize;
+        canvas[..y_len].fill(200);
+        canvas[y_len..].fill(160);
+        composite_solid_at(
+            [0, 0, 0, crate::overlay_raster::point_highlight::DIM_ALPHA],
+            (width, height),
+            &mut canvas,
+            (2, 0, 4, 2),
+            1.0,
+        );
+        let black = rgb_to_y(0, 0, 0);
+        let dimmed = alpha_blend_channel(
+            black,
+            200,
+            u16::from(crate::overlay_raster::point_highlight::DIM_ALPHA),
+        );
+        assert!(dimmed < 200 && dimmed > black);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let inside = (2..6).contains(&x) && y < 2;
+                let expected = if inside { dimmed } else { 200 };
+                assert_eq!(canvas[y * width as usize + x], expected, "({x},{y})");
+            }
+        }
+        // Chroma: the 2×2 blocks the rect covers move toward black's.
+        let uv_width = 4;
+        let u = &canvas[y_len..y_len + uv_width * 2];
+        assert_eq!(&u[..uv_width], &[160, u[1], u[2], 160]);
+        assert_ne!(u[1], 160);
+        assert_eq!(&u[uv_width..], &[160, 160, 160, 160]);
+        // Fully faded: nothing changes.
+        let before = canvas.clone();
+        composite_solid_at(
+            [0, 0, 0, 102],
+            (width, height),
+            &mut canvas,
+            (0, 0, 8, 4),
+            0.0,
+        );
+        assert_eq!(canvas, before);
+    }
+
+    /// Plan 274 S1: a point the user's crop (or Focus zoom) cut away is not
+    /// marked, and a mark rides Focus zoom's crop to the zoomed spot.
+    #[test]
+    fn point_mark_rides_the_crop_and_skips_what_is_cut_away() {
+        use crate::focus_zoom::SourcePoint;
+        let mut snapshot = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        let frame = |x, y| crate::say_point::PointFrame {
+            id: 1,
+            point: SourcePoint { x, y },
+            size: None,
+            look: crate::protocol::PointLook::Circle,
+            opacity: 0.5,
+        };
+        // Focus zoom 2× around the middle: the source's middle half fills
+        // the canvas, so (0.375, 0.375) lands on the canvas's top-left
+        // quarter point and (0.1, 0.1) is cut away.
+        crate::focus_zoom::apply_to_scene(
+            snapshot.scene.as_mut().unwrap(),
+            crate::focus_zoom::FocusZoomFrame {
+                level: 2.0,
+                centre: SourcePoint::CENTRE,
+            },
+        );
+        let screen = Some((1920, 1080));
+        let draw = point_mark_draw(
+            Some(&frame(0.375, 0.375)),
+            Some(&snapshot),
+            (1920, 1080),
+            screen,
+            false,
+        )
+        .expect("drawn");
+        let (x, y, w, h) = draw.draw_rect(1920, 1080);
+        assert_eq!(
+            (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0),
+            (480.0, 270.0)
+        );
+        assert_eq!(draw.opacity, 0.5);
+        assert!(
+            point_mark_draw(
+                Some(&frame(0.1, 0.1)),
+                Some(&snapshot),
+                (1920, 1080),
+                screen,
+                false,
+            )
+            .is_none()
+        );
+        // A mark at the very edge keeps the whole ring on the canvas.
+        let unzoomed = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        let edge = point_mark_draw(
+            Some(&frame(0.0, 0.0)),
+            Some(&unzoomed),
+            (1920, 1080),
+            screen,
+            false,
+        )
+        .expect("drawn");
+        assert_eq!(edge.draw_rect(1920, 1080).0, 0);
+        assert_eq!(edge.draw_rect(1920, 1080).1, 0);
+    }
+
+    /// Neon review (#3278): a scene with a background whose picture did not
+    /// load draws its screen on the full canvas, so the ring must not move
+    /// onto the background's inset stage; once the picture is there, it does.
+    #[test]
+    fn point_mark_uses_the_stage_only_while_the_background_draws() {
+        use crate::focus_zoom::SourcePoint;
+        let mut snapshot = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        let without = point_canvas_position(
+            &snapshot,
+            (1920, 1080),
+            Some((1920, 1080)),
+            false,
+            SourcePoint { x: 0.0, y: 0.0 },
+        )
+        .expect("on canvas");
+        assert_eq!(without, (0.0, 0.0));
+        let scene = snapshot.scene.as_mut().unwrap();
+        scene.background = Some(EffectiveSceneBackground {
+            asset_id: "builtin-bg-01".to_string(),
+            managed_asset_path: "/managed/code-demo.webp".to_string(),
+            fit: BackgroundFit::Fill,
+            scale: 100.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur_px: 0.0,
+            dim_percent: 0.0,
+            saturation_percent: 100.0,
+            vignette_percent: 0.0,
+            visibility_percent: 20.0,
+            live: None,
+        });
+        // No picture loaded: no stage, as the CPU and Metal paths draw it.
+        let unloaded = point_canvas_position(
+            &snapshot,
+            (1920, 1080),
+            Some((1920, 1080)),
+            false,
+            SourcePoint { x: 0.0, y: 0.0 },
+        )
+        .expect("on canvas");
+        assert_eq!(unloaded, (0.0, 0.0));
+        // Loaded: the screen sits on the inset stage, and so does the ring.
+        let picture = CompositorImageSource {
+            image_path: "/managed/code-demo.webp".to_string(),
+            file_revision: Some("revision".to_string()),
+            width: Some(1),
+            height: Some(1),
+            rgba: Some(Arc::new(vec![255, 0, 0, 255])),
+            bgra: Some(Arc::new(vec![0, 0, 255, 255])),
+            content_revision: 1,
+            state: "live".to_string(),
+            message: None,
+        };
+        let staged = point_canvas_position(
+            &snapshot,
+            (1920, 1080),
+            Some((1920, 1080)),
+            picture_drawn(Some(&picture)),
+            SourcePoint { x: 0.0, y: 0.0 },
+        )
+        .expect("on canvas");
+        assert!(staged.0 > 0.0 && staged.1 > 0.0, "{staged:?}");
+    }
+
+    /// Plan 274 S1 (D6) and the Neon review: the ISO legs' inputs carry no
+    /// banners, so no Point mark, while the program leg of the same scene
+    /// carries the mark; the Screen ISO snapshot is the whole screen.
+    #[test]
+    fn the_iso_legs_never_carry_the_point_mark() {
+        use crate::focus_zoom::SourcePoint;
+        let snapshot = test_scene_snapshot(
+            LayoutPreset::ScreenCamera,
+            Some("screen-1"),
+            Some("camera-1"),
+        );
+        let frame = crate::say_point::PointFrame {
+            id: 1,
+            point: SourcePoint { x: 0.5, y: 0.5 },
+            size: None,
+            look: crate::protocol::PointLook::Circle,
+            opacity: 1.0,
+        };
+        assert!(
+            point_mark_draw(
+                Some(&frame),
+                Some(&snapshot),
+                (1920, 1080),
+                Some((1920, 1080)),
+                false
+            )
+            .is_some(),
+            "the program leg carries the mark"
+        );
+        for role in [SourceIsoRole::Screen, SourceIsoRole::Camera] {
+            let iso = source_iso_snapshot(Some(&snapshot), role).expect("iso snapshot");
+            let inputs = source_iso_render_inputs(7, (1920, 1080), Some(&iso), None, None, None);
+            assert!(
+                inputs.banners.is_empty(),
+                "{role:?} carries no banner and no mark"
+            );
+            assert!(inputs.caption_overlay.is_none() && inputs.buddy_leg.is_none());
+        }
+    }
+
+    /// Mac check G9p61 on #3278: the test pattern draws whole, never
+    /// through Focus zoom's crop, so a zoom never moves its ring; a screen
+    /// under the same zoom still carries the ring to the zoomed spot.
+    #[test]
+    fn point_mark_on_the_test_pattern_ignores_the_zoom_crop() {
+        use crate::focus_zoom::{FocusZoomFrame, SourcePoint};
+        let zoom = FocusZoomFrame {
+            level: 2.0,
+            centre: SourcePoint::CENTRE,
+        };
+        let point = SourcePoint { x: 0.25, y: 0.75 };
+        let mut pattern = test_scene_snapshot_with_selection(
+            LayoutPreset::ScreenOnly,
+            SourceSelection {
+                screen_id: None,
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: true,
+            },
+        );
+        let scene = pattern.scene.as_ref().unwrap();
+        let base = crate::focus_zoom::base_source_index(scene).expect("a base source");
+        assert_eq!(scene.sources[base].kind, SceneSourceKind::TestPattern);
+        crate::focus_zoom::apply_to_scene(pattern.scene.as_mut().unwrap(), zoom);
+        let on_pattern =
+            point_canvas_position(&pattern, (1920, 1080), None, false, point).expect("on canvas");
+        assert_eq!(on_pattern, (480.0, 810.0), "no crop: the unzoomed spot");
+        let mut screen = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        crate::focus_zoom::apply_to_scene(screen.scene.as_mut().unwrap(), zoom);
+        let on_screen =
+            point_canvas_position(&screen, (1920, 1080), Some((1920, 1080)), false, point)
+                .expect("on canvas");
+        // 2× around the middle: (0.25, 0.75) lands at the zoomed view's
+        // left and bottom edges.
+        assert_eq!(on_screen, (0.0, 1080.0));
+    }
+
+    /// Plan 274 S1: the ring goes under the banners (drawn first), so
+    /// captions, cards and banners stay on top.
+    #[test]
+    fn point_mark_draws_under_the_banners() {
+        let banner = BannerDraw {
+            bitmap: Arc::new(BannerBitmap {
+                width: 4,
+                height: 4,
+                bgra: Arc::new(vec![0; 64]),
+                revision: 1,
+            }),
+            slot: 7,
+            image: (4, 4),
+            rect: OverlayRect::new(0.0, 0.0, 0.1, 0.1),
+            opacity: 1.0,
+            scales_to_rect: false,
+        };
+        let mut mark = banner.clone();
+        mark.slot = point_mark_metal_slot();
+        let draws = with_point_mark(vec![banner.clone()], vec![mark]);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[0].slot, point_mark_metal_slot());
+        assert_eq!(draws[1].slot, 7);
+        assert_eq!(with_point_mark(vec![banner], Vec::new()).len(), 1);
     }
 
     #[test]
@@ -17981,6 +19557,26 @@ mod tests {
         // A stalled camera with no screen still repeats.
         let c = fp(Some(7), None);
         assert!(is_repeated_compositor_frame(Some(c), c));
+    }
+
+    /// Health's "App busy" reads this rate, for its own window only.
+    #[test]
+    fn late_pictures_count_once_a_tick_and_only_in_their_window() {
+        let mut late = LatePictures::default();
+        // Two seconds at 30 fps with nothing late: held, repeated or new.
+        for _ in 0..60 {
+            late.note_tick(false, false);
+        }
+        assert_eq!(late.per_second(2.0), 0.0);
+        // The graphics card was behind, a source was missed, and both at once.
+        late.note_tick(true, false);
+        late.note_tick(false, true);
+        late.note_tick(true, true);
+        late.note_skipped(1);
+        assert_eq!(late.per_second(2.0), 2.0);
+        late.start_window();
+        late.note_tick(false, false);
+        assert_eq!(late.per_second(2.0), 0.0);
     }
 
     #[test]
@@ -22525,6 +24121,156 @@ mod tests {
         assert_eq!(result.timings.yuv_frames_converted, 0);
     }
 
+    /// Neon review (#3282): a name said while no mark could show (here: no
+    /// scene with a screen on air) reads nothing and says nothing.
+    #[tokio::test]
+    async fn a_name_reads_nothing_while_no_mark_could_show() {
+        let state = test_state();
+        {
+            let compositor = state.compositor.lock().await;
+            compositor.point.set(&crate::protocol::PointSetParams {
+                enabled: Some(true),
+                listen: Some(crate::protocol::PointListen::PointingAndNames),
+                ..Default::default()
+            });
+            assert!(compositor.point.names_wanted());
+            assert!(!compositor.point_marks_can_show(false));
+        }
+        let Some(crate::say_point::PointCommand::Name { query, look }) =
+            crate::say_point::parse("the save button")
+                .into_iter()
+                .next()
+                .map(|phrase| phrase.command)
+        else {
+            panic!("a name");
+        };
+        let named = crate::say_point_ocr::find_and_mark(&state, query, look).await;
+        let expected = if crate::say_point_ocr::AVAILABLE {
+            crate::say_point_ocr::Named::OffAir
+        } else {
+            crate::say_point_ocr::Named::Ignored
+        };
+        assert_eq!(named, expected);
+    }
+
+    /// Plan 274 S1: the Point here key with the debug pointer at (0.25,
+    /// 0.75) draws the ring there on the published CPU frame, and only
+    /// there: the frame after `point.clear` differs from it inside the
+    /// ring's square and nowhere else, and the ring's middle is untouched.
+    #[tokio::test]
+    async fn the_point_ring_reaches_the_published_frame_at_the_pointer() {
+        const W: u32 = 320;
+        const H: u32 = 180;
+        let state = test_state();
+        let layout = crate::protocol::default_layout_settings();
+        let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
+            transition_ms: None,
+            sources: crate::protocol::SourceSelection {
+                screen_id: None,
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: true,
+            },
+            layout: layout.clone(),
+            video: Some(VideoSettings {
+                preset: VideoPreset::Custom,
+                width: W,
+                height: H,
+                fps: 30,
+                bitrate_kbps: 2000,
+            }),
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        {
+            let mut compositor = state.compositor.lock().await;
+            compositor.scene = Some(CompositorSceneSnapshot {
+                synthetic_hard_content: false,
+                selected_sources: None,
+                revision: 1,
+                scene: Some(scene),
+                layout,
+                active_screen: None,
+            });
+            compositor
+                .focus_zoom
+                .set_pointer_override(Some(crate::focus_zoom::SourcePoint { x: 0.25, y: 0.75 }));
+            // Reduce Motion: full opacity on the first tick.
+            compositor.point.set(&crate::protocol::PointSetParams {
+                reduce_motion: Some(true),
+                ..Default::default()
+            });
+            compositor.point.press(None);
+        }
+        let mut live_sources = CompositorLiveSources::default();
+        let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+        let publish = |live_sources: &mut CompositorLiveSources,
+                       render_cache: &mut CompositorRenderCache| {
+            publish_compositor_frame(
+                &state,
+                "point-test",
+                7,
+                W,
+                H,
+                live_sources,
+                render_cache,
+                None,
+                CompositorFrameConsumer::RawYuvEncoder,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                ChatOverlayLegs::OFF,
+                LiveBackgroundLeg::unmeasured(&mut None),
+                ProgramLeg::off(&mut ProgramLegState::default()),
+            );
+        };
+        let store = compositor_frame_store(&state).await;
+        let latest_y = |store: &CompositorFrameStore| {
+            let frame = store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .latest()
+                .expect("frame");
+            frame.bytes[..(W * H) as usize].to_vec()
+        };
+        publish(&mut live_sources, &mut render_cache);
+        let with_ring = latest_y(&store);
+        assert!(state.compositor.lock().await.point.clear());
+        publish(&mut live_sources, &mut render_cache);
+        let without = latest_y(&store);
+        let side = crate::overlay_raster::point_ring::point_ring_size(W, H).side as i64;
+        let (centre_x, centre_y) = (80_i64, 135_i64);
+        let mut changed = 0;
+        for y in 0..H as i64 {
+            for x in 0..W as i64 {
+                let at = (y * W as i64 + x) as usize;
+                if with_ring[at] != without[at] {
+                    changed += 1;
+                    assert!(
+                        (x - centre_x).abs() <= side / 2 + 1
+                            && (y - centre_y).abs() <= side / 2 + 1,
+                        "a change at ({x},{y}) is outside the ring's square"
+                    );
+                }
+            }
+        }
+        assert!(changed > 50, "the ring drew: {changed} pixels");
+        let middle = (centre_y * W as i64 + centre_x) as usize;
+        assert_eq!(
+            with_ring[middle], without[middle],
+            "the ring's middle is clear"
+        );
+    }
+
     async fn publish_native_preview_tick_without_gpu(
         state: &AppState,
         sequence: u64,
@@ -23777,6 +25523,68 @@ mod tests {
         assert_eq!(screen_change, None);
         assert!(sources.camera.is_none());
         assert!(sources.last_camera_frame.is_none());
+    }
+
+    /// Health's "App busy" (#3318): a tick is late when it went on without the
+    /// capture's newest picture, not when a blocking read still got it.
+    #[tokio::test]
+    async fn only_an_unrecovered_missed_read_makes_the_tick_late() {
+        let state = test_state();
+        let video = tiny_video();
+        crate::preview_screen::test_install_live_screen_generation(
+            &state,
+            "screen:screencapturekit:late-read",
+            7,
+            41,
+            &video,
+        )
+        .await;
+        let mut sources = CompositorLiveSources::refresh(&state).await;
+        assert!(sources.latest_screen_frame(true).is_some());
+        assert!(!sources.take_late_read(), "the read got the newest picture");
+        let source = sources.screen.clone().expect("screen source");
+        let frame_captured_at = |captured_at| {
+            crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
+                storage: crate::frame_store::FrameStorage::untracked(),
+                sequence: 1,
+                width: 1,
+                height: 1,
+                pixel_format: PreviewScreenPixelFormat::Bgra8,
+                metadata: (),
+                bytes: vec![0, 0, 0, 255],
+                source_iosurface: None,
+                source_pixel_buffer: None,
+                source_d3d11_texture: None,
+                recycle_pool: None,
+                captured_at,
+            })
+        };
+
+        // Dated ahead, so a slow test machine never ages it into a blocking
+        // read, which would wait for the lock held right here.
+        sources.last_screen_frame =
+            Some(frame_captured_at(Instant::now() + Duration::from_secs(60)));
+        let publishing = source.hold_store_for_test();
+        assert!(sources.latest_screen_frame(true).is_some());
+        drop(publishing);
+        assert!(sources.take_late_read(), "the tick drew the picture before");
+        assert!(!sources.take_late_read(), "a late read counts for one tick");
+
+        // An older picture: the tick waits for the lock and gets the newest.
+        sources.last_screen_frame = Some(frame_captured_at(
+            Instant::now() - COMPOSITOR_LIVE_SOURCE_CONTENDED_RECOVERY_AFTER * 2,
+        ));
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let capture = std::thread::spawn(move || {
+            let publishing = source.hold_store_for_test();
+            locked.send(()).expect("the test waits");
+            std::thread::sleep(Duration::from_millis(100));
+            drop(publishing);
+        });
+        is_locked.recv().expect("the store is locked");
+        assert!(sources.latest_screen_frame(true).is_some());
+        capture.join().expect("capture thread");
+        assert!(!sources.take_late_read(), "the miss was made good");
     }
 
     #[tokio::test]
@@ -26007,7 +27815,7 @@ mod tests {
 
         // Plan 269 (Neon review): Focus zoom on the user's scene (its test
         // pattern is a base source) before the check.
-        let supported = crate::focus_zoom_pointer::PLATFORM_SUPPORTED;
+        let supported = crate::focus_zoom_pointer::platform_supported();
         let zoom = set_focus_zoom(
             &state,
             crate::protocol::FocusZoomParams {
@@ -31470,18 +33278,18 @@ mod banner_tests {
         );
     }
 
-    /// Namespace 9 holds four slots (the four banners that may show); a
-    /// fifth slot id evicts the least recently drawn one. The Buddy's
-    /// namespace 7 keeps its single slot.
+    /// Namespace 9 holds six slots (the four banners that may show and the
+    /// Point mark's two); a seventh slot id evicts the least recently drawn
+    /// one. The Buddy's namespace 7 keeps its single slot.
     #[cfg(target_os = "macos")]
     #[test]
-    fn metal_keeps_four_banner_slots_and_evicts_the_least_recently_drawn() {
+    fn metal_keeps_six_banner_slots_and_evicts_the_least_recently_drawn() {
         let Some(mut gpu) = new_gpu_compositor(false) else {
             eprintln!("skipping: Metal compositor unavailable");
             return;
         };
         let namespace = crate::banner_prepare::BANNER_METAL_NAMESPACE;
-        let banners = (0..5)
+        let banners = (0..7)
             .map(|index| {
                 let mut banner = banner_row(&format!("slot-{index}"), 64, 32);
                 banner.horizontal = OverlayRect::new(0.05 * index as f64, 0.1, 0.2, 0.2);
@@ -31511,23 +33319,64 @@ mod banner_tests {
             )
             .expect("metal frame");
         };
-        compose(&mut gpu, 1, &draws_of(&[0, 1, 2, 3]));
-        compose(&mut gpu, 2, &draws_of(&[0, 1, 2, 3]));
-        assert_eq!(gpu.keyed_texture_uploads(), 4);
-        assert_eq!(gpu.keyed_slot_count(namespace), 4);
-        // A fifth banner takes the least recently drawn slot (banner 0 was
-        // drawn first on the last frame).
-        compose(&mut gpu, 3, &draws_of(&[4]));
-        assert_eq!(gpu.keyed_texture_uploads(), 5);
-        assert_eq!(gpu.keyed_slot_count(namespace), 4);
-        // Banner 4 is resident now; banner 0 must come back (evicting 1).
-        compose(&mut gpu, 4, &draws_of(&[4]));
-        assert_eq!(gpu.keyed_texture_uploads(), 5);
-        compose(&mut gpu, 5, &draws_of(&[0]));
+        // Four banners and the Point mark's two slots (plan 274 S1 and S3:
+        // the ring or the highlight's box, and its dim) fit at once.
+        compose(&mut gpu, 1, &draws_of(&[0, 1, 2, 3, 4, 5]));
+        compose(&mut gpu, 2, &draws_of(&[0, 1, 2, 3, 4, 5]));
         assert_eq!(gpu.keyed_texture_uploads(), 6);
-        compose(&mut gpu, 6, &draws_of(&[2, 3, 4, 0]));
-        assert_eq!(gpu.keyed_texture_uploads(), 6, "the four residents stay");
-        assert_eq!(gpu.keyed_slot_count(namespace), 4);
+        assert_eq!(gpu.keyed_slot_count(namespace), 6);
+        // A seventh takes the least recently drawn slot (0 was drawn first on
+        // the last frame).
+        compose(&mut gpu, 3, &draws_of(&[6]));
+        assert_eq!(gpu.keyed_texture_uploads(), 7);
+        assert_eq!(gpu.keyed_slot_count(namespace), 6);
+        // 6 is resident now; 0 must come back (evicting 1).
+        compose(&mut gpu, 4, &draws_of(&[6]));
+        assert_eq!(gpu.keyed_texture_uploads(), 7);
+        compose(&mut gpu, 5, &draws_of(&[0]));
+        assert_eq!(gpu.keyed_texture_uploads(), 8);
+        compose(&mut gpu, 6, &draws_of(&[2, 3, 4, 5, 6, 0]));
+        assert_eq!(gpu.keyed_texture_uploads(), 8, "the six residents stay");
+        assert_eq!(gpu.keyed_slot_count(namespace), 6);
+    }
+
+    /// Plan 274 S3: the Highlight look on Metal is two textures, uploaded
+    /// once: the box, and one dim pixel its four bands all draw from.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_draws_the_highlight_from_two_uploads() {
+        let Some(mut gpu) = new_gpu_compositor(false) else {
+            eprintln!("skipping: Metal compositor unavailable");
+            return;
+        };
+        let namespace = crate::banner_prepare::BANNER_METAL_NAMESPACE;
+        let snapshot =
+            super::tests::test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        let frame = crate::say_point::PointFrame {
+            id: 1,
+            point: crate::focus_zoom::SourcePoint { x: 0.5, y: 0.5 },
+            size: None,
+            look: crate::protocol::PointLook::Highlight,
+            opacity: 1.0,
+        };
+        let draws = point_mark_draws(
+            Some(&frame),
+            Some(&snapshot),
+            (WIDTH, HEIGHT),
+            Some((WIDTH, HEIGHT)),
+            false,
+        );
+        assert_eq!(draws.len(), 5);
+        for sequence in 1..=3 {
+            try_gpu_compose(
+                Some(&mut gpu),
+                &inputs(sequence, WIDTH, HEIGHT, None, None, None, None, &draws),
+                false,
+            )
+            .expect("metal frame");
+        }
+        assert_eq!(gpu.keyed_texture_uploads(), 2);
+        assert_eq!(gpu.keyed_slot_count(namespace), 2);
     }
 
     /// A `banner:<id>` draft with a transform moves that banner's picture on

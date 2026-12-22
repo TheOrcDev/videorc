@@ -318,6 +318,13 @@ fn map_order(pending: [Option<(u64, bool)>; STAGING_TEXTURES]) -> Vec<usize> {
     slots
 }
 
+/// Whether a frame composed at `now` is due a copy. Only a copy moves `last`,
+/// so a source whose frames land alternately either side of the interval
+/// loses every other one (plan 271).
+fn copy_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= READBACK_INTERVAL)
+}
+
 /// The slot a copy goes into: a free one, `next` first. `None` while every
 /// texture holds a copy not yet read: one finishes before the next is made.
 fn free_slot(taken: [bool; STAGING_TEXTURES], next: usize) -> Option<usize> {
@@ -468,10 +475,7 @@ impl WindowsD3d11CpuReadback {
     ) -> windows::core::Result<()> {
         let mut timings = WindowsD3d11ReadbackStepTimings::default();
         self.last_copy_step = timings;
-        let due = self
-            .last_copy
-            .is_none_or(|at| now.saturating_duration_since(at) >= READBACK_INTERVAL);
-        if !due {
+        if !copy_due(self.last_copy, now) {
             return Ok(());
         }
         if free_slot(self.taken(), self.next).is_none() {
@@ -944,6 +948,63 @@ mod tests {
             .copy(&context, &texture, 3, (16, 16), now + READBACK_INTERVAL)
             .unwrap();
         assert_eq!(readback.copies, 2, "the next copy is due");
+    }
+
+    /// Plan 271: how many copies the pace takes from `inputs` frames of a
+    /// steady `fps` source whose odd frames land `jitter_us` early.
+    fn copies_in_trace(fps: u64, jitter_us: u64, inputs: u64) -> u64 {
+        let start = Instant::now();
+        let mut last = None;
+        let mut copies = 0;
+        for i in 0..inputs {
+            let at_us = (i * 1_000_000 + fps / 2) / fps - (i % 2) * jitter_us;
+            let now = start + std::time::Duration::from_micros(at_us);
+            if copy_due(last, now) {
+                last = Some(now);
+                copies += 1;
+            }
+        }
+        copies
+    }
+
+    /// Plan 271 S1 pins today's rule before any change: 60 s of 30 fps
+    /// loses half its copies once the gaps alternate 29.3 and 37.3 ms.
+    #[test]
+    fn the_copy_pace_drops_every_other_frame_when_jitter_straddles_its_interval() {
+        assert_eq!(copies_in_trace(30, 0, 1_800), 1_800);
+        assert_eq!(copies_in_trace(30, 3_000, 1_800), 1_800);
+        assert_eq!(copies_in_trace(30, 4_000, 1_800), 900);
+        // At 60 fps every other frame is declined in any case.
+        for jitter_us in [0, 3_000, 4_000] {
+            assert_eq!(copies_in_trace(60, jitter_us, 3_600), 1_800);
+        }
+    }
+
+    #[test]
+    fn the_copy_pace_starts_fresh_and_never_catches_up_after_a_stall() {
+        let start = Instant::now();
+        assert!(
+            copy_due(None, start),
+            "a new readback copies its first frame"
+        );
+        let mut last = Some(start);
+        let mut copied = Vec::new();
+        for i in 0..30 {
+            let now = start
+                + std::time::Duration::from_secs(1)
+                + std::time::Duration::from_micros(i * 33_334);
+            if copy_due(last, now) {
+                copied.push(now);
+                last = Some(now);
+            }
+        }
+        assert_eq!(copied.len(), 30, "one copy per frame after the stall");
+        assert!(
+            copied
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] >= READBACK_INTERVAL),
+            "no burst to make up the stall"
+        );
     }
 
     /// #3113: the copy and the step each say which parts ran, for the media

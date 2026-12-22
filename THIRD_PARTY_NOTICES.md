@@ -70,3 +70,27 @@ Transport library by Haivision, https://github.com/Haivision/srt.
 - The library links OpenSSL 3 (Apache License 2.0) statically for SRT
   encryption, as the bundled FFmpeg does; the app's `libsrt/licenses/`
   carries OpenSSL's licence.
+
+## ONNX Runtime
+
+The Linux app runs its on-device models (plan 278 F3a) with ONNX Runtime by
+Microsoft, https://github.com/microsoft/onnxruntime.
+
+- Files: the Linux package's `resources/onnxruntime/`, Microsoft's unmodified
+  1.31.1 `onnxruntime-linux-x64` release library, fetched and checked against
+  its SHA-256 by `scripts/fetch-onnxruntime.mjs` (pin in
+  `vendor/onnxruntime/pin.json`).
+- Licence: MIT, in `resources/onnxruntime/LICENSE`; the libraries it includes
+  are listed with their licences in `resources/onnxruntime/ThirdPartyNotices.txt`,
+  and the archive and its SHA-256 are in `resources/onnxruntime/SOURCE.txt`.
+
+## PP-OCRv5 text recognition models
+
+Point on Linux (plan 274) finds words on the screen with two PP-OCRv5 mobile
+models by PaddlePaddle, https://github.com/PaddlePaddle/PaddleOCR, in the ONNX
+form RapidOCR publishes, https://github.com/RapidAI/RapidOCR (v3.10.0).
+
+- Files: not in the app. The model store downloads them on first use into
+  `models/point-ocr/` in the app data folder; their names, sizes, SHA-256 and
+  sources are in `crates/videorc-backend/models/manifest.json`.
+- Licence: Apache License 2.0; `LICENSE.txt` is downloaded with them.

@@ -4231,6 +4231,8 @@ export interface DiagnosticStats {
   captureRecoveryLastError?: string | null
   captureRecoveryLastDurationMs?: number | null
   previewRepeatedFrames: number
+  /** Pictures per second the compositor was late with (never a still picture). */
+  previewLateFps?: number
   previewSurfaceResizeCount: number
   previewLatencyMs?: number
   previewDroppedFrames: number

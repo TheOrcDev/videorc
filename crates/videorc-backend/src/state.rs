@@ -1372,6 +1372,8 @@ pub struct AppState {
     /// Plan 232: the latest frame of every showing HTML overlay, the targets
     /// main renders and what main reports about its pages.
     pub html_overlays: crate::html_overlay::HtmlOverlayService,
+    /// Plan 278 F3b: the on-device models downloaded on first use.
+    pub models: crate::model_store::ModelStore,
     /// PERF-02: finished image-banner assets for the cloud room's static
     /// graphics, reused while the banner file and size are unchanged.
     pub cloud_graphics_rasters: crate::cloud_graphics::BannerRasterCache,
@@ -1491,6 +1493,15 @@ impl AppState {
         database: Database,
     ) -> Self {
         let chat_image_dir = database.chat_image_cache_dir();
+        let models = {
+            let events = events.clone();
+            crate::model_store::ModelStore::beside(database.path(), move |models| {
+                let _ = events.send(ServerEvent::new(
+                    crate::model_store::MODELS_CHANGED_EVENT,
+                    models,
+                ));
+            })
+        };
         let oauth_store_path = (database.path().to_string_lossy() != ":memory:")
             .then(|| database.path().with_extension("oauth-pending.json"));
         // Plan 223: the watchdog's settings and the active takeover, read
@@ -1682,6 +1693,7 @@ impl AppState {
             buddy_sprite,
             banner_prepare: crate::banner_prepare::BannerPrepareService::new(),
             html_overlays: crate::html_overlay::HtmlOverlayService::default(),
+            models,
             cloud_graphics_rasters: crate::cloud_graphics::BannerRasterCache::default(),
             comment_highlight: crate::comment_highlight::new_comment_highlight_slot(),
             comment_highlight_commit: Arc::new(tokio::sync::Mutex::new(())),

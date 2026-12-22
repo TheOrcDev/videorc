@@ -38,6 +38,7 @@ pub mod speech;
 pub mod startup;
 pub mod status_item;
 pub mod tab_focus;
+pub mod thumbnails;
 pub mod titlebar;
 pub mod update_chip;
 pub mod update_feed;

@@ -262,8 +262,22 @@ export function summarizeAll(results) {
       pick(q, (r) => r.idleClips?.cpu.byRolePct.ffmpeg),
       2
     ),
+    // Linux only (`perf-gpui-linux.mjs`).
+    idleAppWakeupsPerSecond: summarize(pick(q, (r) => r.idle?.wakeupsPerSecond?.app)),
+    idleBackendWakeupsPerSecond: summarize(pick(q, (r) => r.idle?.wakeupsPerSecond?.backend)),
+    idleBackendReapedCpuPct: summarize(
+      pick(q, (r) => r.idle?.reapedChildrenPct?.backend),
+      2
+    ),
+    memoryAppAfterTourMb: summarize(pick(u, (r) => r.idleAfterTour?.memoryMb?.app)),
     memoryAppMb: summarize(pick(q, (r) => r.idle?.memoryMb.app)),
     memoryBackendMb: summarize(pick(q, (r) => r.idle?.memoryMb.backend)),
+    privateAppMb: summarize(pick(q, (r) => r.idle?.privateMb?.app)),
+    privateBackendMb: summarize(pick(q, (r) => r.idle?.privateMb?.backend)),
+    idlePreviewCommitsPerSecond: summarize(pick(q, (r) => r.idle?.preview?.commitsPerSecond)),
+    recordPreviewCommitsPerSecond: summarize(
+      pick(q, (r) => r.record?.window?.preview?.commitsPerSecond)
+    ),
     recordCpuPct: summarize(
       pick(q, (r) => r.record?.window?.cpu.totalPct),
       2
@@ -342,4 +356,52 @@ export function isCargoProfileBinary(binary) {
   const profile = parts.at(-2)
   const target = parts.at(-3)
   return target === 'target' && (profile === 'debug' || profile === 'release')
+}
+
+/**
+ * The checkout and cargo profile a `target/<profile>/` binary was built in.
+ * The bench may time another worktree's build, so its own `git rev-parse`
+ * does not name the code under test.
+ */
+export function cargoBinaryLayout(binary) {
+  if (!isCargoProfileBinary(binary)) return { checkout: null, profile: null }
+  const parts = String(binary).split(/([\\/]+)/)
+  // Drop `target`, the profile and the file name with their separators.
+  const checkout = parts.slice(0, -6).join('') || null
+  return { checkout, profile: parts.at(-3) }
+}
+
+/**
+ * The Python used for the Library seed (`cloneSessions`). Windows has no
+ * `python3` on a stock install (often a Store stub), so it uses the python.org
+ * launcher; `VIDEORC_SMOKE_PYTHON_PATH` names any interpreter instead.
+ */
+export function pythonCommand({ platform = process.platform, env = process.env } = {}) {
+  const override = env.VIDEORC_SMOKE_PYTHON_PATH
+  if (override) return { command: override, args: [] }
+  if (platform === 'win32') return { command: 'py', args: ['-3'] }
+  return { command: 'python3', args: [] }
+}
+
+/**
+ * Whether the binary is older than the checkout's HEAD commit: true means the
+ * binary may not be built from that HEAD. Null when either time is missing.
+ */
+export function binaryPredatesCheckoutHead({ binaryModifiedAt, headCommittedAt }) {
+  const modified = Date.parse(binaryModifiedAt)
+  const committed = Date.parse(headCommittedAt)
+  if (!Number.isFinite(modified) || !Number.isFinite(committed)) return null
+  return modified < committed
+}
+
+/**
+ * Stops a spawned app before its handshake, only while the child itself is
+ * still running: Windows reuses PIDs, so a saved PID of an exited child may
+ * name a stranger (the launcher's `treeExists` refuses the same way).
+ * `signal` is app-launcher's `signalProcessGroup`. Returns whether it signalled.
+ */
+export function stopSpawnedChild(child, signal) {
+  if (!child?.pid || child.exitCode != null || child.signalCode != null) return false
+  signal(child.pid, child, 'SIGTERM')
+  return true
 }

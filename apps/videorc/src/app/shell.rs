@@ -3443,6 +3443,8 @@ impl Render for Shell {
                                 .children(crate::ring_light::status_chip(cx))
                                 // Plan 269 S2: "Zoom 2×" while zoomed.
                                 .children(crate::focus_zoom::status_chip(cx))
+                                // Plan 274 S2: "Pointing" while a mark is up.
+                                .children(crate::point::status_chip(cx))
                                 .child(self.notices.clone()),
                         ),
                 )

@@ -44,7 +44,7 @@ use crate::livestream::cloud_status::CloudStatus;
 use crate::livestream::on_air::{cloud_phase_label, format_cloud_countdown};
 use crate::nav::PageId;
 use crate::notices::{MicrophoneNotice, MicrophonePhase, microphone_notice_title};
-use crate::scenes::model::{scene_layout_shows, using_visual_sources};
+use crate::scenes::model::{SavedScene, scene_layout_shows, using_visual_sources};
 use crate::scenes::window::{AppWindowFailure, SceneAppState, app_window_failure_copy};
 use crate::stream_manager::buddy::{CohostState, active_alerts, alert_label, presence_view};
 use crate::stream_manager::dashboard::CLOUD_PHASES;
@@ -281,7 +281,7 @@ pub fn start_blocked_reason_for(
     if !intent.record && !intent.stream {
         return Some(start_blocked_copy::NO_OUTPUT.to_string());
     }
-    if let Some(reason) = source_off_blocked_reason(snapshot) {
+    if let Some(reason) = start_source_blocked_reason(snapshot, intent) {
         return Some(reason);
     }
     let gate = |applies: bool, reason: &Option<String>| reason.clone().filter(|_| applies);
@@ -365,19 +365,7 @@ fn source_off_blocked_reason(snapshot: &StudioSnapshot) -> Option<String> {
     let visual = visual_in_use(snapshot);
     let (screen, camera) = scene_sources_turned_off(&visual, &snapshot.sources.devices.devices);
     let scenes = &snapshot.scenes;
-    let active = scenes
-        .on_stream_id
-        .as_deref()
-        .and_then(|id| scenes.scenes.iter().find(|scene| scene.id == id));
-    if screen
-        && let Some(active) = active
-        && let Some(name) = active
-            .visual
-            .get("sources")
-            .and_then(|sources| sources.get("app"))
-            .and_then(|app| app.get("name"))
-            .and_then(Value::as_str)
-    {
+    if screen && let Some((active, name)) = active_scene_app(snapshot) {
         // `app-${state && state !== 'ready' ? state : 'not-running'}`.
         let failure = match scenes.app_states.get(&active.id) {
             Some(SceneAppState::Failed(failure)) => *failure,
@@ -386,6 +374,101 @@ fn source_off_blocked_reason(snapshot: &StudioSnapshot) -> Option<String> {
         return Some(app_window_failure_copy(name, failure));
     }
     scene_source_off_blocked_reason(screen, camera).map(str::to_string)
+}
+
+/// W50 (owner, 2026-12-21: "I should be able to record as well if my
+/// camera is turned off"): which turned-off sources still block a start.
+///
+/// - Camera and screen both off (no camera, screen, window, test pattern or
+///   app scene chosen) is a voice take: Record records the microphone over
+///   the scene's background held still, so it needs a microphone; Go Live
+///   says why it waits (a stream with nothing to watch is not this change).
+/// - Camera off on a layout that also shows a screen records the screen, as
+///   the Preview shows it.
+/// - Screen set to None while a camera is on, and a camera-only layout with
+///   the camera off while a screen is chosen (the layout would draw nothing),
+///   still block in [`source_off_blocked_reason`]'s words.
+fn start_source_blocked_reason(
+    snapshot: &StudioSnapshot,
+    intent: SessionStartIntent,
+) -> Option<String> {
+    let visual = visual_in_use(snapshot);
+    if voice_take(snapshot) {
+        if intent.stream {
+            return Some(start_blocked_copy::VOICE_TAKE_NO_LIVE.to_string());
+        }
+        let microphone = snapshot
+            .settings
+            .capture_doc
+            .get("sources")
+            .and_then(|sources| sources.get("microphoneId"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        return (!microphone).then(|| start_blocked_copy::NOTHING_TO_RECORD.to_string());
+    }
+    let (screen, camera) = scene_sources_turned_off(&visual, &snapshot.sources.devices.devices);
+    let (shows_screen, _) = scene_layout_shows(&visual);
+    if camera && !screen && shows_screen && screen_source_chosen(&visual) {
+        return None;
+    }
+    source_off_blocked_reason(snapshot)
+}
+
+/// W50 review: a screen, a window, the test pattern or an app scene fills the
+/// screen slot. Sources nothing was chosen for yet are not "Screen on": Camera
+/// off there still blocks in [`source_off_blocked_reason`]'s words.
+fn screen_source_chosen(visual: &Value) -> bool {
+    let sources = visual.get("sources").unwrap_or(&Value::Null);
+    let chosen = |key: &str| {
+        sources
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+    };
+    chosen("screenId")
+        || chosen("windowId")
+        || sources.get("testPattern") == Some(&Value::Bool(true))
+        || sources
+            .get("app")
+            .is_some_and(|app| !app.is_null() && app != &Value::Bool(false))
+}
+
+/// The scene on stream and the app its picture is made for, when it is an
+/// app scene (plan 210 D1).
+fn active_scene_app(snapshot: &StudioSnapshot) -> Option<(&SavedScene, &str)> {
+    let scenes = &snapshot.scenes;
+    let active = scenes
+        .on_stream_id
+        .as_deref()
+        .and_then(|id| scenes.scenes.iter().find(|scene| scene.id == id))?;
+    let name = active
+        .visual
+        .get("sources")
+        .and_then(|sources| sources.get("app"))
+        .and_then(|app| app.get("name"))
+        .and_then(Value::as_str)?;
+    Some((active, name))
+}
+
+/// W50: a voice take in the sources in use, and the scene on stream is not an
+/// app scene whose window is missing (that keeps its own words).
+fn voice_take(snapshot: &StudioSnapshot) -> bool {
+    voice_take_sources(&visual_in_use(snapshot)) && active_scene_app(snapshot).is_none()
+}
+
+/// W50: the streamer turned the camera off and set Screen to None (the
+/// sources in use, so a chosen device wins over a stale Off), and no test
+/// pattern or app scene stands in for the screen: a take would carry only the
+/// microphone. Sources nothing was chosen for yet are not a voice take.
+pub fn voice_take_sources(visual: &Value) -> bool {
+    let sources = visual.get("sources").unwrap_or(&Value::Null);
+    let on = |key: &str| sources.get(key) == Some(&Value::Bool(true));
+    let present = |key: &str| {
+        sources
+            .get(key)
+            .is_some_and(|value| !value.is_null() && value != &Value::Bool(false))
+    };
+    on("cameraOff") && on("captureOff") && !on("testPattern") && !present("app")
 }
 
 /// The capture config's visual in use, as [`source_off_blocked_reason`]
@@ -430,6 +513,14 @@ pub fn preview_empty_reason(
     let shows_something = (shows_screen && !screen_off) || (shows_camera && !camera_off);
     if shows_something || !(screen_off || camera_off) {
         return None;
+    }
+    // W50: a voice take's card says what Record does (and why Go Live
+    // waits), or that there is nothing to record; the line under the
+    // buttons then leaves it to the card.
+    if voice_take(snapshot) {
+        return start_source_blocked_reason(snapshot, SessionStartIntent::RECORD).or_else(|| {
+            start_source_blocked_reason(snapshot, SessionStartIntent::livestream(false))
+        });
     }
     source_off_blocked_reason(snapshot)
 }
@@ -504,6 +595,10 @@ pub fn blocked_jump(snapshot: &StudioSnapshot, gates: &StartGates) -> Option<Blo
             label: OPEN_HEALTH_LABEL,
             page: PageId::Diagnostics,
         });
+    }
+    // W50: a voice take's line is about Sources, not Destinations.
+    if voice_take(snapshot) {
+        return None;
     }
     (gates.go_live.is_some() || !destinations_start_ready(snapshot, gates)).then_some(BlockedJump {
         label: OPEN_DESTINATIONS_LABEL,

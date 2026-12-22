@@ -40,6 +40,8 @@ mod highlight;
 mod images;
 mod marks;
 mod milestone;
+pub(crate) mod point_highlight;
+pub(crate) mod point_ring;
 pub(crate) mod text;
 
 #[cfg(test)]

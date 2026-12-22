@@ -32,6 +32,15 @@ pub fn now() -> Option<bool> {
     Some(unsafe { msg_send![&*workspace, accessibilityDisplayShouldIncreaseContrast] })
 }
 
+/// Reduce Motion now (System Settings → Accessibility → Display, one of the
+/// same display options), or `None` off the main thread or without AppKit.
+/// Point reads it (plan 274 S3: a mark and its Zoom look cut, never ease).
+pub fn reduce_motion_now() -> Option<bool> {
+    MainThreadMarker::new()?;
+    let workspace = workspace()?;
+    Some(unsafe { msg_send![&*workspace, accessibilityDisplayShouldReduceMotion] })
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]

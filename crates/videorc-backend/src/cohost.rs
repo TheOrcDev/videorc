@@ -6804,6 +6804,13 @@ impl CohostEngine {
         &self.settings
     }
 
+    /// Plan 274 (Neon re-review, #3278): a running session wants the
+    /// listen-only stream: listening on in Settings and the session's
+    /// consent. Point can hold the stream open without it.
+    pub(crate) fn holds_listen(&self) -> bool {
+        self.settings.listen && self.session.as_ref().is_some_and(|session| session.consent)
+    }
+
     pub fn snapshot(&self) -> CohostState {
         self.snapshot_with_lane(Instant::now())
     }
@@ -10841,6 +10848,12 @@ async fn publish_listening_under_fence(
 ) {
     let snapshot = {
         let mut engine = state.cohost.lock().await;
+        // Plan 274 (Neon re-review, #3278): the stream can stay open for
+        // Point after Sidekick stopped listening. Its news is then not
+        // Sidekick's, so it never overwrites `off` or `consent-required`.
+        if !engine.holds_listen() {
+            return;
+        }
         let Some(session) = engine.session.as_mut() else {
             return;
         };
@@ -10981,6 +10994,12 @@ pub(crate) async fn start_cohost_session_for_test(state: &AppState, session_id: 
         .start_session(session_id.to_string(), true, None, Instant::now());
 }
 
+/// Plan 274: whether a running Sidekick session wants the listen-only
+/// stream, so Point off leaves it open.
+pub(crate) async fn cohost_holds_listen(state: &AppState) -> bool {
+    state.cohost.lock().await.holds_listen()
+}
+
 pub async fn cohost_status(state: &AppState) -> CohostState {
     // The kill switches ride every state, Buddy running or not (plan 140).
     fresh_snapshot(state).await
@@ -11033,7 +11052,8 @@ pub async fn set_cohost_settings(
     save_session_report(state, report);
     if !next.enabled || !next.listen {
         crate::captions::retire_marker_voice(state).await;
-        if running.is_none() {
+        // Plan 274 S1: Point may still hold the listen-only stream.
+        if running.is_none() && !crate::captions::point_holds_listen(state).await {
             crate::captions::stop_listen(state).await;
         }
     }
@@ -11224,6 +11244,9 @@ pub(crate) async fn stop_cohost_if_premium_lapsed(state: &AppState) -> bool {
     if state.cohost.lock().await.session.is_none() {
         crate::captions::stop_listen(state).await;
     }
+    // Plan 274 (Neon review, #3278): saying "look at this" is Premium too;
+    // Point lets go of the stream and says why.
+    crate::captions::sync_listen_for_point(state).await;
     let reason = if crate::account::stored_session_token().is_some() {
         CohostReason::PremiumRequired
     } else {
@@ -17809,6 +17832,83 @@ mod tests {
                 .iter()
                 .all(|s| s["listening"].is_null())
         );
+    }
+
+    /// Plan 274 (Neon re-review, #3278): Point can keep the listen-only
+    /// stream open after Sidekick stopped listening. Its news then never
+    /// says Sidekick listens, and Sidekick no longer counts as holding the
+    /// stream, so Point off closes it.
+    #[tokio::test]
+    async fn a_stream_point_holds_never_says_sidekick_listens_once_it_stopped() {
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        let state_events = |events: &mut broadcast::Receiver<crate::protocol::ServerEvent>| {
+            let mut states = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if event.event == COHOST_STATE_EVENT {
+                    states.push(event.payload);
+                }
+            }
+            states
+        };
+        let listening_of = |engine: &CohostEngine| {
+            engine
+                .session
+                .as_ref()
+                .and_then(|session| session.listening.clone())
+        };
+
+        // No session: nothing holds the stream for Sidekick.
+        assert!(!cohost_holds_listen(&state).await);
+
+        // Listening on with consent: Sidekick holds it and hears its news.
+        {
+            let mut engine = state.cohost.lock().await;
+            engine.settings.listen = true;
+            engine.start_session("session-1".to_string(), true, None, Instant::now());
+        }
+        assert!(cohost_holds_listen(&state).await);
+        publish_listening(&state, CohostListening::on(None)).await;
+        assert_eq!(state_events(&mut events).len(), 1);
+
+        // Listening turned off while Point holds the stream: `off` stays.
+        {
+            let mut engine = state.cohost.lock().await;
+            engine.settings.listen = false;
+            engine.session.as_mut().unwrap().listening = Some(CohostListening::off());
+        }
+        assert!(!cohost_holds_listen(&state).await);
+        publish_listening(&state, CohostListening::on(None)).await;
+        assert!(state_events(&mut events).is_empty());
+        assert_eq!(
+            listening_of(&*state.cohost.lock().await),
+            Some(CohostListening::off())
+        );
+
+        // Listening on but consent revoked: `consent-required` stays.
+        let blocked = CohostListening::blocked(
+            "consent-required",
+            "Sidekick can hear you once cloud AI consent is on.",
+        );
+        {
+            let mut engine = state.cohost.lock().await;
+            engine.settings.listen = true;
+            let session = engine.session.as_mut().unwrap();
+            session.consent = false;
+            session.listening = Some(blocked.clone());
+        }
+        assert!(!cohost_holds_listen(&state).await);
+        publish_listening(&state, CohostListening::on(None)).await;
+        assert!(state_events(&mut events).is_empty());
+        assert_eq!(listening_of(&*state.cohost.lock().await), Some(blocked));
+
+        // So Point off closes the stream it held: Sidekick holds nothing.
+        let sidekick_holds = cohost_holds_listen(&state).await;
+        assert!(crate::captions::point_off_closes_listen(
+            true,
+            false,
+            sidekick_holds
+        ));
     }
 
     // --- Plan 068 S6: chat you haven't acknowledged ---------------------------

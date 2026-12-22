@@ -7,6 +7,11 @@
 //! never every frame, and stops while paused or off screen. GPUI can't
 //! transform an element, so the stream's bounce and breath (the motion
 //! envelope) aren't drawn here; the frames are.
+//!
+//! A pack's sheet is one large picture (the shipped one is 3200×5120, 65 MB
+//! decoded and as much again in the window's atlas). The preview keeps a copy
+//! its own size needs, and lets go of it when it closes or has been off
+//! screen for [`HIDDEN_KEEP`] (plan 280).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,8 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, Image, ImageFormat, ImageSource, KeyDownEvent, ObjectFit, Role, SharedString, Window,
-    div, img, prelude::*, px,
+    App, Context, Image, ImageFormat, ImageSource, KeyDownEvent, ObjectFit, RenderImage, Role,
+    SharedString, Subscription, SvgRenderer, Window, div, img, prelude::*, px,
 };
 use videorc_app_core::buddy::pet_pack::{self, Cell, read_manifest, read_pack_file, still_pack};
 use videorc_app_core::buddy::pet_player::{Pack, PetPlayer, REACTION_HOLD_MS, TICK_MS};
@@ -25,6 +30,8 @@ use videorc_kit::tokens::radius;
 use videorc_protocol::buddy_pet::BuddyMotionSettings;
 
 use super::{files, pictures};
+use crate::app::thumbnails::shrunk;
+use crate::screens::chat_media::release_render_image;
 
 /// `BUDDY_STILL_PACK_ID`: the pack id the preview takes for Still.
 pub const STILL_PACK_ID: &str = "still";
@@ -36,6 +43,11 @@ const STILL_STATES: [(&str, bool); 4] = [
     ("think", true),
 ];
 const LOAD_FAILED: &str = "Couldn't load the preview.";
+/// How long a hidden preview keeps its sheets, so a quick look at another
+/// page doesn't read them again.
+pub(super) const HIDDEN_KEEP: Duration = Duration::from_secs(30);
+/// Pixels a cell keeps for each point it is drawn at: a 2x display's.
+const CELL_DENSITY: f32 = 2.0;
 /// A creation's built moves, as `files::creation_file` names them.
 const CREATION_MANIFEST: &str = "pack/manifest.json";
 
@@ -48,11 +60,15 @@ pub fn bundled_root() -> PathBuf {
         .unwrap_or_else(|| videorc_app_core::bundled::current().buddy.clone())
 }
 
-/// One sheet of a pack, decoded once.
+/// One sheet of a pack, decoded once at the size the preview needs; `size`
+/// is the file's, which the cells are measured in.
 struct Sheet {
-    image: Arc<Image>,
+    picture: Arc<RenderImage>,
     size: (u32, u32),
 }
+
+/// Reads a pack again: off the main thread, any number of times.
+type ReadPack = Arc<dyn Fn(&SvgRenderer) -> Option<LoadedPack> + Send + Sync>;
 
 /// What the preview draws each frame from.
 enum Art {
@@ -81,6 +97,14 @@ pub struct PetPreview {
     /// The tick loop runs (one at a time).
     ticking: bool,
     epoch: Instant,
+    /// How the shown pack was read, to read it again after a long absence.
+    read_pack: Option<ReadPack>,
+    /// The sheets went while the preview was hidden.
+    unloaded: bool,
+    /// Counts the times it was hidden, so an old timer finds itself stale.
+    hidden_times: u64,
+    /// Lets go of the sheets when the preview closes.
+    released: Option<Subscription>,
 }
 
 impl PetPreview {
@@ -98,6 +122,10 @@ impl PetPreview {
             interactive: true,
             ticking: false,
             epoch: Instant::now(),
+            read_pack: None,
+            unloaded: false,
+            hidden_times: 0,
+            released: None,
         }
     }
 
@@ -140,8 +168,54 @@ impl PetPreview {
 
     /// The page is on screen (and the window shows): only then does it tick.
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        self.active = active;
+        let was_active = std::mem::replace(&mut self.active, active);
+        if was_active && !active {
+            self.unload_later(cx);
+        } else if active && std::mem::take(&mut self.unloaded) {
+            self.reload(cx);
+        }
         self.kick(cx);
+    }
+
+    /// Drops the sheets once the preview has been hidden for a while.
+    fn unload_later(&mut self, cx: &mut Context<Self>) {
+        self.hidden_times += 1;
+        let hidden = self.hidden_times;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HIDDEN_KEEP).await;
+            let _ = this.update(cx, |preview, cx| {
+                if !preview.active
+                    && preview.hidden_times == hidden
+                    && matches!(preview.art, Some(Art::Sheets { .. }))
+                {
+                    preview.drop_art(cx);
+                    preview.unloaded = true;
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the dropped sheets again. The player stays, so a pose Test holds
+    /// is still held.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if let (Some(key), Some(read)) = (self.key.clone(), self.read_pack.clone()) {
+            self.read(key, read, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn holds_sheets(&self) -> bool {
+        matches!(self.art, Some(Art::Sheets { .. }))
+    }
+
+    /// Lets go of what is drawn, the window's own copies of the sheets too.
+    fn drop_art(&mut self, cx: &mut App) {
+        if let Some(Art::Sheets { sheets, .. }) = self.art.take() {
+            for sheet in sheets.into_values() {
+                release_render_image(sheet.picture, cx);
+            }
+        }
     }
 
     pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
@@ -177,6 +251,9 @@ impl PetPreview {
         let pack = still_pack(&STILL_STATES);
         self.key = Some(key);
         self.error = None;
+        self.read_pack = None;
+        self.unloaded = false;
+        self.player = None;
         self.start(Art::Still(art), pack, cx);
     }
 
@@ -191,9 +268,19 @@ impl PetPreview {
         let key = format!("{persona_id}/{pack_id}");
         let write_root = user_data_dir.join(pictures::BUDDY_ASSETS_FOLDER);
         let (persona_id, pack_id) = (persona_id.to_string(), pack_id.to_string());
-        self.load(
+        let cell = self.cell_pixels();
+        self.show(
             key,
-            move || load_pack(&write_root, &bundled_root(), &persona_id, &pack_id),
+            Arc::new(move |svg: &SvgRenderer| {
+                load_pack(
+                    &write_root,
+                    &bundled_root(),
+                    &persona_id,
+                    &pack_id,
+                    cell,
+                    svg,
+                )
+            }),
             cx,
         );
     }
@@ -213,25 +300,46 @@ impl PetPreview {
         let write_root = user_data_dir.join(pictures::BUDDY_ASSETS_FOLDER);
         let folder = files::creation_file(user_data_dir, persona_id, build_id, CREATION_MANIFEST)
             .and_then(|manifest| manifest.parent().map(Path::to_path_buf));
-        self.load(key, move || load_pack_at(&folder?, &write_root), cx);
+        let cell = self.cell_pixels();
+        self.show(
+            key,
+            Arc::new(move |svg: &SvgRenderer| {
+                load_pack_at(folder.as_deref()?, &write_root, cell, svg)
+            }),
+            cx,
+        );
     }
 
-    /// Reads a pack off the main thread and plays it, unless `key` already
-    /// shows or a newer choice overtakes the read.
-    fn load(
-        &mut self,
-        key: String,
-        read: impl FnOnce() -> Option<LoadedPack> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
+    /// The pixels one cell is drawn at, at most.
+    fn cell_pixels(&self) -> u32 {
+        (self.size * CELL_DENSITY).ceil() as u32
+    }
+
+    /// Shows the pack `read` answers, unless `key` already shows. Hidden long
+    /// enough to have dropped its sheets, it reads them when it shows again.
+    fn show(&mut self, key: String, read: ReadPack, cx: &mut Context<Self>) {
         if self.key.as_deref() == Some(key.as_str()) {
             return;
         }
+        self.unloaded = false;
+        self.load(key, read, cx);
+    }
+
+    /// Shows a pack from the start.
+    fn load(&mut self, key: String, read: ReadPack, cx: &mut Context<Self>) {
         self.key = Some(key.clone());
-        self.art = None;
+        self.read_pack = Some(read.clone());
+        self.drop_art(cx);
         self.player = None;
         self.error = None;
-        let read = cx.background_spawn(async move { read() });
+        self.read(key, read, cx);
+    }
+
+    /// Reads a pack off the main thread and plays it, unless a newer choice
+    /// overtakes the read.
+    fn read(&mut self, key: String, read: ReadPack, cx: &mut Context<Self>) {
+        let svg = cx.svg_renderer();
+        let read = cx.background_spawn(async move { read(&svg) });
         cx.spawn(async move |this, cx| {
             let loaded = read.await;
             let _ = this.update(cx, |preview, cx| {
@@ -244,6 +352,7 @@ impl PetPreview {
                         preview.start(Art::Sheets { cells, sheets }, pack, cx)
                     }
                     None => {
+                        preview.player = None;
                         preview.error = Some(LOAD_FAILED.into());
                         cx.notify();
                     }
@@ -256,7 +365,9 @@ impl PetPreview {
     /// Nothing to show (no pack worn yet).
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.key = None;
-        self.art = None;
+        self.drop_art(cx);
+        self.read_pack = None;
+        self.unloaded = false;
         self.player = None;
         self.error = None;
         cx.notify();
@@ -272,11 +383,22 @@ impl PetPreview {
             (seed % 10_000) as f64 / 10_000.0
         });
         let now = self.now();
-        self.player = PetPlayer::new(pack, f64::from(self.size), self.motion, false, now, random);
+        if self.player.is_none() {
+            self.player =
+                PetPlayer::new(pack, f64::from(self.size), self.motion, false, now, random);
+        }
         if self.player.is_none() {
             self.error = Some(LOAD_FAILED.into());
         }
+        self.drop_art(cx);
         self.art = Some(art);
+        if self.released.is_none() {
+            self.released = Some(cx.on_release(|preview, cx| preview.drop_art(cx)));
+        }
+        if !self.active {
+            // Read while hidden: the clock starts now.
+            self.unload_later(cx);
+        }
         self.kick(cx);
         cx.notify();
     }
@@ -383,13 +505,36 @@ fn load_pack(
     bundled: &Path,
     persona_id: &str,
     pack_id: &str,
+    cell_pixels: u32,
+    svg: &SvgRenderer,
 ) -> Option<LoadedPack> {
     let (folder, root) = pet_pack::pack_folder(write_root, bundled, persona_id, pack_id)?;
-    load_pack_at(&folder, &root)
+    load_pack_at(&folder, &root, cell_pixels, svg)
 }
 
-/// The pack in `folder`, every file inside `root`.
-fn load_pack_at(folder: &Path, root: &Path) -> Option<LoadedPack> {
+/// The longest side a sheet of `size` keeps so its smallest cell still has
+/// `cell_pixels`.
+fn sheet_edge(size: (u32, u32), cells: &[Cell], sheet: &str, cell_pixels: u32) -> u32 {
+    let longest = size.0.max(size.1);
+    let smallest_cell = cells
+        .iter()
+        .filter(|cell| cell.sheet == sheet)
+        .map(|cell| (cell.rect[2] as f64).max(cell.rect[3] as f64))
+        .fold(f64::INFINITY, f64::min);
+    if !smallest_cell.is_finite() || smallest_cell <= f64::from(cell_pixels) {
+        return longest;
+    }
+    (f64::from(longest) * f64::from(cell_pixels) / smallest_cell).ceil() as u32
+}
+
+/// The pack in `folder`, every file inside `root`, its sheets decoded for
+/// cells of `cell_pixels`.
+fn load_pack_at(
+    folder: &Path,
+    root: &Path,
+    cell_pixels: u32,
+    svg: &SvgRenderer,
+) -> Option<LoadedPack> {
     let manifest = read_pack_file(folder, root, pet_pack::MANIFEST_FILE)?;
     let preview = read_manifest(&manifest)?;
     let mut sheets = BTreeMap::new();
@@ -401,10 +546,14 @@ fn load_pack_at(folder: &Path, root: &Path) -> Option<LoadedPack> {
         } else {
             ImageFormat::Webp
         };
+        let full = Image::from_bytes(format, bytes)
+            .to_image_data(svg.clone())
+            .ok()?;
+        let edge = sheet_edge(size, &preview.cells, name, cell_pixels);
         sheets.insert(
             name.clone(),
             Sheet {
-                image: Arc::new(Image::from_bytes(format, bytes)),
+                picture: shrunk(full, edge),
                 size,
             },
         );
@@ -489,7 +638,7 @@ fn cell_picture(cell: &Cell, sheet: &Sheet, size: f32) -> impl IntoElement {
     let [x, y, w, h] = cell.rect.map(|value| value as f32);
     let scale = size / w.max(h);
     let (left, top) = ((size - w * scale) / 2.0, (size - h * scale) / 2.0);
-    img(sheet.image.clone())
+    img(sheet.picture.clone())
         .absolute()
         .left(px(left - x * scale))
         .top(px(top - y * scale))
@@ -530,17 +679,136 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_bundled_pack_reads_from_the_resources() {
-        let root = bundled_root();
-        let loaded = load_pack(Path::new("/nonexistent"), &root, "p1", "bundled:buddy");
-        let (cells, sheets, pack) = loaded.expect("the shipped pack loads");
+    #[gpui::test]
+    fn the_bundled_pack_reads_at_the_size_it_is_drawn(cx: &mut TestAppContext) {
+        let svg = cx.update(|cx| cx.svg_renderer());
+        let load = |cell| {
+            load_pack(
+                Path::new("/nonexistent"),
+                &bundled_root(),
+                "p1",
+                "bundled:buddy",
+                cell,
+                &svg,
+            )
+            .expect("the shipped pack loads")
+        };
+        let (cells, sheets, pack) = load(320);
         assert!(!pack.frames.is_empty());
         assert!(cells.contains_key(&pack.neutral));
-        assert!(
-            sheets
-                .values()
-                .all(|sheet| sheet.size.0 > 0 && sheet.size.1 > 0)
-        );
+        for sheet in sheets.values() {
+            let kept = sheet.picture.size(0);
+            assert_eq!(sheet.size, (3200, 5120), "the cells' own measure");
+            assert_eq!((kept.width.0, kept.height.0), (1600, 2560));
+        }
+        // Test draws at 320 px: its cells need every pixel the file has.
+        let (_, sheets, _) = load(640);
+        for sheet in sheets.values() {
+            assert_eq!(sheet.picture.size(0).width.0, 3200);
+        }
+    }
+
+    /// Plan 280: a hidden preview lets go of its sheets after a while, not at
+    /// once, and reads them again when it shows.
+    #[gpui::test]
+    async fn a_hidden_preview_drops_its_sheets_and_reads_them_again(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (preview, window) = cx.add_window_view(|_, _| PetPreview::new(16., "memory-test"));
+        window.update(|_, cx| {
+            preview.update(cx, |preview, cx| {
+                preview.set_paused(true, cx);
+                preview.show_pack(Path::new("/nonexistent"), "p1", "bundled:buddy", cx);
+            })
+        });
+        let held = |window: &mut gpui::VisualTestContext| {
+            window.run_until_parked();
+            preview.read_with(window, |preview, _| preview.art.is_some())
+        };
+        assert!(held(window));
+        let active = |window: &mut gpui::VisualTestContext, active| {
+            window.update(|_, cx| {
+                preview.update(cx, |preview, cx| preview.set_active(active, cx));
+            })
+        };
+
+        // Back within the grace: the same sheets, and the old timer is stale.
+        active(window, false);
+        window.executor().advance_clock(HIDDEN_KEEP / 2);
+        assert!(held(window));
+        active(window, true);
+        window.executor().advance_clock(HIDDEN_KEEP);
+        assert!(held(window));
+
+        // Test holds a pose; it is still held after the sheets come back.
+        let frame = |window: &mut gpui::VisualTestContext| {
+            preview.read_with(window, |preview, _| {
+                preview
+                    .player
+                    .as_ref()
+                    .map(|player| player.frame().to_string())
+            })
+        };
+        let neutral = frame(window);
+        let pose = preview.read_with(window, |preview, _| {
+            let Some(Art::Sheets { cells, .. }) = &preview.art else {
+                panic!("sheets are shown");
+            };
+            cells
+                .keys()
+                .find(|id| Some(id.as_str()) != neutral.as_deref())
+                .cloned()
+                .unwrap()
+        });
+        window.update(|_, cx| {
+            preview.update(cx, |preview, cx| preview.set_pose(Some(&pose), false, cx));
+        });
+        let posed = frame(window);
+        assert_ne!(posed, neutral);
+
+        active(window, false);
+        window
+            .executor()
+            .advance_clock(HIDDEN_KEEP + Duration::from_secs(1));
+        assert!(!held(window), "hidden for good: the sheets went");
+        active(window, true);
+        assert!(held(window), "shown again: read again");
+        assert_eq!(frame(window), posed, "in the pose it was left in");
+    }
+
+    /// Left before the read finished (a quick look at the page): what arrives
+    /// while hidden goes after the same while.
+    #[gpui::test]
+    async fn sheets_read_while_hidden_go_too(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (preview, window) = cx.add_window_view(|_, _| PetPreview::new(16., "memory-test"));
+        window.update(|_, cx| {
+            preview.update(cx, |preview, cx| {
+                preview.set_paused(true, cx);
+                preview.show_pack(Path::new("/nonexistent"), "p1", "bundled:buddy", cx);
+                preview.set_active(false, cx);
+            })
+        });
+        let held = |window: &mut gpui::VisualTestContext| {
+            window.run_until_parked();
+            preview.read_with(window, |preview, _| preview.art.is_some())
+        };
+        assert!(held(window), "the read still lands");
+        window
+            .executor()
+            .advance_clock(HIDDEN_KEEP + Duration::from_secs(1));
+        assert!(!held(window));
+
+        // Shown again and left before that read lands, as a fast tour does.
+        window.update(|_, cx| {
+            preview.update(cx, |preview, cx| {
+                preview.set_active(true, cx);
+                preview.set_active(false, cx);
+            })
+        });
+        assert!(held(window));
+        window
+            .executor()
+            .advance_clock(HIDDEN_KEEP + Duration::from_secs(1));
+        assert!(!held(window));
     }
 }

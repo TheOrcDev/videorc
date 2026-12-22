@@ -211,6 +211,25 @@ setting's in `settings_page/mod.rs`.
   back to the list, {name}.", "Unlinked, {name}." and "Linked: {name} on
   {platform} and {name} on {platform}." (one name when both match); the
   wave says "Hey {name}!". Never promise chat: nothing in Community posts.
+- Point (plan 274) reads the same everywhere. The feature and its switch are
+  **Point**, under the Preview, with "Point settings" on its caret; the key
+  is **Point here** (in Settings → Shortcuts and ⌘K), and the chip
+  while a mark shows is **Pointing** (clicking it clears the mark). ⌘K reads
+  "Turn Point on", "Turn Point off", "Point here" and "Point settings". The
+  popover's rows are "Look" ("Circle", "Highlight", "Zoom"), "Hold",
+  "Listen for" ("Pointing phrases only", "Pointing and names") and "What
+  you can say", which lists only phrases that work today. Saying it is
+  Premium and the key is not, so the Premium line adds one sentence:
+  "Saying “look at this” is part of Videorc Premium. The Point here key
+  works without it.", with "View Premium". Every line that says saying it
+  can't work ends by saying the key still does. A choice not built yet is
+  shown off with "… comes in a later update." Names ("the Save button",
+  "line 40", "where it says …", "the error at the bottom") need "Pointing
+  and names"; where the screen can't be read yet that choice is off with
+  "Naming things on screen comes to this computer in a later update." A
+  name that finds no single place marks nothing and shows "Didn’t find
+  ‘{words}’" under the Point control for 3 s, seen only by the creator. The words live in `crates/videorc-app-core/src/studio/point.rs`, and its
+  tests pin them. Never "laser", "pointer mode", "annotate" or "wake word".
 - Premium, always the same sentence and action: "{Feature} is part of
   Videorc Premium." with one "View Premium" button.
 - Platform-true words come from the platform helpers, never a literal:

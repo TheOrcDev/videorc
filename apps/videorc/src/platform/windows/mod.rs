@@ -393,6 +393,15 @@ fn hwnd(window: &Window) -> OsResult<HWND> {
     Ok(handle.hwnd.get() as HWND)
 }
 
+/// Takes the window off screen without closing it (`SW_HIDE`).
+pub fn hide_window(window: &Window) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    if let Ok(hwnd) = hwnd(window) {
+        // SAFETY: a live window on this process's UI thread.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+    }
+}
+
 /// Set Windows' DWM immersive dark-mode attribute on `window`'s caption bar so
 /// Light/Dark/System theme changes keep every native title bar aligned with
 /// Videorc's appearance instead of sticking to Windows' OS theme.

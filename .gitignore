@@ -14,6 +14,9 @@ vendor/ffmpeg/linux-x64/
 vendor/libsrt/_build/
 vendor/libsrt/_src/
 vendor/libsrt/current/
+vendor/onnxruntime/_build/
+vendor/onnxruntime/linux-x64/
+vendor/onnxruntime/windows-x64/
 vendor/openssl/
 docs/acceptance/artifacts/
 

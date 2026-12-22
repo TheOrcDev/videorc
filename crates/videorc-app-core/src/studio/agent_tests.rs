@@ -1197,7 +1197,8 @@ async fn get_settings_names_the_folder_this_app_records_into() {
 }
 
 /// I14: `start_recording` and `go_live` refuse with the start-block rule's
-/// one fix (here the scene shows a camera and Camera is off), as Electron's
+/// one fix (here a camera-only scene with Camera off, which would draw
+/// nothing; W50 lets a screen scene record with Camera off), as Electron's
 /// `recordStart` answers `recordBlockedReason`, and nothing is sent to the
 /// backend.
 #[tokio::test]
@@ -1208,7 +1209,8 @@ async fn start_recording_and_go_live_answer_the_start_block_reason_and_start_not
 
     let backend = AgentFakeBackend::new(true);
     with_capture(&backend, |config| {
-        config["sources"]["cameraOff"] = json!(true)
+        config["sources"]["cameraOff"] = json!(true);
+        config["layout"]["layoutPreset"] = json!("camera-only");
     });
     let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
     studio.handle_event(ready_event()).await;

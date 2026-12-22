@@ -273,6 +273,14 @@ jobs:
           VIDEORC_BUNDLED_YOUTUBE_CLIENT_SECRET: ${{ secrets.VIDEORC_BUNDLED_YOUTUBE_CLIENT_SECRET }}
         run: pnpm release:preflight:linux -- --app "${VIDEORC_LINUX_RELEASE_APP}"
 
+      - name: Fetch the pinned ONNX Runtime
+        if: ${{ inputs.app == 'gpui' }}
+        # Plan 278 F3a: --appimage refuses a package without it. A step of its
+        # own, so the download never runs beside the sign-in secrets below.
+        run: |
+          pnpm onnxruntime:fetch
+          rm -rf vendor/onnxruntime/_build
+
       - name: Build unsigned GPUI Linux AppImage
         if: ${{ inputs.app == 'gpui' }}
         # Plan 262 B6 (Q8): builds the GPUI AppImage with the same bundled OAuth

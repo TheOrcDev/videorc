@@ -1454,6 +1454,161 @@ pub struct FocusZoomPointerParams {
     pub y: Option<f64>,
 }
 
+/// Plan 274 (Point): how a Point mark looks. Circle is the default (D3);
+/// Highlight and Zoom arrive in S3 and draw as Circle until then.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PointLook {
+    #[default]
+    Circle,
+    Highlight,
+    Zoom,
+}
+
+/// `point.set`: every field optional; a missing one keeps what the backend
+/// holds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PointSetParams {
+    /// Point on: "look at this" is heard while recording or live, and the
+    /// listen-only stream opens for it (plan 274 S1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<PointLook>,
+    /// How long a mark holds before it fades: 2, 3 or 5 s in the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_ms: Option<u32>,
+    /// Reduce Motion: a mark appears and disappears without easing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduce_motion: Option<bool>,
+    /// The cloud AI consent the app holds. Saying it goes through Sidekick's
+    /// listening, which sends the microphone to the transcription service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<bool>,
+    /// What Point listens for: pointing phrases only, or names too ("the
+    /// Save button", plan 274 S4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<PointListen>,
+}
+
+/// Plan 274 S4: what Point listens for.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PointListen {
+    /// "Look at this", "right here": the pointer.
+    #[default]
+    Pointing,
+    /// Also "the Save button", "line 40": the words on screen.
+    PointingAndNames,
+}
+
+/// `point.mark` (the Point here key): a mark at the pointer now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PointMarkParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<PointLook>,
+}
+
+/// Whether saying it works now, and why not.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PointHearing {
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Point as the backend holds it: the answer to `point.set`, `point.get`,
+/// `point.mark` and `point.clear`, and the `point.changed` event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PointStatus {
+    pub enabled: bool,
+    pub look: PointLook,
+    pub hold_ms: u32,
+    pub reduce_motion: bool,
+    /// Whether the Point here key would mark now.
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    /// A mark is on the picture now (the status bar's "Pointing" chip).
+    pub marking: bool,
+    pub hearing: PointHearing,
+    #[serde(default)]
+    pub listen: PointListen,
+    /// Whether this computer can read the words on screen for names
+    /// (plan 274 S4: macOS; Windows and Linux in S5).
+    #[serde(default)]
+    pub names_available: bool,
+}
+
+/// `test.point.utterance` (debug builds with the smoke switch only): hear
+/// `text` as if Sidekick's listening had just finished it. `agoSeconds` is
+/// how long ago it began (default 0.5), `durationSeconds` how long it took
+/// (default 0.4 s per word, at least 0.5).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PointUtteranceParams {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ago_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
+}
+
+/// `test.screenFrames.probe` (debug builds with the smoke switch only, plan
+/// 278 F1's screen side): read the screen's newest frame once, as Point
+/// does, and answer only coarse numbers: a `columns`×`rows` grid (default
+/// 16×9) of mean luma, row by row. Never a picture.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScreenFramesProbeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenFramesProbeResult {
+    /// Why nothing was read: `no-screen`, `hidden`, `no-frame` or
+    /// `unreadable`. The other fields are then zero or empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    /// The frame had no CPU bytes (macOS zero-copy) and was read from the
+    /// capture's own buffer.
+    pub zero_copy: bool,
+    pub columns: u32,
+    pub rows: u32,
+    pub luma: Vec<u8>,
+}
+
+/// `test.mlRuntime.probe` (debug builds with the smoke switch only, plan 278
+/// F3a): load the bundled ONNX Runtime and run the committed identity model.
+/// `version` and the identity's `input`/`output` when it ran; otherwise
+/// `unavailable` (a code) and the app's `reason`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MlRuntimeProbeResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// One frame of the Scene editor's live drag: the ghost rect of the dragged
 /// source plus the chrome to draw. Applied by the compositor at its snapshot
 /// choke point; never committed, never recorded. Without a `transform` the
@@ -4077,6 +4232,11 @@ pub struct DiagnosticStats {
     #[serde(default, skip_serializing_if = "optional_duration_ms_is_unavailable")]
     pub capture_recovery_last_duration_ms: Option<f64>,
     pub preview_repeated_frames: u64,
+    /// Pictures the compositor was late with in the last window, per second:
+    /// ticks it skipped, or drew without the source's newest picture. A tick
+    /// with nothing new to show (a still screen, a held picture) is not late.
+    #[serde(default)]
+    pub preview_late_fps: f64,
     pub preview_surface_resize_count: u64,
     pub preview_latency_ms: Option<u64>,
     pub preview_dropped_frames: u64,
@@ -5572,6 +5732,11 @@ pub struct SessionListItem {
     /// to an MP4, `failed` when that did not work. Absent on every other row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruption_recovery: Option<String>,
+    /// W50: a voice take, recorded with the camera and the screen both off.
+    /// The file is an MP4 whose picture is the scene's background held
+    /// still; the Library shows it with a waveform, not a poster.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub voice_only: bool,
 }
 
 /// Progress of a background recording finalization job.
@@ -6503,6 +6668,62 @@ pub struct SrtInputSetParams {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<SrtInputConnection>,
+}
+
+/// Why an on-device model is not here (plan 278 F3b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelFailure {
+    /// The storage could not be reached, or the connection kept dropping.
+    Offline,
+    /// The storage answered, but not with the file.
+    Server,
+    /// What arrived is not the file the app expects. It was deleted.
+    Checksum,
+    /// Not enough free space; nothing was downloaded.
+    DiskFull,
+    /// The file could not be written.
+    Disk,
+}
+
+/// Where one on-device model is (plan 278 F3b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum ModelStatus {
+    Missing,
+    /// `pct` is 0 to 99.
+    Downloading {
+        pct: u8,
+    },
+    Ready,
+    Failed {
+        reason: ModelFailure,
+    },
+}
+
+/// One on-device model. Never a path or a URL (plan 278 F3b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRow {
+    pub id: String,
+    pub name: String,
+    /// The feature that uses it, by its name in the app.
+    pub used_by: String,
+    pub bytes: u64,
+    pub status: ModelStatus,
+}
+
+/// `models.status`, `models.ensure`, `models.remove` and `models.changed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsState {
+    pub models: Vec<ModelRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelIdParams {
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

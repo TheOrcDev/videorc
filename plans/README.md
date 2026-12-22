@@ -1,5 +1,113 @@
 # Implementation Plans
 
+- 2026-12-22: [Plan 280](280-faster-lighter-smaller.md), the owner's ask
+  (W54): make Videorc faster, lighter on CPU and memory, and smaller. IN
+  PROGRESS, plan and slices together, one draft PR per slice. Part A is CPU,
+  memory and speed on macOS, Windows and Linux, measured with
+  `pnpm perf:gpui` (now on Linux too: exact CPU, wakeups a second, CPU by
+  thread). It carries on what plans 261 and 270 to 273 left open. Top
+  slice: the app lets go of pictures it no longer shows (#3302). Part B is
+  size.
+- 2026-12-21: [Plan 279](279-multi-camera.md), the owner's ask (W48):
+  "plan out multi camera for videorc". DECIDED, no code. Two to four local
+  cameras open at once on macOS, Windows and Linux (today: one camera per
+  scene, a singleton `AppState.preview_camera`, one compositor camera slot,
+  one Camera ISO, and no live camera switch on Linux). M1 twin cameras get
+  their own ids (Windows PnP instance path, Linux by-path; the smallest
+  slice), M2a and M2b a camera pool (risky), M3 a hot cut on every output in
+  the same frame, M4 USB topology read and modes planned and stepped down
+  before the bus fails (risky), M5 Dual split and Picture in picture, M6
+  freeform cameras in the scene editor, M7 per-camera ISO files on macOS
+  and Windows (risky), M8 cameras aligned to the slowest with a clap sync
+  check (risky), M9 effects and plan 278's readers per camera within a
+  budget, M10 the Windows D3D11 path drawing every camera (risky), M11
+  crop angles (plan 277 B1 folded in), M13 one build and smoke per
+  platform, then M12 Linux ISO files last (risky). The owner took all six
+  recommended answers (Q414-Q419): Free, cameras off air keep running,
+  align to the slowest, effects on two cameras on Mac and one elsewhere,
+  B-cam's B1 folded in (rest of 277 stays paused), Linux ISO built last.
+  Revised after Neon's review: camera-cut keys unset by default (⌃⌥1-9 are
+  the macOS scene slots), twins identified by PnP instance path and sysfs,
+  Windows D3D11 and ISO storage gaps closed, Linux ISO as FFmpeg per leg.
+- 2026-12-20: [Plan 278](278-camera-vision-foundation.md), Camera vision
+  foundation: the pieces plans 274-277 (and 258 S10/S11) each planned on
+  their own, owned once, after Neon's cross-plan reviews. PLANNED, no
+  code. F1 a frame reader: its camera side (CPU BGRA or the macOS
+  zero-copy pixel buffer, post-effect; a pre-effect grey tap on all three
+  camera publish points, NV12 and UYVY included, only if D2 allows) and its
+  screen side (one frame on demand from macOS zero-copy, the Windows D3D11
+  store or Linux bytes, refused while hidden); F2/F4 one shared
+  `camera_face` (Vision landmarks on macOS, YuNet on Windows and Linux);
+  F3a one ONNX Runtime for Windows and Linux (static CRT, signed by us,
+  loaded only by path, glibc-checked; none on macOS) and F3b a model store
+  with checksummed first-use downloads; F5 `local_stt` behind `captions.rs`
+  (SpeechAnalyzer on macOS 26+ with the 12.0 floor kept; a streaming
+  Zipformer and Silero in sherpa-onnx on the same runtime elsewhere); F6
+  one build and smoke per platform. D1-D4 taken as the recommended
+  defaults (the owner closed the page without choosing).
+- 2026-12-20: [Plan 277](277-b-cam.md), the owner's pick from the round 2
+  ideas ("lets plan out these 4"): B-cam, a second camera angle from the
+  one webcam. PLANNED, no code. Honest tiers: a reframed close-up is ready
+  now on every platform; a 2.5D side view from depth and the person matte
+  is a measured macOS spike; a true novel view (RealCam and the like) is
+  datacenter-only and only watched. B1 (about a week): one key, ⌃⌥B, hard
+  cuts the camera to a tight, off-centre close-up on every output, applied
+  at the compositor's choke point after Focus zoom; the Camera file stays
+  wide; B only ever narrows the creator's own camera crop. Then B2 face
+  follow (macOS), B3 a sharp capture, B4 auto cuts on emphasis with a cut
+  log, B5 face follow on Windows and Linux, B6 the side-view spike, B7 a
+  watch list, B8 one build and smoke on main. Face detection, the frame
+  reader, the ONNX runtime and on-device speech come from plan 278 (Camera
+  vision foundation). D1-D10 taken as the recommended defaults (the
+  owner closed the page without choosing).
+- 2026-12-20: [Plan 274](274-say-it-see-it.md), the owner's pick (W44,
+  round 2 idea 3): **Say it, see it**. While recording or live, the creator
+  says "look at this" or "the error at the bottom" and a ring, highlight or
+  zoom lands on that spot on every output. DECIDED 2026-12-20, no code.
+  S1 (about a week, macOS): pointing phrases from Sidekick's listening mark where the
+  pointer was when the word was said (a 4 s pointer history), plus a Point
+  here key; drawn once at the compositor choke point, the Screen file clean.
+  S2 Studio control, S3 Highlight and Zoom looks, S4 names by on-device OCR
+  (Vision through objc2), S5 Windows (Windows.Media.Ocr, the D3D11 mark) and
+  Linux (PP-OCRv5; Wayland names only), S6 on-device hearing, S7
+  accessibility names (later), S8 a research spike for things with no words,
+  S9 one build and smoke on main. From plan 278 (Camera vision
+  foundation): F1's screen side (`screen_frames.rs`) for S4/S5, F3a's ONNX
+  Runtime and F3b's model store for S5, F5's `local_stt` for S6; S1-S3
+  need none of them. Revised after Neon's reviews. The owner took
+  all eight recommended answers (D1-D8): the control is called Point (key
+  Point here), no wake word, Circle, Sidekick's stream first, Premium while
+  cloud and free once on-device, Screen file clean, Linux OCR models
+  downloaded (matches plan 278 D1), and a research spike only for things
+  with no words.
+- 2026-12-20: [Plan 275](275-paper-deck.md), the owner's pick (one of
+  four from "10 crazier things only Videorc could invent"): Paper deck, a
+  sheet of printed squares Videorc generates, read by a camera like a
+  Stream Deck. Cover a square for about half a second to switch scene,
+  record, mute, save a clip or run a takeover. Four AprilTag corner
+  markers find the sheet; a square is pressed when it stops looking like
+  itself (occlusion, as Vuforia's virtual buttons), pure Rust and
+  on-device; a press runs through the remote intents' debounce and
+  `execute_remote_intent` under a paper allowlist (never Go Live, End
+  livestream or Show screen). PLANNED, not built: S1 a six-square wall
+  strip on the scene camera (about a week), S2 remapping and 12 squares,
+  S3 an analysis-only desk camera (Desk View on a Mac), S4 draw your own,
+  R1 a fingertip check (research go/no-go), P1 a build and smoke per
+  platform. Depends on plan 278 (Camera vision foundation) for the camera
+  frame reader and, in R1, the `ort` runtime and model downloader. Neon's
+  review folded in. D1 to D8 DEFAULTED to the recommendations (the owner
+  closed the page without choosing).
+- 2026-12-20: [Plan 276](276-calm-light.md), the owner's pick (round 2
+  idea 8, W44): Calm light. Before Go Live the Ring light breathes slowly
+  (4 s in, 6 s out) with a pacer in the Studio, and the camera may read the
+  creator's pulse from the face (POS rPPG, on the computer, never saved or
+  sent) to say "You've settled". C1 the breathing guide with no camera (the
+  week-one slice), C2 the pulse reader on macOS, C3 the pulse in the card
+  and Go Live, C4 Windows and Linux, C5 under the countdown and the pacer
+  while live, C6 one build and smoke. C2 and C4 depend on plan 278 (Camera
+  vision foundation) for the face landmarks, the ort runtime and the
+  zero-copy frame reader. STOP gates: the POS patent question and the
+  health-data wording. PLANNED, no code; Neon's review folded in.
 - 2026-12-20: [Plan 268](268-video-takeovers-and-countdown.md), the
   owner's pick (Q374): play MP4/WebM intro, sponsor or B-roll videos with
   their sound on stream and in recordings, and a "Starting soon" countdown
@@ -26,6 +134,23 @@
   macOS, S2 the Studio control, S3 sharp capture, S4 both legs glide, S5
   Cut/Move with a speed, S6 Windows and Linux X11, S7 fades (later), S8 one
   build and smoke on main. D1-D11 built with the recommendations.
+- 2026-12-19: [Plan 270](270-windows-performance.md), the owner's ask:
+  Windows performance, recording and preview first, then shared wins. S1 in
+  PR #3130, S4 in PR #3120. S2 IN PROGRESS: `pnpm perf:gpui` runs on
+  Windows; first baseline 26% of a core idle with no source (30 unchanged
+  presents/s), and each preview frame spends 2.6 of its 4.3 ms rebuilding
+  the whole window, so cache the views around the Preview after Plan 272.
+  The display fixture (S2.3) and S3 are TODO. Startup, event volume and
+  Library scrolling reuse [Plan 261](261-make-the-app-100x-faster.md) S5, S4
+  and S7, remeasured on Windows. Three plans hang off it:
+  - [Plan 271](271-windows-preview-pacing.md): the 30 ms readback pace keeps
+    900 of 1,800 copies at 30 fps with ±4 ms jitter. S1 done (pinned by
+    tests); S2-S4 TODO.
+  - [Plan 272](272-static-preview.md): stop recomposing an unchanged Windows
+    preview, as Plan 261 S2 already does on macOS. READY.
+  - [Plan 273](273-playback-buffer-reuse.md): Library playback reuses the
+    frame store's buffers on Windows and Linux. Steps 1-3 done; step 4, the
+    hardware playback comparison, not run.
 - 2026-12-15: [Plan 264](264-camera-only-background-from-assets.md), the
   owner's ask: a background picture from Images behind the camera only, the
   screen recording left clean. Plan 258's camera picture already does it on

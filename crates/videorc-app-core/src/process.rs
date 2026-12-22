@@ -1381,7 +1381,22 @@ impl BackendProcess {
     /// SIGTERM, wait `grace`, SIGKILL, and an exact liveness check of every
     /// owned PID (never a process-table scan). PIDs that are not our child
     /// are signalled only while they still carry their recorded identity.
-    pub async fn stop(mut self, grace: Duration) -> Result<BackendStopReport> {
+    pub async fn stop(self, grace: Duration) -> Result<BackendStopReport> {
+        self.stop_signalling(grace, cfg!(unix)).await
+    }
+
+    /// [`Self::stop`], where `graceful_signal` says whether
+    /// [`Signal::Terminate`] asks the process to go or ends it at once. A
+    /// backend that answered the preparation is already exiting on its own:
+    /// it finishes its teardown and sends a waiting stream report. Windows
+    /// has only the hard kill, which would cut that off, so there it comes
+    /// after `grace`, as Electron's `stopBackendProcess` does it.
+    #[doc(hidden)]
+    pub async fn stop_signalling(
+        mut self,
+        grace: Duration,
+        graceful_signal: bool,
+    ) -> Result<BackendStopReport> {
         self.settled = true;
         let mut report = BackendStopReport {
             preparation: None,
@@ -1454,7 +1469,9 @@ impl BackendProcess {
 
         // SIGTERM reaches the backend's shutdown_signal; the cargo wrapper
         // forwards nothing, so signal every owned PID exactly.
-        self.owned.signal(&self.owned.all(), Signal::Terminate);
+        if graceful_signal || report.preparation.is_none() {
+            self.owned.signal(&self.owned.all(), Signal::Terminate);
+        }
         let status = match (self.exit_status, self.child.as_mut()) {
             (Some(status), _) => Some(status),
             (None, Some(child)) => match tokio::time::timeout(grace, child.wait()).await {

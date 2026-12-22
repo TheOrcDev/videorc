@@ -6,6 +6,7 @@
 //                     [--devguard <bin>] [--seed <sqlite>] [--budgets scripts/perf-gpui-budgets.json]
 //                     [--wait-min N]  (wait for another lane's Videorc to quit first)
 //                     [--camera fixture]  (dev backend beside the app: the fixture camera moves)
+//                     [--page-memory]  (Linux: the app's memory after each page's first visit)
 //                     [--ring-light on|visible]  (plan 263: the ring light on for every window;
 //                      `on` is the smoke's invisible presentation, `visible` draws it and is
 //                      attended only: it needs --attended)
@@ -19,11 +20,14 @@
 // - idle: CPU of the app, the backend and their children over a window with
 //   the Studio shown and the preview presenting (devices Off), whole-window
 //   redraws a second (`main-window-state.shellRenders`), memory
-//   (phys_footprint from `top`), and the backend's pushed events a second
+//   (macOS footprint, Windows working set and private bytes, Linux PSS plus
+//   wakeups a second and CPU by thread), and the backend's pushed events a second
 //   and bytes a second on a listener of its own.
 // - idle-pattern: the same with the test pattern moving in the preview.
 // - record: CPU while recording the test pattern (Space, as a person does);
 //   stop → final file ready; the backend's own stop phases.
+//   On Windows the report also includes the actual compositor/encoder route
+//   and a decoded file verdict. A pattern does not measure display capture.
 // - live: CPU while streaming the test pattern to a local RTMP listener
 //   (ffmpeg on 127.0.0.1, nothing leaves the machine).
 // - ui: click → new page rendered for every sidebar page, the whole-window
@@ -47,13 +51,26 @@ import {
   statSync,
   writeFileSync
 } from 'node:fs'
-import { loadavg } from 'node:os'
+import { cpus, loadavg, release } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { SMOKE_FIXTURE_CAMERA_DIR, launchDevApp } from './lib/app-launcher.mjs'
+import { SMOKE_FIXTURE_CAMERA_DIR, launchDevApp, signalProcessGroup } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
+import { analyzeRecording } from './lib/recording-analyzer.mjs'
+import { evaluateRecordingWallDuration } from './lib/recording-duration-gate.mjs'
 import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
+import {
+  checkWindowsApp,
+  labelPreviewBackstop,
+  sceneSwitchHeldReason,
+  takeOverrunFailures,
+  windowsHostInfo,
+  windowsMeasurement,
+  windowsPreviewProgress,
+  windowsRecordingSample,
+  windowsSnapshot
+} from './lib/perf-gpui-windows.mjs'
 import {
   checkBudgets,
   summarizeAll,
@@ -64,12 +81,25 @@ import {
   processTree,
   round,
   summarize,
-  isCargoProfileBinary
+  isCargoProfileBinary,
+  cargoBinaryLayout,
+  binaryPredatesCheckoutHead,
+  pythonCommand,
+  stopSpawnedChild
 } from './lib/perf-gpui-bench.mjs'
+import { appMemoryMb, linuxMeasurement, linuxSnapshot } from './lib/perf-gpui-linux.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
+const windows = process.platform === 'win32'
+const linux = process.platform === 'linux'
+const bundledTool = (tool) => {
+  const path = resolve('vendor/ffmpeg/windows-x64/bin', tool + '.exe')
+  return windows && existsSync(path) ? path : tool
+}
+const ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? bundledTool('ffmpeg')
+const ffprobePath = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? bundledTool('ffprobe')
 const ALL_PHASES = ['launch', 'idle', 'record', 'live', 'ui', 'library']
 
 function parseArgs(argv) {
@@ -91,6 +121,7 @@ function parseArgs(argv) {
     waitMin: 0,
     camera: 'none',
     ringLight: 'off',
+    pageMemory: false,
     attended: false
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -119,9 +150,21 @@ function parseArgs(argv) {
     else if (key === '--camera') args.camera = take()
     else if (key === '--ring-light') args.ringLight = take()
     else if (key === '--attended') args.attended = true
+    else if (key === '--page-memory') args.pageMemory = true
     else throw new Error(`perf:gpui: unknown argument ${key}`)
   }
   if (!args.binary) throw new Error('perf:gpui: --binary <release Videorc> is required')
+  if (windows && args.devguard) throw new Error('perf:gpui: --devguard needs POSIX process groups')
+  if (windows && argv.includes('--max-load'))
+    throw new Error('perf:gpui: --max-load needs a Unix load average')
+  if (
+    windows &&
+    args.budgets &&
+    resolve(args.budgets) === resolve('scripts/perf-gpui-budgets.json')
+  )
+    throw new Error('perf:gpui: the macOS budgets do not apply to Windows')
+  if (linux && args.budgets && resolve(args.budgets) === resolve('scripts/perf-gpui-budgets.json'))
+    throw new Error('perf:gpui: the macOS budgets do not apply to Linux')
   if (!['none', 'fixture'].includes(args.camera))
     throw new Error('perf:gpui: --camera is none or fixture')
   if (!['off', 'on', 'visible'].includes(args.ringLight))
@@ -149,12 +192,16 @@ function parseArgs(argv) {
     if (!ALL_PHASES.includes(phase)) throw new Error(`perf:gpui: unknown phase ${phase}`)
   }
   args.out = resolve(
-    args.out ?? join(process.cwd(), 'output', `perf-gpui-${new Date().toISOString().slice(0, 19)}`)
+    args.out ??
+      join(
+        windows ? 'target' : 'output',
+        `perf-gpui-${new Date().toISOString().slice(0, 19).replaceAll(':', '-')}`
+      )
   )
   return args
 }
 
-const load1 = () => round(loadavg()[0], 2)
+const load1 = () => (windows ? null : round(loadavg()[0], 2))
 
 /** What a Ctrl-C must stop: this run's own app, device guard and RTMP listener. */
 const cleanups = new Set()
@@ -173,6 +220,7 @@ function log(line) {
 
 /** Refuses to run beside another Videorc (the owner's app, another lane's). */
 function assertNoOtherVideorc() {
+  if (windows) return checkWindowsApp()
   const found = spawnSync('pgrep', ['-x', 'Videorc'], { encoding: 'utf8' })
   const pids = found.stdout.trim()
   if (pids) {
@@ -216,7 +264,7 @@ async function waitNoOtherVideorc(minutes) {
   let said = false
   for (;;) {
     try {
-      assertNoOtherVideorc()
+      await assertNoOtherVideorc()
       return
     } catch (error) {
       if (Date.now() > until) throw error
@@ -240,26 +288,50 @@ async function launch({ args, runDir, label, env = {} }) {
   }
   const lines = []
   const loadAtLaunch = load1()
-  const app = await launchDevApp({
-    env: {
-      VIDEORC_APP: 'gpui',
-      VIDEORC_GPUI_APP_BINARY: args.binary,
-      VIDEORC_SMOKE_COMMAND_SERVER: '1',
-      VIDEORC_SMOKE_STATE_DIR: stateDir,
-      VIDEORC_APP_DATA_DIR: appDataDir,
-      VIDEORC_USER_DATA_DIR: join(stateDir, 'profile'),
-      // No real camera or microphone ever. `--camera fixture` lists the
-      // committed fixture camera (a dev backend only: a release backend
-      // refuses it, and refuses test-pattern frames to the Preview).
-      VIDEORC_FIXTURE_CAMERA: args.camera === 'fixture' ? SMOKE_FIXTURE_CAMERA_DIR : '',
-      // The smoke run's ring light is invisible unless this asks (plan 263).
-      ...(args.ringLight === 'visible' ? { VIDEORC_RING_LIGHT_VISIBLE: '1' } : {}),
-      ...env
-    },
-    timeoutMs: 120000,
-    requiredMarkers: ['backend-ready', 'preview-motion-ready'],
-    onLine: (line) => lines.push(`${(performance.now() / 1000).toFixed(3)} ${line}`)
-  })
+  // Ctrl-C between spawn and readiness: the app is not in `cleanups` yet, so
+  // stop its own tree here, but only while the child is still running (an
+  // exited child's PID may be reused). Removed once the launch settles (`stop`
+  // takes over).
+  let spawnedChild = null
+  const stopBeforeReady = () => {
+    stopSpawnedChild(spawnedChild, signalProcessGroup)
+  }
+  let app
+  try {
+    app = await launchDevApp({
+      onSpawn: (_pid, child) => {
+        spawnedChild = child
+        cleanups.add(stopBeforeReady)
+      },
+      env: {
+        VIDEORC_APP: 'gpui',
+        VIDEORC_GPUI_APP_BINARY: args.binary,
+        VIDEORC_SMOKE_COMMAND_SERVER: '1',
+        VIDEORC_SMOKE_STATE_DIR: stateDir,
+        VIDEORC_APP_DATA_DIR: appDataDir,
+        VIDEORC_USER_DATA_DIR: join(stateDir, 'profile'),
+        // No real camera or microphone ever. `--camera fixture` lists the
+        // committed fixture camera (a dev backend only: a release backend
+        // refuses it, and refuses test-pattern frames to the Preview).
+        VIDEORC_FIXTURE_CAMERA: args.camera === 'fixture' ? SMOKE_FIXTURE_CAMERA_DIR : '',
+        // The smoke run's ring light is invisible unless this asks (plan 263).
+        ...(args.ringLight === 'visible' ? { VIDEORC_RING_LIGHT_VISIBLE: '1' } : {}),
+        ...env
+      },
+      timeoutMs: 120000,
+      requiredMarkers: ['backend-ready', 'preview-motion-ready'],
+      onLine: (line) => {
+        // The launcher consumes these handshakes. Never persist their tokens.
+        if (
+          !line.includes('[smoke] backend-ready') &&
+          !line.includes('[smoke] preview-motion-ready')
+        )
+          lines.push(`${(performance.now() / 1000).toFixed(3)} ${line}`)
+      }
+    })
+  } finally {
+    cleanups.delete(stopBeforeReady)
+  }
   const smoke = app.connections['preview-motion-ready']
   const backend = app.connections['backend-ready']
   // The app is up: from here a Ctrl-C or a failed connect stops it.
@@ -307,11 +379,6 @@ async function launch({ args, runDir, label, env = {} }) {
       }
     })
   }
-  const pids = () => ({
-    appPid,
-    backendPid,
-    tree: processTree(psSnapshot(), [appPid, backendPid])
-  })
   return {
     app,
     smoke,
@@ -321,7 +388,6 @@ async function launch({ args, runDir, label, env = {} }) {
     command,
     appPid,
     backendPid,
-    pids,
     stop,
     stateDir,
     appDataDir,
@@ -406,43 +472,69 @@ function eventCounter(ws) {
 }
 
 /** One measured window: CPU by role, redraws a second, events, memory, load. */
-async function measureWindow(session, seconds, { events } = {}) {
+async function measureWindow(session, seconds, { events, preview = false } = {}) {
   await session.command('main-window-focus').catch(() => undefined)
   await sleep(500)
+  const previewStart = windows && preview ? await previewSample(session) : null
   const loadBefore = load1()
   const statesBefore = await session.command('main-window-state').catch(() => null)
-  const before = psSnapshot()
+  const renderStart = performance.now()
+  const snapshot = () => {
+    if (windows) return windowsSnapshot()
+    if (linux) return linuxSnapshot([session.appPid, session.backendPid])
+    return psSnapshot()
+  }
+  const before = await snapshot()
   events?.start()
   const t0 = performance.now()
   await sleep(seconds * 1000)
-  const after = psSnapshot()
+  const after = await snapshot()
   const wall = (performance.now() - t0) / 1000
-  // The tree as it stands at the end, so a child started inside the window
-  // (an FFmpeg) counts from zero, as cpuBetween says.
-  const pids = {
-    appPid: session.appPid,
-    backendPid: session.backendPid,
-    tree: processTree(after, [session.appPid, session.backendPid])
-  }
   const statesAfter = await session.command('main-window-state').catch(() => null)
+  const renderSeconds = (performance.now() - renderStart) / 1000
   const eventStats = events?.stop(wall) ?? null
-  const cpu = cpuBetween(before, after, wall, pids)
-  const memory = footprintMb([session.appPid, session.backendPid])
+  const progress = previewStart
+    ? labelPreviewBackstop(
+        windowsPreviewProgress(previewStart, await previewSample(session)),
+        readBackendLog(session)
+      )
+    : null
+  const measurement = windows
+    ? windowsMeasurement(before, after, session)
+    : linux
+      ? linuxMeasurement(before, after, wall, session)
+      : macMeasurement(before, after, wall, session)
   const renders =
     typeof statesBefore?.shellRenders === 'number' && typeof statesAfter?.shellRenders === 'number'
-      ? round((statesAfter.shellRenders - statesBefore.shellRenders) / wall, 2)
+      ? round((statesAfter.shellRenders - statesBefore.shellRenders) / renderSeconds, 2)
       : null
   return {
-    seconds: round(wall, 1),
-    cpu,
+    ...measurement,
+    ...(progress ? { preview: progress } : {}),
+    seconds: round(measurement.seconds, 1),
     redrawsPerSecond: renders,
     windowVisible: statesAfter?.visible ?? null,
-    memoryMb: {
-      app: memory[String(session.appPid)] ?? null,
-      backend: memory[String(session.backendPid)] ?? null
-    },
     events: eventStats,
     load1: { before: loadBefore, after: load1() }
+  }
+}
+
+function macMeasurement(before, after, seconds, { appPid, backendPid }) {
+  const tree = processTree(after, [appPid, backendPid])
+  const memory = footprintMb([appPid, backendPid])
+  return {
+    seconds,
+    cpu: cpuBetween(before, after, seconds, { appPid, backendPid, tree }),
+    memoryMb: { app: memory[appPid] ?? null, backend: memory[backendPid] ?? null }
+  }
+}
+
+function readBackendLog(session) {
+  const path = findBackendLog(session.stateDir)
+  try {
+    return path ? readFileSync(path, 'utf8') : ''
+  } catch {
+    return ''
   }
 }
 
@@ -475,13 +567,95 @@ async function waitRecording(session, holds, budgetMs) {
   return holds(seen) ? seen : null
 }
 
+async function setClips(session, armed) {
+  if (!windows) {
+    await session.command('studio-replay-buffer', { armed }).catch(() => undefined)
+    return
+  }
+  const reply = await session.command('studio-replay-buffer', { armed })
+  if (reply?.armed !== armed) throw new Error('Clips switch was not acknowledged')
+  const until = performance.now() + 30000
+  do {
+    const ring = await session.rpc('replay.status')
+    if (armed ? ring?.state === 'on' && ring.replayOnly : ring?.state === 'off') return
+    await sleep(100)
+  } while (performance.now() < until)
+  throw new Error(`Clips did not switch ${armed ? 'on' : 'off'}`)
+}
+
+async function previewSample(session) {
+  const [surface, ring] = await Promise.all([
+    session.command('native-preview-surface-status'),
+    session.rpc('preview.cpu.status').catch(() => null)
+  ])
+  return {
+    atMs: performance.now(),
+    state: surface?.state,
+    message: surface?.message ?? null,
+    presented: surface?.presented,
+    presentedFrameId: surface?.presentedFrameId,
+    visible: surface?.bounds?.visible,
+    ring
+  }
+}
+
+const previewSuffix = (window) => (window.preview ? `, preview ${previewText(window.preview)}` : '')
+
+function previewText(preview) {
+  if (!preview) return 'n/a'
+  const rate = preview.commitsPerSecond === null ? '' : ` ${preview.commitsPerSecond} commits/s`
+  const reason = preview.reason ? ` (${preview.reason})` : ''
+  const ring = preview.ring ? ` ring ${JSON.stringify(preview.ring)}` : ''
+  return `${preview.state}${rate}${reason}${ring}`
+}
+
+async function recordingSample(session, sessionId) {
+  const [status, stats] = await Promise.all([
+    session.rpc('recording.status'),
+    session.rpc('diagnostics.stats')
+  ])
+  return windowsRecordingSample(status, stats, sessionId)
+}
+
+async function checkWindowsTake(record, { activeMs, heldMs }) {
+  const { before, after } = record
+  if (
+    !before?.targetFps ||
+    before.targetFps !== after.targetFps ||
+    before.compositor !== after.compositor ||
+    before.encoder !== after.encoder ||
+    before.d3d11?.generation !== after.d3d11?.generation
+  )
+    throw new Error('record: missing fps or recording route changed during the measurement')
+  const { metrics, verdict } = await analyzeRecording(record.file, {
+    ffmpegPath,
+    ffprobePath,
+    intendedFps: before.targetFps,
+    // The benchmark selects no microphone. The synthetic track is silent.
+    expectAudio: false
+  })
+  const failures = [
+    ...verdict.failures,
+    ...evaluateRecordingWallDuration({
+      expectedDurationMs: activeMs,
+      actualDurationSeconds: metrics.durationSeconds
+    }),
+    ...takeOverrunFailures({ heldMs, actualSeconds: metrics.durationSeconds })
+  ]
+  record.artifact = { metrics, warnings: verdict.warnings, failures, pass: failures.length === 0 }
+  if (failures.length) throw new Error(`record: ${failures.join(', ')}`)
+  log(
+    `file: ${metrics.width}x${metrics.height}, ${metrics.observedFrames} frames, ${metrics.uniqueFrameCount} unique, ${before.compositor} compositor, ${before.encoder ?? before.videoOutput ?? 'unknown encoder'}`
+  )
+}
+
 /**
  * Turns the bench's moving source on: the fixture camera, chosen by its own
  * id (never a selector-less pick, which can take a real camera), or the test
  * pattern. Answers what the scene's sources are.
  */
 async function enableSource(session, args) {
-  await session.command('studio-replay-buffer', { armed: false }).catch(() => undefined)
+  await setClips(session, false)
   if (args.camera !== 'fixture') {
     await session.command('enable-synthetic-source', { settleMs: 500 })
     return { kind: 'test-pattern', sources: { testPattern: true }, preset: 'screen-only' }
@@ -514,8 +688,8 @@ async function quietRun({ args, runDir, results }) {
     }
   }
   try {
-    r.launch = launchTimings(session)
     const first = await waitFirstPresent(session)
+    r.launch = launchTimings(session)
     r.launch.firstPresentMs = first.at ? round(first.at - session.app.spawnedAt, 0) : null
     if (!first.at) results.errors.push({ phase: 'launch', error: 'no preview frame within 20 s' })
     log(
@@ -535,10 +709,11 @@ async function quietRun({ args, runDir, results }) {
       log(`ring light: on, ${r.ringLight.presentation}, ${r.ringLight.panel?.bands} bands`)
     }
     if (args.phases.includes('idle')) {
+      if (windows) await setClips(session, false)
       await sleep(args.settleS * 1000)
-      r.idle = await measureWindow(session, args.idleS, { events })
+      r.idle = await measureWindow(session, args.idleS, { events, preview: true })
       log(
-        `idle: CPU ${percent(r.idle.cpu.totalPct)} % (${JSON.stringify(r.idle.cpu.byRolePct)}), redraws ${r.idle.redrawsPerSecond}/s, events ${r.idle.events.perSecond}/s ${r.idle.events.kbPerSecond} KB/s, mem ${JSON.stringify(r.idle.memoryMb)} (load ${r.idle.load1.before})`
+        `idle: CPU ${percent(r.idle.cpu.totalPct)} % (${JSON.stringify(r.idle.cpu.byRolePct)}), redraws ${r.idle.redrawsPerSecond}/s, events ${r.idle.events.perSecond}/s ${r.idle.events.kbPerSecond} KB/s, mem ${JSON.stringify(r.idle.memoryMb)}${previewSuffix(r.idle)} (load ${r.idle.load1.before})`
       )
       r.previewRuntime = await session.command('inspect-native-preview-runtime').catch(() => null)
     }
@@ -548,22 +723,22 @@ async function quietRun({ args, runDir, results }) {
       r.source = source.kind
       await sleep(args.settleS * 1000)
       if (args.phases.includes('idle')) {
-        r.idlePattern = await measureWindow(session, args.idleS, { events })
+        r.idlePattern = await measureWindow(session, args.idleS, { events, preview: true })
         r.previewPattern = await session.command('native-preview-surface-status').catch(() => null)
         log(
-          `idle+${source.kind}: CPU ${percent(r.idlePattern.cpu.totalPct)} % (${JSON.stringify(r.idlePattern.cpu.byRolePct)}), redraws ${r.idlePattern.redrawsPerSecond}/s, events ${r.idlePattern.events.perSecond}/s (load ${r.idlePattern.load1.before})`
+          `idle+${source.kind}: CPU ${percent(r.idlePattern.cpu.totalPct)} % (${JSON.stringify(r.idlePattern.cpu.byRolePct)}), redraws ${r.idlePattern.redrawsPerSecond}/s, events ${r.idlePattern.events.perSecond}/s${previewSuffix(r.idlePattern)} (load ${r.idlePattern.load1.before})`
         )
       }
       // The Clips ring is on by default: the same idle with it armed, so its
       // always-on encode shows.
       if (args.phases.includes('idle')) {
-        await session.command('studio-replay-buffer', { armed: true }).catch(() => undefined)
+        await setClips(session, true)
         await sleep(args.settleS * 1000)
-        r.idleClips = await measureWindow(session, args.idleS, { events })
-        await session.command('studio-replay-buffer', { armed: false }).catch(() => undefined)
+        r.idleClips = await measureWindow(session, args.idleS, { events, preview: true })
+        await setClips(session, false)
         await sleep(3000)
         log(
-          `idle+${source.kind}+Clips ring: CPU ${percent(r.idleClips.cpu.totalPct)} % (${JSON.stringify(r.idleClips.cpu.byRolePct)}), redraws ${r.idleClips.redrawsPerSecond}/s (load ${r.idleClips.load1.before})`
+          `idle+${source.kind}+Clips ring: CPU ${percent(r.idleClips.cpu.totalPct)} % (${JSON.stringify(r.idleClips.cpu.byRolePct)}), redraws ${r.idleClips.redrawsPerSecond}/s${previewSuffix(r.idleClips)} (load ${r.idleClips.load1.before})`
         )
       }
     }
@@ -573,14 +748,31 @@ async function quietRun({ args, runDir, results }) {
         const tStart = performance.now()
         // Selector-less Space: the key goes to the window, no accessibility tree.
         await ui.press('Space')
-        const started = await waitRecording(session, (s) => s?.state === 'recording', 15000)
+        const started = await waitRecording(
+          session,
+          (s) => s?.state === 'recording' && !s.replayOnly,
+          15000
+        )
         r.record = { startMs: started ? round(performance.now() - tStart, 0) : null }
         if (!started) {
           // Never measure an idle app as "recording": the phase fails by name.
           throw new Error('record: Space did not start a recording within 15 s')
         }
-        await sleep(5000)
-        r.record.window = await measureWindow(session, args.recS, { events })
+        const activeAt = performance.now()
+        try {
+          await sleep(5000)
+          if (windows) r.record.before = await recordingSample(session, started.sessionId)
+          r.record.window = await measureWindow(session, args.recS, { events, preview: true })
+          if (windows) r.record.after = await recordingSample(session, started.sessionId)
+        } catch (error) {
+          // A failed sample can arrive after the session ended. Space would
+          // start another take in that case, and a bare stop would end one
+          // that started since: name this take (plan 265).
+          await session
+            .rpc('session.stop', { expectedSessionId: started.sessionId }, 60000)
+            .catch(() => undefined)
+          throw error
+        }
         const tStop = performance.now()
         await ui.press('Space')
         const stopped = await waitRecording(session, (s) => s?.state !== 'recording', 60000)
@@ -595,6 +787,10 @@ async function quietRun({ args, runDir, results }) {
         if (!file) throw new Error('record: no final file within 120 s of Stop')
         r.record.file = file
         r.record.fileMb = file && existsSync(file) ? round(statSync(file).size / 1048576, 1) : null
+        if (windows) {
+          log(`record: preview ${previewText(r.record.window.preview)}`)
+          await checkWindowsTake(r.record, { activeMs: tStop - activeAt, heldMs: tStop - tStart })
+        }
         log(
           `record: start ${r.record.startMs} ms, CPU ${r.record.window.cpu.totalPct} % (${JSON.stringify(r.record.window.cpu.byRolePct)}), redraws ${r.record.window.redrawsPerSecond}/s, stop ack ${r.record.stopAckMs} ms, stop→file ${r.record.stopToFileMs} ms`
         )
@@ -618,9 +814,8 @@ async function liveWindow({ session, args, events, source }) {
   const port = 19000 + Math.floor(Math.random() * 900)
   const sinkDir = join(session.stateDir, 'rtmp-sink')
   mkdirSync(sinkDir, { recursive: true })
-  const ffmpeg = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
   const listener = spawn(
-    ffmpeg,
+    ffmpegPath,
     [
       '-y',
       '-nostdin',
@@ -637,7 +832,7 @@ async function liveWindow({ session, args, events, source }) {
       'null',
       '-'
     ],
-    { stdio: ['ignore', 'ignore', 'pipe'] }
+    { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
   )
   const stopListener = () => {
     if (listener.exitCode === null) listener.kill('SIGTERM')
@@ -764,8 +959,8 @@ async function uiRun({ args, runDir, results }) {
   const ui = createUiDriver(session.smoke, { app: 'gpui' })
   const r = { pages: {}, pagesInApp: {}, frameBuild: {}, keystroke: [], sceneSwitch: [] }
   try {
-    r.launch = launchTimings(session)
     await ui.waitFor(RECORD, { timeoutMs: 20000 })
+    r.launch = launchTimings(session)
     r.launch.interactiveMs = round(performance.now() - session.app.spawnedAt, 0)
     log(`launch (ui): interactive Studio ${r.launch.interactiveMs} ms`)
     await sleep(args.settleS * 1000)
@@ -792,6 +987,22 @@ async function uiRun({ args, runDir, results }) {
     const pages = await sidebarPages(ui)
     r.pageNames = pages
     const studio = pages.find((name) => /studio/i.test(name)) ?? 'Studio'
+    // One slow visit a page first, so what each page keeps has a name. Off by
+    // default: it warms every page the tour below times.
+    if (args.pageMemory && linux) {
+      const app = () => appMemoryMb(session.appPid)
+      r.pageMemoryMb = [{ page: 'launch', ...app() }]
+      for (const name of pages) {
+        await ui.click(navRow(name))
+        await sleep(2500)
+        r.pageMemoryMb.push({ page: name, ...app() })
+      }
+      await ui.click(navRow(studio))
+      await sleep(500)
+      log(
+        `ui: app memory by first visit: ${r.pageMemoryMb.map((m) => `${m.page} ${m.anonymous}`).join(', ')} MB anonymous`
+      )
+    }
     for (let repeat = 0; repeat < args.pageRepeats; repeat += 1) {
       for (const name of pages) {
         if (name === studio) continue
@@ -905,8 +1116,10 @@ async function uiRun({ args, runDir, results }) {
       r.sceneSwitch.push({ ackMs: round(ack, 1), presentedMs: round(presented, 1) })
       await sleep(400)
     }
+    const held = sceneSwitchHeldReason(r.sceneSwitch, readBackendLog(session))
+    if (held) r.sceneSwitchHeld = held
     log(
-      `ui: page switch median ${summarize(Object.entries(r.pages).flatMap(([, v]) => v)).median} ms, keystroke median ${summarize(r.keystroke).median} ms, scene switch presented median ${summarize(r.sceneSwitch.map((s) => s.presentedMs)).median} ms`
+      `ui: page switch median ${summarize(Object.entries(r.pages).flatMap(([, v]) => v)).median} ms, keystroke median ${summarize(r.keystroke).median} ms, scene switch presented ${r.sceneSwitchHeld ? `not measured (${r.sceneSwitchHeld})` : `median ${summarize(r.sceneSwitch.map((s) => s.presentedMs)).median} ms`}`
     )
     r.guardTripped = session.guardTripped()
   } finally {
@@ -922,7 +1135,7 @@ async function libraryRun({ args, runDir, results }) {
   try {
     const isolation = await seedSession.command('inspect-backend-state-isolation', {})
     dbPath = isolation?.databasePath ?? isolation?.paths?.database ?? null
-    await seedSession.command('studio-replay-buffer', { armed: false }).catch(() => undefined)
+    await setClips(seedSession, false)
     await seedSession.command('enable-synthetic-source', { settleMs: 500 })
     await sleep(2000)
     const ui = createUiDriver(seedSession.smoke, { app: 'gpui' })
@@ -990,7 +1203,7 @@ async function libraryRun({ args, runDir, results }) {
   results.library.push(r)
 }
 
-/** Copies the newest recording's row N-1 times, with new ids (a python3 -I sqlite3 script). */
+/** Copies the newest recording's row N-1 times, with new ids (a Python -I sqlite3 script). */
 function cloneSessions(dbPath, n) {
   const script = `
 import sqlite3, sys, uuid
@@ -1007,10 +1220,19 @@ for i in range(int(sys.argv[2]) - 1):
 db.commit()
 print(db.execute("select count(*) from sessions").fetchone()[0])
 `
-  const result = spawnSync('python3', ['-I', '-c', script, dbPath, String(n)], {
-    encoding: 'utf8'
-  })
-  if (result.status !== 0) throw new Error(`library seed failed: ${result.stderr}`)
+  const python = pythonCommand()
+  const result = spawnSync(
+    python.command,
+    [...python.args, '-I', '-c', script, dbPath, String(n)],
+    { encoding: 'utf8' }
+  )
+  if (result.error || result.status !== 0) {
+    const detail = [result.error?.message, result.stderr].filter(Boolean).join(' ').trim()
+    throw new Error(
+      `library seed failed: could not run "${[python.command, ...python.args].join(' ')}" (${detail || `exit ${result.status}`}). ` +
+        'Install Python 3 (on Windows, the python.org launcher `py -3`) or set VIDEORC_SMOKE_PYTHON_PATH.'
+    )
+  }
   return Number(result.stdout.trim())
 }
 
@@ -1018,17 +1240,53 @@ async function main() {
   const args = parseArgs(process.argv.slice(2))
   mkdirSync(args.out, { recursive: true })
   const results = { quiet: [], ui: [], library: [], errors: [] }
+  const layout = cargoBinaryLayout(args.binary)
+  const binaryGit = (...gitArgs) =>
+    layout.checkout
+      ? spawnSync('git', ['-C', layout.checkout, ...gitArgs], { encoding: 'utf8' }).stdout?.trim()
+      : ''
+  const binaryModifiedAt = statSync(args.binary).mtime.toISOString()
+  const binaryCheckoutHeadCommittedAt = binaryGit('log', '-1', '--format=%cI') || null
   const meta = {
     binary: args.binary,
+    // The bench script's own revision. The `binaryCheckout*` fields are
+    // checkout metadata, not verified build provenance: they describe the
+    // checkout the binary sits in, which may have moved on since the build.
+    // binaryPathProfile is the Cargo profile folder the binary sits in (e.g.
+    // `release`), path-derived, not a verified property of the build.
     git: spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
+    binaryCheckoutHead: binaryGit('rev-parse', 'HEAD') || null,
+    binaryCheckoutHeadCommittedAt,
+    // Tracked edits that may or may not be in the build.
+    binaryCheckoutDirty: layout.checkout
+      ? Boolean(binaryGit('status', '--porcelain', '--untracked-files=no'))
+      : null,
+    binaryModifiedAt,
+    binaryPredatesCheckoutHead: binaryPredatesCheckoutHead({
+      binaryModifiedAt,
+      headCommittedAt: binaryCheckoutHeadCommittedAt
+    }),
+    binaryPathProfile: layout.profile,
+    windowsHost: windows ? await windowsHostInfo() : null,
     startedAt: new Date().toISOString(),
     args: { ...args, binary: undefined },
-    loadAtStart: loadavg(),
-    host: spawnSync('sysctl', ['-n', 'machdep.cpu.brand_string'], {
-      encoding: 'utf8'
-    }).stdout.trim()
+    platform: process.platform,
+    osRelease: release(),
+    memoryMetric: windows ? 'workingSet' : linux ? 'pss' : 'phys_footprint',
+    loadAtStart: windows ? null : loadavg(),
+    host:
+      windows || linux
+        ? cpus()[0]?.model
+        : execFileSync('sysctl', ['-n', 'machdep.cpu.brand_string'], {
+            encoding: 'utf8'
+          }).trim()
   }
   log(`out ${args.out}; load ${load1()}; ${meta.host}`)
+  if (meta.binaryPredatesCheckoutHead) {
+    log(
+      'warning: the binary is older than its checkout HEAD commit, so it may not match that HEAD. Rebuild before comparing.'
+    )
+  }
   for (let run = 0; run < args.runs; run += 1) {
     const runDir = join(args.out, `run-${run + 1}`)
     mkdirSync(runDir, { recursive: true })
@@ -1063,7 +1321,7 @@ async function main() {
   collect(results)
   const loaded = loads.some((value) => typeof value === 'number' && value > args.maxLoad)
   meta.finishedAt = new Date().toISOString()
-  meta.loaded = loaded
+  meta.loaded = windows ? null : loaded
   meta.guardBreaches = guardBreaches
   let budgets = null
   if (args.budgets) {
