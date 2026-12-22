@@ -1,5 +1,18 @@
 # Implementation Plans
 
+- 2026-12-22: [Plan 281](281-teleprompter-in-notes.md), the owner's ask
+  (W59): a teleprompter in Notes. PLANNED, no code; waits for the owner's
+  word (Point first). Play in the Notes window scrolls the script past a
+  reading line at a pace in words a minute, redrawing only when the text has
+  moved a whole device pixel (at most 3 points of one core on the M4, nothing
+  when paused). S1 Play, with Notes on the Mac confirmed out of the capture
+  before its text shows; S2 start with Record, global keys, phone, Stream
+  Deck, agents; S3 look and place under the camera; S4 several scripts and
+  cues; S5 waits when you stop talking (any language, no model); S6 retake
+  points for Clean cut, headings as markers, scene cues; S7 follows your
+  words, on-device only, on plan 278's F5 (not built yet); S8 mirror and a
+  second display; S9 one build and smoke. Linux can't hide the text and says
+  so. Four questions are with the owner (D1-D4).
 - 2026-12-22: [Plan 280](280-faster-lighter-smaller.md), the owner's ask
   (W54): make Videorc faster, lighter on CPU and memory, and smaller. IN
   PROGRESS, plan and slices together, one draft PR per slice. Part A is CPU,
