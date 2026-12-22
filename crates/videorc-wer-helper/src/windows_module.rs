@@ -11,12 +11,13 @@ use windows::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE,
 };
 use windows::Win32::System::Diagnostics::Debug::{
-    EXCEPTION_POINTERS, GetErrorMode, MINIDUMP_EXCEPTION_INFORMATION,
-    MiniDumpWithIndirectlyReferencedMemory, MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules,
-    MiniDumpWriteDump, ReadProcessMemory, SEM_NOGPFAULTERRORBOX, SetErrorMode, THREAD_ERROR_MODE,
+    EXCEPTION_POINTERS, GetErrorMode, MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE,
+    MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules, MiniDumpWriteDump, ReadProcessMemory,
+    SEM_NOGPFAULTERRORBOX, SetErrorMode, THREAD_ERROR_MODE,
 };
 use windows::Win32::System::ErrorReporting::{
-    WER_FAULT_REPORTING, WER_FAULT_REPORTING_NO_UI, WER_RUNTIME_EXCEPTION_INFORMATION,
+    WER_FAULT_REPORTING, WER_FAULT_REPORTING_FLAG_NO_HEAP_ON_QUEUE,
+    WER_FAULT_REPORTING_FLAG_NOHEAP, WER_FAULT_REPORTING_NO_UI, WER_RUNTIME_EXCEPTION_INFORMATION,
     WerRegisterRuntimeExceptionModule, WerSetFlags,
 };
 use windows::Win32::System::Registry::{
@@ -73,23 +74,46 @@ pub fn register(helper_dll: &Path, dump_directory: &Path) -> Result<u32, String>
     Ok(inherited_mode)
 }
 
+/// Minidump flags shared by `windows_crash_dump.rs` and this WER helper.
+///
+/// Omits `MiniDumpWithIndirectlyReferencedMemory` and all heap/data-segment
+/// flags so text read from the user's screen never lands in crash dumps while
+/// stacks, thread info, and loaded/unloaded modules (including CodeView PDB
+/// records) stay intact.
+pub const fn crash_dump_type() -> MINIDUMP_TYPE {
+    let dump_type = MINIDUMP_TYPE(MiniDumpWithUnloadedModules.0 | MiniDumpWithThreadInfo.0);
+    assert!(dump_type.0 == crate::CRASH_DUMP_TYPE_BITS);
+    dump_type
+}
+
+/// Keeps WER headless and asks Windows Error Reporting not to attach heap
+/// memory dumps for this process (either immediately or when queued).
+pub fn disable_wer_heap_dumps() {
+    const FLAGS: u32 = WER_FAULT_REPORTING_FLAG_NOHEAP.0
+        | WER_FAULT_REPORTING_NO_UI
+        | WER_FAULT_REPORTING_FLAG_NO_HEAP_ON_QUEUE;
+    const _: () = assert!(FLAGS == crate::WER_NO_HEAP_FLAGS_BITS);
+    // SAFETY: plain process-wide WER flag update.
+    let _ = unsafe { WerSetFlags(WER_FAULT_REPORTING(FLAGS)) };
+}
+
 /// A registered module is only called when WER reports the crash at all,
 /// and WER skips a process whose error mode carries SEM_NOGPFAULTERRORBOX.
 /// That mode is inherited: a child of `cargo test` starts with 0x3 and its
 /// heap-corruption crash left no report and no dump until the bit was
 /// cleared (the packaged Electron app hands its backend 0x8001, which lacks
-/// it, so this matters for dev and smoke launches). Only that bit is cleared (critical-error boxes
-/// stay suppressed), and WER is told never to show UI for this process, so a
-/// crash can not sit on a "stopped working" dialog while the supervisor waits
-/// to restart it. Returns the inherited mode.
+/// it, so this matters for dev and smoke launches). Only that bit is cleared
+/// (critical-error boxes stay suppressed), and WER is told never to show UI
+/// or collect heap dumps for this process. Returns the inherited mode.
 fn let_wer_report_this_process() -> u32 {
     // SAFETY: plain process-wide flag reads and writes.
-    unsafe {
+    let inherited = unsafe {
         let inherited = GetErrorMode();
         SetErrorMode(THREAD_ERROR_MODE(inherited & !SEM_NOGPFAULTERRORBOX.0));
-        let _ = WerSetFlags(WER_FAULT_REPORTING(WER_FAULT_REPORTING_NO_UI));
         inherited
-    }
+    };
+    disable_wer_heap_dumps();
+    inherited
 }
 
 /// Removes `helper_dll` from the HKCU list (tests clean up their own entry).
@@ -279,10 +303,9 @@ unsafe fn write_crash_dump(
         ExceptionPointers: std::ptr::from_ref(&pointers).cast_mut(),
         ClientPointers: BOOL::from(false),
     };
-    // Same contents as the in-process dump, so both read alike in WinDbg.
-    let dump_type = MiniDumpWithUnloadedModules
-        | MiniDumpWithThreadInfo
-        | MiniDumpWithIndirectlyReferencedMemory;
+    // Same contents as the in-process dump, so both read alike in WinDbg and
+    // neither pulls heap or indirectly referenced memory.
+    let dump_type = crash_dump_type();
     // SAFETY: WER's process handle, our file handle, locals for the rest.
     let written = unsafe {
         MiniDumpWriteDump(

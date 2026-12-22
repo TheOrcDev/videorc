@@ -29,6 +29,26 @@ pub const REGISTRATION_VERSION: u32 = 1;
 /// UTF-16 units for the dump directory, its NUL included.
 pub const DUMP_DIRECTORY_CAPACITY: usize = 520;
 
+/// `MINIDUMP_TYPE` bits shared by both `windows_crash_dump.rs` and
+/// `videorc_wer_helper.dll`: `MiniDumpWithUnloadedModules` (`0x20`) |
+/// `MiniDumpWithThreadInfo` (`0x1000`).
+///
+/// Heap and indirectly referenced memory flags (such as
+/// `MiniDumpWithIndirectlyReferencedMemory`, `MiniDumpWithFullMemory`, and
+/// `MiniDumpWithDataSegs`) are intentionally excluded so screen text read by
+/// Point (and other heap data) never lands in `backend-dumps\*.dmp`. Thread
+/// stacks, CPU contexts, exception records, loaded/unloaded modules, and
+/// CodeView PDB records stay intact so crashes still symbolicate.
+pub const CRASH_DUMP_TYPE_BITS: i32 = 0x0000_0020 | 0x0000_1000;
+
+/// `WerSetFlags` bits for `videorc-backend`: `WER_FAULT_REPORTING_FLAG_NOHEAP`
+/// (`0x1`) | `WER_FAULT_REPORTING_NO_UI` (`0x20`) |
+/// `WER_FAULT_REPORTING_FLAG_NO_HEAP_ON_QUEUE` (`0x40`).
+///
+/// Keeps WER headless and asks Windows Error Reporting not to attach heap dumps
+/// when it handles a backend crash.
+pub const WER_NO_HEAP_FLAGS_BITS: u32 = 0x0000_0001 | 0x0000_0020 | 0x0000_0040;
+
 /// What the backend hands WER as the module context. WerFault reads it out of
 /// the crashed process with `ReadProcessMemory`, so it is plain data with a
 /// fixed layout and every bit pattern valid.
@@ -83,7 +103,174 @@ pub fn helper_dump_file_name(pid: u32) -> String {
 mod windows_module;
 
 #[cfg(windows)]
-pub use windows_module::{forget_helper_module, register};
+pub use windows_module::{crash_dump_type, disable_wer_heap_dumps, forget_helper_module, register};
+
+/// Pure minidump inspection and marker helpers used by crash-dump tests across
+/// `videorc-wer-helper` and `videorc-backend`.
+pub mod minidump {
+    const SIGNATURE: u32 = u32::from_le_bytes(*b"MDMP");
+    const THREAD_LIST_STREAM: u32 = 3;
+    const MODULE_LIST_STREAM: u32 = 4;
+    const EXCEPTION_STREAM: u32 = 6;
+    const UNLOADED_MODULE_LIST_STREAM: u32 = 14;
+    const THREAD_INFO_LIST_STREAM: u32 = 17;
+
+    /// `MINIDUMP_THREAD` size in `minidumpapiset.h` (`#[repr(C, packed(4))]`).
+    const THREAD_ENTRY_SIZE: usize = 48;
+    /// `MINIDUMP_MODULE` size in `minidumpapiset.h` (`#[repr(C, packed(4))]`).
+    const MODULE_ENTRY_SIZE: usize = 108;
+
+    /// Structural summary of a Windows minidump (`MDMP`) file, enough to verify
+    /// that stacks, modules, CodeView PDB records, and exception info survived
+    /// without needing WinDbg on the test host.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MinidumpSummary {
+        pub flags: u64,
+        pub exception_code: Option<u32>,
+        pub threads_with_stack: usize,
+        pub modules_count: usize,
+        pub modules_with_cv_record: usize,
+        pub has_thread_info: bool,
+        pub has_unloaded_modules: bool,
+    }
+
+    fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+        let end = offset.checked_add(4)?;
+        Some(u32::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+    }
+
+    fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+        let end = offset.checked_add(8)?;
+        Some(u64::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+    }
+
+    fn has_range(bytes: &[u8], rva: usize, size: usize) -> bool {
+        size > 0 && rva.checked_add(size).is_some_and(|end| end <= bytes.len())
+    }
+
+    /// Parses the header and key streams of a Windows minidump.
+    pub fn parse_summary(bytes: &[u8]) -> Option<MinidumpSummary> {
+        if read_u32(bytes, 0)? != SIGNATURE {
+            return None;
+        }
+        let streams = read_u32(bytes, 8)? as usize;
+        let directory = read_u32(bytes, 12)? as usize;
+        let flags = read_u64(bytes, 24)?;
+        let mut summary = MinidumpSummary {
+            flags,
+            exception_code: None,
+            threads_with_stack: 0,
+            modules_count: 0,
+            modules_with_cv_record: 0,
+            has_thread_info: false,
+            has_unloaded_modules: false,
+        };
+        for index in 0..streams {
+            let entry = directory.checked_add(index.checked_mul(12)?)?;
+            let stream_type = read_u32(bytes, entry)?;
+            let data_size = read_u32(bytes, entry.checked_add(4)?)? as usize;
+            let rva = read_u32(bytes, entry.checked_add(8)?)? as usize;
+            if data_size == 0 || !has_range(bytes, rva, data_size) {
+                continue;
+            }
+            match stream_type {
+                EXCEPTION_STREAM => {
+                    // ThreadId (u32), alignment (u32), ExceptionRecord.ExceptionCode (u32).
+                    summary.exception_code = read_u32(bytes, rva.checked_add(8)?);
+                }
+                THREAD_LIST_STREAM => {
+                    let count = read_u32(bytes, rva)? as usize;
+                    let list_start = rva.checked_add(4)?;
+                    for i in 0..count {
+                        let thread = list_start.checked_add(i.checked_mul(THREAD_ENTRY_SIZE)?)?;
+                        if thread.checked_add(THREAD_ENTRY_SIZE)? > bytes.len() {
+                            break;
+                        }
+                        // Stack: StartOfMemoryRange (u64 @ 24), DataSize (u32 @ 32), Rva (u32 @ 36).
+                        let stack_size = read_u32(bytes, thread + 32)? as usize;
+                        let stack_rva = read_u32(bytes, thread + 36)? as usize;
+                        if has_range(bytes, stack_rva, stack_size) {
+                            summary.threads_with_stack += 1;
+                        }
+                    }
+                }
+                MODULE_LIST_STREAM => {
+                    let count = read_u32(bytes, rva)? as usize;
+                    let list_start = rva.checked_add(4)?;
+                    for i in 0..count {
+                        let module = list_start.checked_add(i.checked_mul(MODULE_ENTRY_SIZE)?)?;
+                        if module.checked_add(MODULE_ENTRY_SIZE)? > bytes.len() {
+                            break;
+                        }
+                        summary.modules_count += 1;
+                        // CvRecord: DataSize (u32 @ 76), Rva (u32 @ 80).
+                        let cv_size = read_u32(bytes, module + 76)? as usize;
+                        let cv_rva = read_u32(bytes, module + 80)? as usize;
+                        if has_range(bytes, cv_rva, cv_size) {
+                            summary.modules_with_cv_record += 1;
+                        }
+                    }
+                }
+                THREAD_INFO_LIST_STREAM => {
+                    summary.has_thread_info = data_size >= 4;
+                }
+                UNLOADED_MODULE_LIST_STREAM => {
+                    summary.has_unloaded_modules = data_size >= 4;
+                }
+                _ => {}
+            }
+        }
+        Some(summary)
+    }
+
+    pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    }
+
+    /// Searches `haystack` for `marker` encoded as UTF-8, UTF-16LE, or UTF-16BE.
+    pub fn contains_marker(haystack: &[u8], marker: &str) -> bool {
+        if contains_bytes(haystack, marker.as_bytes()) {
+            return true;
+        }
+        let utf16le: Vec<u8> = marker.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        if contains_bytes(haystack, &utf16le) {
+            return true;
+        }
+        let utf16be: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        contains_bytes(haystack, &utf16be)
+    }
+
+    /// Generates a deterministic 32-character invented marker onto the heap so
+    /// the marker string never appears in static binary data (`.rdata`).
+    pub fn build_test_marker(salt: u32) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let mut out = String::with_capacity(32);
+        let mut state = salt ^ 0x9E37_79B9;
+        for _ in 0..32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let idx = ((state >> 16) as usize) % ALPHABET.len();
+            out.push(ALPHABET[idx] as char);
+        }
+        out
+    }
+
+    /// Generates the same invented marker directly as UTF-16 units without
+    /// creating a UTF-8 `String` in the target process.
+    pub fn build_test_marker_utf16(salt: u32) -> Vec<u16> {
+        const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let mut out = Vec::with_capacity(32);
+        let mut state = salt ^ 0x9E37_79B9;
+        for _ in 0..32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let idx = ((state >> 16) as usize) % ALPHABET.len();
+            out.push(u16::from(ALPHABET[idx]));
+        }
+        out
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -91,6 +278,128 @@ mod tests {
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn crash_dump_flags_exclude_heap_and_indirect_memory_while_keeping_modules_and_threads() {
+        const MINI_DUMP_WITH_DATA_SEGS: i32 = 0x0000_0001;
+        const MINI_DUMP_WITH_FULL_MEMORY: i32 = 0x0000_0002;
+        const MINI_DUMP_WITH_UNLOADED_MODULES: i32 = 0x0000_0020;
+        const MINI_DUMP_WITH_INDIRECTLY_REFERENCED_MEMORY: i32 = 0x0000_0040;
+        const MINI_DUMP_WITH_PROCESS_THREAD_DATA: i32 = 0x0000_0100;
+        const MINI_DUMP_WITH_PRIVATE_READ_WRITE_MEMORY: i32 = 0x0000_0200;
+        const MINI_DUMP_WITH_THREAD_INFO: i32 = 0x0000_1000;
+        const MINI_DUMP_WITH_PRIVATE_WRITE_COPY_MEMORY: i32 = 0x0001_0000;
+
+        let forbidden = MINI_DUMP_WITH_DATA_SEGS
+            | MINI_DUMP_WITH_FULL_MEMORY
+            | MINI_DUMP_WITH_INDIRECTLY_REFERENCED_MEMORY
+            | MINI_DUMP_WITH_PROCESS_THREAD_DATA
+            | MINI_DUMP_WITH_PRIVATE_READ_WRITE_MEMORY
+            | MINI_DUMP_WITH_PRIVATE_WRITE_COPY_MEMORY;
+        assert_eq!(CRASH_DUMP_TYPE_BITS & forbidden, 0);
+        assert_ne!(CRASH_DUMP_TYPE_BITS & MINI_DUMP_WITH_UNLOADED_MODULES, 0);
+        assert_ne!(CRASH_DUMP_TYPE_BITS & MINI_DUMP_WITH_THREAD_INFO, 0);
+
+        const WER_NOHEAP: u32 = 0x0000_0001;
+        const WER_NO_UI: u32 = 0x0000_0020;
+        const WER_NO_HEAP_ON_QUEUE: u32 = 0x0000_0040;
+        assert_ne!(WER_NO_HEAP_FLAGS_BITS & WER_NOHEAP, 0);
+        assert_ne!(WER_NO_HEAP_FLAGS_BITS & WER_NO_UI, 0);
+        assert_ne!(WER_NO_HEAP_FLAGS_BITS & WER_NO_HEAP_ON_QUEUE, 0);
+    }
+
+    #[test]
+    fn minidump_parser_reads_streams_and_detects_utf8_and_utf16_markers() {
+        let mut dump = Vec::new();
+        // Header (32 bytes): 4 streams, directory at offset 32.
+        dump.extend_from_slice(b"MDMP");
+        dump.extend_from_slice(&0xA793_u32.to_le_bytes());
+        dump.extend_from_slice(&4_u32.to_le_bytes());
+        dump.extend_from_slice(&32_u32.to_le_bytes());
+        dump.extend_from_slice(&0_u32.to_le_bytes());
+        dump.extend_from_slice(&0_u32.to_le_bytes());
+        dump.extend_from_slice(&(CRASH_DUMP_TYPE_BITS as u64).to_le_bytes());
+
+        // Reserve 4 * 12 = 48 bytes for the stream directory (32..80).
+        dump.resize(80, 0);
+
+        // Stream 0: ExceptionStream (6) with code 0xC0000005.
+        let exc_rva = dump.len() as u32;
+        dump.extend_from_slice(&1_u32.to_le_bytes()); // ThreadId
+        dump.extend_from_slice(&0_u32.to_le_bytes()); // alignment
+        dump.extend_from_slice(&0xC000_0005_u32.to_le_bytes()); // ExceptionCode
+        let exc_size = dump.len() as u32 - exc_rva;
+
+        // Payload bytes for stack and CodeView record.
+        let stack_rva = dump.len() as u32;
+        dump.extend_from_slice(&[0xAA; 16]);
+        let cv_rva = dump.len() as u32;
+        dump.extend_from_slice(b"RSDS0123456789abcdef");
+        let cv_size = dump.len() as u32 - cv_rva;
+
+        // Stream 1: ThreadListStream (3) with 1 thread referencing stack_rva.
+        let thread_list_rva = dump.len() as u32;
+        dump.extend_from_slice(&1_u32.to_le_bytes());
+        let mut thread = [0_u8; 48];
+        thread[32..36].copy_from_slice(&16_u32.to_le_bytes());
+        thread[36..40].copy_from_slice(&stack_rva.to_le_bytes());
+        dump.extend_from_slice(&thread);
+        let thread_list_size = dump.len() as u32 - thread_list_rva;
+
+        // Stream 2: ModuleListStream (4) with 1 module referencing cv_rva.
+        let module_list_rva = dump.len() as u32;
+        dump.extend_from_slice(&1_u32.to_le_bytes());
+        let mut module = [0_u8; 108];
+        module[76..80].copy_from_slice(&cv_size.to_le_bytes());
+        module[80..84].copy_from_slice(&cv_rva.to_le_bytes());
+        dump.extend_from_slice(&module);
+        let module_list_size = dump.len() as u32 - module_list_rva;
+
+        // Stream 3: ThreadInfoListStream (17).
+        let thread_info_rva = dump.len() as u32;
+        dump.extend_from_slice(&[0_u8; 12]);
+        let thread_info_size = dump.len() as u32 - thread_info_rva;
+
+        let entries = [
+            (6_u32, exc_size, exc_rva),
+            (3_u32, thread_list_size, thread_list_rva),
+            (4_u32, module_list_size, module_list_rva),
+            (17_u32, thread_info_size, thread_info_rva),
+        ];
+        for (i, (kind, size, rva)) in entries.into_iter().enumerate() {
+            let at = 32 + i * 12;
+            dump[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            dump[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+            dump[at + 8..at + 12].copy_from_slice(&rva.to_le_bytes());
+        }
+
+        let summary = minidump::parse_summary(&dump).expect("valid summary");
+        assert_eq!(summary.flags, CRASH_DUMP_TYPE_BITS as u64);
+        assert_eq!(summary.exception_code, Some(0xC000_0005));
+        assert_eq!(summary.threads_with_stack, 1);
+        assert_eq!(summary.modules_count, 1);
+        assert_eq!(summary.modules_with_cv_record, 1);
+        assert!(summary.has_thread_info);
+        assert!(!summary.has_unloaded_modules);
+
+        let marker_a = minidump::build_test_marker(1);
+        let marker_b = minidump::build_test_marker(2);
+        assert_ne!(marker_a, marker_b);
+        assert_eq!(
+            minidump::build_test_marker_utf16(2),
+            marker_b.encode_utf16().collect::<Vec<u16>>()
+        );
+        assert!(!minidump::contains_marker(&dump, &marker_a));
+        assert!(!minidump::contains_marker(&dump, &marker_b));
+
+        let mut with_utf8 = dump.clone();
+        with_utf8.extend_from_slice(marker_a.as_bytes());
+        assert!(minidump::contains_marker(&with_utf8, &marker_a));
+
+        let mut with_utf16le = dump.clone();
+        with_utf16le.extend(marker_b.encode_utf16().flat_map(u16::to_le_bytes));
+        assert!(minidump::contains_marker(&with_utf16le, &marker_b));
     }
 
     #[test]

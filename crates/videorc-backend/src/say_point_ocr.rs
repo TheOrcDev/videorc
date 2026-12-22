@@ -1869,7 +1869,7 @@ mod platform {
             unsafe { msg_send![observation, topCandidates: 1_usize] };
         let candidate = candidates.firstObject()?;
         let text: Retained<NSString> = unsafe { msg_send![&*candidate, string] };
-        let text = text.to_string();
+        let text = crate::say_point_match::WipedString(text.to_string());
         let line_box: Rect = unsafe { msg_send![observation, boundingBox] };
         let line_rect = frac(line_box);
         let total_units: usize = text.encode_utf16().count().max(1);

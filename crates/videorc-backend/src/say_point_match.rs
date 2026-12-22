@@ -79,18 +79,88 @@ impl FracRect {
     }
 }
 
-/// One recognised word.
-#[derive(Debug, Clone, PartialEq)]
+/// Overwrite a string's initialized heap bytes with zeroes before freeing them
+/// so recognized screen text does not linger in freed allocator memory.
+pub(crate) fn wipe_string(text: &mut String) {
+    // SAFETY: `0..text.len()` are initialized bytes owned exclusively by
+    // `text`; zeroes are valid UTF-8, and volatile writes plus a compiler
+    // fence prevent dead-store elimination right before drop.
+    let bytes = unsafe { text.as_bytes_mut() };
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, aligned, exclusively borrowed `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    text.clear();
+}
+
+/// Overwrite a `Vec<char>`'s heap elements with NUL before freeing them.
+fn wipe_chars(chars: &mut Vec<char>) {
+    for ch in chars.iter_mut() {
+        // SAFETY: `ch` is a valid, aligned, exclusively borrowed `char`.
+        unsafe { std::ptr::write_volatile(ch, '\0') };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    chars.clear();
+}
+
+/// A heap string holding screen text that wipes its bytes on drop (even on
+/// early return or unwind).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct WipedString(pub String);
+
+impl std::ops::Deref for WipedString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for WipedString {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0);
+    }
+}
+
+/// One recognised word. Wipes its heap text on drop and never prints the text
+/// in `Debug`.
+#[derive(Clone, PartialEq)]
 pub struct OcrWord {
     pub text: String,
     pub rect: FracRect,
 }
 
-/// One recognised line, its words in reading order.
-#[derive(Debug, Clone, PartialEq)]
+impl Drop for OcrWord {
+    fn drop(&mut self) {
+        wipe_string(&mut self.text);
+    }
+}
+
+impl std::fmt::Debug for OcrWord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcrWord")
+            .field("text_len", &self.text.len())
+            .field("rect", &self.rect)
+            .finish()
+    }
+}
+
+/// One recognised line, its words in reading order. Never prints its words'
+/// text in `Debug`.
+#[derive(Clone, PartialEq)]
 pub struct OcrLine {
     pub words: Vec<OcrWord>,
     pub rect: FracRect,
+}
+
+impl std::fmt::Debug for OcrLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcrLine")
+            .field("words", &self.words.len())
+            .field("rect", &self.rect)
+            .finish()
+    }
 }
 
 impl OcrLine {
@@ -237,7 +307,7 @@ pub fn fold(word: &str) -> String {
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
+    let mut b: Vec<char> = b.chars().collect();
     let mut previous: Vec<usize> = (0..=b.len()).collect();
     let mut current = vec![0; b.len() + 1];
     for (i, ca) in a.chars().enumerate() {
@@ -248,7 +318,9 @@ fn edit_distance(a: &str, b: &str) -> usize {
         }
         std::mem::swap(&mut previous, &mut current);
     }
-    previous[b.len()]
+    let distance = previous[b.len()];
+    wipe_chars(&mut b);
+    distance
 }
 
 /// How well an on-screen word matches a spoken one (both folded): 1 when
@@ -266,11 +338,21 @@ fn word_quality(spoken: &str, seen: &str) -> Option<f64> {
 }
 
 /// A word as read, folded, with its file-name stem ("notes.txt" is also
-/// "notes") so a spoken name need not say the extension.
+/// "notes") so a spoken name need not say the extension. Wipes its heap text
+/// on drop.
 struct Seen {
     word: String,
     stem: Option<String>,
     rect: FracRect,
+}
+
+impl Drop for Seen {
+    fn drop(&mut self) {
+        wipe_string(&mut self.word);
+        if let Some(stem) = &mut self.stem {
+            wipe_string(stem);
+        }
+    }
 }
 
 impl Seen {
@@ -333,23 +415,29 @@ struct Candidate {
 }
 
 fn folded_line(line: &OcrLine) -> Vec<Seen> {
-    line.words
-        .iter()
-        .map(|word| {
-            let folded = fold(&word.text);
-            let stem = word
-                .text
-                .split_once('.')
-                .map(|(stem, _)| fold(stem))
-                .filter(|stem| !stem.is_empty() && *stem != folded);
-            Seen {
-                word: folded,
-                stem,
-                rect: word.rect,
+    let mut out = Vec::new();
+    for word in &line.words {
+        let mut folded = fold(&word.text);
+        if folded.is_empty() {
+            wipe_string(&mut folded);
+            continue;
+        }
+        let stem = word.text.split_once('.').and_then(|(stem, _)| {
+            let mut stem = fold(stem);
+            if stem.is_empty() || stem == folded {
+                wipe_string(&mut stem);
+                None
+            } else {
+                Some(stem)
             }
-        })
-        .filter(|seen| !seen.word.is_empty())
-        .collect()
+        });
+        out.push(Seen {
+            word: folded,
+            stem,
+            rect: word.rect,
+        });
+    }
+    out
 }
 
 /// The visual row a gutter number starts: its own line plus the nearest
@@ -1028,5 +1116,46 @@ mod tests {
                 (found, expected) => panic!("{label}: found {found:?}, expected {expected:?}"),
             }
         }
+    }
+
+    #[test]
+    fn read_text_buffers_are_wiped_in_place_and_redacted_in_debug() {
+        let mut text = String::from("INVENTED-MARKER-7Q9K2X4M");
+        let len = text.len();
+        let cap = text.capacity();
+        wipe_string(&mut text);
+        assert!(text.is_empty());
+        assert_eq!(text.capacity(), cap);
+        // SAFETY: `0..len` in the spare capacity were initialized to zeroes by
+        // `wipe_string` and have not been deallocated.
+        let backing = unsafe { text.as_mut_vec().spare_capacity_mut() };
+        assert!(
+            backing[..len]
+                .iter()
+                .all(|slot| unsafe { slot.assume_init_read() } == 0)
+        );
+
+        let mut chars: Vec<char> = "INVENTED-CHARS-8P3N5V6W".chars().collect();
+        let char_len = chars.len();
+        let char_cap = chars.capacity();
+        wipe_chars(&mut chars);
+        assert!(chars.is_empty());
+        assert_eq!(chars.capacity(), char_cap);
+        // SAFETY: `0..char_len` in the spare capacity were initialized to `'\0'`
+        // by `wipe_chars` and have not been deallocated.
+        let backing_chars = chars.spare_capacity_mut();
+        assert!(
+            backing_chars[..char_len]
+                .iter()
+                .all(|slot| unsafe { slot.assume_init_read() } == '\0')
+        );
+
+        let word = OcrWord {
+            text: "INVENTED-DEBUG-SECRET-3M6T9R2B".to_string(),
+            rect: rect(0.1, 0.2, 0.3, 0.05),
+        };
+        assert!(!format!("{word:?}").contains("INVENTED-DEBUG-SECRET"));
+        let ocr_line = OcrLine::from_words(vec![word]).unwrap();
+        assert!(!format!("{ocr_line:?}").contains("INVENTED-DEBUG-SECRET"));
     }
 }
