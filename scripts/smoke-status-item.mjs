@@ -698,10 +698,10 @@ try {
     await activate(title)
     const after = await waitItem((i) => inFront(i, name), `"${title}" over the main window`)
     const order = after.app.order
-    assert.ok(
-      order.indexOf(windowNamed(after, name).number) < order.indexOf(main.number),
-      `${name} must be in front of the main window`
-    )
+    const at = order.indexOf(windowNamed(after, name).number)
+    const mainAt = order.indexOf(main.number)
+    assert.ok(at >= 0 && mainAt >= 0, `${name} and the main window must both be on screen`)
+    assert.ok(at < mainAt, `${name} must be in front of the main window`)
     await smokeCommand('os-integration-parity-seed', { closeMain: true })
     await until(
       () => smokeCommand('main-window-state'),
