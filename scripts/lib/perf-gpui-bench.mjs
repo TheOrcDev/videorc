@@ -246,6 +246,10 @@ export function summarizeAll(results) {
       pick(q, (r) => r.idle?.events?.kbPerSecond),
       2
     ),
+    idleStaticCpuPct: summarize(
+      pick(q, (r) => r.idleStatic?.cpu.totalPct),
+      2
+    ),
     idlePatternCpuPct: summarize(
       pick(q, (r) => r.idlePattern?.cpu.totalPct),
       2
