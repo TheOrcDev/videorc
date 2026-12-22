@@ -94,7 +94,8 @@ function validateGpuiArtifact(artifactPath, options) {
     console.error('[fail] artifact exists')
     return false
   }
-  if (!artifactKindFromPath(artifactPath)) {
+  const artifactKind = artifactKindFromPath(artifactPath)
+  if (!artifactKind) {
     console.error(`macos-release-artifact: FAIL ${artifactLabel}`)
     console.error('[fail] unsupported artifact type; expected .app or .dmg')
     return false
@@ -115,8 +116,35 @@ function validateGpuiArtifact(artifactPath, options) {
     [result.stdout, result.stderr].filter(Boolean).join('\n'),
     context()
   )
+  const sizeFlag = artifactKind === 'dmg' ? '--package' : '--dir'
+  const sizeResult = spawnSync(
+    process.execPath,
+    [
+      join(repoRoot, 'scripts', 'check-gpui-package-size.mjs'),
+      '--platform',
+      'macos',
+      sizeFlag,
+      artifactPath
+    ],
+    {
+      encoding: 'utf8'
+    }
+  )
+  const sizeOutput = sanitizeReleaseValidationOutput(
+    [sizeResult.stdout, sizeResult.stderr].filter(Boolean).join('\n'),
+    context()
+  )
   return reportGpui(artifactLabel, [
-    { label: `check:gpui-packaged-app ${args.slice(2).join(' ')}`, ok: result.status === 0, output }
+    {
+      label: `check:gpui-packaged-app ${args.slice(2).join(' ')}`,
+      ok: result.status === 0,
+      output
+    },
+    {
+      label: `check:package-size --platform macos ${sizeFlag}`,
+      ok: sizeResult.status === 0,
+      output: sizeOutput
+    }
   ])
 }
 

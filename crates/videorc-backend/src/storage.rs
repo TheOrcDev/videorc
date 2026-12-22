@@ -2315,11 +2315,14 @@ impl Database {
     /// Scene column and its picture), not only what it started with; its
     /// microphone and any source it already names stay, and once it has both a
     /// camera and a screen the layout it is labelled by is one that shows both.
+    /// `joined_at_ms` is the file's own time of the first join, for the row's
+    /// picture ([`Database::session_joined_at_ms`]).
     pub fn add_joined_session_sources(
         &self,
         session_id: &str,
         joined: &SourceSelection,
         layout: &LayoutSettings,
+        joined_at_ms: u64,
     ) -> Result<()> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction()?;
@@ -2343,15 +2346,34 @@ impl Database {
             layout.layout_preset = preset_naming_both_sources(layout.layout_preset);
         }
         transaction.execute(
-            "UPDATE sessions SET sources_json = ?2, layout_json = ?3 WHERE id = ?1",
+            "UPDATE sessions
+             SET sources_json = ?2, layout_json = ?3,
+                 sources_joined_at_ms = COALESCE(sources_joined_at_ms, ?4)
+             WHERE id = ?1",
             params![
                 session_id,
                 serde_json::to_string(&sources)?,
                 serde_json::to_string(&layout)?,
+                i64::try_from(joined_at_ms).unwrap_or(i64::MAX),
             ],
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// When a camera or a screen first joined this voice take, in the file's
+    /// own time. `None` for every other session, and for one recorded before
+    /// the time was kept.
+    pub fn session_joined_at_ms(&self, session_id: &str) -> Result<Option<i64>> {
+        let conn = self.lock()?;
+        let joined = conn
+            .query_row(
+                "SELECT sources_joined_at_ms FROM sessions WHERE id = ?1",
+                params![session_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        Ok(joined.flatten())
     }
 
     pub fn finish_session(
@@ -5292,16 +5314,31 @@ impl Database {
         code: &str,
         message: &str,
     ) -> Result<HealthEvent> {
-        let permission_pane = permission_pane_for_log(code, message);
-        let event = HealthEvent {
+        let event = Self::new_health_event(session_id, level, code, message);
+        self.insert_health_event(&event)?;
+        Ok(event)
+    }
+
+    /// The event alone, dated now, for a caller that stores it later
+    /// ([`Self::insert_health_event`]).
+    pub fn new_health_event(
+        session_id: Option<&str>,
+        level: HealthLevel,
+        code: &str,
+        message: &str,
+    ) -> HealthEvent {
+        HealthEvent {
             id: Uuid::new_v4().to_string(),
             session_id: session_id.map(str::to_string),
             level,
             code: code.to_string(),
             message: message.to_string(),
-            permission_pane,
+            permission_pane: permission_pane_for_log(code, message),
             created_at: Utc::now().to_rfc3339(),
-        };
+        }
+    }
+
+    pub fn insert_health_event(&self, event: &HealthEvent) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO health_events (id, session_id, level, code, message, permission_pane, created_at)
@@ -5320,7 +5357,7 @@ impl Database {
                 event.created_at,
             ],
         )?;
-        Ok(event)
+        Ok(())
     }
 
     pub fn add_session_log(
@@ -9723,6 +9760,15 @@ impl Database {
             "still_source_json",
             "still_source_json TEXT",
         )?;
+        // W50: when a camera or a screen joined a voice take, so its Library
+        // picture comes from after the join. Older readers name their columns
+        // and never see it.
+        ensure_column(
+            &conn,
+            "sessions",
+            "sources_joined_at_ms",
+            "sources_joined_at_ms INTEGER",
+        )?;
         // Plan 232: what a banner's picture is. Every row an older build
         // wrote is an image; an older build reading a newer database names
         // its columns and never sees this one (it would draw nothing for an
@@ -10057,6 +10103,14 @@ impl Database {
         let rows = stmt.query_map(params![session_id], session_log_entry_from_row)?;
 
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Whether nothing holds the connection right now. Never waits.
+    pub(crate) fn is_free(&self) -> bool {
+        !matches!(
+            self.conn.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -12804,18 +12858,25 @@ mod tests {
             session.mode = "record".to_string();
             session.sources = voice.clone();
             database.create_session(&session).unwrap();
-            let join = |(sources, preset, _): (&SourceSelection, LayoutPreset, &str)| {
+            assert_eq!(database.session_joined_at_ms("take").unwrap(), None);
+            let join = |(sources, preset, _): (&SourceSelection, LayoutPreset, &str),
+                        joined_at_ms| {
                 let mut layout = crate::protocol::default_layout_settings();
                 layout.layout_preset = preset;
                 database
-                    .add_joined_session_sources("take", sources, &layout)
+                    .add_joined_session_sources("take", sources, &layout, joined_at_ms)
                     .unwrap();
                 let page = database.list_session_items_page(None, 5).unwrap();
                 page.items[0].scene_label.clone()
             };
             let named = first.2;
-            assert_eq!(join(first).as_deref(), Some(named));
-            assert_eq!(join(second).as_deref(), Some(both));
+            assert_eq!(join(first, 5_000).as_deref(), Some(named));
+            assert_eq!(join(second, 9_000).as_deref(), Some(both));
+            assert_eq!(
+                database.session_joined_at_ms("take").unwrap(),
+                Some(5_000),
+                "the first join"
+            );
         }
     }
 

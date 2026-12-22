@@ -118,26 +118,11 @@ const summaryPath = options.summaryOut ?? join(outputDirectory, 'scene-window-sw
 mkdirSync(outputDirectory, { recursive: true })
 log(`evidence directory ${outputDirectory}`)
 
-if (process.platform !== 'darwin') {
-  skip('window switching on ScreenCaptureKit is macOS only', 'not-macos')
-}
-for (const tool of [ffmpegPath, ffprobePath]) {
-  try {
-    execFileSync(tool, ['-version'], { stdio: 'ignore' })
-  } catch {
-    fail(`${tool} is not runnable; the probe decodes the recording with it.`)
-  }
-}
-
-const fixtures = buildFixtureApps({
-  outputDir: options.fixtureDir ?? join(tmpdir(), 'videorc-fixture-apps')
-})
-log(`fixture apps in ${fixtures.outputDir}`)
-
 /** @type {Array<{atMs:number,text:string}>} backend lines with tracing timestamps */
 const backendLog = []
 const devAppLogLines = []
 const fixtureProcesses = []
+let fixtures = null
 let launched = null
 let ws = null
 let summary = {
@@ -153,6 +138,22 @@ let summary = {
 let exitCode = 0
 
 try {
+  if (process.platform !== 'darwin') {
+    skip('window switching on ScreenCaptureKit is macOS only', 'not-macos')
+  }
+  for (const tool of [ffmpegPath, ffprobePath]) {
+    try {
+      execFileSync(tool, ['-version'], { stdio: 'ignore' })
+    } catch {
+      fail(`${tool} is not runnable; the probe decodes the recording with it.`)
+    }
+  }
+
+  fixtures = buildFixtureApps({
+    outputDir: options.fixtureDir ?? join(tmpdir(), 'videorc-fixture-apps')
+  })
+  log(`fixture apps in ${fixtures.outputDir}`)
+
   // Beta sits above Alpha's motion strip, never over it: both strips stay
   // visible, so neither window goes still on screen.
   const alpha = await launchFixture(fixtures.apps.alpha, { x: 40, y: 40 })

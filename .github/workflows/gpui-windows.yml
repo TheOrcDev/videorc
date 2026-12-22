@@ -305,6 +305,17 @@ jobs:
           if (-not $record.backendSeen) { throw 'The installed app never started its backend.' }
           if (-not $record.aliveAfter30s) { throw "The installed app exited (code $($record.exitCode))." }
 
+      - name: Check Windows package size budget (plan 280)
+        # Runs after silent install and launch proof so an over-budget build
+        # still finishes install/launch verification and artifact upload.
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        shell: pwsh
+        env:
+          INSTALLER: ${{ steps.package.outputs.installer }}
+        run: |
+          node scripts/check-gpui-package-size.mjs --platform windows --package "$env:INSTALLER" --dir target/gpui-package/windows/win-unpacked
+          exit $LASTEXITCODE
+
       # --- debug build and the app-driven smokes (VIDEORC_APP=gpui) -----------
 
       - name: Debug build of the GPUI app, backend and MCP bridge for the smokes

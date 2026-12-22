@@ -215,7 +215,10 @@ mod metrics_journal;
 mod microphone_denoise;
 mod microphone_identity;
 mod microphone_reference;
+#[cfg(target_os = "linux")]
+mod ml_pages;
 mod ml_runtime;
+mod model_store;
 mod moments;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod mpeg_ts;
@@ -251,6 +254,7 @@ mod preview_handover;
 mod preview_screen;
 mod preview_surface;
 mod process_job;
+mod protected_windows;
 mod protocol;
 mod recording;
 mod recording_finalization;
@@ -265,6 +269,8 @@ mod resource_authority;
 mod say_point;
 mod say_point_match;
 mod say_point_ocr;
+#[cfg(any(target_os = "linux", test))]
+mod say_point_ppocr;
 mod scene;
 mod scene_geometry;
 mod scheduled_streams;
@@ -565,6 +571,7 @@ fn main() -> Result<()> {
     // an already-safe backend can still exit if a device driver or render
     // owner ignores its cooperative shutdown signal.
     runtime.shutdown_timeout(PROCESS_RUNTIME_BLOCKING_TASK_SHUTDOWN_GRACE);
+    say_point_ocr::leave_if_still_reading(&result);
     result
 }
 
@@ -1207,6 +1214,8 @@ where
 const PROCESS_SHUTDOWN_MAINTENANCE_JOIN: Duration = Duration::from_secs(5);
 
 async fn cleanup_process_owners_after_finalization(state: AppState) {
+    // Point's word reader stops while the rest does; waited for below.
+    say_point_ocr::stop();
     // Quit and quit-and-update wait for the cancelled repair to exit.
     state.ffmpeg_work.cancel_maintenance_for_shutdown();
     if tokio::time::timeout(
@@ -1254,6 +1263,12 @@ async fn cleanup_process_owners_after_finalization(state: AppState) {
         }
     }
     captions::shutdown_caption_artifacts(&state).await;
+    if !say_point_ocr::stopped().await {
+        state.emit_log(
+            "warn",
+            "Point's word reader did not stop within the shutdown grace.",
+        );
+    }
 }
 
 async fn shutdown_signal(state: AppState) {
@@ -6679,10 +6694,14 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "preview.live.stop"
         | "screen.hide"
         | "screen.show"
+        | "screen.protectedWindows.set"
         | "virtualCamera.set"
         | "virtualCamera.platform.report"
         | "srtInput.set"
         | "srtInput.renewPassphrase"
+        // Plan 278 F3b: `ensure` only starts the download.
+        | "models.ensure"
+        | "models.remove"
         | "htmlOverlays.host.report"
         | "camera.lowLight.set"
         // Plan 258 S3: the smoke's segmentation stall (debug builds only).
@@ -7061,9 +7080,11 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "preview.live.status"
         | "session.sources.get"
         | "recording.status"
+        | "session.start.ready"
         | "screen.privacy.get"
         | "virtualCamera.status"
         | "srtInput.get"
+        | "models.status"
         // Issue #1066: reads the camera control; never waits behind a set.
         | "camera.lowLight.get"
         | "watchdog.alerts.list"
@@ -7215,7 +7236,8 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         | "chat.overlay.set"
         | "chat.overlay.clear"
         | "screen.hide"
-        | "screen.show" => Some(WebSocketIsolatedCommandLaneKind::LiveControl),
+        | "screen.show"
+        | "screen.protectedWindows.set" => Some(WebSocketIsolatedCommandLaneKind::LiveControl),
         "session.stop" | COMMAND_LANE_SMOKE_RELEASE_METHOD => {
             Some(WebSocketIsolatedCommandLaneKind::Stop)
         }
@@ -16149,6 +16171,7 @@ async fn handle_text_message_with_role(
                         &scene,
                         params.layout,
                         None,
+                        &params.sources,
                     )
                     .await
                     {
@@ -19166,6 +19189,21 @@ async fn handle_text_message_with_role(
                 ServerResponse::ok(command.id, privacy)
             }
         }
+        // The windows Videorc's own screen capture must leave out (Notes),
+        // said by the app before it shows one: from the answer on, no
+        // capture publishes a frame that could show it. The capture's filter
+        // follows with `preview.screen.start`; this never waits for it.
+        "screen.protectedWindows.set" => {
+            match serde_json::from_value::<protocol::ScreenProtectedWindowsParams>(command.params) {
+                Ok(params) => {
+                    state.protected_windows.declare(params.window_ids);
+                    ServerResponse::ok(command.id, serde_json::json!({}))
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         "screen.privacy.get" => {
             if !rpc_params_are_empty(&command.params) {
                 ServerResponse::error(
@@ -19223,6 +19261,69 @@ async fn handle_text_message_with_role(
                         params.message,
                     ),
                 ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Plan 278 F3b: the on-device models. Progress and the end of a
+        // download ride `models.changed`. No path or URL is ever answered.
+        "models.status" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "models.status does not accept parameters",
+                )
+            } else {
+                ServerResponse::ok(command.id, state.models.state())
+            }
+        }
+        "models.ensure" => {
+            match serde_json::from_value::<protocol::ModelIdParams>(command.params) {
+                Ok(params) => match state.models.ensure(&params.id).await {
+                    Some(models) => {
+                        if params.id == say_point_ocr::MODEL {
+                            // Plan 274 S5: ready to read once it is here.
+                            say_point_ocr::warm(state);
+                        }
+                        ServerResponse::ok(command.id, models)
+                    }
+                    None => ServerResponse::error(
+                        command.id,
+                        "unknown-model",
+                        "This version of Videorc has no such model.",
+                    ),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "models.remove" => {
+            match serde_json::from_value::<protocol::ModelIdParams>(command.params) {
+                Ok(params) => match state.models.remove(&params.id).await {
+                    Some(Ok(models)) => {
+                        if params.id == say_point_ocr::MODEL {
+                            // Its reader lets the loaded copy go too.
+                            say_point_ocr::warm(state);
+                        }
+                        ServerResponse::ok(command.id, models)
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!("[models] remove failed: {}", error.kind());
+                        ServerResponse::error(
+                            command.id,
+                            "model-remove",
+                            "Videorc couldn't delete this model. Try again.",
+                        )
+                    }
+                    None => ServerResponse::error(
+                        command.id,
+                        "unknown-model",
+                        "This version of Videorc has no such model.",
+                    ),
+                },
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }
@@ -19764,6 +19865,10 @@ async fn handle_text_message_with_role(
             }
         },
         "recording.status" => ServerResponse::ok(command.id, current_recording_status(state).await),
+        // Asked before a start, so it never waits in the start's own queue.
+        "session.start.ready" => {
+            ServerResponse::ok(command.id, recording::session_start_readiness(state).await)
+        }
         "stream.targets.snapshot" => {
             if !rpc_params_are_empty(&command.params) {
                 ServerResponse::error(
@@ -22318,6 +22423,8 @@ mod tests {
             .await
             .expect("detached production cleanup completes after admission release")
             .expect("detached production cleanup completion signal");
+        // Neon review (#3305): quitting stops Point's word reader too.
+        assert!(say_point_ocr::is_stopped());
     }
 
     #[test]
@@ -27961,6 +28068,44 @@ mod tests {
             "scene.source.device.switch",
         )
         .await;
+    }
+
+    /// The app asks `session.start.ready` until the last session has ended,
+    /// and sends its start only then. Asking must hold nothing back: Hide
+    /// screen, a takeover, a mute and Stop sent meanwhile find no start to
+    /// wait for, and the question itself never waits for one.
+    #[tokio::test]
+    async fn asking_whether_a_start_is_ready_holds_no_command_back() {
+        let accept = |state: &AppState, method: &str| {
+            accept_websocket_command(
+                state,
+                json!({ "id": method, "method": method, "params": {} }).to_string(),
+            )
+        };
+        let state = test_state();
+        let asked = accept(&state, "session.start.ready");
+        assert!(asked.dispatch_fence.is_none());
+        for method in ["screen.hide", "screens.activate", "session.stop"] {
+            match accept(&state, method).dispatch_fence {
+                Some(
+                    WebSocketCommandDispatchFence::Bounded(fence)
+                    | WebSocketCommandDispatchFence::PriorSessionStart(fence),
+                ) => tokio::time::timeout(Duration::from_secs(1), fence.wait())
+                    .await
+                    .unwrap_or_else(|_| panic!("{method} waited")),
+                None => {}
+            }
+        }
+        // A mute goes through the ordered lane, which a read-only command
+        // never enters.
+        assert!(websocket_command_is_read_only(&asked.text));
+
+        let _running_start = accept(&state, "session.start");
+        assert!(
+            accept(&state, "session.start.ready")
+                .dispatch_fence
+                .is_none()
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -456,10 +456,12 @@ fn voice_take(snapshot: &StudioSnapshot) -> bool {
     voice_take_sources(&visual_in_use(snapshot)) && active_scene_app(snapshot).is_none()
 }
 
-/// W50: the streamer turned the camera off and set Screen to None (the
-/// sources in use, so a chosen device wins over a stale Off), and no test
-/// pattern or app scene stands in for the screen: a take would carry only the
-/// microphone. Sources nothing was chosen for yet are not a voice take.
+/// W50: the streamer set Screen to None (the sources in use, so a chosen
+/// device wins over a stale Off), no camera is in use, and no test pattern or
+/// app scene stands in for the screen: a take would carry only the
+/// microphone. The camera needs no Off of its own: on a computer without one,
+/// or with the saved one unplugged, nobody ever picked Off. Screen does need
+/// its None: sources nothing was chosen for yet are not a voice take.
 pub fn voice_take_sources(visual: &Value) -> bool {
     let sources = visual.get("sources").unwrap_or(&Value::Null);
     let on = |key: &str| sources.get(key) == Some(&Value::Bool(true));
@@ -468,7 +470,11 @@ pub fn voice_take_sources(visual: &Value) -> bool {
             .get(key)
             .is_some_and(|value| !value.is_null() && value != &Value::Bool(false))
     };
-    on("cameraOff") && on("captureOff") && !on("testPattern") && !present("app")
+    let camera = sources
+        .get("cameraId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
+    !camera && on("captureOff") && !on("testPattern") && !present("app")
 }
 
 /// The capture config's visual in use, as [`source_off_blocked_reason`]
@@ -510,6 +516,9 @@ pub fn preview_empty_reason(
     let (screen_off, camera_off) =
         scene_sources_turned_off(&visual, &snapshot.sources.devices.devices);
     let (shows_screen, shows_camera) = scene_layout_shows(&visual);
+    // A voice take's camera may be missing rather than turned off.
+    let voice = voice_take(snapshot);
+    let camera_off = camera_off || (voice && shows_camera);
     let shows_something = (shows_screen && !screen_off) || (shows_camera && !camera_off);
     if shows_something || !(screen_off || camera_off) {
         return None;
@@ -517,7 +526,7 @@ pub fn preview_empty_reason(
     // W50: a voice take's card says what Record does (and why Go Live
     // waits), or that there is nothing to record; the line under the
     // buttons then leaves it to the card.
-    if voice_take(snapshot) {
+    if voice {
         return start_source_blocked_reason(snapshot, SessionStartIntent::RECORD).or_else(|| {
             start_source_blocked_reason(snapshot, SessionStartIntent::livestream(false))
         });

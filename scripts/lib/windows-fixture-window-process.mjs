@@ -55,17 +55,22 @@ export function parseWindowsFixtureReady(line) {
 }
 
 /**
- * Launches the fixture over one display and resolves once it printed its
- * ready line.
+ * Launches the fixture over one display (the primary one unless `displayIndex`
+ * names another of Electron's) and resolves once it printed its ready line.
  * @param {{displayIndex?:number,color?:'red'|'blue',onLine?:(line:string)=>void}} [options]
  */
-export function launchWindowsFixtureWindow({ displayIndex = 0, color = 'red', onLine } = {}) {
+export function launchWindowsFixtureWindow({ displayIndex, color = 'red', onLine } = {}) {
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
   return new Promise((resolveLaunch, rejectLaunch) => {
     const child = spawn(
       resolveElectronBinary(),
-      [WINDOWS_FIXTURE_MAIN, '--display-index', String(displayIndex), '--color', color],
+      [
+        WINDOWS_FIXTURE_MAIN,
+        ...(displayIndex === undefined ? [] : ['--display-index', String(displayIndex)]),
+        '--color',
+        color
+      ],
       { stdio: ['ignore', 'pipe', 'pipe'], env, windowsHide: false }
     )
     const fixture = {

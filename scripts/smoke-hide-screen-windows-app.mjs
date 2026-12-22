@@ -230,7 +230,7 @@ try {
 
   // The fixture covers the display only once the app is up: the owner's
   // screen is hidden for the measured part, not for the build and launch.
-  fixture = await launchWindowsFixtureWindow({ displayIndex: 0, color: 'red' })
+  fixture = await launchWindowsFixtureWindow({ color: 'red' })
   log(
     `fixture window ${fixture.ready.hwnd} (pid ${fixture.pid}) over ${fixture.ready.bounds.width}x${fixture.ready.bounds.height} DIP at ${fixture.ready.scale}x`
   )

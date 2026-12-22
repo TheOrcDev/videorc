@@ -688,10 +688,21 @@ struct ManagedProducer {
     stats: Arc<AudioCaptureStats>,
     stop: Option<mpsc::Sender<()>>,
     completion: Option<CompletionTicket>,
+    /// The capture's stop-cause slot, when it has one: why a stopped capture
+    /// stopped (#3214: a field loss said only "stopped after 8.3 seconds").
+    /// Only a cause that ended the capture fills it, never a diagnostic it
+    /// printed while PCM kept flowing.
+    stop_cause: Option<ProducerFailure>,
     #[cfg(debug_assertions)]
     caption_injector: Option<crate::audio::CaptionContractTestAudioInjector>,
 }
 impl ManagedProducer {
+    /// What ended the capture, as it recorded it, if anything.
+    fn stop_reason(&self) -> Option<String> {
+        self.stop_cause
+            .as_ref()
+            .and_then(|failure| failure.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
     fn retire(mut self) -> CompletionTicket {
         self.stop.take();
         self.completion.take().expect("owned completion receipt")
@@ -736,6 +747,10 @@ pub struct ProducerSource {
     /// The capture worker's last stderr lines (plan 195 S1); only a worker
     /// source has them.
     stderr_tail: Option<crate::audio_capture_adapter::StderrTail>,
+    /// What ended the capture, for the loss log (#3214): the worker's
+    /// stop-cause slot, which an FFmpeg diagnostic never fills, or a system
+    /// capture's failure slot, which only its platform's stream death fills.
+    stop_cause: Option<ProducerFailure>,
     #[cfg(debug_assertions)]
     caption_injector: Option<crate::audio::CaptionContractTestAudioInjector>,
 }
@@ -754,6 +769,7 @@ impl ProducerSource {
             _owner: Box::new(source),
             failure: None,
             stderr_tail: None,
+            stop_cause: None,
         }
     }
     fn worker(device_id: String, source: crate::audio_capture_adapter::CapturedInput) -> Self {
@@ -765,6 +781,7 @@ impl ProducerSource {
             _owner: source.owner,
             failure: Some(source.failure),
             stderr_tail: Some(source.stderr_tail),
+            stop_cause: Some(source.stop_cause),
             #[cfg(debug_assertions)]
             caption_injector: None,
         }
@@ -795,6 +812,7 @@ impl ProducerSource {
             receiver,
             stats,
             _owner: owner,
+            stop_cause: Some(failure.clone()),
             failure: Some(failure),
             stderr_tail: None,
             #[cfg(debug_assertions)]
@@ -820,6 +838,7 @@ impl ProducerSource {
                 stats: self.stats,
                 stop: Some(stop),
                 completion: Some(completion),
+                stop_cause: self.stop_cause,
                 #[cfg(debug_assertions)]
                 caption_injector: self.caption_injector,
             },
@@ -1475,6 +1494,10 @@ pub struct SourceLoss {
     pub generation: u64,
     pub device_name: String,
     pub after_ms: u64,
+    /// What ended the capture, as it recorded it (a capture worker's stop
+    /// cause, with the device redacted), for the log; never shown as health
+    /// copy.
+    pub detail: Option<String>,
 }
 
 /// A timeline loss that ended (plan 076): the source, which never stopped
@@ -3572,6 +3595,7 @@ fn push_microphone_loss(
     stats: &AudioCaptureStats,
     reason: SourceLossReason,
     generation: u64,
+    detail: Option<String>,
 ) {
     if let Some(after_ms) = stats.claim_source_loss_event() {
         let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -3583,6 +3607,7 @@ fn push_microphone_loss(
             generation,
             device_name,
             after_ms,
+            detail,
         });
     }
 }
@@ -6662,6 +6687,7 @@ fn run_bus_owned(
             Some(SourceLossReason::CaptureStopped) => {
                 *receiver = None;
                 microphone_fault = TimelineFault::default();
+                let detail = producer.as_ref().and_then(ManagedProducer::stop_reason);
                 {
                     let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
                     shared.owner_present = false;
@@ -6671,7 +6697,13 @@ fn run_bus_owned(
                     stats.mark_source_lost_at(Instant::now());
                 }
                 producer_stats = None;
-                push_microphone_loss(shared, &stats, SourceLossReason::CaptureStopped, generation);
+                push_microphone_loss(
+                    shared,
+                    &stats,
+                    SourceLossReason::CaptureStopped,
+                    generation,
+                    detail,
+                );
             }
             // Plan 076: buffers keep arriving but none place. The input is
             // healthy, so it stays open: reported once, re-anchored, and
@@ -6689,6 +6721,7 @@ fn run_bus_owned(
                         &stats,
                         SourceLossReason::TimelineRejected,
                         generation,
+                        None,
                     );
                 }
                 if microphone_fault.reanchor_after_output_catches_up(now, &stall) {
@@ -8690,6 +8723,65 @@ mod tests {
         );
     }
 
+    /// #3214: a microphone loss reads why its capture stopped from the
+    /// capture's stop-cause slot, so the managed producer keeps the slot.
+    #[test]
+    fn a_managed_producer_keeps_its_capture_stop_cause_for_the_loss_reason() {
+        let (_frames, receiver) = mpsc::channel();
+        let failure: ProducerFailure = Arc::new(std::sync::Mutex::new(None));
+        let source = ProducerSource::system(
+            "microphone:windows-dshow:00".into(),
+            "Desk Mic".into(),
+            receiver,
+            Arc::new(AudioCaptureStats::default()),
+            failure.clone(),
+            Box::new(()),
+        );
+        let (stop, _stopped) = mpsc::channel();
+        let (_guard, completion) = completion_channel();
+        let (managed, _owner) = source.into_managed(stop, completion);
+        assert_eq!(managed.stop_reason(), None);
+        *failure.lock().unwrap() = Some("PCM is ahead of its capture clock".into());
+        assert_eq!(
+            managed.stop_reason().as_deref(),
+            Some("PCM is ahead of its capture clock")
+        );
+    }
+
+    /// #3214 review: a capture worker's loss reason is its stop cause, never
+    /// the FFmpeg diagnostic that led its failure slot while PCM kept flowing.
+    #[test]
+    fn a_worker_loss_reason_is_its_stop_cause_not_an_earlier_diagnostic() {
+        let (_frames, receiver) = mpsc::channel();
+        let failure: ProducerFailure = Arc::new(std::sync::Mutex::new(Some(
+            "[dshow @ 0x1] Error opening <device>".into(),
+        )));
+        let stop_cause: ProducerFailure = Arc::new(std::sync::Mutex::new(None));
+        let source = ProducerSource::worker(
+            "microphone:windows-dshow:00".into(),
+            crate::audio_capture_adapter::CapturedInput {
+                device_name: "Desk Mic".into(),
+                receiver,
+                stats: Arc::new(AudioCaptureStats::default()),
+                owner: Box::new(()),
+                failure: failure.clone(),
+                stop_cause: stop_cause.clone(),
+                stderr_tail: Arc::new(std::sync::Mutex::new(
+                    crate::audio_capture_adapter::WorkerStderrTail::new(Vec::new()),
+                )),
+            },
+        );
+        let (stop, _stopped) = mpsc::channel();
+        let (_guard, completion) = completion_channel();
+        let (managed, _owner) = source.into_managed(stop, completion);
+        assert_eq!(managed.stop_reason(), None);
+        *stop_cause.lock().unwrap() = Some("Capture PCM contains a non-finite sample".into());
+        assert_eq!(
+            managed.stop_reason().as_deref(),
+            Some("Capture PCM contains a non-finite sample")
+        );
+    }
+
     #[test]
     fn incident_worker_failure_requires_debug_build_and_both_opt_ins() {
         assert!(!super::incident_worker_open_failure_enabled(
@@ -10062,6 +10154,7 @@ mod tests {
             stats: Arc::new(AudioCaptureStats::default()),
             stop: None,
             completion: Some(completion),
+            stop_cause: None,
             #[cfg(debug_assertions)]
             caption_injector: None,
         };
@@ -10198,6 +10291,7 @@ mod tests {
             _owner: Box::new(SignalDrop(closed)),
             failure: None,
             stderr_tail: None,
+            stop_cause: None,
             #[cfg(debug_assertions)]
             caption_injector: None,
         }
@@ -10365,6 +10459,7 @@ mod tests {
                     stats: Arc::new(AudioCaptureStats::default()),
                     failure: None,
                     stderr_tail: None,
+                    stop_cause: None,
                     _owner: Box::new(PcmTestOwner {
                         stop,
                         thread: Some(worker),
@@ -10754,6 +10849,7 @@ mod tests {
                         stats: Arc::new(AudioCaptureStats::default()),
                         failure: None,
                         stderr_tail: None,
+                        stop_cause: None,
                         _owner: Box::new(HeldClose {
                             started: Some(close_tx),
                             release: release_rx,
@@ -11435,6 +11531,7 @@ mod tests {
                         stats: Arc::new(AudioCaptureStats::default()),
                         failure: None,
                         stderr_tail: None,
+                        stop_cause: None,
                         _owner: Box::new(HeldClose {
                             started: Some(close_tx),
                             release: release_rx,
@@ -12153,6 +12250,7 @@ mod mix_tests {
             }),
             failure,
             stderr_tail: None,
+            stop_cause: None,
             #[cfg(debug_assertions)]
             caption_injector: None,
         }
@@ -12987,6 +13085,8 @@ mod mix_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_paused_backend_keeps_its_microphone() {
         const PAUSE_AT: usize = 72_000;
+        const PAUSE_MS: u64 = 2_500;
+        const CAUGHT_UP_MS: u64 = OUTPUT_CAUGHT_UP_FRAMES * 1_000 / 48_000;
         for hole in [120_000, 120_000 + 14_400] {
             let resumes_at = PAUSE_AT + hole;
             let epoch = Instant::now() + Duration::from_millis(100);
@@ -13002,37 +13102,68 @@ mod mix_tests {
             )
             .await;
             bus.session.handle.shared.lock().unwrap().bus_pause_fixture =
-                Some((PAUSE_AT as u64, Duration::from_millis(2_500)));
+                Some((PAUSE_AT as u64, Duration::from_millis(PAUSE_MS)));
             let (mut losses, mut recoveries, mut stalls) = (Vec::new(), Vec::new(), Vec::new());
-            let mut observe = || {
+            let observe = |losses: &mut Vec<SourceLoss>,
+                           recoveries: &mut Vec<SourceRecovery>,
+                           stalls: &mut Vec<OutputStallReport>| {
                 let observation = bus.session.observation(false);
                 losses.extend(observation.losses);
                 recoveries.extend(observation.recoveries);
                 stalls.extend(observation.output_stalls);
                 observation.input_state
             };
-            // A second of output past the pause.
+            // Wait for the pause stall report first, then a second of live
+            // output past both the microphone's hole and the stall episode.
             let deadline = Instant::now() + Duration::from_secs(20);
-            while *bus.progress.borrow() < resumes_at + 48_000 {
-                observe();
+            let pause_stall = loop {
+                observe(&mut losses, &mut recoveries, &mut stalls);
+                if let Some(stall) = stalls
+                    .iter()
+                    .find(|stall| stall.unwatched_ms >= PAUSE_MS)
+                    .cloned()
+                {
+                    break stall;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the pause stall was reported ({hole}): {stalls:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            let episode_end = PAUSE_AT + pause_stall.duration_ms as usize * 48;
+            let back_at = resumes_at.max(episode_end);
+            while *bus.progress.borrow() < back_at + 48_000 {
+                observe(&mut losses, &mut recoveries, &mut stalls);
                 assert!(Instant::now() < deadline, "the bus got past the pause");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let input_state = observe();
+            let input_state = observe(&mut losses, &mut recoveries, &mut stalls);
             assert!(bus.session.microphone_owner_present(), "never retired");
             let (bytes, _) = bus.finish();
             let samples = decode(&bytes);
             assert_eq!(losses, vec![], "not a source loss ({hole})");
             assert_eq!(recoveries, vec![], "not a timeline loss either ({hole})");
             assert_eq!(input_state, NativeAudioInputState::Live);
-            let unwatched: u64 = stalls.iter().map(|stall| stall.unwatched_ms).sum();
-            assert!(unwatched >= 2_500, "{stalls:?}");
             assert!(
-                // The episode ends within 100 ms of the wall clock.
-                stalls
-                    .iter()
-                    .any(|stall| (2_300..=2_600).contains(&stall.lost_ms)),
-                "the pause is reported as silent: {stalls:?}"
+                pause_stall.mostly_unwatched(),
+                "classified as a bus pause, not a reader stall ({hole}): {pause_stall:?}"
+            );
+            // The episode ends once the cursor catches up within
+            // OUTPUT_CAUGHT_UP_FRAMES (100 ms) of the wall clock. Under
+            // OutputStall::finish, lost_ms counts captured frames dropped while
+            // behind plus silence written during the pause (capped at
+            // unwatched_ms), so if thread::sleep(2.5 s) overshoots on a slow
+            // runner, lost_ms scales with the actual unwatched pause and stays
+            // bounded by the episode's own duration.
+            let hole_ms = (hole as u64) * 1_000 / 48_000;
+            let min_lost_ms = hole_ms
+                .min(pause_stall.unwatched_ms)
+                .saturating_sub(CAUGHT_UP_MS + 100);
+            assert!(
+                (min_lost_ms..=pause_stall.duration_ms).contains(&pause_stall.lost_ms),
+                "the pause is reported as silent within its episode bounds ({min_lost_ms}..={}, hole={hole}): {pause_stall:?}",
+                pause_stall.duration_ms
             );
             let tolerance = 2 * CHUNK_FRAMES;
             let before = frames_at(&samples, 24_000, PAUSE_AT, 0.2);
@@ -13042,7 +13173,7 @@ mod mix_tests {
                 silent >= resumes_at - PAUSE_AT - CHUNK_FRAMES - tolerance,
                 "the pause is silent: {silent}"
             );
-            let after = frames_at(&samples, resumes_at + 24_000, resumes_at + 48_000, 0.2);
+            let after = frames_at(&samples, back_at + 24_000, back_at + 48_000, 0.2);
             assert!(
                 after >= 24_000 - tolerance,
                 "the microphone is back: {after}"
@@ -13771,6 +13902,17 @@ mod mix_tests {
             .expect("caught up ends the episode");
         assert_eq!((report.unwatched_ms, report.lost_ms), (500, 0));
         assert!(report.mostly_unwatched());
+
+        // When catch-up writes more silence than the bus pause itself lasted
+        // and no captured audio was dropped while behind, lost_ms is capped at
+        // unwatched_ms rather than blaming later quiet time on the pause.
+        stall.note_pause(paused(t0 + ms(12_000), ms(2_000), before));
+        assert_eq!(stall.observe(t0 + ms(12_000), 96_480, before), None);
+        let report = stall
+            .observe(t0 + ms(12_900), 480, microphone_wrote(0, 134_400))
+            .expect("caught up ends the episode");
+        assert_eq!((report.unwatched_ms, report.lost_ms), (2_000, 2_000));
+        assert_eq!(report.duration_ms, 2_910);
     }
 
     /// System audio delivers nothing on Windows while the computer plays
@@ -15847,6 +15989,7 @@ mod mix_tests {
                     stats: Arc::new(AudioCaptureStats::default()),
                     failure: None,
                     stderr_tail: None,
+                    stop_cause: None,
                     _owner: Box::new(HeldOwner {
                         closing: Some(mic_closing_tx),
                         release: mic_release_rx,
@@ -16317,6 +16460,7 @@ mod mix_tests {
                 stats: Arc::new(AudioCaptureStats::default()),
                 stop: None,
                 completion: Some(completion),
+                stop_cause: None,
                 #[cfg(debug_assertions)]
                 caption_injector: None,
             },

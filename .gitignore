@@ -17,6 +17,7 @@ vendor/libsrt/current/
 vendor/onnxruntime/_build/
 vendor/onnxruntime/linux-x64/
 vendor/onnxruntime/windows-x64/
+vendor/point-ocr/
 vendor/openssl/
 docs/acceptance/artifacts/
 

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, TryLockError, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex as StdMutex, TryLockError, Weak, mpsc as std_mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,9 @@ use crate::frame_store::{
 };
 use crate::linux_portal_capture::parse_portal_source_id;
 use crate::preview_bmp::{LatestPreviewBmpPoll, PreviewBmpCursor, encode_latest_bgra_bmp};
+#[cfg(target_os = "macos")]
+use crate::protected_windows::{Answer, FrameVerdict};
+use crate::protected_windows::{CaptureFilterGate, HoldNotice, ProtectedWindows};
 use crate::protocol::{
     PreviewScreenFrameStatusStats, PreviewScreenSourceKind, PreviewScreenStartParams,
     PreviewScreenState, PreviewScreenStatus, SourceSelection, VideoSettings,
@@ -483,7 +486,7 @@ struct NativeScreenPreviewThread {
 
 #[derive(Debug)]
 struct OwnedNativeScreenPreviewThread {
-    stop_tx: std_mpsc::Sender<NativeScreenCommand>,
+    stop_tx: Arc<std_mpsc::Sender<NativeScreenCommand>>,
     join_handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -504,6 +507,11 @@ enum NativeScreenCommand {
     /// Hide from stream switch, applied live.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     UpdateFilter(ScreenFilterUpdateRequest),
+    /// The capture saw a protected window (Notes) on its display that its
+    /// filter doesn't hold (`protected_windows`): build the filter again.
+    /// Sent by the frame callback, so nobody waits for an answer.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    RefreshFilter,
 }
 
 /// Plan 215 C2: the running stream's target again, with the new exclusion
@@ -541,7 +549,6 @@ struct ScreenSwapRequest {
     video: VideoSettings,
     include_cursor: bool,
     exclude_current_process_windows: bool,
-    protected_overlay_window_ids: Vec<u32>,
     /// The capture generation the stream stamps on frames of the new target.
     generation: u64,
     reply: std_mpsc::Sender<Result<ScreenSwapOutcome, String>>,
@@ -770,6 +777,12 @@ pub struct PreviewScreenFrameSource {
 }
 
 impl PreviewScreenFrameSource {
+    /// Holds the store's lock, as a capture callback does while it publishes.
+    #[cfg(test)]
+    pub(crate) fn hold_store_for_test(&self) -> std::sync::MutexGuard<'_, PreviewScreenShared> {
+        self.shared.lock().expect("screen store")
+    }
+
     pub fn source_key(&self) -> Option<&SourceKey> {
         self.source_key.as_ref()
     }
@@ -793,6 +806,7 @@ impl PreviewScreenFrameSource {
     /// same store is `None` here, so a compositor still on the previous
     /// scene holds the previous window's last frame instead of drawing the
     /// next window under that scene's layout.
+    #[cfg(any(target_os = "windows", test))]
     pub fn try_latest_frame_result(
         &self,
     ) -> Result<Option<FrameHandle<PreviewScreenPixelFormat>>, ()> {
@@ -856,6 +870,36 @@ impl PreviewScreenFrameSource {
         ))
     }
 
+    /// [`Self::try_latest_frame_result`] with the capture's last word that the
+    /// screen still looks like it, read under the same lock.
+    #[allow(clippy::type_complexity)]
+    pub fn try_latest_confirmed_frame(
+        &self,
+    ) -> Result<Option<(FrameHandle<PreviewScreenPixelFormat>, Option<Instant>)>, ()> {
+        let read = |guard: &PreviewScreenShared| {
+            latest_frame_of_generation(guard, self.generation)
+                .map(|frame| (frame, guard.confirmed_current_at))
+        };
+        match self.shared.try_lock() {
+            Ok(guard) => Ok(read(&guard)),
+            Err(TryLockError::WouldBlock) => Err(()),
+            Err(TryLockError::Poisoned(poisoned)) => Ok(read(&poisoned.into_inner())),
+        }
+    }
+
+    pub fn latest_confirmed_frame_blocking(
+        &self,
+    ) -> Option<(FrameHandle<PreviewScreenPixelFormat>, Option<Instant>)> {
+        let guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latest_frame_of_generation(&guard, self.generation)
+            .map(|frame| (frame, guard.confirmed_current_at))
+    }
+
+    /// Only the talk show's room reads the screen without its confirmation.
+    #[cfg(any(test, backend_room))]
     pub fn latest_frame_blocking(&self) -> Option<FrameHandle<PreviewScreenPixelFormat>> {
         latest_frame_of_generation(
             &self
@@ -900,6 +944,8 @@ fn latest_frame_of_generation(
 /// that still names that target.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn begin_capture_generation(guard: &mut PreviewScreenShared, generation: u64) {
+    // A word about the previous target says nothing about the next.
+    guard.confirmed_current_at = None;
     // Two targets at the same place, or no place known for the previous
     // one, cannot be told apart by their frames: the completion's stamp
     // decides, and nothing is left to attribute.
@@ -1121,6 +1167,12 @@ pub struct PreviewScreenShared {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     direct_d3d11_consumers: usize,
     capture_callback_count: u64,
+    /// When the capture last vouched for the picture in `frame_store`
+    /// ([`note_picture_current`]).
+    confirmed_current_at: Option<Instant>,
+    /// The capture's newest picture was lost on its way here, so the one
+    /// stored (or held) is older than what the capture calls unchanged.
+    newest_frame_lost: bool,
     frames_captured: u64,
     dropped_frames: u64,
     frame_statuses: ScreenCaptureFrameStatusCounts,
@@ -1161,6 +1213,13 @@ pub struct PreviewScreenShared {
     /// no such filter (a window source, another platform).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     matched_protected_window_ids: Option<Vec<u32>>,
+    /// Which frames may be published while a protected window (Notes) and
+    /// the display filter don't agree yet.
+    protected: CaptureFilterGate,
+    /// The capture thread's own channel, for [`NativeScreenCommand::RefreshFilter`].
+    /// Weak: the supervisor's drop must still end the thread's loop.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    filter_refresh: Weak<std_mpsc::Sender<NativeScreenCommand>>,
     /// Plan 210 S3: the capture generation stamped on the next publish (a
     /// swap in place bumps it without replacing the store), and the
     /// generation of the frame now in `frame_store`. The compositor draws
@@ -1257,11 +1316,13 @@ impl PreviewScreenShared {
     fn new_capture(
         tracker: SurfaceBackingTrackerHandle,
         privacy: Arc<ScreenPrivacyGate>,
+        protected: Arc<ProtectedWindows>,
         generation: u64,
     ) -> Self {
         Self {
             frame_store: FrameStore::new_with_surface_backing_tracker(1, tracker),
             privacy,
+            protected: CaptureFilterGate::new(protected),
             capture_generation: generation,
             ..Self::default()
         }
@@ -1303,6 +1364,7 @@ fn publish_gated_bgra_frame_at(
 ) -> Vec<u8> {
     let frame_len = bytes.len();
     let generation = guard.capture_generation;
+    guard.newest_frame_lost = false;
     match admit_screen_frame_at(guard.privacy.view(), &mut guard.privacy_cursor, time) {
         ScreenFrameAdmission::Publish => {
             guard.held_live = None;
@@ -1343,6 +1405,7 @@ fn publish_gated_bgra_frame_at(
             guard.frame_store.checkout_overwrite_buffer(frame_len)
         }
         ScreenFrameAdmission::Hold => {
+            note_hidden_still_current(guard, captured_at);
             let previous = hold_live_frame(
                 guard,
                 HeldLiveFrame {
@@ -1479,6 +1542,30 @@ fn frost_cpu_store_now(guard: &mut PreviewScreenShared) -> bool {
     true
 }
 
+/// A complete picture the capture delivered but nobody can use: the stored
+/// one is no longer the newest.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn lose_screen_frame(shared: &StdMutex<PreviewScreenShared>) {
+    let mut guard = shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+    guard.newest_frame_lost = true;
+}
+
+/// A picture [`frame_capture_generation`] discarded. Before the next target
+/// began it may have been the running target's newest; after that it is a
+/// straggler of the one before and says nothing about the picture stored.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn note_discarded_swap_frame(guard: &mut PreviewScreenShared) {
+    if guard
+        .swap_attribution
+        .is_some_and(|swap| guard.capture_generation != swap.next_generation)
+    {
+        guard.newest_frame_lost = true;
+    }
+}
+
 /// The show RPC's half for the CPU store: publish the held live frame at
 /// once, unless the capture already published a newer live one.
 fn release_cpu_store_now(guard: &mut PreviewScreenShared) -> bool {
@@ -1539,13 +1626,47 @@ fn confirm_cpu_store_current(
     release_cpu_store_now(guard).then_some(waited)
 }
 
-/// [`confirm_cpu_store_current`] from a capture callback that carried no
-/// frame, taking the store's lock once and only when a show is waiting.
+/// The picture in the store is what its source shows at `evidence_at`: the
+/// Preview's delay is measured from here. Only for a picture of the running
+/// target, and never while a swap to the next target is in flight (the word
+/// may be about either), nor when the newest picture was lost. While hidden
+/// a lost picture doesn't matter: the still is the right one.
+///
+/// A swap counts as over once the next target's generation began. Its
+/// [`SwapAttribution`] lives on for some frames, which a still window never
+/// sends.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn note_picture_current(guard: &mut PreviewScreenShared, evidence_at: Instant) {
+    let swap_in_flight = guard
+        .swap_attribution
+        .is_some_and(|swap| guard.capture_generation != swap.next_generation);
+    if swap_in_flight
+        || guard.latest_frame_generation != guard.capture_generation
+        || (guard.newest_frame_lost && !guard.privacy.view().hidden)
+    {
+        return;
+    }
+    guard.confirmed_current_at = guard.confirmed_current_at.max(Some(evidence_at));
+}
+
+/// A live frame held back while hidden: the capture runs, and the still is
+/// the right picture. A screen that keeps moving sends no idle callback to
+/// say so. A frame held back after a Show says nothing: the still waits then.
+fn note_hidden_still_current(guard: &mut PreviewScreenShared, evidence_at: Instant) {
+    if guard.privacy.view().hidden {
+        note_picture_current(guard, evidence_at);
+    }
+}
+
+/// A capture callback that carried no frame: nothing changed on the screen
+/// at `evidence_at` since the last one. A show waiting on that proof
+/// publishes ([`confirm_cpu_store_current`]).
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn confirm_screen_current_at(shared: &Arc<StdMutex<PreviewScreenShared>>, evidence_at: Instant) {
     let mut guard = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    note_picture_current(&mut guard, evidence_at);
     if guard.held_live.is_none() {
         return;
     }
@@ -2000,8 +2121,12 @@ async fn start_preview_screen_with_restart_signal(
     let exclude_current_process_windows = false;
     let protected_overlay_window_ids =
         normalized_protected_overlay_window_ids(params.protected_overlay_window_ids.clone());
+    state
+        .protected_windows
+        .carried(&protected_overlay_window_ids);
     if let Some(window_id) = source.window_id
-        && protected_overlay_window_ids.contains(&window_id)
+        && (protected_overlay_window_ids.contains(&window_id)
+            || state.protected_windows.ids().contains(&window_id))
     {
         let status = status_for_missing_source(
             Some(source.source_id),
@@ -2351,9 +2476,15 @@ async fn execute_registered_preview_screen(
     let shared = Arc::new(StdMutex::new(PreviewScreenShared::new_capture(
         surface_backing_tracker,
         Arc::clone(&state.screen_privacy),
+        Arc::clone(&state.protected_windows),
         start_lease.generation,
     )));
     let (stop_tx, stop_rx) = std_mpsc::channel();
+    let stop_tx = Arc::new(stop_tx);
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .filter_refresh = Arc::downgrade(&stop_tx);
     let (startup_tx, startup_rx) = std_mpsc::channel();
     let consent_cancel = Arc::new(AtomicBool::new(false));
     let thread_shared = Arc::clone(&shared);
@@ -3065,7 +3196,6 @@ async fn swap_screen_in_place(
             video: plan.video.clone(),
             include_cursor: plan.include_cursor,
             exclude_current_process_windows: plan.exclude_current_process_windows,
-            protected_overlay_window_ids: plan.lease.key.protected_overlay_window_ids.clone(),
             generation,
             reply: reply_tx,
         };
@@ -5424,7 +5554,7 @@ fn should_exclude_protected_overlay_window(window_id: u32, protected_ids: &[u32]
 /// the preview, the compositor or a recording. Dropping it stops the stream.
 #[cfg(target_os = "macos")]
 pub(crate) struct RoomScreenCapture {
-    stop_tx: std_mpsc::Sender<NativeScreenCommand>,
+    stop_tx: Arc<std_mpsc::Sender<NativeScreenCommand>>,
     source: PreviewScreenFrameSource,
 }
 
@@ -5447,7 +5577,10 @@ impl RoomScreenCapture {
                 .protected_overlay_window_ids
                 .clone(),
         );
-        if window_id.is_some_and(|id| protected_overlay_window_ids.contains(&id)) {
+        if window_id.is_some_and(|id| {
+            protected_overlay_window_ids.contains(&id)
+                || state.protected_windows.ids().contains(&id)
+        }) {
             return Err(
                 "This Videorc window is hidden from capture and cannot be shared.".to_string(),
             );
@@ -5455,9 +5588,15 @@ impl RoomScreenCapture {
         let shared = Arc::new(StdMutex::new(PreviewScreenShared::new_capture(
             SurfaceBackingTrackerHandle::default(),
             Arc::clone(&state.screen_privacy),
+            Arc::clone(&state.protected_windows),
             1,
         )));
         let (stop_tx, stop_rx) = std_mpsc::channel();
+        let stop_tx = Arc::new(stop_tx);
+        shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .filter_refresh = Arc::downgrade(&stop_tx);
         let (startup_tx, startup_rx) = std_mpsc::channel();
         let config = NativeScreenPreviewConfig {
             source_id: source_id.to_string(),
@@ -6035,10 +6174,12 @@ fn reuse_current_screen_source_locked(
     // Notes window flips the id set, and the resulting SCK teardown mid-
     // recording froze the screen and corrupted colors (owner report,
     // 2026-08-19 — the same disease as the mid-recording camera restart).
-    // For Notes privacy is not at stake: Electron content protection excludes
-    // it from EVERY capture at the OS level independently of this filter. The
-    // stored set updates so status stays truthful; on macOS the caller then
-    // hands the new set to the running stream in place (plan 215 C2,
+    // The capture itself keeps Notes out meanwhile: a frame that could show a
+    // protected window its filter doesn't hold is never published
+    // (`protected_windows`; content protection stopped being enough on macOS
+    // 15, where ScreenCaptureKit ignores it). The stored set updates so
+    // status stays truthful; on macOS the caller then hands the new set to
+    // the running stream in place (plan 215 C2,
     // `apply_reused_screen_exclusion`: the Stream Manager's Hide from stream
     // has no content protection there, so the filter is its whole promise),
     // and elsewhere the SCK filter picks it up at the next real start.
@@ -6347,6 +6488,34 @@ fn emit_screen_capture_health_event(
     let _ = crate::recording::emit_health_event(state, session_id.as_deref(), level, code, message);
 }
 
+/// A picture held for a private window for longer than a moment is a frozen
+/// recording: say so once, and say when it is over.
+fn say_protected_window_hold(state: &AppState, shared: &Arc<StdMutex<PreviewScreenShared>>) {
+    // Only ScreenCaptureKit's capture holds frames for one.
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let notice = shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .protected
+        .take_notice(Instant::now());
+    let (level, code, message) = match notice {
+        Some(HoldNotice::Held) => (
+            crate::protocol::HealthLevel::Warn,
+            SCREEN_CAPTURE_STOPPED_CODE,
+            crate::protected_windows::HELD_MESSAGE,
+        ),
+        Some(HoldNotice::Released) => (
+            crate::protocol::HealthLevel::Info,
+            SCREEN_CAPTURE_RESTORED_CODE,
+            crate::protected_windows::RELEASED_MESSAGE,
+        ),
+        None => return,
+    };
+    emit_screen_capture_health_event(state, level, code, message);
+}
+
 fn fail_stopped_screen_stream(shared: &Arc<StdMutex<PreviewScreenShared>>, message: String) {
     shared
         .lock()
@@ -6478,6 +6647,7 @@ async fn poll_screen_metrics(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stream_stop
             .take();
+        say_protected_window_hold(&state, &shared);
         if let Some(stop) = stream_stop {
             handle_screen_stream_stop(&state, &run_id, &shared, stop).await;
         }
@@ -8140,6 +8310,13 @@ mod macos {
                                 autoreleasepool(|_| update_filter(&mut session, &request));
                             let _ = request.reply.send(outcome);
                         }
+                        Ok(NativeScreenCommand::RefreshFilter) => {
+                            if let Err(reason) = autoreleasepool(|_| refresh_filter(&mut session)) {
+                                tracing::warn!(
+                                    "[videorc-capture-exclusion] the filter still lacks a protected window on this display; the last picture stays up: {reason}"
+                                );
+                            }
+                        }
                         Ok(NativeScreenCommand::Stop) | Err(_) => break,
                     }
                 }
@@ -8176,10 +8353,48 @@ mod macos {
         message: Option<String>,
         /// The target's rectangle in screen points, for swap attribution.
         screen_rect: Option<ScreenRect>,
+        /// What the stream captures now, to build its filter again.
+        config: NativeScreenPreviewConfig,
+    }
+
+    /// The display a capture of `config` shows, or `None` for one window.
+    fn captured_display(config: &NativeScreenPreviewConfig) -> Option<u32> {
+        config
+            .display_id
+            .filter(|_| matches!(config.source_kind, PreviewScreenSourceKind::Screen))
+    }
+
+    /// The protected windows as the app last said, whatever list the request
+    /// carried: it may be older.
+    fn wanted_protected_ids(shared: &Arc<StdMutex<PreviewScreenShared>>) -> Vec<u32> {
+        shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .protected
+            .wanted_ids()
+    }
+
+    /// Asks the window server about the protected windows this capture's
+    /// filter doesn't hold; no call at all while it holds every one.
+    fn protected_windows_answer(shared: &Arc<StdMutex<PreviewScreenShared>>) -> Option<Answer> {
+        let question = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .protected
+            .question()?;
+        let on_display = crate::screen_capture::macos::windows_on_displays(
+            &question.windows,
+            &question.displays,
+        );
+        Some(Answer {
+            windows: question.windows,
+            displays: question.displays,
+            on_display,
+        })
     }
 
     fn start_stream(
-        config: NativeScreenPreviewConfig,
+        mut config: NativeScreenPreviewConfig,
         shared: Arc<StdMutex<PreviewScreenShared>>,
     ) -> Result<ScreenSession, NativeScreenStartup> {
         if !CGPreflightScreenCaptureAccess() {
@@ -8188,6 +8403,7 @@ mod macos {
             ));
         }
 
+        config.protected_overlay_window_ids = wanted_protected_ids(&shared);
         let content = load_shareable_content(&config.source_kind)?;
         let selected = select_content(&content, &config)?;
         let capture_request = select_preview_screen_capture_request(
@@ -8240,6 +8456,16 @@ mod macos {
                     ))
                 })?;
         }
+        {
+            // Before the stream starts: its first frame already asks.
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.matched_protected_window_ids = selected.matched_protected_window_ids.clone();
+            guard
+                .protected
+                .starts(captured_display(&config), selected.filtered_ids());
+        }
         let start_handler = start_capture(&stream, &shared);
 
         let selected_fps = f64::from(capture_request.requested_fps);
@@ -8249,10 +8475,6 @@ mod macos {
             selected_fps,
         ));
 
-        shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .matched_protected_window_ids = selected.matched_protected_window_ids.clone();
         Ok(ScreenSession {
             shared: Arc::clone(&shared),
             stream,
@@ -8270,6 +8492,7 @@ mod macos {
             selected_fps,
             message,
             screen_rect: selected.screen_rect,
+            config,
         })
     }
 
@@ -8282,6 +8505,33 @@ mod macos {
         /// Plan 263 R3: the protected ids the display filter matched;
         /// `None` for a window source (its filter is that one window).
         matched_protected_window_ids: Option<Vec<u32>>,
+    }
+
+    impl SelectedContent {
+        fn filtered_ids(&self) -> &[u32] {
+            self.matched_protected_window_ids
+                .as_deref()
+                .unwrap_or_default()
+        }
+    }
+
+    /// Whether a protected window the filter doesn't hold is on the display
+    /// the filter is for.
+    fn lacks_a_window_in_sight(
+        config: &NativeScreenPreviewConfig,
+        selected: &SelectedContent,
+    ) -> bool {
+        let Some(display) = captured_display(config) else {
+            return false;
+        };
+        let missing: Vec<u32> = config
+            .protected_overlay_window_ids
+            .iter()
+            .copied()
+            .filter(|id| !selected.filtered_ids().contains(id))
+            .collect();
+        !missing.is_empty()
+            && crate::screen_capture::macos::windows_on_displays(&missing, &[display])
     }
 
     fn screen_rect_of(frame: &CGRect) -> ScreenRect {
@@ -8668,7 +8918,7 @@ mod macos {
             video: request.video.clone(),
             include_cursor: request.include_cursor,
             exclude_current_process_windows: request.exclude_current_process_windows,
-            protected_overlay_window_ids: request.protected_overlay_window_ids.clone(),
+            protected_overlay_window_ids: wanted_protected_ids(shared),
             consent_cancel: Arc::new(AtomicBool::new(false)),
         };
         let (content, content_cached) =
@@ -8684,7 +8934,17 @@ mod macos {
                 ),
             };
         let content_ms = started_at.elapsed().as_millis() as u64;
-        let selected = select_content(&content, &config).map_err(startup_failure_reason)?;
+        let mut selected = select_content(&content, &config).map_err(startup_failure_reason)?;
+        if content_cached && lacks_a_window_in_sight(&config, &selected) {
+            // The cached list is from before Notes came up: a filter built
+            // from it would hold the new screen's first frames.
+            let content = load_shareable_content_once_within(
+                ShareableContentQuery::FullOnScreenContent,
+                SCREEN_SWAP_UPDATE_TIMEOUT,
+            )
+            .map_err(startup_failure_reason)?;
+            selected = select_content(&content, &config).map_err(startup_failure_reason)?;
+        }
         let capture_request = select_preview_screen_capture_request(
             &config.source_kind,
             selected.source_width,
@@ -8730,6 +8990,9 @@ mod macos {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let previous_generation = guard.capture_generation;
+            guard
+                .protected
+                .change_begins(captured_display(&config), selected.filtered_ids());
             arm_capture_generation(
                 &mut guard,
                 SwapAttribution {
@@ -8767,16 +9030,19 @@ mod macos {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             begin_capture_generation(&mut guard, request.generation);
-            Instant::now()
+            let stamped_at = Instant::now();
+            guard.protected.change_done(
+                captured_display(&config),
+                selected.filtered_ids(),
+                stamped_at,
+            );
+            guard.matched_protected_window_ids = selected.matched_protected_window_ids.clone();
+            stamped_at
         };
         session.screen_rect = selected.screen_rect;
         let selected_fps = f64::from(capture_request.requested_fps);
         let message = session_message(&config.source_kind, &capture_request, selected_fps);
-        session
-            .shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .matched_protected_window_ids = selected.matched_protected_window_ids.clone();
+        session.config = config;
         session._filter = selected.filter;
         session._configuration = stream_config;
         session.native_width = capture_request.native_width;
@@ -8811,7 +9077,6 @@ mod macos {
         session: &mut ScreenSession,
         request: &ScreenFilterUpdateRequest,
     ) -> Result<u64, String> {
-        let started_at = Instant::now();
         let config = NativeScreenPreviewConfig {
             source_id: request.source.source_id.clone(),
             source_kind: request.source.source_kind.clone(),
@@ -8821,9 +9086,48 @@ mod macos {
             video: request.video.clone(),
             include_cursor: request.include_cursor,
             exclude_current_process_windows: request.exclude_current_process_windows,
-            protected_overlay_window_ids: request.protected_overlay_window_ids.clone(),
+            protected_overlay_window_ids: wanted_protected_ids(&session.shared),
             consent_cancel: Arc::new(AtomicBool::new(false)),
         };
+        if config.protected_overlay_window_ids != request.protected_overlay_window_ids {
+            tracing::info!(
+                "[videorc-capture-exclusion] the app's list moved on from {:?} to {:?}: the filter takes the newer one",
+                request.protected_overlay_window_ids,
+                config.protected_overlay_window_ids
+            );
+        }
+        apply_filter(session, config)
+    }
+
+    /// The same target's filter again, because a protected window came onto
+    /// the display after the filter was built. Nothing to do when an update
+    /// that was already queued took it.
+    fn refresh_filter(session: &mut ScreenSession) -> Result<(), String> {
+        let missing = session
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .protected
+            .question()
+            .is_some();
+        if !missing {
+            return Ok(());
+        }
+        let mut config = session.config.clone();
+        config.protected_overlay_window_ids = wanted_protected_ids(&session.shared);
+        let ids = config.protected_overlay_window_ids.clone();
+        let update_ms = apply_filter(session, config)?;
+        tracing::info!(
+            "[videorc-capture-exclusion] built the filter again for {ids:?} update_ms={update_ms}"
+        );
+        Ok(())
+    }
+
+    fn apply_filter(
+        session: &mut ScreenSession,
+        config: NativeScreenPreviewConfig,
+    ) -> Result<u64, String> {
+        let started_at = Instant::now();
         let content = load_shareable_content_once_within(
             ShareableContentQuery::FullOnScreenContent,
             SCREEN_EXCLUSION_UPDATE_TIMEOUT,
@@ -8838,6 +9142,12 @@ mod macos {
                 Err(error_description(error))
             });
         });
+        session
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .protected
+            .change_begins(captured_display(&config), selected.filtered_ids());
         let update_started_at = Instant::now();
         unsafe {
             session
@@ -8849,11 +9159,19 @@ mod macos {
             update_started_at + SCREEN_SWAP_UPDATE_TIMEOUT,
             "content filter",
         )?;
-        session
-            .shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .matched_protected_window_ids = selected.matched_protected_window_ids.clone();
+        {
+            let mut guard = session
+                .shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.protected.change_done(
+                captured_display(&config),
+                selected.filtered_ids(),
+                Instant::now(),
+            );
+            guard.matched_protected_window_ids = selected.matched_protected_window_ids.clone();
+        }
+        session.config = config;
         session._filter = selected.filter;
         Ok(started_at.elapsed().as_millis() as u64)
     }
@@ -8964,29 +9282,24 @@ mod macos {
         }
 
         let Some(pixel_buffer) = (unsafe { sample_buffer.image_buffer() }) else {
-            let mut guard = shared
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+            lose_screen_frame(shared);
             return;
         };
 
         let pixel_format = CVPixelBufferGetPixelFormatType(&pixel_buffer);
         if pixel_format != kCVPixelFormatType_32BGRA {
-            let mut guard = shared
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+            lose_screen_frame(shared);
             return;
         }
+
+        // Asked after the frame was taken, so a window that was on the display
+        // then is still seen (`protected_windows`).
+        let protected_answer = protected_windows_answer(shared);
 
         let width = CVPixelBufferGetWidth(&pixel_buffer) as u32;
         let height = CVPixelBufferGetHeight(&pixel_buffer) as u32;
         if width == 0 || height == 0 {
-            let mut guard = shared
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+            lose_screen_frame(shared);
             return;
         }
 
@@ -9024,10 +9337,7 @@ mod macos {
             };
             let pixel_buffer_lock_ms = lock_started_at.elapsed().as_secs_f64() * 1000.0;
             if lock_result != 0 {
-                let mut guard = shared
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+                lose_screen_frame(shared);
                 return;
             }
 
@@ -9037,10 +9347,7 @@ mod macos {
                 unsafe {
                     CVPixelBufferUnlockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags::ReadOnly)
                 };
-                let mut guard = shared
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+                lose_screen_frame(shared);
                 return;
             }
 
@@ -9077,13 +9384,29 @@ mod macos {
         let mut guard = shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A frame that could show Notes, or another protected window, reaches
+        // no store: the last picture stays up on every output.
+        if let FrameVerdict::Hold { refresh } =
+            guard
+                .protected
+                .admit(captured_at, Instant::now(), protected_answer.as_ref())
+        {
+            let refresh = refresh.then(|| guard.filter_refresh.upgrade()).flatten();
+            drop(guard);
+            if let Some(commands) = refresh {
+                let _ = commands.send(NativeScreenCommand::RefreshFilter);
+            }
+            return;
+        }
         // Plan 210 S3: frames carry their capture generation. While a swap
         // is in flight the frame's screen rectangle says which target it
         // came from; a straggler of the previous target after the next
         // one began is discarded, never published over its first frame.
         let Some(generation) = frame_capture_generation(&mut guard, screen_rect) else {
+            note_discarded_swap_frame(&mut guard);
             return;
         };
+        guard.newest_frame_lost = false;
         let now = Instant::now();
         guard.frames_captured = guard.frames_captured.saturating_add(1);
         guard.frames_in_window = guard.frames_in_window.saturating_add(1);
@@ -9138,6 +9461,7 @@ mod macos {
                 );
             }
             ScreenFrameAdmission::Hold => {
+                note_hidden_still_current(&mut guard, captured_at);
                 hold_live_frame(
                     &mut guard,
                     HeldLiveFrame {
@@ -10899,6 +11223,104 @@ mod tests {
         assert_eq!(on_air(&shared).bytes, privacy_white());
     }
 
+    /// The Preview's delay is measured from the capture's last word, so the
+    /// word must be about the picture stored, and about no other.
+    #[test]
+    fn the_capture_vouches_only_for_the_picture_stored() {
+        let gate = Arc::new(ScreenPrivacyGate::default());
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::with_privacy(
+            Arc::clone(&gate),
+        )));
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let picture = |sequence: u64, captured_at: Instant| {
+            publish_gated_bgra_frame(
+                &mut shared.lock().unwrap(),
+                sequence,
+                PRIVACY_W,
+                PRIVACY_H,
+                privacy_white(),
+                captured_at,
+            );
+        };
+        let idle = |ms: u64| {
+            confirm_screen_current_at(&shared, at(ms));
+            shared.lock().unwrap().confirmed_current_at
+        };
+        shared.lock().unwrap().capture_generation = 1;
+
+        // Nothing stored yet: nothing to vouch for.
+        assert_eq!(idle(1), None);
+        picture(1, at(2));
+        assert_eq!(idle(3), Some(at(3)));
+
+        // The newest picture was lost: "unchanged" is about that one, until
+        // the next arrives.
+        lose_screen_frame(&shared);
+        assert_eq!(idle(4), Some(at(3)));
+        picture(2, at(5));
+        assert_eq!(idle(6), Some(at(6)));
+
+        // A swap in flight: the word may be about either target. A frame
+        // nobody can attribute may have been this target's newest.
+        let swap = SwapAttribution {
+            next_generation: 2,
+            next_rect: Some((0.0, 0.0, 10.0, 10.0)),
+            previous_generation: 1,
+            previous_rect: Some((50.0, 0.0, 10.0, 10.0)),
+            frames_left: 0,
+        };
+        {
+            let mut guard = shared.lock().unwrap();
+            arm_capture_generation(&mut guard, swap);
+            assert_eq!(frame_capture_generation(&mut guard, None), None);
+            note_discarded_swap_frame(&mut guard);
+        }
+        assert_eq!(idle(7), Some(at(6)));
+        disarm_capture_generation(&mut shared.lock().unwrap());
+        assert_eq!(idle(8), Some(at(6)));
+        picture(3, at(9));
+        assert_eq!(idle(10), Some(at(10)));
+
+        // The next target began and has sent nothing: a late word is about
+        // the target before, and one that hangs is never vouched for.
+        {
+            let mut guard = shared.lock().unwrap();
+            arm_capture_generation(&mut guard, swap);
+            begin_capture_generation(&mut guard, 2);
+        }
+        assert_eq!(idle(11), None);
+        // A still window sends one picture and then only idle callbacks, so
+        // the attribution never runs out. A straggler changes nothing.
+        picture(4, at(12));
+        {
+            let mut guard = shared.lock().unwrap();
+            assert!(guard.swap_attribution.is_some());
+            assert_eq!(
+                frame_capture_generation(&mut guard, swap.previous_rect),
+                None
+            );
+            note_discarded_swap_frame(&mut guard);
+        }
+        assert_eq!(idle(13), Some(at(13)));
+
+        // Hidden over a moving screen: no idle callbacks, but each picture
+        // held back says the still is right. After the Show none does.
+        gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+        assert!(frost_cpu_store_now(&mut shared.lock().unwrap()));
+        picture(5, at(14));
+        assert_eq!(
+            shared.lock().unwrap().confirmed_current_at,
+            Some(at(14)),
+            "the still is what a hidden screen shows"
+        );
+        gate.show();
+        let shown_at = gate.view().shown_at.expect("the show is dated");
+        shared.lock().unwrap().confirmed_current_at = None;
+        picture(6, shown_at);
+        assert_eq!(shared.lock().unwrap().confirmed_current_at, None);
+    }
+
     /// The Show edge's other proof: the capture's first frame taken after
     /// the Show publishes over the still and drops the held picture, which
     /// a later idle callback never brings back.
@@ -11406,7 +11828,7 @@ mod tests {
             Arc::clone(&slot.native_supervisor)
         };
         native_supervisor.lock().await.active = Some(OwnedNativeScreenPreviewThread {
-            stop_tx,
+            stop_tx: Arc::new(stop_tx),
             join_handle: Some(join_handle),
         });
 
@@ -12897,7 +13319,7 @@ mod tests {
             let turn = PreviewScreenTransitionTurn::new(Arc::clone(&first.order), first.sequence);
             let mut supervisor = first.native_supervisor.lock().await;
             supervisor.active = Some(OwnedNativeScreenPreviewThread {
-                stop_tx,
+                stop_tx: Arc::new(stop_tx),
                 join_handle: Some(native),
             });
             let panicked = std::panic::AssertUnwindSafe(async {
@@ -14174,6 +14596,7 @@ mod tests {
                         Ok(NativeScreenCommand::Resize(request)) => {
                             let _ = request.reply.send(Err("unexpected resize".to_string()));
                         }
+                        Ok(NativeScreenCommand::RefreshFilter) => {}
                         Ok(NativeScreenCommand::Stop) => {
                             thread_stop_seen.store(true, Ordering::SeqCst);
                             break;
@@ -14209,7 +14632,7 @@ mod tests {
                 protected_overlay_window_ids: vec![42],
             });
             slot.native_supervisor.lock().await.active = Some(OwnedNativeScreenPreviewThread {
-                stop_tx,
+                stop_tx: Arc::new(stop_tx),
                 join_handle: Some(join_handle),
             });
         }
@@ -14322,6 +14745,7 @@ mod tests {
                         Ok(NativeScreenCommand::Resize(request)) => {
                             let _ = request.reply.send(Err("unexpected resize".to_string()));
                         }
+                        Ok(NativeScreenCommand::RefreshFilter) => {}
                         Ok(NativeScreenCommand::Stop) => {
                             thread_stop_seen.store(true, Ordering::SeqCst);
                             break;
@@ -14359,7 +14783,7 @@ mod tests {
                 protected_overlay_window_ids: vec![NOTES],
             });
             slot.native_supervisor.lock().await.active = Some(OwnedNativeScreenPreviewThread {
-                stop_tx: command_tx,
+                stop_tx: Arc::new(command_tx),
                 join_handle: Some(join_handle),
             });
         }

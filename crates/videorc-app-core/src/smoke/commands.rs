@@ -229,6 +229,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "notes-window-set-bounds",
     #[cfg(debug_assertions)]
     "notes-window-set-capture-protection",
+    #[cfg(debug_assertions)]
+    "notes-window-set-minimized",
     "notes-window-state",
     "notifications-state",
     "obs-import-read",
@@ -976,6 +978,15 @@ mod tests {
         let name = "notes-window-set-capture-protection";
         assert!(!security::is_smoke_command(name));
         assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn minimizing_notes_is_a_debug_only_unpackaged_command() {
+        let name = "notes-window-set-minimized";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
     }
 

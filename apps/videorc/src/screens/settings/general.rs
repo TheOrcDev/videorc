@@ -304,6 +304,44 @@ impl SettingsScreen {
                         videorc_kit::alert::Alert::new("srt-input-error").title(error)
                     }))
             });
+        // Plan 278 F3b: absent until a feature downloads a model.
+        let model_lines = videorc_app_core::studio::models::lines(snapshot.models.as_ref());
+        let models = (!model_lines.is_empty()).then(|| {
+            use videorc_app_core::studio::models::copy as m;
+            let connected = self.studio.is_connected();
+            let mut list = GroupedList::new();
+            for line in model_lines {
+                let button = |key: &str, label: &'static str, download: bool| {
+                    let id = line.id.clone();
+                    Button::new(SharedString::from(format!("model-{key}-{id}")))
+                        .label(label)
+                        .accessibility_label(format!("{label}: {}", line.name))
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!connected)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.change_model(id.clone(), download, cx)
+                        }))
+                };
+                let mut row = SettingsRow::new(
+                    SharedString::from(format!("model-row-{}", line.id)),
+                    line.name.clone(),
+                )
+                .description(static_text(line.detail.clone()));
+                if let Some(error) = line.error {
+                    row = row.error(error).child(button("retry", m::TRY_AGAIN, true));
+                }
+                list = list.item(row.child(button("remove", line.remove, false)));
+            }
+            PanelSection::new("on-device-models")
+                .title(m::TITLE)
+                .description(static_text(m::DESCRIPTION))
+                .children(
+                    self.models_error
+                        .clone()
+                        .map(|error| videorc_kit::alert::Alert::new("models-error").title(error)),
+                )
+                .child(list)
+        });
         let setup = PanelSection::new(c::SETUP)
             .title(c::SETUP)
             .description(static_text(c::SETUP_DESCRIPTION))
@@ -391,6 +429,7 @@ impl SettingsScreen {
                 div()
                     .child(import)
                     .children(srt_input)
+                    .children(models)
                     .child(privacy)
                     .child(
                         PanelSection::new(c::ELSEWHERE)

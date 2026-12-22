@@ -27,7 +27,8 @@ use videorc_protocol::{
     DeviceList, PreviewScreenStartParams, PreviewScreenStatus, PreviewSurfaceBoundsParams,
     PreviewSurfaceCreateParams, PreviewSurfaceStatus, RecordingStatus, Scene, SceneCommitStatus,
     SceneConfigParams, SessionDetailListParams, SessionHealthEventsPage, SessionListPage,
-    SessionListParams, SessionLogsPage, SessionStopParams, StartSessionParams,
+    SessionListParams, SessionLogsPage, SessionStartReadiness, SessionStopParams,
+    StartSessionParams,
 };
 
 /// One backend method: its wire name and the types of its params and result.
@@ -59,6 +60,10 @@ method!(
     /// The session status: idle, starting, recording, streaming, stopping or
     /// failed.
     RecordingStatusGet, "recording.status", () => RecordingStatus
+);
+method!(
+    /// Whether a start sent now would wait for the last session to end.
+    SessionStartReady, "session.start.ready", () => SessionStartReadiness
 );
 method!(
     /// The screens, windows, cameras and microphones the backend can capture,

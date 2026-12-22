@@ -1411,6 +1411,9 @@ pub struct CompositorFrameEvidence {
     pub screen_sequence: Option<u64>,
     pub has_image_source: bool,
     pub published_at: Instant,
+    /// When this picture's source was last known to look like this: what the
+    /// Preview's delay is measured from (see [`content_current_at`]).
+    pub content_current_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1518,6 +1521,8 @@ struct CompositorLiveSources {
     last_screen_frame: Option<FrameHandle<PreviewScreenPixelFormat>>,
     /// The capture generation `last_screen_frame` came from.
     last_screen_frame_generation: Option<u64>,
+    /// When the capture last said `last_screen_frame` still is the screen.
+    last_screen_confirmed_at: Option<Instant>,
     /// The screen frame each scene slot drew last tick (plan 210 S3): a leg
     /// whose own scene has not yet named the adopted capture keeps drawing
     /// it, so a commit that lands on one leg before the other never puts
@@ -1570,6 +1575,8 @@ struct LiveSourceFetchState {
     held_serves: u64,
     served_age_max_ms: u64,
     last_served_frame: Option<*const ()>,
+    /// This tick's read missed the newest frame and was not repeated.
+    late_read: bool,
     /// B7: the screen's consecutive held serves this session (unused for
     /// the camera).
     hold_streak: crate::diagnostics::ScreenHoldStreak,
@@ -1589,6 +1596,12 @@ impl LiveSourceFetchState {
         self.try_lock_misses = self.try_lock_misses.saturating_add(1);
     }
 
+    /// The capture held its lock and the tick went on with the frame before.
+    /// A miss a blocking read made good in the same tick is not one.
+    fn note_late_read(&mut self) {
+        self.late_read = true;
+    }
+
     fn record_blocking_refresh(&mut self) {
         self.consecutive_try_lock_misses = 0;
         self.blocking_refreshes = self.blocking_refreshes.saturating_add(1);
@@ -1605,6 +1618,34 @@ impl LiveSourceFetchState {
         }
         self.served_age_max_ms = self.served_age_max_ms.max(captured_age_ms);
         held
+    }
+}
+
+/// Health's "App busy": the ticks the app was late with, counted per window.
+/// Late is a tick the loop skipped, one where the graphics card was behind and
+/// the previous picture stayed, or one that drew without a source's newest
+/// picture ([`LiveSourceFetchState::note_late_read`]). A picture with nothing
+/// new to show is not late: a still screen, a source slower than the canvas.
+#[derive(Debug, Default)]
+struct LatePictures {
+    in_window: u64,
+}
+
+impl LatePictures {
+    fn note_tick(&mut self, previous_picture_stayed: bool, missed_newest: bool) {
+        self.note_skipped(u64::from(previous_picture_stayed || missed_newest));
+    }
+
+    fn note_skipped(&mut self, ticks: u64) {
+        self.in_window = self.in_window.saturating_add(ticks);
+    }
+
+    fn per_second(&self, window_secs: f64) -> f64 {
+        self.in_window as f64 / window_secs.max(0.001)
+    }
+
+    fn start_window(&mut self) {
+        self.in_window = 0;
     }
 }
 
@@ -1954,6 +1995,7 @@ impl CompositorLiveSources {
         {
             self.last_screen_frame = None;
             self.last_screen_frame_generation = None;
+            self.last_screen_confirmed_at = None;
             self.leg_screen_holds = LegScreenHolds::default();
         }
         let missing_binding = [&cache.snapshot, &cache.simulcast_snapshot]
@@ -2003,6 +2045,14 @@ impl CompositorLiveSources {
         *self = refreshed;
     }
 
+    /// Whether this tick drew without the newest frame of either source, held
+    /// or not: an unread frame can't tell a held tick that it is out of date.
+    fn take_late_read(&mut self) -> bool {
+        let camera = std::mem::take(&mut self.camera_fetch.late_read);
+        let screen = std::mem::take(&mut self.screen_fetch.late_read);
+        camera || screen
+    }
+
     fn fetch_stats(&self) -> CompositorLiveSourceFetchStats {
         CompositorLiveSourceFetchStats {
             camera_try_lock_misses: self.camera_fetch.try_lock_misses,
@@ -2050,6 +2100,8 @@ impl CompositorLiveSources {
                         self.last_camera_frame = Some(frame);
                     }
                     self.camera_fetch.record_blocking_refresh();
+                } else {
+                    self.camera_fetch.note_late_read();
                 }
             }
         }
@@ -2083,19 +2135,21 @@ impl CompositorLiveSources {
         }
         let generation = source.generation();
         if self.last_screen_frame.is_none() {
-            if let Ok(Some(frame)) = source.try_latest_frame_result() {
+            if let Ok(Some((frame, confirmed_at))) = source.try_latest_confirmed_frame() {
                 self.last_screen_frame = Some(frame);
                 self.last_screen_frame_generation = Some(generation);
+                self.last_screen_confirmed_at = confirmed_at;
             }
             return self.last_screen_frame.clone();
         }
 
-        match source.try_latest_frame_result() {
+        match source.try_latest_confirmed_frame() {
             Ok(frame) => {
                 self.screen_fetch.record_fresh_lock();
-                if let Some(frame) = frame {
+                if let Some((frame, confirmed_at)) = frame {
                     self.last_screen_frame = Some(frame);
                     self.last_screen_frame_generation = Some(generation);
+                    self.last_screen_confirmed_at = confirmed_at;
                 }
             }
             Err(()) => {
@@ -2104,11 +2158,14 @@ impl CompositorLiveSources {
                     self.screen_fetch.consecutive_try_lock_misses,
                     self.last_screen_frame.as_ref(),
                 ) {
-                    if let Some(frame) = source.latest_frame_blocking() {
+                    if let Some((frame, confirmed_at)) = source.latest_confirmed_frame_blocking() {
                         self.last_screen_frame = Some(frame);
                         self.last_screen_frame_generation = Some(generation);
+                        self.last_screen_confirmed_at = confirmed_at;
                     }
                     self.screen_fetch.record_blocking_refresh();
+                } else {
+                    self.screen_fetch.note_late_read();
                 }
             }
         }
@@ -2122,6 +2179,19 @@ impl CompositorLiveSources {
             self.screen_fetch.hold_streak.observe(held);
         }
         self.last_screen_frame.clone()
+    }
+
+    /// The capture's last word on `frame`, and on no other picture: a leg
+    /// may still draw an older one than the newest read. A picture held
+    /// across a switch keeps the last word it got, so it ages from there, and
+    /// a next target that never delivers reads as late.
+    fn screen_confirmed_at(
+        &self,
+        frame: Option<&FrameHandle<PreviewScreenPixelFormat>>,
+    ) -> Option<Instant> {
+        let newest = self.last_screen_frame.as_ref()?;
+        self.last_screen_confirmed_at
+            .filter(|_| frame.is_some_and(|frame| frame.as_ptr() == newest.as_ptr()))
     }
 
     /// Whether the frame on air came from the adopted capture generation
@@ -3837,8 +3907,9 @@ pub async fn set_point(
     point.set(&params);
     // Plan 274 S4: the reader's first request compiles its model; do it
     // now, off the render and RPC paths, not when the first name is said.
-    if point.names_wanted() {
-        crate::say_point_ocr::warm();
+    // On Linux it also lets the model go once names are off.
+    if point.names_wanted() || cfg!(target_os = "linux") {
+        crate::say_point_ocr::warm(state);
     }
     // One `point.changed` for the whole change (Neon review, #3278).
     crate::captions::sync_listen_for_point_quiet(state).await;
@@ -8427,7 +8498,10 @@ async fn run_synthetic_compositor_loop(
     let mut latest_published_sequence = 0_u64;
     let mut frames_in_window = 0_u64;
     let mut repeated_frames = 0_u64;
+    let mut late_pictures = LatePictures::default();
     let mut dropped_frames = 0_u64;
+    // Not yet added to the diagnostics: a window that can't publish keeps them.
+    let mut new_dropped_frames = 0_u64;
     let mut window_started_at = Instant::now();
     let mut previous_tick_at: Option<Instant> = None;
     let mut last_render_ms: Option<f64> = None;
@@ -8469,6 +8543,7 @@ async fn run_synthetic_compositor_loop(
                 // Measure the next diagnostic window purely at the new cadence
                 // so the rate-collapse watchdog never compares mixed windows.
                 frames_in_window = 0;
+                late_pictures.start_window();
                 window_started_at = Instant::now();
                 previous_tick_at = None;
             }
@@ -8532,6 +8607,8 @@ async fn run_synthetic_compositor_loop(
                     if expected_frames > 1 {
                         skipped_intervals = expected_frames - 1;
                         dropped_frames = dropped_frames.saturating_add(skipped_intervals);
+                        new_dropped_frames = new_dropped_frames.saturating_add(skipped_intervals);
+                        late_pictures.note_skipped(skipped_intervals);
                     }
                 }
                 previous_tick_at = Some(ticked_at);
@@ -8695,7 +8772,7 @@ async fn run_synthetic_compositor_loop(
                 // Plan 261 S2: a held tick keeps the cadence (its picture is
                 // the last one, unchanged), so the rate-collapse watchdog
                 // never reads a quiet Preview as a collapsed pipeline. It is
-                // counted as a repeated frame below, as before.
+                // not counted as a repeated frame below: nothing was composed.
                 if published.primary_published || published.held_unchanged {
                     frames_in_window = frames_in_window.saturating_add(1);
                 }
@@ -8707,9 +8784,15 @@ async fn run_synthetic_compositor_loop(
                 } else {
                     previous_fingerprint.unwrap_or(published.fingerprint)
                 };
-                if !published.primary_published || is_repeated_compositor_frame(previous_fingerprint, fingerprint) {
+                let previous_picture_stayed =
+                    !published.primary_published && !published.held_unchanged;
+                if previous_picture_stayed
+                    || (!published.held_unchanged
+                        && is_repeated_compositor_frame(previous_fingerprint, fingerprint))
+                {
                     repeated_frames = repeated_frames.saturating_add(1);
                 }
+                late_pictures.note_tick(previous_picture_stayed, live_sources.take_late_read());
                 previous_fingerprint = Some(fingerprint);
                 let render_ms = render_started_at.elapsed().as_secs_f64() * 1000.0;
                 last_render_ms = Some(render_ms);
@@ -9154,7 +9237,16 @@ async fn run_synthetic_compositor_loop(
                     }
                     let sources = latest_source_statuses.clone();
                     let frame_age_ms = if published.primary_published {
-                        compositor_frame_age_ms(&sources, fallback_frame_age_ms)
+                        compositor_frame_age_ms(
+                            &sources,
+                            live_sources
+                                .last_screen_confirmed_at
+                                // A picture held from the target before is
+                                // not the one this status is about.
+                                .filter(|_| live_sources.screen_frame_is_current())
+                                .map(|at| at.elapsed().as_millis() as u64),
+                            fallback_frame_age_ms,
+                        )
                     } else {
                         fallback_frame_age_ms
                     };
@@ -9180,6 +9272,7 @@ async fn run_synthetic_compositor_loop(
                                 compositor_status_lock_contentions.saturating_add(1);
                             window_started_at = Instant::now();
                             frames_in_window = 0;
+                            late_pictures.start_window();
                             frame_times_ms.clear();
                             source_fetch_times_ms.clear();
                             scene_snapshot_times_ms.clear();
@@ -9210,6 +9303,7 @@ async fn run_synthetic_compositor_loop(
                         let Ok(mut diagnostics) = state.diagnostics.try_lock() else {
                             window_started_at = Instant::now();
                             frames_in_window = 0;
+                            late_pictures.start_window();
                             frame_times_ms.clear();
                             source_fetch_times_ms.clear();
                             scene_snapshot_times_ms.clear();
@@ -9246,7 +9340,8 @@ async fn run_synthetic_compositor_loop(
                             measured_fps,
                             frame_age_ms,
                             repeated_frames,
-                            dropped_frames,
+                            late_pictures.per_second(elapsed),
+                            std::mem::take(&mut new_dropped_frames),
                             p50,
                             p95,
                             p99,
@@ -9296,6 +9391,7 @@ async fn run_synthetic_compositor_loop(
                     emit_runtime_diagnostics_event(&state, diagnostic_stats);
                     window_started_at = Instant::now();
                     frames_in_window = 0;
+                    late_pictures.start_window();
                     // repeated_frames and dropped_frames accumulate over the whole run
                     // (cumulative totals, like dropped_frames) — not reset per window.
                     frame_times_ms.clear();
@@ -12554,6 +12650,11 @@ fn publish_compositor_frame(
         primary_screen_frame,
         published_at,
     );
+    let current_at = content_current_at(
+        captured_at,
+        primary_camera_frame.is_none() && primary_screen_frame.is_some(),
+        live_sources.screen_confirmed_at(primary_screen_frame),
+    );
     // Default to the platform-appropriate CPU state: on macOS, not reaching
     // the Metal path is a genuine fallback (kept honest with a reason below);
     // off macOS there is no Metal backend to fall back FROM, so the CPU
@@ -12852,7 +12953,7 @@ fn publish_compositor_frame(
             primary_published: false,
             held_unchanged: true,
             live_source,
-            fallback_frame_age_ms: captured_at.elapsed().as_millis() as u64,
+            fallback_frame_age_ms: current_at.elapsed().as_millis() as u64,
             fingerprint,
             compositor_backend: echo.compositor_backend,
             compositor_fallback_reason: echo.compositor_fallback_reason,
@@ -13591,6 +13692,7 @@ fn publish_compositor_frame(
         screen_sequence: fingerprint.screen,
         has_image_source,
         published_at,
+        content_current_at: current_at,
     };
     if primary_published
         && let Ok(mut compositor) = state.compositor.try_lock()
@@ -13676,7 +13778,7 @@ fn publish_compositor_frame(
             }),
         )
     } else {
-        (captured_at.elapsed().as_millis() as u64, fingerprint)
+        (current_at.elapsed().as_millis() as u64, fingerprint)
     };
     if primary_published && !retain_previous_native_frame {
         live_sources.unchanged.published(
@@ -13783,6 +13885,22 @@ fn compositor_frame_content_captured_at(
         .map(|frame| frame.captured_at)
         .or_else(|| screen_frame.map(|frame| frame.captured_at))
         .unwrap_or(fallback)
+}
+
+/// When the picture was last known to be what its source shows. A screen that
+/// doesn't change sends no new picture, so the age of its last one is no
+/// delay: the capture's own word that nothing changed is. A capture that hangs
+/// says nothing, so its picture keeps ageing and still reads as late. Only
+/// ScreenCaptureKit gives that word; everywhere else this is the capture time.
+fn content_current_at(
+    captured_at: Instant,
+    from_screen: bool,
+    screen_confirmed_at: Option<Instant>,
+) -> Instant {
+    match screen_confirmed_at {
+        Some(confirmed_at) if from_screen => captured_at.max(confirmed_at),
+        _ => captured_at,
+    }
 }
 
 /// Compose and publish one auxiliary leg (the split stream leg, an ISO leg,
@@ -15220,10 +15338,24 @@ fn try_compositor_source_statuses(
     Some(sources)
 }
 
-fn compositor_frame_age_ms(sources: &[CompositorSourceStatus], fallback: u64) -> u64 {
+/// The oldest source of the picture. A still screen is as old as the
+/// capture's last word on it ([`content_current_at`]).
+fn compositor_frame_age_ms(
+    sources: &[CompositorSourceStatus],
+    screen_confirmed_age_ms: Option<u64>,
+    fallback: u64,
+) -> u64 {
     sources
         .iter()
-        .filter_map(|source| source.frame_age_ms)
+        .filter_map(|source| {
+            let age = source.frame_age_ms?;
+            Some(match (&source.kind, screen_confirmed_age_ms) {
+                (CompositorSourceKind::Screen | CompositorSourceKind::Window, Some(confirmed)) => {
+                    age.min(confirmed)
+                }
+                _ => age,
+            })
+        })
         .max()
         .unwrap_or(fallback)
 }
@@ -18533,6 +18665,169 @@ mod tests {
         }
     }
 
+    /// Load `sources` as the app does while nothing records
+    /// (`scene.load_from_capture_config`).
+    async fn load_idle(state: &AppState, sources: &SourceSelection) {
+        let picked = test_scene_snapshot_with_selection(LayoutPreset::ScreenOnly, sources.clone());
+        crate::live_layout::commit_idle_scene_with_layout(
+            state,
+            &picked.scene.expect("a scene"),
+            picked.layout,
+            None,
+            sources,
+        )
+        .await
+        .expect("an idle load");
+    }
+
+    /// Whose pointer the next tick reads, for Focus zoom and for the Point
+    /// here key: the two sources asked for.
+    async fn pointer_read_over(state: &AppState) -> [Option<SourceSelection>; 2] {
+        let compositor = state.compositor.lock().await;
+        let snapshot = compositor.scene.clone();
+        let zoom = crate::focus_zoom::FocusZoomControl::default();
+        zoom.set(crate::focus_zoom::FocusZoomRequest {
+            on: true,
+            ..Default::default()
+        });
+        let mut zoomed = None;
+        focus_zoom_legs(
+            &zoom,
+            false,
+            PointZoom::default(),
+            snapshot.clone(),
+            None,
+            Instant::now(),
+            |selection| {
+                zoomed = Some(selection.clone());
+                None
+            },
+        );
+        let point = crate::say_point::PointControl::default();
+        point.press(None);
+        let mut pointed = None;
+        point.tick(
+            crate::say_point::PointTick {
+                world: crate::say_point::PointWorld {
+                    pointer_readable: true,
+                    ..compositor.point_world(false)
+                },
+                selection: snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.selected_sources.as_ref()),
+                pointer_override: None,
+                capturing: false,
+                now: Instant::now(),
+            },
+            |selection| {
+                pointed = Some(selection.clone());
+                None
+            },
+        );
+        [zoomed, pointed]
+    }
+
+    fn picked(screen: Option<&str>, window: Option<&str>) -> SourceSelection {
+        SourceSelection {
+            screen_id: screen.map(ToString::to_string),
+            window_id: window.map(ToString::to_string),
+            camera_id: None,
+            microphone_id: None,
+            test_pattern: false,
+        }
+    }
+
+    /// Lab check (plan 274): while nothing recorded, the scene never said
+    /// which screen or window it showed. Focus zoom and Point had no pointer
+    /// in the Preview before the first session, and the last session's
+    /// screen after it.
+    #[tokio::test]
+    async fn an_idle_scene_reads_the_pointer_over_what_it_shows() {
+        let state = test_state();
+        let first = picked(Some("screen:1"), None);
+        load_idle(&state, &first).await;
+        let over = |sources: &SourceSelection| [Some(sources.clone()), Some(sources.clone())];
+        assert_eq!(pointer_read_over(&state).await, over(&first), "no session");
+
+        // A session on another screen, then the app's own pick again.
+        let session = picked(Some("screen:2"), None);
+        let recorded =
+            test_scene_snapshot_with_selection(LayoutPreset::ScreenOnly, session.clone());
+        let revision = state
+            .compositor
+            .lock()
+            .await
+            .status
+            .scene_revision
+            .unwrap_or(0)
+            + 1;
+        update_compositor_scene_with_selected_sources(
+            &state,
+            CompositorSceneUpdateParams {
+                revision,
+                scene: recorded.scene,
+                layout: recorded.layout,
+                active_screen: None,
+                transition_ms: None,
+            },
+            &session,
+        )
+        .await;
+        assert_eq!(pointer_read_over(&state).await, over(&session));
+        load_idle(&state, &first).await;
+        assert_eq!(pointer_read_over(&state).await, over(&first), "after one");
+
+        // Another screen, then a window, picked in the scene.
+        for next in [
+            picked(Some("screen:3"), None),
+            picked(None, Some("window:1")),
+        ] {
+            load_idle(&state, &next).await;
+            assert_eq!(pointer_read_over(&state).await, over(&next));
+        }
+
+        // Moving something in the scene is not a pick: it keeps the source.
+        let scene = state.scene.lock().await.clone();
+        crate::live_layout::commit_scene_with_current_layout(&state, &scene)
+            .await
+            .expect("an edit");
+        let window = picked(None, Some("window:1"));
+        assert_eq!(pointer_read_over(&state).await, over(&window));
+    }
+
+    /// A screen or window that disappears leaves the app's pick (it comes
+    /// back as `wanted…` or a stand-in), so the next load must drop it here.
+    #[tokio::test]
+    async fn an_idle_source_that_disappears_is_not_kept() {
+        let state = test_state();
+        for gone in [
+            picked(Some("screen:1"), None),
+            picked(None, Some("window:1")),
+        ] {
+            load_idle(&state, &gone).await;
+            assert_eq!(
+                pointer_read_over(&state).await,
+                [Some(gone.clone()), Some(gone)]
+            );
+            // Nothing stands in for it: the scene keeps an empty screen, and
+            // there is no pointer to read over that on any system.
+            let nothing = picked(None, None);
+            load_idle(&state, &nothing).await;
+            assert_eq!(
+                pointer_read_over(&state).await,
+                [Some(nothing.clone()), Some(nothing.clone())]
+            );
+            assert!(crate::focus_zoom_pointer::read_pointer(&nothing, None).is_none());
+            // Another screen stands in for it.
+            let stand_in = picked(Some("screen:2"), None);
+            load_idle(&state, &stand_in).await;
+            assert_eq!(
+                pointer_read_over(&state).await,
+                [Some(stand_in.clone()), Some(stand_in)]
+            );
+        }
+    }
+
     #[test]
     fn source_iso_capture_health_demand_tracks_selection_and_live_membership() {
         for preset in [LayoutPreset::CameraOnly, LayoutPreset::ScreenOnly] {
@@ -19543,6 +19838,26 @@ mod tests {
         // A stalled camera with no screen still repeats.
         let c = fp(Some(7), None);
         assert!(is_repeated_compositor_frame(Some(c), c));
+    }
+
+    /// Health's "App busy" reads this rate, for its own window only.
+    #[test]
+    fn late_pictures_count_once_a_tick_and_only_in_their_window() {
+        let mut late = LatePictures::default();
+        // Two seconds at 30 fps with nothing late: held, repeated or new.
+        for _ in 0..60 {
+            late.note_tick(false, false);
+        }
+        assert_eq!(late.per_second(2.0), 0.0);
+        // The graphics card was behind, a source was missed, and both at once.
+        late.note_tick(true, false);
+        late.note_tick(false, true);
+        late.note_tick(true, true);
+        late.note_skipped(1);
+        assert_eq!(late.per_second(2.0), 2.0);
+        late.start_window();
+        late.note_tick(false, false);
+        assert_eq!(late.per_second(2.0), 0.0);
     }
 
     #[test]
@@ -24111,12 +24426,183 @@ mod tests {
             panic!("a name");
         };
         let named = crate::say_point_ocr::find_and_mark(&state, query, look).await;
-        let expected = if crate::say_point_ocr::AVAILABLE {
+        let expected = if crate::say_point_ocr::available() {
             crate::say_point_ocr::Named::OffAir
         } else {
             crate::say_point_ocr::Named::Ignored
         };
         assert_eq!(named, expected);
+    }
+
+    /// A state for Point's names on Linux: the word reader's files in a store
+    /// of its own, and a fixture capture with the terminal shot on air (the
+    /// lab has no screen share portal). The folder is the caller's to remove.
+    #[cfg(target_os = "linux")]
+    async fn a_screen_to_name_on_linux(name: &str) -> (AppState, std::path::PathBuf) {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../models/manifest.json")).unwrap();
+        let model = manifest["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["id"] == crate::say_point_ocr::MODEL)
+            .unwrap();
+        let data = std::env::temp_dir().join(format!("videorc-{name}-{}", std::process::id()));
+        let folder = data
+            .join("models")
+            .join(crate::say_point_ocr::MODEL)
+            .join(model["version"].as_str().unwrap());
+        std::fs::create_dir_all(&folder).unwrap();
+        let fetched =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/point-ocr");
+        for file in model["files"].as_array().unwrap() {
+            let name = file["name"].as_str().unwrap();
+            std::fs::copy(fetched.join(name), folder.join(name))
+                .expect("run `pnpm onnxruntime:fetch` and `pnpm point-ocr:fetch`");
+        }
+        let mut state = test_state();
+        state.models = crate::model_store::ModelStore::beside(&data.join("videorc.db"), |_| {});
+
+        let screen = "screen:portal:1";
+        let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
+        let mut shot = image::load_from_memory(png).unwrap().to_rgba8();
+        shot.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
+        let video = VideoSettings {
+            preset: VideoPreset::Custom,
+            width: shot.width(),
+            height: shot.height(),
+            fps: 30,
+            bitrate_kbps: 6000,
+        };
+        crate::preview_screen::test_install_live_screen_generation(&state, screen, 1, 1, &video)
+            .await;
+        assert!(
+            crate::preview_screen::test_publish_screen_bgra(
+                &state,
+                2,
+                shot.into_raw(),
+                Instant::now()
+            )
+            .await
+        );
+        state.compositor.lock().await.scene = Some(test_scene_snapshot(
+            LayoutPreset::ScreenOnly,
+            Some(screen),
+            None,
+        ));
+        (state, data)
+    }
+
+    /// Names on or off, the way the app sets it.
+    #[cfg(target_os = "linux")]
+    async fn set_names(state: &AppState, on: bool) {
+        let params = crate::protocol::PointSetParams {
+            enabled: Some(on),
+            listen: Some(crate::protocol::PointListen::PointingAndNames),
+            ..Default::default()
+        };
+        set_point(state, params).await;
+    }
+
+    /// Says `text` until it is answered with something else than `not`: the
+    /// reader follows the settings and the store in its own time.
+    #[cfg(target_os = "linux")]
+    async fn say_until_not(state: &AppState, text: &str, not: &[&str]) -> String {
+        let started = Instant::now();
+        loop {
+            let params = serde_json::from_value(serde_json::json!({ "text": text })).unwrap();
+            let heard = test_point_utterance(state, params).await["heard"][0].clone();
+            let heard = heard.as_str().unwrap_or_default().to_string();
+            if !not.contains(&heard.as_str()) || started.elapsed().as_secs() > 30 {
+                return heard;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Plan 274 S5 on Linux, from what is said to the mark: the model from
+    /// the store, the capture's frame, the read, the match.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "timed: run it alone"]
+    async fn a_name_said_on_linux_marks_its_words() {
+        let (state, data) = a_screen_to_name_on_linux("point-names").await;
+        set_names(&state, true).await;
+        // The first phrase may come while the model still loads.
+        let error = "the mismatched types error";
+        assert_eq!(
+            say_until_not(&state, error, &["TooSlow", "Failed"]).await,
+            "Marked"
+        );
+        let point = state.compositor.lock().await.point.clone();
+        let mark = point.mark_point().expect("a mark");
+        assert!(mark.y < 0.12 && mark.x < 0.4, "{mark:?}");
+        // What is not on the screen marks nothing.
+        point.clear();
+        assert_eq!(
+            say_until_not(&state, "the frobnicate button", &[]).await,
+            "NotFound"
+        );
+        // A model that was removed is not read with (`models.remove`).
+        state.models.remove(crate::say_point_ocr::MODEL).await;
+        crate::say_point_ocr::warm(&state);
+        assert_eq!(say_until_not(&state, error, &["Marked"]).await, "Failed");
+        set_names(&state, false).await;
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// Neon review (#3305): with Point turned off, what names held goes back
+    /// to the system, also when a phrase and a warm-up still wait.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "timed: run it alone"]
+    async fn names_turned_off_on_linux_give_their_memory_back() {
+        /// ONNX Runtime itself stays loaded; the model's 100 MB must not.
+        const LEFT_MB: u64 = 60;
+        let held = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|line| line.starts_with("VmRSS:"));
+            let kb = line.and_then(|line| line.split_whitespace().nth(1));
+            kb.and_then(|kb| kb.parse::<u64>().ok()).unwrap() / 1024
+        };
+        let settled = async || {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            held()
+        };
+        let (state, data) = a_screen_to_name_on_linux("point-memory").await;
+        let error = "the mismatched types error";
+        let before = held();
+        set_names(&state, true).await;
+        assert_eq!(
+            say_until_not(&state, error, &["TooSlow", "Failed"]).await,
+            "Marked"
+        );
+        let on = settled().await;
+        set_names(&state, false).await;
+        let off = settled().await;
+        // Off again while the model loads and phrases wait for it.
+        let mut hurried = Vec::new();
+        for wait in [0, 20, 80, 200] {
+            set_names(&state, true).await;
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            let speaker = state.clone();
+            let said =
+                tokio::spawn(async move { say_until_not(&speaker, error, &["Failed"]).await });
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            set_names(&state, false).await;
+            let _ = said.await;
+            hurried.push(settled().await);
+        }
+        println!(
+            "Point's names: {before} MB before, {on} MB on, {off} MB off, {hurried:?} MB when \
+             turned off while loading"
+        );
+        assert!(off < before + LEFT_MB, "{off} MB, {before} before");
+        assert!(
+            hurried.iter().all(|&held| held < before + LEFT_MB),
+            "{hurried:?} MB, {before} before"
+        );
+        let _ = std::fs::remove_dir_all(data);
     }
 
     /// Plan 274 S1: the Point here key with the debug pointer at (0.25,
@@ -24242,7 +24728,7 @@ mod tests {
         sequence: u64,
         live_sources: &mut CompositorLiveSources,
         render_cache: &mut CompositorRenderCache,
-    ) {
+    ) -> CompositorPublishResult {
         publish_compositor_frame(
             state,
             "metadata-preview-picture-test",
@@ -24267,7 +24753,101 @@ mod tests {
             ChatOverlayLegs::OFF,
             LiveBackgroundLeg::unmeasured(&mut None),
             ProgramLeg::off(&mut ProgramLegState::default()),
+        )
+    }
+
+    /// A live source that hangs sends the same picture for ever, just like a
+    /// still one, so its ticks are held too. The hold must never make it look
+    /// healthy: every tick, held or not, reports how old the picture is, and
+    /// the source's delivery count stands still (Health and recovery read
+    /// these).
+    /// Only macOS holds a picture; elsewhere each tick publishes it again.
+    #[tokio::test]
+    async fn a_hung_live_source_is_never_hidden_by_a_held_picture() {
+        const SCREEN: &str = "screen:screencapturekit:hung";
+        let state = test_state();
+        let video = tiny_video();
+        crate::preview_screen::test_install_live_screen_generation(&state, SCREEN, 7, 1, &video)
+            .await;
+        // The capture's last picture came nine seconds ago.
+        let picture = vec![200; (video.width * video.height * 4) as usize];
+        let captured_at = Instant::now() - Duration::from_secs(9);
+        assert!(
+            crate::preview_screen::test_publish_screen_bgra(&state, 2, picture, captured_at).await
         );
+        let layout = crate::protocol::default_layout_settings();
+        let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
+            transition_ms: None,
+            sources: crate::protocol::SourceSelection {
+                screen_id: Some(SCREEN.to_string()),
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: false,
+            },
+            layout: layout.clone(),
+            video: Some(video),
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        {
+            let mut compositor = state.compositor.lock().await;
+            compositor.run_id = Some("metadata-preview-picture-test".to_string());
+            compositor.scene = Some(CompositorSceneSnapshot {
+                synthetic_hard_content: false,
+                selected_sources: None,
+                revision: 1,
+                scene: Some(scene),
+                layout,
+                active_screen: None,
+            });
+        }
+        let mut live_sources = CompositorLiveSources::refresh(&state).await;
+        live_sources.unchanged = unchanged_tick::UnchangedTicks::enabled_for_test();
+        let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+        let mut tick = async |sequence: u64| {
+            let result = publish_native_preview_tick_without_gpu(
+                &state,
+                sequence,
+                &mut live_sources,
+                &mut render_cache,
+            )
+            .await;
+            (
+                result.held_unchanged,
+                result.fallback_frame_age_ms,
+                live_sources.fetch_stats().screen_fresh_serves,
+            )
+        };
+
+        let (held, age_ms, _) = tick(1).await;
+        assert!(!held && age_ms >= 9_000, "{age_ms} ms");
+        for sequence in 2..5 {
+            let hung_for = captured_at.elapsed().as_millis() as u64;
+            let (held, age_ms, fresh) = tick(sequence).await;
+            assert_eq!(held, cfg!(target_os = "macos"), "tick {sequence}");
+            assert!(age_ms >= hung_for, "tick {sequence}: {age_ms} ms");
+            // The first read of the picture counts from the second tick on.
+            assert_eq!(fresh, 1, "tick {sequence} counted a delivery");
+        }
+        // What the Preview is handed says so too.
+        let evidence = compositor_latest_frame_evidence(&state)
+            .await
+            .expect("a published picture");
+        assert!(evidence.content_current_at.elapsed() >= Duration::from_secs(9));
+
+        // Only the capture's own word makes the picture current, and once it
+        // falls silent the delay grows from that word.
+        let said_at = Instant::now() - Duration::from_secs(2);
+        crate::preview_screen::test_confirm_screen_current(&state, said_at).await;
+        for sequence in 5..8 {
+            let silent_for = said_at.elapsed().as_millis() as u64;
+            let (_, age_ms, _) = tick(sequence).await;
+            assert!(
+                (silent_for..5_000).contains(&age_ms),
+                "tick {sequence}: {age_ms} ms"
+            );
+        }
     }
 
     fn latest_frame_bytes_len(store: &CompositorFrameStore) -> usize {
@@ -25649,6 +26229,139 @@ mod tests {
         assert!(sources.last_camera_frame.is_none());
     }
 
+    /// Health's "App busy" (#3318): a tick is late when it went on without the
+    /// capture's newest picture, not when a blocking read still got it.
+    #[tokio::test]
+    async fn only_an_unrecovered_missed_read_makes_the_tick_late() {
+        let state = test_state();
+        let video = tiny_video();
+        crate::preview_screen::test_install_live_screen_generation(
+            &state,
+            "screen:screencapturekit:late-read",
+            7,
+            41,
+            &video,
+        )
+        .await;
+        let mut sources = CompositorLiveSources::refresh(&state).await;
+        assert!(sources.latest_screen_frame(true).is_some());
+        assert!(!sources.take_late_read(), "the read got the newest picture");
+        let source = sources.screen.clone().expect("screen source");
+
+        // Dated ahead, so a slow test machine never ages it into a blocking
+        // read, which would wait for the lock held right here.
+        sources.last_screen_frame =
+            Some(tiny_screen_frame(Instant::now() + Duration::from_secs(60)));
+        let publishing = source.hold_store_for_test();
+        assert!(sources.latest_screen_frame(true).is_some());
+        drop(publishing);
+        assert!(sources.take_late_read(), "the tick drew the picture before");
+        assert!(!sources.take_late_read(), "a late read counts for one tick");
+
+        // An older picture: the tick waits for the lock and gets the newest.
+        sources.last_screen_frame = Some(tiny_screen_frame(
+            Instant::now() - COMPOSITOR_LIVE_SOURCE_CONTENDED_RECOVERY_AFTER * 2,
+        ));
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let capture = std::thread::spawn(move || {
+            let publishing = source.hold_store_for_test();
+            locked.send(()).expect("the test waits");
+            std::thread::sleep(Duration::from_millis(100));
+            drop(publishing);
+        });
+        is_locked.recv().expect("the store is locked");
+        assert!(sources.latest_screen_frame(true).is_some());
+        capture.join().expect("capture thread");
+        assert!(!sources.take_late_read(), "the miss was made good");
+    }
+
+    fn tiny_screen_frame(captured_at: Instant) -> FrameHandle<PreviewScreenPixelFormat> {
+        crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
+            storage: crate::frame_store::FrameStorage::untracked(),
+            sequence: 1,
+            width: 1,
+            height: 1,
+            pixel_format: PreviewScreenPixelFormat::Bgra8,
+            metadata: (),
+            bytes: vec![0, 0, 0, 255],
+            source_iosurface: None,
+            source_pixel_buffer: None,
+            source_d3d11_texture: None,
+            recycle_pool: None,
+            captured_at,
+        })
+    }
+
+    /// The Preview's delay on a screen that doesn't change: the age of its
+    /// last picture read as lag ("App busy"). The capture's word that nothing
+    /// changed counts instead, and a capture that hangs gives none.
+    #[tokio::test]
+    async fn a_still_screen_is_no_delay_but_a_hung_capture_is() {
+        let state = test_state();
+        crate::preview_screen::test_install_live_screen_generation(
+            &state,
+            "screen:screencapturekit:still",
+            7,
+            41,
+            &tiny_video(),
+        )
+        .await;
+        let mut sources = CompositorLiveSources::refresh(&state).await;
+        let read = |sources: &mut CompositorLiveSources| {
+            sources.latest_screen_frame(true).expect("a picture");
+            sources.last_screen_confirmed_at
+        };
+        // The last picture is a minute old, and nothing vouches for it.
+        let now = Instant::now() + Duration::from_secs(60);
+        let captured_at = now - Duration::from_secs(60);
+        let delay =
+            |confirmed_at| now.duration_since(content_current_at(captured_at, true, confirmed_at));
+        assert_eq!(delay(read(&mut sources)), Duration::from_secs(60));
+
+        // Idle callbacks keep coming: as late as the last of them.
+        for age_ms in [2_000, 20] {
+            let said_at = now - Duration::from_millis(age_ms);
+            crate::preview_screen::test_confirm_screen_current(&state, said_at).await;
+            assert_eq!(delay(read(&mut sources)), Duration::from_millis(age_ms));
+        }
+        // An old word never takes back a newer one, or a newer picture.
+        crate::preview_screen::test_confirm_screen_current(&state, now - Duration::from_secs(9))
+            .await;
+        let confirmed_at = read(&mut sources);
+        assert_eq!(delay(confirmed_at), Duration::from_millis(20));
+        assert_eq!(content_current_at(now, true, confirmed_at), now);
+        // A camera in the picture is judged by its own pictures.
+        assert_eq!(
+            content_current_at(captured_at, false, confirmed_at),
+            captured_at
+        );
+
+        // The word is about that picture only: a leg that still draws an
+        // older one gets none.
+        let on_air = sources.last_screen_frame.clone();
+        assert_eq!(sources.screen_confirmed_at(on_air.as_ref()), confirmed_at);
+        let older = Some(tiny_screen_frame(captured_at));
+        assert_eq!(sources.screen_confirmed_at(older.as_ref()), None);
+
+        // A switch to a window that never delivers: the picture before holds
+        // and ages from the last word about it, whatever the capture says.
+        crate::preview_screen::test_swap_live_screen_generation(&state, "window:next:1", 42).await;
+        let (mut sources, _, _) = sources.refresh_sources_nonblocking(&state);
+        crate::preview_screen::test_confirm_screen_current(&state, now).await;
+        assert_eq!(delay(read(&mut sources)), Duration::from_millis(20));
+        assert!(!sources.screen_frame_is_current());
+        assert_eq!(
+            sources.screen_confirmed_at(on_air.as_ref()),
+            confirmed_at,
+            "nothing vouches for it from here on"
+        );
+
+        // The next target starts without the word about the one before.
+        crate::preview_screen::test_advance_live_screen_generation(&state, 43).await;
+        let (mut sources, _, _) = sources.refresh_sources_nonblocking(&state);
+        assert_eq!(read(&mut sources), None);
+    }
+
     #[tokio::test]
     async fn same_key_screen_generation_holds_the_frame_and_resets_fetch_accounting() {
         let state = test_state();
@@ -25734,6 +26447,7 @@ mod tests {
                     screen_sequence: None,
                     has_image_source: false,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
                 });
             compositor.run_id = Some("run".to_string());
         }
@@ -25861,6 +26575,7 @@ mod tests {
                     screen_sequence: Some(3),
                     has_image_source: true,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
                 });
 
             let stale_updated = set_latest_frame_evidence_if_current_run(
@@ -25876,6 +26591,7 @@ mod tests {
                     screen_sequence: Some(1),
                     has_image_source: true,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
                 },
             );
 
@@ -25901,6 +26617,7 @@ mod tests {
                     screen_sequence: Some(4),
                     has_image_source: true,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
                 },
             );
 
@@ -25930,6 +26647,7 @@ mod tests {
             screen_sequence: None,
             has_image_source: image,
             published_at: Instant::now(),
+            content_current_at: Instant::now(),
         };
         let params = |camera_required: bool| CompositorStartupBarrierParams {
             width: 1920,
@@ -26037,6 +26755,7 @@ mod tests {
                 // barrier measures are exactly the writer's sleeps, however
                 // late the host runs them. On a running clock this is now.
                 published_at: tokio::time::Instant::now().into_std(),
+                content_current_at: tokio::time::Instant::now().into_std(),
             });
     }
 
@@ -26588,6 +27307,7 @@ mod tests {
                 screen_sequence: None,
                 has_image_source: false,
                 published_at: now - Duration::from_millis(age_ms),
+                content_current_at: now - Duration::from_millis(age_ms),
             };
 
         // Preview-sized frames followed by one capture-sized frame: the
@@ -26673,6 +27393,7 @@ mod tests {
                     screen_sequence: Some(sequence),
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
+                    content_current_at: now - Duration::from_millis(offset_ms),
                 },
             )
             .await;
@@ -26725,6 +27446,7 @@ mod tests {
                     screen_sequence: Some(sequence),
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
+                    content_current_at: now - Duration::from_millis(offset_ms),
                 },
             )
             .await;
@@ -31973,7 +32695,10 @@ mod tests {
             },
         ];
 
-        assert_eq!(compositor_frame_age_ms(&sources, 0), 130);
+        assert_eq!(compositor_frame_age_ms(&sources, None, 0), 130);
+        // A still screen the capture vouches for; one that hangs stays late.
+        assert_eq!(compositor_frame_age_ms(&sources, Some(20), 0), 42);
+        assert_eq!(compositor_frame_age_ms(&sources, Some(9_000), 0), 130);
     }
 
     fn test_stream_screen(id: &str) -> StreamScreen {

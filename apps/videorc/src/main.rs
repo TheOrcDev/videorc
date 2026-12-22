@@ -845,7 +845,32 @@ fn main() -> Result<()> {
         // Hide from stream: content protection and the capture filter's
         // list, which the Studio sends with each screen capture start and
         // to a running capture when it changes (Electron's renderer re-send).
-        let mut capture_filter_ids = HideFromStream::install(cx);
+        let app::hide::ProtectedList {
+            ids: mut capture_filter_ids,
+            armed: capture_armed,
+        } = HideFromStream::install(cx);
+        // First the word, which the backend answers at once: a hidden window
+        // waits for it before it shows (`hide::when_armed`). On its own loop,
+        // so a filter that is slow to change never holds it up. Only a Mac's
+        // capture leaves windows out by number.
+        if cfg!(target_os = "macos") {
+            let studio = studio.clone();
+            let mut ids = capture_filter_ids.clone();
+            core_handle.spawn(async move {
+                loop {
+                    let list = ids.borrow_and_update().clone();
+                    if studio.declare_protected_windows(list.clone()).await {
+                        capture_armed.send_replace(list);
+                        if ids.changed().await.is_err() {
+                            break;
+                        }
+                    } else {
+                        // Not reachable now: again soon, with what is wanted then.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+            });
+        }
         {
             let studio = studio.clone();
             core_handle.spawn(async move {
@@ -1809,6 +1834,7 @@ mod backend_event_filter_tests {
             "session.log",
             "cohost.act.result",
             "srtInput.changed",
+            "models.changed",
             // Library -> Cloud -> Separate files' progress (bug hunt 3.1).
             "cloud.iso.import",
             "focusZoom.changed",

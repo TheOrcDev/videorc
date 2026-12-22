@@ -1046,6 +1046,7 @@ pub fn idle_diagnostics() -> DiagnosticStats {
         capture_recovery_last_error: None,
         capture_recovery_last_duration_ms: None,
         preview_repeated_frames: 0,
+        preview_late_fps: 0.0,
         preview_surface_resize_count: 0,
         preview_latency_ms: None,
         preview_dropped_frames: 0,
@@ -2321,7 +2322,8 @@ pub fn apply_compositor_stats(
     render_fps: f64,
     frame_age_ms: u64,
     repeated_frames: u64,
-    dropped_frames: u64,
+    late_fps: f64,
+    new_dropped_frames: u64,
     render_frame_time_p50_ms: f64,
     render_frame_time_p95_ms: f64,
     render_frame_time_p99_ms: f64,
@@ -2356,18 +2358,27 @@ pub fn apply_compositor_stats(
     } else {
         0
     };
+    stats.preview_late_fps = if preview_presenting { late_fps } else { 0.0 };
     stats.preview_latency_ms = preview_presenting.then_some(frame_age_ms);
+    // The presenter adds its own drops to the same count, so both only ever
+    // add: a total written over the other's made old drops look new.
     stats.preview_dropped_frames = if preview_presenting {
-        dropped_frames
+        stats
+            .preview_dropped_frames
+            .saturating_add(new_dropped_frames)
     } else {
         0
     };
-    stats.bottleneck =
-        if preview_presenting && (render_fps < f64::from(target_fps) * 0.9 || dropped_frames > 0) {
-            DiagnosticBottleneck::Preview
-        } else {
-            DiagnosticBottleneck::None
-        };
+    // This window's rates, never the run's total: one skipped tick used to name
+    // the Preview as the slowdown until the run ended.
+    let slow_below = f64::from(target_fps) * 0.9;
+    stats.bottleneck = if preview_presenting
+        && (render_fps < slow_below || late_fps > f64::from(target_fps) - slow_below)
+    {
+        DiagnosticBottleneck::Preview
+    } else {
+        DiagnosticBottleneck::None
+    };
     stats.updated_at = Utc::now().to_rfc3339();
     stats
 }
@@ -2717,8 +2728,9 @@ fn collect_runtime_resource_snapshot() -> RuntimeResourceSnapshot {
     // the fallback for any sample libproc cannot take. Windows has no `ps` (every
     // sample read zero FFmpeg processes and no memory, and a 0.36.0 tester's support
     // bundle carried exactly that), so it reads Toolhelp instead and never forks.
-    // Linux keeps `ps`.
-    #[cfg(target_os = "macos")]
+    // Linux reads `/proc` for the same tree (plan 280): `ps` cost ~7 ms of CPU a
+    // second there with 700 processes, and stays the fallback.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if let Some(rows) = collect_native_process_rows() {
             return runtime_resource_snapshot_from_rows(&rows, backend_pid);
@@ -3121,6 +3133,93 @@ fn collect_native_process_rows() -> Option<Vec<ProcessSampleRow>> {
     Some(rows)
 }
 
+/// This process and its live descendants on Linux, as the rows the `ps` collector
+/// parses. The kernel lists a process's children per thread
+/// (`/proc/<pid>/task/<tid>/children`), so only this tree is read, never the whole
+/// machine. `None` when this process or its children cannot be read (a kernel
+/// without `CONFIG_PROC_CHILDREN`), so the sample falls back to `ps`.
+#[cfg(target_os = "linux")]
+fn collect_native_process_rows() -> Option<Vec<ProcessSampleRow>> {
+    // SAFETY: sysconf has no preconditions.
+    let page_kib = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()? / 1024;
+    let row = |pid: u32| {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        parse_proc_stat_row(&String::from_utf8_lossy(&stat), page_kib)
+    };
+    let backend_pid = std::process::id();
+    let mut rows = vec![row(backend_pid)?];
+    let mut visited = std::collections::HashSet::from([backend_pid]);
+    let mut parents = std::collections::VecDeque::from([backend_pid]);
+    while let Some(parent) = parents.pop_front() {
+        let children = match proc_child_pids(parent) {
+            Some(children) => children,
+            // Without our own children every count would read zero: use `ps`.
+            None if parent == backend_pid => return None,
+            None => continue,
+        };
+        for child in children {
+            if !visited.insert(child) {
+                continue;
+            }
+            // Exited since it was listed, or a zombie (`ps` shows it as `<defunct>`).
+            let Some(row) = row(child) else {
+                continue;
+            };
+            // Its number was taken by a stranger since it was listed.
+            if row.parent_pid != parent {
+                continue;
+            }
+            rows.push(row);
+            parents.push_back(child);
+        }
+    }
+    Some(rows)
+}
+
+/// The direct children of every thread of `parent`; `None` when no thread's list
+/// can be read.
+#[cfg(target_os = "linux")]
+fn proc_child_pids(parent: u32) -> Option<Vec<u32>> {
+    let mut read_one = false;
+    let mut children = Vec::new();
+    for thread in std::fs::read_dir(format!("/proc/{parent}/task"))
+        .ok()?
+        .flatten()
+    {
+        if let Ok(listed) = std::fs::read_to_string(thread.path().join("children")) {
+            read_one = true;
+            children.extend(
+                listed
+                    .split_ascii_whitespace()
+                    .filter_map(|pid| pid.parse::<u32>().ok()),
+            );
+        }
+    }
+    read_one.then_some(children)
+}
+
+/// One `/proc/<pid>/stat` line as a row; `None` for a zombie or a dead process.
+/// The name is in parentheses and may hold spaces and parentheses itself, so the
+/// fields are counted from its last closing one.
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_row(stat: &str, page_kib: u64) -> Option<ProcessSampleRow> {
+    let (head, fields) = stat.rsplit_once(')')?;
+    let (pid, command) = head.split_once('(')?;
+    // From the state on: ppid is the next field, rss (in pages) the 22nd.
+    let mut fields = fields.split_ascii_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    let parent_pid = fields.next()?.parse().ok()?;
+    let rss_pages: u64 = fields.nth(19)?.parse().ok()?;
+    Some(ProcessSampleRow {
+        pid: pid.trim().parse().ok()?,
+        parent_pid,
+        rss_kib: rss_pages.saturating_mul(page_kib),
+        command: command.to_string(),
+    })
+}
+
 /// Resident size in bytes. `ps` prints the same field, in KiB.
 #[cfg(target_os = "macos")]
 fn native_resident_size_bytes(pid: libc::pid_t) -> Option<u64> {
@@ -3359,13 +3458,11 @@ mod tests {
 
     /// Kills and reaps a test's child (and removes its scratch directory) even when an
     /// assertion fails first.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     struct OwnedTestChild {
         child: std::process::Child,
         scratch_dir: Option<std::path::PathBuf>,
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     impl Drop for OwnedTestChild {
         fn drop(&mut self) {
             let _ = self.child.kill();
@@ -3376,14 +3473,30 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn executable_file_name(command: &str) -> Option<&str> {
         std::path::Path::new(command)
             .file_name()
             .and_then(|name| name.to_str())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_stat_line_reads_as_a_row_and_a_zombie_as_none() {
+        let stat = |state: &str| {
+            format!(
+                "42 (a (b) c) {state} 7 42 42 0 -1 4194304 1 0 0 0 5 6 0 0 20 0 9 0 777 123456 250 \
+                 18446744073709551615 1 1"
+            )
+        };
+        let row = parse_proc_stat_row(&stat("S"), 4).expect("a live process");
+        assert_eq!((row.pid, row.parent_pid, row.rss_kib), (42, 7, 1000));
+        assert_eq!(row.command, "a (b) c");
+        assert!(parse_proc_stat_row(&stat("Z"), 4).is_none());
+        assert!(parse_proc_stat_row("42 (cut", 4).is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn native_process_rows_read_own_rss_and_a_spawned_child() {
         // spawn() returns once the child has exec'd, so it is listed by name at once.
@@ -3396,7 +3509,7 @@ mod tests {
         };
         let own_pid = std::process::id();
 
-        let rows = collect_native_process_rows().expect("libproc samples this process");
+        let rows = collect_native_process_rows().expect("the native sampler reads this process");
 
         let own = rows.iter().find(|row| row.pid == own_pid).expect("own row");
         assert!(own.rss_kib > 0, "own resident size is sampled");
@@ -3409,7 +3522,6 @@ mod tests {
     }
 
     /// Stands in for a bundled `ffmpeg` child: blocks until its parent test kills it.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     #[ignore = "ffmpeg-named child fixture launched explicitly by the native sampler test"]
     fn ffmpeg_named_child_fixture() {
@@ -3419,7 +3531,7 @@ mod tests {
         let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn native_process_rows_count_an_ffmpeg_named_child() {
         // A copied /bin/sleep is killed at launch (platform binaries carry launch
@@ -3448,7 +3560,7 @@ mod tests {
         let own_pid = std::process::id();
         let fixture_pid = fixture.child.id();
 
-        let rows = collect_native_process_rows().expect("libproc samples this process");
+        let rows = collect_native_process_rows().expect("the native sampler reads this process");
 
         let row = rows
             .iter()
@@ -4232,6 +4344,7 @@ mod tests {
             29.9,
             17,
             0,
+            0.0,
             0,
             4.0,
             8.0,
@@ -4285,6 +4398,7 @@ mod tests {
             59.5,
             17,
             0,
+            0.0,
             0,
             4.0,
             8.0,
@@ -5104,6 +5218,36 @@ mod tests {
         assert_eq!(stats.preview_camera_capability_error, None);
     }
 
+    /// One tick skipped at Record named the Preview as the slowdown for the
+    /// whole recording. It is one only while the app is late.
+    #[test]
+    fn an_old_skipped_tick_is_no_slowdown() {
+        let bottleneck = |render_fps, late_fps| {
+            apply_compositor_stats(
+                idle_diagnostics(),
+                30,
+                PreviewTransport::NativeSurface,
+                PreviewSurfaceBacking::CaMetalLayer,
+                CompositorBackend::Metal,
+                None,
+                CompositorCpuFrameCounts::default(),
+                render_fps,
+                12,
+                52_200,
+                late_fps,
+                1,
+                4.0,
+                8.0,
+                12.0,
+            )
+            .bottleneck
+        };
+        assert_eq!(bottleneck(30.0, 0.0), DiagnosticBottleneck::None);
+        assert_eq!(bottleneck(29.5, 0.5), DiagnosticBottleneck::None);
+        assert_eq!(bottleneck(28.0, 3.5), DiagnosticBottleneck::Preview);
+        assert_eq!(bottleneck(26.0, 0.0), DiagnosticBottleneck::Preview);
+    }
+
     #[test]
     fn compositor_stats_clear_preview_present_metrics_without_surface() {
         let visible = apply_compositor_stats(
@@ -5117,11 +5261,14 @@ mod tests {
             60.0,
             12,
             1,
+            1.5,
             2,
             4.0,
             8.0,
             12.0,
         );
+
+        assert_eq!(visible.preview_late_fps, 1.5);
 
         let hidden = apply_compositor_stats(
             visible,
@@ -5134,6 +5281,7 @@ mod tests {
             60.0,
             13,
             3,
+            2.5,
             4,
             5.0,
             9.0,
@@ -5150,6 +5298,7 @@ mod tests {
         assert_eq!(hidden.preview_input_to_present_latency_p99_ms, None);
         assert_eq!(hidden.preview_render_frame_time_p95_ms, None);
         assert_eq!(hidden.preview_repeated_frames, 0);
+        assert_eq!(hidden.preview_late_fps, 0.0);
         assert_eq!(hidden.preview_latency_ms, None);
         assert_eq!(hidden.preview_dropped_frames, 0);
     }

@@ -31,7 +31,9 @@ function option(name, fallback) {
   return index !== -1 && process.argv[index + 1] ? process.argv[index + 1] : fallback
 }
 
-const displayIndex = Number(option('--display-index', '0'))
+// Without the option the fixture covers the primary display. Electron's display
+// list is in no promised order: display 0 can be the second monitor.
+const displayIndex = option('--display-index', null)
 const color = option('--color', 'red')
 
 // GPU compositing stays on: a software-rendered full-display canvas runs at
@@ -46,8 +48,9 @@ function print(line) {
 }
 
 app.whenReady().then(async () => {
-  const displays = screen.getAllDisplays()
-  const display = displays[displayIndex] ?? screen.getPrimaryDisplay()
+  const display =
+    (displayIndex === null ? null : screen.getAllDisplays()[Number(displayIndex)]) ??
+    screen.getPrimaryDisplay()
   window = new BrowserWindow({
     ...display.bounds,
     frame: false,

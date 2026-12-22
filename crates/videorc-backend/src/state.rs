@@ -1133,6 +1133,8 @@ pub struct AppState {
     /// Hide screen (plan 210 S7): the gate every screen capture publishes
     /// through. In memory only; a launch starts visible.
     pub screen_privacy: Arc<crate::screen_privacy::ScreenPrivacyGate>,
+    /// The windows Videorc's own screen capture must leave out (Notes).
+    pub protected_windows: Arc<crate::protected_windows::ProtectedWindows>,
     /// Videorc Camera (plan 214): the saved switch, the output and the weak
     /// lease over the preview run.
     pub virtual_camera: Arc<crate::virtual_camera_service::VirtualCameraService>,
@@ -1372,6 +1374,8 @@ pub struct AppState {
     /// Plan 232: the latest frame of every showing HTML overlay, the targets
     /// main renders and what main reports about its pages.
     pub html_overlays: crate::html_overlay::HtmlOverlayService,
+    /// Plan 278 F3b: the on-device models downloaded on first use.
+    pub models: crate::model_store::ModelStore,
     /// PERF-02: finished image-banner assets for the cloud room's static
     /// graphics, reused while the banner file and size are unchanged.
     pub cloud_graphics_rasters: crate::cloud_graphics::BannerRasterCache,
@@ -1491,6 +1495,15 @@ impl AppState {
         database: Database,
     ) -> Self {
         let chat_image_dir = database.chat_image_cache_dir();
+        let models = {
+            let events = events.clone();
+            crate::model_store::ModelStore::beside(database.path(), move |models| {
+                let _ = events.send(ServerEvent::new(
+                    crate::model_store::MODELS_CHANGED_EVENT,
+                    models,
+                ));
+            })
+        };
         let oauth_store_path = (database.path().to_string_lossy() != ":memory:")
             .then(|| database.path().with_extension("oauth-pending.json"));
         // Plan 223: the watchdog's settings and the active takeover, read
@@ -1550,6 +1563,7 @@ impl AppState {
             preview_camera: Arc::new(tokio::sync::Mutex::new(initial_preview_camera_state())),
             preview_screen: Arc::new(tokio::sync::Mutex::new(initial_preview_screen_state())),
             screen_privacy: Arc::new(crate::screen_privacy::ScreenPrivacyGate::default()),
+            protected_windows: Arc::new(crate::protected_windows::ProtectedWindows::default()),
             virtual_camera: Arc::new(
                 crate::virtual_camera_service::VirtualCameraService::default(),
             ),
@@ -1682,6 +1696,7 @@ impl AppState {
             buddy_sprite,
             banner_prepare: crate::banner_prepare::BannerPrepareService::new(),
             html_overlays: crate::html_overlay::HtmlOverlayService::default(),
+            models,
             cloud_graphics_rasters: crate::cloud_graphics::BannerRasterCache::default(),
             comment_highlight: crate::comment_highlight::new_comment_highlight_slot(),
             comment_highlight_commit: Arc::new(tokio::sync::Mutex::new(())),

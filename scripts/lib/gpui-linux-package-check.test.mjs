@@ -311,10 +311,36 @@ test('a shipped library that searches outside its own folder is refused', () => 
     searchPathProblems('libx.so', elfSearchPaths(fakeLibrary({ runpath: ['${ORIGIN}/lib'] }))),
     []
   )
+  for (const climbs of ['$ORIGIN/..', '${ORIGIN}/lib/../../x']) {
+    const paths = elfSearchPaths(fakeLibrary({ runpath: [climbs] }))
+    assert.equal(searchPathProblems('libx.so', paths).length, 1, climbs)
+  }
   assert.match(sharedLibraryProblems('libx.so', fakeLibrary({ machine: 0xb7 }))[0], /not x86-64/)
   assert.deepEqual(sharedLibraryProblems('libx.so', Buffer.from('not elf')), [
     'libx.so is not an ELF library'
   ])
+})
+
+test('a library whose sections point past its end is refused, never thrown on', () => {
+  const whole = fakeLibrary({ runpath: ['$ORIGIN'] })
+  const sectionsAt = Number(whole.readBigUInt64LE(0x28))
+  const strings = sectionsAt + 64
+  const dynamic = sectionsAt + 128
+  const dynamicAt = Number(whole.readBigUInt64LE(dynamic + 24))
+  const broken = {
+    'the dynamic section starts past the end': [dynamic + 24, whole.length],
+    'the dynamic section ends past the end': [dynamic + 32, whole.length],
+    'the string table ends past the end': [strings + 32, whole.length],
+    'the string table is cut before its last name ends': [strings + 32, 3],
+    'the entry names a string past the table': [dynamicAt + 8, whole.length * 2]
+  }
+  for (const [what, [at, value]] of Object.entries(broken)) {
+    const library = Buffer.from(whole)
+    library.writeBigUInt64LE(BigInt(value), at)
+    assert.equal(elfSearchPaths(library), null, what)
+    assert.match(sharedLibraryProblems('libx.so', library).join(), /not a 64-bit/, what)
+  }
+  assert.equal(elfSearchPaths(whole.subarray(0, whole.length - 1)), null)
 })
 
 test('the fetched ONNX Runtime passes the floors, when this checkout has it', (t) => {

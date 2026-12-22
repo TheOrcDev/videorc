@@ -488,6 +488,7 @@ impl StudioSmoke {
             StartOutcome::Busy => {
                 return Err("Record: a session is active or a start is in flight.".to_string());
             }
+            StartOutcome::Cancelled => return Err("Record was cancelled.".to_string()),
         }
         let snapshot = wait_for(self.studio.watch(), wait, "the take to run", |snapshot| {
             snapshot.session.phase == SessionPhase::Recording
@@ -2164,6 +2165,7 @@ impl StudioSmoke {
                             "Record: a session is active or a start is in flight.".to_string()
                         );
                     }
+                    StartOutcome::Cancelled => return Err("Record was cancelled.".to_string()),
                 }
                 wait_for(
                     self.studio.watch(),

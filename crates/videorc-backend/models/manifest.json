@@ -1,0 +1,34 @@
+{
+  "models": [
+    {
+      "id": "point-ocr",
+      "version": "ppocrv5-en-1",
+      "name": "Words on screen",
+      "usedBy": "Point",
+      "platforms": [
+        "linux"
+      ],
+      "licence": "Apache-2.0",
+      "files": [
+        {
+          "name": "det.onnx",
+          "bytes": 4819576,
+          "sha256": "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae",
+          "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx"
+        },
+        {
+          "name": "rec.onnx",
+          "bytes": 7872351,
+          "sha256": "c3461add59bb4323ecba96a492ab75e06dda42467c9e3d0c18db5d1d21924be8",
+          "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/en_PP-OCRv5_rec_mobile.onnx"
+        },
+        {
+          "name": "LICENSE.txt",
+          "bytes": 11422,
+          "sha256": "3e0af25fdd06aa9586ae97adb00ea927ebe5a3805ac77d2d3a81ce5f55693333",
+          "source": "https://raw.githubusercontent.com/RapidAI/RapidOCR/v3.10.0/LICENSE"
+        }
+      ]
+    }
+  ]
+}

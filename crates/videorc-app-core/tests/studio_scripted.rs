@@ -30,8 +30,8 @@ use videorc_protocol::{
     AudioProcessingUpdateParams, AudioProcessingUpdateResult, BackendConnection, BackendHealth,
     Device, DeviceKind, DeviceList, DeviceStatus, HealthEvent, HealthLevel,
     PreviewScreenSourceKind, PreviewScreenStartParams, PreviewScreenState, PreviewScreenStatus,
-    RecordingState, RecordingStatus, Scene, SceneSourceKind, SessionStopParams, StartSessionParams,
-    ToolStatus,
+    RecordingState, RecordingStatus, Scene, SceneSourceKind, SessionStartReadiness,
+    SessionStopParams, StartSessionParams, ToolStatus,
 };
 
 const WRITER: &str = "studio:test";
@@ -56,6 +56,10 @@ struct Script {
     settings_sent: Vec<UiSettingsSetParams>,
     /// `session.start` waits for a permit here when set.
     start_gate: Option<Arc<Semaphore>>,
+    /// `session.start.ready` says the last session is still finishing.
+    last_session_finishing: bool,
+    /// `session.start.ready` waits for a permit here when set.
+    start_ready_gate: Option<Arc<Semaphore>>,
     /// `session.stop` waits for a permit here when set.
     stop_gate: Option<Arc<Semaphore>>,
     /// The store, as the backend would hold it.
@@ -68,6 +72,11 @@ struct Script {
     /// S2.6c: every `preview.screen.start`, in order.
     screen_starts: Vec<PreviewScreenStartParams>,
     screen_start_fails: bool,
+    /// Every `screen.protectedWindows.set`, and whether it fails.
+    protected_windows: Vec<Value>,
+    protected_windows_fail: bool,
+    /// How many of the next ones fail.
+    protected_windows_failures: usize,
     /// Idle Camera picks start the picked camera, or stop it for Off.
     camera_requests: Vec<(String, Value)>,
     /// S3.5c: the livestream RPCs' answers by method (one each, in order;
@@ -320,6 +329,19 @@ impl StudioBackend for Scripted {
             put,
             delete: params.delete,
             writer: params.writer,
+        })
+    }
+
+    async fn session_start_ready(&self) -> Result<SessionStartReadiness, RpcError> {
+        self.note("session.start.ready");
+        let gate = self.script.lock().unwrap().start_ready_gate.clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        let finishing = self.script.lock().unwrap().last_session_finishing;
+        Ok(SessionStartReadiness {
+            ready: !finishing,
+            message: finishing.then(|| LAST_SESSION_STILL_FINISHING.to_string()),
         })
     }
 
@@ -638,6 +660,18 @@ impl StudioBackend for Scripted {
                     .clone()
                     .ok_or_else(|| RpcError::not_connected(method))
             }
+            "screen.protectedWindows.set" => {
+                if script.protected_windows_failures > 0 {
+                    script.protected_windows_failures -= 1;
+                    return Err(RpcError::not_connected(method));
+                }
+                if script.protected_windows_fail {
+                    return Err(RpcError::not_connected(method));
+                }
+                script.calls.push(method.to_string());
+                script.protected_windows.push(params);
+                Ok(json!({}))
+            }
             "scene.load_from_capture_config" => {
                 script.scene_loads.push(params);
                 script
@@ -803,9 +837,11 @@ fn devices(ids: &[&str]) -> DeviceList {
                 id: id.to_string(),
                 name: id.to_string(),
                 // S3.1c: a display the reconcile keeps (a ScreenCaptureKit
-                // screen); every other id is a camera.
+                // screen); a microphone by its id; every other id is a camera.
                 kind: if id.starts_with("screen:") {
                     DeviceKind::Screen
+                } else if id.starts_with("microphone:") {
+                    DeviceKind::Microphone
                 } else {
                     DeviceKind::Camera
                 },
@@ -2002,6 +2038,198 @@ async fn a_bootstrap_health_ping_that_errors_is_asked_again() {
     assert!(studio.snapshot().health.ffmpeg_available());
 }
 
+const LAST_SESSION_STILL_FINISHING: &str =
+    "The last session is still finishing. Try again in a moment.";
+
+/// A Record pressed while a slow disk keeps the last session finishing: the
+/// Studio and its start, which waits.
+async fn record_behind_a_slow_session(
+    backend: &Arc<Scripted>,
+) -> (Arc<Studio<Scripted>>, tokio::task::JoinHandle<StartOutcome>) {
+    backend.with(|script| {
+        script.last_session_finishing = true;
+        script.takeovers = vec!["brb".to_string()];
+    });
+    let studio = new_studio(backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    let starting = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    eventually("Record shows it is starting", || {
+        studio.snapshot().session.status.state == RecordingState::Starting
+    })
+    .await;
+    (studio, starting)
+}
+
+#[tokio::test]
+async fn record_waits_for_a_slow_last_session_without_holding_anything_back() {
+    // The backend holds every command behind a running start, so the wait is
+    // the app's: no start is sent until the last session has ended.
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(backend.count("session.start"), 0);
+    let waiting = transport(&studio);
+    assert_eq!(waiting.stop_label, "Stop recording");
+    assert!(waiting.record_enabled, "Stop is there to press");
+
+    // Hide screen, a takeover and a mute go through while it waits.
+    for key in [
+        json!({ "kind": "screenHide" }),
+        json!({ "kind": "takeoverShow", "assetId": "brb" }),
+        json!({ "kind": "micMute" }),
+    ] {
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            press(&backend, &studio, key.clone()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{key} waited"));
+        assert_eq!(answer, accepted_ack(), "{key}");
+    }
+    let sent: Vec<String> = remote_requests(&backend)
+        .into_iter()
+        .map(|(method, _)| method)
+        .collect();
+    assert_eq!(sent, ["screen.hide", "screens.activate"]);
+    assert_eq!(backend.count("session.start"), 0, "still waiting");
+
+    backend.with(|script| script.last_session_finishing = false);
+    assert_eq!(starting.await.unwrap(), StartOutcome::Started);
+    assert_eq!(backend.count("session.start"), 1);
+    assert!(
+        backend.script.lock().unwrap().started_with[0]
+            .audio
+            .microphone_muted,
+        "the recording starts muted"
+    );
+}
+
+#[tokio::test]
+async fn stop_ends_a_record_that_still_waits() {
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    let pressed = std::time::Instant::now();
+    studio.request_stop(StopOrigin::Button).await;
+    assert!(pressed.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(starting.await.unwrap(), StartOutcome::Cancelled);
+    let after = studio.snapshot();
+    assert_eq!(after.session.phase, SessionPhase::Idle);
+    assert!(!after.session.start_pending && !after.session.stop_pending);
+    assert!(after.session.start_failure.is_none(), "nothing failed");
+    assert_eq!(backend.count("session.start"), 0);
+
+    // The next Record starts as ever.
+    backend.with(|script| script.last_session_finishing = false);
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+}
+
+/// Paused time: the wait looks for a Stop on a timer, which never runs out
+/// here before the backend's answer does.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_comes_as_the_wait_ends_still_cancels_the_start() {
+    // The last answer says the session ended, or that it never will.
+    for finishing in [false, true] {
+        let backend = Scripted::new();
+        let (studio, starting) = record_behind_a_slow_session(&backend).await;
+        if finishing {
+            // Past the longest wait, so the next answer gives up.
+            tokio::time::sleep(std::time::Duration::from_millis(29_990)).await;
+        }
+        let gate = Arc::new(Semaphore::new(0));
+        backend.with(|script| script.start_ready_gate = Some(gate.clone()));
+        let asked = backend.count("session.start.ready");
+        eventually("the wait asks again", || {
+            backend.count("session.start.ready") > asked
+        })
+        .await;
+        backend.with(|script| script.last_session_finishing = finishing);
+        let stopping = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.request_stop(StopOrigin::Button).await }
+        });
+        while !studio.snapshot().session.stop_pending {
+            tokio::task::yield_now().await;
+        }
+        gate.add_permits(1);
+        assert_eq!(
+            starting.await.unwrap(),
+            StartOutcome::Cancelled,
+            "finishing: {finishing}"
+        );
+        stopping.await.unwrap();
+        assert_eq!(backend.count("session.start"), 0, "finishing: {finishing}");
+        let after = studio.snapshot().session;
+        assert_eq!(after.phase, SessionPhase::Idle);
+        assert!(after.start_failure.is_none(), "nothing failed");
+    }
+}
+
+/// The Clips buffer a start waits for reports its own end in the middle of
+/// the wait: the Studio keeps showing the start, and its Stop still works.
+#[tokio::test]
+async fn clips_ending_during_the_wait_leave_the_start_and_its_stop_in_place() {
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    for state in [
+        RecordingState::Recording,
+        RecordingState::Stopping,
+        RecordingState::Idle,
+        RecordingState::Failed,
+    ] {
+        studio
+            .handle_event(BackendEvent::RecordingStatus(Box::new(RecordingStatus {
+                replay_only: true,
+                ..status(state.clone(), Some("clips-1"))
+            })))
+            .await;
+        let session = studio.snapshot().session;
+        assert_eq!(session.status.state, RecordingState::Starting, "{state:?}");
+        assert_eq!(session.intent, Some(SessionStartIntent::RECORD));
+        assert!(studio.session_owns_transport(), "{state:?}");
+        let shown = transport(&studio);
+        assert!(shown.active && shown.record_enabled, "{state:?}");
+        assert_eq!(shown.stop_label, "Stop recording", "{state:?}");
+    }
+    // A remote's Stop is no "nothing is running".
+    let answer = press(&backend, &studio, json!({ "kind": "recordStop" })).await;
+    assert_eq!(answer, accepted_ack());
+    assert_eq!(starting.await.unwrap(), StartOutcome::Cancelled);
+    assert_eq!(backend.count("session.start"), 0);
+}
+
+#[tokio::test]
+async fn quitting_while_record_waits_leaves_nothing_started() {
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    // The app's runtime drops the start's task as it goes.
+    starting.abort();
+    assert!(starting.await.unwrap_err().is_cancelled());
+    backend.with(|script| script.last_session_finishing = false);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(backend.count("session.start"), 0);
+    assert_eq!(studio.snapshot().session.phase, SessionPhase::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn record_gives_up_on_a_last_session_that_never_ends() {
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    let asked = tokio::time::Instant::now();
+    assert_eq!(
+        starting.await.unwrap(),
+        StartOutcome::Refused {
+            message: LAST_SESSION_STILL_FINISHING.to_string()
+        }
+    );
+    assert!(asked.elapsed() >= std::time::Duration::from_secs(29));
+    assert_eq!(backend.count("session.start"), 0);
+    assert_eq!(studio.snapshot().session.phase, SessionPhase::Idle);
+}
+
 #[tokio::test]
 async fn a_stop_during_a_record_start_reads_stopping_at_once_then_stops_it() {
     // Owner decision Q156 (Electron parity): during a Record start, Record's
@@ -2788,6 +3016,58 @@ async fn a_hidden_window_reaches_the_capture_before_the_first_frame_and_in_place
             .protected_overlay_window_ids
             .is_empty()
     );
+}
+
+/// Notes is told to the backend before it is shown, with no capture running
+/// and to every new backend before that one can start a capture.
+#[tokio::test]
+async fn a_protected_window_is_told_to_every_backend_before_it_may_show() {
+    let told = |backend: &Scripted| backend.script.lock().unwrap().protected_windows.clone();
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+
+    // No backend yet: the one to come may still be recording from before a
+    // crash, so the window waits, and that backend hears of it first.
+    assert!(!studio.declare_protected_windows(vec![412]).await);
+    assert!(told(&backend).is_empty());
+    studio.handle_event(ready()).await;
+    assert_eq!(told(&backend), vec![json!({ "windowIds": [412] })]);
+    let calls = backend.calls();
+    let first = calls
+        .iter()
+        .position(|call| call == "screen.protectedWindows.set")
+        .expect("the list is sent");
+    if let Some(start) = calls.iter().position(|call| call == "preview.screen.start") {
+        assert!(first < start, "{calls:?}");
+    }
+
+    // Idle, no capture: still sent (a capture may be starting right now).
+    assert!(studio.declare_protected_windows(vec![7, 412, 0, 7]).await);
+    assert_eq!(
+        told(&backend).last(),
+        Some(&json!({ "windowIds": [7, 412] }))
+    );
+
+    // Refused, or gone while it may still be recording: it may not show yet.
+    backend.script.lock().unwrap().protected_windows_fail = true;
+    assert!(!studio.declare_protected_windows(vec![9]).await);
+    backend.script.lock().unwrap().protected_windows_fail = false;
+
+    // A new backend is told the newest list, the refused one included.
+    let before = told(&backend).len();
+    studio.handle_event(ready()).await;
+    assert_eq!(told(&backend).len(), before + 1);
+    assert_eq!(told(&backend).last(), Some(&json!({ "windowIds": [9] })));
+
+    // One that stumbles still hears it before its bootstrap goes on.
+    let before = told(&backend).len();
+    backend.script.lock().unwrap().protected_windows_failures = 2;
+    studio.handle_event(ready()).await;
+    assert_eq!(told(&backend).len(), before + 1);
+
+    // Nothing hidden any more: an empty list is a list.
+    assert!(studio.declare_protected_windows(Vec::new()).await);
+    assert_eq!(told(&backend).last(), Some(&json!({ "windowIds": [] })));
 }
 
 fn live_screen(source: &str) -> BackendEvent {
@@ -8428,6 +8708,46 @@ async fn a_microphone_muted_before_the_takeover_stays_muted_after_it() {
     .await;
     assert!(studio.snapshot().settings.capture.audio.microphone_muted);
     driver.abort();
+}
+
+/// 0.39.11 on a PC without a camera: Screen set to None and a microphone is a
+/// voice take, whether no camera was ever there or the saved one is
+/// unplugged. Record starts it with nobody picking Off for a camera.
+#[tokio::test]
+async fn a_voice_take_starts_on_a_computer_with_no_camera() {
+    for camera in [
+        json!({}),
+        json!({ "cameraId": "camera:gone", "cameraName": "Desk Cam" }),
+    ] {
+        let backend = Scripted::new();
+        let mut sources = json!({ "captureOff": true, "microphoneId": "microphone:1" });
+        sources
+            .as_object_mut()
+            .unwrap()
+            .extend(camera.as_object().unwrap().clone());
+        backend.with(|script| {
+            script.device_ids = Some(vec!["microphone:1".to_string()]);
+            script.settings.insert(
+                keys::CAPTURE_CONFIG.to_string(),
+                Value::String(
+                    json!({ "sources": sources, "layout": { "layoutPreset": "screen-camera" } })
+                        .to_string(),
+                ),
+            );
+        });
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        let snapshot = studio.snapshot();
+        let in_use = &snapshot.settings.capture_doc["sources"];
+        assert_eq!(in_use.get("cameraId").and_then(Value::as_str), None);
+        assert_ne!(in_use["cameraOff"], true, "nobody picked Off");
+        assert_eq!(
+            studio.start_recording().await,
+            StartOutcome::Started,
+            "{camera}"
+        );
+        assert_eq!(backend.count("session.start"), 1, "{camera}");
+    }
 }
 
 // Owner 2026-11-27: Images must answer a click even on a fresh profile.

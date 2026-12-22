@@ -4865,12 +4865,13 @@ pub(crate) async fn note_live_sources_in_voice_take(
             .voice_take
             .as_mut()
             .and_then(|take| take.observe(scene, elapsed_ms))
-            .map(|sources| (session_id, sources))
+            .map(|sources| (session_id, sources, elapsed_ms))
     };
-    if let Some((session_id, sources)) = joined
-        && let Err(error) = state
-            .database
-            .add_joined_session_sources(&session_id, &sources, layout)
+    if let Some((session_id, sources, elapsed_ms)) = joined
+        && let Err(error) =
+            state
+                .database
+                .add_joined_session_sources(&session_id, &sources, layout, elapsed_ms)
     {
         // The recording is what matters: a label that stays "Voice only"
         // never fails a scene change.
@@ -7833,6 +7834,7 @@ async fn start_session_with_timeline(
                                     device_name,
                                     progress_beacon.media_micros() / 1_000,
                                     crate::session_audio::SourceLossReason::CaptureStopped,
+                                    None,
                                 );
                             }
                             // Stop already asked FFmpeg to close, or this
@@ -12306,6 +12308,7 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
                 &source_loss_after_ms.device_name,
                 source_loss_after_ms.after_ms,
                 source_loss_after_ms.reason,
+                source_loss_after_ms.detail.as_deref(),
             );
             if microphone_auto_reopen_due(
                 source_loss_after_ms.reason,
@@ -12666,6 +12669,7 @@ fn emit_microphone_input_lost_health_event(
     device_name: &str,
     source_loss_after_ms: u64,
     reason: crate::session_audio::SourceLossReason,
+    detail: Option<&str>,
 ) {
     let timeline_rejected = reason == crate::session_audio::SourceLossReason::TimelineRejected;
     let message = if timeline_rejected {
@@ -12673,7 +12677,9 @@ fn emit_microphone_input_lost_health_event(
     } else {
         microphone_input_lost_message(device_name, source_loss_after_ms)
     };
-    state.emit_log("warn", &message);
+    // #3214: the log, which a support bundle keeps for the whole sitting,
+    // says why the capture stopped; the health copy stays plain.
+    state.emit_log("warn", microphone_loss_log_line(&message, detail));
     let _ = emit_health_event(
         state,
         Some(session_id),
@@ -12796,6 +12802,17 @@ async fn reopen_stopped_microphone(
                 "Microphone \"{device_name}\" could not be opened again after it stopped (attempt {attempt} of {MICROPHONE_AUTO_REOPEN_LIMIT})."
             ),
         );
+    }
+}
+
+/// The loss message, then the capture's own stop reason when it gave one.
+fn microphone_loss_log_line(message: &str, detail: Option<&str>) -> String {
+    match detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+        Some(detail) => {
+            let detail: String = detail.chars().take(300).collect();
+            format!("{message} The capture stopped because: {detail}")
+        }
+        None => message.to_string(),
     }
 }
 
@@ -13744,6 +13761,7 @@ async fn monitor_session(
                 &source_loss_after_ms.device_name,
                 source_loss_after_ms.after_ms,
                 source_loss_after_ms.reason,
+                source_loss_after_ms.detail.as_deref(),
             );
         }
         state.emit_log(
@@ -23934,6 +23952,8 @@ async fn hand_over_replay_only_session(
     // switched off (or the ring stops for any reason) a Record landing in
     // that window met "A capture session is active or finalizing"
     // (retest 151); wait for the terminal edge instead, on the same bound.
+    // The app waits longer for a slow one before it sends its start
+    // (`session_start_readiness`): here every other command waits too.
     let wait_deadline = Instant::now() + REPLAY_HANDOVER_CLEANUP_TIMEOUT;
     let session_id = loop {
         let (replay_only_session, slot_empty) = {
@@ -23955,9 +23975,9 @@ async fn hand_over_replay_only_session(
         }
         if Instant::now() >= wait_deadline {
             if finishing {
-                bail!("The last session is still finishing. Try again in a moment.");
+                bail!(LAST_SESSION_STILL_FINISHING);
             }
-            bail!("Clips are still starting. Try again in a moment.");
+            bail!(CLIPS_STILL_STARTING);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
@@ -24071,6 +24091,54 @@ const INTERRUPTION_HANDOVER_ATTEMPTS: u32 = 3;
 /// How long the handover waits for the buffer session's microphone and slot
 /// to release before the real session is admitted.
 const REPLAY_HANDOVER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+const LAST_SESSION_STILL_FINISHING: &str =
+    "The last session is still finishing. Try again in a moment.";
+const CLIPS_STILL_STARTING: &str = "Clips are still starting. Try again in a moment.";
+
+/// How long the database may stay taken before a start counts it as held up:
+/// longer than any ordinary query, far shorter than a disk that stalls.
+const DATABASE_HELD_AFTER: Duration = Duration::from_millis(20);
+
+/// `session.start.ready`: whether a start sent now would sit waiting for the
+/// last session, or for Clips to come up first. The app asks this before it
+/// sends Record or Go Live, because a start holds back every command that
+/// arrives behind it (Hide screen, a takeover, a mute, its own Stop) until it
+/// answers. Only reads, and never waits for the disk itself.
+pub(crate) async fn session_start_readiness(
+    state: &AppState,
+) -> crate::protocol::SessionStartReadiness {
+    let ending = match state.recording.lock().await.as_ref() {
+        // Clips stopping: Record would wait for that stop to end.
+        Some(active) => active.replay_only && active.stop_requested,
+        None => state.capture_interruption.capture_is_finalizing(),
+    };
+    // A start stores its Library row first, behind whatever holds the
+    // database (the ended session's notes on a busy disk).
+    let message = if ending || database_is_held(state).await {
+        Some(LAST_SESSION_STILL_FINISHING)
+    } else if crate::replay_buffer::start_in_flight(state) {
+        // The hand-over waits for that start to become its session.
+        Some(CLIPS_STILL_STARTING)
+    } else {
+        None
+    };
+    crate::protocol::SessionStartReadiness {
+        ready: message.is_none(),
+        message: message.map(str::to_string),
+    }
+}
+
+async fn database_is_held(state: &AppState) -> bool {
+    let until = tokio::time::Instant::now() + DATABASE_HELD_AFTER;
+    while !state.database.is_free() {
+        if tokio::time::Instant::now() >= until {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    false
+}
 
 /// How long an admitted start waits for the previous session's microphone
 /// cleanup (and the standby microphone's re-open) before refusing.
@@ -32843,7 +32911,12 @@ pub fn emit_health_event(
     crate::watchdog::observe_health_event(state, session_id, code, message);
     // Plan 181: a buffer-only session has no `sessions` row, so its events
     // are stored without the session id instead of failing the foreign key.
-    let session_id = session_id.filter(|id| !crate::replay_buffer::is_rowless_session(state, id));
+    if session_id.is_some_and(|id| crate::replay_buffer::is_rowless_session(state, id)) {
+        let event = crate::storage::Database::new_health_event(None, level, code, message);
+        store_health_event_in_background(state, event.clone());
+        state.emit_event("health.event", event);
+        return Ok(());
+    }
     let event = state
         .database
         .add_health_event(session_id, level, code, message)?;
@@ -32855,6 +32928,25 @@ pub fn emit_health_event(
     }
     state.emit_event("health.event", event);
     Ok(())
+}
+
+/// Stores a buffer-only session's health note off the caller's path. Clips
+/// keeps nothing in the Library, so nothing waits for the note, and its Stop
+/// must not either: the database syncs every write to the disk, a busy disk
+/// can hold one for seconds, and a Record pressed right after waits for that
+/// Stop (it gave up after 5 s, 2026-12-22).
+fn store_health_event_in_background(state: &AppState, event: crate::protocol::HealthEvent) {
+    let database = state.database.clone();
+    let store = move || {
+        if let Err(error) = database.insert_health_event(&event) {
+            tracing::warn!("Could not store the health note {}: {error:#}", event.code);
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(store)),
+        // A plain thread: nothing async waits behind it.
+        Err(_) => store(),
+    }
 }
 
 /// Folds a start/stop latency timeline into `diagnostics.stats` and persists
@@ -34277,6 +34369,10 @@ mod tests {
             .and_then(|active| active.voice_take)
             .unwrap();
         assert!(take.joined_at_ms.is_some() && take.camera, "{take:?}");
+        assert_eq!(
+            state.database.session_joined_at_ms("voice").unwrap(),
+            take.joined_at_ms.map(|joined| joined as i64)
+        );
         let page = state.database.list_session_items_page(None, 5).unwrap();
         assert!(!page.items[0].voice_only);
         assert_eq!(page.items[0].scene_label.as_deref(), Some("Camera only"));
@@ -34653,6 +34749,24 @@ mod tests {
         assert_eq!(
             microphone_input_lost_message("Desk Mic", 92_345),
             "Microphone \"Desk Mic\" stopped after 92.3 seconds. Videorc replaced the missing input with silence."
+        );
+    }
+
+    #[test]
+    fn a_microphone_loss_log_line_carries_the_capture_stop_reason_bounded() {
+        // #3214: the field bundle's loss said only "stopped after 8.3
+        // seconds"; the reason was in a tracing line the bundle had dropped.
+        let message = microphone_input_lost_message("Desk Mic", 8_300);
+        assert_eq!(
+            microphone_loss_log_line(&message, Some("PCM is ahead of its capture clock")),
+            format!("{message} The capture stopped because: PCM is ahead of its capture clock")
+        );
+        assert_eq!(microphone_loss_log_line(&message, None), message);
+        assert_eq!(microphone_loss_log_line(&message, Some("  ")), message);
+        let long = microphone_loss_log_line(&message, Some(&"x".repeat(1_000)));
+        assert_eq!(
+            long.len(),
+            message.len() + " The capture stopped because: ".len() + 300
         );
     }
 
@@ -38474,6 +38588,7 @@ mod tests {
             screen_sequence: None,
             has_image_source: false,
             published_at: Instant::now(),
+            content_current_at: Instant::now(),
         }
     }
 
@@ -42320,6 +42435,144 @@ mod tests {
             .await
             .expect("idle hand-over");
         assert!(waited_from.elapsed() < Duration::from_millis(100));
+    }
+
+    /// 2026-12-22: a busy disk held a Clips stop for 9.5 s and Record gave up
+    /// at 5. The app asks this until the last session has ended.
+    #[tokio::test]
+    async fn a_start_is_not_ready_while_the_last_session_ends_or_holds_the_database() {
+        let state = test_state();
+        assert!(session_start_readiness(&state).await.ready);
+
+        state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission")
+            .commit();
+        let waiting = session_start_readiness(&state).await;
+        assert!(!waiting.ready);
+        assert_eq!(
+            waiting.message.as_deref(),
+            Some(LAST_SESSION_STILL_FINISHING)
+        );
+        state.capture_interruption.capture_finished();
+        assert!(session_start_readiness(&state).await.ready);
+
+        // Its notes are still on their way to a slow disk.
+        let (locked_sender, locked) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let database = state.database.clone();
+        let busy_disk = std::thread::spawn(move || {
+            let _held = database.lock().expect("database");
+            let _ = locked_sender.send(());
+            let _ = released.recv_timeout(Duration::from_secs(4));
+        });
+        locked.await.expect("the database is busy");
+        let asked = Instant::now();
+        assert!(!session_start_readiness(&state).await.ready);
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "asking never waits"
+        );
+        release.send(()).expect("the writer still holds it");
+        busy_disk.join().expect("the writer");
+        assert!(session_start_readiness(&state).await.ready);
+
+        // Clips coming back on: the hand-over would wait for that start.
+        let clips_starting = crate::replay_buffer::begin_start_in_flight(&state);
+        let waiting = session_start_readiness(&state).await;
+        assert!(!waiting.ready);
+        assert_eq!(waiting.message.as_deref(), Some(CLIPS_STILL_STARTING));
+        drop(clips_starting);
+        assert!(session_start_readiness(&state).await.ready);
+    }
+
+    /// Stop on a Clips-only session while another write holds the database, as
+    /// a slow disk does: it ends at once, and its notes are stored afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clips_only_stop_never_waits_for_the_database() {
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let session_id = "clips-only-slow-disk";
+        crate::replay_buffer::register_rowless_session(&state, session_id);
+        state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission")
+            .commit();
+        let (locked_sender, locked) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let database = state.database.clone();
+        let busy_disk = std::thread::spawn(move || {
+            let _held = database.lock().expect("database");
+            let _ = locked_sender.send(());
+            // Bounded, so a stop that does wait fails the test, not the run.
+            let _ = released.recv_timeout(Duration::from_secs(4));
+        });
+        locked.await.expect("the database is busy");
+
+        let (child, stdin) = spawn_test_stdin_sink().await;
+        let (stop_intent_sender, stop_intent_receiver) = oneshot::channel();
+        let mut active = test_active_recording_stub(session_id);
+        active.pid = child.id().expect("owned stdin-sink pid");
+        active.stdin = Some(stdin);
+        active.replay_only = true;
+        active.stop_intent_sender = Some(stop_intent_sender);
+        active._capture_permit = Some(state.ffmpeg_work.begin_capture_when_available().await);
+        *state.recording.lock().await = Some(active);
+        let monitor = tokio::spawn(monitor_session(
+            state.clone(),
+            child,
+            stop_intent_receiver,
+            session_id.to_string(),
+            SessionMonitorContext {
+                ffmpeg_live_audio_session: None,
+                ffmpeg_stderr_monitor: None,
+                output_path: None,
+                post_recording_gate: PostRecordingGate {
+                    intended_fps: None,
+                    expect_audio: false,
+                    still_by_design: false,
+                },
+            },
+        ));
+        // The clock, not `timeout`: a stop that blocks its thread on the
+        // database never lets a timer fire.
+        let pressed = Instant::now();
+        let stopped = timeout(Duration::from_secs(3), stop_recording(state.clone())).await;
+        let took = pressed.elapsed();
+        let idle = state.capture_interruption.capture_admission_is_idle();
+        let _ = release.send(());
+        busy_disk.join().expect("busy disk");
+        assert!(
+            took < Duration::from_secs(2),
+            "the stop ends while the database is busy, not after {took:?}"
+        );
+        let stopped = stopped.expect("the stop settles").expect("stop status");
+        assert!(matches!(stopped.state, RecordingState::Idle), "{stopped:?}");
+        assert!(idle, "Record may start");
+        timeout(Duration::from_secs(2), monitor)
+            .await
+            .expect("monitor completes")
+            .expect("monitor task");
+
+        let stored = || {
+            let conn = state.database.lock().expect("database");
+            conn.query_row(
+                "SELECT COUNT(*) FROM health_events
+                 WHERE code = 'recording-finalized' AND session_id IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count notes")
+        };
+        timeout(Duration::from_secs(2), async {
+            while stored() != 1 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the note is stored once the database is free");
     }
 
     #[tokio::test(flavor = "current_thread")]

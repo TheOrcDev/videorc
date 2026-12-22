@@ -964,6 +964,7 @@ async fn destroy_preview_surface_with_reconcile_hook(
             next.native_preview_iosurface_import_ceiling =
                 current_status.native_preview_iosurface_import_ceiling;
             next.preview_repeated_frames = 0;
+            next.preview_late_fps = 0.0;
             next.preview_latency_ms = None;
             next.preview_dropped_frames = 0;
             // The retired compositor may never publish another sample. Clear
@@ -1004,7 +1005,7 @@ pub async fn update_preview_surface_present(
     state: &AppState,
     params: PreviewSurfacePresentParams,
 ) -> PreviewSurfaceStatus {
-    let status = {
+    let (status, new_drops) = {
         let mut slot = state.preview_surface.lock().await;
         if is_stale_present_update(&slot.status, &params) {
             return slot.status.clone();
@@ -1048,6 +1049,9 @@ pub async fn update_preview_surface_present(
         }
         next.compositor_frame_lag = params.compositor_frame_lag;
         next.dropped_frames = next.dropped_frames.max(params.dropped_frames);
+        let new_drops = next
+            .dropped_frames
+            .saturating_sub(slot.status.dropped_frames);
         next.input_to_present_latency_ms = params.input_to_present_latency_ms;
         next.input_to_present_latency_p50_ms = params.input_to_present_latency_p50_ms;
         next.input_to_present_latency_p95_ms = params.input_to_present_latency_p95_ms;
@@ -1076,10 +1080,10 @@ pub async fn update_preview_surface_present(
         next.source_pixels_present = params.source_pixels_present;
         next.updated_at = Utc::now().to_rfc3339();
         slot.status = next.clone();
-        next
+        (next, new_drops)
     };
 
-    emit_preview_surface_present_diagnostics(state, &status).await;
+    emit_preview_surface_present_diagnostics(state, &status, new_drops).await;
     state.emit_event("preview.surface.status", status.clone());
     status
 }
@@ -1101,7 +1105,7 @@ pub async fn activate_native_preview_host(
         next
     };
 
-    emit_preview_surface_present_diagnostics(state, &status).await;
+    emit_preview_surface_present_diagnostics(state, &status, 0).await;
     state.emit_event("preview.surface.status", status.clone());
     status
 }
@@ -1238,7 +1242,7 @@ pub async fn update_windows_d3d11_presenter_status(
         next
     };
     drop(surface_lifecycle);
-    emit_preview_surface_present_diagnostics(state, &status).await;
+    emit_preview_surface_present_diagnostics(state, &status, 0).await;
     state.emit_event("preview.surface.status", status.clone());
     Ok(status)
 }
@@ -1344,7 +1348,7 @@ pub async fn teardown_windows_d3d11_presenter_status(
         next
     };
     drop(surface_lifecycle);
-    emit_preview_surface_present_diagnostics(state, &status).await;
+    emit_preview_surface_present_diagnostics(state, &status, 0).await;
     state.emit_event("preview.surface.status", status.clone());
     Ok(status)
 }
@@ -2146,7 +2150,14 @@ fn apply_native_host_activation(
     }
 }
 
-async fn emit_preview_surface_present_diagnostics(state: &AppState, status: &PreviewSurfaceStatus) {
+/// `new_drops` is what this report adds to `previewDroppedFrames`: reports run
+/// side by side, so each is counted where the surface takes it in
+/// ([`update_preview_surface_present`]), never from the order they get here.
+async fn emit_preview_surface_present_diagnostics(
+    state: &AppState,
+    status: &PreviewSurfaceStatus,
+    new_drops: u64,
+) {
     // Plan 272: a held picture is presented once a second on purpose. The
     // presenter's gaps then say nothing about rendering, and Health read them
     // as "Slow frames": keep the compositor's own rate and frame times.
@@ -2169,7 +2180,7 @@ async fn emit_preview_surface_present_diagnostics(state: &AppState, status: &Pre
         next.preview_input_to_present_latency_p95_ms = status.input_to_present_latency_p95_ms;
         next.preview_input_to_present_latency_p99_ms = status.input_to_present_latency_p99_ms;
         next.preview_compositor_frame_lag = status.compositor_frame_lag;
-        next.preview_dropped_frames = status.dropped_frames;
+        next.preview_dropped_frames = next.preview_dropped_frames.saturating_add(new_drops);
         next.preview_frame_age_ms = status.input_to_present_latency_ms;
         next.preview_transport = status.transport;
         next.preview_surface_backing = status.backing;
@@ -5321,6 +5332,109 @@ mod tests {
         assert!(take_native_preview_host_commands(&state).await.is_empty());
     }
 
+    /// A Preview that presents slowly says so while the compositor holds an
+    /// unchanged picture too: with a live source on screen that is nearly
+    /// always. A hold that spoke for the presenter's own times hid a real stall
+    /// from Health (the Mac check of #3312: 150 ms pauses for ten seconds, and
+    /// not a word). This runs the real compositor loop.
+    /// Only macOS holds a picture; elsewhere every tick publishes one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_presenter_is_reported_while_pictures_are_held() {
+        const SCREEN: &str = "screen:screencapturekit:slow-presenter";
+        let state = test_state();
+        let video = crate::protocol::VideoSettings {
+            preset: crate::protocol::VideoPreset::Custom,
+            width: 64,
+            height: 36,
+            fps: 60,
+            bitrate_kbps: 1_000,
+        };
+        crate::preview_screen::test_install_live_screen_generation(&state, SCREEN, 7, 1, &video)
+            .await;
+        let picture = vec![200; (video.width * video.height * 4) as usize];
+        assert!(
+            crate::preview_screen::test_publish_screen_bgra(&state, 2, picture, Instant::now())
+                .await
+        );
+        create_preview_surface(
+            state.clone(),
+            PreviewSurfaceCreateParams {
+                bounds: bounds(64.0, 36.0),
+                target_fps: 60,
+                source: PreviewSurfaceSource::Screen,
+                client_surface: None,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+
+        // Wait until the loop goes on ticking without a new picture.
+        let newest = async || {
+            let store = crate::compositor::compositor_frame_store(&state).await;
+            let store = store.lock().unwrap_or_else(|p| p.into_inner());
+            store.latest().map(|frame| frame.sequence)
+        };
+        let holds = cfg!(target_os = "macos");
+        let holding = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let before = newest().await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if before.is_some() && (newest().await == before) == holds {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(holding.is_ok(), "the loop never settled");
+
+        // The compositor writes its own times every two seconds, so one report
+        // may be overwritten before it is read: never all of them.
+        let mut said = Vec::new();
+        for frame_id in 1..=5 {
+            let status = update_preview_surface_present(&state, slow_report(frame_id)).await;
+            assert_eq!(status.interval_p95_ms, Some(181.0));
+            let stats = state.diagnostics.lock().await;
+            said.push((
+                stats.preview_render_frame_time_p95_ms,
+                stats.preview_present_fps,
+            ));
+        }
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        assert!(
+            said.contains(&(Some(181.0), Some(6.0))),
+            "Health never heard of the slow presenter: {said:?}"
+        );
+    }
+
+    fn slow_report(presented_frame_id: u64) -> PreviewSurfacePresentParams {
+        PreviewSurfacePresentParams {
+            transport: Some(PreviewTransport::NativeSurface),
+            backing: Some(PreviewSurfaceBacking::CaMetalLayer),
+            presented_frame_id: Some(1_000_000 + presented_frame_id),
+            compositor_frame_lag: Some(0),
+            dropped_frames: 0,
+            input_to_present_latency_ms: Some(20),
+            input_to_present_latency_p50_ms: Some(20),
+            input_to_present_latency_p95_ms: Some(20),
+            input_to_present_latency_p99_ms: Some(20),
+            present_fps: Some(6.0),
+            interval_p95_ms: Some(181.0),
+            interval_p99_ms: Some(190.0),
+            native_preview_main_scene_mismatch_count: None,
+            native_preview_main_scene_mismatch_age_ms: None,
+            native_preview_main_last_skipped_scene_revision: None,
+            native_preview_main_last_skipped_frame_scene_revision: None,
+            native_preview_iosurface_import_live_count: None,
+            native_preview_iosurface_import_peak_count: None,
+            native_preview_iosurface_import_ceiling: None,
+            message: None,
+            frame_polling_suppressed: false,
+            source_pixels_present: true,
+        }
+    }
+
     #[tokio::test]
     async fn present_metrics_update_surface_status_and_diagnostics() {
         let state = test_state();
@@ -5828,6 +5942,109 @@ mod tests {
             diagnostics.preview_input_to_present_latency_p95_ms,
             Some(48)
         );
+    }
+
+    /// The compositor and the presenter both report drops. Each used to write
+    /// its own total over the other's, so the count jumped back up every two
+    /// seconds and the stream status read old drops as new ones.
+    #[tokio::test]
+    async fn an_old_preview_drop_never_counts_again() {
+        let state = test_state();
+        let compositor_window = async |new_drops: u64| {
+            let mut diagnostics = state.diagnostics.lock().await;
+            *diagnostics = crate::diagnostics::apply_compositor_stats(
+                diagnostics.clone(),
+                30,
+                PreviewTransport::NativeSurface,
+                PreviewSurfaceBacking::CaMetalLayer,
+                crate::protocol::CompositorBackend::Metal,
+                None,
+                Default::default(),
+                30.0,
+                12,
+                0,
+                0.0,
+                new_drops,
+                4.0,
+                8.0,
+                12.0,
+            );
+            diagnostics.preview_dropped_frames
+        };
+        let open_surface = async || {
+            create_preview_surface(
+                state.clone(),
+                PreviewSurfaceCreateParams {
+                    bounds: bounds(800.0, 450.0),
+                    target_fps: 60,
+                    source: PreviewSurfaceSource::Synthetic,
+                    client_surface: None,
+                },
+            )
+            .await
+            .expect("preview surface lifecycle available");
+        };
+        let present_report = async |presenter_total: u64| {
+            update_preview_surface_present(&state, drops_report(presenter_total)).await;
+            state.diagnostics.lock().await.preview_dropped_frames
+        };
+
+        // One tick skipped at the start, then nothing for a while.
+        open_surface().await;
+        assert_eq!(compositor_window(1).await, 1);
+        for _ in 0..3 {
+            assert_eq!(present_report(0).await, 1);
+            assert_eq!(compositor_window(0).await, 1);
+        }
+        // Each side's new drops add up.
+        assert_eq!(present_report(5).await, 6);
+        assert_eq!(compositor_window(1).await, 7);
+        // Reports run side by side: a late one with an older total, and the
+        // newer one again after it, add nothing.
+        assert_eq!(present_report(2).await, 7);
+        assert_eq!(present_report(5).await, 7);
+        // A new session's diagnostics start at zero, whatever came before.
+        *state.diagnostics.lock().await = crate::diagnostics::idle_diagnostics();
+        assert_eq!(present_report(5).await, 0);
+        assert_eq!(present_report(6).await, 1);
+
+        // A new surface counts from zero, also when its first report has
+        // exactly as many drops as the last surface ended with.
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        open_surface().await;
+        assert_eq!(present_report(6).await, 6);
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
+    fn drops_report(dropped_frames: u64) -> PreviewSurfacePresentParams {
+        PreviewSurfacePresentParams {
+            transport: None,
+            backing: None,
+            presented_frame_id: None,
+            compositor_frame_lag: None,
+            dropped_frames,
+            input_to_present_latency_ms: None,
+            input_to_present_latency_p50_ms: None,
+            input_to_present_latency_p95_ms: None,
+            input_to_present_latency_p99_ms: None,
+            present_fps: None,
+            interval_p95_ms: None,
+            interval_p99_ms: None,
+            native_preview_main_scene_mismatch_count: None,
+            native_preview_main_scene_mismatch_age_ms: None,
+            native_preview_main_last_skipped_scene_revision: None,
+            native_preview_main_last_skipped_frame_scene_revision: None,
+            native_preview_iosurface_import_live_count: None,
+            native_preview_iosurface_import_peak_count: None,
+            native_preview_iosurface_import_ceiling: None,
+            message: None,
+            frame_polling_suppressed: false,
+            source_pixels_present: false,
+        }
     }
 
     #[tokio::test]

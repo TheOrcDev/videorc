@@ -628,6 +628,8 @@ jobs:
           # imports); unsigned by design until the signing job.
           node scripts/check-gpui-packaged-app.mjs --windows --app $stageRoot --version $env:VERSION --allow-unsigned
           if ($LASTEXITCODE -ne 0) { throw 'The unsigned GPUI staging failed check:gpui-packaged-app.' }
+          node scripts/check-gpui-package-size.mjs --platform windows --dir $stageRoot
+          if ($LASTEXITCODE -ne 0) { throw 'The unsigned GPUI staging exceeded its package size budget.' }
           $files = @(Get-ChildItem -LiteralPath $stageRoot -File -Recurse -Force | Sort-Object FullName | ForEach-Object {
             $relative = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
             if ($_.Extension -in @('.exe', '.dll')) {
@@ -1247,3 +1249,11 @@ jobs:
           compression-level: 0
           overwrite: false
           retention-days: 14
+      - name: Check signed GPUI installer size budget (plan 280)
+        # Runs after the artifact upload so an over-budget signed installer is
+        # still preserved for inspection while failing the job before publish.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/check-gpui-package-size.mjs --platform windows --package $env:GPUI_INSTALLER
+          if ($LASTEXITCODE -ne 0) { throw 'The signed GPUI installer exceeded its package size budget.' }

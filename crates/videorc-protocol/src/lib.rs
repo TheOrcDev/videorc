@@ -411,6 +411,16 @@ pub enum DeviceStatus {
     PermissionRequired,
 }
 
+/// `session.start.ready`: whether a start sent now would sit waiting for the
+/// last session to end, and what to say if it never does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStartReadiness {
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingStatus {
@@ -4232,6 +4242,11 @@ pub struct DiagnosticStats {
     #[serde(default, skip_serializing_if = "optional_duration_ms_is_unavailable")]
     pub capture_recovery_last_duration_ms: Option<f64>,
     pub preview_repeated_frames: u64,
+    /// Pictures the compositor was late with in the last window, per second:
+    /// ticks it skipped, or drew without the source's newest picture. A tick
+    /// with nothing new to show (a still screen, a held picture) is not late.
+    #[serde(default)]
+    pub preview_late_fps: f64,
     pub preview_surface_resize_count: u64,
     pub preview_latency_ms: Option<u64>,
     pub preview_dropped_frames: u64,
@@ -5564,6 +5579,15 @@ pub struct PreviewScreenStatus {
     pub matched_protected_window_ids: Option<Vec<u32>>,
 }
 
+/// `screen.protectedWindows.set`: every window (by its number in the system's
+/// capture API) that Videorc's own screen capture must leave out from now on.
+/// Sent before such a window is shown, and after it closed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScreenProtectedWindowsParams {
+    pub window_ids: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum PreviewScreenState {
@@ -6663,6 +6687,62 @@ pub struct SrtInputSetParams {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<SrtInputConnection>,
+}
+
+/// Why an on-device model is not here (plan 278 F3b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelFailure {
+    /// The storage could not be reached, or the connection kept dropping.
+    Offline,
+    /// The storage answered, but not with the file.
+    Server,
+    /// What arrived is not the file the app expects. It was deleted.
+    Checksum,
+    /// Not enough free space; nothing was downloaded.
+    DiskFull,
+    /// The file could not be written.
+    Disk,
+}
+
+/// Where one on-device model is (plan 278 F3b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum ModelStatus {
+    Missing,
+    /// `pct` is 0 to 99.
+    Downloading {
+        pct: u8,
+    },
+    Ready,
+    Failed {
+        reason: ModelFailure,
+    },
+}
+
+/// One on-device model. Never a path or a URL (plan 278 F3b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRow {
+    pub id: String,
+    pub name: String,
+    /// The feature that uses it, by its name in the app.
+    pub used_by: String,
+    pub bytes: u64,
+    pub status: ModelStatus,
+}
+
+/// `models.status`, `models.ensure`, `models.remove` and `models.changed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsState {
+    pub models: Vec<ModelRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelIdParams {
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

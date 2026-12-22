@@ -89,7 +89,7 @@ menu (Claude Desktop's "+"):
 
 `list_scenes` returns `id`, `name`, 1-based `position`, display `key`,
 `shows` (screen words) and `onStream` for each scene; in the Mac and Linux
-app also `appScene` (the app it belongs to), `followsApp`, `savesAudio` and
+app also `appScene` (made for an app), `followsApp`, `savesAudio` and
 `layout`. `switch_scene` returns
 the scene's `id` and `name`. A legacy layout id still switches to the first
 scene using that layout in the studio's current orientation; with no match,
