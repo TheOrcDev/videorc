@@ -4245,7 +4245,7 @@ async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointH
                 let mut coordinator = state.captions.lock().await;
                 coordinator.point_voice_wanted = true;
                 coordinator.point_names_wanted =
-                    crate::say_point_ocr::AVAILABLE && control.names_wanted();
+                    crate::say_point_ocr::available() && control.names_wanted();
             }
             let listening = start_listen_for_cohost(state, "point").await;
             point_hearing_of(&listening)
