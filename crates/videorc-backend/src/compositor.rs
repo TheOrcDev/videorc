@@ -1407,6 +1407,9 @@ pub struct CompositorFrameEvidence {
     pub screen_sequence: Option<u64>,
     pub has_image_source: bool,
     pub published_at: Instant,
+    /// When this picture's source was last known to look like this: what the
+    /// Preview's delay is measured from (see [`content_current_at`]).
+    pub content_current_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1514,6 +1517,8 @@ struct CompositorLiveSources {
     last_screen_frame: Option<FrameHandle<PreviewScreenPixelFormat>>,
     /// The capture generation `last_screen_frame` came from.
     last_screen_frame_generation: Option<u64>,
+    /// When the capture last said `last_screen_frame` still is the screen.
+    last_screen_confirmed_at: Option<Instant>,
     /// The screen frame each scene slot drew last tick (plan 210 S3): a leg
     /// whose own scene has not yet named the adopted capture keeps drawing
     /// it, so a commit that lands on one leg before the other never puts
@@ -1983,6 +1988,7 @@ impl CompositorLiveSources {
         {
             self.last_screen_frame = None;
             self.last_screen_frame_generation = None;
+            self.last_screen_confirmed_at = None;
             self.leg_screen_holds = LegScreenHolds::default();
         }
         let missing_binding = [&cache.snapshot, &cache.simulcast_snapshot]
@@ -2122,19 +2128,21 @@ impl CompositorLiveSources {
         }
         let generation = source.generation();
         if self.last_screen_frame.is_none() {
-            if let Ok(Some(frame)) = source.try_latest_frame_result() {
+            if let Ok(Some((frame, confirmed_at))) = source.try_latest_confirmed_frame() {
                 self.last_screen_frame = Some(frame);
                 self.last_screen_frame_generation = Some(generation);
+                self.last_screen_confirmed_at = confirmed_at;
             }
             return self.last_screen_frame.clone();
         }
 
-        match source.try_latest_frame_result() {
+        match source.try_latest_confirmed_frame() {
             Ok(frame) => {
                 self.screen_fetch.record_fresh_lock();
-                if let Some(frame) = frame {
+                if let Some((frame, confirmed_at)) = frame {
                     self.last_screen_frame = Some(frame);
                     self.last_screen_frame_generation = Some(generation);
+                    self.last_screen_confirmed_at = confirmed_at;
                 }
             }
             Err(()) => {
@@ -2143,9 +2151,10 @@ impl CompositorLiveSources {
                     self.screen_fetch.consecutive_try_lock_misses,
                     self.last_screen_frame.as_ref(),
                 ) {
-                    if let Some(frame) = source.latest_frame_blocking() {
+                    if let Some((frame, confirmed_at)) = source.latest_confirmed_frame_blocking() {
                         self.last_screen_frame = Some(frame);
                         self.last_screen_frame_generation = Some(generation);
+                        self.last_screen_confirmed_at = confirmed_at;
                     }
                     self.screen_fetch.record_blocking_refresh();
                 } else {
@@ -2163,6 +2172,19 @@ impl CompositorLiveSources {
             self.screen_fetch.hold_streak.observe(held);
         }
         self.last_screen_frame.clone()
+    }
+
+    /// The capture's last word on `frame`, and on no other picture: a leg
+    /// may still draw an older one than the newest read. A picture held
+    /// across a switch keeps the last word it got, so it ages from there, and
+    /// a next target that never delivers reads as late.
+    fn screen_confirmed_at(
+        &self,
+        frame: Option<&FrameHandle<PreviewScreenPixelFormat>>,
+    ) -> Option<Instant> {
+        let newest = self.last_screen_frame.as_ref()?;
+        self.last_screen_confirmed_at
+            .filter(|_| frame.is_some_and(|frame| frame.as_ptr() == newest.as_ptr()))
     }
 
     /// Whether the frame on air came from the adopted capture generation
@@ -8464,6 +8486,8 @@ async fn run_synthetic_compositor_loop(
     let mut repeated_frames = 0_u64;
     let mut late_pictures = LatePictures::default();
     let mut dropped_frames = 0_u64;
+    // Not yet added to the diagnostics: a window that can't publish keeps them.
+    let mut new_dropped_frames = 0_u64;
     let mut window_started_at = Instant::now();
     let mut previous_tick_at: Option<Instant> = None;
     let mut last_render_ms: Option<f64> = None;
@@ -8569,6 +8593,7 @@ async fn run_synthetic_compositor_loop(
                     if expected_frames > 1 {
                         skipped_intervals = expected_frames - 1;
                         dropped_frames = dropped_frames.saturating_add(skipped_intervals);
+                        new_dropped_frames = new_dropped_frames.saturating_add(skipped_intervals);
                         late_pictures.note_skipped(skipped_intervals);
                     }
                 }
@@ -9193,7 +9218,16 @@ async fn run_synthetic_compositor_loop(
                     }
                     let sources = latest_source_statuses.clone();
                     let frame_age_ms = if published.primary_published {
-                        compositor_frame_age_ms(&sources, fallback_frame_age_ms)
+                        compositor_frame_age_ms(
+                            &sources,
+                            live_sources
+                                .last_screen_confirmed_at
+                                // A picture held from the target before is
+                                // not the one this status is about.
+                                .filter(|_| live_sources.screen_frame_is_current())
+                                .map(|at| at.elapsed().as_millis() as u64),
+                            fallback_frame_age_ms,
+                        )
                     } else {
                         fallback_frame_age_ms
                     };
@@ -9288,7 +9322,7 @@ async fn run_synthetic_compositor_loop(
                             frame_age_ms,
                             repeated_frames,
                             late_pictures.per_second(elapsed),
-                            dropped_frames,
+                            std::mem::take(&mut new_dropped_frames),
                             p50,
                             p95,
                             p99,
@@ -12591,6 +12625,11 @@ fn publish_compositor_frame(
         primary_screen_frame,
         published_at,
     );
+    let current_at = content_current_at(
+        captured_at,
+        primary_camera_frame.is_none() && primary_screen_frame.is_some(),
+        live_sources.screen_confirmed_at(primary_screen_frame),
+    );
     // Default to the platform-appropriate CPU state: on macOS, not reaching
     // the Metal path is a genuine fallback (kept honest with a reason below);
     // off macOS there is no Metal backend to fall back FROM, so the CPU
@@ -12878,7 +12917,7 @@ fn publish_compositor_frame(
         return CompositorPublishResult {
             primary_published: false,
             held_unchanged: true,
-            fallback_frame_age_ms: captured_at.elapsed().as_millis() as u64,
+            fallback_frame_age_ms: current_at.elapsed().as_millis() as u64,
             fingerprint,
             compositor_backend: echo.compositor_backend,
             compositor_fallback_reason: echo.compositor_fallback_reason,
@@ -13615,6 +13654,7 @@ fn publish_compositor_frame(
         screen_sequence: fingerprint.screen,
         has_image_source,
         published_at,
+        content_current_at: current_at,
     };
     if primary_published
         && let Ok(mut compositor) = state.compositor.try_lock()
@@ -13700,7 +13740,7 @@ fn publish_compositor_frame(
             }),
         )
     } else {
-        (captured_at.elapsed().as_millis() as u64, fingerprint)
+        (current_at.elapsed().as_millis() as u64, fingerprint)
     };
     if primary_published && !retain_previous_native_frame {
         live_sources.unchanged.published(
@@ -13806,6 +13846,22 @@ fn compositor_frame_content_captured_at(
         .map(|frame| frame.captured_at)
         .or_else(|| screen_frame.map(|frame| frame.captured_at))
         .unwrap_or(fallback)
+}
+
+/// When the picture was last known to be what its source shows. A screen that
+/// doesn't change sends no new picture, so the age of its last one is no
+/// delay: the capture's own word that nothing changed is. A capture that hangs
+/// says nothing, so its picture keeps ageing and still reads as late. Only
+/// ScreenCaptureKit gives that word; everywhere else this is the capture time.
+fn content_current_at(
+    captured_at: Instant,
+    from_screen: bool,
+    screen_confirmed_at: Option<Instant>,
+) -> Instant {
+    match screen_confirmed_at {
+        Some(confirmed_at) if from_screen => captured_at.max(confirmed_at),
+        _ => captured_at,
+    }
 }
 
 /// Compose and publish one auxiliary leg (the split stream leg, an ISO leg,
@@ -15236,10 +15292,24 @@ fn try_compositor_source_statuses(
     Some(sources)
 }
 
-fn compositor_frame_age_ms(sources: &[CompositorSourceStatus], fallback: u64) -> u64 {
+/// The oldest source of the picture. A still screen is as old as the
+/// capture's last word on it ([`content_current_at`]).
+fn compositor_frame_age_ms(
+    sources: &[CompositorSourceStatus],
+    screen_confirmed_age_ms: Option<u64>,
+    fallback: u64,
+) -> u64 {
     sources
         .iter()
-        .filter_map(|source| source.frame_age_ms)
+        .filter_map(|source| {
+            let age = source.frame_age_ms?;
+            Some(match (&source.kind, screen_confirmed_age_ms) {
+                (CompositorSourceKind::Screen | CompositorSourceKind::Window, Some(confirmed)) => {
+                    age.min(confirmed)
+                }
+                _ => age,
+            })
+        })
         .max()
         .unwrap_or(fallback)
 }
@@ -24611,7 +24681,7 @@ mod tests {
         sequence: u64,
         live_sources: &mut CompositorLiveSources,
         render_cache: &mut CompositorRenderCache,
-    ) {
+    ) -> CompositorPublishResult {
         publish_compositor_frame(
             state,
             "metadata-preview-picture-test",
@@ -24636,7 +24706,101 @@ mod tests {
             ChatOverlayLegs::OFF,
             LiveBackgroundLeg::unmeasured(&mut None),
             ProgramLeg::off(&mut ProgramLegState::default()),
+        )
+    }
+
+    /// A live source that hangs sends the same picture for ever, just like a
+    /// still one, so its ticks are held too. The hold must never make it look
+    /// healthy: every tick, held or not, reports how old the picture is, and
+    /// the source's delivery count stands still (Health and recovery read
+    /// these).
+    /// Only macOS holds a picture; elsewhere each tick publishes it again.
+    #[tokio::test]
+    async fn a_hung_live_source_is_never_hidden_by_a_held_picture() {
+        const SCREEN: &str = "screen:screencapturekit:hung";
+        let state = test_state();
+        let video = tiny_video();
+        crate::preview_screen::test_install_live_screen_generation(&state, SCREEN, 7, 1, &video)
+            .await;
+        // The capture's last picture came nine seconds ago.
+        let picture = vec![200; (video.width * video.height * 4) as usize];
+        let captured_at = Instant::now() - Duration::from_secs(9);
+        assert!(
+            crate::preview_screen::test_publish_screen_bgra(&state, 2, picture, captured_at).await
         );
+        let layout = crate::protocol::default_layout_settings();
+        let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
+            transition_ms: None,
+            sources: crate::protocol::SourceSelection {
+                screen_id: Some(SCREEN.to_string()),
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: false,
+            },
+            layout: layout.clone(),
+            video: Some(video),
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        {
+            let mut compositor = state.compositor.lock().await;
+            compositor.run_id = Some("metadata-preview-picture-test".to_string());
+            compositor.scene = Some(CompositorSceneSnapshot {
+                synthetic_hard_content: false,
+                selected_sources: None,
+                revision: 1,
+                scene: Some(scene),
+                layout,
+                active_screen: None,
+            });
+        }
+        let mut live_sources = CompositorLiveSources::refresh(&state).await;
+        live_sources.unchanged = unchanged_tick::UnchangedTicks::enabled_for_test();
+        let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+        let mut tick = async |sequence: u64| {
+            let result = publish_native_preview_tick_without_gpu(
+                &state,
+                sequence,
+                &mut live_sources,
+                &mut render_cache,
+            )
+            .await;
+            (
+                result.held_unchanged,
+                result.fallback_frame_age_ms,
+                live_sources.fetch_stats().screen_fresh_serves,
+            )
+        };
+
+        let (held, age_ms, _) = tick(1).await;
+        assert!(!held && age_ms >= 9_000, "{age_ms} ms");
+        for sequence in 2..5 {
+            let hung_for = captured_at.elapsed().as_millis() as u64;
+            let (held, age_ms, fresh) = tick(sequence).await;
+            assert_eq!(held, cfg!(target_os = "macos"), "tick {sequence}");
+            assert!(age_ms >= hung_for, "tick {sequence}: {age_ms} ms");
+            // The first read of the picture counts from the second tick on.
+            assert_eq!(fresh, 1, "tick {sequence} counted a delivery");
+        }
+        // What the Preview is handed says so too.
+        let evidence = compositor_latest_frame_evidence(&state)
+            .await
+            .expect("a published picture");
+        assert!(evidence.content_current_at.elapsed() >= Duration::from_secs(9));
+
+        // Only the capture's own word makes the picture current, and once it
+        // falls silent the delay grows from that word.
+        let said_at = Instant::now() - Duration::from_secs(2);
+        crate::preview_screen::test_confirm_screen_current(&state, said_at).await;
+        for sequence in 5..8 {
+            let silent_for = said_at.elapsed().as_millis() as u64;
+            let (_, age_ms, _) = tick(sequence).await;
+            assert!(
+                (silent_for..5_000).contains(&age_ms),
+                "tick {sequence}: {age_ms} ms"
+            );
+        }
     }
 
     fn latest_frame_bytes_len(store: &CompositorFrameStore) -> usize {
@@ -25878,27 +26042,11 @@ mod tests {
         assert!(sources.latest_screen_frame(true).is_some());
         assert!(!sources.take_late_read(), "the read got the newest picture");
         let source = sources.screen.clone().expect("screen source");
-        let frame_captured_at = |captured_at| {
-            crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
-                storage: crate::frame_store::FrameStorage::untracked(),
-                sequence: 1,
-                width: 1,
-                height: 1,
-                pixel_format: PreviewScreenPixelFormat::Bgra8,
-                metadata: (),
-                bytes: vec![0, 0, 0, 255],
-                source_iosurface: None,
-                source_pixel_buffer: None,
-                source_d3d11_texture: None,
-                recycle_pool: None,
-                captured_at,
-            })
-        };
 
         // Dated ahead, so a slow test machine never ages it into a blocking
         // read, which would wait for the lock held right here.
         sources.last_screen_frame =
-            Some(frame_captured_at(Instant::now() + Duration::from_secs(60)));
+            Some(tiny_screen_frame(Instant::now() + Duration::from_secs(60)));
         let publishing = source.hold_store_for_test();
         assert!(sources.latest_screen_frame(true).is_some());
         drop(publishing);
@@ -25906,7 +26054,7 @@ mod tests {
         assert!(!sources.take_late_read(), "a late read counts for one tick");
 
         // An older picture: the tick waits for the lock and gets the newest.
-        sources.last_screen_frame = Some(frame_captured_at(
+        sources.last_screen_frame = Some(tiny_screen_frame(
             Instant::now() - COMPOSITOR_LIVE_SOURCE_CONTENDED_RECOVERY_AFTER * 2,
         ));
         let (locked, is_locked) = std::sync::mpsc::channel();
@@ -25920,6 +26068,93 @@ mod tests {
         assert!(sources.latest_screen_frame(true).is_some());
         capture.join().expect("capture thread");
         assert!(!sources.take_late_read(), "the miss was made good");
+    }
+
+    fn tiny_screen_frame(captured_at: Instant) -> FrameHandle<PreviewScreenPixelFormat> {
+        crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
+            storage: crate::frame_store::FrameStorage::untracked(),
+            sequence: 1,
+            width: 1,
+            height: 1,
+            pixel_format: PreviewScreenPixelFormat::Bgra8,
+            metadata: (),
+            bytes: vec![0, 0, 0, 255],
+            source_iosurface: None,
+            source_pixel_buffer: None,
+            source_d3d11_texture: None,
+            recycle_pool: None,
+            captured_at,
+        })
+    }
+
+    /// The Preview's delay on a screen that doesn't change: the age of its
+    /// last picture read as lag ("App busy"). The capture's word that nothing
+    /// changed counts instead, and a capture that hangs gives none.
+    #[tokio::test]
+    async fn a_still_screen_is_no_delay_but_a_hung_capture_is() {
+        let state = test_state();
+        crate::preview_screen::test_install_live_screen_generation(
+            &state,
+            "screen:screencapturekit:still",
+            7,
+            41,
+            &tiny_video(),
+        )
+        .await;
+        let mut sources = CompositorLiveSources::refresh(&state).await;
+        let read = |sources: &mut CompositorLiveSources| {
+            sources.latest_screen_frame(true).expect("a picture");
+            sources.last_screen_confirmed_at
+        };
+        // The last picture is a minute old, and nothing vouches for it.
+        let now = Instant::now() + Duration::from_secs(60);
+        let captured_at = now - Duration::from_secs(60);
+        let delay =
+            |confirmed_at| now.duration_since(content_current_at(captured_at, true, confirmed_at));
+        assert_eq!(delay(read(&mut sources)), Duration::from_secs(60));
+
+        // Idle callbacks keep coming: as late as the last of them.
+        for age_ms in [2_000, 20] {
+            let said_at = now - Duration::from_millis(age_ms);
+            crate::preview_screen::test_confirm_screen_current(&state, said_at).await;
+            assert_eq!(delay(read(&mut sources)), Duration::from_millis(age_ms));
+        }
+        // An old word never takes back a newer one, or a newer picture.
+        crate::preview_screen::test_confirm_screen_current(&state, now - Duration::from_secs(9))
+            .await;
+        let confirmed_at = read(&mut sources);
+        assert_eq!(delay(confirmed_at), Duration::from_millis(20));
+        assert_eq!(content_current_at(now, true, confirmed_at), now);
+        // A camera in the picture is judged by its own pictures.
+        assert_eq!(
+            content_current_at(captured_at, false, confirmed_at),
+            captured_at
+        );
+
+        // The word is about that picture only: a leg that still draws an
+        // older one gets none.
+        let on_air = sources.last_screen_frame.clone();
+        assert_eq!(sources.screen_confirmed_at(on_air.as_ref()), confirmed_at);
+        let older = Some(tiny_screen_frame(captured_at));
+        assert_eq!(sources.screen_confirmed_at(older.as_ref()), None);
+
+        // A switch to a window that never delivers: the picture before holds
+        // and ages from the last word about it, whatever the capture says.
+        crate::preview_screen::test_swap_live_screen_generation(&state, "window:next:1", 42).await;
+        let (mut sources, _, _) = sources.refresh_sources_nonblocking(&state);
+        crate::preview_screen::test_confirm_screen_current(&state, now).await;
+        assert_eq!(delay(read(&mut sources)), Duration::from_millis(20));
+        assert!(!sources.screen_frame_is_current());
+        assert_eq!(
+            sources.screen_confirmed_at(on_air.as_ref()),
+            confirmed_at,
+            "nothing vouches for it from here on"
+        );
+
+        // The next target starts without the word about the one before.
+        crate::preview_screen::test_advance_live_screen_generation(&state, 43).await;
+        let (mut sources, _, _) = sources.refresh_sources_nonblocking(&state);
+        assert_eq!(read(&mut sources), None);
     }
 
     #[tokio::test]
@@ -26007,6 +26242,7 @@ mod tests {
                     screen_sequence: None,
                     has_image_source: false,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
                 });
             compositor.run_id = Some("run".to_string());
         }
@@ -26134,6 +26370,7 @@ mod tests {
                     screen_sequence: Some(3),
                     has_image_source: true,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
                 });
 
             let stale_updated = set_latest_frame_evidence_if_current_run(
@@ -26149,6 +26386,7 @@ mod tests {
                     screen_sequence: Some(1),
                     has_image_source: true,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
                 },
             );
 
@@ -26174,6 +26412,7 @@ mod tests {
                     screen_sequence: Some(4),
                     has_image_source: true,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
                 },
             );
 
@@ -26203,6 +26442,7 @@ mod tests {
             screen_sequence: None,
             has_image_source: image,
             published_at: Instant::now(),
+            content_current_at: Instant::now(),
         };
         let params = |camera_required: bool| CompositorStartupBarrierParams {
             width: 1920,
@@ -26310,6 +26550,7 @@ mod tests {
                 // barrier measures are exactly the writer's sleeps, however
                 // late the host runs them. On a running clock this is now.
                 published_at: tokio::time::Instant::now().into_std(),
+                content_current_at: tokio::time::Instant::now().into_std(),
             });
     }
 
@@ -26861,6 +27102,7 @@ mod tests {
                 screen_sequence: None,
                 has_image_source: false,
                 published_at: now - Duration::from_millis(age_ms),
+                content_current_at: now - Duration::from_millis(age_ms),
             };
 
         // Preview-sized frames followed by one capture-sized frame: the
@@ -26946,6 +27188,7 @@ mod tests {
                     screen_sequence: Some(sequence),
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
+                    content_current_at: now - Duration::from_millis(offset_ms),
                 },
             )
             .await;
@@ -26998,6 +27241,7 @@ mod tests {
                     screen_sequence: Some(sequence),
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
+                    content_current_at: now - Duration::from_millis(offset_ms),
                 },
             )
             .await;
@@ -32246,7 +32490,10 @@ mod tests {
             },
         ];
 
-        assert_eq!(compositor_frame_age_ms(&sources, 0), 130);
+        assert_eq!(compositor_frame_age_ms(&sources, None, 0), 130);
+        // A still screen the capture vouches for; one that hangs stays late.
+        assert_eq!(compositor_frame_age_ms(&sources, Some(20), 0), 42);
+        assert_eq!(compositor_frame_age_ms(&sources, Some(9_000), 0), 130);
     }
 
     fn test_stream_screen(id: &str) -> StreamScreen {
