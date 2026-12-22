@@ -413,13 +413,13 @@ pub struct StillSourceEvidence {
 
 /// W50: how far past the recorded join a still stretch may end and still be
 /// the opening: the join is timed at the scene commit, and its first frame
-/// reaches the file a little later. A freeze that begins at the join and
-/// lasts longer than this is still a freeze.
+/// reaches the file a little later.
 const STILL_OPENING_SLACK_SECONDS: f64 = 1.0;
 
 /// W50: takes the still opening of a voice take that a source joined out of
-/// one window's reads: every freeze and repeat burst that ends by the join.
-/// A stretch that runs on past it is a freeze like any other. Returns the
+/// one window's reads: every freeze and repeat burst that began before the
+/// join and ends by it. One that begins after the join, or runs on past it, is
+/// a freeze like any other, however short. Returns the
 /// freezes left to judge, the excused ones (low motion) and the repeats left.
 /// `window_start` places a quick check's window, whose times restart at zero.
 fn excuse_still_opening(
@@ -432,15 +432,20 @@ fn excuse_still_opening(
     let Some(opening_ms) = still_opening_ms else {
         return (freezes, Vec::new(), repeats);
     };
-    let until = opening_ms as f64 / 1000.0 + STILL_OPENING_SLACK_SECONDS - window_start;
+    let joined = opening_ms as f64 / 1000.0 - window_start;
+    let is_opening =
+        |start: f64, end: f64| start <= joined && end <= joined + STILL_OPENING_SLACK_SECONDS;
     let (opening, judged) = freezes
         .into_iter()
-        .partition(|freeze| freeze.start + freeze.duration <= until);
+        .partition(|freeze| is_opening(freeze.start, freeze.start + freeze.duration));
     if let Some(fps) = fps.filter(|fps| fps.is_finite() && *fps > 0.0) {
         let before = repeats.burst_runs.len();
         let mut excused_frames = 0;
         repeats.burst_runs.retain(|burst| {
-            let opening = (burst.start_index + burst.run) as f64 / fps <= until;
+            let opening = is_opening(
+                burst.start_index as f64 / fps,
+                (burst.start_index + burst.run) as f64 / fps,
+            );
             if opening {
                 excused_frames += burst.run.saturating_sub(1);
             }
@@ -3478,6 +3483,17 @@ mod tests {
         assert_eq!((judged.len(), repeats.bursts), (1, 1));
         let (judged, _, repeats) = judge(vec![freeze(0.0, 40.0)], &[(0, 1200)], 0.0);
         assert_eq!((judged.len(), repeats.bursts), (1, 1));
+
+        // A short freeze just after the camera's first frames ends within the
+        // slack, and is still flagged.
+        let (judged, opening, repeats) = judge(
+            vec![freeze(0.0, 10.05), freeze(10.15, 0.8)],
+            &[(0, 302), (305, 24)],
+            0.0,
+        );
+        assert_eq!(judged, vec![freeze(10.15, 0.8)]);
+        assert_eq!(opening, vec![freeze(0.0, 10.05)]);
+        assert_eq!((repeats.bursts, repeats.max_run), (1, 24));
 
         // A quick check's later window restarts its times at zero.
         let (judged, opening, repeats) = judge(vec![freeze(0.0, 3.0)], &[(0, 90)], 600.0);

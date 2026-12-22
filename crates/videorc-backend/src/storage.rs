@@ -2313,7 +2313,8 @@ impl Database {
     /// W50: a camera, screen, window or test pattern that joined a running
     /// voice take. The row then names what the take shows (the Library's
     /// Scene column and its picture), not only what it started with; its
-    /// microphone and any source it already names stay.
+    /// microphone and any source it already names stay, and once it has both a
+    /// camera and a screen the layout it is labelled by is one that shows both.
     pub fn add_joined_session_sources(
         &self,
         session_id: &str,
@@ -2335,12 +2336,18 @@ impl Database {
             microphone_id: recorded.microphone_id,
             test_pattern: recorded.test_pattern || joined.test_pattern,
         };
+        let mut layout = layout.clone();
+        if sources.camera_id.is_some()
+            && (sources.screen_id.is_some() || sources.window_id.is_some() || sources.test_pattern)
+        {
+            layout.layout_preset = preset_naming_both_sources(layout.layout_preset);
+        }
         transaction.execute(
             "UPDATE sessions SET sources_json = ?2, layout_json = ?3 WHERE id = ?1",
             params![
                 session_id,
                 serde_json::to_string(&sources)?,
-                serde_json::to_string(layout)?,
+                serde_json::to_string(&layout)?,
             ],
         )?;
         transaction.commit()?;
@@ -11110,6 +11117,21 @@ pub fn session_is_voice_take(
         })
 }
 
+/// W50: a voice take that a camera and a screen joined one after the other
+/// has both in the file, whatever the last layout showed.
+fn preset_naming_both_sources(
+    preset: crate::protocol::LayoutPreset,
+) -> crate::protocol::LayoutPreset {
+    use crate::protocol::LayoutPreset;
+    match preset {
+        LayoutPreset::ScreenOnly | LayoutPreset::CameraOnly => LayoutPreset::ScreenCamera,
+        LayoutPreset::VerticalScreenOnly | LayoutPreset::VerticalCameraOnly => {
+            LayoutPreset::VerticalScreenCamera
+        }
+        shows_both => shows_both,
+    }
+}
+
 pub fn session_scene_label(
     layout: &LayoutSettings,
     sources: Option<&crate::protocol::SourceSelection>,
@@ -12731,6 +12753,70 @@ mod tests {
             label(&layout, &sources(false, false, false)).as_deref(),
             Some("Screen + Camera")
         );
+    }
+
+    /// W50 review: a camera and a screen that join a voice take one after the
+    /// other, each on its own layout, are both named, in either order.
+    #[test]
+    fn w50_a_voice_take_joined_by_a_camera_then_a_screen_names_both() {
+        use crate::protocol::{LayoutPreset, SourceSelection};
+        let voice = SourceSelection {
+            screen_id: None,
+            window_id: None,
+            camera_id: None,
+            microphone_id: Some("microphone:1".to_string()),
+            test_pattern: false,
+        };
+        let camera = SourceSelection {
+            camera_id: Some("camera:1".to_string()),
+            microphone_id: None,
+            ..voice.clone()
+        };
+        let screen = SourceSelection {
+            screen_id: Some("screen:1".to_string()),
+            microphone_id: None,
+            ..voice.clone()
+        };
+        let camera_only = (&camera, LayoutPreset::CameraOnly, "Camera only");
+        let screen_only = (&screen, LayoutPreset::ScreenOnly, "Screen only");
+        let vertical_camera = (
+            &camera,
+            LayoutPreset::VerticalCameraOnly,
+            "Vertical · Camera only",
+        );
+        let vertical_screen = (&screen, LayoutPreset::VerticalScreenOnly, "");
+        for (first, second, both) in [
+            (camera_only.clone(), screen_only.clone(), "Screen + Camera"),
+            (screen_only, camera_only.clone(), "Screen + Camera"),
+            (
+                vertical_camera,
+                vertical_screen,
+                "Vertical · Screen + Camera",
+            ),
+            (
+                camera_only,
+                (&screen, LayoutPreset::SideBySide, ""),
+                "Side by side",
+            ),
+        ] {
+            let database = Database::open_in_memory_for_tests();
+            let mut session = sample_session("take");
+            session.mode = "record".to_string();
+            session.sources = voice.clone();
+            database.create_session(&session).unwrap();
+            let join = |(sources, preset, _): (&SourceSelection, LayoutPreset, &str)| {
+                let mut layout = crate::protocol::default_layout_settings();
+                layout.layout_preset = preset;
+                database
+                    .add_joined_session_sources("take", sources, &layout)
+                    .unwrap();
+                let page = database.list_session_items_page(None, 5).unwrap();
+                page.items[0].scene_label.clone()
+            };
+            let named = first.2;
+            assert_eq!(join(first).as_deref(), Some(named));
+            assert_eq!(join(second).as_deref(), Some(both));
+        }
     }
 
     #[test]

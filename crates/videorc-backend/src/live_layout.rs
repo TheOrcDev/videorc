@@ -1031,6 +1031,7 @@ pub(crate) async fn switch_session_video_source(
         if !compositor.source_edit_is_current(&original) {
             bail!("The scene changed while this source was preparing.");
         }
+        let committed_layout = edit.layout().clone();
         let (status, snapshot) = {
             let mut coordinator = state
                 .live_source_switch
@@ -1070,6 +1071,14 @@ pub(crate) async fn switch_session_video_source(
         drop(camera);
         drop(scene);
         drop(recording);
+        // The Studio's camera and screen pickers land here on macOS and
+        // Windows, not in the scene commit below (W50).
+        crate::recording::note_live_sources_in_voice_take(
+            state,
+            &committed_scene,
+            &committed_layout,
+        )
+        .await;
         drop(_commit);
         drop(intents);
         state.emit_event("scene.changed", committed_scene);

@@ -12889,30 +12889,51 @@ const BRIDGE_FREEZE_RUN_SECONDS: f64 = 0.5;
 fn session_still_source_evidence(
     diagnostics: &DiagnosticStats,
     still_by_design: bool,
-    joined_at_ms: Option<u64>,
+    join: VoiceTakeJoin,
 ) -> Option<StillSourceEvidence> {
-    let watch = crate::diagnostics::session_still_source_watch();
+    take_still_source_evidence(
+        diagnostics,
+        crate::diagnostics::session_still_source_watch(),
+        cfg!(target_os = "windows"),
+        still_by_design,
+        join,
+    )
+}
+
+fn take_still_source_evidence(
+    diagnostics: &DiagnosticStats,
+    watch: crate::diagnostics::SessionStillSourceWatch,
+    on_windows: bool,
+    still_by_design: bool,
+    join: VoiceTakeJoin,
+) -> Option<StillSourceEvidence> {
     let voice_take = still_by_design
         .then(|| voice_take_still_evidence(diagnostics))
         .flatten();
     if still_by_design
-        && joined_at_ms.is_none()
+        && join.joined_at_ms.is_none()
         && !live_source_joined_voice_take(diagnostics, watch.baseline)
     {
         return voice_take;
     }
-    let evidence = still_source_evidence(diagnostics, watch, cfg!(target_os = "windows"));
+    let evidence = still_source_evidence(diagnostics, watch, on_windows);
     // A source joined: only the picture before it was still on purpose. The
     // rest keeps this OS's own rule, which without evidence is that identical
     // frames are a freeze.
-    match (voice_take, joined_at_ms) {
-        (Some(_), Some(joined_at_ms)) => Some(StillSourceEvidence {
-            still_opening_ms: Some(joined_at_ms),
-            ..evidence.unwrap_or(StillSourceEvidence {
+    match (voice_take, join.joined_at_ms) {
+        (Some(_), Some(joined_at_ms)) => {
+            let evidence = evidence.unwrap_or(StillSourceEvidence {
                 camera_in_scene: true,
                 ..StillSourceEvidence::default()
+            });
+            Some(StillSourceEvidence {
+                // The counters only see a camera that delivered. One that
+                // joined and never did is a dead camera, not a still screen.
+                camera_in_scene: evidence.camera_in_scene || join.camera,
+                still_opening_ms: Some(joined_at_ms),
+                ..evidence
             })
-        }),
+        }
         _ => evidence,
     }
 }
@@ -13300,7 +13321,7 @@ async fn monitor_session(
                 native_audio_stats,
                 records_file: active.output_path.is_some(),
                 replay_only: active.replay_only,
-                voice_take_joined_at_ms: active.voice_take.and_then(|take| take.joined_at_ms),
+                voice_take_join: active.voice_take.unwrap_or_default(),
                 ffmpeg_evidence: active.ffmpeg_progress.evidence.clone(),
             }
         });
@@ -14049,7 +14070,7 @@ async fn monitor_session(
                                 still_source: session_still_source_evidence(
                                     &final_diagnostics,
                                     gate.still_by_design,
-                                    monitored_recording.voice_take_joined_at_ms,
+                                    monitored_recording.voice_take_join,
                                 ),
                             },
                             control,
@@ -14321,7 +14342,7 @@ async fn monitor_session(
                             still_source: session_still_source_evidence(
                                 &final_diagnostics,
                                 gate.still_by_design,
-                                monitored_recording.voice_take_joined_at_ms,
+                                monitored_recording.voice_take_join,
                             ),
                         },
                         duration_ms.and_then(|ms| u64::try_from(ms).ok()),
@@ -16307,7 +16328,7 @@ struct MonitoredRecording {
     /// Plan 181: a buffer-only session; its terminal status keeps the mark.
     replay_only: bool,
     /// W50: when the first live source joined a voice take, in the file's time.
-    voice_take_joined_at_ms: Option<u64>,
+    voice_take_join: VoiceTakeJoin,
     /// FFmpeg's stderr evidence, read at terminal time for the first fatal
     /// category (retest 154 A5: a full disk said only "exit status: 228").
     ffmpeg_evidence: Arc<StdMutex<FfmpegEvidenceSnapshot>>,
@@ -33910,7 +33931,10 @@ mod tests {
         assert_eq!(still_source_evidence(&stats, watch, false), None);
         // This build's own answer off Windows.
         #[cfg(not(target_os = "windows"))]
-        assert_eq!(session_still_source_evidence(&stats, false, None), None);
+        assert_eq!(
+            session_still_source_evidence(&stats, false, VoiceTakeJoin::default()),
+            None
+        );
     }
 
     #[test]
@@ -33919,8 +33943,8 @@ mod tests {
         // so identical frames are explained on macOS and Linux too.
         let mut stats = b7_screen_only_take();
         stats.compositor_backend = Some(CompositorBackend::Metal);
-        let evidence =
-            session_still_source_evidence(&stats, true, None).expect("voice take evidence");
+        let evidence = session_still_source_evidence(&stats, true, VoiceTakeJoin::default())
+            .expect("voice take evidence");
         assert!(!evidence.camera_in_scene);
         assert!(crate::repair::still_screen_explains_repeats(
             &QualityExpectations {
@@ -33930,16 +33954,24 @@ mod tests {
         ));
         // A long bridge repeat run is still the compositor stalling.
         stats.encoder_bridge_max_repeated_frame_run = 30;
-        assert_eq!(session_still_source_evidence(&stats, true, None), None);
+        assert_eq!(
+            session_still_source_evidence(&stats, true, VoiceTakeJoin::default()),
+            None
+        );
     }
 
     /// W50: a joined source limits "still by design" to the opening before it.
     #[test]
     fn w50_a_joined_source_leaves_only_the_opening_still_by_design() {
+        let joined = VoiceTakeJoin {
+            joined_at_ms: Some(8_000),
+            camera: true,
+            screen: false,
+        };
         let mut stats = b7_screen_only_take();
         stats.compositor_backend = Some(CompositorBackend::Metal);
         let evidence =
-            session_still_source_evidence(&stats, true, Some(8_000)).expect("opening evidence");
+            session_still_source_evidence(&stats, true, joined).expect("opening evidence");
         assert_eq!(evidence.still_opening_ms, Some(8_000));
         // Off Windows nothing explains identical frames after the join.
         #[cfg(not(target_os = "windows"))]
@@ -33952,10 +33984,43 @@ mod tests {
         // A stalled bridge excuses nothing, the opening included.
         stats.encoder_bridge_max_repeated_frame_run = 30;
         assert_eq!(
-            session_still_source_evidence(&stats, true, Some(8_000))
+            session_still_source_evidence(&stats, true, joined)
                 .and_then(|evidence| evidence.still_opening_ms),
             None
         );
+    }
+
+    /// W50 review: on Windows a camera that joined and never delivered a frame
+    /// leaves every counter at zero. It must not read as a still screen, which
+    /// would excuse the whole file.
+    #[test]
+    fn w50_a_joined_camera_that_never_delivers_is_not_a_still_screen_on_windows() {
+        let explained = |stats: &DiagnosticStats, camera: bool| {
+            let evidence = take_still_source_evidence(
+                stats,
+                b7_watch(Default::default(), false, 0),
+                true,
+                true,
+                VoiceTakeJoin {
+                    joined_at_ms: Some(8_000),
+                    camera,
+                    screen: !camera,
+                },
+            )
+            .expect("opening evidence");
+            assert_eq!(evidence.still_opening_ms, Some(8_000));
+            crate::repair::still_screen_explains_repeats(&QualityExpectations {
+                still_source: Some(evidence),
+                ..QualityExpectations::default()
+            })
+        };
+        for backend in [CompositorBackend::Cpu, CompositorBackend::D3d11] {
+            let mut stats = b7_screen_only_take();
+            stats.compositor_backend = Some(backend);
+            stats.compositor_screen_source_held_serves = 0;
+            assert!(!explained(&stats, true), "{backend:?}: a dead camera");
+            assert!(explained(&stats, false), "{backend:?}: B7's still screen");
+        }
     }
 
     #[test]
@@ -34057,6 +34122,99 @@ mod tests {
                 assert_eq!(row(), (true, Some("Voice only".to_string())));
             }
         }
+    }
+
+    /// W50 review: the Studio's pickers switch a source with
+    /// `session.source.switch` on macOS and Windows, which commits on its own
+    /// path. A camera that joins there renames the row and times the opening
+    /// like any other.
+    #[tokio::test]
+    async fn w50_a_camera_switched_on_in_the_picker_renames_a_voice_takes_row() {
+        use crate::live_source_switch::{SourceKind, SourceSwitchParams, SwitchStage};
+        let camera = "camera:avfoundation:0";
+        let state = test_state();
+        let mut params = base_params(true, false);
+        params.sources.screen_id = None;
+        params.sources.camera_id = None;
+        state
+            .database
+            .create_session(&crate::storage::NewSession {
+                id: "voice".to_string(),
+                title: "Voice".to_string(),
+                started_at: Utc::now().to_rfc3339(),
+                output_path: None,
+                container: None,
+                stream_preset: None,
+                mode: "record".to_string(),
+                sources: params.sources.clone(),
+                layout: params.layout.clone(),
+                output: params.output.clone(),
+            })
+            .unwrap();
+        crate::live_layout::commit_scene_with_layout(
+            &state,
+            &requested_session_scene(&params),
+            params.layout.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut active = test_active_recording_stub("voice");
+        active.voice_take = Some(VoiceTakeJoin::default());
+        *state.recording.lock().await = Some(active);
+        {
+            let mut coordinator = state.live_source_switch.lock().unwrap();
+            coordinator.start("voice".into(), params.sources.clone());
+            coordinator.enable_video();
+            coordinator.observe_devices(&[crate::protocol::Device {
+                app: None,
+                window_title: None,
+                display_uuid: None,
+                builtin: None,
+                id: camera.into(),
+                name: "Fixture camera".into(),
+                kind: crate::protocol::DeviceKind::Camera,
+                status: crate::protocol::DeviceStatus::Available,
+                detail: None,
+                width: None,
+                height: None,
+            }]);
+        }
+        crate::preview_camera::test_install_live_camera_for_layout(
+            &state,
+            camera,
+            &params.layout,
+            &params.output.video,
+        )
+        .await;
+
+        let switched = crate::live_source_switch::switch(
+            &state,
+            SourceSwitchParams {
+                session_id: "voice".into(),
+                request_id: "camera-on".into(),
+                expected_source_revision: 0,
+                kind: SourceKind::Camera,
+                device_id: Some(camera.into()),
+                protected_overlay_window_ids: vec![],
+            },
+        )
+        .await
+        .expect("session.source.switch");
+        let operation = switched.last_operation.expect("a receipt");
+        assert_eq!(operation.stage, SwitchStage::Applied, "{operation:?}");
+
+        let take = state
+            .recording
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|active| active.voice_take)
+            .unwrap();
+        assert!(take.joined_at_ms.is_some() && take.camera, "{take:?}");
+        let page = state.database.list_session_items_page(None, 5).unwrap();
+        assert!(!page.items[0].voice_only);
+        assert_eq!(page.items[0].scene_label.as_deref(), Some("Camera only"));
     }
 
     /// W50 review: a camera or a screen turned on mid-take ends "still by

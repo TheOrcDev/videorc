@@ -5956,15 +5956,19 @@ impl StopDrain {
     /// but delayed by that shift. They are in hand and flush unpaced, but a
     /// second of them is about 100 more chunks for the FIFO reader to take.
     /// The deadline grows by the same span: with the usual one, a busy machine
-    /// ran out of time part way through and cut the end off those files.
+    /// ran out of time part way through and cut the end off those files. Never
+    /// by more than [`STOP_DELAYED_TAIL_MAX`], so Stop stays bounded.
     fn with_delayed_tail(mut self, delay_frames: u64) -> Self {
         self.target = self.target.saturating_add(delay_frames);
         self.deadline += Duration::from_nanos(
             delay_frames.saturating_mul(1_000_000_000) / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
-        );
+        )
+        .min(STOP_DELAYED_TAIL_MAX);
         self
     }
 }
+/// Bounds [`StopDrain::with_delayed_tail`]: the widest sync offset, 1000 ms.
+const STOP_DELAYED_TAIL_MAX: Duration = Duration::from_secs(1);
 /// Bounds [`StopDrain::with_backlog`], inside the recording's quit grace for an
 /// FFmpeg that keeps advancing (`STOP_TERM_DRAIN_MAX`, 18 s).
 const STOP_BACKLOG_DRAIN_MAX: Duration = Duration::from_secs(15);
@@ -15121,6 +15125,11 @@ mod mix_tests {
         assert!(drain.done(96_000, stop_at), "and ends once it is written");
         assert!(drain.done(0, drain.deadline), "never past the deadline");
         assert_eq!(usual.with_delayed_tail(0), usual);
+        assert_eq!(
+            usual.with_delayed_tail(480_000).deadline,
+            usual.deadline + STOP_DELAYED_TAIL_MAX,
+            "a wider offset never holds Stop longer"
+        );
     }
 
     /// Finding 5: the output device's clock can run PTS ahead of the host
