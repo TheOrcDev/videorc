@@ -44,14 +44,16 @@ inline float hash21(float2 p) {
   p += dot(p, p + 45.32);
   return fract(p.x * p.y);
 }
+// The lattice steps in whole numbers: a compiler may turn `(i + 1.0) * k` in
+// the hash into `i * k + k`, whose rounding is another cell's value (#3306).
 inline float value_noise(float2 p) {
-  float2 i = floor(p);
-  float2 f = p - i;
+  int2 i = int2(floor(p));
+  float2 f = p - float2(i);
   float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  float a = hash21(i);
-  float b = hash21(i + float2(1.0, 0.0));
-  float c = hash21(i + float2(0.0, 1.0));
-  float d = hash21(i + float2(1.0, 1.0));
+  float a = hash21(float2(i));
+  float b = hash21(float2(i + int2(1, 0)));
+  float c = hash21(float2(i + int2(0, 1)));
+  float d = hash21(float2(i + int2(1, 1)));
   return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
 }
 inline float dither(float2 frag) {

@@ -80,15 +80,17 @@ float hash2(float2 p)
     return frac(p.x * p.y);
 }
 
+// The lattice steps in whole numbers: a compiler may turn `(i + 1.0) * k` in
+// the hash into `i * k + k`, whose rounding is another cell's value (#3306).
 float valueNoise(float2 p)
 {
-    float2 i = floor(p);
-    float2 f = p - i;
+    int2 i = int2(floor(p));
+    float2 f = p - float2(i);
     float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    float a = hash2(i);
-    float b = hash2(i + float2(1.0, 0.0));
-    float c = hash2(i + float2(0.0, 1.0));
-    float d = hash2(i + float2(1.0, 1.0));
+    float a = hash2(float2(i));
+    float b = hash2(float2(i + int2(1, 0)));
+    float c = hash2(float2(i + int2(0, 1)));
+    float d = hash2(float2(i + int2(1, 1)));
     return lerp(lerp(a, b, w.x), lerp(c, d, w.x), w.y);
 }
 

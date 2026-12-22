@@ -274,6 +274,11 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 - GLSL `mod` is not `fmod`.
 - `pow(negative, 2.0)` is undefined in GLSL and NaN in HLSL (and in WebGL on
   ANGLE's D3D11): write `x * x`, in the GLSL source too.
+- Step a noise's lattice in whole numbers (`vec2(i + ivec2(1, 0))`), in the
+  GLSL source too, when its hash keeps the fraction of a large product. As
+  floats, a driver may turn `(i + 1.0) * k` into `i * k + k`, which rounds to
+  another cell's value: an Intel D3D11 driver drew other light shafts in Side
+  Rays (#3306).
 - HLSL `Sample` inside a loop with a data-dependent exit is an fxc error:
   use `SampleLevel(…, 0)` (Ferrofluid's march).
 - Rename MSL and HLSL keywords (`thread`, `sampler`, `line`, …).

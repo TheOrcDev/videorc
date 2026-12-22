@@ -293,6 +293,33 @@ mod tests {
         assert!(GHOST_FIBERS_VERTEX.contains("React Bits by David Haz"));
     }
 
+    /// #3306: an Intel D3D11 driver turned the noise's `(i + 1.0) * k` into
+    /// `i * k + k`, which rounds to another cell's value, so Side Rays and
+    /// Line Waves drew other shafts there than on every other GPU. CI's
+    /// software renderer does not, so the source is what a test can hold.
+    #[test]
+    fn the_value_noise_steps_its_cells_in_whole_numbers() {
+        for (source, function, step) in [
+            (SIDE_RAYS, "float noise(vec2 p) {", "vec2(i + ivec2(1, 1))"),
+            (LINE_WAVES, "float noise(vec2 p) {", "vec2(i + ivec2(1, 1))"),
+            (
+                include_str!("d3d11.hlsl"),
+                "float valueNoise(float2 p)",
+                "float2(i + int2(1, 1))",
+            ),
+            (
+                include_str!("live_background.metal"),
+                "float value_noise(float2 p) {",
+                "float2(i + int2(1, 1))",
+            ),
+        ] {
+            let (_, body) = source.split_once(function).expect(function);
+            let (body, _) = body.split_once("\n}\n").expect(function);
+            assert!(body.contains(step), "{function}{body}");
+            assert!(!body.contains("i + vec2(") && !body.contains("i + float2("));
+        }
+    }
+
     #[test]
     fn pass_defines_go_right_after_the_version_line() {
         let field = fragment_source(LivePass::SilkField);

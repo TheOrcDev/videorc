@@ -5,6 +5,7 @@
 // mode only, drawn opaque over the look's base colour, and uniforms are packed
 // into `u` (layout in live_background/mod.rs).
 precision highp float;
+precision highp int;
 
 uniform vec4 u[16];
 out vec4 outColor;
@@ -19,14 +20,16 @@ float hash(vec2 p) {
   return fract(p.x * p.y);
 }
 
+// The lattice steps in whole numbers: a compiler may turn `(i + 1.0) * k` in
+// the hash into `i * k + k`, whose rounding is another cell's value (#3306).
 float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = p - i;
+  ivec2 i = ivec2(floor(p));
+  vec2 f = p - vec2(i);
   vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  float a = hash(i);
-  float b = hash(i + vec2(1.0, 0.0));
-  float c = hash(i + vec2(0.0, 1.0));
-  float d = hash(i + vec2(1.0, 1.0));
+  float a = hash(vec2(i));
+  float b = hash(vec2(i + ivec2(1, 0)));
+  float c = hash(vec2(i + ivec2(0, 1)));
+  float d = hash(vec2(i + ivec2(1, 1)));
   return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
 }
 
