@@ -891,6 +891,8 @@ impl PreviewScreenFrameSource {
             .map(|frame| (frame, guard.confirmed_current_at))
     }
 
+    /// Only the talk show's room reads the screen without its confirmation.
+    #[cfg(any(test, backend_room))]
     pub fn latest_frame_blocking(&self) -> Option<FrameHandle<PreviewScreenPixelFormat>> {
         latest_frame_of_generation(
             &self
