@@ -667,6 +667,30 @@ impl RingReader {
         }
     }
 
+    /// The wake word now, for [`Self::sleep_until_woken`]. Read it before the
+    /// state the sleep depends on.
+    #[cfg(target_os = "linux")]
+    pub fn wake_seen(&self) -> u32 {
+        self.layout.u32_at(AT_WAKE).load(Ordering::SeqCst)
+    }
+
+    /// One sleep: until a frame is published, the ring retires, someone calls
+    /// [`Self::interrupt`], or `timeout` passes. Returns at once when any of
+    /// those happened after `seen` was read.
+    #[cfg(target_os = "linux")]
+    pub fn sleep_until_woken(&self, seen: u32, timeout: Duration) {
+        self.wake.wait(self.layout.u32_at(AT_WAKE), seen, timeout);
+    }
+
+    /// Ends this ring's sleeps from another thread of the reader's process
+    /// (the app has something to say to its own reader).
+    #[cfg(target_os = "linux")]
+    pub fn interrupt(&self) {
+        let wake = self.layout.u32_at(AT_WAKE);
+        wake.fetch_add(1, Ordering::SeqCst);
+        self.wake.wake(wake);
+    }
+
     /// Sleeps until a frame newer than `after` is published, the ring is
     /// retired, or `timeout` passes.
     pub fn wait_newer(&self, after: u64, timeout: Duration) -> Wait {
