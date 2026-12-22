@@ -69,14 +69,17 @@ Preview, so a window with "test pattern" has no moving Preview in it.
 Measured. macOS is release 0.39.10 (`f170caff8`, G9p61's runs, load 4 to 9).
 Linux is main `cd165f38f` with the default release profile, on a machine shared
 with other builds (load 5 to 26, so read differences under a point as noise).
-Windows is plan 270's run of 2026-12-19. Medians of three launches.
+Windows is plan 270's run of 2026-12-19, except the still Preview, which is
+petercr's measurement of an empty scene on the same PC in #3312 (2026-12-22).
+Plan 270's 26.1 % for "no source" was a live display, which Windows picks by
+itself. Medians of three launches, or of three rounds for the still Preview.
 
 | Metric                               |    macOS M4 |      Windows |  Linux 9950X |
 | ------------------------------------ | ----------: | -----------: | -----------: |
 | Launch to window                     |      298 ms | not recorded |       204 ms |
 | Launch to first Preview frame        |    1,082 ms |     1,056 ms |     1,094 ms |
 | Launch to a usable Record button     |      521 ms | not recorded |       771 ms |
-| Idle, no source: CPU                 |       1.5 % |       26.1 % |       10.7 % |
+| Idle, still Preview: CPU             |       1.5 % |       14.2 % |       10.7 % |
 | Idle, test pattern: CPU              |       2.7 % |        6.4 % |        3.8 % |
 | Idle, test pattern, Clips on: CPU    |       9.0 % |       15.6 % |       14.2 % |
 | Recording 1080p30: CPU               |      12.7 % |       16.5 % |       17.1 % |
@@ -99,15 +102,15 @@ hides the machine's other processes, so the `ps` in A2 looks cheaper there
 
 ### What the numbers say, in order
 
-| #   | Finding                                                                                                                                                                                                                                                                     | Owner    | Expected gain (estimated)                                                 |
-| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------- |
-| 1   | **The app never lets go of pictures.** One visit each to Images and Avatar takes the Mac app from 176 to 629 MB. A minute after leaving, 132 MB decoded and 171 MB on the GPU are still there. Ten backgrounds at 1672×941 and one 3200×5120 sheet are 128.5 MB, held twice | Opus, A3 | Mac, after every page: 670 to about 410 MB. The rest is not explained yet |
-| 2   | **Clips doubles or triples idle CPU.** On the Mac 2.7 to 9.0 %: the audio bus 2.2 % (it polls every 2 ms, with no microphone on), the compositor 1.4 %, the encoder bridge and its writer 1.8 %, the encode 0.8 %, FFmpeg 1.4 %                                             | Opus, A5 | Mac: 1 to 2 points from the audio bus                                     |
-| 3   | **Recording costs the Mac app 5.2 %** with one redraw a second. Measured with Reduce Motion on and off: the recording dot's pulse is 2.9 points of it, because each of its 15 steps a second presents the whole window. 2.3 % stays without it, against 0.6 % idle          | Opus, A6 | Up to 2.9 points                                                          |
-| 4   | **An unchanged Preview still composes on Linux and Windows**                                                                                                                                                                                                                | Opus, A1 | Linux: 10.7 to about 3 %. Windows: most of 26 %                           |
-| 5   | **Linux works while idle, in two places**: the backend starts `ps` every second, and the app's Preview reader looks for a frame every 4 ms                                                                                                                                  | Opus, A2 | Backend: 0.7 % of a core. App: about 250 wakeups a second                 |
-| 6   | **Scaling a frame for the Linux Preview uses slow code on six threads**                                                                                                                                                                                                     | Opus, A4 | With a moving picture: about 6 points                                     |
-| 7   | **Package size**                                                                                                                                                                                                                                                            | Neon, B  | See Part B                                                                |
+| #   | Finding                                                                                                                                                                                                                                                                     | Owner                               | Expected gain (estimated)                                                                                                                       |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | **The app never lets go of pictures.** One visit each to Images and Avatar takes the Mac app from 176 to 629 MB. A minute after leaving, 132 MB decoded and 171 MB on the GPU are still there. Ten backgrounds at 1672×941 and one 3200×5120 sheet are 128.5 MB, held twice | Opus, A3                            | Mac, after every page: 670 to about 410 MB. The rest is not explained yet                                                                       |
+| 2   | **Clips doubles or triples idle CPU.** On the Mac 2.7 to 9.0 %: the audio bus 2.2 % (it polls every 2 ms, with no microphone on), the compositor 1.4 %, the encoder bridge and its writer 1.8 %, the encode 0.8 %, FFmpeg 1.4 %                                             | Opus, A5                            | Mac: 1 to 2 points from the audio bus                                                                                                           |
+| 3   | **Recording costs the Mac app 5.2 %** with one redraw a second. Measured with Reduce Motion on and off: the recording dot's pulse is 2.9 points of it, because each of its 15 steps a second presents the whole window. 2.3 % stays without it, against 0.6 % idle          | Opus, A6                            | Up to 2.9 points                                                                                                                                |
+| 4   | **An unchanged Preview still composes on Linux and Windows**                                                                                                                                                                                                                | petercr (Windows), Opus (Linux), A1 | Linux: 8.1 to 0.65 % together with A2 and A4, measured. Windows: 14.2 to 3.4 % for an empty scene, measured in #3312; nothing for a live screen |
+| 5   | **Linux works while idle, in two places**: the backend starts `ps` every second, and the app's Preview reader looks for a frame every 4 ms                                                                                                                                  | Opus, A2                            | Backend: 0.7 % of a core. App: about 250 wakeups a second                                                                                       |
+| 6   | **Scaling a frame for the Linux Preview uses slow code on six threads**                                                                                                                                                                                                     | Opus, A4                            | With a moving picture: about 6 points                                                                                                           |
+| 7   | **Package size**                                                                                                                                                                                                                                                            | Neon, B                             | See Part B                                                                                                                                      |
 
 ## Part A: slices
 
@@ -119,15 +122,20 @@ supports it.
 - **Why**: with nothing on screen changing, the backend still composes 30
   pictures a second there, converts each for the shared-memory ring, and the
   app shows each. On Windows every one of them also rebuilds the whole window
-  (plan 270: 30 redraws a second, 26.1 % of a core).
+  (30 redraws a second; an empty scene costs 14.2 % of a core).
 - **Change**: the Preview's ring asks for pixels through a demand of its own,
   apart from Videorc Camera's. It needs the newest picture, not a steady rate,
   so an unchanged picture may be held, with one fresh frame a second. A ring
   that opens is a new input, so its first tick always composes.
 - **Files**: `compositor_unchanged_tick.rs`, `compositor.rs`,
   `preview_cpu_ring.rs`, `virtual_camera.rs`.
-- **Expected** (estimated): Linux from 10.7 to about 3 % (the conversion
-  threads alone are 6.6 to 7.1 % in the baseline). Windows: most of the 26 %.
+- **Result on Windows** (measured by petercr on a real PC, #3312): an empty
+  scene from 14.2 to 3.4 %, a still image from 21.8 to 3.9 %. A live screen
+  gains nothing, and that is what most idle Previews show there.
+- **Path**: petercr's #3312 goes first and covers Windows. #3315 is on hold and
+  is rebased on top of it as the Linux part, with a repaint fix for the X11 and
+  Wayland Preview. #3312 also fixes a false "Slow frames" in Health while a
+  picture is held, which #3315 had missed.
 - **Risk**: medium. A layer that moves with no input changing would freeze.
   The list of those layers is macOS's, shipped since 0.38.4 Beta 5. Recording,
   streaming, Clips, Videorc Camera and an agent's look never hold.
