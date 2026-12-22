@@ -213,10 +213,12 @@ pub async fn stopped() -> bool {
 
 /// The last thing `main` does. With the word reader still at work inside
 /// ONNX Runtime (a slow computer, one long step), the process ends here,
-/// without the libraries' shutdown code. Everything is saved by now.
+/// without the libraries' shutdown code. Everything is saved by now. One that
+/// ended since [`stopped`] gave up is waited for, so no thread is left (Neon
+/// review, #3305).
 pub fn leave_if_still_reading(result: &anyhow::Result<()>) {
     #[cfg(target_os = "linux")]
-    if worker::running() {
+    if !worker::wait_stopped(Duration::ZERO) {
         // As `main` itself reports it.
         if let Err(error) = result {
             eprintln!("Error: {error:?}");
@@ -518,12 +520,6 @@ mod worker {
 
     pub(super) fn wait_stopped(limit: Duration) -> bool {
         QUEUE.wait_ended(limit)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn running() -> bool {
-        let waiting = QUEUE.waiting();
-        waiting.started && !waiting.ended
     }
 
     /// Answers `job` with what `read` finds, unless nobody waits any more.
