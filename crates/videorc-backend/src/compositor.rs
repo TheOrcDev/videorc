@@ -36,6 +36,8 @@ use crate::linux_gl_compositor::{
 };
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
+#[path = "compositor_blind_spots.rs"]
+pub(crate) mod blind_spots;
 #[path = "compositor_leg_cost.rs"]
 mod leg_cost;
 use leg_cost::{CompositorLeg, LegCost, LegCostWindow, TickLegCosts};
@@ -3010,15 +3012,89 @@ fn point_canvas_mapping(
     background_drawn: bool,
     point: crate::focus_zoom::SourcePoint,
 ) -> Option<(f64, f64, bool)> {
-    let scene = snapshot.scene.as_ref()?;
-    let source = &scene.sources[crate::focus_zoom::base_source_index(scene)?];
+    let placement = base_source_placement(snapshot, canvas, screen, background_drawn)?;
+    let fit = placement.fit;
     let (width, height) = canvas;
+    let x = point.x * f64::from(placement.source_width);
+    let y = point.y * f64::from(placement.source_height);
+    let slack = 0.5;
+    let in_crop = x >= fit.source_x - slack
+        && y >= fit.source_y - slack
+        && x <= fit.source_x + fit.source_width + slack
+        && y <= fit.source_y + fit.source_height + slack;
+    let (canvas_x, canvas_y) = placement.to_canvas(x, y);
+    let on_canvas = (0.0..=f64::from(width)).contains(&canvas_x)
+        && (0.0..=f64::from(height)).contains(&canvas_y);
+    Some((canvas_x, canvas_y, in_crop && on_canvas))
+}
+
+/// The scene background's stage as this leg draws it: none unless the
+/// background's picture really renders.
+fn drawn_stage(
+    snapshot: &CompositorSceneSnapshot,
+    background_drawn: bool,
+) -> Option<BackgroundStage> {
+    let scene = snapshot.scene.as_ref()?;
     let margin = if background_drawn && scene.background.is_some() {
         background_stage_margin(scene.background.as_ref())
     } else {
         0.0
     };
-    let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
+    Some(BackgroundStage::for_scene(scene, &snapshot.layout, margin))
+}
+
+/// How a source's own pixels sit on the canvas, both ways.
+#[derive(Debug, Clone, Copy)]
+struct BasePlacement {
+    fit: SourceFit,
+    source_width: u32,
+    source_height: u32,
+    mirror_x: bool,
+}
+
+impl BasePlacement {
+    /// A source pixel on the canvas.
+    fn to_canvas(self, x: f64, y: f64) -> (f64, f64) {
+        let fit = &self.fit;
+        let canvas_x = fit.x as f64 + (x - fit.source_x) * f64::from(fit.width) / fit.source_width;
+        let canvas_y =
+            fit.y as f64 + (y - fit.source_y) * f64::from(fit.height) / fit.source_height;
+        (self.mirrored(canvas_x), canvas_y)
+    }
+
+    /// The part of the whole source, 0 to 1 across it, under a canvas pixel.
+    fn to_source(self, x: f64, y: f64) -> (f64, f64) {
+        let fit = &self.fit;
+        let x = fit.source_x
+            + (self.mirrored(x) - fit.x as f64) * fit.source_width / f64::from(fit.width);
+        let y = fit.source_y + (y - fit.y as f64) * fit.source_height / f64::from(fit.height);
+        (
+            x / f64::from(self.source_width),
+            y / f64::from(self.source_height),
+        )
+    }
+
+    fn mirrored(self, canvas_x: f64) -> f64 {
+        if self.mirror_x {
+            2.0 * self.fit.x as f64 + f64::from(self.fit.width) - canvas_x
+        } else {
+            canvas_x
+        }
+    }
+}
+
+/// Where the scene's base capture source lands on a `canvas`: Point maps
+/// source points onto it, Blind spots (plan 283) canvas points back.
+fn base_source_placement(
+    snapshot: &CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+) -> Option<BasePlacement> {
+    let scene = snapshot.scene.as_ref()?;
+    let source = &scene.sources[crate::focus_zoom::base_source_index(scene)?];
+    let (width, height) = canvas;
+    let stage = drawn_stage(snapshot, background_drawn)?;
     let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
     let rect = scene_source_rect_pixels(&transform, width, height)?;
     let options = scene_blit_options(
@@ -3047,21 +3123,12 @@ fn point_canvas_mapping(
         crop,
         options.pan,
     )?;
-    let x = point.x * f64::from(source_width);
-    let y = point.y * f64::from(source_height);
-    let slack = 0.5;
-    let in_crop = x >= fit.source_x - slack
-        && y >= fit.source_y - slack
-        && x <= fit.source_x + fit.source_width + slack
-        && y <= fit.source_y + fit.source_height + slack;
-    let mut canvas_x = fit.x as f64 + (x - fit.source_x) * f64::from(fit.width) / fit.source_width;
-    if options.mirror_x {
-        canvas_x = 2.0 * fit.x as f64 + f64::from(fit.width) - canvas_x;
-    }
-    let canvas_y = fit.y as f64 + (y - fit.source_y) * f64::from(fit.height) / fit.source_height;
-    let on_canvas = (0.0..=f64::from(width)).contains(&canvas_x)
-        && (0.0..=f64::from(height)).contains(&canvas_y);
-    Some((canvas_x, canvas_y, in_crop && on_canvas))
+    Some(BasePlacement {
+        fit,
+        source_width,
+        source_height,
+        mirror_x: options.mirror_x,
+    })
 }
 
 /// Plan 274 S4: how far a named thing's box is padded, in canvas pixels:
@@ -12857,6 +12924,23 @@ fn publish_compositor_frame(
             picture_drawn(background_image_source.as_ref()),
         ),
     );
+    // Plan 283: what the camera covers in this very picture, for the app's
+    // outline on the real screen. One atomic read while it is off.
+    if state.blind_spots.compositor_speaks() {
+        blind_spots::publish_for_tick(
+            state,
+            blind_spots::Tick {
+                snapshot: snapshot.as_ref(),
+                canvas: (width, height),
+                screen: primary_screen_frame.map(|frame| (frame.width, frame.height)),
+                camera: blind_spots::drawn_camera_size(primary_camera_frame),
+                background_drawn: picture_drawn(background_image_source.as_ref()),
+                paused: render_cache.benchmark
+                    || active_image_source.is_some()
+                    || blind_spots::gliding(render_cache.transition.as_ref(), Instant::now()),
+            },
+        );
+    }
     // What the primary leg draws above the scene: its compose reads these,
     // and so does the question of whether another leg repeats it (PH-01).
     let primary_draws = LegOverlayDraws {

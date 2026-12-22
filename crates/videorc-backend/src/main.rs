@@ -6636,6 +6636,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         // Plan 269 S1: Focus zoom in and out, and the debug pointer.
         | "compositor.focusZoom.set"
         | "test.focusZoom.pointer"
+        // Plan 283: whether the app wants to hear what the camera covers.
+        | "blindSpots.set"
         // Plan 274 S1: Point's settings, the Point here key, the clear, and
         // the debug utterance.
         | "point.set"
@@ -16606,6 +16608,17 @@ async fn handle_text_message_with_role(
                 )
             } else {
                 ServerResponse::ok(command.id, compositor::focus_zoom_status(state).await)
+            }
+        }
+        "blindSpots.set" => {
+            match serde_json::from_value::<protocol::BlindSpotsParams>(command.params) {
+                Ok(params) => ServerResponse::ok(
+                    command.id,
+                    compositor::blind_spots::set(state, params.enabled),
+                ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
             }
         }
         "point.set" => match serde_json::from_value::<protocol::PointSetParams>(command.params) {

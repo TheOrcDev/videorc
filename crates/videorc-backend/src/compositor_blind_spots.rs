@@ -1,0 +1,579 @@
+//! Blind spots (plan 283): where the camera covers the screen in the
+//! viewers' picture, as places on the real desktop, so the app can outline
+//! them there.
+//!
+//! This is Point's mapping ([`super::point_canvas_mapping`]) run backwards,
+//! through the same [`super::BasePlacement`], for the scene a tick really
+//! draws: after scene motion, Focus zoom and the hold for a new capture's
+//! first frame. Three steps, all pure:
+//!
+//! 1. the camera's box on the canvas, through the fit its own draw uses;
+//! 2. that box back through the screen's stage, fit, crop and zoom, to a part
+//!    of the captured picture;
+//! 3. that part to the desktop, through the display's (or window's) place.
+//!
+//! The backend sends finished desktop rectangles: it already looks displays
+//! and windows up for Focus zoom, so the app only draws. Off, a tick reads one
+//! atomic and does nothing else. On, a client hears only changes, at most
+//! every [`MOVING_EVERY`] while Focus zoom moves the picture.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::{
+    BasePlacement, CompositorSceneSnapshot, SceneTransition, base_source_placement,
+    scene_blit_options, scene_transition_progress, source_fit,
+};
+use crate::focus_zoom_pointer::PointerRect;
+use crate::protocol::{
+    BlindSpot, BlindSpotRect, BlindSpotShape, BlindSpotsStatus, SceneSource, SceneSourceKind,
+};
+use crate::scene_geometry::{
+    SceneMask, SignedPixelRect, scene_crop_from_transform, scene_source_rect_pixels,
+    scene_source_render_transform,
+};
+use crate::state::AppState;
+
+/// The event every change goes out as.
+pub(crate) const CHANGED_EVENT: &str = "blindSpots.changed";
+/// While Focus zoom moves the picture, a client hears it at most this often.
+/// The last place always goes out: a skipped change is still a change on the
+/// next tick.
+const MOVING_EVERY: Duration = Duration::from_millis(50);
+/// Two places closer than this, in desktop units, are the same place.
+const SAME_PLACE: f64 = 0.25;
+/// A covered part thinner than this, in desktop units, is no blind spot: it
+/// is the rounding of a box that only touches the screen's edge.
+const THINNEST: f64 = 2.0;
+
+/// Edges rather than origin and size: every step cuts or maps them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Edges {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl Edges {
+    const UNIT: Self = Self {
+        left: 0.0,
+        top: 0.0,
+        right: 1.0,
+        bottom: 1.0,
+    };
+
+    fn of(rect: SignedPixelRect) -> Self {
+        Self {
+            left: rect.x as f64,
+            top: rect.y as f64,
+            right: rect.right() as f64,
+            bottom: rect.bottom() as f64,
+        }
+    }
+
+    fn cut(self, other: Self) -> Option<Self> {
+        let cut = Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        };
+        (cut.right > cut.left && cut.bottom > cut.top).then_some(cut)
+    }
+
+    /// Both axes through `map`, in order whichever way it runs.
+    fn through(self, map: impl Fn(f64, f64) -> (f64, f64)) -> Self {
+        let (x0, y0) = map(self.left, self.top);
+        let (x1, y1) = map(self.right, self.bottom);
+        Self {
+            left: x0.min(x1),
+            top: y0.min(y1),
+            right: x0.max(x1),
+            bottom: y0.max(y1),
+        }
+    }
+
+    fn width(self) -> f64 {
+        self.right - self.left
+    }
+
+    fn height(self) -> f64 {
+        self.bottom - self.top
+    }
+
+    fn wire(self) -> BlindSpotRect {
+        BlindSpotRect {
+            x: self.left,
+            y: self.top,
+            width: self.width(),
+            height: self.height(),
+        }
+    }
+}
+
+/// The scene one tick draws on one canvas.
+#[derive(Clone, Copy)]
+struct DrawnScene<'a> {
+    snapshot: &'a CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    /// The captured picture this leg draws; `None` draws no screen.
+    screen: Option<(u32, u32)>,
+    /// The camera's frame, for a camera shown whole (Fit).
+    camera: Option<(u32, u32)>,
+    background_drawn: bool,
+}
+
+/// A camera box on the canvas: whole (its shape's own box) and the part of it
+/// that is on air.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CameraBox {
+    whole: Edges,
+    drawn: Edges,
+    mask: SceneMask,
+}
+
+/// `source`'s box as its draw lays it out: the stage, Fit or Fill, the canvas
+/// edge, and the sides Hide edges trims off a green screen.
+fn camera_box(scene: &DrawnScene<'_>, source: &SceneSource) -> Option<CameraBox> {
+    let (width, height) = scene.canvas;
+    let stage = super::drawn_stage(scene.snapshot, scene.background_drawn)?;
+    let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
+    let rect = scene_source_rect_pixels(&transform, width, height)?;
+    let options = scene_blit_options(
+        &source.kind,
+        &scene.snapshot.layout,
+        scene_crop_from_transform(&transform),
+    );
+    let canvas = Edges {
+        left: 0.0,
+        top: 0.0,
+        right: f64::from(width),
+        bottom: f64::from(height),
+    };
+    let Some((camera_width, camera_height)) = scene.camera.filter(|(w, h)| *w > 0 && *h > 0) else {
+        // No frame: the compositor fills the whole box ("unavailable").
+        let whole = Edges::of(rect);
+        return Some(CameraBox {
+            whole,
+            drawn: whole.cut(canvas)?,
+            mask: options.mask,
+        });
+    };
+    let fit = source_fit(
+        camera_width,
+        camera_height,
+        rect,
+        options.contain,
+        options.crop,
+        options.pan,
+    )?;
+    let whole = Edges::of(fit.rect());
+    let mut drawn = whole.cut(canvas)?;
+    if let Some(key) = options.chroma_key.filter(|key| !key.edges.is_none()) {
+        let placement = BasePlacement {
+            fit,
+            source_width: camera_width,
+            source_height: camera_height,
+            mirror_x: options.mirror_x,
+        };
+        let [u_min, v_min, u_max, v_max] = key.edges.kept_uv();
+        let kept = Edges {
+            left: u_min * f64::from(camera_width),
+            top: v_min * f64::from(camera_height),
+            right: u_max * f64::from(camera_width),
+            bottom: v_max * f64::from(camera_height),
+        };
+        drawn = drawn.cut(kept.through(|x, y| placement.to_canvas(x, y)))?;
+    }
+    Some(CameraBox {
+        whole,
+        drawn,
+        mask: options.mask,
+    })
+}
+
+/// A window's own area inside its captured frame, in frame fractions: the
+/// bars a resized window sits between are left out. The inverse of
+/// [`crate::focus_zoom_pointer::fit_into_frame`].
+fn window_area(window: (f64, f64), frame: (u32, u32)) -> Edges {
+    let corner = |x, y| {
+        crate::focus_zoom_pointer::fit_into_frame(
+            crate::focus_zoom::SourcePoint { x, y },
+            window,
+            Some(frame),
+        )
+    };
+    let (start, end) = (corner(0.0, 0.0), corner(1.0, 1.0));
+    Edges {
+        left: start.x,
+        top: start.y,
+        right: end.x,
+        bottom: end.y,
+    }
+}
+
+/// The scene's screen or window, when it has one a viewer sees. A test
+/// pattern has no place on a desktop.
+fn base_source(snapshot: &CompositorSceneSnapshot) -> Option<(usize, &SceneSource)> {
+    let scene = snapshot.scene.as_ref()?;
+    let index = crate::focus_zoom::base_source_index(scene)?;
+    let source = &scene.sources[index];
+    (matches!(
+        source.kind,
+        SceneSourceKind::Screen | SceneSourceKind::Window
+    ) && source.device_id.is_some())
+    .then_some((index, source))
+}
+
+/// Every camera that covers part of the scene's screen, on the desktop.
+/// `place` is where the captured display or window is.
+fn blind_spots(scene: &DrawnScene<'_>, place: PointerRect) -> Vec<BlindSpot> {
+    let Some(frame) = scene.screen.filter(|(w, h)| *w > 0 && *h > 0) else {
+        return Vec::new();
+    };
+    let Some((base, base_source)) = base_source(scene.snapshot) else {
+        return Vec::new();
+    };
+    let Some(placement) = base_source_placement(
+        scene.snapshot,
+        scene.canvas,
+        Some(frame),
+        scene.background_drawn,
+    ) else {
+        return Vec::new();
+    };
+    if !(place.width > 0.0 && place.height > 0.0) {
+        return Vec::new();
+    }
+    let area = match base_source.kind {
+        SceneSourceKind::Window => window_area((place.width, place.height), frame),
+        _ => Edges::UNIT,
+    };
+    let to_desktop = |x: f64, y: f64| {
+        let (x, y) = placement.to_source(x, y);
+        (
+            place.x + (x - area.left) / area.width() * place.width,
+            place.y + (y - area.top) / area.height() * place.height,
+        )
+    };
+    let place = Edges {
+        left: place.x,
+        top: place.y,
+        right: place.x + place.width,
+        bottom: place.y + place.height,
+    };
+    let shown = Edges::of(placement.fit.rect());
+    let sources = scene
+        .snapshot
+        .scene
+        .as_ref()
+        .map(|scene| scene.sources.as_slice())
+        .unwrap_or_default();
+    // Drawn in order: only what comes after the screen lies over it.
+    sources[base + 1..]
+        .iter()
+        .filter(|source| {
+            source.visible && source.kind == SceneSourceKind::Camera && source.device_id.is_some()
+        })
+        .filter_map(|source| {
+            let camera = camera_box(scene, source)?;
+            let covered = camera
+                .drawn
+                .cut(shown)?
+                .through(to_desktop)
+                .cut(place)
+                .filter(|cut| cut.width() >= THINNEST && cut.height() >= THINNEST)?;
+            let whole = camera.whole.through(to_desktop);
+            let short_side = whole.width().min(whole.height());
+            Some(BlindSpot {
+                frame: whole.wire(),
+                covered: covered.wire(),
+                shape: match camera.mask {
+                    SceneMask::None => BlindSpotShape::Rectangle,
+                    SceneMask::Circle => BlindSpotShape::Circle,
+                    SceneMask::Rounded { radius_pct } => BlindSpotShape::Rounded {
+                        radius: short_side * f64::from(radius_pct.min(50)) / 100.0,
+                    },
+                },
+            })
+        })
+        .collect()
+}
+
+/// The switch, and what clients last heard. One per backend.
+#[derive(Debug, Default)]
+pub struct BlindSpotsControl {
+    enabled: AtomicBool,
+    /// How many [`DisplayGrab`]s are held.
+    grabs: AtomicUsize,
+    /// How many [`SessionDraws`] are held.
+    sessions: AtomicUsize,
+    told: Mutex<Told>,
+}
+
+#[derive(Debug, Default)]
+struct Told {
+    /// `None` until a tick has answered since the switch went on.
+    status: Option<BlindSpotsStatus>,
+    at: Option<Instant>,
+}
+
+impl BlindSpotsControl {
+    /// The one read a tick does while Blind spots is off.
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// On or off. Turning on forgets the last answer, so the next tick gives
+    /// a fresh one even when it is empty; on while on changes nothing.
+    pub fn set(&self, enabled: bool) -> BlindSpotsStatus {
+        let mut told = self.lock();
+        if self.enabled.swap(enabled, Ordering::Relaxed) != enabled {
+            *told = Told::default();
+        }
+        told.status.clone().unwrap_or(BlindSpotsStatus {
+            enabled,
+            ..BlindSpotsStatus::default()
+        })
+    }
+
+    /// Says nothing is covered, for as long as the answer is held.
+    fn grab(self: &Arc<Self>) -> DisplayGrab {
+        self.grabs.fetch_add(1, Ordering::SeqCst);
+        DisplayGrab(Arc::clone(self))
+    }
+
+    /// The Windows media session draws the program itself from here on.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn session_draws(self: &Arc<Self>) -> SessionDraws {
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        SessionDraws(Arc::clone(self))
+    }
+
+    /// Whether the compositor's own tick is the one that says where: Blind
+    /// spots is on, and no session draws the program instead. Both ticking,
+    /// as while one takes over, would answer for two pictures in turn.
+    pub(super) fn compositor_speaks(&self) -> bool {
+        self.enabled() && self.sessions.load(Ordering::SeqCst) == 0
+    }
+
+    fn grabbed(&self) -> bool {
+        self.grabs.load(Ordering::SeqCst) > 0
+    }
+
+    /// `status` when clients should hear it now.
+    fn next(&self, status: BlindSpotsStatus, now: Instant) -> Option<BlindSpotsStatus> {
+        let mut told = self.lock();
+        // Turned off since this tick began.
+        if !self.enabled() {
+            return None;
+        }
+        if let Some(last) = told.status.as_ref() {
+            if same_status(last, &status) {
+                return None;
+            }
+            // Only a moving picture waits: the first spot, the last one going
+            // and another screen are said at once.
+            let moving = !last.spots.is_empty()
+                && !status.spots.is_empty()
+                && last.source_id == status.source_id;
+            if moving
+                && told
+                    .at
+                    .is_some_and(|at| now.saturating_duration_since(at) < MOVING_EVERY)
+            {
+                return None;
+            }
+        }
+        told.status = Some(status.clone());
+        told.at = Some(now);
+        Some(status)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Told> {
+        self.told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A session whose screen FFmpeg grabs from macOS itself (the fallback without
+/// the encoder bridge). That capture has no exclusion list, so it would show
+/// the outline to viewers, whatever the Preview's own capture leaves out:
+/// while one of these is held, there are no spots.
+#[derive(Debug)]
+pub struct DisplayGrab(Arc<BlindSpotsControl>);
+
+impl Drop for DisplayGrab {
+    fn drop(&mut self) {
+        self.0.grabs.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Held while the Windows D3D11 session's loop draws the program.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug)]
+pub(crate) struct SessionDraws(Arc<BlindSpotsControl>);
+
+#[cfg(any(target_os = "windows", test))]
+impl Drop for SessionDraws {
+    fn drop(&mut self) {
+        self.0.sessions.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Taken before such a session's FFmpeg starts, and told to clients at once.
+/// Windows keeps the outline out of GDI's grab too, and needs none.
+pub(crate) fn hold_for_display_grab(state: &AppState) -> DisplayGrab {
+    let grab = state.blind_spots.grab();
+    let none = BlindSpotsStatus {
+        enabled: true,
+        ..BlindSpotsStatus::default()
+    };
+    if let Some(status) = state.blind_spots.next(none, Instant::now()) {
+        state.emit_event(CHANGED_EVENT, status);
+    }
+    grab
+}
+
+fn same_rect(a: BlindSpotRect, b: BlindSpotRect) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() < SAME_PLACE;
+    near(a.x, b.x)
+        && near(a.y, b.y)
+        && near(a.x + a.width, b.x + b.width)
+        && near(a.y + a.height, b.y + b.height)
+}
+
+fn same_shape(a: BlindSpotShape, b: BlindSpotShape) -> bool {
+    match (a, b) {
+        (BlindSpotShape::Rounded { radius: a }, BlindSpotShape::Rounded { radius: b }) => {
+            (a - b).abs() < SAME_PLACE
+        }
+        _ => a == b,
+    }
+}
+
+fn same_status(a: &BlindSpotsStatus, b: &BlindSpotsStatus) -> bool {
+    a.enabled == b.enabled
+        && a.source_id == b.source_id
+        && a.spots.len() == b.spots.len()
+        && a.spots.iter().zip(&b.spots).all(|(a, b)| {
+            same_rect(a.frame, b.frame)
+                && same_rect(a.covered, b.covered)
+                && same_shape(a.shape, b.shape)
+        })
+}
+
+/// The camera frame a tick draws. One too old isn't drawn: its whole box is
+/// filled in instead, so it has no picture to fit.
+pub(super) fn drawn_camera_size<P>(
+    frame: Option<&crate::frame_store::FrameHandle<P>>,
+) -> Option<(u32, u32)> {
+    frame
+        .filter(|frame| !super::source_frame_is_too_stale(frame.captured_at))
+        .map(|frame| (frame.width, frame.height))
+}
+
+/// What one tick draws on the program leg.
+pub(super) struct Tick<'a> {
+    pub snapshot: Option<&'a CompositorSceneSnapshot>,
+    pub canvas: (u32, u32),
+    pub screen: Option<(u32, u32)>,
+    pub camera: Option<(u32, u32)>,
+    pub background_drawn: bool,
+    /// The viewers' picture isn't the scene at rest: a takeover covers it, a
+    /// performance check draws its own, or a glide is between two scenes.
+    pub paused: bool,
+}
+
+/// Whether a scene motion is still under way at `now`.
+pub(super) fn gliding(transition: Option<&SceneTransition>, now: Instant) -> bool {
+    transition.is_some_and(|transition| scene_transition_progress(transition, now) < 1.0)
+}
+
+/// One tick while Blind spots is on: tell clients when what the camera covers
+/// has changed.
+pub(super) fn publish_for_tick(state: &AppState, tick: Tick<'_>) {
+    let paused = tick.paused || state.screen_privacy.view().hidden || state.blind_spots.grabbed();
+    let status = status_for_tick(&tick, paused, |source| {
+        crate::focus_zoom_pointer::source_place(&source.kind, source.device_id.as_deref()?)
+    });
+    if let Some(status) = state.blind_spots.next(status, Instant::now()) {
+        state.emit_event(CHANGED_EVENT, status);
+    }
+}
+
+fn status_for_tick(
+    tick: &Tick<'_>,
+    paused: bool,
+    place: impl FnOnce(&SceneSource) -> Option<PointerRect>,
+) -> BlindSpotsStatus {
+    let on = BlindSpotsStatus {
+        enabled: true,
+        ..BlindSpotsStatus::default()
+    };
+    let Some(snapshot) = tick.snapshot.filter(|_| !paused) else {
+        return on;
+    };
+    let Some((_, source)) = base_source(snapshot) else {
+        return on;
+    };
+    let drawn = DrawnScene {
+        snapshot,
+        canvas: tick.canvas,
+        screen: tick.screen,
+        camera: tick.camera,
+        background_drawn: tick.background_drawn,
+    };
+    BlindSpotsStatus {
+        source_id: source.device_id.clone(),
+        spots: place(source)
+            .map(|place| blind_spots(&drawn, place))
+            .unwrap_or_default(),
+        ..on
+    }
+}
+
+/// The Windows D3D11 session's tick, which draws `edit` instead of the
+/// compositor's own scene.
+#[cfg(target_os = "windows")]
+pub(crate) fn publish_for_windows_tick(
+    state: &AppState,
+    edit: &super::CompositorSourceEdit,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    camera: Option<(u32, u32)>,
+    background_drawn: bool,
+    paused: bool,
+) {
+    publish_for_tick(
+        state,
+        Tick {
+            snapshot: Some(&edit.primary),
+            canvas,
+            screen,
+            camera,
+            background_drawn,
+            paused,
+        },
+    );
+}
+
+impl super::CompositorRuntime {
+    /// For the Windows session's tick: a performance check or a glide.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn blind_spots_paused(&self, now: Instant) -> bool {
+        self.benchmark_scene.is_some() || gliding(self.scene_transition.as_ref(), now)
+    }
+}
+
+/// `blindSpots.set`.
+pub(crate) fn set(state: &AppState, enabled: bool) -> BlindSpotsStatus {
+    state.blind_spots.set(enabled)
+}
+
+#[cfg(test)]
+#[path = "compositor_blind_spots_tests.rs"]
+mod tests;
