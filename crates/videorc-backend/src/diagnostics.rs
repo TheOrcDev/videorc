@@ -3154,6 +3154,10 @@ fn collect_native_process_rows() -> Option<Vec<ProcessSampleRow>> {
             let Some(row) = row(child) else {
                 continue;
             };
+            // Its number was taken by a stranger since it was listed.
+            if row.parent_pid != parent {
+                continue;
+            }
             rows.push(row);
             parents.push_back(child);
         }
