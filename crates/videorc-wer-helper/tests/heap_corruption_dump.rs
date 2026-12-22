@@ -1,22 +1,54 @@
 //! End to end on a real Windows Error Reporting service: a child process
-//! registers the built helper DLL, corrupts its heap (the field crash's
-//! 0xC0000374), and the test waits for `videorc-backend-<pid>-wer.dmp`.
+//! registers the built helper DLL, holds invented UTF-8 and UTF-16LE heap
+//! markers referenced directly from its stacks (where read screen text lives),
+//! corrupts its heap (the field crash's 0xC0000374), and the test verifies
+//! `videorc-backend-<pid>-wer.dmp` carries stacks/modules/exception info while
+//! containing neither marker.
 //!
 //! Ignored by default: it needs WER enabled on the host, crashes a process
-//! on purpose, and writes an HKCU value it removes again. Run it with
+//! on purpose, and writes an HKCU value it removes again. Start it from a
+//! logged-in Windows desktop session (WER does not report crashes started from
+//! a non-interactive SSH session / Session 0). Run it with
 //! `cargo test -p videorc-wer-helper --test heap_corruption_dump -- --ignored`
 //! after `cargo build -p videorc-wer-helper` built the DLL.
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+use videorc_wer_helper::minidump::{
+    build_test_marker, build_test_marker_utf16, contains_marker, parse_summary,
+};
 use videorc_wer_helper::{HELPER_DLL_NAME, forget_helper_module, helper_dump_file_name, register};
+use windows::Win32::System::Diagnostics::Debug::MiniDumpWithIndirectlyReferencedMemory;
 use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapFree};
+use windows::core::HSTRING;
 
 const CHILD_DIR_ENV: &str = "VIDEORC_WER_HELPER_TEST_DUMP_DIR";
 const STATUS_HEAP_CORRUPTION: u32 = 0xC000_0374;
+const CRASH_UTF8_SALT: u32 = 0x51A1_0001;
+const CRASH_UTF16_SALT: u32 = 0x51A1_0002;
+const WORKER_UTF8_SALT: u32 = 0x51A1_0003;
+const WORKER_UTF16_SALT: u32 = 0x51A1_0004;
+
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll WER helper test child") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("WER helper test child did not exit within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
 
 fn helper_dll() -> PathBuf {
     let deps = std::env::current_exe()
@@ -36,12 +68,48 @@ fn helper_dll() -> PathBuf {
         })
 }
 
-/// The child half: register, then free one heap block twice.
+fn build_hstring_marker(salt: u32) -> HSTRING {
+    let mut wide = build_test_marker_utf16(salt);
+    let hstring = HSTRING::from_wide(&wide);
+    for unit in &mut wide {
+        // SAFETY: `unit` is a valid, aligned, exclusively borrowed `u16`.
+        unsafe { std::ptr::write_volatile(unit, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    hstring
+}
+
+/// The child half: register, hold stack-referenced UTF-8 and UTF-16LE heap
+/// markers on both a background worker thread and the crashing thread, then
+/// free one heap block twice.
 fn corrupt_heap_after_registering(dump_dir: &Path) -> ! {
     // `cargo test` hands this child error mode 0x3; registering must clear
     // SEM_NOGPFAULTERRORBOX or WER never reports the crash.
     let inherited = register(&helper_dll(), dump_dir).expect("register the WER helper");
     eprintln!("child inherited error mode {inherited:#x}");
+
+    let worker_ready = Arc::new(Barrier::new(2));
+    let worker_ready_bg = Arc::clone(&worker_ready);
+    std::thread::spawn(move || {
+        let utf8 = build_test_marker(WORKER_UTF8_SALT);
+        let winrt = build_hstring_marker(WORKER_UTF16_SALT);
+        let utf8_ptr = utf8.as_ptr();
+        let utf16_ptr = winrt.as_ptr();
+        std::hint::black_box((utf8_ptr, utf16_ptr));
+        worker_ready_bg.wait();
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+            std::hint::black_box((&utf8, &winrt, utf8_ptr, utf16_ptr));
+        }
+    });
+    worker_ready.wait();
+
+    let utf8 = build_test_marker(CRASH_UTF8_SALT);
+    let winrt = build_hstring_marker(CRASH_UTF16_SALT);
+    let utf8_ptr = utf8.as_ptr();
+    let utf16_ptr = winrt.as_ptr();
+    std::hint::black_box((utf8_ptr, utf16_ptr));
+
     // SAFETY: deliberately invalid; this process exists to die of it.
     unsafe {
         let heap = GetProcessHeap().unwrap();
@@ -49,6 +117,7 @@ fn corrupt_heap_after_registering(dump_dir: &Path) -> ! {
         let _ = HeapFree(heap, HEAP_FLAGS(0), Some(block));
         let _ = HeapFree(heap, HEAP_FLAGS(0), Some(block));
     }
+    std::hint::black_box((&utf8, &winrt, utf8_ptr, utf16_ptr));
     // Only reached when the heap did not notice the double free.
     std::process::exit(3);
 }
@@ -72,7 +141,7 @@ fn a_heap_corruption_crash_leaves_a_helper_dump() {
         .spawn()
         .unwrap();
     let pid = child.id();
-    let status = child.wait().unwrap();
+    let status = wait_with_timeout(&mut child, CHILD_WAIT_TIMEOUT);
     let dump = dump_dir.join(helper_dump_file_name(pid));
     let deadline = Instant::now() + Duration::from_secs(60);
     while !dump.metadata().is_ok_and(|metadata| metadata.len() > 0) && Instant::now() < deadline {
@@ -87,35 +156,40 @@ fn a_heap_corruption_crash_leaves_a_helper_dump() {
     let size = dump.metadata().map(|metadata| metadata.len()).unwrap_or(0);
     assert!(size > 0, "no helper dump at {}", dump.display());
     let bytes = std::fs::read(&dump).unwrap();
+    let summary = parse_summary(&bytes).expect("the helper dump must be a valid MDMP minidump");
     assert_eq!(
-        minidump_exception_code(&bytes),
+        summary.exception_code,
         Some(STATUS_HEAP_CORRUPTION),
         "the dump must carry the crash's exception record"
     );
-    let _ = std::fs::remove_dir_all(&dump_dir);
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
-}
-
-/// `MINIDUMP_EXCEPTION_STREAM.ExceptionRecord.ExceptionCode`, read from the
-/// header's stream directory (minidumpapiset.h layout).
-fn minidump_exception_code(bytes: &[u8]) -> Option<u32> {
-    const SIGNATURE: u32 = u32::from_le_bytes(*b"MDMP");
-    const EXCEPTION_STREAM: u32 = 6;
-    if read_u32(bytes, 0)? != SIGNATURE {
-        return None;
+    assert_eq!(
+        summary.flags & (MiniDumpWithIndirectlyReferencedMemory.0 as u64),
+        0,
+        "the dump must not enable MiniDumpWithIndirectlyReferencedMemory"
+    );
+    assert!(
+        summary.threads_with_stack >= 2,
+        "the dump must retain thread stacks for symbolication: {summary:?}"
+    );
+    assert!(
+        summary.modules_count >= 1 && summary.modules_with_cv_record >= 1,
+        "the dump must retain modules and CodeView PDB records: {summary:?}"
+    );
+    assert!(
+        summary.has_thread_info,
+        "the dump must retain ThreadInfoListStream: {summary:?}"
+    );
+    for (label, salt) in [
+        ("crashing-thread UTF-8", CRASH_UTF8_SALT),
+        ("crashing-thread UTF-16", CRASH_UTF16_SALT),
+        ("worker-thread UTF-8", WORKER_UTF8_SALT),
+        ("worker-thread UTF-16", WORKER_UTF16_SALT),
+    ] {
+        let marker = build_test_marker(salt);
+        assert!(
+            !contains_marker(&bytes, &marker),
+            "WER helper dump leaked {label} heap marker"
+        );
     }
-    let streams = read_u32(bytes, 8)? as usize;
-    let directory = read_u32(bytes, 12)? as usize;
-    (0..streams).find_map(|index| {
-        let entry = directory + index * 12;
-        (read_u32(bytes, entry)? == EXCEPTION_STREAM)
-            // ThreadId, alignment, then the record's ExceptionCode.
-            .then(|| read_u32(bytes, read_u32(bytes, entry + 8)? as usize + 8))
-            .flatten()
-    })
+    let _ = std::fs::remove_dir_all(&dump_dir);
 }
