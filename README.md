@@ -12,8 +12,8 @@ Videorc is an open-source, AI-native desktop studio for creators: record your
 screen and camera, stream to multiple platforms at once, and bring Sidekick, an
 AI producer that keeps up with your chat while you're live. All from one window.
 
-Since 0.39, Videorc is a native Rust desktop app built with GPUI on macOS,
-Windows, and Linux.
+Videorc is a native Rust desktop app built with GPUI on macOS, Windows, and
+Linux.
 
 **Current release tracks**
 
@@ -21,16 +21,18 @@ Windows, and Linux.
   Silicon (`arm64`). Signed, notarized, and stapled DMG.
 - **[Windows Beta →](https://www.videorc.com/windows-beta)**: Windows 11 x64.
   Authenticode-signed installer, published as an owner-waived Beta (verified in
-  a clean Windows 11 VM; physical PC acceptance is still pending).
+  a clean Windows 11 VM; no acceptance pass on a physical PC yet).
 - **[Linux Beta →](https://www.videorc.com/linux-beta)**: Linux x64 AppImage,
-  built for Ubuntu 24.04 LTS or later (tested on Ubuntu GNOME on Wayland and
-  Omarchy Hyprland on Wayland). Unsigned, published as an owner-waived Beta.
+  built on Ubuntu 24.04 LTS. Supported desktops: Ubuntu 24.04 GNOME and Omarchy
+  Hyprland, both on Wayland. No physical acceptance pass has run yet. Unsigned,
+  published as an owner-waived Beta.
 
 Downloads are available at [videorc.com/download](https://www.videorc.com/download)
-and on [GitHub Releases](https://github.com/TheOrcDev/videorc/releases). All
-three tracks are pre-release Beta software: expect fast-moving releases, rough
-edges, and occasional recording or streaming bugs while the app is being
-hardened.
+(sign-in required) and on
+[GitHub Releases](https://github.com/TheOrcDev/videorc/releases) (no sign-in
+required). All three tracks are pre-release Beta software: expect fast-moving
+releases, rough edges, and occasional recording or streaming bugs while the app
+is being hardened.
 
 ## Why Videorc
 
@@ -94,9 +96,10 @@ The desktop app (capture, scenes, recording, streaming, captions UI) is free
 software under **AGPL-3.0**. You can build it, run it, and audit every line
 that touches your camera, microphone, and screen.
 
-Cloud AI features (live captions and Sidekick) run through a signed-in Videorc
-account: the desktop app never holds AI provider keys, and nothing goes to the
-cloud until you turn it on. Hosted AI is what funds the project.
+Cloud AI features (live captions and Sidekick) require Videorc Premium through
+a signed-in Videorc account: the desktop app never holds AI provider keys, and
+nothing goes to the cloud until you turn it on. Hosted AI is what funds the
+project.
 
 ## Build from source
 
@@ -121,12 +124,12 @@ Build and run the native desktop app:
 
 ```sh
 cargo build -p videorc-backend
-cargo run -p videorc-app --bin Videorc
+cargo run -p videorc-app --bin Videorc -- --profile /tmp/videorc-profile
 ```
 
-The app launches `videorc-backend` automatically (or pass `--cargo-run` to let
-it invoke `cargo run -p videorc-backend`, or `--profile /tmp/videorc-profile`
-for an isolated data directory).
+The app launches `videorc-backend` automatically (pass `--cargo-run` after `--`
+to let it invoke `cargo run -p videorc-backend`). Without `--profile`, the dev
+app opens your real Videorc data directory.
 
 Default data and recording paths:
 
@@ -160,7 +163,8 @@ pnpm package:gpui:macos
 ```
 
 Local unsigned packaging also exists for Windows (`pnpm package:gpui:windows`
-after `pnpm ffmpeg:fetch:windows`, `pnpm package:backend:gpui:windows`, and
+after `pnpm ffmpeg:fetch:windows`, `pnpm ffmpeg:build:capture:windows`,
+`pnpm package:backend:gpui:windows`, and
 `cargo build --release -p videorc-app --bin Videorc`, with NSIS `makensis`
 installed or `--stage-only`) and Linux (`pnpm package:gpui:linux -- --appimage`
 after `pnpm ffmpeg:fetch:linux`, `pnpm onnxruntime:fetch`, and release builds
@@ -196,19 +200,22 @@ pnpm test:scripts
 
 Hosted PR CI runs the Rust advisory audit, `cargo fmt`, `clippy`, Rust unit
 tests, JS advisory audit, format/lint/typecheck, desktop unit tests, and Node
-script tests. Device, preview, recording, and packaging smokes need a local
-machine; the full local non-packaged acceptance gate is:
+script tests (the Rust and desktop unit test jobs are skipped while a PR is a
+draft). Device, preview, recording, and packaging smokes need a local machine;
+the full local non-packaged acceptance gate is:
 
 ```sh
 pnpm smoke:local-gates
 ```
 
-Notable smokes: `pnpm smoke:gpui-studio` launches the GPUI app on an isolated
-profile and records a test-pattern take, `pnpm smoke:multistream` proves
-simulcast fan-out end to end against local RTMP listeners (including the
-offline-destination failure guarantee), and `pnpm check:gpui-packaged-app`
-verifies a packaged GPUI bundle. None of the default cross-platform smokes
-require camera, microphone, or screen permissions.
+App smokes start the legacy Electron shell by default; set `VIDEORC_APP=gpui`
+to run them on the native app. Notable smokes: `pnpm smoke:gpui-studio`
+launches the GPUI app on an isolated profile and records a test-pattern take,
+`pnpm smoke:multistream` proves simulcast fan-out end to end against local
+RTMP listeners (including the offline-destination failure guarantee), and
+`pnpm check:gpui-packaged-app` verifies a packaged GPUI bundle. None of the
+default cross-platform smokes require camera, microphone, or screen
+permissions.
 
 ## Contributing
 
