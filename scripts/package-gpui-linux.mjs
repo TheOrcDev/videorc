@@ -55,6 +55,7 @@ import {
   DIR_ICON,
   EXECUTABLE,
   PACKAGE_DIR,
+  SYMBOLS_DIR,
   appImageFileName,
   appRunScript,
   desktopEntryText,
@@ -62,7 +63,8 @@ import {
   isPackageVersion,
   matchesFilter,
   mksquashfsArgs,
-  packageCopies
+  packageCopies,
+  splitAndStripElfArgs
 } from './lib/gpui-linux-package.mjs'
 import { formatSha256File } from './lib/linux-alpha-release.mjs'
 
@@ -304,6 +306,29 @@ async function main() {
     }
   }
 
+  // Plan 280: split debug/symbol tables into `<out>/symbols/<name>.debug`
+  // (outside the AppDir/AppImage) and strip the staged ELF binaries so crash
+  // reports stay offline-symbolicatable without shipping symbol tables.
+  const symbolsDir = path.join(out, SYMBOLS_DIR)
+  let symbolsWritten = false
+  if (process.platform === 'linux') {
+    const symbolsPartial = path.join(out, `${SYMBOLS_DIR}.partial`)
+    fs.rmSync(symbolsPartial, { recursive: true, force: true })
+    fs.mkdirSync(symbolsPartial, { recursive: true })
+    for (const name of [EXECUTABLE, BACKEND, BRIDGE]) {
+      const file = path.join(partial, name)
+      if (!fs.existsSync(file)) continue
+      const debugFile = path.join(symbolsPartial, `${name}.debug`)
+      const args = splitAndStripElfArgs({ binary: file, debugFile })
+      run('objcopy', args.extract)
+      fs.chmodSync(debugFile, 0o644)
+      run('objcopy', args.strip)
+      symbolsWritten = true
+    }
+    fs.rmSync(symbolsDir, { recursive: true, force: true })
+    fs.renameSync(symbolsPartial, symbolsDir)
+  }
+
   fs.writeFileSync(path.join(partial, DESKTOP_FILE), desktopEntryText({ version }))
   const appRun = path.join(partial, APP_RUN)
   fs.writeFileSync(appRun, appRunScript())
@@ -319,6 +344,9 @@ async function main() {
   for (const warning of warnings) console.warn(`[package-gpui-linux] ${warning}`)
   console.log(`[package-gpui-linux] ${packageRoot} (${version}, unsigned)`)
   console.log(`[package-gpui-linux] binaries from ${binaries}`)
+  if (symbolsWritten) {
+    console.log(`[package-gpui-linux] symbols in ${symbolsDir}`)
+  }
   console.log(
     `[package-gpui-linux] run on Linux: "${path.join(packageRoot, EXECUTABLE)}" --profile <dir>`
   )

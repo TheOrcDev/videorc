@@ -145,3 +145,29 @@ opt-level = 2
 # they multiply dev CPU several-fold. Optimizing them costs one cached rebuild.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Plan 280 (app size): keep line-table debuginfo in release builds so crash
+# reports stay symbolicatable after packaging splits symbols outside the
+# bundle (Windows emits .pdb beside the .exe; macOS and Linux packagers split
+# .dSYM / .debug into a sibling symbols/ folder and strip the shipped copies).
+# Keep panic = "unwind": app_crash_log.rs (panic_is_fatal) and process.rs rely
+# on tokio worker panics unwinding without killing the app or leaking the
+# backend child process.
+[profile.release]
+debug = "line-tables-only"
+
+# Plan 280: optimize cold UI, view-model, design-kit and wire-protocol crates
+# for size ("s") while keeping hot media/compositor/preview/GPU crates
+# (videorc-backend, videorc-preview, videorc-gpu-import, videorc-preview-ring,
+# gpui, wgpu, naga, image, swash, tiny-skia, rnnoise) at opt-level 3.
+[profile.release.package.videorc-app]
+opt-level = "s"
+
+[profile.release.package.videorc-app-core]
+opt-level = "s"
+
+[profile.release.package.videorc-kit]
+opt-level = "s"
+
+[profile.release.package.videorc-protocol]
+opt-level = "s"

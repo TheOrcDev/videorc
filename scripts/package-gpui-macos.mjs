@@ -33,11 +33,13 @@ import {
   BACKEND,
   BRIDGE,
   EXECUTABLE,
+  SYMBOLS_DIR,
   bundleCopies,
   createBundleSymlinks,
   infoPlistValues,
   matchesFilter,
-  plistXml
+  plistXml,
+  splitAndStripMachOArgs
 } from './lib/gpui-macos-bundle.mjs'
 import { minosProblems, minosSummary } from './lib/macos-minos.mjs'
 import { scanApp } from './check-macos-minos.mjs'
@@ -184,6 +186,33 @@ function main() {
     }
   }
 
+  // Plan 280: split DWARF symbols into `<out>/symbols/<name>.dSYM` (outside
+  // Videorc.app) and strip local symbols (`strip -x`) from the staged Mach-O
+  // executables before signing. Apple's `strip -x` rewrites the arm64
+  // linker-signed ad-hoc signature cleanly so unsigned local runs keep working.
+  const symbolsDir = path.join(out, SYMBOLS_DIR)
+  const symbolsPartial = path.join(out, `${SYMBOLS_DIR}.partial`)
+  fs.rmSync(symbolsPartial, { recursive: true, force: true })
+  fs.mkdirSync(symbolsPartial, { recursive: true })
+  const sourceByName = {
+    [EXECUTABLE]: path.join(binaries, EXECUTABLE),
+    [BACKEND]: path.join(binaries, BACKEND),
+    [BRIDGE]: bridge
+  }
+  for (const name of [EXECUTABLE, BACKEND, BRIDGE]) {
+    const file = path.join(contents, 'MacOS', name)
+    if (!fs.existsSync(file)) continue
+    const dsymPath = path.join(symbolsPartial, `${name}.dSYM`)
+    const prebuiltDsym = `${sourceByName[name]}.dSYM`
+    const args = splitAndStripMachOArgs({ binary: file, dsymPath })
+    if (fs.existsSync(prebuiltDsym)) {
+      fs.cpSync(prebuiltDsym, dsymPath, { recursive: true })
+    } else {
+      execFileSync('/usr/bin/dsymutil', args.dsymutil, { stdio: 'pipe' })
+    }
+    execFileSync('/usr/bin/strip', args.strip, { stdio: 'pipe' })
+  }
+
   const plist = path.join(contents, 'Info.plist')
   fs.writeFileSync(plist, plistXml(values))
   fs.writeFileSync(path.join(contents, 'PkgInfo'), 'APPL????')
@@ -206,10 +235,13 @@ function main() {
 
   fs.rmSync(app, { recursive: true, force: true })
   fs.renameSync(partial, app)
+  fs.rmSync(symbolsDir, { recursive: true, force: true })
+  fs.renameSync(symbolsPartial, symbolsDir)
 
   for (const warning of warnings) console.warn(`[package-gpui-macos] ${warning}`)
   console.log(`[package-gpui-macos] ${app} (${values.CFBundleShortVersionString}, unsigned)`)
   console.log(`[package-gpui-macos] binaries from ${binaries}`)
+  console.log(`[package-gpui-macos] symbols in ${symbolsDir}`)
   console.log(
     `[package-gpui-macos] run: "${path.join(app, 'Contents/MacOS', EXECUTABLE)}" --profile <dir>`
   )

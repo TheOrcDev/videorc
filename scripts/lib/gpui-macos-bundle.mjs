@@ -24,6 +24,7 @@ import path from 'node:path'
 import { MACOS_MINIMUM_SYSTEM_VERSION } from './macos-minos.mjs'
 
 export const APP_NAME = 'Videorc'
+export const SYMBOLS_DIR = 'symbols'
 export const BUNDLE_ID = 'dev.theorcdev.videorc'
 export const EXECUTABLE = 'Videorc'
 export const BACKEND = 'videorc-backend'
@@ -253,6 +254,20 @@ export function createBundleSymlinks(contentsDir, links = bundleSymlinks(), fsOp
     created.push(link)
   }
   return created
+}
+
+/**
+ * Plan 280: `dsymutil` and `strip` arguments to split DWARF symbols into a
+ * sibling `.dSYM` bundle outside `Videorc.app` and strip local symbols (`-x`)
+ * from the staged Mach-O binary before signing. Pure.
+ */
+export function splitAndStripMachOArgs({ binary, dsymPath }) {
+  if (!binary || typeof binary !== 'string') throw new Error('binary path is required')
+  if (!dsymPath || typeof dsymPath !== 'string') throw new Error('dsymPath is required')
+  return {
+    dsymutil: [binary, '-o', dsymPath],
+    strip: ['-x', binary]
+  }
 }
 
 /**

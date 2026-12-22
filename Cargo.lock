@@ -8381,6 +8381,7 @@ name = "videorc-app-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "backtrace",
  "chrono",
  "crc32c",
  "futures-util",

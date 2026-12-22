@@ -29,6 +29,7 @@ export { matchesFilter }
 
 export const APP_NAME = 'Videorc'
 export const PACKAGE_DIR = 'Videorc'
+export const SYMBOLS_DIR = 'symbols'
 export const EXECUTABLE = 'Videorc'
 export const BACKEND = 'videorc-backend'
 export const BRIDGE = 'videorc-mcp'
@@ -229,6 +230,20 @@ export function mksquashfsArgs({ stageDir, output, offset }) {
     '-no-xattrs',
     '-no-fragments'
   ]
+}
+
+/**
+ * Plan 280: `objcopy` arguments to split debug/symbol tables into an external
+ * `.debug` file (keeping the matching GNU Build ID on both sides) and strip
+ * the packaged ELF binary. Pure.
+ */
+export function splitAndStripElfArgs({ binary, debugFile }) {
+  if (!binary || typeof binary !== 'string') throw new Error('binary path is required')
+  if (!debugFile || typeof debugFile !== 'string') throw new Error('debugFile path is required')
+  return {
+    extract: ['--only-keep-debug', binary, debugFile],
+    strip: ['--strip-all', binary]
+  }
 }
 
 /**
