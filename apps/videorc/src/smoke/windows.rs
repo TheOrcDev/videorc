@@ -49,6 +49,7 @@ pub const WINDOW_COMMANDS: &[&str] = &[
     "notes-window-open",
     #[cfg(debug_assertions)]
     "notes-window-parity-seed",
+    "notes-window-play",
     "notes-window-save-document",
     "notes-window-set-bounds",
     #[cfg(debug_assertions)]
@@ -203,6 +204,16 @@ fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value
             let mut answer = notes_state(None, cx);
             answer["flush"] = flush;
             Ok(answer)
+        }
+        // Plan 281: Notes playing its text. `action` as the window's own
+        // controls do it; the answer is the player's state.
+        "notes-window-play" => {
+            let view = notes::window::view(cx).ok_or(NOTES_CLOSED)?;
+            view.update(cx, |notes, window, cx| {
+                notes.smoke_play(params, window, cx)?;
+                Ok::<_, String>(notes.smoke_play_state(window, cx))
+            })
+            .map_err(|_| NOTES_CLOSED.to_string())?
         }
         "notes-window-save-document" => {
             let text = match params.get("text") {

@@ -125,6 +125,7 @@ pub const ELECTRON_SMOKE_COMMAND_NAMES: &[&str] = &[
     "native-preview-surface-status",
     "notes-window-close",
     "notes-window-open",
+    "notes-window-play",
     "notes-window-save-document",
     "notes-window-set-bounds",
     "notes-window-state",

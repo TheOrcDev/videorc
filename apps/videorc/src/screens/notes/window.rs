@@ -9,7 +9,8 @@ use gpui_base::input::{Escape, InputEvent};
 use videorc_app_core::desktop::capture_protection::{ProtectionResult, WindowRole};
 use videorc_app_core::notes::{
     self, ARIA_LABEL, CAPTURE_EXPOSED_BODY, CAPTURE_EXPOSED_TITLE, FontScale, HIDDEN_FROM_CAPTURE,
-    LOAD_FAILED, PLACEHOLDER, PinError, RETRY, SAVE_FAILED, SaveState, TEXT_SIZE, WINDOW_NAME,
+    LOAD_FAILED, PLACEHOLDER, PLAY, PLAY_EMPTY, PinError, RETRY, SAVE_FAILED, SaveState, TEXT_SIZE,
+    WINDOW_NAME,
 };
 use videorc_kit::{
     alert::{Alert, AlertVariant},
@@ -26,6 +27,7 @@ use videorc_kit::{
 };
 
 use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, NotesFrame};
+use super::play::{self, Play, PlayNotes};
 use crate::app::hide::{HideFromStream, when_armed};
 use crate::app::menus::ToggleNotes;
 use crate::platform;
@@ -58,6 +60,7 @@ pub fn install(cx: &mut App, frame: NotesFrame, app_id: &'static str) {
         #[cfg(debug_assertions)]
         flush_count: 0,
     });
+    play::bind_keys(cx);
     cx.on_action(|_: &ToggleNotes, cx| cx.defer(toggle));
     cx.on_window_closed(|cx, id| {
         let open = cx.global_mut::<Open>();
@@ -149,8 +152,7 @@ pub fn agent_notes(
                 let Some(next) = next_text(&current) else {
                     return Ok(current);
                 };
-                this.text
-                    .update(cx, |state, cx| state.set_value(next.clone(), window, cx));
+                this.replace_text(next.clone(), window, cx);
                 this.flush_save(cx);
                 match this.save {
                     SaveState::Failed => Err(SAVE_FAILED.to_string()),
@@ -221,6 +223,9 @@ pub fn show(cx: &mut App) {
     let mut options = window::options(WINDOW_NAME, bounds);
     options.window_min_size = Some(min_size);
     options.app_id = Some(app_id.into());
+    // Notes is read while another app is in front: GPUI would halve its frames
+    // then. It draws only while its text moves, and never over 60 a second.
+    options.inactive_frame_interval = None;
     // On a Mac, Videorc's own capture leaves Notes out by its window number,
     // which exists only once the window does: open it off screen, and show it
     // when the capture knows it.
@@ -256,17 +261,21 @@ fn reveal_when_armed(window: WindowHandle<Notes>, cx: &mut App) {
 }
 
 pub struct Notes {
-    frame: NotesFrame,
-    text: gpui::Entity<TextareaState>,
-    scale: FontScale,
+    pub(super) frame: NotesFrame,
+    pub(super) text: gpui::Entity<TextareaState>,
+    pub(super) scale: FontScale,
     save: SaveState,
-    load_failed: bool,
-    capture_protected: bool,
+    pub(super) load_failed: bool,
+    pub(super) capture_protected: bool,
     /// The system took the window's own protection when it was made.
     system_protected: bool,
     /// On screen, or allowed there ([`OPENS_OFF_SCREEN`]).
     revealed: bool,
-    pinned: bool,
+    /// The text plays (plan 281) instead of being edited.
+    pub(super) play: Option<Play>,
+    /// Said yes to playing in a window the system can't hide, this run.
+    pub(super) exposure_accepted: bool,
+    pub(super) pinned: bool,
     pin_error: Option<PinError>,
     #[cfg(debug_assertions)]
     smoke_force_save_failure: bool,
@@ -277,7 +286,7 @@ pub struct Notes {
 }
 
 impl Notes {
-    fn new(frame: NotesFrame, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(frame: NotesFrame, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prefs = frame.prefs();
         let (loaded_text, scale, load_failed) = match notes::load(&prefs) {
             Ok((text, scale)) => (text, scale, false),
@@ -310,15 +319,20 @@ impl Notes {
             let _ = this.update(cx, |notes, cx| notes.flush_save(cx));
             true
         });
-        let text_sub = cx.subscribe(&text, |this, state, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                let value = notes::clamp_text(&state.read(cx).value());
-                this.queue_save(value, cx);
-            }
-            if matches!(event, InputEvent::Blur) {
-                this.flush_save(cx);
-            }
-        });
+        let text_sub = cx.subscribe_in(
+            &text,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.played_text_changed(window, cx);
+                    let value = notes::clamp_text(&state.read(cx).value());
+                    this.queue_save(value, cx);
+                }
+                if matches!(event, InputEvent::Blur) {
+                    this.flush_save(cx);
+                }
+            },
+        );
         let capture = HideFromStream::apply(window, WindowRole::Notes, true, cx);
         let capture_protected = matches!(
             capture,
@@ -338,6 +352,8 @@ impl Notes {
             capture_protected,
             system_protected: capture_protected,
             revealed: !OPENS_OFF_SCREEN,
+            play: None,
+            exposure_accepted: false,
             pinned,
             pin_error,
             #[cfg(debug_assertions)]
@@ -439,7 +455,20 @@ impl Notes {
         }
     }
 
-    fn set_scale(&mut self, scale: FontScale, cx: &mut Context<Self>) {
+    /// The whole text, set by the app itself (an agent, a smoke). The editor
+    /// says nothing about it, so the playing page is told here.
+    pub(super) fn replace_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.text
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.played_text_changed(window, cx);
+    }
+
+    pub(super) fn set_scale(&mut self, scale: FontScale, cx: &mut Context<Self>) {
         self.scale = scale;
         let value = notes::clamp_text(&self.text.read(cx).value());
         self.queue_save(value, cx);
@@ -518,7 +547,20 @@ impl Notes {
             "text": self.text.read(cx).value().to_string(),
             "windowId": platform::current().capture_window_id(window),
             "sharingType": smoke_sharing_type(window),
+            "playing": self.play.is_some(),
         })
+    }
+
+    /// `notes-window-play`'s answer.
+    pub fn smoke_play_state(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        match &self.play {
+            Some(play) => play.smoke_state(window, cx),
+            None => serde_json::json!({ "state": "editing" }),
+        }
     }
 
     /// `notes-window-set-capture-protection {enabled}` (debug builds only): the window's OS sharing type, which is all
@@ -554,8 +596,7 @@ impl Notes {
         }
         if let Some(text) = text {
             let text = notes::clamp_text(&text);
-            self.text
-                .update(cx, |state, cx| state.set_value(text, window, cx));
+            self.replace_text(text, window, cx);
         }
         self.flush_save(cx);
         match self.save {
@@ -564,7 +605,7 @@ impl Notes {
         }
     }
 
-    fn set_pinned(&mut self, pinned: bool, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn set_pinned(&mut self, pinned: bool, window: &Window, cx: &mut Context<Self>) {
         let previous = self.pinned;
         self.pinned = pinned;
         self.pin_error = None;
@@ -646,10 +687,20 @@ use crate::app::tab_focus::TabRoot as _;
 
 impl Render for Notes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.play.is_some() {
+            let play = self.render_play(window, cx);
+            return div()
+                .size_full()
+                .tab_root(cx)
+                .child(WindowFrame::new().child(play))
+                .into_any_element();
+        }
         let t = theme::resolve(None, window, cx);
         let mac = cfg!(target_os = "macos");
         let scale = self.scale;
-        let words = notes::words_label(notes::word_count(&self.text.read(cx).value()));
+        let count = notes::word_count(&self.text.read(cx).value());
+        let empty = count == 0;
+        let words = notes::words_label(count);
         let save_words = self.save.words();
         let pinned = self.pinned;
         let pin_error = self.pin_error;
@@ -695,6 +746,10 @@ impl Render for Notes {
                     .option(
                         Segment::new(FontScale::Lg.id(), FontScale::Lg.label())
                             .tooltip(FontScale::Lg.aria_label()),
+                    )
+                    .option(
+                        Segment::new(FontScale::Xl.id(), FontScale::Xl.letter())
+                            .tooltip(FontScale::Xl.aria_label()),
                     )
                     .on_change({
                         let this = this.clone();
@@ -744,6 +799,8 @@ impl Render for Notes {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
+            .key_context(play::EDIT_CONTEXT)
+            .on_action(cx.listener(|this, _: &PlayNotes, window, cx| this.play(window, cx)))
             .font_family(FONT);
         #[cfg(debug_assertions)]
         if let Some(marker) = smoke_marker() {
@@ -751,7 +808,16 @@ impl Render for Notes {
         }
         root = root
             .child(crate::app::titlebar::wrap_header(
-                WindowHeader::new(WINDOW_NAME).mac(mac),
+                WindowHeader::new(WINDOW_NAME).mac(mac).child(
+                    crate::app::titlebar::stop_double_click(
+                        Button::new("notes-play")
+                            .label(PLAY)
+                            .icon(IconName::PlayFill)
+                            .disabled(self.load_failed || empty)
+                            .tooltip_with_action(if empty { PLAY_EMPTY } else { PLAY }, &PlayNotes)
+                            .on_click(cx.listener(|this, _, window, cx| this.play(window, cx))),
+                    ),
+                ),
             ))
             .child(
                 notes_body(
@@ -854,6 +920,7 @@ impl Render for Notes {
             .size_full()
             .tab_root(cx)
             .child(WindowFrame::new().child(root.child(status)))
+            .into_any_element()
     }
 }
 

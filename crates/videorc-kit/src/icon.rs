@@ -338,7 +338,7 @@ impl IconName {
         }
     }
 
-    fn bytes(self) -> &'static [u8] {
+    pub(crate) fn bytes(self) -> &'static [u8] {
         match self {
             IconName::MagnifyingGlass => include_bytes!("../icons/magnifying-glass.svg"),
             IconName::Bell => include_bytes!("../icons/bell.svg"),
