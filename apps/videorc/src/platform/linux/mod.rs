@@ -26,6 +26,8 @@ pub mod contrast;
 pub mod desktop;
 pub mod front_app;
 mod inhibit;
+#[cfg(target_env = "gnu")]
+pub mod memory;
 pub mod secrets;
 pub mod shortcuts;
 pub mod v4l2loopback;

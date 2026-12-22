@@ -85,6 +85,8 @@ embed-resource = "3.0.12"
 # `settings`: the desktop's contrast preference (`platform/linux/contrast.rs`).
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts", "settings"] }
 futures-util = "0.3"
+# The allocator's threshold for large blocks (`platform/linux/memory.rs`).
+libc = "0.2"
 # Follow the app in front on X11 (`_NET_ACTIVE_WINDOW`); same crate the
 # preview's X11 child already uses. `screensaver`: the watchdog's
 # still-there idle time on X11 (`platform/idle.rs`).

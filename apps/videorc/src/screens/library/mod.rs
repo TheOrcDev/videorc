@@ -240,10 +240,12 @@ impl LibraryScreen {
                 if entity
                     .update(cx, |this, cx| {
                         let data = this.core.data();
-                        this.posters.update(cx, |posters, _| {
-                            posters.keep(POSTER_USER, |id| {
-                                data.sessions.iter().any(|row| row.id == id)
-                            })
+                        this.posters.update(cx, |posters, cx| {
+                            posters.keep(
+                                POSTER_USER,
+                                |id| data.sessions.iter().any(|row| row.id == id),
+                                cx,
+                            )
                         });
                         cx.notify();
                     })
