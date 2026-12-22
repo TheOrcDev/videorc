@@ -245,6 +245,53 @@ fn camera_and_screen_off_is_a_voice_take() {
     );
 }
 
+/// 0.39.11 on a PC without a camera: nobody ever picked Off there, so Screen
+/// set to None kept Record blocked and asked for a screen. No camera in use is
+/// a voice take however it came about, on every preset.
+#[test]
+fn no_camera_and_screen_off_is_a_voice_take_without_picking_off() {
+    let mut none_there = idle();
+    for sources in [
+        // No camera was ever connected.
+        json!({ "captureOff": true }),
+        json!({ "captureOff": true, "cameraOff": false, "cameraId": "" }),
+        // The saved camera is unplugged.
+        json!({ "captureOff": true, "wantedCameraId": "camera:1", "wantedCameraName": "Cam" }),
+    ] {
+        for preset in [
+            "screen-camera",
+            "side-by-side",
+            "camera-only",
+            "screen-only",
+        ] {
+            none_there.settings.capture_doc["layout"] = json!({ "layoutPreset": preset });
+            none_there.settings.capture_doc["sources"] = sources.clone();
+            assert_eq!(
+                record_blocked_reason(&none_there, &none()).as_deref(),
+                Some(start_blocked_copy::NOTHING_TO_RECORD),
+                "{preset} {sources}"
+            );
+            none_there.settings.capture_doc["sources"]["microphoneId"] = json!("microphone:1");
+            assert_eq!(
+                record_blocked_reason(&none_there, &none()),
+                None,
+                "{preset} {sources}"
+            );
+            assert_eq!(
+                live_stream_blocked_reason(&none_there, &none()).as_deref(),
+                Some(start_blocked_copy::VOICE_TAKE_NO_LIVE),
+                "{preset} {sources}"
+            );
+        }
+    }
+    // Before Screen is set to None, nothing chosen is still not a voice take.
+    none_there.settings.capture_doc["sources"] = json!({ "microphoneId": "microphone:1" });
+    assert_ne!(
+        live_stream_blocked_reason(&none_there, &none()).as_deref(),
+        Some(start_blocked_copy::VOICE_TAKE_NO_LIVE)
+    );
+}
+
 /// W50: Camera off on a layout that shows a screen records the screen, as
 /// the Preview shows it; Record and Go Live are both free.
 #[test]
@@ -374,9 +421,17 @@ fn the_empty_preview_says_why_only_when_the_scene_shows_nothing() {
         preview_empty_reason(&off, clear).as_deref(),
         Some(start_blocked_copy::VOICE_TAKE_NO_LIVE)
     );
-    // Screen only, with Screen set to None: nothing to show either.
+    // The same card on a computer with no camera, where nobody picked Off.
+    off.settings.capture_doc["sources"] =
+        json!({ "captureOff": true, "microphoneId": "microphone:1" });
+    assert_eq!(
+        preview_empty_reason(&off, clear).as_deref(),
+        Some(start_blocked_copy::VOICE_TAKE_NO_LIVE)
+    );
+    // Screen only, with Screen set to None and a camera on: nothing to show
+    // either.
     off.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-only" });
-    off.settings.capture_doc["sources"] = json!({ "captureOff": true });
+    off.settings.capture_doc["sources"] = json!({ "captureOff": true, "cameraId": "camera:1" });
     assert_eq!(
         preview_empty_reason(&off, clear).as_deref(),
         Some(source_off_copy::SCREEN)
