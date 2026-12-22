@@ -2174,6 +2174,19 @@ impl CompositorLiveSources {
         self.last_screen_frame.clone()
     }
 
+    /// The capture's last word on `frame`, and on no other picture: a leg
+    /// may still draw an older one than the newest read. A picture held
+    /// across a switch keeps the last word it got, so it ages from there, and
+    /// a next target that never delivers reads as late.
+    fn screen_confirmed_at(
+        &self,
+        frame: Option<&FrameHandle<PreviewScreenPixelFormat>>,
+    ) -> Option<Instant> {
+        let newest = self.last_screen_frame.as_ref()?;
+        self.last_screen_confirmed_at
+            .filter(|_| frame.is_some_and(|frame| frame.as_ptr() == newest.as_ptr()))
+    }
+
     /// Whether the frame on air came from the adopted capture generation
     /// (plan 210 S3). A held frame draws, but it is no evidence that the
     /// adopted source delivers, and never a fingerprint for it.
@@ -9208,6 +9221,9 @@ async fn run_synthetic_compositor_loop(
                             &sources,
                             live_sources
                                 .last_screen_confirmed_at
+                                // A picture held from the target before is
+                                // not the one this status is about.
+                                .filter(|_| live_sources.screen_frame_is_current())
                                 .map(|at| at.elapsed().as_millis() as u64),
                             fallback_frame_age_ms,
                         )
@@ -12611,7 +12627,7 @@ fn publish_compositor_frame(
     let current_at = content_current_at(
         captured_at,
         primary_camera_frame.is_none() && primary_screen_frame.is_some(),
-        live_sources.last_screen_confirmed_at,
+        live_sources.screen_confirmed_at(primary_screen_frame),
     );
     // Default to the platform-appropriate CPU state: on macOS, not reaching
     // the Metal path is a genuine fallback (kept honest with a reason below);
@@ -25597,27 +25613,11 @@ mod tests {
         assert!(sources.latest_screen_frame(true).is_some());
         assert!(!sources.take_late_read(), "the read got the newest picture");
         let source = sources.screen.clone().expect("screen source");
-        let frame_captured_at = |captured_at| {
-            crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
-                storage: crate::frame_store::FrameStorage::untracked(),
-                sequence: 1,
-                width: 1,
-                height: 1,
-                pixel_format: PreviewScreenPixelFormat::Bgra8,
-                metadata: (),
-                bytes: vec![0, 0, 0, 255],
-                source_iosurface: None,
-                source_pixel_buffer: None,
-                source_d3d11_texture: None,
-                recycle_pool: None,
-                captured_at,
-            })
-        };
 
         // Dated ahead, so a slow test machine never ages it into a blocking
         // read, which would wait for the lock held right here.
         sources.last_screen_frame =
-            Some(frame_captured_at(Instant::now() + Duration::from_secs(60)));
+            Some(tiny_screen_frame(Instant::now() + Duration::from_secs(60)));
         let publishing = source.hold_store_for_test();
         assert!(sources.latest_screen_frame(true).is_some());
         drop(publishing);
@@ -25625,7 +25625,7 @@ mod tests {
         assert!(!sources.take_late_read(), "a late read counts for one tick");
 
         // An older picture: the tick waits for the lock and gets the newest.
-        sources.last_screen_frame = Some(frame_captured_at(
+        sources.last_screen_frame = Some(tiny_screen_frame(
             Instant::now() - COMPOSITOR_LIVE_SOURCE_CONTENDED_RECOVERY_AFTER * 2,
         ));
         let (locked, is_locked) = std::sync::mpsc::channel();
@@ -25639,6 +25639,23 @@ mod tests {
         assert!(sources.latest_screen_frame(true).is_some());
         capture.join().expect("capture thread");
         assert!(!sources.take_late_read(), "the miss was made good");
+    }
+
+    fn tiny_screen_frame(captured_at: Instant) -> FrameHandle<PreviewScreenPixelFormat> {
+        crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
+            storage: crate::frame_store::FrameStorage::untracked(),
+            sequence: 1,
+            width: 1,
+            height: 1,
+            pixel_format: PreviewScreenPixelFormat::Bgra8,
+            metadata: (),
+            bytes: vec![0, 0, 0, 255],
+            source_iosurface: None,
+            source_pixel_buffer: None,
+            source_d3d11_texture: None,
+            recycle_pool: None,
+            captured_at,
+        })
     }
 
     /// The Preview's delay on a screen that doesn't change: the age of its
@@ -25685,8 +25702,28 @@ mod tests {
             captured_at
         );
 
+        // The word is about that picture only: a leg that still draws an
+        // older one gets none.
+        let on_air = sources.last_screen_frame.clone();
+        assert_eq!(sources.screen_confirmed_at(on_air.as_ref()), confirmed_at);
+        let older = Some(tiny_screen_frame(captured_at));
+        assert_eq!(sources.screen_confirmed_at(older.as_ref()), None);
+
+        // A switch to a window that never delivers: the picture before holds
+        // and ages from the last word about it, whatever the capture says.
+        crate::preview_screen::test_swap_live_screen_generation(&state, "window:next:1", 42).await;
+        let (mut sources, _, _) = sources.refresh_sources_nonblocking(&state);
+        crate::preview_screen::test_confirm_screen_current(&state, now).await;
+        assert_eq!(delay(read(&mut sources)), Duration::from_millis(20));
+        assert!(!sources.screen_frame_is_current());
+        assert_eq!(
+            sources.screen_confirmed_at(on_air.as_ref()),
+            confirmed_at,
+            "nothing vouches for it from here on"
+        );
+
         // The next target starts without the word about the one before.
-        crate::preview_screen::test_advance_live_screen_generation(&state, 42).await;
+        crate::preview_screen::test_advance_live_screen_generation(&state, 43).await;
         let (mut sources, _, _) = sources.refresh_sources_nonblocking(&state);
         assert_eq!(read(&mut sources), None);
     }

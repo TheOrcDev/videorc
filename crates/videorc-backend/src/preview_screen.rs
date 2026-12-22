@@ -1158,8 +1158,12 @@ pub struct PreviewScreenShared {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     direct_d3d11_consumers: usize,
     capture_callback_count: u64,
-    /// When the capture last said nothing changed since its newest picture.
+    /// When the capture last vouched for the picture in `frame_store`
+    /// ([`note_picture_current`]).
     confirmed_current_at: Option<Instant>,
+    /// The capture's newest picture was lost on its way here, so the one
+    /// stored (or held) is older than what the capture calls unchanged.
+    newest_frame_lost: bool,
     frames_captured: u64,
     dropped_frames: u64,
     frame_statuses: ScreenCaptureFrameStatusCounts,
@@ -1342,6 +1346,7 @@ fn publish_gated_bgra_frame_at(
 ) -> Vec<u8> {
     let frame_len = bytes.len();
     let generation = guard.capture_generation;
+    guard.newest_frame_lost = false;
     match admit_screen_frame_at(guard.privacy.view(), &mut guard.privacy_cursor, time) {
         ScreenFrameAdmission::Publish => {
             guard.held_live = None;
@@ -1382,6 +1387,7 @@ fn publish_gated_bgra_frame_at(
             guard.frame_store.checkout_overwrite_buffer(frame_len)
         }
         ScreenFrameAdmission::Hold => {
+            note_hidden_still_current(guard, captured_at);
             let previous = hold_live_frame(
                 guard,
                 HeldLiveFrame {
@@ -1518,6 +1524,30 @@ fn frost_cpu_store_now(guard: &mut PreviewScreenShared) -> bool {
     true
 }
 
+/// A complete picture the capture delivered but nobody can use: the stored
+/// one is no longer the newest.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn lose_screen_frame(shared: &StdMutex<PreviewScreenShared>) {
+    let mut guard = shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+    guard.newest_frame_lost = true;
+}
+
+/// A picture [`frame_capture_generation`] discarded. Before the next target
+/// began it may have been the running target's newest; after that it is a
+/// straggler of the one before and says nothing about the picture stored.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn note_discarded_swap_frame(guard: &mut PreviewScreenShared) {
+    if guard
+        .swap_attribution
+        .is_some_and(|swap| guard.capture_generation != swap.next_generation)
+    {
+        guard.newest_frame_lost = true;
+    }
+}
+
 /// The show RPC's half for the CPU store: publish the held live frame at
 /// once, unless the capture already published a newer live one.
 fn release_cpu_store_now(guard: &mut PreviewScreenShared) -> bool {
@@ -1578,15 +1608,47 @@ fn confirm_cpu_store_current(
     release_cpu_store_now(guard).then_some(waited)
 }
 
-/// A capture callback that carried no frame: the newest picture still is the
-/// screen at `evidence_at`. The Preview's delay is measured from here, and a
-/// show waiting on that proof publishes ([`confirm_cpu_store_current`]).
+/// The picture in the store is what its source shows at `evidence_at`: the
+/// Preview's delay is measured from here. Only for a picture of the running
+/// target, and never while a swap to the next target is in flight (the word
+/// may be about either), nor when the newest picture was lost. While hidden
+/// a lost picture doesn't matter: the still is the right one.
+///
+/// A swap counts as over once the next target's generation began. Its
+/// [`SwapAttribution`] lives on for some frames, which a still window never
+/// sends.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn note_picture_current(guard: &mut PreviewScreenShared, evidence_at: Instant) {
+    let swap_in_flight = guard
+        .swap_attribution
+        .is_some_and(|swap| guard.capture_generation != swap.next_generation);
+    if swap_in_flight
+        || guard.latest_frame_generation != guard.capture_generation
+        || (guard.newest_frame_lost && !guard.privacy.view().hidden)
+    {
+        return;
+    }
+    guard.confirmed_current_at = guard.confirmed_current_at.max(Some(evidence_at));
+}
+
+/// A live frame held back while hidden: the capture runs, and the still is
+/// the right picture. A screen that keeps moving sends no idle callback to
+/// say so. A frame held back after a Show says nothing: the still waits then.
+fn note_hidden_still_current(guard: &mut PreviewScreenShared, evidence_at: Instant) {
+    if guard.privacy.view().hidden {
+        note_picture_current(guard, evidence_at);
+    }
+}
+
+/// A capture callback that carried no frame: nothing changed on the screen
+/// at `evidence_at` since the last one. A show waiting on that proof
+/// publishes ([`confirm_cpu_store_current`]).
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn confirm_screen_current_at(shared: &Arc<StdMutex<PreviewScreenShared>>, evidence_at: Instant) {
     let mut guard = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.confirmed_current_at = guard.confirmed_current_at.max(Some(evidence_at));
+    note_picture_current(&mut guard, evidence_at);
     if guard.held_live.is_none() {
         return;
     }
@@ -9005,29 +9067,20 @@ mod macos {
         }
 
         let Some(pixel_buffer) = (unsafe { sample_buffer.image_buffer() }) else {
-            let mut guard = shared
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+            lose_screen_frame(shared);
             return;
         };
 
         let pixel_format = CVPixelBufferGetPixelFormatType(&pixel_buffer);
         if pixel_format != kCVPixelFormatType_32BGRA {
-            let mut guard = shared
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+            lose_screen_frame(shared);
             return;
         }
 
         let width = CVPixelBufferGetWidth(&pixel_buffer) as u32;
         let height = CVPixelBufferGetHeight(&pixel_buffer) as u32;
         if width == 0 || height == 0 {
-            let mut guard = shared
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+            lose_screen_frame(shared);
             return;
         }
 
@@ -9065,10 +9118,7 @@ mod macos {
             };
             let pixel_buffer_lock_ms = lock_started_at.elapsed().as_secs_f64() * 1000.0;
             if lock_result != 0 {
-                let mut guard = shared
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+                lose_screen_frame(shared);
                 return;
             }
 
@@ -9078,10 +9128,7 @@ mod macos {
                 unsafe {
                     CVPixelBufferUnlockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags::ReadOnly)
                 };
-                let mut guard = shared
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+                lose_screen_frame(shared);
                 return;
             }
 
@@ -9123,8 +9170,10 @@ mod macos {
         // came from; a straggler of the previous target after the next
         // one began is discarded, never published over its first frame.
         let Some(generation) = frame_capture_generation(&mut guard, screen_rect) else {
+            note_discarded_swap_frame(&mut guard);
             return;
         };
+        guard.newest_frame_lost = false;
         let now = Instant::now();
         guard.frames_captured = guard.frames_captured.saturating_add(1);
         guard.frames_in_window = guard.frames_in_window.saturating_add(1);
@@ -9179,6 +9228,7 @@ mod macos {
                 );
             }
             ScreenFrameAdmission::Hold => {
+                note_hidden_still_current(&mut guard, captured_at);
                 hold_live_frame(
                     &mut guard,
                     HeldLiveFrame {
@@ -10938,6 +10988,104 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(on_air(&shared).bytes, privacy_white());
+    }
+
+    /// The Preview's delay is measured from the capture's last word, so the
+    /// word must be about the picture stored, and about no other.
+    #[test]
+    fn the_capture_vouches_only_for_the_picture_stored() {
+        let gate = Arc::new(ScreenPrivacyGate::default());
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::with_privacy(
+            Arc::clone(&gate),
+        )));
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let picture = |sequence: u64, captured_at: Instant| {
+            publish_gated_bgra_frame(
+                &mut shared.lock().unwrap(),
+                sequence,
+                PRIVACY_W,
+                PRIVACY_H,
+                privacy_white(),
+                captured_at,
+            );
+        };
+        let idle = |ms: u64| {
+            confirm_screen_current_at(&shared, at(ms));
+            shared.lock().unwrap().confirmed_current_at
+        };
+        shared.lock().unwrap().capture_generation = 1;
+
+        // Nothing stored yet: nothing to vouch for.
+        assert_eq!(idle(1), None);
+        picture(1, at(2));
+        assert_eq!(idle(3), Some(at(3)));
+
+        // The newest picture was lost: "unchanged" is about that one, until
+        // the next arrives.
+        lose_screen_frame(&shared);
+        assert_eq!(idle(4), Some(at(3)));
+        picture(2, at(5));
+        assert_eq!(idle(6), Some(at(6)));
+
+        // A swap in flight: the word may be about either target. A frame
+        // nobody can attribute may have been this target's newest.
+        let swap = SwapAttribution {
+            next_generation: 2,
+            next_rect: Some((0.0, 0.0, 10.0, 10.0)),
+            previous_generation: 1,
+            previous_rect: Some((50.0, 0.0, 10.0, 10.0)),
+            frames_left: 0,
+        };
+        {
+            let mut guard = shared.lock().unwrap();
+            arm_capture_generation(&mut guard, swap);
+            assert_eq!(frame_capture_generation(&mut guard, None), None);
+            note_discarded_swap_frame(&mut guard);
+        }
+        assert_eq!(idle(7), Some(at(6)));
+        disarm_capture_generation(&mut shared.lock().unwrap());
+        assert_eq!(idle(8), Some(at(6)));
+        picture(3, at(9));
+        assert_eq!(idle(10), Some(at(10)));
+
+        // The next target began and has sent nothing: a late word is about
+        // the target before, and one that hangs is never vouched for.
+        {
+            let mut guard = shared.lock().unwrap();
+            arm_capture_generation(&mut guard, swap);
+            begin_capture_generation(&mut guard, 2);
+        }
+        assert_eq!(idle(11), None);
+        // A still window sends one picture and then only idle callbacks, so
+        // the attribution never runs out. A straggler changes nothing.
+        picture(4, at(12));
+        {
+            let mut guard = shared.lock().unwrap();
+            assert!(guard.swap_attribution.is_some());
+            assert_eq!(
+                frame_capture_generation(&mut guard, swap.previous_rect),
+                None
+            );
+            note_discarded_swap_frame(&mut guard);
+        }
+        assert_eq!(idle(13), Some(at(13)));
+
+        // Hidden over a moving screen: no idle callbacks, but each picture
+        // held back says the still is right. After the Show none does.
+        gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+        assert!(frost_cpu_store_now(&mut shared.lock().unwrap()));
+        picture(5, at(14));
+        assert_eq!(
+            shared.lock().unwrap().confirmed_current_at,
+            Some(at(14)),
+            "the still is what a hidden screen shows"
+        );
+        gate.show();
+        let shown_at = gate.view().shown_at.expect("the show is dated");
+        shared.lock().unwrap().confirmed_current_at = None;
+        picture(6, shown_at);
+        assert_eq!(shared.lock().unwrap().confirmed_current_at, None);
     }
 
     /// The Show edge's other proof: the capture's first frame taken after

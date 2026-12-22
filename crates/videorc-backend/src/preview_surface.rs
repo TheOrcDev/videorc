@@ -994,7 +994,7 @@ pub async fn update_preview_surface_present(
     state: &AppState,
     params: PreviewSurfacePresentParams,
 ) -> PreviewSurfaceStatus {
-    let status = {
+    let (status, new_drops) = {
         let mut slot = state.preview_surface.lock().await;
         if is_stale_present_update(&slot.status, &params) {
             return slot.status.clone();
@@ -1038,6 +1038,9 @@ pub async fn update_preview_surface_present(
         }
         next.compositor_frame_lag = params.compositor_frame_lag;
         next.dropped_frames = next.dropped_frames.max(params.dropped_frames);
+        let new_drops = next
+            .dropped_frames
+            .saturating_sub(slot.status.dropped_frames);
         next.input_to_present_latency_ms = params.input_to_present_latency_ms;
         next.input_to_present_latency_p50_ms = params.input_to_present_latency_p50_ms;
         next.input_to_present_latency_p95_ms = params.input_to_present_latency_p95_ms;
@@ -1066,10 +1069,10 @@ pub async fn update_preview_surface_present(
         next.source_pixels_present = params.source_pixels_present;
         next.updated_at = Utc::now().to_rfc3339();
         slot.status = next.clone();
-        next
+        (next, new_drops)
     };
 
-    emit_preview_surface_present_diagnostics(state, &status).await;
+    emit_preview_surface_present_diagnostics(state, &status, new_drops).await;
     state.emit_event("preview.surface.status", status.clone());
     status
 }
@@ -1091,7 +1094,7 @@ pub async fn activate_native_preview_host(
         next
     };
 
-    emit_preview_surface_present_diagnostics(state, &status).await;
+    emit_preview_surface_present_diagnostics(state, &status, 0).await;
     state.emit_event("preview.surface.status", status.clone());
     status
 }
@@ -1228,7 +1231,7 @@ pub async fn update_windows_d3d11_presenter_status(
         next
     };
     drop(surface_lifecycle);
-    emit_preview_surface_present_diagnostics(state, &status).await;
+    emit_preview_surface_present_diagnostics(state, &status, 0).await;
     state.emit_event("preview.surface.status", status.clone());
     Ok(status)
 }
@@ -1334,7 +1337,7 @@ pub async fn teardown_windows_d3d11_presenter_status(
         next
     };
     drop(surface_lifecycle);
-    emit_preview_surface_present_diagnostics(state, &status).await;
+    emit_preview_surface_present_diagnostics(state, &status, 0).await;
     state.emit_event("preview.surface.status", status.clone());
     Ok(status)
 }
@@ -2136,12 +2139,14 @@ fn apply_native_host_activation(
     }
 }
 
-async fn emit_preview_surface_present_diagnostics(state: &AppState, status: &PreviewSurfaceStatus) {
-    let new_drops = state
-        .preview_metrics
-        .lock()
-        .await
-        .new_presenter_drops(status.dropped_frames);
+/// `new_drops` is what this report adds to `previewDroppedFrames`: reports run
+/// side by side, so each is counted where the surface takes it in
+/// ([`update_preview_surface_present`]), never from the order they get here.
+async fn emit_preview_surface_present_diagnostics(
+    state: &AppState,
+    status: &PreviewSurfaceStatus,
+    new_drops: u64,
+) {
     let diagnostic_stats = {
         let mut diagnostics = state.diagnostics.lock().await;
         let mut next = diagnostics.clone();
@@ -5778,30 +5783,80 @@ mod tests {
             );
             diagnostics.preview_dropped_frames
         };
+        let open_surface = async || {
+            create_preview_surface(
+                state.clone(),
+                PreviewSurfaceCreateParams {
+                    bounds: bounds(800.0, 450.0),
+                    target_fps: 60,
+                    source: PreviewSurfaceSource::Synthetic,
+                    client_surface: None,
+                },
+            )
+            .await
+            .expect("preview surface lifecycle available");
+        };
         let present_report = async |presenter_total: u64| {
-            let mut status = state.preview_surface.lock().await.status.clone();
-            status.dropped_frames = presenter_total;
-            emit_preview_surface_present_diagnostics(&state, &status).await;
+            update_preview_surface_present(&state, drops_report(presenter_total)).await;
             state.diagnostics.lock().await.preview_dropped_frames
         };
 
         // One tick skipped at the start, then nothing for a while.
+        open_surface().await;
         assert_eq!(compositor_window(1).await, 1);
         for _ in 0..3 {
             assert_eq!(present_report(0).await, 1);
             assert_eq!(compositor_window(0).await, 1);
         }
         // Each side's new drops add up.
-        assert_eq!(present_report(2).await, 3);
-        assert_eq!(present_report(2).await, 3);
-        assert_eq!(compositor_window(1).await, 4);
+        assert_eq!(present_report(5).await, 6);
+        assert_eq!(compositor_window(1).await, 7);
+        // Reports run side by side: a late one with an older total, and the
+        // newer one again after it, add nothing.
+        assert_eq!(present_report(2).await, 7);
+        assert_eq!(present_report(5).await, 7);
         // A new session's diagnostics start at zero, whatever came before.
         *state.diagnostics.lock().await = crate::diagnostics::idle_diagnostics();
-        assert_eq!(present_report(2).await, 0);
-        assert_eq!(compositor_window(0).await, 0);
-        // A new surface counts its drops from zero.
-        assert_eq!(present_report(0).await, 0);
-        assert_eq!(present_report(1).await, 1);
+        assert_eq!(present_report(5).await, 0);
+        assert_eq!(present_report(6).await, 1);
+
+        // A new surface counts from zero, also when its first report has
+        // exactly as many drops as the last surface ended with.
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        open_surface().await;
+        assert_eq!(present_report(6).await, 6);
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
+    fn drops_report(dropped_frames: u64) -> PreviewSurfacePresentParams {
+        PreviewSurfacePresentParams {
+            transport: None,
+            backing: None,
+            presented_frame_id: None,
+            compositor_frame_lag: None,
+            dropped_frames,
+            input_to_present_latency_ms: None,
+            input_to_present_latency_p50_ms: None,
+            input_to_present_latency_p95_ms: None,
+            input_to_present_latency_p99_ms: None,
+            present_fps: None,
+            interval_p95_ms: None,
+            interval_p99_ms: None,
+            native_preview_main_scene_mismatch_count: None,
+            native_preview_main_scene_mismatch_age_ms: None,
+            native_preview_main_last_skipped_scene_revision: None,
+            native_preview_main_last_skipped_frame_scene_revision: None,
+            native_preview_iosurface_import_live_count: None,
+            native_preview_iosurface_import_peak_count: None,
+            native_preview_iosurface_import_ceiling: None,
+            message: None,
+            frame_polling_suppressed: false,
+            source_pixels_present: false,
+        }
     }
 
     #[tokio::test]
