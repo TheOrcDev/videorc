@@ -419,8 +419,9 @@ impl PointPanel {
                     .flex()
                     .gap(px(6.))
                     .type_scale(text::META)
-                    .child(div().text_color(foreground).child(*phrase))
-                    .child(div().text_color(muted).child(*what))
+                    .child(div().flex_none().text_color(foreground).child(*phrase))
+                    // Wraps: a long one was cut off at the popover's edge.
+                    .child(div().flex_1().min_w_0().text_color(muted).child(*what))
                     .into_any_element()
             })
             .collect::<Vec<_>>();
