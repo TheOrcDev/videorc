@@ -7,6 +7,10 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
+import {
+  FORCE_PID_FALLBACK_ENV,
+  shouldForcePidFallback
+} from './lib/main-window-recovery-crash.mjs'
 import { runWindowsRecoveryTestBuild } from './lib/windows-recovery-test-build.mjs'
 
 if (process.platform !== 'win32') throw new Error('Windows recovery requires a Windows host.')
@@ -53,6 +57,9 @@ const env = Object.fromEntries(
   Object.entries(process.env).filter(([name]) => allowed.has(name.toUpperCase()))
 )
 env.VIDEORC_SMOKE_OUTPUT_DIR = outputDirectory
+if (shouldForcePidFallback(process.env)) {
+  env[FORCE_PID_FALLBACK_ENV] = '1'
+}
 try {
   console.log(
     'Building a separate CDP-enabled recovery test package; production installer remains hardened.'
