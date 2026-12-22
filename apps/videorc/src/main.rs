@@ -52,6 +52,7 @@ macro_rules! secondary {
 }
 
 mod app;
+mod blind_spots;
 mod focus_zoom;
 mod platform;
 mod point;
@@ -541,6 +542,8 @@ fn main() -> Result<()> {
     let sleep_guard = sleep::follow(runtime.handle(), capture_state.clone(), logger.clone());
     // Plan 263 R5: the ring light's auto-on follows the session too.
     let ring_light_capture = capture_state.clone();
+    // Plan 283: Blind spots shows while it runs.
+    let blind_spots_session = capture_state.clone();
     let permissions = Permissions::install(
         runtime.handle(),
         supervisor.restarter(),
@@ -893,6 +896,15 @@ fn main() -> Result<()> {
         focus_zoom::install(studio.clone(), &core_handle, cx);
         // Point (plan 274): the backend holds it; the control follows.
         point::install(studio.clone(), &core_handle, cx);
+        // Blind spots (plan 283): what the camera covers, outlined on the
+        // real screen while recording or live.
+        blind_spots::install(
+            paths.user_data_dir.clone(),
+            studio.clone(),
+            blind_spots_session.clone(),
+            &core_handle,
+            cx,
+        );
 
         // Only Studio-owned actions register; Settings keeps the bindings current.
         let global_keys = hotkeys::Hotkeys::install(
@@ -918,6 +930,7 @@ fn main() -> Result<()> {
         cx.on_app_quit(move |cx| {
             // The ring light's panel goes at once, before anything slower.
             ring_light::quit(cx);
+            blind_spots::quit(cx);
             // The backend may take some seconds (a take to finalize, a stream
             // report to send), and this thread waits for it: no window stays
             // on screen frozen meanwhile. On Linux GPUI closes the windows
@@ -1814,6 +1827,8 @@ fn backend_events() -> Vec<&'static str> {
         .chain(focus_zoom::EVENTS)
         // Plan 274 S2: Point's state and its private "Didn't find" line.
         .chain(point::EVENTS)
+        // Plan 283: what the camera covers, as it changes.
+        .chain(blind_spots::EVENTS)
         // The Videorc account and its plan (S1.6f).
         .chain(videorc_app_core::accounts::EVENTS)
         // The notification bell's own reads (a failed YouTube thumbnail,
@@ -1841,6 +1856,7 @@ mod backend_event_filter_tests {
             // Library -> Cloud -> Separate files' progress (bug hunt 3.1).
             "cloud.iso.import",
             "focusZoom.changed",
+            "blindSpots.changed",
         ] {
             assert!(
                 events.contains(&wanted),

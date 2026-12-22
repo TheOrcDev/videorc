@@ -1072,6 +1072,8 @@ impl StudioPage {
             .children(crate::focus_zoom::studio_control(cx))
             // Plan 274 S2: Point beside them.
             .children(crate::point::studio_control(cx))
+            // Plan 283: Blind spots beside them, where it can be drawn.
+            .children(crate::blind_spots::studio_control(cx))
             .child(div().flex_1().min_w_0().children(end))
             .children(crate::point::missed_line(cx))
             .into_any_element()

@@ -43,11 +43,13 @@ pub enum WindowRole {
     /// Plan 263: the ring light's native panel (not a GPUI window, never
     /// Electron's). Always in Videorc's own capture filter on macOS.
     RingLight,
+    /// Plan 283: the blind spots outline's native panel, as the ring light's.
+    BlindSpots,
 }
 
 impl WindowRole {
-    /// Electron's `VideorcWindowRole`s. [`WindowRole::RingLight`] is the
-    /// GPUI app's own and is not among them.
+    /// Electron's `VideorcWindowRole`s. [`WindowRole::RingLight`] and
+    /// [`WindowRole::BlindSpots`] are the GPUI app's own and not among them.
     pub const ALL: [WindowRole; 6] = [
         WindowRole::Main,
         WindowRole::Preview,
@@ -69,6 +71,7 @@ impl WindowRole {
             WindowRole::Captions => "#d2691e",
             WindowRole::ProofSurface => "#1e90a8",
             WindowRole::RingLight => "#e0b020",
+            WindowRole::BlindSpots => "#e020c0",
         }
     }
 }
@@ -138,7 +141,7 @@ pub fn window_in_capture_filter(
         return false;
     }
     match role {
-        WindowRole::Notes | WindowRole::RingLight => true,
+        WindowRole::Notes | WindowRole::RingLight | WindowRole::BlindSpots => true,
         WindowRole::Comments => hidden_from_stream,
         _ => false,
     }
@@ -437,38 +440,33 @@ mod tests {
         }));
     }
 
-    /// Plan 263 R3: the ring light is always in the filter on macOS, and
-    /// never in it elsewhere; it never asks for content protection (its
-    /// panel sets `sharingType` itself, which helps legacy capturers only).
+    /// Plan 263 R3 and plan 283: the ring light and the blind spots outline
+    /// are always in the filter on macOS, and never elsewhere; neither asks for
+    /// content protection (each panel sets `sharingType` itself, which helps
+    /// legacy capturers only).
     /// Notes' and the Stream Manager's rules are unchanged.
     #[test]
-    fn the_ring_light_is_always_in_the_macos_filter_and_nowhere_else() {
-        for hidden in [false, true] {
-            assert!(window_in_capture_filter(
-                WindowRole::RingLight,
-                "darwin",
-                hidden
-            ));
-            for other in ["win32", "linux"] {
-                assert!(!window_in_capture_filter(
-                    WindowRole::RingLight,
-                    other,
-                    hidden
-                ));
+    fn the_overlay_panels_are_always_in_the_macos_filter_and_nowhere_else() {
+        for role in [WindowRole::RingLight, WindowRole::BlindSpots] {
+            for hidden in [false, true] {
+                assert!(window_in_capture_filter(role, "darwin", hidden));
+                for other in ["win32", "linux"] {
+                    assert!(!window_in_capture_filter(role, other, hidden));
+                }
+                for platform in PLATFORMS {
+                    assert!(!window_requires_capture_protection(role, platform, hidden));
+                }
             }
-            for platform in PLATFORMS {
-                assert!(!window_requires_capture_protection(
-                    WindowRole::RingLight,
-                    platform,
-                    hidden
-                ));
-            }
+            assert!(!WindowRole::ALL.contains(&role));
+            assert!(
+                !WindowRole::ALL
+                    .iter()
+                    .any(|other| other.smoke_marker() == role.smoke_marker())
+            );
         }
-        assert!(!WindowRole::ALL.contains(&WindowRole::RingLight));
-        assert!(
-            !WindowRole::ALL
-                .iter()
-                .any(|role| role.smoke_marker() == WindowRole::RingLight.smoke_marker())
+        assert_ne!(
+            WindowRole::RingLight.smoke_marker(),
+            WindowRole::BlindSpots.smoke_marker()
         );
     }
 
