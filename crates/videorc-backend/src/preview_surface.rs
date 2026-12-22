@@ -5310,6 +5310,109 @@ mod tests {
         assert!(take_native_preview_host_commands(&state).await.is_empty());
     }
 
+    /// A Preview that presents slowly says so while the compositor holds an
+    /// unchanged picture too: with a live source on screen that is nearly
+    /// always. A hold that spoke for the presenter's own times hid a real stall
+    /// from Health (the Mac check of #3312: 150 ms pauses for ten seconds, and
+    /// not a word). This runs the real compositor loop.
+    /// Only macOS holds a picture; elsewhere every tick publishes one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_presenter_is_reported_while_pictures_are_held() {
+        const SCREEN: &str = "screen:screencapturekit:slow-presenter";
+        let state = test_state();
+        let video = crate::protocol::VideoSettings {
+            preset: crate::protocol::VideoPreset::Custom,
+            width: 64,
+            height: 36,
+            fps: 60,
+            bitrate_kbps: 1_000,
+        };
+        crate::preview_screen::test_install_live_screen_generation(&state, SCREEN, 7, 1, &video)
+            .await;
+        let picture = vec![200; (video.width * video.height * 4) as usize];
+        assert!(
+            crate::preview_screen::test_publish_screen_bgra(&state, 2, picture, Instant::now())
+                .await
+        );
+        create_preview_surface(
+            state.clone(),
+            PreviewSurfaceCreateParams {
+                bounds: bounds(64.0, 36.0),
+                target_fps: 60,
+                source: PreviewSurfaceSource::Screen,
+                client_surface: None,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+
+        // Wait until the loop goes on ticking without a new picture.
+        let newest = async || {
+            let store = crate::compositor::compositor_frame_store(&state).await;
+            let store = store.lock().unwrap_or_else(|p| p.into_inner());
+            store.latest().map(|frame| frame.sequence)
+        };
+        let holds = cfg!(target_os = "macos");
+        let holding = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let before = newest().await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if before.is_some() && (newest().await == before) == holds {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(holding.is_ok(), "the loop never settled");
+
+        // The compositor writes its own times every two seconds, so one report
+        // may be overwritten before it is read: never all of them.
+        let mut said = Vec::new();
+        for frame_id in 1..=5 {
+            let status = update_preview_surface_present(&state, slow_report(frame_id)).await;
+            assert_eq!(status.interval_p95_ms, Some(181.0));
+            let stats = state.diagnostics.lock().await;
+            said.push((
+                stats.preview_render_frame_time_p95_ms,
+                stats.preview_present_fps,
+            ));
+        }
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        assert!(
+            said.contains(&(Some(181.0), Some(6.0))),
+            "Health never heard of the slow presenter: {said:?}"
+        );
+    }
+
+    fn slow_report(presented_frame_id: u64) -> PreviewSurfacePresentParams {
+        PreviewSurfacePresentParams {
+            transport: Some(PreviewTransport::NativeSurface),
+            backing: Some(PreviewSurfaceBacking::CaMetalLayer),
+            presented_frame_id: Some(1_000_000 + presented_frame_id),
+            compositor_frame_lag: Some(0),
+            dropped_frames: 0,
+            input_to_present_latency_ms: Some(20),
+            input_to_present_latency_p50_ms: Some(20),
+            input_to_present_latency_p95_ms: Some(20),
+            input_to_present_latency_p99_ms: Some(20),
+            present_fps: Some(6.0),
+            interval_p95_ms: Some(181.0),
+            interval_p99_ms: Some(190.0),
+            native_preview_main_scene_mismatch_count: None,
+            native_preview_main_scene_mismatch_age_ms: None,
+            native_preview_main_last_skipped_scene_revision: None,
+            native_preview_main_last_skipped_frame_scene_revision: None,
+            native_preview_iosurface_import_live_count: None,
+            native_preview_iosurface_import_peak_count: None,
+            native_preview_iosurface_import_ceiling: None,
+            message: None,
+            frame_polling_suppressed: false,
+            source_pixels_present: true,
+        }
+    }
+
     #[tokio::test]
     async fn present_metrics_update_surface_status_and_diagnostics() {
         let state = test_state();
