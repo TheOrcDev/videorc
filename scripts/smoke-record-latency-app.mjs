@@ -691,7 +691,7 @@ try {
     // Duplication only delivers changed frames, so a still desktop would fail
     // the startup repeated-frame gate: the fixture window (#1088) covers the
     // display with an animation that changes every frame.
-    fixture = await launchWindowsFixtureWindow({ displayIndex: 0, color: 'blue' })
+    fixture = await launchWindowsFixtureWindow({ color: 'blue' })
     const screen = await selectRealScreen(smoke)
     log(`real screen: ${screen.id} (${screen.name}), Camera Off, full-bleed`)
     log(
