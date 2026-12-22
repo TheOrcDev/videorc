@@ -299,15 +299,21 @@ mod platform {
                 .ok_or_else(|| "Reading the screen is unavailable.".to_string())
         }
 
-        /// A first, throwaway read before a phrase, of a whole screen of
-        /// words: the engine loads what it needs as it needs it. After a
-        /// blank picture, and after one short line, the first phrase still
-        /// took 470 ms (the hosted Windows runner), the next ones 48.
+        /// Before a phrase: the language's dictionary is brought in from the
+        /// disk, then a whole screen of words is read and thrown away, which
+        /// loads the engine.
         pub(super) fn warm(&mut self) {
             let _ = self.read_warm_up();
         }
 
         pub(super) fn read_warm_up(&mut self) -> Result<Vec<OcrLine>, String> {
+            let language = self
+                .engine()?
+                .RecognizerLanguage()
+                .and_then(|language| language.LanguageTag())
+                .map(|tag| tag.to_string_lossy())
+                .unwrap_or_default();
+            page_in_dictionary(&language);
             let (width, height, page) =
                 warm_up_page().ok_or_else(|| "The warm-up picture did not open.".to_string())?;
             self.read_bgra(width, height, &page)
@@ -368,6 +374,42 @@ mod platform {
             }
             Ok(lines)
         }
+    }
+
+    /// Reads the language's spelling dictionary once, so it is in memory
+    /// before the first phrase. The engine maps that file (13 MB for
+    /// en-US) and touches the pages of each word it looks up, so words it
+    /// had not met since the computer started waited for the disk: 440 to
+    /// 485 ms for a page on a cold hosted runner, whatever was read before
+    /// it, against 25 to 90 ms with the file read first. Returns the bytes
+    /// read; none found only means a slower first phrase.
+    fn page_in_dictionary(language: &str) -> u64 {
+        let Some(windows) = std::env::var_os("SystemRoot") else {
+            return 0;
+        };
+        let folder = std::path::Path::new(&windows).join("Globalization\\ELS\\SpellDictionaries");
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| is_dictionary_of(&entry.file_name().to_string_lossy(), language))
+            .filter_map(|entry| std::fs::File::open(entry.path()).ok())
+            .filter_map(|file| {
+                let mut file = std::io::BufReader::with_capacity(1 << 20, file);
+                std::io::copy(&mut file, &mut std::io::sink()).ok()
+            })
+            .sum()
+    }
+
+    /// `MsSp7en-US.lex` is a dictionary of `en-US`, and of any other English.
+    fn is_dictionary_of(file: &str, language: &str) -> bool {
+        let primary = |tag: &str| tag.split('-').next().unwrap_or_default().to_lowercase();
+        let file = file.to_lowercase();
+        let of = file
+            .strip_prefix("mssp7")
+            .and_then(|rest| rest.strip_suffix(".lex"));
+        !language.is_empty() && of.is_some_and(|of| primary(of) == primary(language))
     }
 
     /// A 1080p page with the line of `point-warm-up.png` all over it.
@@ -485,6 +527,16 @@ mod platform {
             super::super::tests::assert_the_mismatched_types_error(&lines);
         }
 
+        #[test]
+        fn the_dictionary_is_the_languages_own() {
+            assert!(is_dictionary_of("MsSp7en-US.lex", "en-US"));
+            assert!(is_dictionary_of("MsSp7en-US.lex", "en-GB"));
+            assert!(!is_dictionary_of("MsSp7en-US.lex", "de-DE"));
+            assert!(!is_dictionary_of("MsSp7en-US.lex", ""));
+            assert!(!is_dictionary_of("MsSp7en-US.sub", "en-US"));
+            assert!(!is_dictionary_of("other-en-US.lex", "en-US"));
+        }
+
         /// The first read after the warm-up is within the budget: it is the
         /// first name the creator says. Beside the rest of the suite it
         /// times the other tests (1.3 s on the hosted runner), so it runs
@@ -511,7 +563,8 @@ mod platform {
             let other = read(2560, 1440, larger.as_raw());
             println!(
                 "Windows warmed in {warm:?} on {words} words, then read the 1080p shot in \
-                 {took:?} and a 1440p one in {other:?}"
+                 {took:?} and a 1440p one in {other:?}; en-US dictionary: {} bytes",
+                page_in_dictionary("en-US")
             );
             assert!(words > 100, "the warm-up read {words} words");
             assert!(took[0] < super::super::READ_BUDGET, "took {took:?}");
