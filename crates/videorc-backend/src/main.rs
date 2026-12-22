@@ -252,6 +252,7 @@ mod preview_handover;
 mod preview_screen;
 mod preview_surface;
 mod process_job;
+mod protected_windows;
 mod protocol;
 mod recording;
 mod recording_finalization;
@@ -6680,6 +6681,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "preview.live.stop"
         | "screen.hide"
         | "screen.show"
+        | "screen.protectedWindows.set"
         | "virtualCamera.set"
         | "virtualCamera.platform.report"
         | "srtInput.set"
@@ -7220,7 +7222,8 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         | "chat.overlay.set"
         | "chat.overlay.clear"
         | "screen.hide"
-        | "screen.show" => Some(WebSocketIsolatedCommandLaneKind::LiveControl),
+        | "screen.show"
+        | "screen.protectedWindows.set" => Some(WebSocketIsolatedCommandLaneKind::LiveControl),
         "session.stop" | COMMAND_LANE_SMOKE_RELEASE_METHOD => {
             Some(WebSocketIsolatedCommandLaneKind::Stop)
         }
@@ -19169,6 +19172,21 @@ async fn handle_text_message_with_role(
                 // Plan 269: a zoom can run again (it stays off until asked).
                 compositor::settle_focus_zoom(state).await;
                 ServerResponse::ok(command.id, privacy)
+            }
+        }
+        // The windows Videorc's own screen capture must leave out (Notes),
+        // said by the app before it shows one: from the answer on, no
+        // capture publishes a frame that could show it. The capture's filter
+        // follows with `preview.screen.start`; this never waits for it.
+        "screen.protectedWindows.set" => {
+            match serde_json::from_value::<protocol::ScreenProtectedWindowsParams>(command.params) {
+                Ok(params) => {
+                    state.protected_windows.declare(params.window_ids);
+                    ServerResponse::ok(command.id, serde_json::json!({}))
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
             }
         }
         "screen.privacy.get" => {

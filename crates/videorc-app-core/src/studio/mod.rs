@@ -1066,9 +1066,15 @@ struct Inner {
     vertical_leg: vertical_leg::VerticalLeg,
 }
 
+/// [`Studio::declare_protected_windows`]'s request.
+pub const PROTECTED_WINDOWS_METHOD: &str = "screen.protectedWindows.set";
+
 /// S2.6c: the exclusion list's bookkeeping.
 #[derive(Default)]
 struct Exclusion {
+    /// What `screen.protectedWindows.set` says: every window the capture must
+    /// leave out, told to each backend generation before anything else.
+    declared: Vec<u32>,
     wanted: Vec<u32>,
     /// The list each backend generation (by pid) holds from this Studio: its
     /// screen capture keeps the last list `preview.screen.start` carried and
@@ -1340,6 +1346,9 @@ pub struct Studio<B: StudioBackend> {
     stop_in_flight: Mutex<Option<InFlightStop>>,
     /// One exclusion request at a time, each with the newest list.
     exclusion_lock: tokio::sync::Mutex<()>,
+    /// The same for [`PROTECTED_WINDOWS_METHOD`], which never waits for a
+    /// filter.
+    protected_windows_lock: tokio::sync::Mutex<()>,
     /// Idle camera requests run in order, each reading the newest pick.
     camera_pick_lock: tokio::sync::Mutex<()>,
     /// One settings batch in flight at a time.
@@ -1587,6 +1596,7 @@ impl<B: StudioBackend> Studio<B> {
             start_lock: tokio::sync::Mutex::new(()),
             stop_lock: tokio::sync::Mutex::new(()),
             exclusion_lock: tokio::sync::Mutex::new(()),
+            protected_windows_lock: tokio::sync::Mutex::new(()),
             camera_pick_lock: tokio::sync::Mutex::new(()),
             settings_flush: tokio::sync::Mutex::new(()),
             settings_retry: Notify::new(),
@@ -1910,6 +1920,10 @@ impl<B: StudioBackend> Studio<B> {
                 // P833: a reconnect may be a different backend build.
                 self.forget_session_output_checks(false);
                 self.publish();
+                // Before anything can start a capture on this backend.
+                if !self.lock().exclusion.declared.is_empty() {
+                    self.send_protected_windows().await;
+                }
                 self.bootstrap(generation).await;
                 // The takeover on air on this backend: a relaunch reads none
                 // and releases a mute the last run left (`takeover_mute`).
@@ -3342,6 +3356,41 @@ impl<B: StudioBackend> Studio<B> {
                 self.refuse_start(start_failure_message(&error), shown)
             }
         }
+    }
+
+    /// Tells the backend which windows its screen capture must leave out,
+    /// before such a window is shown and whether or not a capture runs. From
+    /// the answer on, no capture publishes a frame that could show one, even
+    /// while its filter is still changing
+    /// ([`Self::set_protected_overlay_window_ids`]). Answers whether a window
+    /// may be shown now: `false` until a backend took the list. That includes
+    /// a launch with no connection yet: the backend about to be adopted may
+    /// still be recording from before a crash. Every new backend is told the
+    /// list too.
+    pub async fn declare_protected_windows(&self, ids: Vec<u32>) -> bool {
+        let connected = {
+            let mut inner = self.lock();
+            inner.exclusion.declared = normalized_window_ids(ids);
+            matches!(inner.connection, Connection::Connected { .. })
+        };
+        connected && self.send_protected_windows().await
+    }
+
+    async fn send_protected_windows(&self) -> bool {
+        let _one_at_a_time = self.protected_windows_lock.lock().await;
+        // The newest list, whichever call waited longest.
+        let ids = self.lock().exclusion.declared.clone();
+        let answer = self
+            .backend
+            .scene_request(PROTECTED_WINDOWS_METHOD, json!({ "windowIds": ids }))
+            .await;
+        if let Err(error) = &answer {
+            self.config.logger.warn(format!(
+                "Studio: the windows to leave out of the capture weren't taken: {} ({})",
+                error.message, error.code
+            ));
+        }
+        answer.is_ok()
     }
 
     /// The window ids the backend's ScreenCaptureKit filter must leave out

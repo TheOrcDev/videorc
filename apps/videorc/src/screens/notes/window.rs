@@ -26,7 +26,7 @@ use videorc_kit::{
 };
 
 use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, NotesFrame};
-use crate::app::hide::HideFromStream;
+use crate::app::hide::{HideFromStream, when_armed};
 use crate::app::menus::ToggleNotes;
 use crate::platform;
 
@@ -200,7 +200,12 @@ pub fn toggle(cx: &mut App) {
 pub fn show(cx: &mut App) {
     let open = cx.global::<Open>().window;
     if let Some(window) = open {
-        let _ = window.update(cx, |_, window, _| window.activate_window());
+        // A window still waiting for the capture's answer comes up by itself.
+        let _ = window.update(cx, |notes, window, _| {
+            if notes.revealed {
+                window.activate_window();
+            }
+        });
         return;
     }
     let (frame, app_id) = {
@@ -216,15 +221,37 @@ pub fn show(cx: &mut App) {
     let mut options = window::options(WINDOW_NAME, bounds);
     options.window_min_size = Some(min_size);
     options.app_id = Some(app_id.into());
+    // On a Mac, Videorc's own capture leaves Notes out by its window number,
+    // which exists only once the window does: open it off screen, and show it
+    // when the capture knows it.
+    options.show = !OPENS_OFF_SCREEN;
     let opened = cx.open_window(options, move |window, cx| {
         crate::platform::install_title_bar_appearance_sync(window, cx);
         cx.new(|cx| Notes::new(frame, window, cx))
     });
     match opened {
-        Ok(window) => cx.global_mut::<Open>().window = Some(window),
+        Ok(window) => {
+            cx.global_mut::<Open>().window = Some(window);
+            if OPENS_OFF_SCREEN {
+                reveal_when_armed(window, cx);
+            }
+        }
         Err(error) => eprintln!("[videorc-app] Notes did not open: {error:#}"),
     }
     crate::app::remote_keys::report(cx);
+}
+
+/// Whether Notes waits off screen until Videorc's capture leaves it out.
+/// Windows' content protection works at once; Linux has nothing to wait for.
+const OPENS_OFF_SCREEN: bool = cfg!(target_os = "macos");
+
+fn reveal_when_armed(window: WindowHandle<Notes>, cx: &mut App) {
+    let _ = window.update(cx, |_, native, cx| {
+        when_armed(native, cx, move |armed, cx| {
+            // Closed meanwhile: nothing to show.
+            let _ = window.update(cx, |notes, window, cx| notes.reveal(armed, window, cx));
+        });
+    });
 }
 
 pub struct Notes {
@@ -234,6 +261,10 @@ pub struct Notes {
     save: SaveState,
     load_failed: bool,
     capture_protected: bool,
+    /// The system took the window's own protection when it was made.
+    system_protected: bool,
+    /// On screen, or allowed there ([`OPENS_OFF_SCREEN`]).
+    revealed: bool,
     pinned: bool,
     pin_error: Option<PinError>,
     #[cfg(debug_assertions)]
@@ -304,6 +335,8 @@ impl Notes {
             },
             load_failed,
             capture_protected,
+            system_protected: capture_protected,
+            revealed: !OPENS_OFF_SCREEN,
             pinned,
             pin_error,
             #[cfg(debug_assertions)]
@@ -312,6 +345,17 @@ impl Notes {
             _bounds: bounds,
             _text: text_sub,
         }
+    }
+
+    /// The window comes on screen. Without the capture's word that it leaves
+    /// Notes out, the red alert replaces the footer's promise until it does.
+    fn reveal(&mut self, armed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_protected = self.system_protected && armed;
+        if !self.revealed {
+            self.revealed = true;
+            window.activate_window();
+        }
+        cx.notify();
     }
 
     fn queue_save(&mut self, value: String, cx: &mut Context<Self>) {
@@ -460,6 +504,8 @@ impl Notes {
         serde_json::json!({
             "alwaysOnTop": self.pinned,
             "protected": self.capture_protected,
+            // On screen, or allowed there (a Mac opens Notes off screen).
+            "revealed": self.revealed,
             "fontScale": self.scale.id(),
             "text": self.text.read(cx).value().to_string(),
             "windowId": platform::current().capture_window_id(window),
@@ -531,6 +577,20 @@ impl Notes {
 /// unaffected.
 fn should_blur_notes_editor(editor_focused: bool) -> bool {
     editor_focused
+}
+
+/// Debug builds: `smoke:notes-capture` paints the whole Notes body in the
+/// window's marker colour from its first frame, so one frame of it in a
+/// recording is found.
+#[cfg(debug_assertions)]
+pub const SMOKE_MARKER_ENV: &str = "VIDEORC_NOTES_SMOKE_MARKER";
+
+#[cfg(debug_assertions)]
+fn smoke_marker() -> Option<gpui::Rgba> {
+    std::env::var(SMOKE_MARKER_ENV)
+        .is_ok_and(|value| value == "1")
+        .then(|| gpui::Rgba::try_from(WindowRole::Notes.smoke_marker()).ok())
+        .flatten()
 }
 
 /// The teleprompter area: the editor, then a cover over it that asks for the
@@ -664,7 +724,12 @@ impl Render for Notes {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .font_family(FONT)
+            .font_family(FONT);
+        #[cfg(debug_assertions)]
+        if let Some(marker) = smoke_marker() {
+            root = root.bg(marker);
+        }
+        root = root
             .child(crate::app::titlebar::wrap_header(
                 WindowHeader::new(WINDOW_NAME).mac(mac),
             ))

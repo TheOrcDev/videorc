@@ -68,6 +68,9 @@ struct Script {
     /// S2.6c: every `preview.screen.start`, in order.
     screen_starts: Vec<PreviewScreenStartParams>,
     screen_start_fails: bool,
+    /// Every `screen.protectedWindows.set`, and whether it fails.
+    protected_windows: Vec<Value>,
+    protected_windows_fail: bool,
     /// Idle Camera picks start the picked camera, or stop it for Off.
     camera_requests: Vec<(String, Value)>,
     /// S3.5c: the livestream RPCs' answers by method (one each, in order;
@@ -637,6 +640,14 @@ impl StudioBackend for Scripted {
                     .app_window
                     .clone()
                     .ok_or_else(|| RpcError::not_connected(method))
+            }
+            "screen.protectedWindows.set" => {
+                if script.protected_windows_fail {
+                    return Err(RpcError::not_connected(method));
+                }
+                script.calls.push(method.to_string());
+                script.protected_windows.push(params);
+                Ok(json!({}))
             }
             "scene.load_from_capture_config" => {
                 script.scene_loads.push(params);
@@ -2788,6 +2799,52 @@ async fn a_hidden_window_reaches_the_capture_before_the_first_frame_and_in_place
             .protected_overlay_window_ids
             .is_empty()
     );
+}
+
+/// Notes is told to the backend before it is shown, with no capture running
+/// and to every new backend before that one can start a capture.
+#[tokio::test]
+async fn a_protected_window_is_told_to_every_backend_before_it_may_show() {
+    let told = |backend: &Scripted| backend.script.lock().unwrap().protected_windows.clone();
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+
+    // No backend yet: the one to come may still be recording from before a
+    // crash, so the window waits, and that backend hears of it first.
+    assert!(!studio.declare_protected_windows(vec![412]).await);
+    assert!(told(&backend).is_empty());
+    studio.handle_event(ready()).await;
+    assert_eq!(told(&backend), vec![json!({ "windowIds": [412] })]);
+    let calls = backend.calls();
+    let first = calls
+        .iter()
+        .position(|call| call == "screen.protectedWindows.set")
+        .expect("the list is sent");
+    if let Some(start) = calls.iter().position(|call| call == "preview.screen.start") {
+        assert!(first < start, "{calls:?}");
+    }
+
+    // Idle, no capture: still sent (a capture may be starting right now).
+    assert!(studio.declare_protected_windows(vec![7, 412, 0, 7]).await);
+    assert_eq!(
+        told(&backend).last(),
+        Some(&json!({ "windowIds": [7, 412] }))
+    );
+
+    // Refused, or gone while it may still be recording: it may not show yet.
+    backend.script.lock().unwrap().protected_windows_fail = true;
+    assert!(!studio.declare_protected_windows(vec![9]).await);
+    backend.script.lock().unwrap().protected_windows_fail = false;
+
+    // A new backend is told the newest list, the refused one included.
+    let before = told(&backend).len();
+    studio.handle_event(ready()).await;
+    assert_eq!(told(&backend).len(), before + 1);
+    assert_eq!(told(&backend).last(), Some(&json!({ "windowIds": [9] })));
+
+    // Nothing hidden any more: an empty list is a list.
+    assert!(studio.declare_protected_windows(Vec::new()).await);
+    assert_eq!(told(&backend).last(), Some(&json!({ "windowIds": [] })));
 }
 
 fn live_screen(source: &str) -> BackendEvent {

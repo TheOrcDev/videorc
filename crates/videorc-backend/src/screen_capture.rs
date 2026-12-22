@@ -1163,6 +1163,98 @@ pub(crate) mod macos {
     /// on-screen-only and including-window options both drop a minimized or
     /// hidden window (probed 2026-11-06), so the whole list is scanned for
     /// the id; it is a few hundred small dictionaries.
+    /// Whether any of `windows` is on screen on any of `displays`. Asks the
+    /// window server about those windows only. Whatever it can't say counts
+    /// as yes: the caller holds a frame rather than show one.
+    pub(crate) fn windows_on_displays(windows: &[u32], displays: &[u32]) -> bool {
+        use objc2::runtime::AnyObject;
+        use objc2_core_foundation::CFArray;
+        use objc2_core_graphics::{CGDisplayBounds, CGWindowListCreateDescriptionFromArray};
+        use objc2_foundation::NSDictionary;
+
+        use crate::protected_windows::{Rect, rects_overlap};
+
+        // The array holds the window numbers themselves, not objects: no
+        // callbacks (`CGWindowListCreateDescriptionFromArray`).
+        let mut numbers: Vec<*const std::ffi::c_void> =
+            windows.iter().map(|id| *id as usize as *const _).collect();
+        // SAFETY: `numbers` holds `numbers.len()` pointer-sized values, which
+        // CFArray copies and, without callbacks, never dereferences.
+        let Some(asked) = (unsafe {
+            CFArray::new(
+                None,
+                numbers.as_mut_ptr(),
+                numbers.len() as isize,
+                std::ptr::null(),
+            )
+        }) else {
+            return true;
+        };
+        // SAFETY: an array of CGWindowIDs, as the call asks for.
+        let Some(list) = (unsafe { CGWindowListCreateDescriptionFromArray(Some(&asked)) }) else {
+            return true;
+        };
+        let displays: Vec<Rect> = displays
+            .iter()
+            .map(|id| {
+                let bounds = CGDisplayBounds(*id);
+                (
+                    bounds.origin.x,
+                    bounds.origin.y,
+                    bounds.size.width,
+                    bounds.size.height,
+                )
+            })
+            .collect();
+        for index in 0..list.count() {
+            // SAFETY: as in `window_presence`: toll-free bridged dictionaries.
+            let window = unsafe {
+                &*(list.value_at_index(index) as *const NSDictionary<NSString, AnyObject>)
+            };
+            // The key is present (true) only while the window is on screen.
+            let on_screen = window
+                .objectForKey(ns_string!("kCGWindowIsOnscreen"))
+                .and_then(|value| value.downcast::<NSNumber>().ok())
+                .is_some_and(|value| value.boolValue());
+            if !on_screen {
+                continue;
+            }
+            let bounds = window
+                .objectForKey(ns_string!("kCGWindowBounds"))
+                .and_then(|value| value.downcast::<NSDictionary>().ok());
+            let side = |name: &NSString| -> Option<f64> {
+                // SAFETY: a CGRect's dictionary: four strings to numbers.
+                let bounds = unsafe {
+                    &*(objc2::rc::Retained::as_ptr(bounds.as_ref()?)
+                        as *const NSDictionary<NSString, AnyObject>)
+                };
+                bounds
+                    .objectForKey(name)?
+                    .downcast::<NSNumber>()
+                    .ok()
+                    .map(|value| value.doubleValue())
+            };
+            let place = (|| {
+                Some((
+                    side(ns_string!("X"))?,
+                    side(ns_string!("Y"))?,
+                    side(ns_string!("Width"))?,
+                    side(ns_string!("Height"))?,
+                ))
+            })();
+            let Some(place) = place else {
+                return true;
+            };
+            if displays
+                .iter()
+                .any(|display| display.2 <= 0.0 || rects_overlap(place, *display))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn window_presence(window_id: u32) -> WindowPresence {
         use objc2::runtime::AnyObject;
         use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};

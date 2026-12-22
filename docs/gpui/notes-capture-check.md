@@ -1,0 +1,81 @@
+# Notes stays out of Videorc's capture: the check on a Mac
+
+`pnpm smoke:notes-capture` proves that Notes never shows in Videorc's own
+screen capture in the GPUI app, also while its window comes onto the captured
+screen. It is macOS only, and **attended only**.
+
+## What it needs, and why
+
+ScreenCaptureKit has no test display. The only proof is a real capture of a
+real screen, so the check starts the app four times and records one screen of
+the Mac for about five seconds each time.
+
+- It never picks a screen. You name the one its owner agreed to.
+- It covers that screen with a moving test picture. The menu bar, the Dock and
+  a 16 px edge of the desktop can still show. Close or hide what is private
+  first, or use a spare screen or a dummy display plug.
+- The app is a debug build on an isolated profile. The note is a test note in
+  a marker colour, never the streamer's. No camera or microphone is opened.
+- Recordings are deleted once they are read. `VIDEORC_NOTES_CAPTURE_KEEP=1`
+  keeps them.
+
+## Run it
+
+1. Check out the commit to check, then `pnpm install --frozen-lockfile`.
+2. Give the terminal (or the dev app) Screen Recording access in System
+   Settings, Privacy & Security, Screen & System Audio Recording. Without it
+   the check says SKIP and why.
+3. List the screens and pick the agreed one:
+
+   ```sh
+   swift -e 'import AppKit
+   for s in NSScreen.screens {
+     let id = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]!
+     print("screen:screencapturekit:\(id)", s.localizedName, s.frame)
+   }'
+   ```
+
+4. Run it:
+
+   ```sh
+   VIDEORC_NOTES_CAPTURE_ATTENDED=1 \
+   VIDEORC_NOTES_CAPTURE_SCREEN=screen:screencapturekit:<display id> \
+   pnpm smoke:notes-capture
+   ```
+
+## What a good run says
+
+```text
+PASS opened: 0 of N frames show Notes, …
+PASS opened-negative: … (more than 0 frames show Notes)
+PASS restored: 0 of N frames show Notes, …
+PASS restored-negative: … (more than 0 frames show Notes)
+```
+
+- **opened**: Notes is opened during the recording.
+- **restored**: Notes is minimized when the recording starts, then restored.
+- The **negative** runs keep Notes out of the exclusion list on purpose. If
+  they don't find it, the check can't see Notes and proves nothing: stop and
+  say so.
+- `did not come back` means the picture stayed held after Notes was filtered.
+
+Report the macOS version, the four lines, `notes-capture.json` from the report
+folder, and the backend log lines with `[videorc-capture-exclusion]` (they say
+how long each filter change took).
+
+## By hand, with the same screen and the same care
+
+No API moves a window between Spaces, and two cases need eyes:
+
+1. **Another Space.** Start `VIDEORC_NOTES_SMOKE_MARKER=1` with the dev app on
+   an isolated profile. Open Notes, switch to an empty Space, start recording
+   there, then switch back to the Space with Notes. Step through the recording
+   frame by frame around the switch: no red window in any frame.
+2. **The Dock.** With the Dock on the captured screen, minimize Notes during a
+   recording and restore it. Look at the animation both ways, and at the small
+   window picture in the Dock while Notes is minimized. The app doesn't control
+   either picture: say what they show.
+3. **Two screens.** Record one screen, open Notes on the other: the recording
+   must keep moving without a pause, and Notes must show no red alert.
+4. **Opening feels right.** Notes should come up at once with no capture
+   running, and within a moment during a recording.

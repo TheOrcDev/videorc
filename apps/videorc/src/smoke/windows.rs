@@ -53,6 +53,8 @@ pub const WINDOW_COMMANDS: &[&str] = &[
     "notes-window-set-bounds",
     #[cfg(debug_assertions)]
     "notes-window-set-capture-protection",
+    #[cfg(debug_assertions)]
+    "notes-window-set-minimized",
     "notes-window-state",
     "raise-window",
     "ring-light-set",
@@ -152,6 +154,25 @@ fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value
                 notes.smoke_set_capture_protection(enabled, window)
             })
             .map_err(|_| NOTES_CLOSED.to_string())??;
+            Ok(notes_state(None, cx))
+        }
+        // Debug builds only: Notes to the Dock and back (`smoke:notes-capture`).
+        #[cfg(debug_assertions)]
+        "notes-window-set-minimized" => {
+            let Some(minimized) = params.get("minimized").and_then(Value::as_bool) else {
+                return Err("notes-window-set-minimized needs minimized: true or false.".into());
+            };
+            let handle = notes::window::handle(cx).ok_or(NOTES_CLOSED)?;
+            handle
+                .update(cx, |_, window, _| {
+                    if minimized {
+                        window.minimize_window();
+                        Ok(())
+                    } else {
+                        platform::current().show_window(window, false)
+                    }
+                })
+                .map_err(|_| NOTES_CLOSED.to_string())??;
             Ok(notes_state(None, cx))
         }
         #[cfg(debug_assertions)]
