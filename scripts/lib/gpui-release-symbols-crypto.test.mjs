@@ -383,38 +383,47 @@ test('CLI encrypt-gpui-symbols --delete-input -> decrypt-and-upload-gpui-symbols
   }
 })
 
-test('withSignalCleanedTempDir removes plaintext temp folder on SIGTERM, SIGINT, and SIGHUP', async () => {
-  const cryptoUrl = pathToFileURL(
-    join(repoRoot, 'scripts/lib/gpui-release-symbols-crypto.mjs')
-  ).href
-  for (const [signal, expectedCode] of [
-    ['SIGTERM', 143],
-    ['SIGINT', 130],
-    ['SIGHUP', 129]
-  ]) {
-    const child = spawn(
-      process.execPath,
-      [
-        '--input-type=module',
-        '-e',
-        `import { writeFileSync } from 'node:fs'; import { join } from 'node:path'; import { withSignalCleanedTempDir } from ${JSON.stringify(cryptoUrl)}; await withSignalCleanedTempDir('videorc-sym-sig-', async (dir) => { writeFileSync(join(dir, 'plain.zip.partial'), 'secret-pdb-bytes'); console.log(dir); await new Promise((resolve) => setTimeout(resolve, 30_000)); });`
-      ],
-      { stdio: ['ignore', 'pipe', 'pipe'] }
-    )
-    const tempDir = await new Promise((resolve, reject) => {
-      let out = ''
-      child.stdout.on('data', (chunk) => {
-        out += chunk.toString('utf8')
-        const line = out.trim()
-        if (line) resolve(line)
+test(
+  'withSignalCleanedTempDir removes plaintext temp folder on SIGTERM, SIGINT, and SIGHUP',
+  {
+    skip:
+      process.platform === 'win32'
+        ? 'POSIX signals terminate immediately on win32 without running handlers; decrypt-upload runs on macOS'
+        : false
+  },
+  async () => {
+    const cryptoUrl = pathToFileURL(
+      join(repoRoot, 'scripts/lib/gpui-release-symbols-crypto.mjs')
+    ).href
+    for (const [signal, expectedCode] of [
+      ['SIGTERM', 143],
+      ['SIGINT', 130],
+      ['SIGHUP', 129]
+    ]) {
+      const child = spawn(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import { writeFileSync } from 'node:fs'; import { join } from 'node:path'; import { withSignalCleanedTempDir } from ${JSON.stringify(cryptoUrl)}; await withSignalCleanedTempDir('videorc-sym-sig-', async (dir) => { writeFileSync(join(dir, 'plain.zip.partial'), 'secret-pdb-bytes'); console.log(dir); await new Promise((resolve) => setTimeout(resolve, 30_000)); });`
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      )
+      const tempDir = await new Promise((resolve, reject) => {
+        let out = ''
+        child.stdout.on('data', (chunk) => {
+          out += chunk.toString('utf8')
+          const line = out.trim()
+          if (line) resolve(line)
+        })
+        child.on('error', reject)
+        child.on('exit', (code) => reject(new Error(`child exited early (${code})`)))
       })
-      child.on('error', reject)
-      child.on('exit', (code) => reject(new Error(`child exited early (${code})`)))
-    })
-    assert.equal(existsSync(join(tempDir, 'plain.zip.partial')), true)
-    child.kill(signal)
-    const exitCode = await new Promise((resolve) => child.on('exit', resolve))
-    assert.equal(exitCode, expectedCode, signal)
-    assert.equal(existsSync(tempDir), false, `${signal} must delete temp directory`)
+      assert.equal(existsSync(join(tempDir, 'plain.zip.partial')), true)
+      child.kill(signal)
+      const exitCode = await new Promise((resolve) => child.on('exit', resolve))
+      assert.equal(exitCode, expectedCode, signal)
+      assert.equal(existsSync(tempDir), false, `${signal} must delete temp directory`)
+    }
   }
-})
+)

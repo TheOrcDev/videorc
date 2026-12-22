@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { WINDOWS_PDB_BINARIES } from '../build-windows-symbols-manifest.mjs'
 import { createFakeS3Target } from './fake-s3-target.mjs'
@@ -685,6 +685,7 @@ test('Linux publisher gate verifies by build-time artifactSha256 without invokin
 test('Windows candidate writes signed binaryIds in release.json and upload --fake-target enforces stored symbols without 7za', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'videorc-win-sym-gate-'))
   const targetDir = mkdtempSync(join(tmpdir(), 'videorc-win-sym-fake-'))
+  const hookDir = mkdtempSync(join(tmpdir(), 'videorc-win-sym-hook-'))
   try {
     // Passing an NSIS .exe directly to readPackagedBinaryIds refuses clearly (no 7za).
     const installerPath = join(dir, 'Videorc-0.39.12-win-x64.exe')
@@ -745,12 +746,61 @@ test('Windows candidate writes signed binaryIds in release.json and upload --fak
     assert.ok(manifest.binaryIds)
     assert.equal(Object.keys(manifest.binaryIds).length, 3)
 
+    // The synthetic PE fixture is unsigned; on Windows the uploader re-reads
+    // Authenticode through PowerShell and rightly refuses it. Mirror
+    // gpui-windows-release.test.mjs by swapping only the Authenticode probe
+    // inside the test child via a Node module hook (never in product scripts).
+    const stubPath = join(hookDir, 'authenticode-stub.mjs')
+    writeFileSync(
+      stubPath,
+      `export const readAuthenticodeSignature = () => (${JSON.stringify({
+        status: 'Valid',
+        publisher: 'Uros Miric',
+        timestampPresent: true
+      })})\n`
+    )
+    const hooksPath = join(hookDir, 'authenticode-hooks.mjs')
+    writeFileSync(
+      hooksPath,
+      [
+        "import { registerHooks } from 'node:module'",
+        'registerHooks({',
+        '  resolve(specifier, context, nextResolve) {',
+        "    if (specifier === './windows-authenticode.mjs' && context.parentURL?.endsWith('/scripts/lib/gpui-windows-release.mjs')) {",
+        `      return { url: ${JSON.stringify(pathToFileURL(stubPath).href)}, shortCircuit: true }`,
+        '    }',
+        '    return nextResolve(specifier, context)',
+        '  }',
+        '})',
+        ''
+      ].join('\n')
+    )
+    const childEnv = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) =>
+          !key.startsWith('VIDEORC_RELEASE_UPLOAD_') && !key.startsWith('VIDEORC_DOWNLOAD_')
+      )
+    )
+
     const uploadScript = join(repoRoot, 'scripts/upload-gpui-macos-release.mjs')
     const runUpload = (...args) =>
-      spawnSync(process.execPath, [uploadScript, '--platform', 'windows', '--dir', dir, ...args], {
-        encoding: 'utf8',
-        env: { PATH: process.env.PATH }
-      })
+      spawnSync(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(hooksPath).href,
+          uploadScript,
+          '--platform',
+          'windows',
+          '--dir',
+          dir,
+          ...args
+        ],
+        {
+          encoding: 'utf8',
+          env: childEnv
+        }
+      )
 
     // Dry run reports symbols requirement cleanly.
     const dry = runUpload()
@@ -837,12 +887,13 @@ test('Windows candidate writes signed binaryIds in release.json and upload --fak
         '--fake-target',
         targetDir
       ],
-      { encoding: 'utf8', env: { PATH: process.env.PATH } }
+      { encoding: 'utf8', env: childEnv }
     )
     assert.equal(verified.status, 0, verified.stderr + verified.stdout)
     assert.match(verified.stdout, /PASS/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
     rmSync(targetDir, { recursive: true, force: true })
+    rmSync(hookDir, { recursive: true, force: true })
   }
 })
