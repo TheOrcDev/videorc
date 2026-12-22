@@ -1566,6 +1566,8 @@ struct LiveSourceFetchState {
     held_serves: u64,
     served_age_max_ms: u64,
     last_served_frame: Option<*const ()>,
+    /// This tick's read missed the newest frame and was not repeated.
+    late_read: bool,
     /// B7: the screen's consecutive held serves this session (unused for
     /// the camera).
     hold_streak: crate::diagnostics::ScreenHoldStreak,
@@ -1583,6 +1585,12 @@ impl LiveSourceFetchState {
     fn record_try_lock_miss(&mut self) {
         self.consecutive_try_lock_misses = self.consecutive_try_lock_misses.saturating_add(1);
         self.try_lock_misses = self.try_lock_misses.saturating_add(1);
+    }
+
+    /// The capture held its lock and the tick went on with the frame before.
+    /// A miss a blocking read made good in the same tick is not one.
+    fn note_late_read(&mut self) {
+        self.late_read = true;
     }
 
     fn record_blocking_refresh(&mut self) {
@@ -1604,63 +1612,19 @@ impl LiveSourceFetchState {
     }
 }
 
-/// What one compositor tick gave the Preview.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TickPicture {
-    New,
-    /// Composed again from the source pictures of the tick before.
-    Repeated,
-    /// Nothing was published: the graphics card was behind, so the previous
-    /// picture stayed.
-    Kept,
-    /// Plan 261 S2: nothing changed, so nothing was composed.
-    Held,
-}
-
-impl TickPicture {
-    fn of(
-        primary_published: bool,
-        held_unchanged: bool,
-        previous: Option<SourceFrameFingerprint>,
-        current: SourceFrameFingerprint,
-    ) -> Self {
-        if held_unchanged {
-            Self::Held
-        } else if !primary_published {
-            Self::Kept
-        } else if is_repeated_compositor_frame(previous, current) {
-            Self::Repeated
-        } else {
-            Self::New
-        }
-    }
-}
-
-/// Health's "App busy": the pictures the app was late with, counted per window.
-/// Late is a tick the loop skipped, one where the graphics card was behind, or
-/// one that missed the source's newest picture (the capture held its lock). A
-/// repeat with nothing new to show is not late: a still screen, a source slower
-/// than the canvas, a held unchanged picture.
+/// Health's "App busy": the ticks the app was late with, counted per window.
+/// Late is a tick the loop skipped, one where the graphics card was behind and
+/// the previous picture stayed, or one that drew without a source's newest
+/// picture ([`LiveSourceFetchState::note_late_read`]). A picture with nothing
+/// new to show is not late: a still screen, a source slower than the canvas.
 #[derive(Debug, Default)]
 struct LatePictures {
     in_window: u64,
-    misses_seen: u64,
 }
 
 impl LatePictures {
-    /// `misses` is the run's total of missed reads, which starts again when a
-    /// source is replaced: a smaller total is no miss.
-    fn note_tick(&mut self, picture: TickPicture, misses: u64) {
-        let missed = misses > self.misses_seen;
-        self.misses_seen = misses;
-        let late = match picture {
-            TickPicture::Kept => true,
-            TickPicture::Repeated => missed,
-            TickPicture::New | TickPicture::Held => false,
-        };
-        if late {
-            self.in_window = self.in_window.saturating_add(1);
-        }
+    fn note_tick(&mut self, previous_picture_stayed: bool, missed_newest: bool) {
+        self.note_skipped(u64::from(previous_picture_stayed || missed_newest));
     }
 
     fn note_skipped(&mut self, ticks: u64) {
@@ -2068,6 +2032,14 @@ impl CompositorLiveSources {
         *self = refreshed;
     }
 
+    /// Whether this tick drew without the newest frame of either source, held
+    /// or not: an unread frame can't tell a held tick that it is out of date.
+    fn take_late_read(&mut self) -> bool {
+        let camera = std::mem::take(&mut self.camera_fetch.late_read);
+        let screen = std::mem::take(&mut self.screen_fetch.late_read);
+        camera || screen
+    }
+
     fn fetch_stats(&self) -> CompositorLiveSourceFetchStats {
         CompositorLiveSourceFetchStats {
             camera_try_lock_misses: self.camera_fetch.try_lock_misses,
@@ -2115,6 +2087,8 @@ impl CompositorLiveSources {
                         self.last_camera_frame = Some(frame);
                     }
                     self.camera_fetch.record_blocking_refresh();
+                } else {
+                    self.camera_fetch.note_late_read();
                 }
             }
         }
@@ -2174,6 +2148,8 @@ impl CompositorLiveSources {
                         self.last_screen_frame_generation = Some(generation);
                     }
                     self.screen_fetch.record_blocking_refresh();
+                } else {
+                    self.screen_fetch.note_late_read();
                 }
             }
         }
@@ -8756,7 +8732,7 @@ async fn run_synthetic_compositor_loop(
                 // Plan 261 S2: a held tick keeps the cadence (its picture is
                 // the last one, unchanged), so the rate-collapse watchdog
                 // never reads a quiet Preview as a collapsed pipeline. It is
-                // not counted as a repeated frame below: nothing was late.
+                // not counted as a repeated frame below: nothing was composed.
                 if published.primary_published || published.held_unchanged {
                     frames_in_window = frames_in_window.saturating_add(1);
                 }
@@ -8768,21 +8744,15 @@ async fn run_synthetic_compositor_loop(
                 } else {
                     previous_fingerprint.unwrap_or(published.fingerprint)
                 };
-                let picture = TickPicture::of(
-                    published.primary_published,
-                    published.held_unchanged,
-                    previous_fingerprint,
-                    fingerprint,
-                );
-                if matches!(picture, TickPicture::Repeated | TickPicture::Kept) {
+                let previous_picture_stayed =
+                    !published.primary_published && !published.held_unchanged;
+                if previous_picture_stayed
+                    || (!published.held_unchanged
+                        && is_repeated_compositor_frame(previous_fingerprint, fingerprint))
+                {
                     repeated_frames = repeated_frames.saturating_add(1);
                 }
-                late_pictures.note_tick(
-                    picture,
-                    delivery_stats
-                        .camera_try_lock_misses
-                        .saturating_add(delivery_stats.screen_try_lock_misses),
-                );
+                late_pictures.note_tick(previous_picture_stayed, live_sources.take_late_read());
                 previous_fingerprint = Some(fingerprint);
                 let render_ms = render_started_at.elapsed().as_secs_f64() * 1000.0;
                 last_render_ms = Some(render_ms);
@@ -19589,59 +19559,23 @@ mod tests {
         assert!(is_repeated_compositor_frame(Some(c), c));
     }
 
-    /// Health's "App busy" reads this rate: still pictures never raise it, and
-    /// a busy app always does.
+    /// Health's "App busy" reads this rate, for its own window only.
     #[test]
-    fn only_late_pictures_count_and_only_in_their_window() {
-        let still = fp(None, Some(9));
-        let rate = |ticks: &mut dyn Iterator<Item = (TickPicture, u64)>| {
-            let mut late = LatePictures::default();
-            for (picture, misses) in ticks {
-                late.note_tick(picture, misses);
-            }
-            late.per_second(2.0)
-        };
-        let held = TickPicture::of(false, true, Some(still), still);
-        let kept = TickPicture::of(false, false, Some(still), still);
-        let repeated = TickPicture::of(true, false, Some(still), still);
-        let new = TickPicture::of(true, false, Some(still), fp(None, Some(10)));
-        assert_eq!(
-            [held, kept, repeated, new],
-            [
-                TickPicture::Held,
-                TickPicture::Kept,
-                TickPicture::Repeated,
-                TickPicture::New
-            ]
-        );
-
-        // Two seconds at 30 fps. Held, or a still screen composed each tick.
-        assert_eq!(rate(&mut (0..60).map(|_| (held, 0))), 0.0);
-        assert_eq!(rate(&mut (0..60).map(|_| (repeated, 0))), 0.0);
-        // Old misses are not counted again, and a replaced source starts at 0.
-        assert_eq!(
-            rate(&mut [(new, 7), (repeated, 7), (repeated, 0)].into_iter()),
-            0.0
-        );
-        // The capture held its lock on every second tick: 15 late a second.
-        assert_eq!(
-            rate(&mut (0..60).map(|tick| if tick % 2 == 0 {
-                (new, tick / 2)
-            } else {
-                (repeated, tick / 2 + 1)
-            })),
-            15.0
-        );
-        // The graphics card was behind on every tick.
-        assert_eq!(rate(&mut (0..60).map(|_| (kept, 0))), 30.0);
-
-        // One skipped tick counts in its own window and never again.
+    fn late_pictures_count_once_a_tick_and_only_in_their_window() {
         let mut late = LatePictures::default();
+        // Two seconds at 30 fps with nothing late: held, repeated or new.
+        for _ in 0..60 {
+            late.note_tick(false, false);
+        }
+        assert_eq!(late.per_second(2.0), 0.0);
+        // The graphics card was behind, a source was missed, and both at once.
+        late.note_tick(true, false);
+        late.note_tick(false, true);
+        late.note_tick(true, true);
         late.note_skipped(1);
-        late.note_tick(new, 0);
-        assert_eq!(late.per_second(2.0), 0.5);
+        assert_eq!(late.per_second(2.0), 2.0);
         late.start_window();
-        late.note_tick(new, 0);
+        late.note_tick(false, false);
         assert_eq!(late.per_second(2.0), 0.0);
     }
 
@@ -25589,6 +25523,68 @@ mod tests {
         assert_eq!(screen_change, None);
         assert!(sources.camera.is_none());
         assert!(sources.last_camera_frame.is_none());
+    }
+
+    /// Health's "App busy" (#3318): a tick is late when it went on without the
+    /// capture's newest picture, not when a blocking read still got it.
+    #[tokio::test]
+    async fn only_an_unrecovered_missed_read_makes_the_tick_late() {
+        let state = test_state();
+        let video = tiny_video();
+        crate::preview_screen::test_install_live_screen_generation(
+            &state,
+            "screen:screencapturekit:late-read",
+            7,
+            41,
+            &video,
+        )
+        .await;
+        let mut sources = CompositorLiveSources::refresh(&state).await;
+        assert!(sources.latest_screen_frame(true).is_some());
+        assert!(!sources.take_late_read(), "the read got the newest picture");
+        let source = sources.screen.clone().expect("screen source");
+        let frame_captured_at = |captured_at| {
+            crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
+                storage: crate::frame_store::FrameStorage::untracked(),
+                sequence: 1,
+                width: 1,
+                height: 1,
+                pixel_format: PreviewScreenPixelFormat::Bgra8,
+                metadata: (),
+                bytes: vec![0, 0, 0, 255],
+                source_iosurface: None,
+                source_pixel_buffer: None,
+                source_d3d11_texture: None,
+                recycle_pool: None,
+                captured_at,
+            })
+        };
+
+        // Dated ahead, so a slow test machine never ages it into a blocking
+        // read, which would wait for the lock held right here.
+        sources.last_screen_frame =
+            Some(frame_captured_at(Instant::now() + Duration::from_secs(60)));
+        let publishing = source.hold_store_for_test();
+        assert!(sources.latest_screen_frame(true).is_some());
+        drop(publishing);
+        assert!(sources.take_late_read(), "the tick drew the picture before");
+        assert!(!sources.take_late_read(), "a late read counts for one tick");
+
+        // An older picture: the tick waits for the lock and gets the newest.
+        sources.last_screen_frame = Some(frame_captured_at(
+            Instant::now() - COMPOSITOR_LIVE_SOURCE_CONTENDED_RECOVERY_AFTER * 2,
+        ));
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let capture = std::thread::spawn(move || {
+            let publishing = source.hold_store_for_test();
+            locked.send(()).expect("the test waits");
+            std::thread::sleep(Duration::from_millis(100));
+            drop(publishing);
+        });
+        is_locked.recv().expect("the store is locked");
+        assert!(sources.latest_screen_frame(true).is_some());
+        capture.join().expect("capture thread");
+        assert!(!sources.take_late_read(), "the miss was made good");
     }
 
     #[tokio::test]

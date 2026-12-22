@@ -2965,6 +2965,7 @@ const HEALTH_LOG_FIELDS: &[&str] = &[
     "compositorTickGapP95Ms",
     "compositorTickGapMaxMs",
     "previewRenderFrameTimeP95Ms",
+    "previewLateFps",
     "captureFps",
     "encoderSpeed",
     "droppedFrames",
