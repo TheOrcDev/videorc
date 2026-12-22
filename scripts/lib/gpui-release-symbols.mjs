@@ -270,10 +270,27 @@ export function parseOwnTextSymbolFromNmLine(line, needles) {
 }
 
 /**
+ * Deterministically picks up to `limit` evenly spaced items across `items` so
+ * sampling covers the entire symbol table instead of clustering at the start
+ * where `nm` lists monomorphized `std` wrappers first.
+ */
+export function selectEvenlySpaced(items, limit) {
+  if (!Array.isArray(items) || items.length === 0 || limit <= 0) return []
+  if (items.length <= limit) return items.slice()
+  const picked = []
+  const step = (items.length - 1) / (limit - 1)
+  for (let i = 0; i < limit; i += 1) {
+    picked.push(items[Math.round(i * step)])
+  }
+  return picked
+}
+
+/**
  * Streams `nm` over a `.debug` or `.dSYM` DWARF binary (avoiding multi-tens-of-MB
- * stdout buffering) and returns up to `limit` unique text-symbol addresses
- * belonging to our own crates. Defaults to 128 samples so monomorphized std
- * wrappers cannot crowd out our own source files.
+ * stdout buffering) and returns at most `limit` unique text-symbol addresses
+ * belonging to our own crates, evenly spread across the full symbol table so
+ * monomorphized `std` wrappers at the front cannot crowd out our own source
+ * files.
  */
 export async function findOwnTextSymbolAddressesFromNm({
   nmCommand = 'nm',
@@ -287,10 +304,9 @@ export async function findOwnTextSymbolAddressesFromNm({
   }
   return new Promise((resolve, reject) => {
     const child = spawn(nmCommand, [filePath], { stdio: ['ignore', 'pipe', 'pipe'] })
-    const addresses = []
+    const allAddresses = []
     const seen = new Set()
     let stderr = ''
-    let stoppedEarly = false
 
     child.stderr.on('data', (chunk) => {
       if (stderr.length < 4096) stderr += chunk.toString('utf8')
@@ -302,19 +318,14 @@ export async function findOwnTextSymbolAddressesFromNm({
       const hit = parseOwnTextSymbolFromNmLine(line, needles)
       if (!hit || seen.has(hit.addr)) return
       seen.add(hit.addr)
-      addresses.push(hit.addr)
-      if (addresses.length >= limit) {
-        stoppedEarly = true
-        rl.close()
-        child.kill('SIGTERM')
-      }
+      allAddresses.push(hit.addr)
     })
     child.on('close', (code) => {
-      if (!stoppedEarly && code !== 0 && addresses.length === 0) {
+      if (code !== 0 && allAddresses.length === 0) {
         reject(new Error(`${nmCommand} failed (${code}): ${stderr.trim()}`))
         return
       }
-      resolve(addresses)
+      resolve(selectEvenlySpaced(allAddresses, limit))
     })
   })
 }

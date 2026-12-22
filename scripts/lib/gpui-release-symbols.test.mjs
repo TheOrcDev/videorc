@@ -30,6 +30,7 @@ import {
   readPackagedBinaryIds,
   releaseRequiresStoredSymbols,
   scanFilesForBundledSecrets,
+  selectEvenlySpaced,
   sha256FileStream,
   storedSymbolsPrefix,
   verifyBinariesMatchSymbolsManifest,
@@ -218,30 +219,44 @@ test('own-crate symbol resolution accepts Videorc files:lines and rejects std-on
     null
   )
 
+  // Real Apple `atos -fullPath` lines from a macOS arm64 #3300 build (G9p61),
+  // home folder redacted: app, mcp, std library, Cargo dep, and folded symbol.
   assert.equal(
     parseOwnSourceLocationFromAtos(
-      'videorc_app_core::app_crash_log::record_panic_info (in Videorc) (/Users/orc/videorc/crates/videorc-app-core/src/app_crash_log.rs:412)\n'
+      '_RINCNCNvMNtNtNtCs8CRKCAiL8bI_7Videorc7screens6studio14talk_show_hostNtB7_16TalkShowRoomHost25send_studio_scene_to_rooms_00lEBd_ (in Videorc) (/Users/me/cloud-test/wt-perf-3300/apps/videorc/src/screens/studio/talk_show_host.rs:1505)\n'
     ),
-    'crates/videorc-app-core/src/app_crash_log.rs:412'
+    'apps/videorc/src/screens/studio/talk_show_host.rs:1505'
   )
   assert.equal(
     parseOwnSourceLocationFromAtos(
-      'std::panicking::begin_panic (in Videorc) (/rustc/abc123/library/std/src/panicking.rs:80)\n'
+      '_RINvCsiFDc6pQ7i9k_11videorc_mcp5debugNtNtCsknDr5v74dwp_5alloc6string6StringEB2_ (in videorc-mcp) (/Users/me/cloud-test/wt-perf-3300/crates/videorc-backend/src/bin/videorc_mcp.rs:163)\n'
+    ),
+    'crates/videorc-backend/src/bin/videorc_mcp.rs:163'
+  )
+  assert.equal(
+    parseOwnSourceLocationFromAtos(
+      '_RINvMNtCsaHfKWZq67oM_4core3stre12trim_matchesNvMNtNtB5_4char7methodsc13is_whitespaceECsiFDc6pQ7i9k_11videorc_mcp (in videorc-mcp) (/Users/me/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/src/rust/library/core/src/str/mod.rs:2382)\n'
+    ),
+    null
+  )
+  assert.equal(
+    parseOwnSourceLocationFromAtos(
+      '_RINvCs1zUqICsH9s3_6chrono6expectNtNtB2_10time_delta9TimeDeltaECsi192IM5rqRl_15videorc_backend (in videorc-backend) (/Users/me/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/chrono-0.4.44/src/lib.rs:714)\n'
     ),
     null
   )
   assert.equal(
-    parseOwnSourceLocationFromAtos(
-      'core_arch::arm (in Videorc) (/Users/orc/.rustup/toolchains/stable/lib/rustlib/src/rust/library/stdarch/crates/core_arch/src/arm/neon.rs:12)\n'
-    ),
+    parseOwnSourceLocationFromAtos('<deduplicated_symbol> (in videorc-backend) + 0\n'),
     null
   )
-  assert.equal(
-    parseOwnSourceLocationFromAtos(
-      'Videorc::main (in Videorc) (/Users/orc/videorc/apps/videorc/src/main.rs:0)\n'
-    ),
-    null
-  )
+
+  // Evenly spaced sampling strictly enforces `limit` and spans the full list.
+  const many = Array.from({ length: 669 }, (_, i) => `0x${i.toString(16)}`)
+  const sampled = selectEvenlySpaced(many, 128)
+  assert.equal(sampled.length, 128)
+  assert.equal(sampled[0], '0x0')
+  assert.equal(sampled.at(-1), `0x${(668).toString(16)}`)
+  assert.equal(selectEvenlySpaced(['0x1', '0x2'], 128).length, 2)
 })
 
 test('scanFilesForBundledSecrets catches leaked OAuth values and fails closed when requireAllOauthEnv lacks vars', async () => {
