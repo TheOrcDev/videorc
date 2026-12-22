@@ -2137,6 +2137,11 @@ fn apply_native_host_activation(
 }
 
 async fn emit_preview_surface_present_diagnostics(state: &AppState, status: &PreviewSurfaceStatus) {
+    let new_drops = state
+        .preview_metrics
+        .lock()
+        .await
+        .new_presenter_drops(status.dropped_frames);
     let diagnostic_stats = {
         let mut diagnostics = state.diagnostics.lock().await;
         let mut next = diagnostics.clone();
@@ -2146,7 +2151,7 @@ async fn emit_preview_surface_present_diagnostics(state: &AppState, status: &Pre
         next.preview_input_to_present_latency_p95_ms = status.input_to_present_latency_p95_ms;
         next.preview_input_to_present_latency_p99_ms = status.input_to_present_latency_p99_ms;
         next.preview_compositor_frame_lag = status.compositor_frame_lag;
-        next.preview_dropped_frames = status.dropped_frames;
+        next.preview_dropped_frames = next.preview_dropped_frames.saturating_add(new_drops);
         next.preview_frame_age_ms = status.input_to_present_latency_ms;
         next.preview_render_frame_time_p95_ms = status.interval_p95_ms;
         next.preview_render_frame_time_p99_ms = status.interval_p99_ms;
@@ -5744,6 +5749,59 @@ mod tests {
             diagnostics.preview_input_to_present_latency_p95_ms,
             Some(48)
         );
+    }
+
+    /// The compositor and the presenter both report drops. Each used to write
+    /// its own total over the other's, so the count jumped back up every two
+    /// seconds and the stream status read old drops as new ones.
+    #[tokio::test]
+    async fn an_old_preview_drop_never_counts_again() {
+        let state = test_state();
+        let compositor_window = async |new_drops: u64| {
+            let mut diagnostics = state.diagnostics.lock().await;
+            *diagnostics = crate::diagnostics::apply_compositor_stats(
+                diagnostics.clone(),
+                30,
+                PreviewTransport::NativeSurface,
+                PreviewSurfaceBacking::CaMetalLayer,
+                crate::protocol::CompositorBackend::Metal,
+                None,
+                Default::default(),
+                30.0,
+                12,
+                0,
+                0.0,
+                new_drops,
+                4.0,
+                8.0,
+                12.0,
+            );
+            diagnostics.preview_dropped_frames
+        };
+        let present_report = async |presenter_total: u64| {
+            let mut status = state.preview_surface.lock().await.status.clone();
+            status.dropped_frames = presenter_total;
+            emit_preview_surface_present_diagnostics(&state, &status).await;
+            state.diagnostics.lock().await.preview_dropped_frames
+        };
+
+        // One tick skipped at the start, then nothing for a while.
+        assert_eq!(compositor_window(1).await, 1);
+        for _ in 0..3 {
+            assert_eq!(present_report(0).await, 1);
+            assert_eq!(compositor_window(0).await, 1);
+        }
+        // Each side's new drops add up.
+        assert_eq!(present_report(2).await, 3);
+        assert_eq!(present_report(2).await, 3);
+        assert_eq!(compositor_window(1).await, 4);
+        // A new session's diagnostics start at zero, whatever came before.
+        *state.diagnostics.lock().await = crate::diagnostics::idle_diagnostics();
+        assert_eq!(present_report(2).await, 0);
+        assert_eq!(compositor_window(0).await, 0);
+        // A new surface counts its drops from zero.
+        assert_eq!(present_report(0).await, 0);
+        assert_eq!(present_report(1).await, 1);
     }
 
     #[tokio::test]

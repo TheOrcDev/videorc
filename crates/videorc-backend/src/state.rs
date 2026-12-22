@@ -483,6 +483,19 @@ pub struct PreviewMetricsState {
     /// When a present report last broadcast `diagnostics.stats` (see
     /// `preview_surface::present_diagnostics_broadcast_due`).
     pub last_present_diagnostics_broadcast_at: Option<Instant>,
+    /// The presenter's total of dropped pictures already added to
+    /// `previewDroppedFrames`. It outlives a session's diagnostics, so a new
+    /// session never counts the drops before it.
+    pub presenter_drops_counted: u64,
+}
+
+impl PreviewMetricsState {
+    /// The presenter's drops since the last report. Its total starts again
+    /// with every surface.
+    pub fn new_presenter_drops(&mut self, total: u64) -> u64 {
+        let counted = std::mem::replace(&mut self.presenter_drops_counted, total);
+        total.checked_sub(counted).unwrap_or(total)
+    }
 }
 
 #[derive(Debug, Default)]

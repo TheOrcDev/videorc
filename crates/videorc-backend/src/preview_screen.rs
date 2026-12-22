@@ -799,6 +799,7 @@ impl PreviewScreenFrameSource {
     /// same store is `None` here, so a compositor still on the previous
     /// scene holds the previous window's last frame instead of drawing the
     /// next window under that scene's layout.
+    #[cfg(any(target_os = "windows", test))]
     pub fn try_latest_frame_result(
         &self,
     ) -> Result<Option<FrameHandle<PreviewScreenPixelFormat>>, ()> {
@@ -862,6 +863,34 @@ impl PreviewScreenFrameSource {
         ))
     }
 
+    /// [`Self::try_latest_frame_result`] with the capture's last word that the
+    /// screen still looks like it, read under the same lock.
+    #[allow(clippy::type_complexity)]
+    pub fn try_latest_confirmed_frame(
+        &self,
+    ) -> Result<Option<(FrameHandle<PreviewScreenPixelFormat>, Option<Instant>)>, ()> {
+        let read = |guard: &PreviewScreenShared| {
+            latest_frame_of_generation(guard, self.generation)
+                .map(|frame| (frame, guard.confirmed_current_at))
+        };
+        match self.shared.try_lock() {
+            Ok(guard) => Ok(read(&guard)),
+            Err(TryLockError::WouldBlock) => Err(()),
+            Err(TryLockError::Poisoned(poisoned)) => Ok(read(&poisoned.into_inner())),
+        }
+    }
+
+    pub fn latest_confirmed_frame_blocking(
+        &self,
+    ) -> Option<(FrameHandle<PreviewScreenPixelFormat>, Option<Instant>)> {
+        let guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latest_frame_of_generation(&guard, self.generation)
+            .map(|frame| (frame, guard.confirmed_current_at))
+    }
+
     pub fn latest_frame_blocking(&self) -> Option<FrameHandle<PreviewScreenPixelFormat>> {
         latest_frame_of_generation(
             &self
@@ -906,6 +935,8 @@ fn latest_frame_of_generation(
 /// that still names that target.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn begin_capture_generation(guard: &mut PreviewScreenShared, generation: u64) {
+    // A word about the previous target says nothing about the next.
+    guard.confirmed_current_at = None;
     // Two targets at the same place, or no place known for the previous
     // one, cannot be told apart by their frames: the completion's stamp
     // decides, and nothing is left to attribute.
@@ -1127,6 +1158,8 @@ pub struct PreviewScreenShared {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     direct_d3d11_consumers: usize,
     capture_callback_count: u64,
+    /// When the capture last said nothing changed since its newest picture.
+    confirmed_current_at: Option<Instant>,
     frames_captured: u64,
     dropped_frames: u64,
     frame_statuses: ScreenCaptureFrameStatusCounts,
@@ -1545,13 +1578,15 @@ fn confirm_cpu_store_current(
     release_cpu_store_now(guard).then_some(waited)
 }
 
-/// [`confirm_cpu_store_current`] from a capture callback that carried no
-/// frame, taking the store's lock once and only when a show is waiting.
+/// A capture callback that carried no frame: the newest picture still is the
+/// screen at `evidence_at`. The Preview's delay is measured from here, and a
+/// show waiting on that proof publishes ([`confirm_cpu_store_current`]).
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn confirm_screen_current_at(shared: &Arc<StdMutex<PreviewScreenShared>>, evidence_at: Instant) {
     let mut guard = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.confirmed_current_at = guard.confirmed_current_at.max(Some(evidence_at));
     if guard.held_live.is_none() {
         return;
     }
