@@ -24154,11 +24154,92 @@ mod tests {
         assert_eq!(named, expected);
     }
 
+    /// The `point.notFound` payloads sent since the last call.
+    fn private_lines(
+        events: &mut broadcast::Receiver<crate::protocol::ServerEvent>,
+    ) -> Vec<serde_json::Value> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.event == crate::say_point_ocr::NOT_FOUND_EVENT)
+            .map(|event| event.payload)
+            .collect()
+    }
+
+    /// A read that ran out of time tells the creator, on every system, and
+    /// says nothing once no mark could show or the screen was hidden.
+    #[tokio::test]
+    async fn a_read_out_of_time_says_so_only_while_a_mark_could_show() {
+        use crate::say_point_match::{NameQuery, Place};
+        use crate::say_point_ocr::{Named, out_of_time};
+        let state = test_state();
+        let point = state.compositor.lock().await.point.clone();
+        let mut events = state.events.subscribe();
+        let save = NameQuery {
+            words: vec!["save".to_string()],
+            ..NameQuery::default()
+        };
+        // Names are off.
+        assert_eq!(
+            out_of_time(&state, &point, &save, true, true).await,
+            Named::Ignored
+        );
+        point.set(&crate::protocol::PointSetParams {
+            enabled: Some(true),
+            listen: Some(crate::protocol::PointListen::PointingAndNames),
+            ..Default::default()
+        });
+        // No screen is on air.
+        assert_eq!(
+            out_of_time(&state, &point, &save, true, true).await,
+            Named::OffAir
+        );
+        state.compositor.lock().await.scene = Some(test_scene_snapshot(
+            LayoutPreset::ScreenOnly,
+            Some("screen:1"),
+            None,
+        ));
+        // The screen was hidden during the read.
+        assert_eq!(
+            out_of_time(&state, &point, &save, false, true).await,
+            Named::Refused(crate::screen_frames::Refused::Hidden)
+        );
+        // The reader still warmed up: the text was not to blame.
+        assert_eq!(
+            out_of_time(&state, &point, &save, true, false).await,
+            Named::TooSlow
+        );
+        assert!(private_lines(&mut events).is_empty());
+        let said = |say_where: bool| serde_json::json!({ "words": "save", "outOfTime": true, "sayWhere": say_where });
+        assert_eq!(
+            out_of_time(&state, &point, &save, true, true).await,
+            Named::TooSlow
+        );
+        // Only Linux reads less when told where.
+        let helps = cfg!(target_os = "linux");
+        assert_eq!(private_lines(&mut events), [said(helps)]);
+        let at_the_top = NameQuery {
+            place: Some(Place::Top),
+            ..save
+        };
+        out_of_time(&state, &point, &at_the_top, true, true).await;
+        assert_eq!(private_lines(&mut events), [said(false)]);
+    }
+
     /// A state for Point's names on Linux: the word reader's files in a store
     /// of its own, and a fixture capture with the terminal shot on air (the
     /// lab has no screen share portal). The folder is the caller's to remove.
     #[cfg(target_os = "linux")]
     async fn a_screen_to_name_on_linux(name: &str) -> (AppState, std::path::PathBuf) {
+        let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
+        let shot = image::load_from_memory(png).unwrap().to_rgba8();
+        a_picture_to_name_on_linux(name, shot).await
+    }
+
+    /// [`a_screen_to_name_on_linux`] with `shot` on the screen.
+    #[cfg(target_os = "linux")]
+    async fn a_picture_to_name_on_linux(
+        name: &str,
+        mut shot: image::RgbaImage,
+    ) -> (AppState, std::path::PathBuf) {
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../models/manifest.json")).unwrap();
         let model = manifest["models"]
@@ -24184,8 +24265,6 @@ mod tests {
         state.models = crate::model_store::ModelStore::beside(&data.join("videorc.db"), |_| {});
 
         let screen = "screen:portal:1";
-        let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
-        let mut shot = image::load_from_memory(png).unwrap().to_rgba8();
         shot.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
         let video = VideoSettings {
             preset: VideoPreset::Custom,
@@ -24267,6 +24346,44 @@ mod tests {
         state.models.remove(crate::say_point_ocr::MODEL).await;
         crate::say_point_ocr::warm(&state);
         assert_eq!(say_until_not(&state, error, &["Marked"]).await, "Failed");
+        set_names(&state, false).await;
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// A screen full of small text is too much to read in time: nothing is
+    /// marked, and the creator is told to say where.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "timed: run it alone"]
+    async fn a_full_screen_on_linux_says_it_ran_out_of_time() {
+        // The terminal's text at half its size, all over the screen.
+        let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
+        let shot = image::load_from_memory(png).unwrap().to_rgba8();
+        let text = image::imageops::crop_imm(&shot, 0, 0, 760, 400).to_image();
+        let text = image::imageops::resize(&text, 380, 200, image::imageops::FilterType::Triangle);
+        let mut full = image::RgbaImage::new(shot.width(), shot.height());
+        image::imageops::tile(&mut full, &text);
+        let (state, data) = a_picture_to_name_on_linux("point-full", full).await;
+        set_names(&state, true).await;
+        // The model is loaded and warm before the phrase that counts.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let mut events = state.events.subscribe();
+        let started = Instant::now();
+        assert_eq!(
+            say_until_not(&state, "the save button", &[]).await,
+            "TooSlow"
+        );
+        let took = started.elapsed();
+        assert_eq!(
+            private_lines(&mut events),
+            [serde_json::json!({ "words": "save", "outOfTime": true, "sayWhere": true })]
+        );
+        let started = Instant::now();
+        let heard = say_until_not(&state, "the save button at the top", &[]).await;
+        println!(
+            "A full screen: gave up after {took:?}; its top third: {heard} after {:?}",
+            started.elapsed()
+        );
         set_names(&state, false).await;
         let _ = std::fs::remove_dir_all(data);
     }

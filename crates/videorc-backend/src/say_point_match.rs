@@ -173,6 +173,18 @@ impl Place {
         let region = self.region();
         cx >= region.x && cx <= region.right() && cy >= region.y && cy <= region.bottom()
     }
+
+    /// Whether any part of `rect` is in the place, its edges too: only then
+    /// can the centre of something inside `rect` be.
+    fn touches(self, rect: &FracRect) -> bool {
+        /// Far less than a pixel, for the sums' rounding.
+        const SLACK: f64 = 1e-6;
+        let region = self.region();
+        rect.x <= region.right() + SLACK
+            && rect.right() >= region.x - SLACK
+            && rect.y <= region.bottom() + SLACK
+            && rect.bottom() >= region.y - SLACK
+    }
 }
 
 /// A spoken name: "the Save button", "where it says deploy", "line 40",
@@ -196,6 +208,41 @@ impl NameQuery {
             (true, Some(NameKind::Error)) => "the error".to_string(),
             _ => self.words.join(" "),
         }
+    }
+
+    /// Whether saying where would leave lines out of
+    /// [`Self::lines_that_matter`].
+    pub fn a_place_would_help(&self) -> bool {
+        self.place.is_none() && self.place_narrows()
+    }
+
+    /// An error named by its words can't be narrowed: whether any row on
+    /// the whole screen reads as an error decides how they are looked for.
+    fn place_narrows(&self) -> bool {
+        self.kind != Some(NameKind::Error) || self.words.is_empty()
+    }
+
+    /// Which of the `lines` on the screen, by their boxes, can change what
+    /// [`find`] says: with a place, those that reach into it. A reader that
+    /// pays for each line leaves the rest out.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn lines_that_matter(&self, lines: &[FracRect]) -> Vec<usize> {
+        let Some(place) = self.place.filter(|_| self.place_narrows()) else {
+            return (0..lines.len()).collect();
+        };
+        // A row's match is the whole row, so it is read whole.
+        let row = if self.kind == Some(NameKind::Error) || self.line_number.is_some() {
+            rows(lines)
+        } else {
+            (0..lines.len()).collect()
+        };
+        let mut spans: Vec<Option<FracRect>> = vec![None; lines.len()];
+        for (line, &row) in lines.iter().zip(&row) {
+            spans[row] = Some(spans[row].map_or(*line, |span| span.union(line)));
+        }
+        (0..lines.len())
+            .filter(|&index| spans[row[index]].is_some_and(|span| place.touches(&span)))
+            .collect()
     }
 }
 
@@ -382,7 +429,7 @@ fn on_row(line: &FracRect, other: &FracRect) -> bool {
 /// Each line's visual row, as the index of one line on it: lines joined
 /// through near neighbours on the same row, transitively, so a row a reader
 /// split into three or more spans is still one row (Neon review, #3282).
-fn rows(lines: &[OcrLine]) -> Vec<usize> {
+fn rows(lines: &[FracRect]) -> Vec<usize> {
     fn root(row: &mut [usize], mut index: usize) -> usize {
         while row[index] != index {
             row[index] = row[row[index]];
@@ -393,7 +440,7 @@ fn rows(lines: &[OcrLine]) -> Vec<usize> {
     let mut row: Vec<usize> = (0..lines.len()).collect();
     for a in 0..lines.len() {
         for b in a + 1..lines.len() {
-            let (first, second) = (&lines[a].rect, &lines[b].rect);
+            let (first, second) = (&lines[a], &lines[b]);
             if on_row(first, second) || on_row(second, first) {
                 let (ra, rb) = (root(&mut row, a), root(&mut row, b));
                 if ra != rb {
@@ -428,7 +475,11 @@ fn candidates(query: &NameQuery, lines: &[OcrLine], need_error_word: bool) -> Ve
     }
     let errors_only = query.kind == Some(NameKind::Error);
     let labelled = matches!(query.kind, Some(NameKind::Button | NameKind::Tab));
-    let rows_found = if errors_only { rows(lines) } else { Vec::new() };
+    let rows_found = if errors_only {
+        rows(&lines.iter().map(|line| line.rect).collect::<Vec<_>>())
+    } else {
+        Vec::new()
+    };
     let row_of = &rows_found;
     let on_its_row = |index: usize| {
         let row = row_of.get(index).copied();
@@ -681,6 +732,97 @@ mod tests {
         assert_eq!(find(&query, &lines, None), Some(lines[0].rect));
         let query = named(&["save"], None, Some(Place::Middle));
         assert_eq!(find(&query, &lines, None), None);
+    }
+
+    /// The lines a place leaves out never change the answer, on screens
+    /// full of the same few words, with rows split into spans.
+    #[test]
+    fn the_lines_a_place_leaves_out_never_change_the_answer() {
+        const TEXTS: [&str; 8] = [
+            "Save",
+            "error[E0308]: mismatched types",
+            "12",
+            "12 let name = save",
+            "Last deploy failed",
+            "Deploy",
+            "mismatched types",
+            "open the file",
+        ];
+        const PLACES: [Place; 9] = [
+            Place::Top,
+            Place::Bottom,
+            Place::Left,
+            Place::Right,
+            Place::TopLeft,
+            Place::TopRight,
+            Place::BottomLeft,
+            Place::BottomRight,
+            Place::Middle,
+        ];
+        let mut seed = 7_u64;
+        let mut roll = |below: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % below
+        };
+        let error = Some(NameKind::Error);
+        let mut queries = vec![
+            named(&["save"], None, None),
+            named(&["save"], Some(NameKind::Line), None),
+            named(&["deploy"], Some(NameKind::Button), None),
+            named(&[], error, None),
+            named(&["mismatched", "types"], error, None),
+        ];
+        queries.push(NameQuery {
+            line_number: Some(12),
+            ..NameQuery::default()
+        });
+        let (mut left_out, mut marked) = (0, [0; 6]);
+        for _ in 0..3_000 {
+            let lines: Vec<OcrLine> = (0..2 + roll(7))
+                .map(|_| {
+                    let (x, y) = (roll(17) as f64 * 0.05, roll(12) as f64 * 0.08);
+                    line(x, y, TEXTS[roll(TEXTS.len())])
+                })
+                .collect();
+            // The detector's boxes are a little wider than the words.
+            let boxes: Vec<FracRect> = lines
+                .iter()
+                .map(|line| FracRect {
+                    x: line.rect.x - 0.004,
+                    w: line.rect.w + 0.008,
+                    ..line.rect
+                })
+                .collect();
+            for (index, query) in queries.iter().enumerate() {
+                assert_eq!(query.lines_that_matter(&boxes).len(), lines.len());
+                for place in PLACES {
+                    let query = NameQuery {
+                        place: Some(place),
+                        ..query.clone()
+                    };
+                    let kept = query.lines_that_matter(&boxes);
+                    left_out += lines.len() - kept.len();
+                    let part: Vec<OcrLine> =
+                        kept.iter().map(|&index| lines[index].clone()).collect();
+                    let found = find(&query, &lines, None);
+                    assert_eq!(find(&query, &part, None), found, "{query:?} in {lines:?}");
+                    marked[index] += usize::from(found.is_some());
+                }
+            }
+        }
+        assert!(left_out > 100_000, "only {left_out} left out");
+        assert!(marked.iter().all(|&found| found > 100), "{marked:?}");
+    }
+
+    #[test]
+    fn saying_where_helps_unless_it_was_said_or_can_not() {
+        let error = Some(NameKind::Error);
+        assert!(named(&["save"], None, None).a_place_would_help());
+        assert!(named(&[], error, None).a_place_would_help());
+        assert!(!named(&["save"], None, Some(Place::Top)).a_place_would_help());
+        assert!(!named(&["types"], error, None).a_place_would_help());
     }
 
     #[test]
