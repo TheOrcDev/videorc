@@ -63,7 +63,8 @@
     "media-card",
     "page",
     "channel-toggle",
-    "power-slider"
+    "power-slider",
+    "prompter"
   ],
   "keepLocal": []
 }
