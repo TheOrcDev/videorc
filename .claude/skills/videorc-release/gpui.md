@@ -290,11 +290,12 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
     build and BEFORE publishing the installer**, download both
     `gpui-windows-signed-*` and `gpui-windows-symbols-*` on the release Mac,
     point `VIDEORC_SYMBOLS_PRIVATE_KEY_FILE` at the release Mac private key
-    (never in GitHub, the repo, logs, or CLI args), decrypt/verify/archive the
-    symbols in one command, and verify against `release.json` (also enforced
-    automatically by `release:upload:gpui:windows` for `0.39.12+`):
+    (`~/.videorc-signing/windows-symbols-private.pem`; never in GitHub, the
+    repo, logs, or CLI args), decrypt/verify/archive the symbols in one
+    command, and verify against `release.json` (also enforced automatically by
+    `release:upload:gpui:windows` for `0.39.12+`):
     ```sh
-    VIDEORC_SYMBOLS_PRIVATE_KEY_FILE=/path/to/windows-symbols-private.pem \
+    VIDEORC_SYMBOLS_PRIVATE_KEY_FILE="$HOME/.videorc-signing/windows-symbols-private.pem" \
       pnpm release:symbols:decrypt-upload -- --platform windows \
         --encrypted <symbols-dir>/Videorc-<V>-win-x64-symbols.zip.enc \
         --manifest <symbols-dir>/symbols-manifest.json \
