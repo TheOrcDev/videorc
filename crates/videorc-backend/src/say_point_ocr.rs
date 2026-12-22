@@ -13,7 +13,15 @@
 //!   boxes come from `boundingBoxForRange:error:` on each line's top
 //!   candidate. The whole frame is read; a place word narrows the match,
 //!   not the read.
-//! - **Windows and Linux** read nothing yet (plan 274 S5).
+//! - **Windows** (plan 274 S5): `Windows.Media.Ocr`, built into Windows
+//!   10 and 11, in the user's profile languages (English when none of them
+//!   has a text recognizer). The frame is the capture's CPU store, which
+//!   Windows Graphics Capture keeps filling at least every 100 ms even while
+//!   the D3D11 session draws the screen from its own capture
+//!   (`should_read_back_cpu_preview`), so no texture is read back. It is
+//!   box-filtered under `OcrEngine::MaxImageDimension` and copied into a
+//!   `SoftwareBitmap`; word boxes are `OcrWord::BoundingRect`.
+//! - **Linux** reads nothing yet (plan 274 S5, on plan 278 F3a and F3b).
 //! - **A budget:** a read that takes longer than [`READ_BUDGET`] marks
 //!   nothing, as the plan's 300 ms says.
 //!
@@ -29,7 +37,7 @@ use crate::screen_frames::{Refused, ScreenFrameView};
 use crate::state::AppState;
 
 /// Whether this computer can read the words on screen.
-pub const AVAILABLE: bool = cfg!(target_os = "macos");
+pub const AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
 /// The private "Didn't find" event (`{ "words": … }`), which the app shows
 /// under the Point control for 3 s.
@@ -222,7 +230,7 @@ mod worker {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
     use crate::say_point_match::OcrLine;
     use crate::screen_frames::ScreenFrameView;
@@ -239,6 +247,366 @@ mod platform {
 
         pub(super) fn read(&mut self, _view: &ScreenFrameView) -> Result<Vec<OcrLine>, String> {
             Err("Reading the screen comes later on this computer.".to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use windows::Foundation::IMemoryBufferReference;
+    use windows::Globalization::Language;
+    use windows::Graphics::Imaging::{BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Win32::System::WinRT::{
+        IMemoryBufferByteAccess, RO_INIT_MULTITHREADED, RoInitialize,
+    };
+    use windows::core::{HSTRING, Interface};
+
+    use crate::say_point_match::{FracRect, OcrLine, OcrWord};
+    use crate::screen_frames::ScreenFrameView;
+
+    /// The read is box-filtered at most this large, under the engine's own
+    /// limit (`OcrEngine::MaxImageDimension`).
+    const MAX_READ_SIDE: u32 = 2560;
+
+    pub(super) const NO_LANGUAGE: &str =
+        "Reading the screen needs Windows' text recognition for one of your languages.";
+
+    pub(super) struct Reader {
+        engine: Option<OcrEngine>,
+    }
+
+    impl Reader {
+        pub(super) fn new() -> Self {
+            // The process holds the MTA (`windows_com_lifetime`); a test
+            // thread joins it here. Already joined is fine.
+            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            Self { engine: None }
+        }
+
+        fn engine(&mut self) -> Result<&OcrEngine, String> {
+            if self.engine.is_none() {
+                let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+                    .or_else(|_| {
+                        let english = Language::CreateLanguage(&HSTRING::from("en-US"))?;
+                        OcrEngine::TryCreateFromLanguage(&english)
+                    })
+                    .map_err(|_| NO_LANGUAGE.to_string())?;
+                self.engine = Some(engine);
+            }
+            self.engine
+                .as_ref()
+                .ok_or_else(|| "Reading the screen is unavailable.".to_string())
+        }
+
+        /// Before a phrase: the language's dictionary is brought in from the
+        /// disk, then a whole screen of words is read and thrown away, which
+        /// loads the engine.
+        pub(super) fn warm(&mut self) {
+            let _ = self.read_warm_up();
+        }
+
+        pub(super) fn read_warm_up(&mut self) -> Result<Vec<OcrLine>, String> {
+            let language = self
+                .engine()?
+                .RecognizerLanguage()
+                .and_then(|language| language.LanguageTag())
+                .map(|tag| tag.to_string_lossy())
+                .unwrap_or_default();
+            page_in_dictionary(&language);
+            let (width, height, page) =
+                warm_up_page().ok_or_else(|| "The warm-up picture did not open.".to_string())?;
+            self.read_bgra(width, height, &page)
+        }
+
+        pub(super) fn read(&mut self, view: &ScreenFrameView) -> Result<Vec<OcrLine>, String> {
+            let largest = OcrEngine::MaxImageDimension()
+                .unwrap_or(MAX_READ_SIDE)
+                .clamp(64, MAX_READ_SIDE);
+            let image = view
+                .bgra(largest)
+                .map_err(|_| "The screen's frame could not be read.".to_string())?;
+            self.read_bgra(image.width, image.height, &image.bytes)
+        }
+
+        /// Read tight BGRA rows.
+        pub(super) fn read_bgra(
+            &mut self,
+            width: u32,
+            height: u32,
+            bgra: &[u8],
+        ) -> Result<Vec<OcrLine>, String> {
+            let bitmap = software_bitmap(width, height, bgra)
+                .map_err(|_| "The screen's frame could not be read.".to_string())?;
+            let engine = self.engine()?;
+            let result = engine
+                .RecognizeAsync(&bitmap)
+                .and_then(|operation| operation.join())
+                .map_err(|_| "Reading the screen failed.".to_string())?;
+            let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
+            let frac = |x: f32, y: f32, width: f32, height: f32| FracRect {
+                x: f64::from(x) / w,
+                y: f64::from(y) / h,
+                w: f64::from(width) / w,
+                h: f64::from(height) / h,
+            };
+            let mut lines = Vec::new();
+            let read_lines = result
+                .Lines()
+                .map_err(|_| "Reading the screen failed.".to_string())?;
+            for line in read_lines {
+                let Ok(words_read) = line.Words() else {
+                    continue;
+                };
+                let mut words = Vec::new();
+                for word in words_read {
+                    let (Ok(text), Ok(rect)) = (word.Text(), word.BoundingRect()) else {
+                        continue;
+                    };
+                    words.push(OcrWord {
+                        text: text.to_string_lossy(),
+                        rect: frac(rect.X, rect.Y, rect.Width, rect.Height),
+                    });
+                }
+                if let Some(rect) = union(&words) {
+                    lines.push(OcrLine { words, rect });
+                }
+            }
+            Ok(lines)
+        }
+    }
+
+    /// Reads the language's spelling dictionary once, so it is in memory
+    /// before the first phrase. The engine maps that file (13 MB for
+    /// en-US) and touches the pages of each word it looks up, so words it
+    /// had not met since the computer started waited for the disk: 440 to
+    /// 485 ms for a page on a cold hosted runner, whatever was read before
+    /// it, against 25 to 90 ms with the file read first. Returns the bytes
+    /// read; none found only means a slower first phrase.
+    fn page_in_dictionary(language: &str) -> u64 {
+        let Some(windows) = std::env::var_os("SystemRoot") else {
+            return 0;
+        };
+        let folder = std::path::Path::new(&windows).join("Globalization\\ELS\\SpellDictionaries");
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| is_dictionary_of(&entry.file_name().to_string_lossy(), language))
+            .filter_map(|entry| std::fs::File::open(entry.path()).ok())
+            .filter_map(|file| {
+                let mut file = std::io::BufReader::with_capacity(1 << 20, file);
+                std::io::copy(&mut file, &mut std::io::sink()).ok()
+            })
+            .sum()
+    }
+
+    /// `MsSp7en-US.lex` is a dictionary of `en-US`, and of any other English.
+    fn is_dictionary_of(file: &str, language: &str) -> bool {
+        let primary = |tag: &str| tag.split('-').next().unwrap_or_default().to_lowercase();
+        let file = file.to_lowercase();
+        let of = file
+            .strip_prefix("mssp7")
+            .and_then(|rest| rest.strip_suffix(".lex"));
+        !language.is_empty() && of.is_some_and(|of| primary(of) == primary(language))
+    }
+
+    /// A 1080p page with the line of `point-warm-up.png` all over it.
+    fn warm_up_page() -> Option<(u32, u32, Vec<u8>)> {
+        const SIZE: (u32, u32) = (1920, 1080);
+        /// The line alone, without the cut one under it.
+        const LINE: u32 = 30;
+        let words = image::load_from_memory(include_bytes!("../assets/point-warm-up.png")).ok()?;
+        // Grey, so its bytes are BGRA too.
+        let line = words.crop_imm(0, 0, words.width(), LINE).to_rgba8();
+        let mut page = image::RgbaImage::from_pixel(SIZE.0, SIZE.1, *line.get_pixel(0, 0));
+        for y in (0..SIZE.1).step_by(LINE as usize * 2) {
+            for x in (0..SIZE.0).step_by(line.width() as usize) {
+                image::imageops::replace(&mut page, &line, i64::from(x), i64::from(y));
+            }
+        }
+        Some((SIZE.0, SIZE.1, page.into_raw()))
+    }
+
+    /// The box around every word of a line (Windows gives words, not lines).
+    pub(super) fn union(words: &[OcrWord]) -> Option<FracRect> {
+        let first = words.first()?.rect;
+        let (mut left, mut top) = (first.x, first.y);
+        let (mut right, mut bottom) = (first.x + first.w, first.y + first.h);
+        for word in &words[1..] {
+            left = left.min(word.rect.x);
+            top = top.min(word.rect.y);
+            right = right.max(word.rect.x + word.rect.w);
+            bottom = bottom.max(word.rect.y + word.rect.h);
+        }
+        Some(FracRect {
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+        })
+    }
+
+    /// Tight BGRA rows in a new `SoftwareBitmap`, row by row into its plane.
+    fn software_bitmap(
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> windows::core::Result<SoftwareBitmap> {
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 || bgra.len() < w * h * 4 {
+            return Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_INVALIDARG,
+            ));
+        }
+        let bitmap = SoftwareBitmap::Create(BitmapPixelFormat::Bgra8, width as i32, height as i32)?;
+        {
+            let buffer = bitmap.LockBuffer(BitmapBufferAccessMode::Write)?;
+            let plane = buffer.GetPlaneDescription(0)?;
+            let reference: IMemoryBufferReference = buffer.CreateReference()?;
+            let access: IMemoryBufferByteAccess = reference.cast()?;
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut capacity = 0_u32;
+            unsafe { access.GetBuffer(&mut data, &mut capacity)? };
+            let (start, stride) = (
+                plane.StartIndex.max(0) as usize,
+                plane.Stride.max(0) as usize,
+            );
+            if data.is_null()
+                || stride < w * 4
+                || start + stride * (h - 1) + w * 4 > capacity as usize
+            {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_UNEXPECTED,
+                ));
+            }
+            for row in 0..h {
+                // SAFETY: the plane holds `h` rows `stride` apart from
+                // `start`, checked against `capacity` above, and the source
+                // row is in `bgra` (checked against `w * h * 4`).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bgra.as_ptr().add(row * w * 4),
+                        data.add(start + row * stride),
+                        w * 4,
+                    );
+                }
+            }
+            // The reference goes before the lock (`Close` on drop).
+            drop(access);
+            let _ = reference.Close();
+            let _ = buffer.Close();
+        }
+        Ok(bitmap)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The terminal shot as tight BGRA.
+        fn terminal_bgra() -> (u32, u32, Vec<u8>) {
+            let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
+            let image = image::load_from_memory(png).expect("png").to_rgba8();
+            let (width, height) = image.dimensions();
+            assert_eq!((width, height), (1920, 1080));
+            let mut bgra = image.into_raw();
+            for pixel in bgra.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            (width, height, bgra)
+        }
+
+        /// The plan's adapter test on Windows: the checked-in 1080p
+        /// terminal error, read, finds rustc's error near the top left.
+        #[test]
+        fn the_terminal_screenshot_reads_its_error() {
+            let (width, height, bgra) = terminal_bgra();
+            let lines = Reader::new().read_bgra(width, height, &bgra).expect("read");
+            super::super::tests::assert_the_mismatched_types_error(&lines);
+        }
+
+        #[test]
+        fn the_dictionary_is_the_languages_own() {
+            assert!(is_dictionary_of("MsSp7en-US.lex", "en-US"));
+            assert!(is_dictionary_of("MsSp7en-US.lex", "en-GB"));
+            assert!(!is_dictionary_of("MsSp7en-US.lex", "de-DE"));
+            assert!(!is_dictionary_of("MsSp7en-US.lex", ""));
+            assert!(!is_dictionary_of("MsSp7en-US.sub", "en-US"));
+            assert!(!is_dictionary_of("other-en-US.lex", "en-US"));
+        }
+
+        /// The first read after the warm-up is within the budget: it is the
+        /// first name the creator says. Beside the rest of the suite it
+        /// times the other tests (1.3 s on the hosted runner), so it runs
+        /// alone, in its own Windows CI step.
+        #[test]
+        #[ignore = "timed: run it alone"]
+        fn a_warm_read_alone_is_in_budget() {
+            let (width, height, bgra) = terminal_bgra();
+            let started = std::time::Instant::now();
+            let mut reader = Reader::new();
+            let warmed = reader.read_warm_up().expect("warm-up");
+            let warm = started.elapsed();
+            let words: usize = warmed.iter().map(|line| line.words.len()).sum();
+            let mut read = |width, height, bgra: &[u8]| {
+                let started = std::time::Instant::now();
+                reader.read_bgra(width, height, bgra).expect("read");
+                started.elapsed()
+            };
+            let took = [(); 3].map(|()| read(width, height, &bgra));
+            // A screen of another size, for the first time.
+            let picture = image::RgbaImage::from_raw(width, height, bgra).expect("picture");
+            let mut larger = image::RgbaImage::new(2560, 1440);
+            image::imageops::replace(&mut larger, &picture, 0, 0);
+            let other = read(2560, 1440, larger.as_raw());
+            println!(
+                "Windows warmed in {warm:?} on {words} words, then read the 1080p shot in \
+                 {took:?} and a 1440p one in {other:?}; en-US dictionary: {} bytes",
+                page_in_dictionary("en-US")
+            );
+            assert!(words > 100, "the warm-up read {words} words");
+            assert!(took[0] < super::super::READ_BUDGET, "took {took:?}");
+            assert!(other < super::super::READ_BUDGET, "1440p took {other:?}");
+        }
+
+        /// A CPU frame from the capture's store (what Windows Graphics
+        /// Capture publishes, also while the D3D11 session draws) is read.
+        #[test]
+        fn a_captured_cpu_frame_is_read() {
+            let (width, height, bgra) = terminal_bgra();
+            let mut store = crate::frame_store::FrameStore::<
+                crate::preview_screen::PreviewScreenPixelFormat,
+            >::new(1);
+            let frame = store.publish(
+                1,
+                width,
+                height,
+                crate::preview_screen::PreviewScreenPixelFormat::Bgra8,
+                std::time::Instant::now(),
+                bgra,
+            );
+            let view = ScreenFrameView::new(
+                frame,
+                0,
+                std::sync::Arc::new(crate::screen_privacy::ScreenPrivacyGate::default()),
+            );
+            let lines = Reader::new().read(&view).expect("read");
+            super::super::tests::assert_the_mismatched_types_error(&lines);
+        }
+
+        #[test]
+        fn a_line_is_the_box_around_its_words() {
+            let word = |x: f64, y: f64, w: f64, h: f64| OcrWord {
+                text: "w".to_string(),
+                rect: FracRect { x, y, w, h },
+            };
+            let rect =
+                union(&[word(0.1, 0.2, 0.1, 0.05), word(0.3, 0.19, 0.2, 0.07)]).expect("box");
+            assert!((rect.x - 0.1).abs() < 1e-9 && (rect.y - 0.19).abs() < 1e-9);
+            assert!((rect.w - 0.4).abs() < 1e-9 && (rect.h - 0.07).abs() < 1e-9);
+            assert!(union(&[]).is_none());
         }
     }
 }
@@ -545,45 +913,11 @@ mod platform {
             (started.elapsed(), lines)
         }
 
-        /// rustc's first error, named by its words, is near the top left.
-        fn assert_the_mismatched_types_error(lines: &[OcrLine]) {
-            // What was read, for a failure on the runner (a test fixture,
-            // never a user's screen).
-            let read: Vec<String> = lines
-                .iter()
-                .map(|line| {
-                    let text: Vec<&str> =
-                        line.words.iter().map(|word| word.text.as_str()).collect();
-                    format!(
-                        "({:.3}, {:.3}, {:.3}×{:.3}) {}",
-                        line.rect.x,
-                        line.rect.y,
-                        line.rect.w,
-                        line.rect.h,
-                        text.join(" ")
-                    )
-                })
-                .collect();
-            let says_error = lines
-                .iter()
-                .flat_map(|line| &line.words)
-                .any(|word| crate::say_point_match::fold(&word.text).starts_with("error"));
-            assert!(says_error, "no word says error in {read:#?}");
-            let query = crate::say_point_match::NameQuery {
-                words: vec!["mismatched".to_string(), "types".to_string()],
-                kind: Some(crate::say_point_match::NameKind::Error),
-                ..Default::default()
-            };
-            let found = crate::say_point_match::find(&query, lines, None)
-                .unwrap_or_else(|| panic!("no mismatched types error in {read:#?}"));
-            assert!(found.y < 0.12 && found.x < 0.05, "{found:?} in {read:#?}");
-        }
-
         #[test]
         fn the_terminal_screenshot_reads_its_error_in_budget() {
             let (took, lines) = timed_read(Reader::new());
             assert!(took < super::super::READ_BUDGET, "took {took:?}");
-            assert_the_mismatched_types_error(&lines);
+            super::super::tests::assert_the_mismatched_types_error(&lines);
         }
 
         /// The accurate level against the fast one on the same shot (plan
@@ -600,7 +934,7 @@ mod platform {
                 fast_lines.len(),
                 accurate_lines.len()
             );
-            assert_the_mismatched_types_error(&accurate_lines);
+            super::super::tests::assert_the_mismatched_types_error(&accurate_lines);
         }
 
         /// A zero-copy frame (no CPU bytes, the capture's pixel buffer) is
@@ -637,5 +971,46 @@ mod platform {
                 "a CPU copy was made"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::say_point_match::OcrLine;
+
+    /// rustc's first error, named by its words, is near the top left.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    pub(super) fn assert_the_mismatched_types_error(lines: &[OcrLine]) {
+        // What was read, for a failure on the runner (a test fixture,
+        // never a user's screen).
+        let read: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                let text: Vec<&str> = line.words.iter().map(|word| word.text.as_str()).collect();
+                format!(
+                    "({:.3}, {:.3}, {:.3}×{:.3}) {}",
+                    line.rect.x,
+                    line.rect.y,
+                    line.rect.w,
+                    line.rect.h,
+                    text.join(" ")
+                )
+            })
+            .collect();
+        let says_error = lines
+            .iter()
+            .flat_map(|line| &line.words)
+            .any(|word| crate::say_point_match::fold(&word.text).starts_with("error"));
+        assert!(says_error, "no word says error in {read:#?}");
+        let query = crate::say_point_match::NameQuery {
+            words: vec!["mismatched".to_string(), "types".to_string()],
+            kind: Some(crate::say_point_match::NameKind::Error),
+            ..Default::default()
+        };
+        let found = crate::say_point_match::find(&query, lines, None)
+            .unwrap_or_else(|| panic!("no mismatched types error in {read:#?}"));
+        // Its row, or on Windows (which drops "error[E0308]:" whole) its
+        // message, which starts at x 0.078.
+        assert!(found.y < 0.12 && found.x < 0.1, "{found:?} in {read:#?}");
     }
 }

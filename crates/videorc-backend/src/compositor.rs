@@ -2847,19 +2847,6 @@ fn point_ring_bitmap(canvas: (u32, u32)) -> Option<Arc<BannerBitmap>> {
     Some(bitmap)
 }
 
-/// Whether a leg draws its scene's background, so its sources sit on the
-/// background's inset stage: the scene has one and its picture is loaded,
-/// the rule the CPU (`render_scene_background`) and Metal paths follow
-/// (Neon review, #3278: the ring sat off the pointer on a leg that drew no
-/// background).
-fn scene_background_renders(
-    scene: &Scene,
-    background_image_source: Option<&CompositorImageSource>,
-) -> bool {
-    scene.background.is_some()
-        && background_image_source.is_some_and(|image| image.bgra.is_some() || image.rgba.is_some())
-}
-
 /// Where a point of the scene's base capture source lands on a `canvas`,
 /// through the source's stage, box, crop (Focus zoom's included) and fit,
 /// exactly as the CPU and Metal paths draw it. `None` when the point is
@@ -2868,11 +2855,10 @@ fn point_canvas_position(
     snapshot: &CompositorSceneSnapshot,
     canvas: (u32, u32),
     screen: Option<(u32, u32)>,
-    background_image_source: Option<&CompositorImageSource>,
+    background_drawn: bool,
     point: crate::focus_zoom::SourcePoint,
 ) -> Option<(f64, f64)> {
-    let (x, y, visible) =
-        point_canvas_mapping(snapshot, canvas, screen, background_image_source, point)?;
+    let (x, y, visible) = point_canvas_mapping(snapshot, canvas, screen, background_drawn, point)?;
     visible.then_some((x, y))
 }
 
@@ -2884,13 +2870,13 @@ fn point_canvas_mapping(
     snapshot: &CompositorSceneSnapshot,
     canvas: (u32, u32),
     screen: Option<(u32, u32)>,
-    background_image_source: Option<&CompositorImageSource>,
+    background_drawn: bool,
     point: crate::focus_zoom::SourcePoint,
 ) -> Option<(f64, f64, bool)> {
     let scene = snapshot.scene.as_ref()?;
     let source = &scene.sources[crate::focus_zoom::base_source_index(scene)?];
     let (width, height) = canvas;
-    let margin = if scene_background_renders(scene, background_image_source) {
+    let margin = if background_drawn && scene.background.is_some() {
         background_stage_margin(scene.background.as_ref())
     } else {
         0.0
@@ -2957,23 +2943,17 @@ fn point_canvas_box(
     snapshot: &CompositorSceneSnapshot,
     canvas: (u32, u32),
     screen: Option<(u32, u32)>,
-    background_image_source: Option<&CompositorImageSource>,
+    background_drawn: bool,
     inset: f64,
 ) -> Option<(i64, i64, i64, i64)> {
     let (width, height) = frame.size?;
-    point_canvas_position(
-        snapshot,
-        canvas,
-        screen,
-        background_image_source,
-        frame.point,
-    )?;
+    point_canvas_position(snapshot, canvas, screen, background_drawn, frame.point)?;
     let corner = |dx: f64, dy: f64| {
         point_canvas_mapping(
             snapshot,
             canvas,
             screen,
-            background_image_source,
+            background_drawn,
             crate::focus_zoom::SourcePoint {
                 x: frame.point.x + dx * width / 2.0,
                 y: frame.point.y + dy * height / 2.0,
@@ -3043,7 +3023,7 @@ fn point_box_ring_draw(
     snapshot: &CompositorSceneSnapshot,
     canvas: (u32, u32),
     screen: Option<(u32, u32)>,
-    background_image_source: Option<&CompositorImageSource>,
+    background_drawn: bool,
 ) -> Option<BannerDraw> {
     use crate::overlay_raster::point_ring::{point_box_ring, point_box_ring_size};
     // The ring's reach around the box: kept on the canvas whole, so the
@@ -3052,14 +3032,8 @@ fn point_box_ring_draw(
         let size = point_box_ring_size(canvas.0, canvas.1, 2, 2);
         f64::from(size.width - 2) / 2.0
     };
-    let (left, top, box_width, box_height) = point_canvas_box(
-        frame,
-        snapshot,
-        canvas,
-        screen,
-        background_image_source,
-        reach,
-    )?;
+    let (left, top, box_width, box_height) =
+        point_canvas_box(frame, snapshot, canvas, screen, background_drawn, reach)?;
     let size = (box_width as u32, box_height as u32);
     let bitmap = point_sized_bitmap(
         0x504f_4252_0000_0000,
@@ -3106,19 +3080,14 @@ fn point_mark_draw(
     snapshot: Option<&CompositorSceneSnapshot>,
     canvas: (u32, u32),
     screen: Option<(u32, u32)>,
-    background_image_source: Option<&CompositorImageSource>,
+    background_drawn: bool,
 ) -> Option<BannerDraw> {
     let frame = frame?;
     if frame.size.is_some() {
-        return point_box_ring_draw(frame, snapshot?, canvas, screen, background_image_source);
+        return point_box_ring_draw(frame, snapshot?, canvas, screen, background_drawn);
     }
-    let (centre_x, centre_y) = point_canvas_position(
-        snapshot?,
-        canvas,
-        screen,
-        background_image_source,
-        frame.point,
-    )?;
+    let (centre_x, centre_y) =
+        point_canvas_position(snapshot?, canvas, screen, background_drawn, frame.point)?;
     let bitmap = point_ring_bitmap(canvas)?;
     let side = f64::from(bitmap.width);
     let (width, height) = (f64::from(canvas.0.max(1)), f64::from(canvas.1.max(1)));
@@ -3228,7 +3197,7 @@ fn point_highlight_draws(
     snapshot: &CompositorSceneSnapshot,
     canvas: (u32, u32),
     screen: Option<(u32, u32)>,
-    background_image_source: Option<&CompositorImageSource>,
+    background_drawn: bool,
 ) -> Vec<BannerDraw> {
     // Plan 274 S4: a named thing gets a box its own size, kept far enough
     // inside the canvas that its soft edge fits too: a full-width error
@@ -3241,14 +3210,9 @@ fn point_highlight_draws(
             );
             f64::from(size.width - 2) / 2.0 + 1.0
         };
-        let Some((left, top, box_width, box_height)) = point_canvas_box(
-            frame,
-            snapshot,
-            canvas,
-            screen,
-            background_image_source,
-            reach,
-        ) else {
+        let Some((left, top, box_width, box_height)) =
+            point_canvas_box(frame, snapshot, canvas, screen, background_drawn, reach)
+        else {
             return Vec::new();
         };
         let size = (box_width as u32, box_height as u32);
@@ -3272,13 +3236,7 @@ fn point_highlight_draws(
         )
     } else {
         (
-            point_canvas_position(
-                snapshot,
-                canvas,
-                screen,
-                background_image_source,
-                frame.point,
-            ),
+            point_canvas_position(snapshot, canvas, screen, background_drawn, frame.point),
             point_highlight_bitmap(canvas),
         )
     };
@@ -3358,23 +3316,33 @@ fn point_mark_draws(
     snapshot: Option<&CompositorSceneSnapshot>,
     canvas: (u32, u32),
     screen: Option<(u32, u32)>,
-    background_image_source: Option<&CompositorImageSource>,
+    background_drawn: bool,
 ) -> Vec<BannerDraw> {
     use crate::protocol::PointLook;
     match frame.map(|frame| frame.look) {
         None | Some(PointLook::Zoom) => Vec::new(),
         Some(PointLook::Circle) => {
-            point_mark_draw(frame, snapshot, canvas, screen, background_image_source)
+            point_mark_draw(frame, snapshot, canvas, screen, background_drawn)
                 .into_iter()
                 .collect()
         }
         Some(PointLook::Highlight) => match (frame, snapshot) {
             (Some(frame), Some(snapshot)) => {
-                point_highlight_draws(frame, snapshot, canvas, screen, background_image_source)
+                point_highlight_draws(frame, snapshot, canvas, screen, background_drawn)
             }
             _ => Vec::new(),
         },
     }
+}
+
+/// Whether a background picture draws: its pixels are loaded. A leg's
+/// sources sit on the background's inset stage only when its scene has a
+/// background and it draws, the rule the CPU (`render_scene_background`)
+/// and Metal paths follow (Neon review, #3278: the ring sat off the pointer
+/// on a leg that drew no background). The D3D11 session asks its own
+/// background layers instead (plan 274 S5).
+fn picture_drawn(background_image_source: Option<&CompositorImageSource>) -> bool {
+    background_image_source.is_some_and(|image| image.bgra.is_some() || image.rgba.is_some())
 }
 
 /// `banners` with the Point mark's draws under them, in their order.
@@ -3385,6 +3353,27 @@ fn with_point_mark(banners: Vec<BannerDraw>, mark: Vec<BannerDraw>) -> Vec<Banne
     let mut draws = mark;
     draws.extend(banners);
     draws
+}
+
+/// Plan 274 S5: Point's mark on one leg of a Windows D3D11 session (the
+/// `index`th of [`CompositorSourceEdit::legs`]), from the same draws the CPU
+/// and Metal paths make: mapped through that leg's zoomed scene, its stage
+/// (when its background picture draws), crop and fit against the captured
+/// screen's size. The session lays them out as banner layers.
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_point_mark_draws(
+    frame: Option<&crate::say_point::PointFrame>,
+    edit: &CompositorSourceEdit,
+    index: usize,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+) -> Vec<BannerDraw> {
+    let snapshot = std::iter::once(&edit.primary)
+        .chain(edit.auxiliary.iter())
+        .filter(|snapshot| snapshot.scene.is_some())
+        .nth(index);
+    point_mark_draws(frame, snapshot, canvas, screen, background_drawn)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -7300,6 +7289,16 @@ impl CompositorSourceEdit {
         }
     }
 
+    /// A full-screen screen scene on both legs, for the D3D11 session's tests.
+    #[cfg(all(target_os = "windows", test))]
+    pub(crate) fn test_screen_only() -> Self {
+        let snapshot = tests::test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        Self {
+            primary: snapshot.clone(),
+            auxiliary: Some(snapshot),
+        }
+    }
+
     pub(crate) fn primary(&self) -> &Scene {
         self.primary.scene.as_ref().expect("source edit scene")
     }
@@ -7656,15 +7655,17 @@ impl CompositorRuntime {
     /// This ticks Point and Focus zoom for one session tick, as the CPU tick
     /// does (Point first, so its Zoom look steers this tick's zoom), and
     /// crops both legs the same way. A window capture is never placed on
-    /// Windows, so no frame size is needed.
+    /// Windows, so no frame size is needed. Returns Point's mark for this
+    /// tick too, which the session draws on each leg
+    /// ([`windows_point_mark_draws`], plan 274 S5).
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn focus_zoomed_render_edit(
         &self,
         state: &AppState,
         mut edit: CompositorSourceEdit,
-    ) -> CompositorSourceEdit {
+    ) -> (CompositorSourceEdit, Option<crate::say_point::PointFrame>) {
         let benchmark = self.benchmark_scene.is_some();
-        let (_mark, cut_out) = point_frame_for_tick(
+        let (mark, cut_out) = point_frame_for_tick(
             state,
             &self.point,
             &self.focus_zoom,
@@ -7690,7 +7691,7 @@ impl CompositorRuntime {
             edit.primary = primary;
         }
         edit.auxiliary = auxiliary;
-        edit
+        (edit, mark)
     }
 
     /// The program scene the compositor composes right now, if one is
@@ -12644,7 +12645,7 @@ fn publish_compositor_frame(
             snapshot.as_ref(),
             (width, height),
             primary_screen_frame.map(|frame| (frame.width, frame.height)),
-            background_image_source.as_ref(),
+            picture_drawn(background_image_source.as_ref()),
         ),
     );
     // What the primary leg draws above the scene: its compose reads these,
@@ -12737,7 +12738,7 @@ fn publish_compositor_frame(
                 snapshot.as_ref(),
                 (width, height),
                 primary_screen_frame.map(|frame| (frame.width, frame.height)),
-                background_image_source.as_ref(),
+                picture_drawn(background_image_source.as_ref()),
             ),
         );
         ProgramLegDraws {
@@ -13261,7 +13262,7 @@ fn publish_compositor_frame(
                     primary_screen_frame
                 }
                 .map(|frame| (frame.width, frame.height)),
-                background_image_source.as_ref(),
+                picture_drawn(background_image_source.as_ref()),
             ),
         );
         // Plan 193 (D1): the stream leg draws the live frame the primary leg
@@ -18685,7 +18686,8 @@ mod tests {
             .source_render_edit(Instant::now())
             .expect("an edit");
         // Off: drawn as committed.
-        let plain = compositor.focus_zoomed_render_edit(&state, edit.clone());
+        let (plain, mark) = compositor.focus_zoomed_render_edit(&state, edit.clone());
+        assert!(mark.is_none(), "Point is off");
         assert_eq!(plain.primary, edit.primary);
         compositor.focus_zoom.set(FocusZoomRequest {
             on: true,
@@ -18695,7 +18697,7 @@ mod tests {
         compositor
             .focus_zoom
             .set_pointer_override(Some(SourcePoint { x: 0.25, y: 0.25 }));
-        let zoomed = compositor.focus_zoomed_render_edit(&state, edit.clone());
+        let (zoomed, _) = compositor.focus_zoomed_render_edit(&state, edit.clone());
         assert_ne!(zoomed.primary, edit.primary, "the screen is cropped");
         assert_eq!(zoomed.primary.revision, edit.primary.revision);
         // The committed scene itself is untouched.
@@ -18720,13 +18722,13 @@ mod tests {
             let (x, y, w, h) = draw.draw_rect(canvas.0, canvas.1);
             (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0)
         };
-        let landscape = point_mark_draw(Some(&frame), Some(&snapshot), (1920, 1080), screen, None)
+        let landscape = point_mark_draw(Some(&frame), Some(&snapshot), (1920, 1080), screen, false)
             .expect("drawn");
         assert_eq!(centre(&landscape, (1920, 1080)), (960.0, 810.0));
         assert_eq!(landscape.opacity, 1.0);
         assert!(landscape.is_exact_on(1920, 1080));
         // The vertical canvas frames the same screen by the layout's fit.
-        let vertical = point_mark_draw(Some(&frame), Some(&snapshot), (1080, 1920), screen, None)
+        let vertical = point_mark_draw(Some(&frame), Some(&snapshot), (1080, 1920), screen, false)
             .expect("drawn");
         let scene = snapshot.scene.as_ref().unwrap();
         let source = &scene.sources[crate::focus_zoom::base_source_index(scene).unwrap()];
@@ -18752,8 +18754,8 @@ mod tests {
         assert_eq!(landscape.bitmap.width, vertical.bitmap.width);
         assert_eq!(landscape.slot, point_mark_metal_slot());
         // Nothing to draw without a mark or a scene.
-        assert!(point_mark_draw(None, Some(&snapshot), (1920, 1080), screen, None).is_none());
-        assert!(point_mark_draw(Some(&frame), None, (1920, 1080), screen, None).is_none());
+        assert!(point_mark_draw(None, Some(&snapshot), (1920, 1080), screen, false).is_none());
+        assert!(point_mark_draw(Some(&frame), None, (1920, 1080), screen, false).is_none());
     }
 
     /// Plan 274 S3: the Highlight look's clear box lands where the ring
@@ -18788,7 +18790,7 @@ mod tests {
         };
         for canvas in [(1920, 1080), (1080, 1920)] {
             let highlight = frame(PointLook::Highlight, 0.5, 0.75);
-            let draws = point_mark_draws(Some(&highlight), Some(&snapshot), canvas, screen, None);
+            let draws = point_mark_draws(Some(&highlight), Some(&snapshot), canvas, screen, false);
             assert_eq!(draws.len(), 5, "{canvas:?}");
             let (hole, bands) = draws.split_last().unwrap();
             let ring = point_mark_draw(
@@ -18796,7 +18798,7 @@ mod tests {
                 Some(&snapshot),
                 canvas,
                 screen,
-                None,
+                false,
             )
             .expect("ring");
             let (hx, hy) = centre(hole, canvas);
@@ -18834,7 +18836,7 @@ mod tests {
             Some(&snapshot),
             (1920, 1080),
             screen,
-            None,
+            false,
         );
         assert_eq!(corner.len(), 3);
         assert_eq!(corner[2].draw_rect(1920, 1080).0, 0);
@@ -18846,11 +18848,11 @@ mod tests {
                 Some(&snapshot),
                 (1920, 1080),
                 screen,
-                None
+                false
             )
             .is_empty()
         );
-        assert!(point_mark_draws(None, Some(&snapshot), (1920, 1080), screen, None).is_empty());
+        assert!(point_mark_draws(None, Some(&snapshot), (1920, 1080), screen, false).is_empty());
     }
 
     /// Neon review (#3282): a named box's bitmap belongs to its canvas, so
@@ -18897,7 +18899,7 @@ mod tests {
                 Some(&snapshot),
                 canvas,
                 screen,
-                None,
+                false,
             );
             let hole = highlight
                 .last()
@@ -18913,7 +18915,7 @@ mod tests {
                 Some(&snapshot),
                 canvas,
                 screen,
-                None,
+                false,
             ) {
                 let (x, y, w, h) = ring.draw_rect(canvas.0, canvas.1);
                 assert!(
@@ -19001,7 +19003,7 @@ mod tests {
             Some(&snapshot),
             (1920, 1080),
             screen,
-            None,
+            false,
         )
         .expect("drawn");
         let (x, y, w, h) = draw.draw_rect(1920, 1080);
@@ -19016,7 +19018,7 @@ mod tests {
                 Some(&snapshot),
                 (1920, 1080),
                 screen,
-                None,
+                false,
             )
             .is_none()
         );
@@ -19027,7 +19029,7 @@ mod tests {
             Some(&unzoomed),
             (1920, 1080),
             screen,
-            None,
+            false,
         )
         .expect("drawn");
         assert_eq!(edge.draw_rect(1920, 1080).0, 0);
@@ -19045,7 +19047,7 @@ mod tests {
             &snapshot,
             (1920, 1080),
             Some((1920, 1080)),
-            None,
+            false,
             SourcePoint { x: 0.0, y: 0.0 },
         )
         .expect("on canvas");
@@ -19070,7 +19072,7 @@ mod tests {
             &snapshot,
             (1920, 1080),
             Some((1920, 1080)),
-            None,
+            false,
             SourcePoint { x: 0.0, y: 0.0 },
         )
         .expect("on canvas");
@@ -19091,7 +19093,7 @@ mod tests {
             &snapshot,
             (1920, 1080),
             Some((1920, 1080)),
-            Some(&picture),
+            picture_drawn(Some(&picture)),
             SourcePoint { x: 0.0, y: 0.0 },
         )
         .expect("on canvas");
@@ -19122,7 +19124,7 @@ mod tests {
                 Some(&snapshot),
                 (1920, 1080),
                 Some((1920, 1080)),
-                None
+                false
             )
             .is_some(),
             "the program leg carries the mark"
@@ -19164,12 +19166,12 @@ mod tests {
         assert_eq!(scene.sources[base].kind, SceneSourceKind::TestPattern);
         crate::focus_zoom::apply_to_scene(pattern.scene.as_mut().unwrap(), zoom);
         let on_pattern =
-            point_canvas_position(&pattern, (1920, 1080), None, None, point).expect("on canvas");
+            point_canvas_position(&pattern, (1920, 1080), None, false, point).expect("on canvas");
         assert_eq!(on_pattern, (480.0, 810.0), "no crop: the unzoomed spot");
         let mut screen = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
         crate::focus_zoom::apply_to_scene(screen.scene.as_mut().unwrap(), zoom);
         let on_screen =
-            point_canvas_position(&screen, (1920, 1080), Some((1920, 1080)), None, point)
+            point_canvas_position(&screen, (1920, 1080), Some((1920, 1080)), false, point)
                 .expect("on canvas");
         // 2× around the middle: (0.25, 0.75) lands at the zoomed view's
         // left and bottom edges.
@@ -33219,7 +33221,7 @@ mod banner_tests {
             Some(&snapshot),
             (WIDTH, HEIGHT),
             Some((WIDTH, HEIGHT)),
-            None,
+            false,
         );
         assert_eq!(draws.len(), 5);
         for sequence in 1..=3 {

@@ -407,7 +407,9 @@ fn rows(lines: &[OcrLine]) -> Vec<usize> {
         .collect()
 }
 
-fn candidates(query: &NameQuery, lines: &[OcrLine]) -> Vec<Candidate> {
+/// `need_error_word`: an error named by kind is looked for only on rows
+/// that say error (see [`find`] for when that is relaxed).
+fn candidates(query: &NameQuery, lines: &[OcrLine], need_error_word: bool) -> Vec<Candidate> {
     let mut found = Vec::new();
     if let Some(number) = query.line_number {
         let number = number.to_string();
@@ -452,7 +454,7 @@ fn candidates(query: &NameQuery, lines: &[OcrLine]) -> Vec<Candidate> {
                     .any(|seen| is_error_word(&seen.word))
             })
         };
-        if errors_only && !row_says_error() {
+        if errors_only && need_error_word && !row_says_error() {
             continue;
         }
         let placed = |quality: f64, first: usize, last: usize| {
@@ -509,7 +511,15 @@ pub fn find(query: &NameQuery, lines: &[OcrLine], pointer: Option<(f64, f64)>) -
     // Each place once: its words' quality, and that quality weighed by the
     // pointer's nearness.
     let mut scored: Vec<(f64, f64, FracRect)> = Vec::new();
-    for candidate in candidates(query, lines) {
+    let mut found = candidates(query, lines, true);
+    // An error named by its words ("the mismatched types error") on a screen
+    // where no row reads as an error: Windows' reader drops a token such as
+    // rustc's "error[E0308]:" whole, so the words alone find it. A bare "the
+    // error" still needs an error word.
+    if found.is_empty() && query.kind == Some(NameKind::Error) && !query.words.is_empty() {
+        found = candidates(query, lines, false);
+    }
+    for candidate in found {
         if query
             .place
             .is_some_and(|place| !place.holds(&candidate.rect))
@@ -727,6 +737,24 @@ mod tests {
         let types = named(&["types"], Some(NameKind::Error), None);
         assert_eq!(find(&types, &lines, None), Some(whole));
         assert_eq!(find(&bare, &lines, None), Some(whole));
+        // A reader that dropped the error word (Windows drops rustc's
+        // "error[E0308]:" whole): the named words still find the message,
+        // but a bare "the error" finds nothing.
+        let lines = [
+            line(0.08, 0.06, "mismatched types"),
+            line(0.02, 0.40, "error: aborting due to 1 previous error"),
+        ];
+        assert_eq!(find(&query, &lines, None), Some(lines[0].rect));
+        assert_eq!(
+            find(
+                &named(&["types"], Some(NameKind::Error), None),
+                &lines,
+                None
+            ),
+            Some(lines[0].rect)
+        );
+        let only_message = [line(0.08, 0.06, "mismatched types")];
+        assert_eq!(find(&bare, &only_message, None), None);
         // Two errors and nothing to choose between them: no mark.
         let lines = [
             line(0.02, 0.2, "error: first"),
