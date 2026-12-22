@@ -3362,11 +3362,34 @@ struct BusWritten {
     system_silence: u64,
 }
 impl BusWritten {
-    fn so_far(timeline: &AudioTimeline, system: Option<&SourceSlot>) -> Self {
+    fn so_far(
+        timeline: &AudioTimeline,
+        system: Option<&SourceSlot>,
+        retired: RetiredSystem,
+    ) -> Self {
+        // A slot that leaves mid-stall takes its timeline with it; what it
+        // wrote stays written.
+        let system = system.map_or(retired, |slot| retired.with(&slot.timeline));
         Self {
-            lost: bus_output_stall_losses(timeline, system),
+            lost: output_stall_losses(&timeline.losses()) + system.lost,
             microphone_silence: timeline.counters.generated_frames,
-            system_silence: system.map_or(0, |slot| slot.timeline.counters.generated_frames),
+            system_silence: system.silence,
+        }
+    }
+}
+
+/// What the session's retired system slots had written, so the counts of
+/// [`BusWritten`] only ever grow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RetiredSystem {
+    lost: u64,
+    silence: u64,
+}
+impl RetiredSystem {
+    fn with(self, timeline: &AudioTimeline) -> Self {
+        Self {
+            lost: self.lost + output_stall_losses(&timeline.losses()),
+            silence: self.silence + timeline.counters.generated_frames,
         }
     }
 }
@@ -3541,12 +3564,6 @@ fn publish_output_stall(shared: &std::sync::Mutex<AudioShared>, report: OutputSt
         .unwrap_or_else(|p| p.into_inner())
         .output_stalls
         .push_back(report);
-}
-
-/// Every source's frames lost to a stalled output so far.
-fn bus_output_stall_losses(timeline: &AudioTimeline, system: Option<&SourceSlot>) -> u64 {
-    output_stall_losses(&timeline.losses())
-        + system.map_or(0, |slot| output_stall_losses(&slot.timeline.losses()))
 }
 
 /// Queues the microphone's loss event, once per loss (the stats claim it).
@@ -6457,6 +6474,7 @@ fn run_bus_owned(
     let mut watch = BusWatch::new(Instant::now());
     let mut microphone_fault = TimelineFault::default();
     let mut stall = OutputStall::default();
+    let mut retired_system = RetiredSystem::default();
     // Plan 076: the microphone's band envelope, and the system slot's while
     // one mixes, feed the loop detector.
     let mut echo = crate::echo_guard::EchoWatch::default();
@@ -6593,7 +6611,7 @@ fn run_bus_owned(
             stall.note_pause(BusPause::noticed(
                 unwatched,
                 now,
-                BusWritten::so_far(&timeline, system.as_ref()),
+                BusWritten::so_far(&timeline, system.as_ref(), retired_system),
                 receiver.is_some().then_some(activity.placed),
                 system.as_ref().map(|slot| slot.last_placed),
             ));
@@ -6724,7 +6742,7 @@ fn run_bus_owned(
         if let Some(report) = stall.observe(
             now,
             wall_cursor.saturating_sub(timeline.cursor()),
-            BusWritten::so_far(&timeline, system.as_ref()),
+            BusWritten::so_far(&timeline, system.as_ref(), retired_system),
         ) {
             publish_output_stall(shared, report);
         }
@@ -7163,7 +7181,7 @@ fn run_bus_owned(
                 stall.note_pause(BusPause::noticed(
                     unwatched,
                     now,
-                    BusWritten::so_far(&timeline, system.as_ref()),
+                    BusWritten::so_far(&timeline, system.as_ref(), retired_system),
                     receiver.is_some().then_some(activity.placed),
                     system.as_ref().map(|slot| slot.last_placed),
                 ));
@@ -7171,7 +7189,7 @@ fn run_bus_owned(
             if let Some(report) = stall.observe(
                 now,
                 wall_cursor_at(now, epoch, playout_delay).saturating_sub(timeline.cursor()),
-                BusWritten::so_far(&timeline, system.as_ref()),
+                BusWritten::so_far(&timeline, system.as_ref(), retired_system),
             ) {
                 publish_output_stall(shared, report);
             }
@@ -7471,6 +7489,7 @@ fn run_bus_owned(
         }
         if system.as_ref().is_some_and(|slot| slot.ramp.closed()) {
             let slot = system.take().expect("closed system slot");
+            retired_system = retired_system.with(&slot.timeline);
             retire_system_slot(slot, shared, &system_stats, system_retired, &diagnostics);
         }
         retired.retain(CompletionTicket::running);
@@ -7478,7 +7497,7 @@ fn run_bus_owned(
     }
     if let Some(report) = stall.finish(
         Instant::now(),
-        BusWritten::so_far(&timeline, system.as_ref()),
+        BusWritten::so_far(&timeline, system.as_ref(), retired_system),
     ) {
         publish_output_stall(shared, report);
     }
@@ -13763,6 +13782,53 @@ mod mix_tests {
         assert_eq!(noticed(just_before, just_before).silence(after), 120_000);
         assert_eq!(noticed(None, long_before).silence(after), 0);
         assert_eq!(noticed(None, None).silence(after), 0);
+    }
+
+    /// A system slot that leaves before the output catches up takes its
+    /// timeline with it. The hole it wrote is still reported.
+    #[test]
+    fn a_retired_system_slot_keeps_its_part_of_the_stall() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let microphone = AudioTimeline::new();
+        let mut system = AudioTimeline::new();
+        system.counters.generated_frames = 9_600;
+        let retired = RetiredSystem::default();
+        let before = BusWritten::so_far(&microphone, None, retired.with(&system));
+        let mut stall = OutputStall::default();
+        assert_eq!(stall.observe(t0, 480, before), None);
+        let resumed = t0 + ms(2_000);
+        stall.note_pause(BusPause::noticed(
+            ms(2_000),
+            resumed,
+            before,
+            None,
+            Some(t0),
+        ));
+        assert_eq!(stall.observe(resumed, 96_480, before), None);
+        // It writes the pause as silence, loses 50 ms more, and leaves.
+        system.counters.generated_frames += 96_000;
+        system.losses.dropped_output_behind += 2_400;
+        let retired = retired.with(&system);
+        drop(system);
+        let report = stall
+            .observe(
+                resumed + ms(100),
+                480,
+                BusWritten::so_far(&microphone, None, retired),
+            )
+            .expect("caught up ends the episode");
+        assert_eq!(report.lost_ms, 2_000);
+        // A slot attached later adds to it.
+        let mut next = AudioTimeline::new();
+        next.counters.generated_frames = 480;
+        assert_eq!(
+            retired.with(&next),
+            RetiredSystem {
+                lost: 2_400,
+                silence: 106_080
+            }
+        );
     }
 
     /// Issue #3214: the bus stops for half a second while the microphone's

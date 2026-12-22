@@ -253,6 +253,9 @@ impl StallEvidence {
             }
         }
         let output_still = covering_gap(&advances, start, ended_at, reports_until);
+        let covers = |gap: CoveringGap| gap.overlap >= half && gap.span.duration() >= MIN_COVER;
+        // A track that explains the stall wins over one that covers more of
+        // it in a gap too short to mean anything; that one is only shown.
         let video = log
             .video
             .iter()
@@ -293,22 +296,19 @@ impl StallEvidence {
                     },
                 ))
             })
-            .max_by_key(|(covering, _)| covering.rank());
+            .max_by_key(|(covering, _)| (covers(*covering), covering.rank()));
 
-        let covers = |gap: Option<CoveringGap>| {
-            gap.is_some_and(|gap| gap.overlap >= half && gap.span.duration() >= MIN_COVER)
-        };
         // A bus that did not run was not waiting on FFmpeg, even when the
         // pause caught it inside a write.
         let cause = if unwatched >= half || write_wait < half {
             StallCause::AudioThreadLate
         } else if report_gap.is_none() && video.is_none() {
             StallCause::NoEvidence
-        } else if covers(report_gap)
+        } else if report_gap.is_some_and(covers)
             && ffmpeg_clock_gap.is_none_or(|gap| gap >= half.max(MIN_COVER))
         {
             StallCause::FfmpegNotRunning
-        } else if let Some((_, video)) = video.filter(|(covering, _)| covers(Some(*covering))) {
+        } else if let Some((_, video)) = video.filter(|(covering, _)| covers(*covering)) {
             // Capture that resumes hands the encoder a frame just before the
             // video comes back; an encoder that held frames took them all along.
             if video.submitted_early > 0 {
@@ -316,7 +316,7 @@ impl StallEvidence {
             } else {
                 StallCause::NoVideoFrames
             }
-        } else if covers(output_still) {
+        } else if output_still.is_some_and(covers) {
             if video.is_some() {
                 StallCause::OutputStalled
             } else {
@@ -975,6 +975,34 @@ mod tests {
         );
         assert_eq!(explanation.cause, StallCause::EncoderHeldVideo);
         assert_eq!(explanation.video.unwrap().track, "record");
+    }
+
+    #[test]
+    fn a_track_whose_gap_explains_the_stall_wins_over_a_longer_overlap() {
+        // A 1 s stall from 9 s to 10 s. The record video stopped for 600 ms
+        // inside it, too short to mean anything; the stream video stopped for
+        // 1.1 s, half of it before the stall.
+        let evidence = StallEvidence::default();
+        let t0 = Instant::now();
+        reports_until(&evidence, t0, Duration::ZERO, ms(12_000));
+        for step in 0..=1_200_u64 {
+            let at = ms(step * 10);
+            for (track, from, to) in [("record", 9_200, 9_800), ("stream", 8_400, 9_500)] {
+                evidence.video_submitted_at(track, 2, t0 + at);
+                if at <= ms(from) || at >= ms(to) {
+                    evidence.video_written_at(track, Some(ms(40)), t0 + at);
+                }
+            }
+        }
+        let explanation = evidence.explain(
+            t0 + ms(10_000),
+            ms(1_000),
+            bus_waited(ms(950)),
+            t0 + ms(12_000),
+        );
+        assert_eq!(explanation.cause, StallCause::EncoderHeldVideo);
+        let video = explanation.video.expect("a video track");
+        assert_eq!((video.track, video.gap), ("stream", ms(1_100)));
     }
 
     #[test]
