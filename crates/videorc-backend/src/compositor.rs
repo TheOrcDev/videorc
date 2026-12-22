@@ -1604,6 +1604,78 @@ impl LiveSourceFetchState {
     }
 }
 
+/// What one compositor tick gave the Preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TickPicture {
+    New,
+    /// Composed again from the source pictures of the tick before.
+    Repeated,
+    /// Nothing was published: the graphics card was behind, so the previous
+    /// picture stayed.
+    Kept,
+    /// Plan 261 S2: nothing changed, so nothing was composed.
+    Held,
+}
+
+impl TickPicture {
+    fn of(
+        primary_published: bool,
+        held_unchanged: bool,
+        previous: Option<SourceFrameFingerprint>,
+        current: SourceFrameFingerprint,
+    ) -> Self {
+        if held_unchanged {
+            Self::Held
+        } else if !primary_published {
+            Self::Kept
+        } else if is_repeated_compositor_frame(previous, current) {
+            Self::Repeated
+        } else {
+            Self::New
+        }
+    }
+}
+
+/// Health's "App busy": the pictures the app was late with, counted per window.
+/// Late is a tick the loop skipped, one where the graphics card was behind, or
+/// one that missed the source's newest picture (the capture held its lock). A
+/// repeat with nothing new to show is not late: a still screen, a source slower
+/// than the canvas, a held unchanged picture.
+#[derive(Debug, Default)]
+struct LatePictures {
+    in_window: u64,
+    misses_seen: u64,
+}
+
+impl LatePictures {
+    /// `misses` is the run's total of missed reads, which starts again when a
+    /// source is replaced: a smaller total is no miss.
+    fn note_tick(&mut self, picture: TickPicture, misses: u64) {
+        let missed = misses > self.misses_seen;
+        self.misses_seen = misses;
+        let late = match picture {
+            TickPicture::Kept => true,
+            TickPicture::Repeated => missed,
+            TickPicture::New | TickPicture::Held => false,
+        };
+        if late {
+            self.in_window = self.in_window.saturating_add(1);
+        }
+    }
+
+    fn note_skipped(&mut self, ticks: u64) {
+        self.in_window = self.in_window.saturating_add(ticks);
+    }
+
+    fn per_second(&self, window_secs: f64) -> f64 {
+        self.in_window as f64 / window_secs.max(0.001)
+    }
+
+    fn start_window(&mut self) {
+        self.in_window = 0;
+    }
+}
+
 #[derive(Clone)]
 struct CompositorRenderCache {
     frame_store: CompositorFrameStore,
@@ -8413,6 +8485,7 @@ async fn run_synthetic_compositor_loop(
     let mut latest_published_sequence = 0_u64;
     let mut frames_in_window = 0_u64;
     let mut repeated_frames = 0_u64;
+    let mut late_pictures = LatePictures::default();
     let mut dropped_frames = 0_u64;
     let mut window_started_at = Instant::now();
     let mut previous_tick_at: Option<Instant> = None;
@@ -8455,6 +8528,7 @@ async fn run_synthetic_compositor_loop(
                 // Measure the next diagnostic window purely at the new cadence
                 // so the rate-collapse watchdog never compares mixed windows.
                 frames_in_window = 0;
+                late_pictures.start_window();
                 window_started_at = Instant::now();
                 previous_tick_at = None;
             }
@@ -8518,6 +8592,7 @@ async fn run_synthetic_compositor_loop(
                     if expected_frames > 1 {
                         skipped_intervals = expected_frames - 1;
                         dropped_frames = dropped_frames.saturating_add(skipped_intervals);
+                        late_pictures.note_skipped(skipped_intervals);
                     }
                 }
                 previous_tick_at = Some(ticked_at);
@@ -8681,7 +8756,7 @@ async fn run_synthetic_compositor_loop(
                 // Plan 261 S2: a held tick keeps the cadence (its picture is
                 // the last one, unchanged), so the rate-collapse watchdog
                 // never reads a quiet Preview as a collapsed pipeline. It is
-                // counted as a repeated frame below, as before.
+                // not counted as a repeated frame below: nothing was late.
                 if published.primary_published || published.held_unchanged {
                     frames_in_window = frames_in_window.saturating_add(1);
                 }
@@ -8693,9 +8768,21 @@ async fn run_synthetic_compositor_loop(
                 } else {
                     previous_fingerprint.unwrap_or(published.fingerprint)
                 };
-                if !published.primary_published || is_repeated_compositor_frame(previous_fingerprint, fingerprint) {
+                let picture = TickPicture::of(
+                    published.primary_published,
+                    published.held_unchanged,
+                    previous_fingerprint,
+                    fingerprint,
+                );
+                if matches!(picture, TickPicture::Repeated | TickPicture::Kept) {
                     repeated_frames = repeated_frames.saturating_add(1);
                 }
+                late_pictures.note_tick(
+                    picture,
+                    delivery_stats
+                        .camera_try_lock_misses
+                        .saturating_add(delivery_stats.screen_try_lock_misses),
+                );
                 previous_fingerprint = Some(fingerprint);
                 let render_ms = render_started_at.elapsed().as_secs_f64() * 1000.0;
                 last_render_ms = Some(render_ms);
@@ -9161,6 +9248,7 @@ async fn run_synthetic_compositor_loop(
                                 compositor_status_lock_contentions.saturating_add(1);
                             window_started_at = Instant::now();
                             frames_in_window = 0;
+                            late_pictures.start_window();
                             frame_times_ms.clear();
                             source_fetch_times_ms.clear();
                             scene_snapshot_times_ms.clear();
@@ -9191,6 +9279,7 @@ async fn run_synthetic_compositor_loop(
                         let Ok(mut diagnostics) = state.diagnostics.try_lock() else {
                             window_started_at = Instant::now();
                             frames_in_window = 0;
+                            late_pictures.start_window();
                             frame_times_ms.clear();
                             source_fetch_times_ms.clear();
                             scene_snapshot_times_ms.clear();
@@ -9227,6 +9316,7 @@ async fn run_synthetic_compositor_loop(
                             measured_fps,
                             frame_age_ms,
                             repeated_frames,
+                            late_pictures.per_second(elapsed),
                             dropped_frames,
                             p50,
                             p95,
@@ -9277,6 +9367,7 @@ async fn run_synthetic_compositor_loop(
                     emit_runtime_diagnostics_event(&state, diagnostic_stats);
                     window_started_at = Instant::now();
                     frames_in_window = 0;
+                    late_pictures.start_window();
                     // repeated_frames and dropped_frames accumulate over the whole run
                     // (cumulative totals, like dropped_frames) — not reset per window.
                     frame_times_ms.clear();
@@ -19496,6 +19587,62 @@ mod tests {
         // A stalled camera with no screen still repeats.
         let c = fp(Some(7), None);
         assert!(is_repeated_compositor_frame(Some(c), c));
+    }
+
+    /// Health's "App busy" reads this rate: still pictures never raise it, and
+    /// a busy app always does.
+    #[test]
+    fn only_late_pictures_count_and_only_in_their_window() {
+        let still = fp(None, Some(9));
+        let rate = |ticks: &mut dyn Iterator<Item = (TickPicture, u64)>| {
+            let mut late = LatePictures::default();
+            for (picture, misses) in ticks {
+                late.note_tick(picture, misses);
+            }
+            late.per_second(2.0)
+        };
+        let held = TickPicture::of(false, true, Some(still), still);
+        let kept = TickPicture::of(false, false, Some(still), still);
+        let repeated = TickPicture::of(true, false, Some(still), still);
+        let new = TickPicture::of(true, false, Some(still), fp(None, Some(10)));
+        assert_eq!(
+            [held, kept, repeated, new],
+            [
+                TickPicture::Held,
+                TickPicture::Kept,
+                TickPicture::Repeated,
+                TickPicture::New
+            ]
+        );
+
+        // Two seconds at 30 fps. Held, or a still screen composed each tick.
+        assert_eq!(rate(&mut (0..60).map(|_| (held, 0))), 0.0);
+        assert_eq!(rate(&mut (0..60).map(|_| (repeated, 0))), 0.0);
+        // Old misses are not counted again, and a replaced source starts at 0.
+        assert_eq!(
+            rate(&mut [(new, 7), (repeated, 7), (repeated, 0)].into_iter()),
+            0.0
+        );
+        // The capture held its lock on every second tick: 15 late a second.
+        assert_eq!(
+            rate(&mut (0..60).map(|tick| if tick % 2 == 0 {
+                (new, tick / 2)
+            } else {
+                (repeated, tick / 2 + 1)
+            })),
+            15.0
+        );
+        // The graphics card was behind on every tick.
+        assert_eq!(rate(&mut (0..60).map(|_| (kept, 0))), 30.0);
+
+        // One skipped tick counts in its own window and never again.
+        let mut late = LatePictures::default();
+        late.note_skipped(1);
+        late.note_tick(new, 0);
+        assert_eq!(late.per_second(2.0), 0.5);
+        late.start_window();
+        late.note_tick(new, 0);
+        assert_eq!(late.per_second(2.0), 0.0);
     }
 
     #[test]
