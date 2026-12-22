@@ -1,12 +1,13 @@
-//! Point's control (plan 274 S2): one controller, drawn in two places like
+//! Point's control (plan 274 S2): one controller, drawn in three places, like
 //! Focus zoom's (`focus_zoom.rs`).
 //!
 //! - **Under the Preview** ([`Placement::Studio`]): the Point toggle (on the
 //!   chrome plate while on) and a caret, "Point settings", that opens a
 //!   320 px popover: the honest lines (why a mark can't show, why saying it
 //!   can't work, with "View Premium" for Premium), Look, Hold, Listen for and
-//!   "What you can say". Beside it, for 3 s, the private "Didn't find
-//!   ‘Save’" line (never on stream).
+//!   "What you can say".
+//! - **Under that row** ([`Placement::UnderStage`]): the private line on why
+//!   a name marked nothing, for a few seconds (never on stream, no toast).
 //! - **In the status bar** ([`Placement::StatusBar`]): "Pointing", only while
 //!   a mark is up; a click takes the mark away.
 //!
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render,
-    Styled, Subscription, Window, div, prelude::*, px,
+    Styled, Subscription, Window, div, prelude::*, px, relative,
 };
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::studio::point::{
@@ -63,7 +64,7 @@ pub struct PointController {
     status: Option<PointStatus>,
     prefs: PointPrefs,
     /// The private line on why a name marked nothing, and when it goes.
-    missed: Option<(String, Instant)>,
+    missed: Option<(Missed, Instant)>,
     model: Option<ModelRow>,
     /// ⌘K's "Point settings" asks the Studio's control to open.
     settings_requested: bool,
@@ -138,11 +139,11 @@ impl PointController {
         std::mem::take(&mut self.settings_requested)
     }
 
-    fn missed_now(&self, now: Instant) -> Option<&str> {
+    fn missed_now(&self, now: Instant) -> Option<&Missed> {
         self.missed
             .as_ref()
             .filter(|(_, until)| now < *until)
-            .map(|(words, _)| words.as_str())
+            .map(|(missed, _)| missed)
     }
 
     fn changed(&mut self, change: Change, cx: &mut Context<Self>) {
@@ -152,7 +153,7 @@ impl PointController {
             Change::Model(model) => self.model = model,
             Change::Missed(missed) => {
                 let shown_for = Duration::from_secs(missed.seconds());
-                self.missed = Some((missed.line(), Instant::now() + shown_for));
+                self.missed = Some((missed, Instant::now() + shown_for));
                 // Redraw once it has gone.
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
@@ -171,8 +172,14 @@ impl PointController {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
     Studio,
+    /// The private line under the row that holds the Studio control.
+    UnderStage,
     StatusBar,
 }
+
+/// Where Point's control starts in that row: past the Ring light and Focus
+/// zoom ones.
+const CONTROL_START: f32 = 140.;
 
 pub struct PointPanel {
     controller: Entity<PointController>,
@@ -460,6 +467,32 @@ impl Render for PointPanel {
         let controller = self.controller.read(cx);
         let enabled = controller.prefs().enabled;
         match self.placement {
+            Placement::UnderStage => {
+                let Some(line) = controller.missed_now(Instant::now()).map(Missed::line) else {
+                    return div().into_any_element();
+                };
+                // In the gap under the foot row, so nothing moves and the
+                // row's buttons keep their room. It starts under Point's
+                // control, further left in a narrow window.
+                div()
+                    .absolute()
+                    .top(relative(1.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .flex()
+                    .child(div().w(px(CONTROL_START)).min_w(px(0.)).flex_shrink(1.))
+                    .child(
+                        div()
+                            .id("point-not-found")
+                            .flex_none()
+                            .max_w_full()
+                            .truncate()
+                            .type_scale(text::META)
+                            .text_color(hsla(t.muted_foreground))
+                            .child(line),
+                    )
+                    .into_any_element()
+            }
             Placement::StatusBar => {
                 if !controller.marking() {
                     return div().into_any_element();
@@ -473,7 +506,6 @@ impl Render for PointPanel {
                     .into_any_element()
             }
             Placement::Studio => {
-                let missed = controller.missed_now(Instant::now()).map(str::to_string);
                 let toggle = self.controller.clone();
                 let item = ToggleItem::new("on", TOGGLE_LABEL)
                     .child(icon(IconName::Crosshair, 16., hsla(t.foreground)))
@@ -499,18 +531,6 @@ impl Render for PointPanel {
                     .gap(px(4.))
                     .child(group)
                     .child(self.popover(caret, cx))
-                    .children(missed.map(|line| {
-                        // A long phrase never crowds the foot row (Neon
-                        // review, #3279).
-                        div()
-                            .id("point-not-found")
-                            .max_w(px(240.))
-                            .min_w(px(0.))
-                            .truncate()
-                            .type_scale(text::META)
-                            .text_color(hsla(t.muted_foreground))
-                            .child(line)
-                    }))
                     .into_any_element()
             }
         }
@@ -520,6 +540,7 @@ impl Render for PointPanel {
 struct PointGlobal {
     controller: Entity<PointController>,
     studio: Entity<PointPanel>,
+    under_stage: Entity<PointPanel>,
     status_bar: Entity<PointPanel>,
 }
 
@@ -600,10 +621,12 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         settings_requested: false,
     });
     let studio_panel = cx.new(|cx| PointPanel::new(controller.clone(), Placement::Studio, cx));
+    let under_stage = cx.new(|cx| PointPanel::new(controller.clone(), Placement::UnderStage, cx));
     let status_bar = cx.new(|cx| PointPanel::new(controller.clone(), Placement::StatusBar, cx));
     cx.set_global(PointGlobal {
         controller: controller.clone(),
         studio: studio_panel,
+        under_stage,
         status_bar,
     });
 
@@ -758,6 +781,13 @@ pub fn display_options_changed(cx: &mut App) {
 /// The control under the Preview.
 pub fn studio_control(cx: &App) -> Option<Entity<PointPanel>> {
     cx.try_global::<PointGlobal>().map(|g| g.studio.clone())
+}
+
+/// The private line on why a name marked nothing, under the row that holds
+/// [`studio_control`] (it draws nothing when there is none).
+pub fn missed_line(cx: &App) -> Option<Entity<PointPanel>> {
+    cx.try_global::<PointGlobal>()
+        .map(|g| g.under_stage.clone())
 }
 
 /// The status bar chip (it draws nothing while no mark is up).

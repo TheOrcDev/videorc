@@ -1060,6 +1060,7 @@ impl StudioPage {
             .flatten();
         div()
             .id("studio-stage-foot")
+            .relative()
             .flex()
             .items_center()
             .gap(px(8.))
@@ -1072,6 +1073,7 @@ impl StudioPage {
             // Plan 274 S2: Point beside them.
             .children(crate::point::studio_control(cx))
             .child(div().flex_1().min_w_0().children(end))
+            .children(crate::point::missed_line(cx))
             .into_any_element()
     }
 
