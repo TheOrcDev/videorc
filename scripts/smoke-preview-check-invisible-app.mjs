@@ -105,8 +105,9 @@ const ffmpegPath =
 const timeoutMs = 120_000
 const verbose = process.env.VIDEORC_SMOKE_VERBOSE === '1'
 // Every rung taller than this fails, so the ladder steps down at least once
-// under any display ceiling (1080p60 is the first rung that passes).
-const forceFailAboveHeight = process.env.VIDEORC_PERFORMANCE_CHECK_FORCE_FAIL_ABOVE_HEIGHT ?? '1080'
+// under any display ceiling. 1080 was not enough: a 1080p display's first rung
+// is already 1080p, so it passed at once and rung 2 never started.
+const forceFailAboveHeight = process.env.VIDEORC_PERFORMANCE_CHECK_FORCE_FAIL_ABOVE_HEIGHT ?? '720'
 const LEAD_MS = 2000
 const TAIL_MS = 3000
 const BACK_WITHIN_MS = 1000
