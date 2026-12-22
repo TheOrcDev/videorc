@@ -1,5 +1,13 @@
 # Implementation Plans
 
+- 2026-12-22: [Plan 280](280-faster-lighter-smaller.md), the owner's ask
+  (W54): make Videorc faster, lighter on CPU and memory, and smaller. IN
+  PROGRESS, plan and slices together, one draft PR per slice. Part A is CPU,
+  memory and speed on macOS, Windows and Linux, measured with
+  `pnpm perf:gpui` (now on Linux too: exact CPU, wakeups a second, CPU by
+  thread). It carries on what plans 261 and 270 to 273 left open. Top
+  slice: the app lets go of pictures it no longer shows (#3302). Part B is
+  size.
 - 2026-12-21: [Plan 279](279-multi-camera.md), the owner's ask (W48):
   "plan out multi camera for videorc". DECIDED, no code. Two to four local
   cameras open at once on macOS, Windows and Linux (today: one camera per

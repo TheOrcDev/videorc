@@ -6,6 +6,7 @@
 //                     [--devguard <bin>] [--seed <sqlite>] [--budgets scripts/perf-gpui-budgets.json]
 //                     [--wait-min N]  (wait for another lane's Videorc to quit first)
 //                     [--camera fixture]  (dev backend beside the app: the fixture camera moves)
+//                     [--page-memory]  (Linux: the app's memory after each page's first visit)
 //                     [--ring-light on|visible]  (plan 263: the ring light on for every window;
 //                      `on` is the smoke's invisible presentation, `visible` draws it and is
 //                      attended only: it needs --attended)
@@ -19,7 +20,8 @@
 // - idle: CPU of the app, the backend and their children over a window with
 //   the Studio shown and the preview presenting (devices Off), whole-window
 //   redraws a second (`main-window-state.shellRenders`), memory
-//   (macOS footprint, Windows working set and private bytes), and the backend's pushed events a second
+//   (macOS footprint, Windows working set and private bytes, Linux PSS plus
+//   wakeups a second and CPU by thread), and the backend's pushed events a second
 //   and bytes a second on a listener of its own.
 // - idle-pattern: the same with the test pattern moving in the preview.
 // - record: CPU while recording the test pattern (Space, as a person does);
@@ -85,11 +87,13 @@ import {
   pythonCommand,
   stopSpawnedChild
 } from './lib/perf-gpui-bench.mjs'
+import { appMemoryMb, linuxMeasurement, linuxSnapshot } from './lib/perf-gpui-linux.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 const windows = process.platform === 'win32'
+const linux = process.platform === 'linux'
 const bundledTool = (tool) => {
   const path = resolve('vendor/ffmpeg/windows-x64/bin', tool + '.exe')
   return windows && existsSync(path) ? path : tool
@@ -117,6 +121,7 @@ function parseArgs(argv) {
     waitMin: 0,
     camera: 'none',
     ringLight: 'off',
+    pageMemory: false,
     attended: false
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -145,6 +150,7 @@ function parseArgs(argv) {
     else if (key === '--camera') args.camera = take()
     else if (key === '--ring-light') args.ringLight = take()
     else if (key === '--attended') args.attended = true
+    else if (key === '--page-memory') args.pageMemory = true
     else throw new Error(`perf:gpui: unknown argument ${key}`)
   }
   if (!args.binary) throw new Error('perf:gpui: --binary <release Videorc> is required')
@@ -157,6 +163,8 @@ function parseArgs(argv) {
     resolve(args.budgets) === resolve('scripts/perf-gpui-budgets.json')
   )
     throw new Error('perf:gpui: the macOS budgets do not apply to Windows')
+  if (linux && args.budgets && resolve(args.budgets) === resolve('scripts/perf-gpui-budgets.json'))
+    throw new Error('perf:gpui: the macOS budgets do not apply to Linux')
   if (!['none', 'fixture'].includes(args.camera))
     throw new Error('perf:gpui: --camera is none or fixture')
   if (!['off', 'on', 'visible'].includes(args.ringLight))
@@ -471,11 +479,16 @@ async function measureWindow(session, seconds, { events, preview = false } = {})
   const loadBefore = load1()
   const statesBefore = await session.command('main-window-state').catch(() => null)
   const renderStart = performance.now()
-  const before = windows ? await windowsSnapshot() : psSnapshot()
+  const snapshot = () => {
+    if (windows) return windowsSnapshot()
+    if (linux) return linuxSnapshot([session.appPid, session.backendPid])
+    return psSnapshot()
+  }
+  const before = await snapshot()
   events?.start()
   const t0 = performance.now()
   await sleep(seconds * 1000)
-  const after = windows ? await windowsSnapshot() : psSnapshot()
+  const after = await snapshot()
   const wall = (performance.now() - t0) / 1000
   const statesAfter = await session.command('main-window-state').catch(() => null)
   const renderSeconds = (performance.now() - renderStart) / 1000
@@ -488,7 +501,9 @@ async function measureWindow(session, seconds, { events, preview = false } = {})
     : null
   const measurement = windows
     ? windowsMeasurement(before, after, session)
-    : macMeasurement(before, after, wall, session)
+    : linux
+      ? linuxMeasurement(before, after, wall, session)
+      : macMeasurement(before, after, wall, session)
   const renders =
     typeof statesBefore?.shellRenders === 'number' && typeof statesAfter?.shellRenders === 'number'
       ? round((statesAfter.shellRenders - statesBefore.shellRenders) / renderSeconds, 2)
@@ -972,6 +987,22 @@ async function uiRun({ args, runDir, results }) {
     const pages = await sidebarPages(ui)
     r.pageNames = pages
     const studio = pages.find((name) => /studio/i.test(name)) ?? 'Studio'
+    // One slow visit a page first, so what each page keeps has a name. Off by
+    // default: it warms every page the tour below times.
+    if (args.pageMemory && linux) {
+      const app = () => appMemoryMb(session.appPid)
+      r.pageMemoryMb = [{ page: 'launch', ...app() }]
+      for (const name of pages) {
+        await ui.click(navRow(name))
+        await sleep(2500)
+        r.pageMemoryMb.push({ page: name, ...app() })
+      }
+      await ui.click(navRow(studio))
+      await sleep(500)
+      log(
+        `ui: app memory by first visit: ${r.pageMemoryMb.map((m) => `${m.page} ${m.anonymous}`).join(', ')} MB anonymous`
+      )
+    }
     for (let repeat = 0; repeat < args.pageRepeats; repeat += 1) {
       for (const name of pages) {
         if (name === studio) continue
@@ -1241,13 +1272,14 @@ async function main() {
     args: { ...args, binary: undefined },
     platform: process.platform,
     osRelease: release(),
-    memoryMetric: windows ? 'workingSet' : 'phys_footprint',
+    memoryMetric: windows ? 'workingSet' : linux ? 'pss' : 'phys_footprint',
     loadAtStart: windows ? null : loadavg(),
-    host: windows
-      ? cpus()[0]?.model
-      : execFileSync('sysctl', ['-n', 'machdep.cpu.brand_string'], {
-          encoding: 'utf8'
-        }).trim()
+    host:
+      windows || linux
+        ? cpus()[0]?.model
+        : execFileSync('sysctl', ['-n', 'machdep.cpu.brand_string'], {
+            encoding: 'utf8'
+          }).trim()
   }
   log(`out ${args.out}; load ${load1()}; ${meta.host}`)
   if (meta.binaryPredatesCheckoutHead) {
