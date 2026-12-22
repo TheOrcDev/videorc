@@ -5569,6 +5569,15 @@ pub struct PreviewScreenStatus {
     pub matched_protected_window_ids: Option<Vec<u32>>,
 }
 
+/// `screen.protectedWindows.set`: every window (by its number in the system's
+/// capture API) that Videorc's own screen capture must leave out from now on.
+/// Sent before such a window is shown, and after it closed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScreenProtectedWindowsParams {
+    pub window_ids: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum PreviewScreenState {
