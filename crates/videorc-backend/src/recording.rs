@@ -1279,9 +1279,27 @@ pub(crate) struct FfmpegProgressBeacon {
     /// Set when the stop ladder ended FFmpeg because only reconnecting
     /// stream legs were still open (issue #1623).
     legs_abandoned: Arc<AtomicBool>,
+    /// Issue #3214: the session's evidence for why FFmpeg stopped reading its
+    /// audio FIFO. Only the session's main FFmpeg carries it.
+    stall_evidence: Option<Arc<crate::output_stall_cause::StallEvidence>>,
 }
 
 impl FfmpegProgressBeacon {
+    fn with_stall_evidence(
+        mut self,
+        evidence: Arc<crate::output_stall_cause::StallEvidence>,
+    ) -> Self {
+        self.stall_evidence = Some(evidence);
+        self
+    }
+
+    /// Issue #3214: when each progress report arrived, by FFmpeg's clock too.
+    fn observe_stall_evidence_line(&self, line: &str) {
+        if let Some(evidence) = self.stall_evidence.as_ref() {
+            evidence.observe_ffmpeg_line(line);
+        }
+    }
+
     fn add_encoded_video_bytes(&self, bytes: u64) {
         self.encoded_video_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
@@ -1775,6 +1793,7 @@ async fn relay_ffmpeg_stderr_teed<R>(
                 // its own event; every existing reader below sees the same
                 // untagged text the warning-level stream used to carry.
                 let (line, level) = strip_ffmpeg_log_levels(&raw_line);
+                progress.observe_stall_evidence_line(&line);
                 if level.is_some_and(FfmpegLogLevel::is_informational)
                     && !is_ffmpeg_progress_noise(&line)
                 {
@@ -7391,7 +7410,8 @@ async fn start_session_with_timeline(
     // may defer this ACK using their existing encoded-frame watchdog.
     let (ffmpeg_output_startup_sender, ffmpeg_output_startup_receiver) = oneshot::channel();
     let mut ffmpeg_output_startup_receiver = Some(ffmpeg_output_startup_receiver);
-    let ffmpeg_progress = FfmpegProgressBeacon::default();
+    let ffmpeg_progress = FfmpegProgressBeacon::default()
+        .with_stall_evidence(crate::output_stall_cause::for_session(&session_id));
     let mut ffmpeg_stderr_events = spawn_ffmpeg_stderr_reader(
         stderr,
         Some(ffmpeg_output_startup_sender),
@@ -12262,7 +12282,6 @@ fn emit_audio_output_stalled_health_event(
     report: &crate::session_audio::OutputStallReport,
 ) {
     let message = audio_output_stalled_message(report);
-    state.emit_log("warn", &message);
     let _ = emit_health_event(
         state,
         Some(session_id),
@@ -12270,6 +12289,26 @@ fn emit_audio_output_stalled_health_event(
         AUDIO_OUTPUT_STALLED_CODE,
         &message,
     );
+    // Issue #3214: the session log says what covered the stall; the health
+    // copy stays plain. FFmpeg reports a moment after the bus sees the end
+    // of a stall, so the line waits for it (at most a few seconds).
+    let evidence = crate::output_stall_cause::for_session(session_id);
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    let (ended_at, duration) = (report.ended_at, Duration::from_millis(report.duration_ms));
+    let bus = crate::output_stall_cause::BusSide {
+        write_wait: Duration::from_millis(report.write_wait_ms),
+        unwatched: Duration::from_millis(report.unwatched_ms),
+    };
+    tokio::spawn(async move {
+        let explanation = evidence
+            .explain_when_reported(ended_at, duration, bus)
+            .await;
+        state.emit_log(
+            "warn",
+            format!("{message} {} Session {session_id}.", explanation.log_text()),
+        );
+    });
 }
 
 /// Noise reduction refused or failed a microphone frame, so the bus wrote
@@ -12324,6 +12363,15 @@ fn audio_output_failed_message(elapsed_secs: Option<f64>) -> String {
 }
 
 fn audio_output_stalled_message(report: &crate::session_audio::OutputStallReport) -> String {
+    if report.mostly_unwatched() {
+        // Videorc could not watch its inputs while it did not run, so this
+        // says nothing about them.
+        return format!(
+            "Videorc could not run for {:.1} seconds while this computer was busy, so {:.1} seconds of audio are silent.",
+            report.unwatched_ms as f64 / 1_000.0,
+            report.lost_ms as f64 / 1_000.0
+        );
+    }
     format!(
         "Videorc's output fell behind for {:.1} seconds while this computer was busy, so {:.1} seconds of audio are silent. Every input kept working.",
         report.duration_ms as f64 / 1_000.0,
@@ -33266,12 +33314,29 @@ mod tests {
             duration_ms: 3_600,
             max_lag_ms: 3_600,
             lost_ms: 3_500,
+            ended_at: Instant::now(),
+            write_wait_ms: 3_500,
+            unwatched_ms: 0,
         });
         assert_eq!(
             message,
             "Videorc's output fell behind for 3.6 seconds while this computer was busy, so 3.5 seconds of audio are silent. Every input kept working."
         );
         assert!(!message.contains("Mac"));
+        // Issue #3214: nothing was watching the inputs while Videorc itself
+        // did not run, so the message does not vouch for them.
+        let paused = audio_output_stalled_message(&crate::session_audio::OutputStallReport {
+            duration_ms: 2_100,
+            max_lag_ms: 2_100,
+            lost_ms: 1_900,
+            ended_at: Instant::now(),
+            write_wait_ms: 0,
+            unwatched_ms: 2_000,
+        });
+        assert_eq!(
+            paused,
+            "Videorc could not run for 2.0 seconds while this computer was busy, so 1.9 seconds of audio are silent."
+        );
         // The echo guard runs on Windows and Linux system audio too.
         let echo = system_audio_echo_paused_message(3_200);
         assert!(echo.contains("playing on this computer and came back 3.2 seconds later"));
@@ -51062,6 +51127,50 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             }
         }
         panic!("stderr relay did not publish EOF");
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_stderr_relay_feeds_the_session_stall_evidence() {
+        // Issue #3214: FFmpeg 8's level-tagged stats line (`\r`-ended, so it
+        // can share a read with the report) and its `-progress` block reach
+        // the stall evidence with both clocks: output time and `elapsed=`.
+        let evidence = Arc::new(crate::output_stall_cause::StallEvidence::default());
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let (event_sender, mut events) = mpsc::channel(256);
+        let relay = tokio::spawn(relay_ffmpeg_stderr(
+            BufReader::new(reader),
+            event_sender,
+            None,
+            FfmpegProgressBeacon::default().with_stall_evidence(evidence.clone()),
+        ));
+        writer
+            .write_all(
+                b"[info] frame=   30 fps=0.0 q=-0.0 size=N/A time=00:00:01.00 bitrate=N/A speed=1.95x elapsed=0:00:00.51    \rframe=30\nout_time_us=1000000\nprogress=continue\n",
+            )
+            .await
+            .unwrap();
+        writer
+            .write_all(
+                b"[info] frame=   36 fps=0.0 q=-0.0 Lsize=N/A time=00:00:01.20 bitrate=N/A speed=1.61x elapsed=0:00:01.01    \nframe=36\nout_time_us=1200000\nprogress=end\n",
+            )
+            .await
+            .unwrap();
+        drop(writer);
+        relay.await.unwrap();
+        while events.recv().await.is_some() {}
+        assert_eq!(
+            evidence.reports_for_test(),
+            vec![
+                (
+                    Some(Duration::from_secs(1)),
+                    Some(Duration::from_millis(510))
+                ),
+                (
+                    Some(Duration::from_millis(1_200)),
+                    Some(Duration::from_millis(1_010))
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
