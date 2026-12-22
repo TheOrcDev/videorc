@@ -32,7 +32,7 @@ use videorc_kit::switch::Switch;
 use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{self, TypeScale, hsla};
-use videorc_kit::tokens::{radius, text};
+use videorc_kit::tokens::{Color, Theme, radius, text};
 use videorc_kit::tooltip::tooltip;
 
 use super::thumbnail::{ThumbnailProbe, fit_preview_box, scheduled_thumbnail_path};
@@ -53,6 +53,14 @@ fn time_zone_option(index: usize, label: impl Into<SharedString>, selected: bool
     )
     .compact(true)
     .selected(selected)
+}
+
+/// The ink of the submit button's shortcut chip: the filled Default button's
+/// own. `primary_foreground` is the same colour in the stock looks, but under
+/// a Windows contrast theme it is `HighlightText`, which all but vanishes on
+/// the button's `ButtonFace` plate.
+fn submit_chip_ink(t: &Theme) -> Color {
+    t.chrome_fill_ink
 }
 
 /// Maximum time zone rows rendered at once when the search box is empty.
@@ -1417,7 +1425,7 @@ impl DestinationsPanel {
             .accessibility_label(send_label.clone())
             .disabled(publish_disabled)
             .child(send_label)
-            .child(ShortcutKeys::accelerator("CmdOrCtrl+Enter").on_filled(t.primary_foreground))
+            .child(ShortcutKeys::accelerator("CmdOrCtrl+Enter").on_filled(submit_chip_ink(&t)))
             .on_click({
                 let entity = entity.clone();
                 move |_, window, cx| {
@@ -1812,6 +1820,72 @@ mod tests {
                 text.x - row.x <= 16.0,
                 "{words}: words start at the row's left edge, not centred: row {row:?}, words {text:?}"
             );
+        }
+    }
+
+    /// The keys read on the Default button's plate in the stock looks and in
+    /// Windows 11's four contrast themes. With `primary_foreground` every one
+    /// of the four was under 1.5:1.
+    #[test]
+    fn the_submit_chip_reads_on_its_button_in_every_look() {
+        use videorc_kit::theme::{SystemColors, contrast_ratio, forced_theme};
+        use videorc_kit::tokens::{DARK, DARK_INCREASE_CONTRAST, LIGHT, LIGHT_INCREASE_CONTRAST};
+
+        let palette = |window, window_text, highlight, highlight_text, hotlight, button_text| {
+            forced_theme(&SystemColors {
+                window,
+                window_text,
+                highlight,
+                highlight_text,
+                hotlight,
+                button_face: window,
+                button_text,
+            })
+        };
+        let night_sky = palette(
+            0x0000_00ff,
+            0xffff_ffff,
+            0xd6b4_fdff,
+            0x2b2b_2bff,
+            0x75e9_fcff,
+            0xffee_32ff,
+        );
+        let desert = palette(
+            0xfffa_efff,
+            0x3d3d_3dff,
+            0x9039_09ff,
+            0xfff5_e3ff,
+            0x1c5e_75ff,
+            0x2020_20ff,
+        );
+        let aquatic = palette(
+            0x2020_20ff,
+            0xffff_ffff,
+            0x8ee3_f0ff,
+            0x263b_50ff,
+            0x75e9_fcff,
+            0xffff_ffff,
+        );
+        let dusk = palette(
+            0x2d32_36ff,
+            0xffff_ffff,
+            0xa1bf_deff,
+            0x212d_3bff,
+            0x70eb_deff,
+            0xb6f6_f0ff,
+        );
+        for (look, theme) in [
+            ("dark", &DARK),
+            ("light", &LIGHT),
+            ("dark, increase contrast", &DARK_INCREASE_CONTRAST),
+            ("light, increase contrast", &LIGHT_INCREASE_CONTRAST),
+            ("Night sky", &night_sky),
+            ("Desert", &desert),
+            ("Aquatic", &aquatic),
+            ("Dusk", &dusk),
+        ] {
+            let ratio = contrast_ratio(submit_chip_ink(theme), theme.chrome_fill_flat);
+            assert!(ratio >= 4.5, "{look}: the keys read at {ratio:.2}:1");
         }
     }
 
