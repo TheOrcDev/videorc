@@ -889,7 +889,7 @@ impl<B: StudioBackend> Studio<B> {
                 StartOutcome::Started => accepted(),
                 StartOutcome::Busy => refused(copy::ALREADY_RUNNING),
                 // `recordBlockedReason ?? recordDidNotStart`.
-                StartOutcome::Refused { .. } => refused(
+                StartOutcome::Refused { .. } | StartOutcome::Cancelled => refused(
                     self.record_start_blocked_reason(
                         SessionStartIntent::RECORD,
                         super::StartRpc::SessionStart,

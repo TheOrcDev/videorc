@@ -5314,16 +5314,31 @@ impl Database {
         code: &str,
         message: &str,
     ) -> Result<HealthEvent> {
-        let permission_pane = permission_pane_for_log(code, message);
-        let event = HealthEvent {
+        let event = Self::new_health_event(session_id, level, code, message);
+        self.insert_health_event(&event)?;
+        Ok(event)
+    }
+
+    /// The event alone, dated now, for a caller that stores it later
+    /// ([`Self::insert_health_event`]).
+    pub fn new_health_event(
+        session_id: Option<&str>,
+        level: HealthLevel,
+        code: &str,
+        message: &str,
+    ) -> HealthEvent {
+        HealthEvent {
             id: Uuid::new_v4().to_string(),
             session_id: session_id.map(str::to_string),
             level,
             code: code.to_string(),
             message: message.to_string(),
-            permission_pane,
+            permission_pane: permission_pane_for_log(code, message),
             created_at: Utc::now().to_rfc3339(),
-        };
+        }
+    }
+
+    pub fn insert_health_event(&self, event: &HealthEvent) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO health_events (id, session_id, level, code, message, permission_pane, created_at)
@@ -5342,7 +5357,7 @@ impl Database {
                 event.created_at,
             ],
         )?;
-        Ok(event)
+        Ok(())
     }
 
     pub fn add_session_log(
@@ -10088,6 +10103,14 @@ impl Database {
         let rows = stmt.query_map(params![session_id], session_log_entry_from_row)?;
 
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Whether nothing holds the connection right now. Never waits.
+    pub(crate) fn is_free(&self) -> bool {
+        !matches!(
+            self.conn.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {

@@ -354,7 +354,9 @@ impl<B: StudioBackend> Studio<B> {
             inner
                 .capture
                 .sync(inner.settings.get(super::keys::CAPTURE_CONFIG));
-            let idle = !inner.session.is_active();
+            // A start that still waits for the last session reads the
+            // capture config once it goes, so the mute is in it.
+            let idle = !inner.session.is_active() || inner.session.start_waits();
             let current = inner.capture.view.config.audio.microphone_muted;
             let session_id = inner.session.status().session_id.clone();
             if idle {

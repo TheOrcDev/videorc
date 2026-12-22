@@ -614,6 +614,9 @@ pub struct SessionState {
     /// resume the stream".
     start_resumes: bool,
     start_pending: bool,
+    /// The start in flight still waits for the last session; its request is
+    /// not built yet.
+    start_waits: bool,
     /// Counts this Studio's starts ([`StopTarget::Start`]).
     start_number: u64,
     /// What the last start asked for ([`Self::pending_intent`]).
@@ -692,6 +695,7 @@ impl SessionState {
             start_intent: None,
             started_session: None,
             start_sent: None,
+            start_waits: false,
             stop_pending: false,
             reports: 0,
             stop_sent: None,
@@ -1103,6 +1107,7 @@ impl SessionState {
             return false;
         }
         self.start_pending = true;
+        self.start_waits = true;
         self.start_number += 1;
         self.start_intent = Some(intent);
         self.started_session = None;
@@ -1121,6 +1126,17 @@ impl SessionState {
         });
         self.apply_status(optimistic);
         true
+    }
+
+    /// Whether the start in flight still waits for the last session: what the
+    /// settings say now is what it will start with.
+    pub fn start_waits(&self) -> bool {
+        self.start_pending && self.start_waits
+    }
+
+    /// The start's request is read from the settings now.
+    pub fn mark_start_built(&mut self) {
+        self.start_waits = false;
     }
 
     /// Plan 184 C5b: the start in flight is the cloud's Resume
