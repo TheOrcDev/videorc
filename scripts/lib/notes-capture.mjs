@@ -38,22 +38,53 @@ function sameFrame(a, b) {
   return true
 }
 
+const near = (a, b) => Math.abs(a - b) <= 2
+const size = (window) => `${window.width}x${window.height} at ${window.x},${window.y}`
+
+/** Where the test picture is in the windows on screen, or -1. */
+function pictureAt(windows, picture) {
+  return windows.findIndex((window) =>
+    ['x', 'y', 'width', 'height'].every((side) => near(window[side], picture[side]))
+  )
+}
+
+/**
+ * Why the agreed screen is not covered: no window has the test picture's exact
+ * place and size. `picture` is that place, worked out from the screen itself.
+ */
+export function coverFailures(windows, picture) {
+  return pictureAt(windows, picture) < 0
+    ? [`the test picture (${size(picture)}) is not on screen, or not where it was put`]
+    : []
+}
+
 /**
  * What stops Notes from being seen even with nothing hiding it, from the
  * windows on screen, front to back (`CGWindowListCopyWindowInfo`, which reads
- * no picture). `picture` is the test picture's size.
+ * no picture). The list holds every screen's windows: Notes must lie wholly on
+ * the test picture, and in front of it.
  */
 export function notesInSightFailures(windows, notesWindowId, picture) {
+  const missing = coverFailures(windows, picture)
   const at = windows.findIndex((window) => window.id === notesWindowId)
-  if (at < 0) return [`Notes (window ${notesWindowId}) is not on screen`]
-  const covering = windows
-    .slice(0, at)
-    .find((window) => window.width === picture.width && window.height === picture.height)
-  return covering
-    ? [
-        `Notes (layer ${windows[at].layer}) is behind the test picture (window ${covering.id}, layer ${covering.layer})`
-      ]
-    : []
+  if (at < 0) return [...missing, `Notes (window ${notesWindowId}) is not on screen`]
+  if (missing.length > 0) return missing
+  const coverAt = pictureAt(windows, picture)
+  const [notes, cover] = [windows[at], windows[coverAt]]
+  const failures = []
+  if (coverAt < at)
+    failures.push(
+      `Notes (layer ${notes.layer}) is behind the test picture (window ${cover.id}, layer ${cover.layer})`
+    )
+  const inside =
+    notes.width > 0 &&
+    notes.height > 0 &&
+    notes.x >= cover.x &&
+    notes.y >= cover.y &&
+    notes.x + notes.width <= cover.x + cover.width &&
+    notes.y + notes.height <= cover.y + cover.height
+  if (!inside) failures.push(`Notes (${size(notes)}) is not on the test picture (${size(cover)})`)
+  return failures
 }
 
 /** Only Videorc's filter may hide Notes here, or the check proves macOS. */

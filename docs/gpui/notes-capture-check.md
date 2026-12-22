@@ -43,10 +43,13 @@ the Mac for about five seconds each time.
    pnpm smoke:notes-capture
    ```
 
-   Run it with `VIDEORC_NOTES_CAPTURE_DRY=1` first. That chooses no screen,
-   captures and records nothing, and only reads the window list (numbers,
-   layers and sizes). It says `DRY` when Notes is in front of the test picture
-   with a readable sharing type, and stops with the reason when it isn't.
+   Do a dry run first: the same command, with both variables, plus
+   `VIDEORC_NOTES_CAPTURE_DRY=1`. It needs the screen's id to lay the test
+   picture over it, so it covers that screen for a while in each pass, but it
+   captures and records nothing. It only reads the window list (numbers, layers
+   and frames). It must end with `DRY good in all four passes`: the test picture
+   was over the whole screen, and Notes lay on it, in front, with a readable
+   sharing type. Anything else says what was wrong: don't record then.
 
 ## What a good run says
 
@@ -65,8 +68,9 @@ PASS restored-negative: … (more than 0 frames show Notes)
 - In all four, Notes keeps a readable sharing type, so macOS can't hide it by
   itself. On 2026-12-22 (macOS 26.5.1) the negative runs found no Notes while
   it still had `sharingType = .none`, and that run proved nothing.
-- `proves nothing` names what was wrong with the setup: Notes behind the test
-  picture, not on screen, or not readable.
+- `proves nothing` names what was wrong with the setup: the test picture missing
+  or misplaced, Notes behind it, on another screen, not on screen, or not
+  readable. `the screen was not captured` means the test picture didn't cover it.
 - `did not come back` means the picture stayed held after Notes was filtered.
 
 Report the macOS version, the four lines, `notes-capture.json` from the report

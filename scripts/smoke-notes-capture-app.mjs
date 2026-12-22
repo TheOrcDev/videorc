@@ -28,8 +28,10 @@
 // In all four, Notes' own sharing type stays readable
 // (VIDEORC_NOTES_CAPTURABLE=1): on a macOS that keeps `sharingType = .none`
 // out of ScreenCaptureKit, Notes would be hidden with or without the filter.
-// Before anything is recorded, the window list must hold Notes in front of the
-// test picture; if not, the check stops there.
+// The window list must hold the test picture over the whole screen before that
+// screen is captured, and Notes in front of it before anything is recorded; if
+// not, the check stops there. VIDEORC_NOTES_CAPTURE_DRY=1 does the four passes
+// with no capture and no recording, to check only that.
 //
 // The recording, the livestream, Clips and the Preview all read the one
 // capture source this judges. A third way, coming back from another Space,
@@ -44,6 +46,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import {
+  coverFailures,
   judgeNotesPass,
   notesInSightFailures,
   readFrames,
@@ -74,7 +77,7 @@ function frameBytes(file, ffmpeg) {
   return run.stdout
 }
 
-/** The windows on screen, front to back: numbers, layers and sizes, no picture. */
+/** The windows on every screen, front to back: numbers, layers and frames, no picture. */
 function windowsOnScreen() {
   const source = `
 import CoreGraphics
@@ -85,6 +88,8 @@ let windows: [[String: Any]] = list.map { info in
   return [
     "id": info[kCGWindowNumber as String] ?? 0,
     "layer": info[kCGWindowLayer as String] ?? 0,
+    "x": bounds["X"] ?? 0,
+    "y": bounds["Y"] ?? 0,
     "width": bounds["Width"] ?? 0,
     "height": bounds["Height"] ?? 0
   ]
@@ -92,8 +97,20 @@ let windows: [[String: Any]] = list.map { info in
 print(String(data: try! JSONSerialization.data(withJSONObject: windows), encoding: .utf8)!)
 `
   const run = spawnSync('swift', ['-e', source], { encoding: 'utf8', timeout: 60000 })
-  if (run.status !== 0) throw new Error(`the window list could not be read: ${run.stderr}`)
+  if (run.status !== 0)
+    throw new Error(`the window list could not be read: ${run.error?.message ?? run.stderr}`)
   return JSON.parse(run.stdout)
+}
+
+/** Asks again for a moment: a window just placed can be a step behind. */
+async function settled(failuresNow) {
+  const until = Date.now() + 3000
+  let failures = failuresNow()
+  while (failures.length > 0 && Date.now() < until) {
+    await sleep(250)
+    failures = failuresNow()
+  }
+  return failures
 }
 
 async function pass({ way, negative, dry, screenId, outputDirectory, ffmpeg }) {
@@ -123,10 +140,17 @@ async function pass({ way, negative, dry, screenId, outputDirectory, ffmpeg }) {
     const place = stimulusWindowOptionsForSource({ id: source })
     if (!place) throw new Error(`the screen ${source} has no bounds`)
     stimulus = await launchScreenMotionStimulus({
-      screenSource: { id: source },
+      // All of it said here: no variable may move the cover, shrink it, or
+      // have it take a picture of the screen.
+      ...place,
+      driver: 'native',
+      verifyVisible: false,
       outputDirectory: stateDir,
       ffmpegPath: ffmpeg
     })
+    const uncovered = await settled(() => coverFailures(windowsOnScreen(), place))
+    if (uncovered.length > 0)
+      throw new Error(`${label}: the screen was not captured: ${uncovered.join('; ')}`)
     // A dry run never captures the screen.
     if (!dry) {
       await command('select-screen-device', { sourceId: source, settleMs: 0 })
@@ -174,10 +198,9 @@ async function pass({ way, negative, dry, screenId, outputDirectory, ffmpeg }) {
       ...sharingTypeFailures(state.sharingType),
       ...notesInSightFailures(windowsOnScreen(), state.windowId, place)
     ]
-    const early = setupNow(first)
+    const early = await settled(() => setupNow(first))
     if (early.length > 0)
       throw new Error(`${label}: nothing was recorded, it would prove nothing: ${early.join('; ')}`)
-    if (dry) return { label, dry, sharingType: first.sharingType }
     if (way === 'opened') {
       await command('notes-window-close')
       await sleep(500)
@@ -185,13 +208,17 @@ async function pass({ way, negative, dry, screenId, outputDirectory, ffmpeg }) {
       await command('notes-window-set-minimized', { minimized: true })
       await sleep(1500)
     }
-    const recording = await command('studio-record', { timeoutMs: 20000 }, 30000)
+    const recording = dry ? null : await command('studio-record', { timeoutMs: 20000 }, 30000)
     await sleep(BEFORE_MS)
     if (way === 'opened') await open()
     else await command('notes-window-set-minimized', { minimized: false })
     await sleep(AFTER_MS)
     const matched = (await command('ring-light-state')).capture?.matchedProtectedWindowIds ?? null
     const notes = await command('notes-window-state')
+    if (dry) {
+      const failures = setupNow(notes)
+      return { label, dry, sharingType: notes.sharingType, pass: failures.length === 0, failures }
+    }
     const stopping = await command('studio-stop', { timeoutMs: 30000 }, 40000)
     const setup = setupNow(notes)
     const file = await resolveFinalRecordingPath({
@@ -264,10 +291,13 @@ async function main() {
         return
       }
       if (result.dry) {
+        results.push(result)
         console.log(
-          `DRY ${result.label}: Notes is in front of the test picture, sharing type ${result.sharingType}; the screen was not captured`
+          result.pass
+            ? `DRY ${result.label}: Notes is in front of the test picture, sharing type ${result.sharingType}; the screen was not captured`
+            : `DRY FAIL ${result.label}: ${result.failures.join('; ')}`
         )
-        return
+        continue
       }
       results.push(result)
       console.log(
@@ -276,6 +306,8 @@ async function main() {
       for (const failure of result.failures) console.log(`  - ${failure}`)
     }
   }
+  if (dry && results.every((result) => result.pass))
+    console.log('DRY good in all four passes: nothing was captured or recorded')
   const report = join(outputDirectory, 'notes-capture.json')
   writeFileSync(report, JSON.stringify(results, null, 2))
   console.log(`report ${report}`)

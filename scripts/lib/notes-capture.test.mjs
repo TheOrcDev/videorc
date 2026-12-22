@@ -4,6 +4,7 @@ import { test } from 'node:test'
 
 import {
   NOTES_MARKER,
+  coverFailures,
   judgeNotesPass,
   notesInSightFailures,
   readFrames,
@@ -66,13 +67,27 @@ test('a negative control that never sees Notes stops the check', () => {
 })
 
 test('a setup that hides Notes by itself fails every pass', () => {
-  const picture = { width: 1480, height: 924 }
-  const notesWindow = { id: 412, layer: 1000, width: 640, height: 420 }
+  const picture = { x: 16, y: 16, width: 1480, height: 924 }
+  const notesWindow = { id: 412, layer: 1000, x: 96, y: 96, width: 640, height: 420 }
   const behind = { id: 9, layer: 1000, ...picture }
-  const cursor = { id: 1, layer: 2147483630, width: 30, height: 30 }
+  const cursor = { id: 1, layer: 2147483630, x: 700, y: 400, width: 30, height: 30 }
   assert.deepEqual(notesInSightFailures([cursor, notesWindow, behind], 412, picture), [])
   assert.match(notesInSightFailures([behind, notesWindow], 412, picture)[0], /behind the test/)
   assert.match(notesInSightFailures([behind], 412, picture)[0], /not on screen/)
+  // The test picture must be there, as large as the screen and on it.
+  for (const wrong of [
+    [notesWindow],
+    [notesWindow, { ...behind, width: 1360, height: 820 }],
+    [notesWindow, { ...behind, x: 1528 }]
+  ]) {
+    assert.match(coverFailures(wrong, picture)[0], /test picture .* is not on screen/)
+    assert.match(notesInSightFailures(wrong, 412, picture)[0], /test picture .* is not on screen/)
+  }
+  // Notes in front, but on another screen or over the edge, is not in sight.
+  for (const place of [{ x: 1608 }, { y: -900 }, { x: 1000 }, { width: 0 }]) {
+    const elsewhere = { ...notesWindow, ...place }
+    assert.match(notesInSightFailures([elsewhere, behind], 412, picture)[0], /not on the test/)
+  }
   assert.deepEqual(sharingTypeFailures('read-only'), [])
   for (const type of ['none', null]) assert.equal(sharingTypeFailures(type).length, 1)
   const setup = sharingTypeFailures('none')
