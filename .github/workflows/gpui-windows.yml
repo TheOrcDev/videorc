@@ -179,6 +179,14 @@ jobs:
           node scripts/check-gpui-packaged-app.mjs --windows --app target/gpui-package/windows/win-unpacked --allow-unsigned
           exit $LASTEXITCODE
 
+      - name: Check Windows package size budget (plan 280)
+        shell: pwsh
+        env:
+          INSTALLER: ${{ steps.package.outputs.installer }}
+        run: |
+          node scripts/check-gpui-package-size.mjs --platform windows --package "$env:INSTALLER" --dir target/gpui-package/windows/win-unpacked
+          exit $LASTEXITCODE
+
       - name: Silent install (/S) and check what landed
         id: install
         shell: pwsh

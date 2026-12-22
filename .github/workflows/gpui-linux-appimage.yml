@@ -151,6 +151,14 @@ jobs:
           pnpm check:gpui-packaged-app -- \
             --app "target/gpui-package/linux/Videorc-${version}-linux-x64.AppImage"
 
+      - name: Check Linux package size budget (plan 280)
+        run: |
+          version="$(node -p "require('./apps/desktop/package.json').version")"
+          pnpm check:package-size -- \
+            --platform linux \
+            --package "target/gpui-package/linux/Videorc-${version}-linux-x64.AppImage" \
+            --dir target/gpui-package/linux/Videorc
+
       - name: Upload the AppImage
         # actions/upload-artifact v4.6.2, pinned as the release workflows pin it.
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

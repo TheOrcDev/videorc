@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "calibrationNote": "Plan 280 initial ceilings calibrated against v0.39.10 shipped packages plus #3290 Linux ONNX Runtime (~3-5% headroom). Tighten each ceiling as Plan 280 size slices merge.",
+  "platforms": {
+    "linux": {
+      "packageBytes": 220000000,
+      "rawTotalBytes": 560000000,
+      "files": {
+        "Videorc": 142000000,
+        "videorc-backend": 144000000,
+        "videorc-mcp": 6500000,
+        "resources/ffmpeg/bin/ffmpeg": 120000000,
+        "resources/ffmpeg/bin/ffprobe": 120000000,
+        "resources/onnxruntime/libonnxruntime.so.1.31.1": 31000000
+      }
+    },
+    "macos": {
+      "packageBytes": 128000000,
+      "rawTotalBytes": 285000000,
+      "files": {
+        "Contents/MacOS/Videorc": 94000000,
+        "Contents/MacOS/videorc-backend": 118000000,
+        "Contents/MacOS/videorc-mcp": 5500000,
+        "Contents/Resources/ffmpeg/bin/ffmpeg": 28500000,
+        "Contents/Resources/ffmpeg/bin/ffprobe": 28500000,
+        "Contents/Resources/libsrt/lib/libsrt.dylib": 5600000
+      }
+    },
+    "windows": {
+      "packageBytes": 146000000,
+      "rawTotalBytes": 475000000,
+      "files": {
+        "Videorc.exe": 100000000,
+        "videorc-backend.exe": 128000000,
+        "videorc-mcp.exe": 5000000,
+        "resources/ffmpeg/bin/ffmpeg.exe": 118000000,
+        "resources/ffmpeg/bin/ffprobe.exe": 118000000,
+        "resources/ffmpeg/bin/ffmpeg-capture.exe": 2500000
+      }
+    }
+  }
+}
