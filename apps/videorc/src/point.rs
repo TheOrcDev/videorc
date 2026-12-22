@@ -23,11 +23,11 @@ use gpui::{
 };
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::studio::point::{
-    CHANGED_EVENT, CHIP_LABEL, HOLD_LABEL, HOLDS_MS, LISTEN_LABEL, LOOK_LABEL, LOOKS, NAME,
-    NAMES_LATER_LINE, NAMES_MODEL, NOT_FOUND_EVENT, NOT_FOUND_SECONDS, PointListen, PointLook,
-    PointPrefs, PointStatus, SAY_EXAMPLES, SAY_LABEL, SETTINGS_LABEL, TOGGLE_LABEL, VIEW_PREMIUM,
-    hold_label, look_label, names_available, names_download, names_model_line, needs_premium,
-    not_found_line, parse_not_found, parse_status, status_lines, tooltip_words,
+    CHANGED_EVENT, CHIP_LABEL, HOLD_LABEL, HOLDS_MS, LISTEN_LABEL, LOOK_LABEL, LOOKS, Missed, NAME,
+    NAMES_LATER_LINE, NAMES_MODEL, NOT_FOUND_EVENT, PointListen, PointLook, PointPrefs,
+    PointStatus, SAY_EXAMPLES, SAY_LABEL, SETTINGS_LABEL, TOGGLE_LABEL, VIEW_PREMIUM, hold_label,
+    look_label, names_available, names_download, names_model_line, needs_premium, parse_missed,
+    parse_status, status_lines, tooltip_words,
 };
 use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -52,7 +52,7 @@ const PREMIUM_URL: &str = "https://videorc.com/premium";
 enum Change {
     Status(Option<PointStatus>),
     Prefs(PointPrefs),
-    NotFound(String),
+    Missed(Missed),
     /// Linux: what names are read with, and whether it is here.
     Model(Option<ModelRow>),
 }
@@ -62,8 +62,8 @@ pub struct PointController {
     runtime: tokio::runtime::Handle,
     status: Option<PointStatus>,
     prefs: PointPrefs,
-    /// The private "Didn't find" line and when it goes.
-    not_found: Option<(String, Instant)>,
+    /// The private line on why a name marked nothing, and when it goes.
+    missed: Option<(String, Instant)>,
     model: Option<ModelRow>,
     /// ⌘K's "Point settings" asks the Studio's control to open.
     settings_requested: bool,
@@ -138,8 +138,8 @@ impl PointController {
         std::mem::take(&mut self.settings_requested)
     }
 
-    fn not_found_now(&self, now: Instant) -> Option<&str> {
-        self.not_found
+    fn missed_now(&self, now: Instant) -> Option<&str> {
+        self.missed
             .as_ref()
             .filter(|(_, until)| now < *until)
             .map(|(words, _)| words.as_str())
@@ -150,9 +150,9 @@ impl PointController {
             Change::Status(status) => self.status = status,
             Change::Prefs(prefs) => self.prefs = prefs,
             Change::Model(model) => self.model = model,
-            Change::NotFound(words) => {
-                let shown_for = Duration::from_secs(NOT_FOUND_SECONDS);
-                self.not_found = Some((not_found_line(&words), Instant::now() + shown_for));
+            Change::Missed(missed) => {
+                let shown_for = Duration::from_secs(missed.seconds());
+                self.missed = Some((missed.line(), Instant::now() + shown_for));
                 // Redraw once it has gone.
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
@@ -473,7 +473,7 @@ impl Render for PointPanel {
                     .into_any_element()
             }
             Placement::Studio => {
-                let not_found = controller.not_found_now(Instant::now()).map(str::to_string);
+                let missed = controller.missed_now(Instant::now()).map(str::to_string);
                 let toggle = self.controller.clone();
                 let item = ToggleItem::new("on", TOGGLE_LABEL)
                     .child(icon(IconName::Crosshair, 16., hsla(t.foreground)))
@@ -499,7 +499,7 @@ impl Render for PointPanel {
                     .gap(px(4.))
                     .child(group)
                     .child(self.popover(caret, cx))
-                    .children(not_found.map(|words| {
+                    .children(missed.map(|line| {
                         // A long phrase never crowds the foot row (Neon
                         // review, #3279).
                         div()
@@ -509,7 +509,7 @@ impl Render for PointPanel {
                             .truncate()
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
-                            .child(words)
+                            .child(line)
                     }))
                     .into_any_element()
             }
@@ -595,7 +595,7 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         runtime: runtime.clone(),
         status: None,
         prefs,
-        not_found: None,
+        missed: None,
         model: None,
         settings_requested: false,
     });
@@ -623,8 +623,8 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
                     }
                 }
                 Ok(BackendEvent::Untyped { event, payload }) if event == NOT_FOUND_EVENT => {
-                    if let Some(words) = parse_not_found(&payload) {
-                        let _ = event_send.send(Change::NotFound(words));
+                    if let Some(missed) = parse_missed(&payload) {
+                        let _ = event_send.send(Change::Missed(missed));
                     }
                 }
                 Ok(BackendEvent::ConnectionClosed { .. }) => {

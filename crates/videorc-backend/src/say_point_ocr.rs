@@ -11,8 +11,8 @@
 //!   a frame with CPU bytes is put in a pixel buffer first. The fast level,
 //!   with no language correction, warmed when names are turned on. Word
 //!   boxes come from `boundingBoxForRange:error:` on each line's top
-//!   candidate. The whole frame is read; a place word narrows the match,
-//!   not the read.
+//!   candidate. The whole frame is read here and on Windows; a place word
+//!   narrows the match, not the read.
 //! - **Windows** (plan 274 S5): `Windows.Media.Ocr`, built into Windows
 //!   10 and 11, in the user's profile languages (English when none of them
 //!   has a text recognizer). The frame is the capture's CPU store, which
@@ -26,10 +26,12 @@
 //!   chosen (`say_point_ppocr.rs` has the picture work). The frame is copied
 //!   and let go before the read starts, so the capture never waits for it.
 //!   At most [`platform::THREADS`] threads read, at a low priority, and they
-//!   stop once the budget has passed.
+//!   stop once the budget has passed. Each line costs time, so with a place
+//!   word only the lines there are read ([`NameQuery::lines_that_matter`]).
 //! - **A budget:** a read that takes longer than [`READ_BUDGET`] marks
 //!   nothing: the plan's 300 ms, and 800 ms on Linux, where the processor
-//!   does all the work (the coordinator's decision, 2026-12-22).
+//!   does all the work (the coordinator's decision, 2026-12-22). The
+//!   creator is told so privately, like a name that was not found.
 //!
 //! Privacy (plan 274 §5): the words live in memory for one match and are
 //! dropped; they are never logged, stored, sent, or shown. The private
@@ -60,7 +62,9 @@ pub fn available() -> bool {
 pub const MODEL: &str = "point-ocr";
 
 /// The private "Didn't find" event (`{ "words": … }`), which the app shows
-/// under the Point control for 3 s.
+/// beside the Point control for a few seconds: never on stream, in a
+/// recording, or as a toast. With `"outOfTime": true` the read ran out of
+/// time, and `"sayWhere"` is whether a place word would have shortened it.
 pub const NOT_FOUND_EVENT: &str = "point.notFound";
 
 /// The longest a read may take before the phrase marks nothing.
@@ -81,9 +85,11 @@ pub enum Named {
     OffAir,
     /// No screen to read, or the screen is hidden.
     Refused(Refused),
-    /// The read took longer than [`READ_BUDGET`], or a newer phrase took
-    /// its place.
+    /// The read took longer than [`READ_BUDGET`]: nothing on stream, the
+    /// private line in the app.
     TooSlow,
+    /// A newer phrase took its place before it was read.
+    Replaced,
     /// The read failed.
     Failed,
 }
@@ -110,13 +116,17 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
         Ok(view) => view,
         Err(refused) => return Named::Refused(refused),
     };
-    let read = match tokio::time::timeout(READ_BUDGET, read_words(view)).await {
+    let shown = view.shown();
+    let read = match tokio::time::timeout(READ_BUDGET, read_words(view, query.clone())).await {
         Ok(Some(read)) => read,
-        Ok(None) | Err(_) => return Named::TooSlow,
+        Ok(None) => return Named::Replaced,
+        Err(_) => return out_of_time(state, &control, &query, shown.still_shown()).await,
     };
     let lines = match read.lines {
         Ok(lines) => lines,
-        Err(_) if read.late => return Named::TooSlow,
+        Err(_) if read.late => {
+            return out_of_time(state, &control, &query, read.still_shown).await;
+        }
         Err(_) => return Named::Failed,
     };
     // A hide during the read: what was read is dropped, and nothing marks.
@@ -151,6 +161,34 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
     }
 }
 
+/// Tell the creator, privately, that the screen could not be read in time.
+/// Nothing is said if Point, names or the screen on air went away.
+async fn out_of_time(
+    state: &AppState,
+    control: &crate::say_point::PointControl,
+    query: &NameQuery,
+    still_shown: bool,
+) -> Named {
+    if !still_shown {
+        return Named::Refused(Refused::Hidden);
+    }
+    if !control.names_wanted() {
+        return Named::Ignored;
+    }
+    if !on_air(state).await {
+        return Named::OffAir;
+    }
+    state.emit_event(
+        NOT_FOUND_EVENT,
+        serde_json::json!({
+            "words": query.spoken(),
+            "outOfTime": true,
+            "sayWhere": cfg!(target_os = "linux") && query.a_place_would_help(),
+        }),
+    );
+    Named::TooSlow
+}
+
 /// One read's answer: the lines, and whether the screen was still shown in
 /// the same span when the read ended.
 struct Read {
@@ -160,12 +198,13 @@ struct Read {
     late: bool,
 }
 
-/// Read the words of `view` on the worker. `None` when a newer read took
-/// this one's place, or its time was up, before it began.
-async fn read_words(view: ScreenFrameView) -> Option<Read> {
+/// Read the words of `view` that `query` is looked for among, on the
+/// worker. `None` when a newer read took this one's place before it began.
+async fn read_words(view: ScreenFrameView, query: NameQuery) -> Option<Read> {
     let (reply, answer) = tokio::sync::oneshot::channel();
     worker::submit(worker::ReadJob {
         view,
+        query,
         until: Instant::now() + READ_BUDGET,
         reply,
     });
@@ -177,6 +216,9 @@ async fn read_words(view: ScreenFrameView) -> Option<Read> {
 struct Ask<'a> {
     /// The model's checked files, if names are on and they are here.
     model: Option<&'a Path>,
+    /// What the words are read for: a line that can't change what is found
+    /// for it may be left out.
+    query: &'a NameQuery,
     /// Whether nobody waits for the words any more: asked before each step
     /// that costs something.
     over: &'a (dyn Fn() -> bool + Sync),
@@ -297,13 +339,14 @@ mod worker {
     use std::time::{Duration, Instant};
 
     use super::{Ask, Read};
-    use crate::say_point_match::OcrLine;
+    use crate::say_point_match::{NameQuery, OcrLine};
     use crate::screen_frames::ScreenFrameView;
 
     type Reply = tokio::sync::oneshot::Sender<Read>;
 
     pub(super) struct ReadJob {
         pub view: ScreenFrameView,
+        pub query: NameQuery,
         /// Nobody waits for the words after this.
         pub until: Instant,
         pub reply: Reply,
@@ -529,22 +572,29 @@ mod worker {
         unwanted: &(dyn Fn() -> bool + Sync),
         read: impl FnOnce(ScreenFrameView, &Ask) -> Result<Vec<OcrLine>, String>,
     ) {
-        let ReadJob { view, until, reply } = job;
+        let ReadJob {
+            view,
+            query,
+            until,
+            reply,
+        } = job;
         let late = || reply.is_closed() || Instant::now() >= until;
         let over = || late() || unwanted();
-        if over() {
-            return;
-        }
         let shown = view.shown();
-        // The reader lets the frame go: nothing is kept.
-        let lines = read(
-            view,
-            &Ask {
-                model,
-                over: &over,
-                unwanted,
-            },
-        );
+        let lines = if over() {
+            Err("It was over before it began.".to_string())
+        } else {
+            // The reader lets the frame go: nothing is kept.
+            read(
+                view,
+                &Ask {
+                    model,
+                    query: &query,
+                    over: &over,
+                    unwanted,
+                },
+            )
+        };
         let still_shown = shown.still_shown();
         let late = lines.is_err() && late();
         let _ = reply.send(Read {
@@ -630,7 +680,14 @@ mod worker {
                 std::sync::Arc::new(crate::screen_privacy::ScreenPrivacyGate::default()),
             );
             let (reply, answer) = tokio::sync::oneshot::channel();
-            (ReadJob { view, until, reply }, answer)
+            let query = NameQuery::default();
+            let job = ReadJob {
+                view,
+                query,
+                until,
+                reply,
+            };
+            (job, answer)
         }
 
         fn later() -> Instant {
@@ -821,7 +878,7 @@ mod worker {
             };
             let (expired, mut answered) = job(Instant::now());
             answer(expired, None, &wanted, never);
-            assert!(answered.try_recv().is_err());
+            assert!(answered.try_recv().is_ok_and(|read| read.late));
             let (left, gone) = job(later());
             drop(gone);
             answer(left, None, &wanted, never);
@@ -879,7 +936,7 @@ mod platform {
     use ort::session::Session;
     use ort::value::TensorRef;
 
-    use crate::say_point_match::OcrLine;
+    use crate::say_point_match::{NameQuery, OcrLine};
     use crate::say_point_ppocr::{self as ppocr, Input};
     use crate::screen_frames::{BgraImage, ScreenFrameView};
 
@@ -937,13 +994,15 @@ mod platform {
             })
         }
 
-        /// Stops with [`LATE`] before the next step once it is `over`.
+        /// The lines `query` can be found among. Stops with [`LATE`] before
+        /// the next step once it is `over`.
         fn read(
             &mut self,
             frame: &BgraImage,
+            query: &NameQuery,
             over: &(dyn Fn() -> bool + Sync),
         ) -> Result<Vec<OcrLine>, String> {
-            let lines = self.lines(frame, over);
+            let lines = self.lines(frame, query, over);
             // Between two names only the model itself is held.
             crate::ml_pages::release();
             self.warm |= lines.is_ok();
@@ -953,6 +1012,7 @@ mod platform {
         fn lines(
             &mut self,
             frame: &BgraImage,
+            query: &NameQuery,
             over: &(dyn Fn() -> bool + Sync),
         ) -> Result<Vec<OcrLine>, String> {
             if over() {
@@ -970,7 +1030,7 @@ mod platform {
             let regions = ppocr::regions(&map, seen.input.width, seen.picture);
             // The longest first, so no thread is left alone with one at the
             // end.
-            let mut order: Vec<usize> = (0..regions.len()).collect();
+            let mut order = query.lines_that_matter(&regions);
             order.sort_by(|&a, &b| regions[b].w.total_cmp(&regions[a].w));
             let next = AtomicUsize::new(0);
             let characters = &self.characters;
@@ -1095,7 +1155,7 @@ mod platform {
             if !over()
                 && let Some(picture) = super::warm_up_page()
             {
-                let _ = model.read(&picture, &over);
+                let _ = model.read(&picture, &NameQuery::default(), &over);
             }
         }
 
@@ -1116,7 +1176,8 @@ mod platform {
             if (ask.over)() {
                 return Err(LATE.to_string());
             }
-            self.model(ask.model, ask.unwanted)?.read(&frame, ask.over)
+            self.model(ask.model, ask.unwanted)?
+                .read(&frame, ask.query, ask.over)
         }
     }
 
@@ -1166,9 +1227,44 @@ mod platform {
                 return;
             };
             let mut model = Model::load(&folder, &NEVER).expect("model");
-            let lines = model.read(&terminal(), &|| false).expect("read");
+            let lines = model
+                .read(&terminal(), &NameQuery::default(), &|| false)
+                .expect("read");
             super::super::tests::assert_the_mismatched_types_error(&lines);
             assert!(model.recognisers.len() <= THREADS);
+        }
+
+        /// A place word leaves lines out, and finds what the whole screen
+        /// finds.
+        #[test]
+        fn a_named_part_is_read_alone_and_finds_the_same() {
+            use crate::say_point_match::{NameKind, Place, find};
+            let Some(folder) = model_folder() else {
+                return;
+            };
+            let mut model = Model::load(&folder, &NEVER).expect("model");
+            let frame = terminal();
+            let whole = model
+                .read(&frame, &NameQuery::default(), &|| false)
+                .expect("read");
+            let (mut marked, mut left_out) = (0, 0);
+            for place in [Place::Top, Place::Bottom, Place::TopLeft, Place::Right] {
+                for kind in [None, Some(NameKind::Error)] {
+                    let query = NameQuery {
+                        words: Vec::from_iter(kind.is_none().then(|| "compiling".to_string())),
+                        kind,
+                        place: Some(place),
+                        ..NameQuery::default()
+                    };
+                    let part = model.read(&frame, &query, &|| false).expect("read");
+                    left_out += whole.len() - part.len();
+                    let found = find(&query, &part, None);
+                    assert_eq!(found, find(&query, &whole, None), "{query:?}");
+                    marked += usize::from(found.is_some());
+                }
+            }
+            assert!(marked > 0, "nothing was found either way");
+            assert!(left_out > 0, "every line was read each time");
         }
 
         /// Neon review (#3305): the detector ran for a read whose time was
@@ -1184,7 +1280,10 @@ mod platform {
             let mut stopped = |after: usize| {
                 let (asked, before) = (AtomicUsize::new(0), RUNS.get());
                 let over = || asked.fetch_add(1, Ordering::Relaxed) + 1 >= after;
-                assert_eq!(model.read(&terminal(), &over), Err(LATE.to_string()));
+                assert_eq!(
+                    model.read(&terminal(), &NameQuery::default(), &over),
+                    Err(LATE.to_string())
+                );
                 (asked.into_inner(), RUNS.get() - before)
             };
             assert_eq!(stopped(1), (1, 0), "the detector ran");
@@ -1223,6 +1322,7 @@ mod platform {
             reader.warm(Some(&folder), &NEVER);
             let ask = super::super::Ask {
                 model: Some(&folder),
+                query: &NameQuery::default(),
                 over: &NEVER,
                 unwanted: &NEVER,
             };
@@ -1334,7 +1434,9 @@ mod platform {
             let took: Vec<_> = (0..3)
                 .map(|_| {
                     let started = Instant::now();
-                    model.read(&frame, &|| false).expect("read");
+                    model
+                        .read(&frame, &NameQuery::default(), &|| false)
+                        .expect("read");
                     started.elapsed()
                 })
                 .collect();
@@ -2064,13 +2166,20 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    use crate::say_point_match::OcrLine;
+    use crate::say_point_match::{NameQuery, OcrLine};
 
     /// A read with no model that nobody gives up on (Windows and macOS).
     #[cfg(not(target_os = "linux"))]
     pub(super) fn ask() -> super::Ask<'static> {
+        static EVERYTHING: NameQuery = NameQuery {
+            words: Vec::new(),
+            kind: None,
+            line_number: None,
+            place: None,
+        };
         super::Ask {
             model: None,
+            query: &EVERYTHING,
             over: &|| false,
             unwanted: &|| false,
         }
