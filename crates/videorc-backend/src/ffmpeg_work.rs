@@ -130,6 +130,26 @@ impl FfmpegWorkCoordinator {
         }
     }
 
+    /// Returns once no capture runs or waits, a buffer-only session included.
+    #[cfg(any(target_os = "windows", test))]
+    pub async fn wait_until_no_capture(&self) {
+        loop {
+            // Registered before the state is read, so a release in between is
+            // never missed.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            {
+                let state = self.state.lock().expect("ffmpeg work state poisoned");
+                if !state.capture_active && state.capture_waiting == 0 && state.light_captures == 0
+                {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
     pub fn begin_finalizing(self: &Arc<Self>) -> FinalizingPermit {
         {
             let mut state = self.state.lock().expect("ffmpeg work state poisoned");

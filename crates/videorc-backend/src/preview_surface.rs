@@ -51,6 +51,10 @@ pub struct PreviewSurfaceRuntime {
     retirement_retry_scheduled: bool,
     #[cfg(any(target_os = "windows", test))]
     d3d11_compositor_suspension: Option<PreviewCompositorSuspensionReservation>,
+    /// A live surface found a capture holding the compositor; one task waits
+    /// for the capture to end and reconciles again.
+    #[cfg(any(target_os = "windows", test))]
+    reconcile_after_capture_scheduled: bool,
     /// Exact presenter identity authorized by the most recent backend
     /// configure attempt. Teardown clears it under the lifecycle lock so a
     /// delayed monitor refresh cannot resurrect a retired presenter status.
@@ -343,14 +347,21 @@ async fn restore_suspended_preview_compositor(state: AppState, media_generation:
     if let Err(skip) =
         restore_suspended_preview_compositor_on_reservation(&state, media_generation).await
     {
+        let newer_generation_owns = matches!(
+            skip,
+            PreviewCompositorRestoreSkip::GenerationMismatch { .. }
+        );
+        if !newer_generation_owns && capture_owns_compositor(&state) {
+            // Nothing failed: the ending take, or the one that follows it,
+            // holds the capture. The reconcile runs again when it ends.
+            reconcile_live_preview_compositor(&state).await;
+            return;
+        }
         report_preview_compositor_restore_skip(&state, media_generation, skip);
         // A newer generation still owns the preview pixels; its own restore
         // runs when it ends. Every other skip may leave the surface with no
         // producer, so start one whenever the surface is live and idle.
-        if !matches!(
-            skip,
-            PreviewCompositorRestoreSkip::GenerationMismatch { .. }
-        ) {
+        if !newer_generation_owns {
             ensure_live_preview_surface_has_compositor(&state, media_generation).await;
         }
     }
@@ -483,6 +494,8 @@ pub fn initial_preview_surface_state() -> PreviewSurfaceRuntime {
         retirement_retry_scheduled: false,
         #[cfg(any(target_os = "windows", test))]
         d3d11_compositor_suspension: None,
+        #[cfg(any(target_os = "windows", test))]
+        reconcile_after_capture_scheduled: false,
         #[cfg(any(target_os = "windows", test))]
         d3d11_presenter_configuration: None,
         native_host: NativePreviewHostLifecycle::default(),
@@ -1499,6 +1512,23 @@ async fn claim_preview_retirement_retry(state: &AppState) -> bool {
     }
 }
 
+/// A Windows D3D11 take has no compositor run to give back when it ends, and
+/// its monitor restores the Preview while the take still holds the capture
+/// permit, so the live surface is reconciled again once no capture is left.
+/// A Clips ring counts too: it draws the Preview itself while it runs.
+#[cfg(any(target_os = "windows", test))]
+fn spawn_reconcile_after_capture(state: AppState) {
+    tokio::spawn(async move {
+        state.ffmpeg_work.wait_until_no_capture().await;
+        state
+            .preview_surface
+            .lock()
+            .await
+            .reconcile_after_capture_scheduled = false;
+        reconcile_live_preview_compositor(&state).await;
+    });
+}
+
 fn spawn_preview_retirement_retry(retry_state: AppState) {
     tokio::spawn(async move {
         let mut resolved = false;
@@ -1738,6 +1768,10 @@ async fn reconcile_live_preview_compositor_with_hook(
                 queue_retiring_preview_run(&mut slot, run_id);
             }
             if slot.retiring_run_ids.is_empty() {
+                #[cfg(any(target_os = "windows", test))]
+                if !std::mem::replace(&mut slot.reconcile_after_capture_scheduled, true) {
+                    spawn_reconcile_after_capture(state.clone());
+                }
                 return;
             }
             continue;
@@ -4389,6 +4423,29 @@ mod tests {
 
         wait_for_the_idle_preview(&state).await;
         assert_no_restore_warning(&state);
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
+    /// The Clips ring that follows a take draws the Preview itself: the CPU
+    /// compositor stays out until the ring ends too.
+    #[tokio::test]
+    async fn the_idle_preview_waits_for_a_clips_ring_that_follows_the_take() {
+        let state = test_state();
+        live_test_surface(&state).await;
+        let take = state.ffmpeg_work.begin_capture_when_available().await;
+        let suspension = suspend_preview_compositor_for_d3d11(&state, 63)
+            .await
+            .expect("live preview owns a suspendable compositor");
+        suspension.restore().await;
+        let ring = state.ffmpeg_work.begin_light_capture_when_available().await;
+        drop(take);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(compositor_status(&state).await.run_id.is_none());
+
+        drop(ring);
+        wait_for_the_idle_preview(&state).await;
         destroy_preview_surface(&state)
             .await
             .expect("preview surface lifecycle available");
