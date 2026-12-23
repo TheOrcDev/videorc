@@ -14,10 +14,26 @@ import {
 
 /** `WindowRole::BlindSpots.smoke_marker()`. */
 export const BLIND_SPOTS_MARKER = [0xe0, 0x20, 0xc0]
+/** The passes, in order; the script's own header says what each one is. */
+export const WAYS = ['control', 'on', 'during', 'look10', 'look3', 'grab', 'refused']
 /** What a wrong blur of the block's edge can add to the finished picture. */
 export const MAX_UNCOVERED_SHARE = 0.05
 /** How far the block's measured size may be from the one the app named. */
 export const MAX_SIZE_ERROR = 0.08
+
+/**
+ * The passes a run makes: all, or the ones named, always after the control: a
+ * clean file proves nothing before the check has seen a leak.
+ */
+export function waysOf(only) {
+  const named = (only ?? '')
+    .split(',')
+    .map((way) => way.trim())
+    .filter(Boolean)
+  const unknown = named.filter((way) => !WAYS.includes(way))
+  if (unknown.length > 0) throw new Error(`no such pass: ${unknown.join(', ')}`)
+  return named.length === 0 ? WAYS : WAYS.filter((way) => way === 'control' || named.includes(way))
+}
 
 /**
  * The files one clip can leave: the take, its export and its separate files.
@@ -157,5 +173,73 @@ export function judgeBlindSpotsPass({
         `the picture did not come back: ${screen.moving} moving frames at the end, needs ${MIN_MOVING_FRAMES}`
       )
   }
+  return { pass: failures.length === 0, failures }
+}
+
+/** Every screen or window a scene shows, other than the agreed one. */
+export function strangeSources(value, agreed) {
+  const found = new Set()
+  const walk = (at) => {
+    if (typeof at === 'string') {
+      if (/^(screen|window):./.test(at) && at !== agreed) found.add(at)
+    } else if (at && typeof at === 'object') Object.values(at).forEach(walk)
+  }
+  walk(value)
+  return [...found]
+}
+
+/**
+ * The same grab, and an app that never says its outline is dark. `answer` is
+ * what Record said (null when it started), `after` the app's state then.
+ */
+export function judgeRefusedPass({ answer, after }) {
+  const failures = []
+  if (answer === null) failures.push('Record started without a word about the outline')
+  else if (!answer.includes('Turn off Blind spots, then record or go live again.'))
+    failures.push(`Record was refused, but not with what to do: ${answer}`)
+  if (after?.on !== true || after.lit !== true)
+    failures.push('the outline did not come back by itself')
+  return { pass: failures.length === 0, failures }
+}
+
+/**
+ * Whether FFmpeg really records the one screen there is: `commands` are the
+ * running command lines, `devices` is what FFmpeg lists. Without a screen to
+ * name, a session falls back to a test pattern, which moves and is clean too.
+ */
+export function grabFailures(commands, devices) {
+  const screens = [...devices.matchAll(/\[(\d+)\] Capture screen \d+/g)].map(([, at]) => at)
+  if (screens.length !== 1) return [`FFmpeg lists ${screens.length} screens, not one`]
+  const opened = commands
+    .filter((command) => /ffmpeg/i.test(command))
+    .flatMap((command) => [...command.matchAll(/-f avfoundation .*?-i (\d+):none/g)])
+    .map(([, at]) => at)
+  return opened.includes(screens[0])
+    ? []
+    : [
+        `no FFmpeg records the screen (it lists ${screens[0]}, open: ${opened.join(', ') || 'none'})`
+      ]
+}
+
+/**
+ * FFmpeg's own grab of the screen. No filter can keep the outline out, so it
+ * has to have been dark, and the session has to have waited for that word.
+ * `last` is the app's state while it recorded.
+ */
+export function judgeGrabPass({ finished, last, setup = [] }) {
+  const failures = [...setup]
+  const hold = last?.status?.hold
+  if (typeof hold !== 'number')
+    failures.push(
+      'proves nothing: the recording did not go through the grab that needs a dark outline'
+    )
+  else if (last.cleared !== hold) failures.push(`the app never answered hold ${hold}`)
+  if (last?.on !== true) failures.push('proves nothing: Blind spots was not on')
+  if (last?.lit !== false) failures.push('the outline is lit while FFmpeg grabs the screen')
+  if (!(finished.frames > 0)) failures.push('no frame could be read from the finished video')
+  const leaked = finished.ratios.filter((ratio) => ratio >= MAX_CLEAN_RATIO).length
+  if (leaked > 0) failures.push(`${leaked} of ${finished.frames} frames show the outline`)
+  if (finished.moving < MIN_MOVING_FRAMES)
+    failures.push(`the picture does not move: ${finished.moving} moving frames`)
   return { pass: failures.length === 0, failures }
 }

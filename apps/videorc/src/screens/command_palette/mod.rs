@@ -106,7 +106,7 @@ pub enum Command {
     RingLightSettings,
     /// Plan 283.
     BlindSpots(bool),
-    BlindSpotsPeek,
+    BlindSpotsLook(std::time::Duration),
     BlindSpotsSettings,
     /// Plan 269 S2: Focus zoom, to this state.
     FocusZoom(bool),
@@ -310,7 +310,7 @@ fn focus_zoom_rows(state: crate::focus_zoom::PaletteState) -> Vec<Row> {
 /// Plan 283: Blind spots on or off, a look at it now, and its settings; none
 /// where the outline can't be drawn.
 fn blind_spots_rows(state: Option<bool>) -> Vec<Row> {
-    use videorc_app_core::blind_spots::copy;
+    use videorc_app_core::blind_spots::{copy, model};
     const KEYWORDS: [&str; 6] = [
         "blind spot",
         "camera covers",
@@ -333,9 +333,14 @@ fn blind_spots_rows(state: Option<bool>) -> Vec<Row> {
             Command::BlindSpots(!on),
         ),
         (
+            "blind-spots-look-long",
+            copy::LOOK_LONG_LABEL,
+            Command::BlindSpotsLook(model::LOOK_LONG),
+        ),
+        (
             "blind-spots-peek",
-            copy::PEEK_LABEL,
-            Command::BlindSpotsPeek,
+            copy::LOOK_SHORT_LABEL,
+            Command::BlindSpotsLook(model::LOOK_SHORT),
         ),
         (
             "blind-spots-settings",
@@ -549,7 +554,7 @@ fn command_icon(command: &Command) -> Option<IconName> {
         Command::SidekickTab(_) => IconName::UserSound,
         Command::VideorcCamera(_) | Command::CameraBackground(_) => IconName::VideoCamera,
         Command::RingLight(_) | Command::RingLightSettings => IconName::Lightbulb,
-        Command::BlindSpots(_) | Command::BlindSpotsPeek | Command::BlindSpotsSettings => {
+        Command::BlindSpots(_) | Command::BlindSpotsLook(_) | Command::BlindSpotsSettings => {
             IconName::FrameCorners
         }
         Command::FocusZoom(_) | Command::FocusZoomSettings => IconName::MagnifyingGlassPlus,
@@ -1591,7 +1596,7 @@ impl CommandPalette {
             }
             Command::RingLight(on) => crate::ring_light::set_on(on, cx),
             Command::BlindSpots(on) => crate::blind_spots::set_on(on, cx),
-            Command::BlindSpotsPeek => crate::blind_spots::peek(cx),
+            Command::BlindSpotsLook(time) => crate::blind_spots::look(time, cx),
             Command::FocusZoom(on) => crate::focus_zoom::set_on(on, cx),
             Command::FocusZoomSettings => {
                 cx.emit(Command::Page(PageId::Studio));

@@ -6,10 +6,16 @@ import {
   BLIND_SPOTS_MARKER,
   PICTURE_LEVEL,
   QUIET_CAMERA,
+  WAYS,
   expectedShare,
+  grabFailures,
   judgeBlindSpotsPass,
+  judgeGrabPass,
+  judgeRefusedPass,
   placeFailures,
+  strangeSources,
   takeFiles,
+  waysOf,
   windowFailures
 } from './blind-spots-capture.mjs'
 import { readFrames } from './notes-capture.mjs'
@@ -227,6 +233,64 @@ test('a dry run judges the window without its light', () => {
   assert.deepEqual(placeFailures(window, [waiting, cover], picture), [])
   assert.match(placeFailures(window, [cover, waiting], picture)[0], /behind the test picture/)
   assert.match(placeFailures(null, [cover], picture)[0], /no window/)
+})
+
+test('the control always runs first', () => {
+  assert.equal(WAYS[0], 'control')
+  assert.deepEqual(waysOf(undefined), WAYS)
+  assert.deepEqual(waysOf('look3, on'), ['control', 'on', 'look3'])
+  assert.throws(() => waysOf('before'), /no such pass: before/)
+})
+
+test("FFmpeg's own grab passes only with a dark outline that was asked for", () => {
+  const last = { on: true, lit: false, cleared: 4, status: { spots: [], hold: 4 } }
+  const finished = read(clean)
+  const failures = (change, frames = finished) =>
+    judgeGrabPass({ finished: frames, last: { ...last, ...change } }).failures
+  assert.deepEqual(failures({}), [])
+  assert.match(failures({ status: { spots: [] } })[0], /did not go through the grab/)
+  assert.match(failures({ cleared: 3 })[0], /never answered hold 4/)
+  assert.match(failures({ on: false })[0], /was not on/)
+  assert.match(failures({ lit: true })[0], /is lit/)
+  const once = read(clean.map((_, step) => (step === 0 ? 80 : 0)))
+  assert.match(failures({}, once)[0], /1 of 16 frames/)
+  assert.match(failures({}, read([]))[0], /no frame/)
+  assert.deepEqual(judgeGrabPass({ finished, last, setup: ['no picture'] }).failures, [
+    'no picture'
+  ])
+})
+
+test('the grab counts only when FFmpeg records the one screen', () => {
+  const devices = '[AVFoundation] [0] Camera\n[AVFoundation] [1] Capture screen 0\n'
+  const command = (index) =>
+    `/opt/ffmpeg -y -f avfoundation -pixel_format nv12 -framerate 60 -i ${index}:none -c:v h264 a.mkv`
+  assert.deepEqual(grabFailures(['node a.mjs', command(1)], devices), [])
+  assert.match(grabFailures([command(0)], devices)[0], /open: 0/)
+  assert.match(grabFailures(['ffmpeg -f lavfi -i testsrc2'], devices)[0], /open: none/)
+  assert.match(grabFailures([command(1)], `${devices}[x] [2] Capture screen 1`)[0], /2 screens/)
+})
+
+test('a scene that shows anything but the agreed source is found', () => {
+  const state = {
+    library: [{ id: 'screen-camera', shows: { screenId: '' } }],
+    working: { sources: { screenId: 'screen:screencapturekit:2' } },
+    scenes: [{ visual: { sources: { windowId: 'window:screencapturekit:9' } } }]
+  }
+  assert.deepEqual(strangeSources(state, 'window:screencapturekit:9'), [
+    'screen:screencapturekit:2'
+  ])
+  assert.equal(strangeSources(state, null).length, 2)
+  assert.deepEqual(strangeSources({ working: { sources: {} } }, null), [])
+})
+
+test('a refused start says what to do, and the outline comes back', () => {
+  const answer =
+    'Record was refused: Blind spots is still on your screen, and viewers would see it at this quality. Turn off Blind spots, then record or go live again.'
+  const after = { on: true, lit: true }
+  assert.deepEqual(judgeRefusedPass({ answer, after }).failures, [])
+  assert.match(judgeRefusedPass({ answer: null, after }).failures[0], /started without/)
+  assert.match(judgeRefusedPass({ answer: 'No.', after }).failures[0], /not with what to do/)
+  assert.match(judgeRefusedPass({ answer, after: { on: true } }).failures[0], /did not come back/)
 })
 
 test('only the clip and its own files are deleted', () => {

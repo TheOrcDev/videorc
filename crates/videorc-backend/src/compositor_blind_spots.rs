@@ -16,14 +16,20 @@
 //! and windows up for Focus zoom, so the app only draws. Off, a tick reads one
 //! atomic and does nothing else. On, a client hears only changes, at most
 //! every [`MOVING_EVERY`] while Focus zoom moves the picture.
+//!
+//! The outline can stay on for hours with nothing recording, and then no
+//! compositor may run: the Preview rests while its page is away. The screen
+//! capture still runs, so [`follow_at_rest`] looks every [`REST_EVERY`]
+//! instead, at the same scene and frames, and draws nothing.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    BasePlacement, CompositorSceneSnapshot, SceneTransition, base_source_placement,
-    scene_blit_options, scene_transition_progress, source_fit,
+    BasePlacement, CompositorRenderCache, CompositorSceneSnapshot, SceneTransition,
+    base_source_placement, pack_render_dimensions, picture_drawn, scene_accepts_source,
+    scene_blit_options, scene_transition_progress, source_fit, unpack_render_dimensions,
 };
 use crate::focus_zoom_pointer::{PointerRect, content_place};
 use crate::frame_store::ContentPlace;
@@ -42,6 +48,16 @@ pub(crate) const CHANGED_EVENT: &str = "blindSpots.changed";
 /// The last place always goes out: a skipped change is still a change on the
 /// next tick.
 const MOVING_EVERY: Duration = Duration::from_millis(50);
+/// How often places are looked up while no compositor runs: as often as a
+/// moved window is looked up anyway (`WINDOW_BOUNDS_REFRESH`).
+const REST_EVERY: Duration = Duration::from_millis(250);
+/// How long a session that grabs the screen itself waits for the app to say
+/// the outline is dark, before it gives up and does not start.
+const CLEAR_WAIT: Duration = Duration::from_secs(2);
+/// After that word: a few frames for the window server to draw the change.
+const CLEAR_SETTLE: Duration = Duration::from_millis(100);
+/// Why such a session did not start.
+const NOT_CLEARED: &str = "Blind spots is still on your screen, and viewers would see it at this quality. Turn off Blind spots, then record or go live again.";
 /// Two places closer than this, in desktop units, are the same place.
 const SAME_PLACE: f64 = 0.25;
 /// A covered part thinner than this, in desktop units, is no blind spot: it
@@ -284,8 +300,10 @@ fn blind_spots(scene: &DrawnScene<'_>, place: PointerRect) -> Vec<BlindSpot> {
 #[derive(Debug, Default)]
 pub struct BlindSpotsControl {
     enabled: AtomicBool,
-    /// How many [`DisplayGrab`]s are held.
-    grabs: AtomicUsize,
+    /// Counts the switch's changes: a [`follow_at_rest`] ends with its own.
+    switched: AtomicU64,
+    /// The program's canvas, packed; 0 while unknown.
+    canvas: AtomicU64,
     /// How many [`SessionDraws`] are held.
     sessions: AtomicUsize,
     told: Mutex<Told>,
@@ -296,6 +314,27 @@ struct Told {
     /// `None` until a tick has answered since the switch went on.
     status: Option<BlindSpotsStatus>,
     at: Option<Instant>,
+    grab: Grab,
+    /// Counts what the ticks said: [`follow_at_rest`] never speaks after one
+    /// with something it read before.
+    ticks: u64,
+}
+
+/// The [`DisplayGrab`]s, under the lock everything is said under: nothing
+/// said after a hold began can name a spot.
+#[derive(Debug, Default)]
+struct Grab {
+    held: usize,
+    /// The number of the hold that runs, or of the last one.
+    number: u32,
+    /// The last hold the app answered.
+    cleared: u32,
+}
+
+impl Grab {
+    fn hold(&self) -> Option<u32> {
+        (self.held > 0).then_some(self.number)
+    }
 }
 
 impl BlindSpotsControl {
@@ -305,22 +344,64 @@ impl BlindSpotsControl {
     }
 
     /// On or off. Turning on forgets the last answer, so the next tick gives
-    /// a fresh one even when it is empty; on while on changes nothing.
-    pub fn set(&self, enabled: bool) -> BlindSpotsStatus {
+    /// a fresh one even when it is empty; on while on changes nothing. With
+    /// it, only for the call that turned it on: that switch-on's number.
+    pub fn set(&self, enabled: bool) -> (BlindSpotsStatus, Option<u64>) {
         let mut told = self.lock();
+        let mut turned_on = None;
         if self.enabled.swap(enabled, Ordering::Relaxed) != enabled {
-            *told = Told::default();
+            let number = self.switched.fetch_add(1, Ordering::SeqCst) + 1;
+            turned_on = enabled.then_some(number);
+            told.status = None;
+            told.at = None;
         }
-        told.status.clone().unwrap_or(BlindSpotsStatus {
+        let status = told.status.clone().unwrap_or(BlindSpotsStatus {
             enabled,
+            hold: told.grab.hold(),
             ..BlindSpotsStatus::default()
-        })
+        });
+        (status, turned_on)
     }
 
-    /// Says nothing is covered, for as long as the answer is held.
-    fn grab(self: &Arc<Self>) -> DisplayGrab {
-        self.grabs.fetch_add(1, Ordering::SeqCst);
-        DisplayGrab(Arc::clone(self))
+    /// The canvas the program is drawn on, as the app's scene says it or a
+    /// tick draws it: the shape [`follow_at_rest`] lays the scene out on.
+    pub(crate) fn canvas_is(&self, (width, height): (u32, u32)) {
+        if width > 0 && height > 0 {
+            self.canvas
+                .store(pack_render_dimensions(width, height), Ordering::Relaxed);
+        }
+    }
+
+    fn canvas(&self) -> Option<(u32, u32)> {
+        match self.canvas.load(Ordering::Relaxed) {
+            0 => None,
+            packed => Some(unpack_render_dimensions(packed)),
+        }
+    }
+
+    /// Says nothing is covered, for as long as the answer is held. The hold to
+    /// wait for, or none while Blind spots is off: read under the lock that
+    /// [`Self::set`] switches under, so whoever turns it on after this hears of
+    /// the hold first.
+    fn grab(self: &Arc<Self>) -> (DisplayGrab, Option<u32>) {
+        let mut told = self.lock();
+        if told.grab.held == 0 {
+            told.grab.number = told.grab.number.wrapping_add(1).max(1);
+        }
+        told.grab.held += 1;
+        let wait_for = self.enabled().then_some(told.grab.number);
+        (DisplayGrab(Arc::clone(self)), wait_for)
+    }
+
+    /// The app's answer to a hold: its outline is dark.
+    pub(crate) fn cleared(&self, hold: u32) {
+        self.lock().grab.cleared = hold;
+    }
+
+    /// Whether `hold` can go ahead: the app answered it, or was told to stop
+    /// (its window is gone before it says so).
+    fn is_clear(&self, hold: u32) -> bool {
+        !self.enabled() || self.lock().grab.cleared == hold
     }
 
     /// The Windows media session draws the program itself from here on.
@@ -337,16 +418,55 @@ impl BlindSpotsControl {
         self.enabled() && self.sessions.load(Ordering::SeqCst) == 0
     }
 
-    fn grabbed(&self) -> bool {
-        self.grabs.load(Ordering::SeqCst) > 0
+    /// Hands `tell` the status when clients should hear it now. It tells under
+    /// the lock, so clients hear things in the order they were decided: a tick
+    /// that began before a hold can't speak after it.
+    fn say(&self, status: BlindSpotsStatus, now: Instant, tell: impl FnOnce(BlindSpotsStatus)) {
+        let mut told = self.lock();
+        told.ticks = told.ticks.wrapping_add(1);
+        if let Some(status) = self.next(&mut told, status, now) {
+            tell(status);
+        }
+    }
+
+    /// The same for what was read while no tick ran, unless one has spoken
+    /// `since`: it knows better.
+    fn say_at_rest(
+        &self,
+        since: u64,
+        status: BlindSpotsStatus,
+        now: Instant,
+        tell: impl FnOnce(BlindSpotsStatus),
+    ) {
+        let mut told = self.lock();
+        if told.ticks == since
+            && let Some(status) = self.next(&mut told, status, now)
+        {
+            tell(status);
+        }
+    }
+
+    fn ticks(&self) -> u64 {
+        self.lock().ticks
     }
 
     /// `status` when clients should hear it now.
-    fn next(&self, status: BlindSpotsStatus, now: Instant) -> Option<BlindSpotsStatus> {
-        let mut told = self.lock();
+    fn next(
+        &self,
+        told: &mut Told,
+        mut status: BlindSpotsStatus,
+        now: Instant,
+    ) -> Option<BlindSpotsStatus> {
         // Turned off since this tick began.
         if !self.enabled() {
             return None;
+        }
+        if let Some(hold) = told.grab.hold() {
+            status = BlindSpotsStatus {
+                enabled: true,
+                hold: Some(hold),
+                ..BlindSpotsStatus::default()
+            };
         }
         if let Some(last) = told.status.as_ref() {
             if same_status(last, &status) {
@@ -386,7 +506,13 @@ pub struct DisplayGrab(Arc<BlindSpotsControl>);
 
 impl Drop for DisplayGrab {
     fn drop(&mut self) {
-        self.0.grabs.fetch_sub(1, Ordering::SeqCst);
+        let mut told = self.0.lock();
+        told.grab.held -= 1;
+        if told.grab.held == 0 {
+            // "Dark for a session" is over: the next look answers afresh.
+            told.status = None;
+            told.at = None;
+        }
     }
 }
 
@@ -402,18 +528,28 @@ impl Drop for SessionDraws {
     }
 }
 
-/// Taken before such a session's FFmpeg starts, and told to clients at once.
+/// Taken before such a session's FFmpeg starts. The outline may be on the
+/// screen at that moment (it stays until the streamer turns it off), so this
+/// waits until the app has made it dark, and fails when it doesn't.
 /// Windows keeps the outline out of GDI's grab too, and needs none.
-pub(crate) fn hold_for_display_grab(state: &AppState) -> DisplayGrab {
-    let grab = state.blind_spots.grab();
-    let none = BlindSpotsStatus {
-        enabled: true,
-        ..BlindSpotsStatus::default()
-    };
-    if let Some(status) = state.blind_spots.next(none, Instant::now()) {
+pub(crate) async fn hold_for_display_grab(state: &AppState) -> anyhow::Result<DisplayGrab> {
+    let control = &state.blind_spots;
+    let (grab, wait_for) = control.grab();
+    control.say(BlindSpotsStatus::default(), Instant::now(), |status| {
         state.emit_event(CHANGED_EVENT, status);
+    });
+    let Some(hold) = wait_for else {
+        return Ok(grab);
+    };
+    let deadline = tokio::time::Instant::now() + CLEAR_WAIT;
+    while !control.is_clear(hold) {
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!(NOT_CLEARED);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    grab
+    tokio::time::sleep(CLEAR_SETTLE).await;
+    Ok(grab)
 }
 
 fn same_rect(a: BlindSpotRect, b: BlindSpotRect) -> bool {
@@ -435,6 +571,7 @@ fn same_shape(a: BlindSpotShape, b: BlindSpotShape) -> bool {
 
 fn same_status(a: &BlindSpotsStatus, b: &BlindSpotsStatus) -> bool {
     a.enabled == b.enabled
+        && a.hold == b.hold
         && a.source_id == b.source_id
         && a.spots.len() == b.spots.len()
         && a.spots.iter().zip(&b.spots).all(|(a, b)| {
@@ -475,12 +612,103 @@ pub(super) fn gliding(transition: Option<&SceneTransition>, now: Instant) -> boo
 /// One tick while Blind spots is on: tell clients when what the camera covers
 /// has changed.
 pub(super) fn publish_for_tick(state: &AppState, tick: Tick<'_>) {
-    let paused = tick.paused || state.screen_privacy.view().hidden || state.blind_spots.grabbed();
-    let status = status_for_tick(&tick, paused, |source| {
-        crate::focus_zoom_pointer::source_place(&source.kind, source.device_id.as_deref()?)
-    });
-    if let Some(status) = state.blind_spots.next(status, Instant::now()) {
+    state.blind_spots.canvas_is(tick.canvas);
+    let status = status_now(state, &tick);
+    state.blind_spots.say(status, Instant::now(), |status| {
         state.emit_event(CHANGED_EVENT, status);
+    });
+}
+
+fn status_now(state: &AppState, tick: &Tick<'_>) -> BlindSpotsStatus {
+    let paused = tick.paused || state.screen_privacy.view().hidden;
+    status_for_tick(tick, paused, |source| {
+        crate::focus_zoom_pointer::source_place(&source.kind, source.device_id.as_deref()?)
+    })
+}
+
+/// What a tick would draw now, read while none runs.
+struct Resting {
+    snapshot: Option<CompositorSceneSnapshot>,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    content: Option<ContentPlace>,
+    camera: Option<(u32, u32)>,
+    background_drawn: bool,
+    paused: bool,
+}
+
+impl Resting {
+    fn tick(&self) -> Tick<'_> {
+        Tick {
+            snapshot: self.snapshot.as_ref(),
+            canvas: self.canvas,
+            screen: self.screen,
+            content: self.content,
+            camera: self.camera,
+            background_drawn: self.background_drawn,
+            paused: self.paused,
+        }
+    }
+}
+
+/// `None` while a compositor or a session speaks for itself, while the canvas
+/// is unknown, or while a source is being changed: the next look finds it.
+async fn resting(state: &AppState) -> Option<Resting> {
+    if !state.blind_spots.compositor_speaks() {
+        return None;
+    }
+    let canvas = state.blind_spots.canvas()?;
+    let cache = {
+        let compositor = state.compositor.lock().await;
+        if compositor.run_id.is_some() {
+            return None;
+        }
+        CompositorRenderCache::from_runtime(&compositor)
+    };
+    let snapshot = cache.snapshot.as_ref();
+    let screen = crate::preview_screen::try_preview_screen_frame_source(state)
+        .ok()?
+        .filter(|source| scene_accepts_source(snapshot, source.source_key()));
+    let screen = match screen {
+        Some(source) => source.try_latest_confirmed_frame().ok()?,
+        None => None,
+    };
+    let camera = crate::preview_camera::try_preview_camera_frame_source(state)
+        .ok()?
+        .filter(|source| scene_accepts_source(snapshot, source.source_key()));
+    let camera = match camera {
+        Some(source) => source.try_latest_frame_result().ok()?,
+        None => None,
+    };
+    Some(Resting {
+        canvas,
+        screen: screen
+            .as_ref()
+            .map(|(frame, _)| (frame.width, frame.height)),
+        content: screen.as_ref().and_then(|(frame, _)| frame.content()),
+        camera: drawn_camera_size(camera.as_ref().map(|(frame, _)| frame)),
+        background_drawn: picture_drawn(cache.background_image_source.as_ref()),
+        paused: cache.benchmark
+            || cache.active_image_source.is_some()
+            || gliding(cache.transition.as_ref(), Instant::now()),
+        snapshot: cache.snapshot,
+    })
+}
+
+/// Follows the camera, the window and the display while no compositor runs,
+/// for as long as Blind spots stays on since `switched`.
+async fn follow_at_rest(state: AppState, switched: u64) {
+    while state.blind_spots.switched.load(Ordering::SeqCst) == switched {
+        let since = state.blind_spots.ticks();
+        if let Some(resting) = resting(&state).await {
+            let status = status_now(&state, &resting.tick());
+            state
+                .blind_spots
+                .say_at_rest(since, status, Instant::now(), |status| {
+                    state.emit_event(CHANGED_EVENT, status);
+                });
+        }
+        tokio::time::sleep(REST_EVERY).await;
     }
 }
 
@@ -553,7 +781,11 @@ impl super::CompositorRuntime {
 
 /// `blindSpots.set`.
 pub(crate) fn set(state: &AppState, enabled: bool) -> BlindSpotsStatus {
-    state.blind_spots.set(enabled)
+    let (status, turned_on) = state.blind_spots.set(enabled);
+    if let Some(switched) = turned_on {
+        tokio::spawn(follow_at_rest(state.clone(), switched));
+    }
+    status
 }
 
 #[cfg(test)]

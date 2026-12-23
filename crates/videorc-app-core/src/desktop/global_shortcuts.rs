@@ -552,7 +552,7 @@ pub fn global_shortcut_label(action: &str) -> String {
         RING_LIGHT_TOGGLE => "Turn the ring light on or off",
         FOCUS_ZOOM_TOGGLE => "Focus zoom in or out",
         POINT_HERE => "Point here",
-        BLIND_SPOTS_PEEK => crate::blind_spots::copy::PEEK_LABEL,
+        BLIND_SPOTS_PEEK => crate::blind_spots::copy::LOOK_SHORT_LABEL,
         other => other,
     }
     .to_string()

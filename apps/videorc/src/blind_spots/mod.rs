@@ -4,11 +4,13 @@
 //!
 //! - **Fails closed.** The window lights only while the model says the running
 //!   capture leaves it out, and every change goes through [`Controller::sync`].
-//! - **Follows the session, not the main window.** Closing the main window
-//!   during a recording leaves the outline, as it leaves the recording.
-//! - **Costs nothing off.** No window, no timer, and the backend is told to
-//!   stop looking.
-//! - The switch is remembered in `ui-local.json`; it starts off.
+//! - **Stays until it is turned off.** Not the recording, the page or the main
+//!   window ends it: only the switch does (and the app quitting).
+//! - **Costs nothing off, and next to nothing on.** Off: no window, no timer,
+//!   and the backend is told to stop looking. On and unchanged: no timer and no
+//!   redraw here; the backend looks and says nothing.
+//! - The switch is remembered in `ui-local.json`, so what stays on until it is
+//!   turned off is still on after a restart; it starts off.
 //!
 //! macOS and Windows; on Linux [`install`] sets nothing up, so there is no
 //! control, no ⌘K row and no shortcut.
@@ -22,19 +24,18 @@ mod windows;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext, Context, Entity, Global, Task};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::error::RecvError;
-use videorc_app_core::blind_spots::model::WindowView;
+use videorc_app_core::blind_spots::model::{LOOK_LONG, LOOK_SHORT, WindowView};
 use videorc_app_core::blind_spots::{
     BlindSpot, BlindSpotsStatus, CHANGED_EVENT, CaptureView, Model, UI_LOCAL_KEY, drawn_on,
     from_stored, parse_status, stored,
 };
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::desktop::capture_protection::WindowRole;
-use videorc_app_core::desktop::capture_state::MainCaptureState;
 use videorc_app_core::desktop::permissions::PermissionPlatform;
 use videorc_app_core::studio::backend::StudioBackend;
 use videorc_app_core::studio::health::PREVIEW_SCREEN_STATUS_EVENT;
@@ -60,6 +61,9 @@ pub const READABLE_ENV: &str = "VIDEORC_BLIND_SPOTS_READABLE";
 /// Debug builds, its negative control: never named to the capture, and lit as
 /// if it were. The check must find it then, or it proves nothing.
 pub const NO_EXCLUSION_ENV: &str = "VIDEORC_BLIND_SPOTS_NO_EXCLUSION";
+/// Debug builds, the same check: the app never says that its outline is dark,
+/// so a session that has to wait for that word must refuse to start.
+pub const NO_ANSWER_ENV: &str = "VIDEORC_BLIND_SPOTS_NO_ANSWER";
 /// The launch env that lets a smoke run draw on the screen (attended only).
 pub const VISIBLE_ENV: &str = "VIDEORC_BLIND_SPOTS_VISIBLE";
 /// Debug builds: the control where no outline can be drawn, for checks of the
@@ -157,8 +161,12 @@ struct Core {
     invisible: bool,
     /// [`NO_EXCLUSION_ENV`].
     exclusion_withheld: bool,
+    /// [`NO_ANSWER_ENV`].
+    answer_withheld: bool,
     lit: bool,
     follow: bool,
+    /// A session's hold this outline is dark for: the backend waits to hear.
+    cleared: Option<u32>,
     last_error: Option<String>,
 }
 
@@ -170,8 +178,10 @@ impl Core {
             style: Style::Outline,
             invisible: false,
             exclusion_withheld: false,
+            answer_withheld: false,
             lit: false,
             follow: false,
+            cleared: None,
             last_error: None,
         }
     }
@@ -180,6 +190,14 @@ impl Core {
     /// have. A new window's number is told before anything lights: the plan is
     /// made from the window as it was, and made again with the new one.
     fn sync(&mut self, now: Instant) -> Option<u32> {
+        let number = self.bring_in_line(now);
+        // Only now is it dark: `lit` can't be true under a hold.
+        let dark = !self.lit && !self.answer_withheld;
+        self.cleared = self.model.status().hold.filter(|_| dark);
+        number
+    }
+
+    fn bring_in_line(&mut self, now: Instant) -> Option<u32> {
         for _ in 0..2 {
             let before = self.window_view();
             self.model.set_window(before);
@@ -237,6 +255,7 @@ impl Core {
                 "sourceId": self.model.capture().source_id,
                 "leftOut": self.model.capture().left_out,
             },
+            "cleared": self.cleared,
             "status": self.model.status(),
             "line": videorc_app_core::blind_spots::copy::status_line(&self.model, self.lit),
             "window": self.presenter.read_back(),
@@ -253,6 +272,8 @@ pub struct Controller {
     /// What the backend was last asked for; its own task sends it, so the
     /// last word always wins.
     follow: tokio::sync::watch::Sender<bool>,
+    /// The hold the backend is told is clear, the same way.
+    cleared: tokio::sync::watch::Sender<Option<u32>>,
     timer: Option<Task<()>>,
 }
 
@@ -276,8 +297,9 @@ impl Controller {
         self.sync(cx);
     }
 
-    pub fn peek(&mut self, cx: &mut Context<Self>) {
-        self.core.model.peek(Instant::now());
+    /// Shows it for `time`; what is turned on stays on after it.
+    pub fn look(&mut self, time: Duration, cx: &mut Context<Self>) {
+        self.core.model.look(time, Instant::now());
         self.sync(cx);
     }
 
@@ -287,10 +309,9 @@ impl Controller {
 
     fn heard(&mut self, news: News, cx: &mut Context<Self>) {
         match news {
-            News::Session(state) => self.core.model.set_session(state),
             News::Capture(capture) => self.core.model.set_capture(capture),
             News::Status(status) => self.core.model.set_status(status),
-            News::Peek => self.core.model.peek(Instant::now()),
+            News::Look => self.core.model.look(LOOK_SHORT, Instant::now()),
         }
         self.sync(cx);
     }
@@ -308,6 +329,12 @@ impl Controller {
         self.follow.send_if_modified(|last| {
             let changed = *last != follow;
             *last = follow;
+            changed
+        });
+        let cleared = self.core.cleared;
+        self.cleared.send_if_modified(|last| {
+            let changed = *last != cleared;
+            *last = cleared;
             changed
         });
         self.timer = self.core.model.deadline(now).map(|deadline| {
@@ -343,29 +370,27 @@ pub fn palette_state() -> Option<bool> {
 
 /// What the controller hears from the core's runtime.
 enum News {
-    Session(MainCaptureState),
     Capture(CaptureView),
     Status(BlindSpotsStatus),
-    Peek,
+    Look,
 }
 
 type NewsSender = tokio::sync::mpsc::UnboundedSender<News>;
 
 /// The shortcut's presses, from the core's runtime to GPUI's.
-static PEEKS: std::sync::OnceLock<NewsSender> = std::sync::OnceLock::new();
+static LOOKS: std::sync::OnceLock<NewsSender> = std::sync::OnceLock::new();
 
 /// The global shortcut fired. False where there is no outline.
-pub fn request_peek() -> bool {
-    PEEKS
+pub fn request_look() -> bool {
+    LOOKS
         .get()
-        .is_some_and(|peeks| peeks.send(News::Peek).is_ok())
+        .is_some_and(|looks| looks.send(News::Look).is_ok())
 }
 
 /// Sets Blind spots up for the app's life, where the outline can be drawn.
 pub fn install(
     local_dir: PathBuf,
     studio: Arc<AppStudio>,
-    session: tokio::sync::watch::Receiver<MainCaptureState>,
     runtime: &tokio::runtime::Handle,
     cx: &mut App,
 ) {
@@ -378,15 +403,18 @@ pub fn install(
         && set_in_env(videorc_app_core::smoke::fixture_devices::SMOKE_RUN_ENV)
         && !set_in_env(VISIBLE_ENV);
     core.exclusion_withheld = debug_switch(NO_EXCLUSION_ENV);
+    core.answer_withheld = debug_switch(NO_ANSWER_ENV);
     if debug_switch(MARKER_ENV) {
         core.style = Style::Marker(marker_rgb());
     }
     let (follow, wanted) = tokio::sync::watch::channel(false);
+    let (cleared, clear) = tokio::sync::watch::channel(None);
     let controller = cx.new(|_| Controller {
         core,
         settings_requested: false,
         local_dir,
         follow,
+        cleared,
         timer: None,
     });
     let panel = cx.new(|cx| ui::Panel::new(controller.clone(), cx));
@@ -397,8 +425,8 @@ pub fn install(
     PALETTE_ON.store(1 + u8::from(on), Ordering::Relaxed);
 
     let (news, mut heard) = tokio::sync::mpsc::unbounded_channel();
-    let _ = PEEKS.set(news.clone());
-    runtime.spawn(follow_session(session, news.clone()));
+    let _ = LOOKS.set(news.clone());
+    runtime.spawn(answer_holds(studio.clone(), clear));
     runtime.spawn(follow_backend(studio, wanted, news));
     let controller = controller.downgrade();
     cx.spawn(async move |cx| {
@@ -414,14 +442,19 @@ pub fn install(
     .detach();
 }
 
-async fn follow_session(
-    mut session: tokio::sync::watch::Receiver<MainCaptureState>,
-    news: NewsSender,
+/// Tells the backend each time the outline went dark for a session's own grab
+/// of the screen, which waits for it. A task of its own: nothing else that is
+/// asked of the backend may hold that word up.
+async fn answer_holds(
+    studio: Arc<AppStudio>,
+    mut clear: tokio::sync::watch::Receiver<Option<u32>>,
 ) {
-    loop {
-        let state = *session.borrow_and_update();
-        if news.send(News::Session(state)).is_err() || session.changed().await.is_err() {
-            break;
+    while clear.changed().await.is_ok() {
+        let hold = *clear.borrow_and_update();
+        if let Some(hold) = hold
+            && let Err(error) = studio.blind_spots_cleared(hold).await
+        {
+            eprintln!("[videorc-app] Blind spots: {error}");
         }
     }
 }
@@ -549,10 +582,10 @@ pub fn set_on(on: bool, cx: &mut App) {
     }
 }
 
-/// ⌘K's "Show blind spots for 3 seconds".
-pub fn peek(cx: &mut App) {
+/// ⌘K's "Show blind spots for 10 seconds", and for 3.
+pub fn look(time: Duration, cx: &mut App) {
     if let Some(controller) = controller(cx) {
-        controller.update(cx, |this, cx| this.peek(cx));
+        controller.update(cx, |this, cx| this.look(time, cx));
     }
 }
 
@@ -584,8 +617,8 @@ pub fn smoke_state(cx: &App) -> Result<Value, String> {
     Ok(controller.read(cx).core.snapshot())
 }
 
-/// `blind-spots-set`: `on` through the switch's own path, `peek` through the
-/// shortcut's. It never makes a smoke's outline visible.
+/// `blind-spots-set`: `on` through the switch's own path, `look3` and `look10`
+/// through the buttons'. It never makes a smoke's outline visible.
 pub fn smoke_set(params: &Map<String, Value>, cx: &mut App) -> Result<Value, String> {
     let controller = controller(cx).ok_or(NOT_HERE)?;
     for (key, value) in params {
@@ -597,9 +630,10 @@ pub fn smoke_set(params: &Map<String, Value>, cx: &mut App) -> Result<Value, Str
                 this.set_on(value, cx);
                 Ok(())
             }
-            "peek" => {
+            "look3" | "look10" => {
                 if value {
-                    this.peek(cx);
+                    let long = key == "look10";
+                    this.look(if long { LOOK_LONG } else { LOOK_SHORT }, cx);
                 }
                 Ok(())
             }
@@ -672,7 +706,7 @@ mod tests {
         }
     }
 
-    fn recording() -> (Core, Rc<RefCell<Window>>) {
+    fn turned_on() -> (Core, Rc<RefCell<Window>>) {
         let window = Rc::new(RefCell::new(Window::default()));
         let mut core = Core::new(true, Box::new(Fake(window.clone())));
         let rect = BlindSpotRect {
@@ -681,7 +715,6 @@ mod tests {
             width: 100.0,
             height: 100.0,
         };
-        core.model.set_session(MainCaptureState::Recording);
         core.model.set_capture(capture(&[]));
         core.model.set_status(BlindSpotsStatus {
             enabled: true,
@@ -691,6 +724,7 @@ mod tests {
                 covered: rect,
                 shape: BlindSpotShape::Circle,
             }],
+            hold: None,
         });
         (core, window)
     }
@@ -698,7 +732,7 @@ mod tests {
     #[test]
     fn a_new_window_is_named_to_the_capture_before_it_lights() {
         let now = Instant::now();
-        let (mut core, window) = recording();
+        let (mut core, window) = turned_on();
         assert_eq!(core.sync(now), Some(1), "its number, for the filter");
         assert!(!window.borrow().lit);
         core.sync(now + Duration::from_secs(5));
@@ -745,7 +779,7 @@ mod tests {
 
         // What `Gone` hands on, then the new backend's spots and no capture.
         let now = Instant::now();
-        let (mut core, window) = recording();
+        let (mut core, window) = turned_on();
         core.sync(now);
         core.model.set_capture(capture(&[1]));
         core.sync(now);
@@ -773,7 +807,7 @@ mod tests {
     #[test]
     fn losing_the_filter_darkens_it_and_keeps_the_window() {
         let now = Instant::now();
-        let (mut core, window) = recording();
+        let (mut core, window) = turned_on();
         core.sync(now);
         core.model.set_capture(capture(&[1]));
         core.sync(now);
@@ -784,17 +818,47 @@ mod tests {
         assert!(!window.borrow().lit);
     }
 
+    /// FFmpeg's own grab of the screen waits for this word: it is given only
+    /// for a dark outline, and once for each hold.
+    #[test]
+    fn a_hold_is_answered_only_once_the_outline_is_dark() {
+        let now = Instant::now();
+        let (mut core, window) = turned_on();
+        core.sync(now);
+        core.model.set_capture(capture(&[1]));
+        core.sync(now);
+        core.sync(now + SETTLE);
+        assert!(window.borrow().lit);
+        assert_eq!(core.cleared, None);
+        let spots = core.model.status().clone();
+        core.model.set_status(BlindSpotsStatus {
+            hold: Some(7),
+            ..spots.clone()
+        });
+        core.sync(now + SETTLE);
+        assert!(!window.borrow().lit);
+        assert_eq!(core.cleared, Some(7));
+        core.answer_withheld = true;
+        core.sync(now + SETTLE);
+        assert_eq!(core.cleared, None);
+        core.answer_withheld = false;
+        core.model.set_status(spots);
+        core.sync(now + SETTLE);
+        assert!(window.borrow().lit, "back when the session is over");
+        assert_eq!(core.cleared, None);
+    }
+
     #[test]
     fn off_and_quit_leave_no_window() {
         let now = Instant::now();
-        let (mut core, window) = recording();
+        let (mut core, window) = turned_on();
         core.sync(now);
         core.model.set_on(false);
         assert_eq!(core.sync(now), None);
         assert_eq!(window.borrow().number, None);
         assert!(!core.follow, "the backend is told to stop");
         core.model.set_on(true);
-        let (mut core, window) = recording();
+        let (mut core, window) = turned_on();
         core.sync(now);
         core.quit();
         assert_eq!(window.borrow().number, None);
@@ -803,7 +867,7 @@ mod tests {
     #[test]
     fn a_smoke_run_never_lights_the_screen_unasked() {
         let now = Instant::now();
-        let (mut core, window) = recording();
+        let (mut core, window) = turned_on();
         core.invisible = true;
         core.sync(now);
         core.model.set_capture(capture(&[1]));
@@ -816,7 +880,7 @@ mod tests {
 
     #[test]
     fn a_refused_window_is_no_window() {
-        let (mut core, window) = recording();
+        let (mut core, window) = turned_on();
         window.borrow_mut().fails = true;
         assert_eq!(core.sync(Instant::now()), None);
         assert!(!core.lit);

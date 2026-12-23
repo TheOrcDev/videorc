@@ -40,6 +40,15 @@ pub const FIXTURE_DEVICE_IDS: &[&str] = &[
 /// microphone (round 2 of the review of #2999).
 pub const SMOKE_RUN_ENV: &str = "VIDEORC_SMOKE_RUN";
 
+/// Debug builds: `1` leaves a new profile's scenes without a display, so
+/// nothing looks at a real screen before the check has picked its own source.
+pub const NO_DISPLAY_ENV: &str = "VIDEORC_SMOKE_NO_DISPLAY";
+
+/// Whether the Studio names the main display in a new profile's scenes.
+pub fn names_main_display(no_display: Option<&str>, debug_build: bool) -> bool {
+    !(debug_build && no_display == Some("1"))
+}
+
 /// How the Studio picks devices nobody chose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmokeDeviceDefaults {
@@ -463,6 +472,14 @@ mod tests {
             KNOWN_MISSING_DEVICE_IDS[0],
             format!("microphone:linux-pulse:{hex}")
         );
+    }
+
+    #[test]
+    fn only_a_debug_check_that_asks_leaves_the_scenes_without_a_display() {
+        assert!(names_main_display(None, true));
+        assert!(names_main_display(Some("0"), true));
+        assert!(names_main_display(Some("1"), false));
+        assert!(!names_main_display(Some("1"), true));
     }
 
     #[test]

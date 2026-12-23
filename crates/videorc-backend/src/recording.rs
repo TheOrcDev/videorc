@@ -5672,9 +5672,13 @@ async fn start_session_with_timeline(
     refuse_legacy_start_while_hidden(use_encoder_bridge, state.screen_privacy.view().hidden)?;
     refuse_legacy_start_with_camera_effect(use_encoder_bridge, &params)?;
     refuse_legacy_start_with_srt_camera(use_encoder_bridge, &params)?;
-    // Plan 283: FFmpeg's own display grab leaves no window out on macOS.
-    let display_grab = (cfg!(target_os = "macos") && !use_encoder_bridge)
-        .then(|| crate::compositor::blind_spots::hold_for_display_grab(&state));
+    // Plan 283: FFmpeg's own display grab leaves no window out on macOS, so
+    // the outline has to be dark before it starts.
+    let display_grab = if cfg!(target_os = "macos") && !use_encoder_bridge {
+        Some(crate::compositor::blind_spots::hold_for_display_grab(&state).await?)
+    } else {
+        None
+    };
     // Plan 258 S3: the session's layout carries the camera's background; the
     // live camera's stage takes it before the session reads a frame.
     crate::preview_camera::apply_camera_background(&state, &params.layout).await;
