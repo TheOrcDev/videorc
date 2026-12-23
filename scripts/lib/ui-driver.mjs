@@ -296,7 +296,22 @@ export function createUiDriver(
       if (options.modifiers) params.modifiers = options.modifiers
       // GPUI: presses in a row, numbered as the OS numbers them (2: double-click).
       if (options.clickCount) params.clickCount = options.clickCount
-      return send('ui-click', params, ms)
+      // Trial #3404: a hosted Mac's window is only 681 points tall. The app
+      // refuses before it presses, so scrolling and asking again is safe.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await send('ui-click', params, ms)
+        } catch (error) {
+          const outside =
+            /outside the window \(.*?, (-?[\d.]+) in [\d.]+×([\d.]+)\); scroll it into view first/.exec(
+              error?.message ?? ''
+            )
+          if (!outside || attempt >= 12) throw error
+          const dy = (Number(outside[1]) - Number(outside[2]) / 2) / 2
+          await scroll(null, { dy: Math.max(-150, Math.min(150, dy)) })
+          await new Promise((resolveWait) => setTimeout(resolveWait, 150))
+        }
+      }
     }
     if (options.button === 'right') {
       throw new Error("A right click is the GPUI driver's (ui-click button: 'right').")

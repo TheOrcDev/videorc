@@ -12,7 +12,9 @@ const { launchDevApp } = await lib('lib/app-launcher.mjs'),
   { connectBackend, request } = await lib('smoke-recording-session.mjs'),
   { startFakeCaptionService } = await lib('lib/fake-caption-service.mjs')
 // On the owner's Mac only under the device guard. A hosted Mac has no camera, microphone or screen of anybody.
-const HOSTED = process.env.GITHUB_ACTIONS === 'true',
+const HOSTED =
+    process.env.GITHUB_ACTIONS === 'true' ||
+    (process.platform === 'win32' && process.env.CLEAN_VM === 'win11'),
   PATTERN = process.env.SOURCE === 'pattern'
 if (
   !HOSTED &&
@@ -57,7 +59,7 @@ const session = 'clips-only-session',
 writeFileSync(secrets, JSON.stringify({ 'account:videorc:session': session }))
 chmodSync(secrets, 0o600)
 const pcm = join(d, 'speech.f32le')
-execFileSync('ffmpeg', [
+execFileSync(process.env.FFMPEG ?? 'ffmpeg', [
   '-v',
   'error',
   '-nostdin',
@@ -188,10 +190,11 @@ const safe = async () => {
   if (typeof v === 'string') v = JSON.parse(v)
   const x = v?.sources
   if (!x) throw new Error('STOP: the app names no sources, nothing recorded')
-  const pic = [x.windowId, x.screenId].filter(Boolean)
+  const pic = [x.windowId, x.screenId].filter(Boolean),
+    pattern = PATTERN && (await c('studio-state')).testPattern === true
   if (
     x.microphoneId !== MIC ||
-    (PATTERN ? pic.length || x.testPattern !== true : !pic.length || pic.some((i) => i !== W)) ||
+    (PATTERN ? pic.length || !pattern : !pic.length || pic.some((i) => i !== W)) ||
     (x.cameraId && x.cameraOff !== true) ||
     v.streamEnabled ||
     x.systemAudioId
@@ -236,10 +239,21 @@ const take = async (name, how) => {
   info(`${name}, the 5 s around the stop: ${words(minus(sent(), b))}`)
   await alone(`${name}, after the recording`)
 }
+// On a small screen the control can sit below the window's edge: scroll a notch at a time, as smoke-first-run-gpui does.
+const press = async (sel) => {
+  for (let notch = 0; ; notch++)
+    try {
+      return await ui.click(sel)
+    } catch (e) {
+      if (!/outside the window|scroll it into view/.test(e.message) || notch >= 12) throw e
+      await ui.scroll(undefined, { dy: 200 })
+      await wait(400)
+    }
+}
 const captions = async (on) => {
   await ui.openTab('captions', { waitFor: { id: 'captions-enabled' } })
   if ((await ui.isChecked({ id: 'captions-enabled' })) !== on)
-    await ui.click({ id: 'captions-enabled' })
+    await press({ id: 'captions-enabled' })
   await until(
     async () => (await ui.isChecked({ id: 'captions-enabled' })) === on,
     5000,
@@ -303,8 +317,7 @@ try {
   await take('Captions on, stream refused', 'pieces')
   await captions(false)
   await ui.openTab('studio')
-  if (!(await rpc('point.get')).enabled)
-    await ui.click({ gpui: { label: 'Point', role: 'button' } })
+  if (!(await rpc('point.get')).enabled) await press({ gpui: { label: 'Point', role: 'button' } })
   await until(async () => (await rpc('point.get')).enabled, 8000, 'Point to be on')
   await alone('Point on')
   const q = await point('with only Clips')
@@ -326,6 +339,7 @@ try {
   await wait(800)
   const l = sent()
   await start()
+  if (PATTERN) await early('enable-synthetic-source', { settleMs: 500 })
   await clips()
   await alone('Captions and Point left on, the app opened again')
   const x = minus(sent(), l)

@@ -67,6 +67,12 @@ jobs:
           wait
           ls -l "$CARGO_TARGET_DIR/debug/Videorc" "$CARGO_TARGET_DIR/debug/videorc-backend"
           cd .. && pnpm install --frozen-lockfile
+      - run: tar -czf "$RUNNER_TEMP/kit.tgz" -C target/debug Videorc videorc-backend videorc-mcp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-kit-${{ matrix.what }}
+          path: ${{ runner.temp }}/kit.tgz
+          retention-days: 2
       - name: Only Clips, the whole app
         id: clips
         timeout-minutes: 20
