@@ -3499,7 +3499,6 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn native_process_rows_read_own_rss_and_a_spawned_child() {
-        // spawn() returns once the child has exec'd, so it is listed by name at once.
         let sleeper = OwnedTestChild {
             child: Command::new("/bin/sleep")
                 .arg("30")
@@ -3509,7 +3508,19 @@ mod tests {
         };
         let own_pid = std::process::id();
 
-        let rows = collect_native_process_rows().expect("the native sampler reads this process");
+        // On Linux spawn() can return a moment before the child has its own name.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let rows = loop {
+            let rows =
+                collect_native_process_rows().expect("the native sampler reads this process");
+            let named = rows.iter().any(|row| {
+                row.pid == sleeper.child.id() && executable_file_name(&row.command) == Some("sleep")
+            });
+            if named || std::time::Instant::now() >= deadline {
+                break rows;
+            }
+            std::thread::yield_now();
+        };
 
         let own = rows.iter().find(|row| row.pid == own_pid).expect("own row");
         assert!(own.rss_kib > 0, "own resident size is sampled");

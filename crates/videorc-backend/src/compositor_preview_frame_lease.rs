@@ -96,7 +96,7 @@ pub(crate) async fn acquire_preview_frame(
 /// The frame a lease for `run_id` at `scene_revision` would hand main, with
 /// its evidence: every rule of `acquire` but the lease permit and the Metal
 /// handoff (tests read it; CPU frames have no handoff).
-fn select_presented_frame(
+pub(crate) fn select_presented_frame(
     compositor: &CompositorRuntime,
     run_id: &str,
     scene_revision: Option<u64>,
