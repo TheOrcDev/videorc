@@ -25,7 +25,8 @@ use super::{
     BasePlacement, CompositorSceneSnapshot, SceneTransition, base_source_placement,
     scene_blit_options, scene_transition_progress, source_fit,
 };
-use crate::focus_zoom_pointer::PointerRect;
+use crate::focus_zoom_pointer::{PointerRect, content_place};
+use crate::frame_store::ContentPlace;
 use crate::protocol::{
     BlindSpot, BlindSpotRect, BlindSpotShape, BlindSpotsStatus, SceneSource, SceneSourceKind,
 };
@@ -57,13 +58,6 @@ struct Edges {
 }
 
 impl Edges {
-    const UNIT: Self = Self {
-        left: 0.0,
-        top: 0.0,
-        right: 1.0,
-        bottom: 1.0,
-    };
-
     fn of(rect: SignedPixelRect) -> Self {
         Self {
             left: rect.x as f64,
@@ -120,6 +114,8 @@ struct DrawnScene<'a> {
     canvas: (u32, u32),
     /// The captured picture this leg draws; `None` draws no screen.
     screen: Option<(u32, u32)>,
+    /// Where its capture said a window sits in that picture.
+    content: Option<ContentPlace>,
     /// The camera's frame, for a camera shown whole (Fit).
     camera: Option<(u32, u32)>,
     background_drawn: bool,
@@ -194,26 +190,6 @@ fn camera_box(scene: &DrawnScene<'_>, source: &SceneSource) -> Option<CameraBox>
     })
 }
 
-/// A window's own area inside its captured frame, in frame fractions: the
-/// bars a resized window sits between are left out. The inverse of
-/// [`crate::focus_zoom_pointer::fit_into_frame`].
-fn window_area(window: (f64, f64), frame: (u32, u32)) -> Edges {
-    let corner = |x, y| {
-        crate::focus_zoom_pointer::fit_into_frame(
-            crate::focus_zoom::SourcePoint { x, y },
-            window,
-            Some(frame),
-        )
-    };
-    let (start, end) = (corner(0.0, 0.0), corner(1.0, 1.0));
-    Edges {
-        left: start.x,
-        top: start.y,
-        right: end.x,
-        bottom: end.y,
-    }
-}
-
 /// The scene's screen or window, when it has one a viewer sees. A test
 /// pattern has no place on a desktop.
 fn base_source(snapshot: &CompositorSceneSnapshot) -> Option<(usize, &SceneSource)> {
@@ -247,15 +223,17 @@ fn blind_spots(scene: &DrawnScene<'_>, place: PointerRect) -> Vec<BlindSpot> {
     if !(place.width > 0.0 && place.height > 0.0) {
         return Vec::new();
     }
-    let area = match base_source.kind {
-        SceneSourceKind::Window => window_area((place.width, place.height), frame),
-        _ => Edges::UNIT,
+    // A resized window doesn't fill its picture: the empty part beside it is
+    // no window to cover, and a window nobody placed has no blind spots.
+    let is_window = base_source.kind == SceneSourceKind::Window;
+    let Some(content) = content_place(is_window, scene.content) else {
+        return Vec::new();
     };
     let to_desktop = |x: f64, y: f64| {
         let (x, y) = placement.to_source(x, y);
         (
-            place.x + (x - area.left) / area.width() * place.width,
-            place.y + (y - area.top) / area.height() * place.height,
+            place.x + (x - content.x) / content.width * place.width,
+            place.y + (y - content.y) / content.height * place.height,
         )
     };
     let place = Edges {
@@ -481,6 +459,7 @@ pub(super) struct Tick<'a> {
     pub snapshot: Option<&'a CompositorSceneSnapshot>,
     pub canvas: (u32, u32),
     pub screen: Option<(u32, u32)>,
+    pub content: Option<ContentPlace>,
     pub camera: Option<(u32, u32)>,
     pub background_drawn: bool,
     /// The viewers' picture isn't the scene at rest: a takeover covers it, a
@@ -524,6 +503,7 @@ fn status_for_tick(
         snapshot,
         canvas: tick.canvas,
         screen: tick.screen,
+        content: tick.content,
         camera: tick.camera,
         background_drawn: tick.background_drawn,
     };
@@ -554,6 +534,8 @@ pub(crate) fn publish_for_windows_tick(
             snapshot: Some(&edit.primary),
             canvas,
             screen,
+            // Windows captures whole displays only, which fill their picture.
+            content: None,
             camera,
             background_drawn,
             paused,

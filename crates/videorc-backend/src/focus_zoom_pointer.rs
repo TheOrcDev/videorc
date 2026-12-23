@@ -7,7 +7,10 @@
 //!   origin, no permission needed) against the display's `CGDisplayBounds`,
 //!   or the window's `kCGWindowBounds`, which is looked up at most
 //!   [`WINDOW_BOUNDS_REFRESH`] apart: a window moves rarely and the list
-//!   lookup costs more than a tick should.
+//!   lookup costs more than a tick should. Where that window sits in the
+//!   captured frame is what ScreenCaptureKit reported with the frame
+//!   ([`ContentPlace`]): a resized window keeps the top left corner and
+//!   leaves the right or the bottom of the frame empty.
 //! - Windows (plan 269 S6): `GetCursorPos` against the DXGI output's monitor
 //!   rectangle (`GetMonitorInfoW`), or the whole virtual screen for the GDI
 //!   desktop, both read in physical pixels: the backend is not DPI aware, so
@@ -21,6 +24,7 @@
 //!   reason ([`PointerPlatform::Wayland`]).
 
 use crate::focus_zoom::SourcePoint;
+use crate::frame_store::ContentPlace;
 use crate::protocol::SourceSelection;
 
 /// Whether this computer can read the pointer for Focus zoom and Point.
@@ -149,56 +153,53 @@ pub fn normalize_pointer(x: f64, y: f64, rect: PointerRect) -> Option<SourcePoin
     ((0.0..=1.0).contains(&point.x) && (0.0..=1.0).contains(&point.y)).then_some(point)
 }
 
-/// A point of a window's own area as a point of the captured frame. A
-/// window capture keeps the window's aspect and fits it into a buffer sized
-/// when the capture started (`scales_to_fit`, `preserves_aspect_ratio`), so
-/// a window resized since sits centred between bars; without the frame's
-/// size (no frame yet) the window fills the frame. Plan 269, Neon review
-/// on #3254.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // windows are placed on macOS only
-pub fn fit_into_frame(
-    point: SourcePoint,
-    window: (f64, f64),
-    frame: Option<(u32, u32)>,
-) -> SourcePoint {
-    let Some((frame_width, frame_height)) =
-        frame.filter(|(width, height)| *width > 0 && *height > 0)
-    else {
-        return point;
-    };
-    let (window_width, window_height) = window;
-    if !(window_width > 0.0 && window_height > 0.0) {
-        return point;
-    }
-    let (frame_width, frame_height) = (f64::from(frame_width), f64::from(frame_height));
-    let scale = (frame_width / window_width).min(frame_height / window_height);
-    let (content_width, content_height) = (window_width * scale, window_height * scale);
+/// A point of the captured screen or window as a point of its frame, by where
+/// the capture said the picture sits in it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS reports a place
+pub fn point_in_frame(point: SourcePoint, content: ContentPlace) -> SourcePoint {
     SourcePoint {
-        x: ((frame_width - content_width) / 2.0 + point.x * content_width) / frame_width,
-        y: ((frame_height - content_height) / 2.0 + point.y * content_height) / frame_height,
+        x: content.x + point.x * content.width,
+        y: content.y + point.y * content.height,
+    }
+}
+
+/// Where the picture sits in its frame. A display's frame is made in the
+/// display's own shape, so it fills it, and its report (nobody has measured
+/// one yet) isn't asked. A window may have been resized since its capture
+/// started, so it is where the capture `reported` it, and without a report
+/// its place is unknown.
+pub fn content_place(is_window: bool, reported: Option<ContentPlace>) -> Option<ContentPlace> {
+    if is_window {
+        reported
+    } else {
+        Some(ContentPlace::WHOLE)
     }
 }
 
 /// This tick's pointer over the selection's screen or window, as a point of
-/// the captured frame (`frame`: the last frame's size, for a window's bars).
-pub fn read_pointer(selection: &SourceSelection, frame: Option<(u32, u32)>) -> Option<SourcePoint> {
+/// the captured frame (`content`: where the capture said the picture sits in
+/// the last frame).
+pub fn read_pointer(
+    selection: &SourceSelection,
+    content: Option<ContentPlace>,
+) -> Option<SourcePoint> {
     #[cfg(target_os = "macos")]
     {
-        macos::read_pointer(selection, frame)
+        macos::read_pointer(selection, content)
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = frame;
+        let _ = content;
         windows_pointer::read_pointer(selection)
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = frame;
+        let _ = content;
         linux::read_pointer(selection)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = (selection, frame);
+        let _ = (selection, content);
         None
     }
 }
@@ -262,8 +263,11 @@ mod macos {
     use objc2_core_graphics::CGDisplayBounds;
     use objc2_foundation::NSString;
 
-    use super::{PointerRect, WINDOW_BOUNDS_REFRESH, fit_into_frame, normalize_pointer};
+    use super::{
+        PointerRect, WINDOW_BOUNDS_REFRESH, content_place, normalize_pointer, point_in_frame,
+    };
     use crate::focus_zoom::SourcePoint;
+    use crate::frame_store::ContentPlace;
     use crate::protocol::SourceSelection;
     use crate::screen_capture::{
         parse_screencapturekit_display_id, parse_screencapturekit_window_id,
@@ -400,27 +404,24 @@ mod macos {
 
     pub(super) fn read_pointer(
         selection: &SourceSelection,
-        frame: Option<(u32, u32)>,
+        content: Option<ContentPlace>,
     ) -> Option<SourcePoint> {
-        if let Some(window_id) = selection
+        let window_id = selection
             .window_id
             .as_deref()
-            .and_then(parse_screencapturekit_window_id)
-        {
-            let rect = window_place(window_id)?.rect;
-            let (x, y) = pointer_location()?;
-            let point = normalize_pointer(x, y, rect)?;
-            return Some(fit_into_frame(point, (rect.width, rect.height), frame));
-        }
-        let rect = {
-            let display_id = selection
-                .screen_id
-                .as_deref()
-                .and_then(parse_screencapturekit_display_id)?;
-            display_rect(display_id)
+            .and_then(parse_screencapturekit_window_id);
+        let content = content_place(window_id.is_some(), content)?;
+        let rect = match window_id {
+            Some(window_id) => window_place(window_id)?.rect,
+            None => display_rect(
+                selection
+                    .screen_id
+                    .as_deref()
+                    .and_then(parse_screencapturekit_display_id)?,
+            ),
         };
         let (x, y) = pointer_location()?;
-        normalize_pointer(x, y, rect)
+        Some(point_in_frame(normalize_pointer(x, y, rect)?, content))
     }
 }
 
@@ -800,66 +801,95 @@ mod tests {
         );
     }
 
-    fn close(a: SourcePoint, b: SourcePoint) -> bool {
-        (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9
+    /// What ScreenCaptureKit reported for one window whose capture started at
+    /// 960 x 624 points, resized while it ran (macOS 26.5.1, a 2x display, a
+    /// frame of 1662 x 1080): the window's size, `contentRect`'s size in
+    /// points (its corner was 0, 0 every time), and the last column and row
+    /// of the frame the window really covered.
+    const MEASURED: [[(f64, f64); 3]; 4] = [
+        [
+            (960.0, 624.0),
+            (830.7692527770996, 540.0000143051147),
+            (1661.0, 1079.0),
+        ],
+        [
+            (900.0, 400.0),
+            (831.0000121593475, 369.3333387374878),
+            (1661.0, 738.0),
+        ],
+        [
+            (500.0, 600.0),
+            (449.99998807907104, 539.9999856948853),
+            (899.0, 1079.0),
+        ],
+        [
+            (1100.0, 500.0),
+            (830.9999942779541, 377.7272701263428),
+            (1661.0, 755.0),
+        ],
+    ];
+    const MEASURED_FRAME: (u32, u32) = (1662, 1080);
+
+    fn measured(size: (f64, f64)) -> ContentPlace {
+        ContentPlace::reported((0.0, 0.0, size.0, size.1), 2.0, MEASURED_FRAME)
+            .expect("a real report")
     }
 
     #[test]
-    fn a_window_of_the_frames_shape_fills_it() {
+    fn a_resized_window_is_where_the_mac_put_it() {
+        let (width, height) = (f64::from(MEASURED_FRAME.0), f64::from(MEASURED_FRAME.1));
+        for [window, size, last] in MEASURED {
+            let place = measured(size);
+            let pixel = |x, y| {
+                let point = point_in_frame(SourcePoint { x, y }, place);
+                (point.x * width, point.y * height)
+            };
+            assert_eq!(
+                pixel(0.0, 0.0),
+                (0.0, 0.0),
+                "{window:?}: the top left corner"
+            );
+            let end = pixel(1.0, 1.0);
+            // The end is past the last covered pixel, by no more than that pixel.
+            assert!(
+                end.0 > last.0 && end.0 <= last.0 + 1.001,
+                "{window:?}: {end:?} against column {}",
+                last.0
+            );
+            assert!(
+                end.1 > last.1 && end.1 <= last.1 + 1.001,
+                "{window:?}: {end:?} against row {}",
+                last.1
+            );
+            // And the middle of the window is the middle of what it covers.
+            let middle = pixel(0.5, 0.5);
+            assert!((middle.0 - end.0 / 2.0).abs() < 1e-9);
+            assert!((middle.1 - end.1 / 2.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_picture_away_from_the_corner_is_followed_too() {
+        // Nothing here knows about corners: the report is the place.
+        let place = ContentPlace::reported((100.0, 50.0, 400.0, 300.0), 2.0, (1600, 800)).unwrap();
+        assert_eq!(
+            point_in_frame(SourcePoint { x: 0.5, y: 1.0 }, place),
+            SourcePoint {
+                x: 600.0 / 1600.0,
+                y: 700.0 / 800.0
+            }
+        );
+    }
+
+    #[test]
+    fn a_display_fills_its_frame_and_a_window_is_where_it_was_reported() {
+        assert_eq!(content_place(false, None), Some(ContentPlace::WHOLE));
+        assert_eq!(content_place(true, None), None);
+        let place = measured(MEASURED[1][1]);
+        assert_eq!(content_place(true, Some(place)), Some(place));
+        assert_eq!(content_place(false, Some(place)), Some(ContentPlace::WHOLE));
         let point = SourcePoint { x: 0.25, y: 0.75 };
-        assert!(close(
-            fit_into_frame(point, (800.0, 450.0), Some((1600, 900))),
-            point
-        ));
-        // No frame yet: the window is the frame.
-        assert!(close(fit_into_frame(point, (1000.0, 1000.0), None), point));
-    }
-
-    #[test]
-    fn a_window_made_wider_sits_between_bars_top_and_bottom() {
-        // 2:1 into 16:9: 1600 x 800 with 50 px bars above and below.
-        let window = (2000.0, 1000.0);
-        let frame = Some((1600, 900));
-        assert!(close(
-            fit_into_frame(SourcePoint { x: 0.5, y: 0.0 }, window, frame),
-            SourcePoint {
-                x: 0.5,
-                y: 50.0 / 900.0
-            }
-        ));
-        assert!(close(
-            fit_into_frame(SourcePoint { x: 0.0, y: 1.0 }, window, frame),
-            SourcePoint {
-                x: 0.0,
-                y: 850.0 / 900.0
-            }
-        ));
-    }
-
-    #[test]
-    fn a_window_made_narrower_sits_between_bars_left_and_right() {
-        // Square into 16:9: 900 x 900 with 350 px bars at the sides.
-        let window = (1000.0, 1000.0);
-        let frame = Some((1600, 900));
-        assert!(close(
-            fit_into_frame(SourcePoint { x: 0.0, y: 0.5 }, window, frame),
-            SourcePoint {
-                x: 350.0 / 1600.0,
-                y: 0.5
-            }
-        ));
-        assert!(close(
-            fit_into_frame(SourcePoint { x: 1.0, y: 0.0 }, window, frame),
-            SourcePoint {
-                x: 1250.0 / 1600.0,
-                y: 0.0
-            }
-        ));
-        // The window's middle stays the frame's middle.
-        assert!(close(
-            fit_into_frame(SourcePoint::CENTRE, window, frame),
-            SourcePoint::CENTRE
-        ));
+        assert_eq!(point_in_frame(point, ContentPlace::WHOLE), point);
     }
 
     #[test]

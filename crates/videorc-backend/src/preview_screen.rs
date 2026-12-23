@@ -30,7 +30,7 @@ use crate::ffmpeg::resolve_ffmpeg_path;
 #[cfg(target_os = "windows")]
 use crate::frame_store::RetainedD3D11Texture;
 use crate::frame_store::{
-    FrameHandle, FrameStore, FrameStoreStats, RetainedIoSurface, RetainedPixelBuffer,
+    ContentPlace, FrameHandle, FrameStore, FrameStoreStats, RetainedIoSurface, RetainedPixelBuffer,
     SurfaceBackingTrackerHandle,
 };
 use crate::linux_portal_capture::parse_portal_source_id;
@@ -1268,6 +1268,8 @@ struct HeldLiveFrame {
     generation: u64,
     source_iosurface: Option<RetainedIoSurface>,
     source_pixel_buffer: Option<RetainedPixelBuffer>,
+    /// Where the capture said the picture sits in the frame.
+    content: Option<ContentPlace>,
 }
 
 /// `SCStreamErrorUserStopped`: the person ended sharing from the macOS menu
@@ -1621,6 +1623,7 @@ fn frost_cpu_store_now(guard: &mut PreviewScreenShared) -> bool {
             generation: held_generation,
             source_iosurface: frame.source_iosurface.clone(),
             source_pixel_buffer: frame.source_pixel_buffer.clone(),
+            content: frame.content(),
         });
     }
     guard.show_pending_since = None;
@@ -1672,7 +1675,7 @@ fn release_cpu_store_now(guard: &mut PreviewScreenShared) -> bool {
     guard.frames_captured = guard.frames_captured.saturating_add(1);
     let sequence = guard.frames_captured;
     let generation = held.generation;
-    guard.frame_store.publish_with_source_handles(
+    guard.frame_store.publish_placed_with_source_handles(
         sequence,
         held.width,
         held.height,
@@ -1681,6 +1684,7 @@ fn release_cpu_store_now(guard: &mut PreviewScreenShared) -> bool {
         held.bytes,
         held.source_iosurface,
         held.source_pixel_buffer,
+        held.content,
     );
     guard.latest_frame_generation = generation;
     guard.still_identity = None;
@@ -8256,8 +8260,9 @@ mod macos {
     use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
     use objc2_screen_capture_kit::{
         SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-        SCStreamDelegate, SCStreamFrameInfoScreenRect, SCStreamFrameInfoStatus, SCStreamOutput,
-        SCStreamOutputType, SCWindow,
+        SCStreamDelegate, SCStreamFrameInfo, SCStreamFrameInfoContentRect,
+        SCStreamFrameInfoScaleFactor, SCStreamFrameInfoScreenRect, SCStreamFrameInfoStatus,
+        SCStreamOutput, SCStreamOutputType, SCWindow,
     };
 
     use super::*;
@@ -9656,6 +9661,7 @@ mod macos {
             lose_screen_frame(shared);
             return;
         }
+        let content = sample_buffer_content_place(sample_buffer, (width, height));
 
         let width_usize = width as usize;
         let height_usize = height as usize;
@@ -9788,7 +9794,7 @@ mod macos {
             ScreenFrameAdmission::Publish => {
                 guard.held_live = None;
                 show_waited = guard.show_pending_since.take().map(|since| since.elapsed());
-                guard.frame_store.publish_with_source_handles(
+                guard.frame_store.publish_placed_with_source_handles(
                     sequence,
                     width,
                     height,
@@ -9797,6 +9803,7 @@ mod macos {
                     bytes,
                     source_iosurface,
                     source_pixel_buffer,
+                    content,
                 );
                 guard.latest_frame_generation = generation;
             }
@@ -9812,6 +9819,7 @@ mod macos {
                         generation,
                         source_iosurface,
                         source_pixel_buffer,
+                        content,
                     },
                 );
             }
@@ -9826,6 +9834,7 @@ mod macos {
                         generation,
                         source_iosurface,
                         source_pixel_buffer,
+                        content,
                     },
                 );
             }
@@ -9874,9 +9883,48 @@ mod macos {
     }
 
     fn sample_buffer_frame_status_raw(sample_buffer: &CMSampleBuffer) -> Option<i64> {
-        // ScreenCaptureKit stores SCFrameStatus in the first per-sample attachment dictionary.
-        // Keep this callback path bounded and allocation-free: inspect exactly one retained array
-        // element and one borrowed dictionary value without copying either collection.
+        // SAFETY: a process-lifetime constant; the extern static access is
+        // contained here.
+        let key = unsafe { SCStreamFrameInfoStatus };
+        with_frame_info(sample_buffer, key, |value| {
+            value.downcast_ref::<CFNumber>()?.as_i64()
+        })
+    }
+
+    /// The screen rectangle this frame was captured from
+    /// (`SCStreamFrameInfoScreenRect`, macOS 14+), for plan 210 S3's swap
+    /// attribution.
+    fn sample_buffer_screen_rect(sample_buffer: &CMSampleBuffer) -> Option<ScreenRect> {
+        // SAFETY: as in `sample_buffer_frame_status_raw`.
+        let key = unsafe { SCStreamFrameInfoScreenRect };
+        with_frame_info(sample_buffer, key, frame_info_rect)
+    }
+
+    /// Where the screen or window sits in this frame: ScreenCaptureKit's
+    /// `SCStreamFrameInfoContentRect`, in points of the frame, times
+    /// `SCStreamFrameInfoScaleFactor`, its pixels per point.
+    fn sample_buffer_content_place(
+        sample_buffer: &CMSampleBuffer,
+        frame: (u32, u32),
+    ) -> Option<ContentPlace> {
+        // SAFETY: as in `sample_buffer_frame_status_raw`.
+        let (rect, scale) = unsafe { (SCStreamFrameInfoContentRect, SCStreamFrameInfoScaleFactor) };
+        let rect = with_frame_info(sample_buffer, rect, frame_info_rect)?;
+        let scale = with_frame_info(sample_buffer, scale, |value| {
+            value.downcast_ref::<CFNumber>()?.as_f64()
+        })?;
+        ContentPlace::reported(rect, scale, frame)
+    }
+
+    /// `read` on one value of the first per-sample attachment dictionary,
+    /// where ScreenCaptureKit says what a frame is. This runs in the capture
+    /// callback, so it is bounded and allocation-free: exactly one retained
+    /// array element and one borrowed value, neither collection copied.
+    fn with_frame_info<T>(
+        sample_buffer: &CMSampleBuffer,
+        key: &SCStreamFrameInfo,
+        read: impl FnOnce(&CFType) -> Option<T>,
+    ) -> Option<T> {
         let attachments = unsafe { sample_buffer.sample_attachments_array(false) }?;
         if attachments.is_empty() {
             return None;
@@ -9885,28 +9933,14 @@ mod macos {
         // array is retained and not mutated while the borrowed dictionary/value references live.
         let dictionaries = unsafe { attachments.cast_unchecked::<CFDictionary<CFType, CFType>>() };
         let dictionary = unsafe { dictionaries.get_unchecked(0) };
-        // SAFETY: SCStreamFrameInfoStatus is a process-lifetime NSString/CFString constant. The
-        // toll-free CFType view is valid and the extern static access is contained here.
-        let key = unsafe { &*(std::ptr::from_ref(SCStreamFrameInfoStatus).cast::<CFType>()) };
-        let value = unsafe { dictionary.get_unchecked(key) }?;
-        value.downcast_ref::<CFNumber>()?.as_i64()
+        // SAFETY: NSString is toll-free bridged with CFString, a CFType.
+        let key = unsafe { &*(std::ptr::from_ref(key).cast::<CFType>()) };
+        read(unsafe { dictionary.get_unchecked(key) }?)
     }
 
-    /// The screen rectangle this frame was captured from
-    /// (`SCStreamFrameInfoScreenRect`, macOS 14+), for plan 210 S3's swap
-    /// attribution. Bounded like the status read: one dictionary, four
-    /// numbers, no copies.
-    fn sample_buffer_screen_rect(sample_buffer: &CMSampleBuffer) -> Option<ScreenRect> {
-        let attachments = unsafe { sample_buffer.sample_attachments_array(false) }?;
-        if attachments.is_empty() {
-            return None;
-        }
-        // SAFETY: as in `sample_buffer_frame_status_raw`; the rect value is a
-        // CGRect dictionary representation keyed by X, Y, Width and Height.
-        let dictionaries = unsafe { attachments.cast_unchecked::<CFDictionary<CFType, CFType>>() };
-        let dictionary = unsafe { dictionaries.get_unchecked(0) };
-        let key = unsafe { &*(std::ptr::from_ref(SCStreamFrameInfoScreenRect).cast::<CFType>()) };
-        let value = unsafe { dictionary.get_unchecked(key) }?;
+    /// A CGRect's dictionary representation: X, Y, Width and Height.
+    fn frame_info_rect(value: &CFType) -> Option<ScreenRect> {
+        // SAFETY: the documented value of ScreenCaptureKit's rectangle keys.
         let rect = unsafe {
             value
                 .downcast_ref::<CFDictionary>()?
@@ -10712,6 +10746,35 @@ mod tests {
         assert!(release_cpu_store_now(&mut shared));
         assert_eq!(shared.frame_store.latest().unwrap().bytes, privacy_white());
         assert_eq!(shared.latest_frame_generation, 2);
+    }
+
+    /// Where the capture said the picture sits belongs to that picture: the
+    /// still has no such place, and the kept picture brings its own back.
+    #[test]
+    fn a_hidden_picture_comes_back_with_its_place() {
+        let gate = Arc::new(ScreenPrivacyGate::default());
+        let mut shared = PreviewScreenShared::with_privacy(Arc::clone(&gate));
+        let place = ContentPlace::reported((0.0, 0.0, 1.0, 1.0), 1.0, (PRIVACY_W, PRIVACY_H));
+        assert!(place.is_some());
+        shared.frame_store.publish_placed_with_source_handles(
+            1,
+            PRIVACY_W,
+            PRIVACY_H,
+            PreviewScreenPixelFormat::Bgra8,
+            Instant::now(),
+            privacy_stripes(0),
+            None,
+            None,
+            place,
+        );
+        gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+        assert!(frost_cpu_store_now(&mut shared));
+        assert_eq!(shared.frame_store.latest().unwrap().content(), None);
+        gate.show();
+        assert!(release_cpu_store_now(&mut shared));
+        let back = shared.frame_store.latest().unwrap();
+        assert_eq!(back.bytes, privacy_stripes(0));
+        assert_eq!(back.content(), place);
     }
 
     /// The Windows D3D11 session composes from this store while hidden. Its

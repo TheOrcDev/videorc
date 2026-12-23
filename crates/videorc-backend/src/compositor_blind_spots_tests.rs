@@ -54,6 +54,8 @@ struct Case {
     camera: (u32, u32),
     background: bool,
     place: PointerRect,
+    /// The pixel of the frame a window's top left corner is on.
+    corner: (f64, f64),
 }
 
 impl Case {
@@ -126,7 +128,31 @@ impl Case {
                 width,
                 height,
             },
+            corner: (0.0, 0.0),
         }
+    }
+
+    fn is_window(&self) -> bool {
+        self.snapshot.scene.as_ref().unwrap().sources[0].kind == SceneSourceKind::Window
+    }
+
+    /// Frame pixels per point of the window, which the capture scales into
+    /// what its corner leaves of the frame, whole.
+    fn window_scale(&self) -> f64 {
+        let (width, height) = (f64::from(self.frame.0), f64::from(self.frame.1));
+        ((width - self.corner.0) / self.place.width)
+            .min((height - self.corner.1) / self.place.height)
+    }
+
+    /// What the capture reports with the frame: a window's place, as
+    /// ScreenCaptureKit does.
+    fn content(&self) -> Option<ContentPlace> {
+        let scale = self.window_scale();
+        let (x, y) = self.corner;
+        let size = (self.place.width * scale, self.place.height * scale);
+        self.is_window().then(|| {
+            ContentPlace::reported((x, y, size.0, size.1), 1.0, self.frame).expect("a place")
+        })
     }
 
     fn named(mut self, name: &str) -> Self {
@@ -197,6 +223,7 @@ impl Case {
             snapshot: &self.snapshot,
             canvas: self.canvas,
             screen: Some(self.frame),
+            content: self.content(),
             camera: Some(self.camera),
             background_drawn: self.background,
         }
@@ -208,17 +235,16 @@ impl Case {
 
     /// Where a pixel of the captured frame is on the desktop, by the capture's
     /// own rule written out: a display fills its frame, a window is scaled
-    /// into it whole and centred.
+    /// into it whole, from its corner on.
     fn desktop_of(&self, x: f64, y: f64) -> (f64, f64) {
         let (frame_width, frame_height) = (f64::from(self.frame.0), f64::from(self.frame.1));
         let place = self.place;
-        let is_window =
-            self.snapshot.scene.as_ref().unwrap().sources[0].kind == SceneSourceKind::Window;
-        if is_window {
-            let scale = (frame_width / place.width).min(frame_height / place.height);
-            let bar_x = (frame_width - place.width * scale) / 2.0;
-            let bar_y = (frame_height - place.height * scale) / 2.0;
-            (place.x + (x - bar_x) / scale, place.y + (y - bar_y) / scale)
+        if self.is_window() {
+            let scale = self.window_scale();
+            (
+                place.x + (x - self.corner.0) / scale,
+                place.y + (y - self.corner.1) / scale,
+            )
         } else {
             (
                 place.x + x * place.width / frame_width,
@@ -572,9 +598,50 @@ fn a_resized_window_leaves_its_bars_out() {
             1
         );
     }
-    // On the bar beside a narrow window: over no part of it.
-    let beside = Case::window((1400, 1000), (200.0, 500.0)).at(0.2, 0.3, 0.1, 0.2);
-    assert!(beside.spots().is_empty(), "{:?}", beside.spots());
+    // On the empty part beside a narrow window: over no part of it.
+    let beside = Case::window((1400, 1000), (200.0, 500.0)).at(0.6, 0.3, 0.1, 0.2);
+    assert!(beside.check().is_empty(), "{:?}", beside.spots());
+    // A capture that puts the window elsewhere in the frame is followed.
+    let mut elsewhere = Case::window((1400, 1000), (900.0, 400.0)).at(0.4, 0.35, 0.3, 0.4);
+    elsewhere.corner = (120.0, 300.0);
+    assert_eq!(elsewhere.check().len(), 1);
+}
+
+/// The windows measured on a Mac ([`crate::focus_zoom_pointer`]'s tests hold
+/// the reports): one capture of a window of 960 x 624 points, resized while it
+/// ran. The camera is in the bottom right corner, where it covered a thin
+/// strip of the wide window and nothing of the narrow one.
+#[test]
+fn a_window_resized_on_a_mac_is_outlined_where_it_is() {
+    let bottom_right = |window| Case::window((1662, 1080), window).at(0.7, 0.62, 0.27, 0.34);
+    assert_eq!(bottom_right((960.0, 624.0)).check().len(), 1);
+    let wide = bottom_right((900.0, 400.0)).check();
+    assert_eq!(wide.len(), 1);
+    // Only the window's lowest part is under it.
+    let covered = wide[0].covered;
+    near(
+        covered.y + covered.height,
+        212.0 + 400.0,
+        0.5,
+        "its lower edge",
+    );
+    assert!(covered.height < 100.0, "{covered:?}");
+    assert!(bottom_right((500.0, 600.0)).check().is_empty());
+}
+
+#[test]
+fn a_window_nobody_placed_has_no_spots() {
+    let case = Case::window((1662, 1080), (900.0, 400.0)).at(0.4, 0.2, 0.3, 0.3);
+    assert_eq!(case.spots().len(), 1);
+    let unplaced = DrawnScene {
+        content: None,
+        ..case.drawn()
+    };
+    assert!(blind_spots(&unplaced, case.place).is_empty());
+    // A display needs no report: its picture is made in its own shape.
+    let display = Case::new(LayoutPreset::ScreenCamera, (1920, 1080), |_| {});
+    assert_eq!(display.content(), None);
+    assert_eq!(display.spots().len(), 1);
 }
 
 #[test]
@@ -770,6 +837,7 @@ fn tick_of(case: &Case, paused: bool) -> BlindSpotsStatus {
         snapshot: Some(&case.snapshot),
         canvas: case.canvas,
         screen: Some(case.frame),
+        content: case.content(),
         camera: Some(case.camera),
         background_drawn: false,
         paused,
@@ -788,6 +856,7 @@ fn a_paused_picture_or_a_place_unknown_has_no_spots() {
         snapshot: Some(&case.snapshot),
         canvas: case.canvas,
         screen,
+        content: None,
         camera: None,
         background_drawn: false,
         paused: false,
