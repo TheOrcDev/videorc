@@ -9,6 +9,8 @@
 
 pub mod cloud_host;
 pub mod guest_lane;
+#[cfg(test)]
+mod service_tests;
 
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -6660,8 +6662,8 @@ impl GatewayStreamingCaptionTransport {
 /// Turns one socket's stream parts into caption-domain events. The envelope
 /// has no VAD event, so the first text of an utterance synthesizes the
 /// `SpeechStarted` that anchors its item; `transcript-final` closes it. Item
-/// ids are namespaced per socket so reconnects and lease handovers never
-/// collide in the session's item map.
+/// ids are namespaced per socket so reconnects, lease handovers and captions
+/// turned off and on again never collide in the item map or the subtitles.
 struct StreamingCaptionDecoder {
     socket_index: u64,
     open_item: Option<String>,
@@ -7203,6 +7205,12 @@ fn streaming_handover_after(lease_seconds: Option<u64>) -> std::time::Duration {
 /// The handover mint starts this long before the handover itself.
 const STREAMING_HANDOVER_PREMINT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Numbers every streaming socket this app opens. Providers name their
+/// segments per connection, and one recording can have several caption tasks
+/// (captions off and on again), so a count per task would give two lines one
+/// name and the later one would replace the earlier in the subtitles.
+static STREAM_SOCKETS: AtomicU64 = AtomicU64::new(0);
+
 /// Streaming caption transport (plan 175): the gateway's transcription-only
 /// WebSocket. Mic PCM streams up as binary frames; `transcript-partial` and
 /// `transcript-delta` parts become PARTIAL captions and `transcript-final`
@@ -7247,7 +7255,6 @@ async fn run_streaming_caption_sockets(
     let mut last_frame_timestamp: Option<u64> = None;
     let mut reconnecting = false;
     let mut capture_epoch = session.state.captions.lock().await.capture_epoch;
-    let mut socket_index: u64 = 0;
     // Frames read while a socket drains its finals at a lease handover; the
     // next socket replays them first, so a handover never stalls the tap.
     let mut handover_backlog: std::collections::VecDeque<crate::audio::AudioFrame> =
@@ -7372,7 +7379,7 @@ async fn run_streaming_caption_sockets(
             }
         };
         ever_connected = true;
-        socket_index += 1;
+        let socket_index = STREAM_SOCKETS.fetch_add(1, Ordering::Relaxed) + 1;
         tracing::info!("Streaming captions connected ({}).", token.model);
 
         let start = GatewayStreamingCaptionTransport::start_frame(
