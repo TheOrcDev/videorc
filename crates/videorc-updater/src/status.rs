@@ -45,6 +45,14 @@ pub enum UpdateStatus {
     /// Neither of Videorc's web hosts could be reached, so this version may
     /// be old without the app knowing (W105).
     Unreachable,
+    /// A newer release is published, but it does not start on this Mac's
+    /// macOS. It is never downloaded: it would replace an app that works with
+    /// one that does not open. Rechecked.
+    NeedsNewerSystem {
+        version: String,
+        /// The oldest macOS it starts on, as people know it ("macOS 13").
+        needs: String,
+    },
     /// Linux only: a newer Linux release is published on videorc.com. Linux
     /// never downloads it; Settings links to the downloads page.
     DownloadAvailable {
@@ -60,6 +68,7 @@ pub enum UpdateStatus {
 pub enum UpdaterEvent {
     Checking,
     Available { version: String },
+    NeedsNewerSystem { version: String, needs: String },
     NotAvailable { current_version: String },
     Progress { percent: f64 },
     Downloaded { version: String },
@@ -82,6 +91,9 @@ pub fn update_status_from_event(event: UpdaterEvent) -> UpdateStatus {
     match event {
         UpdaterEvent::Checking => UpdateStatus::Checking,
         UpdaterEvent::Available { version } => UpdateStatus::Available { version },
+        UpdaterEvent::NeedsNewerSystem { version, needs } => {
+            UpdateStatus::NeedsNewerSystem { version, needs }
+        }
         UpdaterEvent::NotAvailable { current_version } => {
             UpdateStatus::NotAvailable { current_version }
         }
@@ -134,6 +146,7 @@ pub fn should_background_recheck(status: &UpdateStatus) -> bool {
         | UpdateStatus::Error { .. }
         | UpdateStatus::Unreachable
         | UpdateStatus::Available { .. }
+        | UpdateStatus::NeedsNewerSystem { .. }
         | UpdateStatus::DownloadAvailable { .. } => true,
         UpdateStatus::Checking
         | UpdateStatus::Downloading { .. }

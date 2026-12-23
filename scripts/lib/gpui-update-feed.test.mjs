@@ -22,6 +22,7 @@ import {
   isPlainVersion,
   macUpdateFileName,
   sha512Base64,
+  macosKernelVersion,
   updateInfoYaml,
   updateInfoYamlFromDigests,
   windowsUpdateFileName
@@ -49,7 +50,8 @@ test('the generator writes the checked-in goldens the Rust updater parses (feed.
     updateInfoYaml({
       version: '9.9.9',
       files: [{ name: 'Videorc-9.9.9-mac-arm64.zip', bytes: Buffer.from('gpui golden zip') }],
-      releaseDate: RELEASE_DATE
+      releaseDate: RELEASE_DATE,
+      minimumMacos: '13.0'
     }),
     fixture('latest-mac.yml')
   )
@@ -67,6 +69,20 @@ test('the generator writes the checked-in goldens the Rust updater parses (feed.
   )
   for (const name of ['latest-mac.yml', 'latest.yml']) {
     assert.ok(rust.includes(`protocol-fixtures/gpui-update-feed/${name}`), name)
+  }
+})
+
+test('the oldest macOS is written as its kernel, which is what the updaters compare', () => {
+  for (const [macos, kernel] of [
+    ['12.0', '21.0.0'],
+    ['13.0', '22.0.0'],
+    ['15.6.1', '24.0.0'],
+    ['26.0', '25.0.0']
+  ]) {
+    assert.equal(macosKernelVersion(macos), kernel, macos)
+  }
+  for (const bad of ['', '10.15', '19.0', 'macOS 13', undefined]) {
+    assert.throws(() => macosKernelVersion(bad), /not a macOS version/, String(bad))
   }
 })
 
@@ -239,6 +255,7 @@ function fakeApp(dir, version) {
 <key>CFBundleExecutable</key><string>Videorc</string>
 <key>CFBundleIdentifier</key><string>dev.example.videorc</string>
 <key>CFBundleShortVersionString</key><string>${version}</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>CFBundleVersion</key><string>${version}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
@@ -266,7 +283,8 @@ test(
         updateInfoYaml({
           version: '0.40.0',
           files: [{ name: `Videorc-0.40.0-mac-${suffix}.zip`, bytes: zipBytes }],
-          releaseDate: RELEASE_DATE
+          releaseDate: RELEASE_DATE,
+          minimumMacos: '12.0'
         })
       )
       // The archive is what Squirrel unpacks: the app, under its own name, at the top.

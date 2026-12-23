@@ -12,6 +12,7 @@ use semver::Version;
 use crate::feed::{FeedFile, UpdateInfo, parse_update_info, verify_download};
 use crate::mirror::{FeedRoute, UpdateFailure, retry_route};
 use crate::status::{UnsupportedReason, UpdateStatus, UpdaterEvent, update_status_from_event};
+use crate::system_version::{macos_name, running_kernel};
 use crate::windows_pilot::{
     PublicFeedOutcome, WindowsPilotUpdateGrant, WindowsPilotUpdaterConfig,
     account_pilot_updater_config, is_windows_pilot_update_grant, should_probe_account_pilot_feed,
@@ -134,6 +135,8 @@ pub struct UpdateFlow<T: Transport> {
     current: Version,
     platform: UpdatePlatform,
     feed_file: &'static str,
+    /// The kernel version of the macOS this runs on.
+    kernel: Option<Version>,
     /// Operator mode: every check is pinned to the pilot feed, with the
     /// operator's bearer, and never leaves it.
     operator_pilot: Option<WindowsPilotUpdaterConfig>,
@@ -155,6 +158,7 @@ impl<T: Transport> UpdateFlow<T> {
             current,
             platform,
             feed_file,
+            kernel: running_kernel(),
             operator_pilot,
             status: UpdateStatus::Idle,
             found: None,
@@ -291,24 +295,30 @@ impl<T: Transport> UpdateFlow<T> {
         }
     }
 
-    /// Says "available" or "nothing newer" for a feed's answer. True when
-    /// the release is newer than this build.
+    /// Says "available", "needs a newer macOS" or "nothing newer" for a
+    /// feed's answer. True when the release is newer than this build and
+    /// starts on this system.
     fn offer(
         &mut self,
         on: FoundOn,
         info: UpdateInfo,
         on_status: &mut dyn FnMut(&UpdateStatus),
     ) -> bool {
-        if info.is_newer_than(&self.current) {
+        self.found = None;
+        if !info.is_newer_than(&self.current) {
+            let current_version = self.current.to_string();
+            self.set(UpdaterEvent::NotAvailable { current_version }, on_status);
+            false
+        } else if let Some(minimum) = info.needs_newer_than(self.kernel.as_ref()) {
+            let needs = macos_name(minimum);
+            let version = info.version.to_string();
+            self.set(UpdaterEvent::NeedsNewerSystem { version, needs }, on_status);
+            false
+        } else {
             let version = info.version.to_string();
             self.found = Some((on, info));
             self.set(UpdaterEvent::Available { version }, on_status);
             true
-        } else {
-            self.found = None;
-            let current_version = self.current.to_string();
-            self.set(UpdaterEvent::NotAvailable { current_version }, on_status);
-            false
         }
     }
 
@@ -328,8 +338,12 @@ impl<T: Transport> UpdateFlow<T> {
                 let source = FeedSource::Public(second);
                 let info = match self.read_feed(source) {
                     // Just after a publish the two may differ for a minute:
-                    // an older build is never downloaded over this one.
-                    Ok(info) if !info.is_newer_than(&self.current) => {
+                    // an older build is never downloaded over this one, nor
+                    // the next one when this system cannot start it.
+                    Ok(info)
+                        if !info.is_newer_than(&self.current)
+                            || info.needs_newer_than(self.kernel.as_ref()).is_some() =>
+                    {
                         return self.fail(failure, on_status);
                     }
                     Ok(info) => info,
@@ -540,6 +554,56 @@ mod tests {
             MACOS_FEED_FILE,
             None,
         )
+    }
+
+    #[test]
+    fn an_update_this_macos_cannot_open_is_named_and_never_downloaded() {
+        let next = format!("{}minimumSystemVersion: 22.0.0\n", feed("0.26.0"));
+        let mut flow = flow(Scripted {
+            primary_feed: Some(Ok(next)),
+            primary_download: Some(Ok(PACKAGE.to_vec())),
+            ..Scripted::default()
+        });
+        flow.kernel = Some(Version::parse("21.6.0").unwrap());
+        assert_eq!(
+            flow.check(&mut |_| {}),
+            &UpdateStatus::NeedsNewerSystem {
+                version: "0.26.0".to_string(),
+                needs: "macOS 13".to_string(),
+            }
+        );
+        flow.download(&mut || None, &mut |_| Ok(()), &mut |_| {});
+        assert_eq!(flow.transport().asked, vec!["feed Primary latest-mac.yml"]);
+
+        // The Mac is updated: the same feed is an update again.
+        flow.kernel = Some(Version::parse("22.0.0").unwrap());
+        assert!(matches!(
+            flow.check(&mut |_| {}),
+            UpdateStatus::Available { .. }
+        ));
+    }
+
+    #[test]
+    fn a_mirror_that_moved_on_to_a_release_this_macos_cannot_open_is_not_taken() {
+        let next = format!("{}minimumSystemVersion: 22.0.0\n", feed("0.27.0"));
+        let mut flow = flow(Scripted {
+            primary_feed: Some(Ok(feed("0.26.0"))),
+            primary_download: Some(Err(UpdateFailure::Transport)),
+            mirror_feed: Some(Ok(next)),
+            mirror_download: Some(Ok(PACKAGE.to_vec())),
+            ..Scripted::default()
+        });
+        flow.kernel = Some(Version::parse("21.6.0").unwrap());
+        flow.check(&mut |_| {});
+        flow.download(&mut || None, &mut |_| Ok(()), &mut |_| {});
+        assert!(matches!(flow.status(), UpdateStatus::Error { .. }));
+        assert!(
+            !flow
+                .transport()
+                .asked
+                .iter()
+                .any(|asked| asked.starts_with("download Mirror"))
+        );
     }
 
     /// A signed-in Windows install, not in operator mode.

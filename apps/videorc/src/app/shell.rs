@@ -1801,6 +1801,10 @@ impl Shell {
                             percent: percent as u8,
                         },
                         "downloaded" => UpdateStatus::Downloaded { version },
+                        "needs-newer-system" => UpdateStatus::NeedsNewerSystem {
+                            version,
+                            needs: "macOS 13".to_string(),
+                        },
                         "error" => UpdateStatus::Error { message },
                         "unreachable" => UpdateStatus::Unreachable,
                         // `reason`: why (the Windows feed's account page, or
