@@ -87,6 +87,7 @@ function framesOf(file, ffmpeg) {
   return readFrames(run.stdout, { ...SAMPLE, marker: BLIND_SPOTS_MARKER })
 }
 
+/** The video's size, or null while it can't be read yet. */
 function sizeOf(file, ffprobe) {
   const run = spawnSync(
     ffprobe,
@@ -95,8 +96,7 @@ function sizeOf(file, ffprobe) {
       .concat(['-of', 'json', file]),
     { encoding: 'utf8' }
   )
-  if (run.status !== 0) throw new Error(`ffprobe could not read ${file}: ${run.stderr}`)
-  return JSON.parse(run.stdout).streams[0]
+  return run.status === 0 ? (JSON.parse(run.stdout).streams[0] ?? null) : null
 }
 
 /** Never blocks: it also runs beside a recording, which must not grow. */
@@ -258,11 +258,18 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       timeoutMs: 60000
     })
     takes.push(stopping.state?.status?.outputPath, finishedPath)
-    const files = takeSiblingPaths(finishedPath ?? '')
-    for (const file of [files.combined, files.screen])
-      if (!file || !existsSync(file)) throw new Error(`${way}: no recording at ${file}`)
+    if (!finishedPath || !existsSync(finishedPath))
+      throw new Error(`${way}: no recording at ${finishedPath}`)
+    const files = takeSiblingPaths(finishedPath)
+    // The app exports the finished video first and the separate files after it
+    // (0.1 to 0.2 s, measured): there, and whole enough to read.
+    const video = await until(
+      `the Screen file ${files.screen}`,
+      async () => existsSync(files.screen) && sizeOf(files.screen, ffprobe),
+      60000
+    )
     const [screen, finished] = [files.screen, files.combined].map((file) => framesOf(file, ffmpeg))
-    const expected = expectedShare(last.status?.spots, display, sizeOf(files.screen, ffprobe))
+    const expected = expectedShare(last.status?.spots, display, video)
     const summary = ({ ratios: _ratios, ...read }) => read
     return {
       way,
