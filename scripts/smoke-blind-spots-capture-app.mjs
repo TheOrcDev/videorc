@@ -138,7 +138,11 @@ const summary = ({ ratios: _ratios, drawn, moving: _moving, ...read }) => ({
   pictures: new Set(drawn.filter((at) => at !== null)).size
 })
 
-/** Asks whether the outline is lit, again and again, until told to stop. */
+/**
+ * Asks whether the outline is lit, again and again, until told to stop. Every
+ * step is kept, not only lit and dark: after lost events the app forgets all it
+ * knew and asks again, and a filter without the window looks different.
+ */
 function watchLight(state) {
   const answers = []
   let last = null
@@ -149,25 +153,35 @@ function watchLight(state) {
       const now = await state().catch(() => null)
       const lit = now?.lit === true
       if (lit) last = now
-      answers.push({
-        asked,
-        answered: Date.now(),
-        lit,
-        why: now && { line: now.line, ...now.capture }
-      })
+      answers.push({ asked, answered: Date.now(), lit, knew: knewOf(now) })
       await sleep(100)
     }
   })()
   return async () => {
     watching = false
     await watched
-    const start = answers[0]?.asked
-    const changes = answers
-      .filter(({ lit }, at) => lit !== answers[at - 1]?.lit)
-      .map(({ asked, lit, why }) => ({ atMs: asked - start, lit, ...why }))
+    const steps = answers.map(({ asked, lit, knew }) => ({
+      atMs: asked - answers[0].asked,
+      lit,
+      ...knew
+    }))
+    const facts = ({ atMs: _atMs, ...rest }) => JSON.stringify(rest)
+    const changes = steps.filter((step, at) => at === 0 || facts(step) !== facts(steps[at - 1]))
     return { spans: litSpans(answers), changes, last }
   }
 }
+
+/** What decides the light, as the app knew it. */
+const knewOf = (now) =>
+  now && {
+    line: now.line,
+    live: now.capture?.live,
+    sourceId: now.capture?.sourceId,
+    leftOut: now.capture?.leftOut,
+    window: now.window?.windowNumber,
+    following: now.status?.enabled,
+    spots: now.status?.spots?.length
+  }
 
 /** The video's size, or null while it can't be read yet. */
 function sizeOf(file, ffprobe) {
