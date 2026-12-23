@@ -8,6 +8,7 @@
 //! worker, and teleprompter ticks omit unchanged note text so playback sends
 //! only the current reading offset. Note text is never written to logs.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,9 @@ impl PublishJob {
 struct PublishQueue {
     pending: StdMutex<Option<PublishJob>>,
     notify: tokio::sync::Notify,
+    /// Set when a backend publish RPC fails so the next publish resends the
+    /// full note text instead of a position-only delta.
+    needs_full_resync: AtomicBool,
 }
 
 impl PublishQueue {
@@ -64,6 +68,7 @@ impl PublishQueue {
         Self {
             pending: StdMutex::new(None),
             notify: tokio::sync::Notify::new(),
+            needs_full_resync: AtomicBool::new(false),
         }
     }
 
@@ -86,12 +91,34 @@ impl PublishQueue {
         self.notify.notify_one();
     }
 
+    fn record_error(&self, failed_full: Option<(String, FontScale)>) {
+        let mut slot = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pending) = slot.as_mut() {
+            if pending.full.is_some() {
+                return;
+            }
+            if let Some(full) = failed_full {
+                pending.full = Some(full);
+                return;
+            }
+        }
+        self.needs_full_resync.store(true, Ordering::Release);
+    }
+
+    fn take_error(&self) -> bool {
+        self.needs_full_resync.swap(false, Ordering::AcqRel)
+    }
+
     fn clear(&self) {
         let mut slot = self
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = None;
+        self.needs_full_resync.store(false, Ordering::Release);
     }
 
     fn take(&self) -> Option<PublishJob> {
@@ -111,7 +138,10 @@ enum PublishSink {
         queue: Arc<PublishQueue>,
     },
     #[cfg(test)]
-    TestRecorder(Arc<StdMutex<Vec<serde_json::Value>>>),
+    TestRecorder {
+        recorded: Arc<StdMutex<Vec<serde_json::Value>>>,
+        needs_full_resync: Arc<AtomicBool>,
+    },
 }
 
 impl PublishSink {
@@ -121,7 +151,7 @@ impl PublishSink {
                 studio, runtime, ..
             } => Some((studio.backend().clone(), runtime.clone())),
             #[cfg(test)]
-            Self::TestRecorder(_) => None,
+            Self::TestRecorder { .. } => None,
         }
     }
 
@@ -129,7 +159,7 @@ impl PublishSink {
         match self {
             Self::Backend { frame, .. } => Some(frame.clone()),
             #[cfg(test)]
-            Self::TestRecorder(_) => None,
+            Self::TestRecorder { .. } => None,
         }
     }
 
@@ -137,7 +167,19 @@ impl PublishSink {
         match self {
             Self::Backend { queue, .. } => queue.clear(),
             #[cfg(test)]
-            Self::TestRecorder(_) => {}
+            Self::TestRecorder {
+                needs_full_resync, ..
+            } => needs_full_resync.store(false, Ordering::Release),
+        }
+    }
+
+    fn take_error(&self) -> bool {
+        match self {
+            Self::Backend { queue, .. } => queue.take_error(),
+            #[cfg(test)]
+            Self::TestRecorder {
+                needs_full_resync, ..
+            } => needs_full_resync.swap(false, Ordering::AcqRel),
         }
     }
 }
@@ -172,11 +214,16 @@ pub fn install(
                 worker_queue.notify.notified().await;
                 continue;
             };
+            let full_for_retry = job.full.clone();
             let payload = job.into_payload();
             // Never log `payload` or `text`: Notes stay off disk logs.
-            let _ = worker_client
+            if worker_client
                 .request("remote.lan.notes.publish", payload)
-                .await;
+                .await
+                .is_err()
+            {
+                worker_queue.record_error(full_for_retry);
+            }
         }
     });
 
@@ -237,7 +284,10 @@ pub fn install(
 pub(super) fn install_test_recorder(cx: &mut App) -> Arc<StdMutex<Vec<serde_json::Value>>> {
     let recorded = Arc::new(StdMutex::new(Vec::new()));
     cx.set_global(PhoneNotes {
-        sink: PublishSink::TestRecorder(recorded.clone()),
+        sink: PublishSink::TestRecorder {
+            recorded: recorded.clone(),
+            needs_full_resync: Arc::new(AtomicBool::new(false)),
+        },
         enabled: true,
         pending_edit: None,
         last_prompter_at: None,
@@ -429,9 +479,10 @@ fn send_now(
     if !state.enabled {
         return;
     }
+    let had_error = state.sink.take_error();
     let text_changed =
         state.last_queued_text.as_deref() != Some(text) || state.last_queued_scale != Some(scale);
-    let include_full = force_full || text_changed || prompter.is_none();
+    let include_full = force_full || had_error || text_changed || prompter.is_none();
     if text_changed {
         state.last_queued_text = Some(text.to_string());
         state.last_queued_scale = Some(scale);
@@ -444,7 +495,7 @@ fn send_now(
     match &state.sink {
         PublishSink::Backend { queue, .. } => queue.push(job),
         #[cfg(test)]
-        PublishSink::TestRecorder(recorded) => {
+        PublishSink::TestRecorder { recorded, .. } => {
             recorded
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -555,6 +606,29 @@ mod tests {
         assert_eq!(payload["prompter"]["placeChars"], 12);
     }
 
+    #[test]
+    fn publish_queue_recovers_full_text_after_rpc_error() {
+        let queue = PublishQueue::new();
+        // Case 1: a position-only tick queued while the full-text RPC was in
+        // flight and failed is upgraded in place with the failed full text.
+        queue.push(PublishJob {
+            full: None,
+            prompter_wire: Some(json!({ "state": "playing", "placeChars": 18 })),
+        });
+        queue.record_error(Some(("Recovered script".into(), FontScale::Lg)));
+        assert!(!queue.take_error());
+        let upgraded = queue.take().expect("upgraded job").into_payload();
+        assert_eq!(upgraded["text"], "Recovered script");
+        assert_eq!(upgraded["fontScale"], "lg");
+        assert_eq!(upgraded["prompter"]["placeChars"], 18);
+
+        // Case 2: nothing queued when the RPC fails -> sets needs_full_resync
+        // so the next send_now includes full text.
+        queue.record_error(Some(("Recovered script".into(), FontScale::Lg)));
+        assert!(queue.take_error());
+        assert!(!queue.take_error());
+    }
+
     #[gpui::test]
     fn prompter_ticks_omit_unchanged_text_after_first_publish(cx: &mut gpui::TestAppContext) {
         let recorded = cx.update(install_test_recorder);
@@ -596,5 +670,35 @@ mod tests {
             frames[1]
         );
         assert_eq!(frames[1]["prompter"]["placeChars"], 13);
+        drop(frames);
+
+        // After a failed publish RPC, the next tick must resend full text.
+        cx.update(|cx| {
+            if let Some(state) = state_mut(cx)
+                && let PublishSink::TestRecorder {
+                    needs_full_resync, ..
+                } = &state.sink
+            {
+                needs_full_resync.store(true, Ordering::Release);
+            }
+            publish_prompter(
+                text,
+                FontScale::Lg,
+                PrompterUpdate {
+                    state: PlayState::Playing,
+                    place_bytes: 16,
+                    progress: 600,
+                    words_per_minute: 150,
+                    count: None,
+                },
+                true,
+                cx,
+            );
+        });
+        let frames = recorded.lock().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[2]["text"], text);
+        assert_eq!(frames[2]["fontScale"], "lg");
+        assert_eq!(frames[2]["prompter"]["placeChars"], 16);
     }
 }
