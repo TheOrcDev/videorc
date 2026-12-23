@@ -47876,10 +47876,19 @@ mod tests {
     async fn selected_windows_screen_and_microphone_resolve_to_windows_inputs() {
         let mut params = base_params(true, false);
         params.layout.layout_preset = LayoutPreset::ScreenOnly;
-        params.sources.screen_id = Some("screen:dxgi:00000000000003f1:2".to_string());
         params.sources.microphone_id =
             Some("microphone:windows-dshow:4d6963726f70686f6e65204172726179".to_string());
 
+        // A monitor that is not attached is refused: no number stands for it.
+        params.sources.screen_id =
+            Some("screen:dxgi:monitor:00112233445566778899aabbccddeeff".to_string());
+        let refused = resolve_capture_inputs("ffmpeg", &params).await;
+        assert_eq!(
+            refused.err().map(|error| error.to_string()).as_deref(),
+            Some(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+        );
+
+        params.sources.screen_id = Some("screen:gdigrab:desktop".to_string());
         let capture = resolve_capture_inputs("ffmpeg", &params)
             .await
             .unwrap()
@@ -47888,7 +47897,7 @@ mod tests {
         assert_eq!(
             capture.video,
             VideoInput::WindowsScreen {
-                backend: WindowsScreenCaptureBackend::Ddagrab { output_index: 2 },
+                backend: WindowsScreenCaptureBackend::GdiGrabDesktop,
             }
         );
         assert_eq!(capture.camera_index, None);

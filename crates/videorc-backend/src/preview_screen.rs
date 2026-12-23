@@ -3752,7 +3752,9 @@ fn windows_display_follow(
     after: &[crate::protocol::Device],
     in_session: bool,
 ) -> WindowsDisplayFollow {
-    if !is_windows_monitor_screen_id(&source.source_id) {
+    if source.source_kind != PreviewScreenSourceKind::Screen
+        || !is_windows_monitor_screen_id(&source.source_id)
+    {
         return WindowsDisplayFollow::Unchanged;
     }
     // A display that left the list (or lists no size) is the capture's own
@@ -12501,13 +12503,13 @@ mod tests {
             width: size.map(|(width, _)| width),
             height: size.map(|(_, height)| height),
         };
-        let captured = "screen:windows-dxgi:0000000000012345:0";
-        let other = "screen:windows-dxgi:0000000000012345:1";
+        let captured = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+        let other = "screen:dxgi:monitor:ffeeddccbbaa99887766554433221100";
         let display = SelectedScreenSource {
             source_id: captured.to_string(),
             source_kind: PreviewScreenSourceKind::Screen,
             callback_cadence: ScreenCaptureCallbackCadence::DamageDriven,
-            display_id: Some(0),
+            display_id: None,
             window_id: None,
         };
         let before = [
@@ -12564,10 +12566,9 @@ mod tests {
             windows_display_follow(&display, &[], &resized, false),
             Unchanged
         );
-        // A window capture or a display with no output index never restarts.
+        // A window capture or the whole desktop never restarts.
         let window = SelectedScreenSource {
             source_kind: PreviewScreenSourceKind::Window,
-            display_id: None,
             ..display.clone()
         };
         assert_eq!(
@@ -12575,7 +12576,7 @@ mod tests {
             Unchanged
         );
         let desktop = SelectedScreenSource {
-            display_id: None,
+            source_id: "screen:gdigrab:desktop".to_string(),
             ..display.clone()
         };
         assert_eq!(
