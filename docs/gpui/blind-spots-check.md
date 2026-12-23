@@ -60,6 +60,11 @@ the profile are deleted as its pass ends, also when it fails.
 `VIDEORC_BLIND_SPOTS_CAPTURE_ONLY=on,look3` runs some passes, always after the
 control.
 
+`VIDEORC_BLIND_SPOTS_CAPTURE_SLOW=1` is for a slow hosted Mac only, never for
+someone's own screen: waits are four times as long, clips can last 30 seconds,
+Record is tried up to five times when the screen gives no picture in time, and a
+pass that breaks off doesn't end the others.
+
 A good run:
 
 ```text

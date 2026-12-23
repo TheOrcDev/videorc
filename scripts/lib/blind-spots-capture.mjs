@@ -203,6 +203,23 @@ export function judgeRefusedPass({ answer, after }) {
 }
 
 /**
+ * Record, tried again when the backend refuses because the screen gave no
+ * picture within its 750 ms, which a slow machine can miss. Such a start
+ * records nothing. Any other refusal is an answer, and is passed on at once.
+ */
+export async function startPatiently(start, { tries, pause }) {
+  for (let left = tries - 1; ; left -= 1) {
+    try {
+      return await start()
+    } catch (error) {
+      if (left <= 0 || !/preview source\(s\) produced no frames/.test(error?.message)) throw error
+      console.log(`the screen gave no picture in time: trying again (${left} left)`)
+      await pause()
+    }
+  }
+}
+
+/**
  * Whether FFmpeg really records the one screen there is: `commands` are the
  * running command lines, `devices` is what FFmpeg lists. Without a screen to
  * name, a session falls back to a test pattern, which moves and is clean too.

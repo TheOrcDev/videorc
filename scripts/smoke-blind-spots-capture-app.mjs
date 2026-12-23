@@ -69,6 +69,7 @@ import {
   judgeGrabPass,
   judgeRefusedPass,
   placeFailures,
+  startPatiently,
   strangeSources,
   takeFiles,
   waysOf,
@@ -78,7 +79,7 @@ import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { coverFailures, readFrames } from './lib/notes-capture.mjs'
 import {
   launchScreenMotionStimulus,
-  stimulusWindowOptionsForSource,
+  stimulusWindowOptionsFromDisplayBounds,
   stopScreenMotionStimulus
 } from './lib/screen-motion-stimulus.mjs'
 import { takeSiblingPaths } from './lib/separate-source-take-gates.mjs'
@@ -90,8 +91,14 @@ const BEFORE_MS = 1500
 const AFTER_MS = 3000
 /** Longer than this to light up, and the clip is over. */
 const LIGHT_MS = 2000
+/**
+ * Every wait four times as long, starts tried again and no pass ending the
+ * others: for a slow hosted Mac whose screen belongs to nobody.
+ */
+const SLOW = process.env.VIDEORC_BLIND_SPOTS_CAPTURE_SLOW === '1'
+const PATIENCE = SLOW ? 4 : 1
 /** The owner agrees to clips of about six seconds. */
-const MAX_CLIP_MS = 7500
+const MAX_CLIP_MS = 7500 * PATIENCE
 const NAME = 'smoke:blind-spots-capture'
 const wait = promisify(execFile)
 
@@ -199,11 +206,11 @@ const displayOf = (screen) =>
 import CoreGraphics
 let id = ${screen === 'main' ? 'CGMainDisplayID()' : `CGDirectDisplayID(${screen.split(':').pop()})`}
 let bounds = CGDisplayBounds(id)
-print("{\\"id\\": \\(id), \\"width\\": \\(bounds.width), \\"height\\": \\(bounds.height)}")
+print("{\\"id\\": \\(id), \\"x\\": \\(bounds.origin.x), \\"y\\": \\(bounds.origin.y), \\"width\\": \\(bounds.width), \\"height\\": \\(bounds.height)}")
 `)
 
 async function until(what, read, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs
+  const deadline = Date.now() + timeoutMs * PATIENCE
   let last
   while (Date.now() < deadline) {
     last = await read()
@@ -261,12 +268,17 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     const strange = strangeSources(await command('studio-scenes-state'), sourceId)
     if (strange.length > 0) throw new Error(`${way}: a scene shows ${strange.join(', ')}: stopped`)
   }
+  const record = () =>
+    startPatiently(
+      () => command('studio-record', { timeoutMs: 20000 * PATIENCE }, 30000 * PATIENCE),
+      { tries: SLOW ? 5 : 1, pause: () => sleep(2000) }
+    )
   let stimulus = null
   const takes = []
   let clipEnds = null
   try {
     await onlyShares(null)
-    const place = testWindow ? TEST_WINDOW : stimulusWindowOptionsForSource({ id: screenId })
+    const place = testWindow ? TEST_WINDOW : stimulusWindowOptionsFromDisplayBounds(display)
     if (!place) throw new Error(`the screen ${screenId} has no bounds`)
     stimulus = await launchScreenMotionStimulus({
       ...place,
@@ -348,7 +360,7 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
 
     await onlyShares(sourceId)
     if (way === 'refused') {
-      const answer = await command('studio-record', { timeoutMs: 20000 }, 30000).then(
+      const answer = await record().then(
         (started) => {
           takes.push(started.state?.status?.outputPath)
           return null
@@ -365,7 +377,7 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       return { way, answer, ...judgeRefusedPass({ answer, after }) }
     }
     const screens = grab ? await ffmpegDevices(ffmpeg) : ''
-    const recording = await command('studio-record', { timeoutMs: 20000 }, 30000)
+    const recording = await record()
     takes.push(recording.state?.status?.outputPath)
     clipEnds = setTimeout(() => {
       command('studio-stop', { timeoutMs: 5000 }).catch(() => app.stop())
@@ -631,7 +643,7 @@ async function main() {
   console.log(
     testWindow
       ? 'nothing is recorded: a test window is shared'
-      : `${dry ? 'nothing is recorded' : `at most ${ways.length} clips of about six seconds, deleted once read`}: ${agreed} is ${screenId}, ${display.width}x${display.height}`
+      : `${dry ? 'nothing is recorded' : `at most ${ways.length} clips of ${SLOW ? 'up to 30' : 'about six'} seconds, deleted once read`}: ${agreed} is ${screenId}, ${display.width}x${display.height}`
   )
   await buildWindowLister(outputDirectory)
   const results = []
@@ -644,6 +656,9 @@ async function main() {
       outputDirectory,
       ffmpeg: process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg',
       ffprobe: process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
+    }).catch((error) => {
+      if (!SLOW) throw error
+      return { way, dry, pass: false, failures: [String(error?.message ?? error)] }
     })
     if (result.skip) {
       console.log(`SKIP ${NAME}: ${result.skip}.`)

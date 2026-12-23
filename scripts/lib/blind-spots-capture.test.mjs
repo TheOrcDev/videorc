@@ -13,6 +13,7 @@ import {
   judgeGrabPass,
   judgeRefusedPass,
   placeFailures,
+  startPatiently,
   strangeSources,
   takeFiles,
   waysOf,
@@ -312,4 +313,24 @@ test('the marker is the one the app paints', () => {
   )
   const hex = BLIND_SPOTS_MARKER.map((channel) => channel.toString(16).padStart(2, '0')).join('')
   assert.ok(rust.includes(`WindowRole::BlindSpots => "#${hex}"`), hex)
+})
+
+test('only a start without a picture in time is tried again', async () => {
+  const late = 'Cannot start: the screen preview source(s) produced no frames, so …'
+  const starts = async (answers, tries) => {
+    let asked = 0
+    const start = async () => {
+      const answer = answers[asked++]
+      if (answer) throw new Error(answer)
+      return 'started'
+    }
+    const end = await startPatiently(start, { tries, pause: async () => {} }).catch(
+      (error) => error.message
+    )
+    return [end, asked]
+  }
+  assert.deepEqual(await starts([late, late, null], 5), ['started', 3])
+  assert.deepEqual(await starts([late, late, null], 2), [late, 2])
+  assert.deepEqual(await starts([late, null], 1), [late, 1])
+  assert.deepEqual(await starts(['Turn off Blind spots', null], 5), ['Turn off Blind spots', 1])
 })
