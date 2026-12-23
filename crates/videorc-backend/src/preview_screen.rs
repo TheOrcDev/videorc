@@ -58,6 +58,9 @@ use crate::source_registry::{
 };
 use crate::source_status::SourceLifecycleStatus;
 use crate::state::AppState;
+use crate::window_size_follow::WindowSizeWatch;
+#[cfg(target_os = "macos")]
+use crate::window_size_follow::{ReportedWindow, WINDOW_SIZE_SETTLE};
 
 const PREVIEW_SCREEN_DEFAULT_DEBUG_PNG_WIDTH: u32 = 1600;
 const PREVIEW_SCREEN_MAX_DEBUG_PNG_WIDTH: u32 = 2560;
@@ -512,6 +515,10 @@ enum NativeScreenCommand {
     /// Sent by the frame callback, so nobody waits for an answer.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     RefreshFilter,
+    /// W117: a frame shows its window at another size than the frame before
+    /// it ([`crate::window_size_follow`]). Sent by the frame callback too.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    WindowSizeChanged,
 }
 
 /// Plan 215 C2: the running stream's target again, with the new exclusion
@@ -1058,6 +1065,7 @@ fn begin_swap(
     place_then: Option<ScreenRect>,
 ) {
     let previous_generation = guard.capture_generation;
+    guard.followed_size = None;
     arm_capture_generation(
         guard,
         SwapAttribution {
@@ -1369,10 +1377,18 @@ pub struct PreviewScreenShared {
     /// Which frames may be published while a protected window (Notes) and
     /// the display filter don't agree yet.
     protected: CaptureFilterGate,
-    /// The capture thread's own channel, for [`NativeScreenCommand::RefreshFilter`].
+    /// The capture thread's own channel, for what the frame callback asks of
+    /// it: [`NativeScreenCommand::RefreshFilter`] and
+    /// [`NativeScreenCommand::WindowSizeChanged`].
     /// Weak: the supervisor's drop must still end the thread's loop.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    filter_refresh: Weak<std_mpsc::Sender<NativeScreenCommand>>,
+    thread_commands: Weak<std_mpsc::Sender<NativeScreenCommand>>,
+    /// W117: which window size the capture thread was last asked to look at.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    window_size: WindowSizeWatch,
+    /// W117: the size the running capture took from its window by itself, for
+    /// the status. `None` until it did, and again from the next swap on.
+    followed_size: Option<FollowedWindowSize>,
     /// Plan 210 S3: the capture generation stamped on the next publish (a
     /// swap in place bumps it without replacing the store), and the
     /// generation of the frame now in `frame_store`. The compositor draws
@@ -2722,7 +2738,7 @@ async fn execute_registered_preview_screen(
     shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .filter_refresh = Arc::downgrade(&stop_tx);
+        .thread_commands = Arc::downgrade(&stop_tx);
     let (startup_tx, startup_rx) = std_mpsc::channel();
     let consent_cancel = Arc::new(AtomicBool::new(false));
     let thread_shared = Arc::clone(&shared);
@@ -5705,6 +5721,41 @@ fn select_preview_screen_capture_request(
     }
 }
 
+/// W117: the size a running capture took from its window, and what the status
+/// says of it.
+#[derive(Debug, Clone, PartialEq)]
+struct FollowedWindowSize {
+    capture_request: PreviewScreenCaptureRequest,
+    message: String,
+}
+
+/// W117: the capture a shared window calls for at `size` points on a display
+/// of `scale` pixels per point, planned as a start at that size would be.
+/// `None` when the capture already has it.
+#[cfg(any(target_os = "macos", test))]
+fn followed_window_capture_request(
+    size: (f64, f64),
+    scale: f64,
+    running: (u32, u32),
+    video: &VideoSettings,
+    include_cursor: bool,
+    exclude_current_process_windows: bool,
+) -> Option<PreviewScreenCaptureRequest> {
+    let capture_request = select_preview_screen_capture_request(
+        &PreviewScreenSourceKind::Window,
+        points_to_pixels(size.0, scale),
+        points_to_pixels(size.1, scale),
+        video,
+        include_cursor,
+        exclude_current_process_windows,
+    );
+    let wanted = (
+        capture_request.requested_width,
+        capture_request.requested_height,
+    );
+    (size.0 >= 1.0 && size.1 >= 1.0 && wanted != running).then_some(capture_request)
+}
+
 /// Plan 213 F2: the capture a running display's listed pixel size calls
 /// for once its resolution or scale changed, planned as a start at that size
 /// would be. `None` for a window, a display listed without a size, or one
@@ -5831,7 +5882,7 @@ impl RoomScreenCapture {
         shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .filter_refresh = Arc::downgrade(&stop_tx);
+            .thread_commands = Arc::downgrade(&stop_tx);
         let (startup_tx, startup_rx) = std_mpsc::channel();
         let config = NativeScreenPreviewConfig {
             source_id: source_id.to_string(),
@@ -6632,6 +6683,7 @@ fn screen_shared_snapshot(shared: &Arc<StdMutex<PreviewScreenShared>>) -> Screen
         last_error: guard.last_error.clone(),
         capture_timings: guard.capture_timings.snapshot(),
         matched_protected_window_ids: guard.matched_protected_window_ids.clone(),
+        followed_size: guard.followed_size.clone(),
     }
 }
 
@@ -6679,6 +6731,13 @@ fn apply_screen_snapshot_to_status(
     status.source_fps = snapshot.source_fps.or(Some(f64::from(target_fps)));
     // Plan 263 R3: what the filter holds now, never the request.
     status.matched_protected_window_ids = snapshot.matched_protected_window_ids.clone();
+    if let Some(followed) = snapshot.followed_size.as_ref() {
+        status.native_width = Some(followed.capture_request.native_width);
+        status.native_height = Some(followed.capture_request.native_height);
+        status.requested_width = Some(followed.capture_request.requested_width);
+        status.requested_height = Some(followed.capture_request.requested_height);
+        status.message = Some(followed.message.clone());
+    }
     if let Some(frame) = snapshot.latest_frame.as_ref() {
         status.state = PreviewScreenState::Live;
         status.width = Some(frame.width);
@@ -6967,6 +7026,7 @@ struct ScreenSharedSnapshot {
     last_error: Option<String>,
     capture_timings: PreviewScreenCaptureTimingStats,
     matched_protected_window_ids: Option<Vec<u32>>,
+    followed_size: Option<FollowedWindowSize>,
 }
 
 fn idle_status(message: Option<String>) -> PreviewScreenStatus {
@@ -8431,8 +8491,8 @@ mod macos {
     use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send, sel};
     use objc2_core_foundation::{CFDictionary, CFNumber, CFType, CGRect};
     use objc2_core_graphics::{
-        CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode,
-        CGPreflightScreenCaptureAccess,
+        CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError,
+        CGGetActiveDisplayList, CGPreflightScreenCaptureAccess,
     };
     use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
     use objc2_core_video::{
@@ -8445,8 +8505,8 @@ mod macos {
     use objc2_screen_capture_kit::{
         SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
         SCStreamDelegate, SCStreamFrameInfo, SCStreamFrameInfoContentRect,
-        SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
-        SCWindow,
+        SCStreamFrameInfoContentScale, SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus,
+        SCStreamOutput, SCStreamOutputType, SCWindow,
     };
 
     use super::*;
@@ -8931,8 +8991,19 @@ mod macos {
                 // change drains its own pool, or the content, filter and
                 // configuration of every past target would live until the stop.
                 // A Stop, or a dropped supervisor, ends the loop.
+                // W117: once the window has kept its size until then, the
+                // capture takes it.
+                let mut window_settles_at: Option<Instant> = None;
                 loop {
-                    match stop_rx.recv() {
+                    let command = match window_settles_at {
+                        None => stop_rx
+                            .recv()
+                            .map_err(|_| std_mpsc::RecvTimeoutError::Disconnected),
+                        Some(at) => {
+                            stop_rx.recv_timeout(at.saturating_duration_since(Instant::now()))
+                        }
+                    };
+                    match command {
                         Ok(NativeScreenCommand::Swap(request)) => {
                             let outcome =
                                 autoreleasepool(|_| swap_stream(&mut session, &request, &shared));
@@ -8955,7 +9026,21 @@ mod macos {
                                 );
                             }
                         }
-                        Ok(NativeScreenCommand::Stop) | Err(_) => break,
+                        Ok(NativeScreenCommand::WindowSizeChanged) => {
+                            window_settles_at = Some(Instant::now() + WINDOW_SIZE_SETTLE);
+                        }
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                            window_settles_at = None;
+                            if let Err(reason) =
+                                autoreleasepool(|_| follow_window_size(&mut session, &shared))
+                            {
+                                tracing::warn!(
+                                    "[videorc-capture-sizing] the capture keeps its old size, and the resized window doesn't fill it: {reason}"
+                                );
+                            }
+                        }
+                        Ok(NativeScreenCommand::Stop)
+                        | Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
                 stop_stream(&session.stream);
@@ -9305,9 +9390,15 @@ mod macos {
                 // mirroring the display path's pixel_width intent (see
                 // display_capture_dimensions).
                 let scale = window_backing_scale(content, &frame);
+                // W117: a switch may use a list up to a second old, and the
+                // window may have been resized since.
+                let (width, height) = crate::screen_capture::macos::window_place(window_id)
+                    .map_or((frame.size.width, frame.size.height), |place| {
+                        (place.2, place.3)
+                    });
                 Ok(SelectedContent {
-                    source_width: points_to_pixels(frame.size.width, scale),
-                    source_height: points_to_pixels(frame.size.height, scale),
+                    source_width: points_to_pixels(width, scale),
+                    source_height: points_to_pixels(height, scale),
                     filter,
                     screen_rect: Some(screen_rect_of(&frame)),
                     matched_protected_window_ids: None,
@@ -9865,7 +9956,69 @@ mod macos {
         session: &mut ScreenSession,
         request: &ScreenResizeRequest,
     ) -> Result<String, String> {
-        let capture_request = &request.capture_request;
+        let message = resize_capture(session, &request.capture_request)?;
+        // A new scale moves the display's rectangle in points; a later swap
+        // tells its frames apart by it.
+        if let Some(display_id) = request.display_id {
+            session.screen_rect = Some(screen_rect_of(&CGDisplayBounds(display_id)));
+        }
+        Ok(message)
+    }
+
+    /// W117: the running stream takes the size its window has now. Nothing to
+    /// do for a display, for a window that is gone (its own checks say so), or
+    /// when the capture already has that size.
+    fn follow_window_size(
+        session: &mut ScreenSession,
+        shared: &Arc<StdMutex<PreviewScreenShared>>,
+    ) -> Result<(), String> {
+        let config = &session.config;
+        if config.source_kind != PreviewScreenSourceKind::Window {
+            return Ok(());
+        }
+        let Some(place) = target_place(config) else {
+            return Ok(());
+        };
+        let Some(capture_request) = followed_window_capture_request(
+            (place.2, place.3),
+            backing_scale_at(place),
+            (session.requested_width, session.requested_height),
+            &config.video,
+            config.include_cursor,
+            config.exclude_current_process_windows,
+        ) else {
+            return Ok(());
+        };
+        let message = resize_capture(session, &capture_request)?;
+        session.screen_rect = Some(place);
+        tracing::info!(
+            "[videorc-capture-sizing] kind={:?} native={}x{} requested={}x{} session={}x{} scales_to_fit={} followed=true",
+            session.config.source_kind,
+            capture_request.native_width,
+            capture_request.native_height,
+            capture_request.requested_width,
+            capture_request.requested_height,
+            session.config.video.width,
+            session.config.video.height,
+            capture_request.scales_to_fit,
+        );
+        shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .followed_size = Some(FollowedWindowSize {
+            capture_request,
+            message,
+        });
+        Ok(())
+    }
+
+    /// The running stream takes a new size, through `updateConfiguration`
+    /// alone: the same target, filter, generation and frame store, so the last
+    /// picture stays up until one at the new size arrives.
+    fn resize_capture(
+        session: &mut ScreenSession,
+        capture_request: &PreviewScreenCaptureRequest,
+    ) -> Result<String, String> {
         let stream_config = unsafe { SCStreamConfiguration::new() };
         configure_stream(&stream_config, capture_request);
         let (config_tx, config_rx) = std_mpsc::channel::<Result<(), String>>();
@@ -9888,11 +10041,7 @@ mod macos {
             "configuration",
         )?;
         let selected_fps = f64::from(capture_request.requested_fps);
-        let message = session_message(
-            &PreviewScreenSourceKind::Screen,
-            capture_request,
-            selected_fps,
-        );
+        let message = session_message(&session.config.source_kind, capture_request, selected_fps);
         session._configuration = stream_config;
         session.native_width = capture_request.native_width;
         session.native_height = capture_request.native_height;
@@ -9902,11 +10051,6 @@ mod macos {
         session.height = capture_request.requested_height;
         session.selected_fps = selected_fps;
         session.message = Some(message.clone());
-        // A new scale moves the display's rectangle in points; a later swap
-        // tells its frames apart by it.
-        if let Some(display_id) = request.display_id {
-            session.screen_rect = Some(screen_rect_of(&CGDisplayBounds(display_id)));
-        }
         Ok(message)
     }
 
@@ -9983,7 +10127,9 @@ mod macos {
             lose_screen_frame(shared);
             return;
         }
-        let content = sample_buffer_content_place(sample_buffer, (width, height));
+        let report = sample_buffer_content_report(sample_buffer);
+        let content =
+            report.and_then(|(rect, scale)| ContentPlace::reported(rect, scale, (width, height)));
 
         let width_usize = width as usize;
         let height_usize = height as usize;
@@ -10074,7 +10220,7 @@ mod macos {
             Instant::now(),
             protected_answer.as_ref(),
         ) {
-            let refresh = refresh.then(|| guard.filter_refresh.upgrade()).flatten();
+            let refresh = refresh.then(|| guard.thread_commands.upgrade()).flatten();
             drop(guard);
             if let Some(commands) = refresh {
                 let _ = commands.send(NativeScreenCommand::RefreshFilter);
@@ -10091,6 +10237,16 @@ mod macos {
             return;
         };
         guard.newest_frame_lost = false;
+        // W117: before the Hide screen gate, so a window resized while hidden
+        // fills its frame when it is shown again.
+        let window = report.and_then(|(rect, scale)| {
+            ReportedWindow::new(rect, sample_buffer_content_scale(sample_buffer)?, scale)
+        });
+        let window_changed = guard
+            .window_size
+            .changed(generation, window)
+            .then(|| guard.thread_commands.upgrade())
+            .flatten();
         let now = Instant::now();
         guard.frames_captured = guard.frames_captured.saturating_add(1);
         guard.frames_in_window = guard.frames_in_window.saturating_add(1);
@@ -10170,6 +10326,9 @@ mod macos {
             frame_bytes as u64,
         );
         drop(guard);
+        if let Some(commands) = window_changed {
+            let _ = commands.send(NativeScreenCommand::WindowSizeChanged);
+        }
         if let Some(waited) = show_waited {
             tracing::info!(
                 "[hide-screen] show published a frame captured after the show, {} ms after it",
@@ -10250,19 +10409,27 @@ mod macos {
     }
 
     /// Where the screen or window sits in this frame: ScreenCaptureKit's
-    /// `SCStreamFrameInfoContentRect`, in points of the frame, times
+    /// `SCStreamFrameInfoContentRect`, in points of the frame, and
     /// `SCStreamFrameInfoScaleFactor`, its pixels per point.
-    fn sample_buffer_content_place(
-        sample_buffer: &CMSampleBuffer,
-        frame: (u32, u32),
-    ) -> Option<ContentPlace> {
+    fn sample_buffer_content_report(sample_buffer: &CMSampleBuffer) -> Option<(ScreenRect, f64)> {
         // SAFETY: as in `sample_buffer_frame_status_raw`.
         let (rect, scale) = unsafe { (SCStreamFrameInfoContentRect, SCStreamFrameInfoScaleFactor) };
-        let rect = with_frame_info(sample_buffer, rect, frame_info_rect)?;
-        let scale = with_frame_info(sample_buffer, scale, |value| {
-            value.downcast_ref::<CFNumber>()?.as_f64()
-        })?;
-        ContentPlace::reported(rect, scale, frame)
+        Some((
+            with_frame_info(sample_buffer, rect, frame_info_rect)?,
+            with_frame_info(sample_buffer, scale, frame_info_number)?,
+        ))
+    }
+
+    /// `SCStreamFrameInfoContentScale`: how much smaller than on the screen
+    /// this frame shows it.
+    fn sample_buffer_content_scale(sample_buffer: &CMSampleBuffer) -> Option<f64> {
+        // SAFETY: as in `sample_buffer_frame_status_raw`.
+        let key = unsafe { SCStreamFrameInfoContentScale };
+        with_frame_info(sample_buffer, key, frame_info_number)
+    }
+
+    fn frame_info_number(value: &CFType) -> Option<f64> {
+        value.downcast_ref::<CFNumber>()?.as_f64()
     }
 
     /// `read` on one value of the first per-sample attachment dictionary,
@@ -10428,19 +10595,47 @@ mod macos {
         content: &SCShareableContent,
         window_frame: &objc2_core_foundation::CGRect,
     ) -> f64 {
-        let mid_x = window_frame.origin.x + window_frame.size.width / 2.0;
-        let mid_y = window_frame.origin.y + window_frame.size.height / 2.0;
         let displays = unsafe { content.displays() };
+        let displays = displays.iter().map(|display| unsafe {
+            (display.displayID(), display.width() as f64, display.frame())
+        });
+        scale_of_display_under(screen_rect_of(window_frame), displays)
+    }
+
+    /// [`window_backing_scale`] for a window at `place` now, without a list of
+    /// shareable content.
+    fn backing_scale_at(place: ScreenRect) -> f64 {
+        let mut ids = [0; 16];
+        let mut count = 0;
+        // SAFETY: both pointers are valid, and `ids` holds the 16 it may write.
+        let listed =
+            unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+        let count = if listed == CGError::Success {
+            (count as usize).min(ids.len())
+        } else {
+            0
+        };
+        let displays = ids[..count].iter().map(|id| {
+            let bounds = CGDisplayBounds(*id);
+            (*id, bounds.size.width, bounds)
+        });
+        scale_of_display_under(place, displays)
+    }
+
+    /// The scale of the display (its id, width in points and rectangle) under
+    /// the middle of `place`, or of the first one.
+    fn scale_of_display_under(
+        place: ScreenRect,
+        displays: impl Iterator<Item = (CGDirectDisplayID, f64, CGRect)>,
+    ) -> f64 {
+        let mid_x = place.0 + place.2 / 2.0;
+        let mid_y = place.1 + place.3 / 2.0;
         let mut first_display_scale: Option<f64> = None;
-        for index in 0..displays.count() {
-            let display = displays.objectAtIndex(index);
-            let scale =
-                display_point_scale(unsafe { display.displayID() }, unsafe { display.width() }
-                    as f64);
+        for (display_id, logical_width, frame) in displays {
+            let scale = display_point_scale(display_id, logical_width);
             if first_display_scale.is_none() {
                 first_display_scale = scale;
             }
-            let frame = unsafe { display.frame() };
             let contains = rect_contains_point(
                 frame.origin.x,
                 frame.origin.y,
@@ -10748,6 +10943,140 @@ mod tests {
         let video = test_video();
         assert!(width <= video.width && height <= video.height);
         assert!(width >= 1 && height >= 1);
+    }
+
+    /// W117, from the log of 0.39.13 on a 2x display: sharing started with the
+    /// title bar on top of a 960x624 window, so 960x656, and the window then
+    /// went to 960x624 and to 640x392. Both were recorded into the first frame,
+    /// at 95 and 90 % of their size, with 26 and 56 empty rows of 540 below.
+    #[test]
+    fn a_titled_window_resized_while_shared_fills_the_picture() {
+        let video = VideoSettings {
+            width: 1920,
+            height: 1080,
+            ..test_video()
+        };
+        // The frame's share the window covers, as ScreenCaptureKit fits it in.
+        let covered = |window: (f64, f64), frame: (u32, u32)| {
+            let (width, height) = (f64::from(frame.0), f64::from(frame.1));
+            let fit = (width / (window.0 * 2.0))
+                .min(height / (window.1 * 2.0))
+                .min(1.0);
+            (window.0 * 2.0 * fit / width, window.1 * 2.0 * fit / height)
+        };
+        let follow = |window: (f64, f64), running| {
+            followed_window_capture_request(window, 2.0, running, &video, true, true)
+        };
+        let start = select_preview_screen_capture_request(
+            &PreviewScreenSourceKind::Window,
+            1920,
+            1312,
+            &video,
+            true,
+            true,
+        );
+        let mut running = (start.requested_width, start.requested_height);
+        assert_eq!(running, (1580, 1080), "as the log says");
+        assert_eq!(follow((960.0, 656.0), running), None, "nothing was resized");
+        for (window, wanted) in [
+            ((960.0, 624.0), (1662, 1080)),
+            ((640.0, 392.0), (1280, 784)),
+            // Larger than the picture, then tall and narrow.
+            ((1720.0, 1300.0), (1429, 1080)),
+            ((400.0, 1000.0), (432, 1080)),
+        ] {
+            let before = covered(window, running);
+            assert!(before.0.min(before.1) < 0.97, "{window:?}: {before:?}");
+            let request = follow(window, running).expect("a new size");
+            assert_eq!(
+                (request.requested_width, request.requested_height),
+                wanted,
+                "{window:?}"
+            );
+            assert_eq!(
+                (request.native_width, request.native_height),
+                ((window.0 * 2.0) as u32, (window.1 * 2.0) as u32)
+            );
+            assert!(request.scales_to_fit);
+            assert_eq!(request.requested_fps, video.fps);
+            running = wanted;
+            let after = covered(window, running);
+            assert!(after.0.min(after.1) > 0.998, "{window:?}: {after:?}");
+            assert_eq!(follow(window, running), None, "{window:?} is taken");
+        }
+        // A window the window server gives no size.
+        assert_eq!(follow((0.0, 0.0), running), None);
+    }
+
+    /// At 4K 60 the capture grows with its window, up to the output's size.
+    #[test]
+    fn a_window_that_grows_is_captured_as_large_as_the_output_takes() {
+        let video = VideoSettings {
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            ..test_video()
+        };
+        for (window, scale, wanted) in [
+            ((1920.0, 1080.0), 2.0, (3840, 2160)),
+            ((2560.0, 1440.0), 2.0, (3840, 2160)),
+            // Moved to a 1x display.
+            ((1920.0, 1080.0), 1.0, (1920, 1080)),
+        ] {
+            let request =
+                followed_window_capture_request(window, scale, (1280, 784), &video, true, true)
+                    .expect("a new size");
+            assert_eq!(
+                (request.requested_width, request.requested_height),
+                wanted,
+                "{window:?} at {scale}x"
+            );
+            assert_eq!(request.requested_fps, 60);
+        }
+    }
+
+    #[test]
+    fn the_status_says_the_size_a_window_was_followed_to_until_the_next_switch() {
+        let capture_request = followed_window_capture_request(
+            (640.0, 392.0),
+            2.0,
+            (1580, 1080),
+            &test_video(),
+            true,
+            true,
+        )
+        .expect("a new size");
+        let mut shared = PreviewScreenShared {
+            followed_size: Some(FollowedWindowSize {
+                capture_request,
+                message: "followed".to_string(),
+            }),
+            ..Default::default()
+        };
+        let mut status = idle_status(None);
+        let snapshot = |shared: PreviewScreenShared| {
+            let shared = Arc::new(StdMutex::new(shared));
+            screen_shared_snapshot(&shared)
+        };
+        begin_swap(&mut shared, 2, None, None, None);
+        assert_eq!(shared.followed_size, None);
+        shared.followed_size = Some(FollowedWindowSize {
+            capture_request,
+            message: "followed".to_string(),
+        });
+        apply_screen_snapshot_to_status(&mut status, &snapshot(shared), 30);
+        assert_eq!(
+            (status.native_width, status.native_height),
+            (Some(1280), Some(784))
+        );
+        assert_eq!(
+            (status.requested_width, status.requested_height),
+            (
+                Some(capture_request.requested_width),
+                Some(capture_request.requested_height)
+            )
+        );
+        assert_eq!(status.message.as_deref(), Some("followed"));
     }
 
     // F-021 regression: a window rect that maps to no live display must be
@@ -15908,7 +16237,10 @@ mod tests {
                         Ok(NativeScreenCommand::Resize(request)) => {
                             let _ = request.reply.send(Err("unexpected resize".to_string()));
                         }
-                        Ok(NativeScreenCommand::RefreshFilter) => {}
+                        Ok(
+                            NativeScreenCommand::RefreshFilter
+                            | NativeScreenCommand::WindowSizeChanged,
+                        ) => {}
                         Ok(NativeScreenCommand::Stop) => {
                             thread_stop_seen.store(true, Ordering::SeqCst);
                             break;
@@ -16057,7 +16389,10 @@ mod tests {
                         Ok(NativeScreenCommand::Resize(request)) => {
                             let _ = request.reply.send(Err("unexpected resize".to_string()));
                         }
-                        Ok(NativeScreenCommand::RefreshFilter) => {}
+                        Ok(
+                            NativeScreenCommand::RefreshFilter
+                            | NativeScreenCommand::WindowSizeChanged,
+                        ) => {}
                         Ok(NativeScreenCommand::Stop) => {
                             thread_stop_seen.store(true, Ordering::SeqCst);
                             break;
