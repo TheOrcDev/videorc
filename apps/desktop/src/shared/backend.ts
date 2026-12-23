@@ -3089,7 +3089,7 @@ export interface CompositorFrameReady {
   metalTargetWidth?: number
   metalTargetHeight?: number
   /**
-   * How long the compositor's run had held pictures on purpose, in all, because
+   * How long the compositor had held pictures on purpose, in all, because
    * nothing had changed. Only a leased frame says so.
    */
   heldTotalMs?: number

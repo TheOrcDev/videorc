@@ -669,7 +669,7 @@ struct ShownPicture {
     picture: u64,
     /// When it was first shown.
     since: Instant,
-    /// What its run had held by then ([`Telemetry::note_picture`]), as far as
+    /// What the compositor had held by then ([`Telemetry::note_picture`]), as far as
     /// the pictures shown said.
     held_total_ms: Option<u32>,
 }
@@ -687,7 +687,7 @@ struct RatedPicture {
 }
 
 impl Telemetry {
-    /// `picture` was shown at `at`. The compositor's run had held pictures for
+    /// `picture` was shown at `at`. The compositor had held pictures for
     /// `held_total_ms` on purpose when it drew this one. A picture of another
     /// source (a Windows recording's own) says nothing, and leaves the total
     /// known so far.
@@ -704,7 +704,7 @@ impl Telemetry {
             });
             if let Some(last) = last {
                 // What came on top since the last picture shown, whatever was
-                // skipped in between. A lower total is a new run's, all of it
+                // skipped in between. A lower total is a new backend's, all of it
                 // held since then.
                 let held_ms = last_total_ms
                     .zip(held_total_ms)
@@ -1781,7 +1781,7 @@ struct Leased {
     frame_scene_revision: Option<u64>,
     /// S3.1b: how old the frame was when it was leased.
     frame_age_ms: Option<u64>,
-    /// How long the compositor's run had held pictures on purpose.
+    /// How long the compositor had held pictures on purpose.
     held_total_ms: Option<u32>,
 }
 
@@ -4060,10 +4060,10 @@ mod tests {
         }
     }
 
-    /// The compositor starts again (a performance check, say) and counts from
-    /// nothing: all its total was held since the last picture shown.
+    /// The backend starts again and counts from nothing: all its total was held
+    /// since the last picture shown.
     #[test]
-    fn a_new_run_counts_its_held_time_from_nothing() {
+    fn a_new_backend_counts_its_held_time_from_nothing() {
         let mut t = Telemetry::default();
         let at = Instant::now();
         t.note_picture(at, 900, Some(60_000));
@@ -4090,7 +4090,7 @@ mod tests {
             show(2, 33, None);
             show(3, 33, None);
             show(4, 5_000, Some(60_000));
-            // Held again, and then a new run.
+            // Held again, and then a new backend.
             show(5, 1_000, Some(60_967));
             show(6, 33, Some(0));
             assert_eq!(t.own_gaps, [33.0, 33.0, 5_000.0, 33.0, 33.0], "{before:?}");

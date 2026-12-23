@@ -326,8 +326,8 @@ describe('native preview present metrics', () => {
     }
   )
 
-  // As `a_new_run_counts_its_held_time_from_nothing` of the native feed.
-  it("counts a new run's held time from nothing", () => {
+  // As `a_new_backend_counts_its_held_time_from_nothing` of the native feed.
+  it("counts a new backend's held time from nothing", () => {
     let nowMs = 1_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
     metrics.record({ frameId: 900, heldTotalMs: 60_000 })
@@ -350,7 +350,7 @@ describe('native preview present metrics', () => {
       expect(show(2, 33)).toBe(33)
       expect(show(3, 33)).toBe(33)
       expect(show(4, 5_000, 60_000)).toBe(5_000)
-      // Held again, and then a new run.
+      // Held again, and then a new backend.
       expect(show(5, 1_000, 60_967)).toBe(33)
       expect(show(6, 33, 0)).toBe(33)
     }

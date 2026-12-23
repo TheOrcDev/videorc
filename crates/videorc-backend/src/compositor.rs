@@ -156,8 +156,8 @@ pub struct CompositorFrameExportHandle {
     /// (the benchmark's, or a dev/smoke scene). The packaged backstop
     /// refuses it to the Preview.
     test_pattern_scene: bool,
-    /// How long its run had held pictures on purpose when this one was drawn
-    /// ([`unchanged_tick::UnchangedTicks::held_total`]). It travels with the
+    /// How long the backend had held pictures on purpose when this one was drawn
+    /// ([`unchanged_tick::HeldTotal`]). It travels with the
     /// picture: looked up in the evidence, a busy compositor lock lost it, and
     /// the Preview took the held second for a slow frame.
     held_total_ms: u32,
@@ -485,6 +485,8 @@ impl Drop for NativeSourceOutputLease {
 #[derive(Debug)]
 pub struct CompositorRuntime {
     pub status: CompositorStatus,
+    /// Outlives each run.
+    held_total: unchanged_tick::HeldTotal,
     scene: Option<CompositorSceneSnapshot>,
     /// The vertical leg's scene in a dual-orientation session. Composed by the
     /// auxiliary output when it is simulcast-bound; independent of (and never
@@ -1432,8 +1434,8 @@ pub struct CompositorFrameEvidence {
     /// When this picture's source was last known to look like this: what the
     /// Preview's delay is measured from (see [`content_current_at`]).
     pub content_current_at: Instant,
-    /// How long its run had held pictures on purpose when this one was drawn
-    /// ([`unchanged_tick::UnchangedTicks::held_total`]).
+    /// How long the backend had held pictures on purpose when this one was drawn
+    /// ([`unchanged_tick::HeldTotal`]).
     pub held_total_ms: u32,
 }
 
@@ -5289,6 +5291,7 @@ impl Drop for CompositorWorkerActivityGuard {
 
 pub fn initial_compositor_state() -> CompositorRuntime {
     CompositorRuntime {
+        held_total: unchanged_tick::HeldTotal::default(),
         status: stopped_status(Some("Compositor is not running.".to_string())),
         scene: None,
         simulcast_scene: None,
@@ -8685,7 +8688,8 @@ async fn run_synthetic_compositor_loop(
     let mut capture_health = CaptureHealthMonitor::new();
     let mut live_sources = CompositorLiveSources::refresh(&state).await;
     // Plan 261 S2: this run may hold an unchanged picture.
-    live_sources.unchanged = unchanged_tick::UnchangedTicks::for_run();
+    let held_total = state.compositor.lock().await.held_total.clone();
+    live_sources.unchanged = unchanged_tick::UnchangedTicks::for_run(held_total);
     if let Some(initial_camera_adoption) = live_sources.initial_camera_adoption()
         && acknowledge_compositor_camera_source_change_if_current(
             &state,
@@ -25351,10 +25355,10 @@ mod tests {
             .len()
     }
 
-    /// The picture itself says how long its run has held pictures. The next one
+    /// The picture itself says how long pictures were held so far. The next one
     /// says it again: the app may never see the first.
     #[tokio::test]
-    async fn every_picture_carries_the_time_its_run_has_held() {
+    async fn every_picture_carries_the_time_held_so_far() {
         let state = test_state();
         let mut live_sources = CompositorLiveSources::default();
         live_sources

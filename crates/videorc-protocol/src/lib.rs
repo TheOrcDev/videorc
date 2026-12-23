@@ -5159,7 +5159,7 @@ pub struct CompositorFrameReady {
     pub metal_target_width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metal_target_height: Option<u32>,
-    /// How long the compositor's run had held pictures on purpose, in all,
+    /// How long the compositor had held pictures on purpose, in all,
     /// because nothing had changed, when this one was drawn. What it grew by
     /// since the last picture shown is no part of the presenter's gap. Only a
     /// leased frame says so.

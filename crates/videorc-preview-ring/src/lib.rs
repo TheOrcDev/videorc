@@ -220,7 +220,7 @@ const SLOT_SCENE_REVISION: usize = 32;
 /// Optional D3D11 source evidence in reserved slot bytes. Older writers
 /// leave it zero (unknown); older readers ignore it.
 const SLOT_SOURCE_LIVE: usize = 40;
-/// How long the writer's run had held pictures on purpose, in ms, plus one: 0
+/// How long the writer had held pictures on purpose, in ms, plus one: 0
 /// is unknown, as an older writer leaves these reserved slot bytes.
 const SLOT_HELD_TOTAL_MS: usize = 44;
 const SLOT_STATE_FREE: u32 = 0;
@@ -523,7 +523,7 @@ impl SlotWrite<'_> {
         }
     }
 
-    /// How long the writer's run had held pictures on purpose, in all, when
+    /// How long the writer had held pictures on purpose, in all, when
     /// this one was drawn. What it grew by since the last picture a reader
     /// showed is no part of that reader's own gap. A total, because a reader
     /// may skip any frame. A frame of another source leaves it unset.

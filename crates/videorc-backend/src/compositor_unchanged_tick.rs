@@ -31,6 +31,7 @@
 //! `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` turns the hold off (A/B, diagnosis).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -294,6 +295,25 @@ pub(super) struct PublishedEcho {
     pub program_leg_source: ProgramLegSource,
 }
 
+/// How long this backend has held pictures on purpose, in all. Each picture
+/// carries it, and the presenter takes what came on top since the last picture
+/// it showed off its gap between the two: on a still screen that gap is a second
+/// by design, and says nothing about how it presents. A total, so that a picture
+/// nobody showed takes no held time with it, and one for all runs, so that a run
+/// that ends on a held picture doesn't either.
+#[derive(Debug, Clone, Default)]
+pub(super) struct HeldTotal(Arc<AtomicU64>);
+
+impl HeldTotal {
+    fn add(&self, held: Duration) {
+        self.0.fetch_add(held.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn get(&self) -> Duration {
+        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+    }
+}
+
 /// The run's memory of its last published tick.
 #[derive(Debug, Clone, Default)]
 pub(super) struct UnchangedTicks {
@@ -307,8 +327,7 @@ pub(super) struct UnchangedTicks {
     held: u64,
     /// The last tick that published or held: where a held tick's time starts.
     last_tick_at: Option<Instant>,
-    /// See [`Self::held_total`].
-    held_total: Duration,
+    held_total: HeldTotal,
 }
 
 /// The most one held tick may account for. A longer wait for a tick is the
@@ -316,10 +335,11 @@ pub(super) struct UnchangedTicks {
 const HELD_TICK_MAX: Duration = Duration::from_millis(100);
 
 impl UnchangedTicks {
-    pub(super) fn for_run() -> Self {
+    pub(super) fn for_run(held_total: HeldTotal) -> Self {
         Self {
             enabled: !always_compose(),
             leased: cfg!(target_os = "macos"),
+            held_total,
             ..Self::default()
         }
     }
@@ -363,9 +383,10 @@ impl UnchangedTicks {
 
     /// The app stays on the picture it has this tick, on purpose.
     fn count_as_held(&mut self, now: Instant) {
-        self.held_total += self.last_tick_at.replace(now).map_or(Duration::ZERO, |at| {
-            now.saturating_duration_since(at).min(HELD_TICK_MAX)
-        });
+        if let Some(at) = self.last_tick_at.replace(now) {
+            let held = now.saturating_duration_since(at).min(HELD_TICK_MAX);
+            self.held_total.add(held);
+        }
     }
 
     /// The tick composed and published: remember what it drew.
@@ -382,18 +403,15 @@ impl UnchangedTicks {
         self.last_tick_at = Some(now);
     }
 
-    /// How long this run has held pictures on purpose, in all. Each picture
-    /// carries it, and the presenter takes what came on top since the last
-    /// picture it showed off its gap between the two: on a still screen that gap
-    /// is a second by design, and says nothing about how it presents. A total,
-    /// so that a picture nobody showed takes no held time with it.
+    /// See [`HeldTotal`].
     pub(super) fn held_total(&self) -> Duration {
-        self.held_total
+        self.held_total.get()
     }
 
     #[cfg(test)]
     pub(super) fn set_held_total_for_test(&mut self, held_total: Duration) {
-        self.held_total = held_total;
+        self.held_total = HeldTotal::default();
+        self.held_total.add(held_total);
     }
 
     /// A picture is out at `now`. While a scene waits for its new capture
@@ -763,5 +781,27 @@ mod tests {
         assert_eq!(held_after(true, false), 330);
         // Without a lease the app is refused no picture.
         assert_eq!(held_after(false, true), 330);
+    }
+
+    /// A run ends while it holds a picture, and the next one starts: what the
+    /// app was shown since is one gap, and the total covers all of it.
+    #[test]
+    fn a_new_run_goes_on_with_the_held_total() {
+        let frame = Duration::from_millis(33);
+        let mut at = Instant::now();
+        let total = HeldTotal::default();
+        for run in 1..=3 {
+            let mut ticks = UnchangedTicks {
+                enabled: true,
+                ..UnchangedTicks::for_run(total.clone())
+            };
+            ticks.published(Some(key(1)), at, echo());
+            for _ in 0..10 {
+                at += frame;
+                assert!(ticks.hold(Some(&key(1)), at).is_some());
+            }
+            assert_eq!(ticks.held_total().as_millis(), 330 * run);
+        }
+        assert_eq!(total.get().as_millis(), 990);
     }
 }

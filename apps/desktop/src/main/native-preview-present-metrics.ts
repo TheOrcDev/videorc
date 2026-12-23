@@ -1,7 +1,7 @@
 export interface NativePreviewPresentMetricInput {
   frameId?: number
   /**
-   * How long the compositor's run had held pictures on purpose, in all. A picture
+   * How long the compositor had held pictures on purpose, in all. A picture
    * that says nothing leaves the total known so far.
    */
   heldTotalMs?: number
@@ -77,7 +77,7 @@ export class NativePreviewOwnGaps {
     }
     const gapMs = nowMs - last.shownAtMs
     // What came on top since the last picture shown, whatever was skipped in
-    // between. A lower total is a new run's, all of it held since then.
+    // between. A lower total is a new backend's, all of it held since then.
     const heldSinceMs =
       heldTotalMs === undefined || lastHeldTotalMs === undefined
         ? 0

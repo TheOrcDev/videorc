@@ -20,7 +20,7 @@ export interface NativePreviewRealSurfacePresentRequest {
   scene?: PreviewSurfaceSceneState | null
   suppressFramePolling: boolean
   frameAgeMs?: number
-  /** How long the compositor's run had held pictures on purpose, in all. */
+  /** How long the compositor had held pictures on purpose, in all. */
   heldTotalMs?: number
   /** The rate the compositor draws at. */
   targetFps?: number
