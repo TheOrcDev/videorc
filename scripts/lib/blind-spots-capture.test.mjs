@@ -13,6 +13,7 @@ import {
   judgeGrabPass,
   judgeRefusedPass,
   placeFailures,
+  samePlace,
   startPatiently,
   strangeSources,
   takeFiles,
@@ -333,4 +334,14 @@ test('only a start without a picture in time is tried again', async () => {
   assert.deepEqual(await starts([late, late, null], 2), [late, 2])
   assert.deepEqual(await starts([late, null], 1), [late, 1])
   assert.deepEqual(await starts(['Turn off Blind spots', null], 5), ['Turn off Blind spots', 1])
+})
+
+test('the same corner is the same place, whatever canvas it was rounded on', () => {
+  const idle = { x: 776.5, y: 518, width: 247.5, height: 217 }
+  assert.ok(samePlace(idle, idle))
+  assert.ok(samePlace({ x: 778, y: 517, width: 246, height: 219 }, idle))
+  assert.ok(!samePlace({ ...idle, x: 0 }, idle))
+  assert.ok(!samePlace({ ...idle, width: 200 }, idle))
+  assert.ok(!samePlace(undefined, idle))
+  assert.ok(!samePlace(idle, undefined))
 })

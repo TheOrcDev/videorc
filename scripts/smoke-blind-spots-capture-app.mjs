@@ -69,6 +69,7 @@ import {
   judgeGrabPass,
   judgeRefusedPass,
   placeFailures,
+  samePlace,
   startPatiently,
   strangeSources,
   takeFiles,
@@ -88,7 +89,6 @@ import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 
 const SAMPLE = { width: 320, height: 180 }
 const BEFORE_MS = 1500
-const AFTER_MS = 3000
 /** Longer than this to light up, and the clip is over. */
 const LIGHT_MS = 2000
 /**
@@ -97,6 +97,7 @@ const LIGHT_MS = 2000
  */
 const SLOW = process.env.VIDEORC_BLIND_SPOTS_CAPTURE_SLOW === '1'
 const PATIENCE = SLOW ? 4 : 1
+const AFTER_MS = 3000 * (SLOW ? 2 : 1)
 /** The owner agrees to clips of about six seconds. */
 const MAX_CLIP_MS = 7500 * PATIENCE
 const NAME = 'smoke:blind-spots-capture'
@@ -461,19 +462,25 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
  * and still follows a changed layout.
  */
 async function followsAtRest({ command, configure, state, idle }) {
-  const spotOf = (now) => JSON.stringify(now.status?.spots?.[0]?.covered ?? null)
+  const spotOf = (now) => now.status?.spots?.[0]?.covered
+  const seen = (now) => `${now.lit ? 'lit' : 'dark'} at ${JSON.stringify(spotOf(now) ?? null)}`
   await command('open-tab', { tab: 'library' })
   // Longer than the Preview takes to rest (REST_AFTER, 1 s).
   await sleep(2500)
   const resting = await state()
-  if (!resting.lit || spotOf(resting) !== spotOf(idle))
-    throw new Error(`on: on another page the outline is ${resting.lit ? 'elsewhere' : 'dark'}`)
+  if (!resting.lit || !samePlace(spotOf(resting), spotOf(idle)))
+    throw new Error(`on: on another page the outline is ${seen(resting)}, it was ${seen(idle)}`)
   const corner = async (cameraCorner) => {
     await configure({ layout: { cameraCorner } })
+    let last = null
     return until('the outline to follow the camera', async () => {
-      const now = await state()
-      const moved = spotOf(now) !== spotOf(idle)
-      return now.lit && moved === (cameraCorner === 'top-left') ? now : null
+      last = await state()
+      const back = samePlace(spotOf(last), spotOf(idle))
+      return last.lit && spotOf(last) && back === (cameraCorner === 'bottom-right')
+    }).catch((error) => {
+      throw new Error(
+        `on: ${error.message} to ${cameraCorner}: ${seen(last)}, at first ${seen(idle)}`
+      )
     })
   }
   await corner('top-left')
