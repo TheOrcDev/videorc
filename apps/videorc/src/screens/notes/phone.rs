@@ -676,6 +676,7 @@ mod tests {
             let queue = Arc::new(PublishQueue::new());
             let attempts = Arc::new(AtomicUsize::new(0));
             let delivered = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+            let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
             let done_notify = Arc::new(tokio::sync::Notify::new());
 
             let w_queue = queue.clone();
@@ -683,12 +684,14 @@ mod tests {
             let w_delivered = delivered.clone();
             let w_done = done_notify.clone();
             let worker = tokio::spawn(async move {
-                run_publish_worker(w_queue, Duration::from_millis(15), move |payload| {
+                run_publish_worker(w_queue, Duration::from_millis(1), move |payload| {
                     let attempts = w_attempts.clone();
                     let delivered = w_delivered.clone();
+                    let attempt_tx = attempt_tx.clone();
                     let done = w_done.clone();
                     async move {
                         let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = attempt_tx.send(n);
                         // Fail attempt 1 (last edit) and attempt 3 (new edit while playing).
                         if n == 1 || n == 3 {
                             return Err(());
@@ -707,7 +710,19 @@ mod tests {
                 full: Some(("Final edit before pause".into(), FontScale::Lg)),
                 prompter_wire: Some(json!({ "state": "paused", "placeChars": 5 })),
             });
-            tokio::time::timeout(Duration::from_secs(2), done_notify.notified())
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("attempt 1 in time"),
+                Some(1)
+            );
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("retry attempt 2 in time"),
+                Some(2)
+            );
+            tokio::time::timeout(Duration::from_secs(5), done_notify.notified())
                 .await
                 .expect("failed last update should retry and succeed");
             {
@@ -723,19 +738,23 @@ mod tests {
                 full: Some(("Edited during playback".into(), FontScale::Xl)),
                 prompter_wire: Some(json!({ "state": "playing", "placeChars": 0 })),
             });
-            // Wait until attempt 3 has failed, then push a position-only delta.
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while attempts.load(Ordering::SeqCst) < 3 {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-            })
-            .await
-            .expect("attempt 3 should run and fail");
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("attempt 3 should run and fail"),
+                Some(3)
+            );
             queue.push(PublishJob {
                 full: None,
                 prompter_wire: Some(json!({ "state": "playing", "placeChars": 20 })),
             });
-            tokio::time::timeout(Duration::from_secs(2), done_notify.notified())
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("upgraded attempt 4 in time"),
+                Some(4)
+            );
+            tokio::time::timeout(Duration::from_secs(5), done_notify.notified())
                 .await
                 .expect("upgraded delta should deliver");
             {
@@ -746,12 +765,16 @@ mod tests {
                 assert_eq!(got[1]["prompter"]["placeChars"], 20);
             }
 
-            // 3. Clearing while Notes turns off cancels pending retries and
-            // never leaks stale text.
-            let before = attempts.load(Ordering::SeqCst);
+            // 3. Clearing while Notes turns off leaves no queued job and
+            // triggers no further sends.
             queue.clear();
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            assert_eq!(attempts.load(Ordering::SeqCst), before);
+            assert!(queue.state.lock().unwrap().pending.is_none());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), attempt_rx.recv())
+                    .await
+                    .is_err(),
+                "no attempt should fire after clear"
+            );
 
             worker.abort();
         });
@@ -766,13 +789,16 @@ mod tests {
         rt.block_on(async {
             let queue = Arc::new(PublishQueue::new());
             let attempts = Arc::new(AtomicUsize::new(0));
+            let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
             let w_queue = queue.clone();
             let w_attempts = attempts.clone();
             let worker = tokio::spawn(async move {
-                run_publish_worker(w_queue, Duration::from_millis(10), move |_payload| {
+                run_publish_worker(w_queue, Duration::from_millis(1), move |_payload| {
                     let attempts = w_attempts.clone();
+                    let attempt_tx = attempt_tx.clone();
                     async move {
-                        attempts.fetch_add(1, Ordering::SeqCst);
+                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = attempt_tx.send(n);
                         Err(())
                     }
                 })
@@ -783,12 +809,29 @@ mod tests {
                 full: Some(("Dead backend".into(), FontScale::Md)),
                 prompter_wire: None,
             });
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            // 1 initial attempt + MAX_CONSECUTIVE_RETRIES retries = 4 total, then idle.
-            assert_eq!(
-                attempts.load(Ordering::SeqCst),
-                (MAX_CONSECUTIVE_RETRIES + 1) as usize
+            // Wait explicitly for 1 initial attempt + MAX_CONSECUTIVE_RETRIES retries.
+            let expected = (MAX_CONSECUTIVE_RETRIES + 1) as usize;
+            for step in 1..=expected {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                        .await
+                        .expect("expected retry attempt in time"),
+                    Some(step)
+                );
+            }
+            // Let the worker finish record_error for the final attempt, then
+            // verify it stops with no pending job and no further attempts.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(queue.state.lock().unwrap().pending.is_none());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), attempt_rx.recv())
+                    .await
+                    .is_err(),
+                "worker must stop after MAX_CONSECUTIVE_RETRIES"
             );
+            assert_eq!(attempts.load(Ordering::SeqCst), expected);
 
             // Clearing after an in-flight failure drops the retry completely.
             let generation = { queue.state.lock().unwrap().generation };
@@ -817,6 +860,7 @@ mod tests {
             let queue = Arc::new(PublishQueue::new());
             let attempts = Arc::new(AtomicUsize::new(0));
             let delivered = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+            let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
             let done_notify = Arc::new(tokio::sync::Notify::new());
 
             let w_queue = queue.clone();
@@ -824,12 +868,14 @@ mod tests {
             let w_delivered = delivered.clone();
             let w_done = done_notify.clone();
             let worker = tokio::spawn(async move {
-                run_publish_worker(w_queue, Duration::from_millis(10), move |payload| {
+                run_publish_worker(w_queue, Duration::from_millis(1), move |payload| {
                     let attempts = w_attempts.clone();
                     let delivered = w_delivered.clone();
+                    let attempt_tx = attempt_tx.clone();
                     let done = w_done.clone();
                     async move {
                         let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = attempt_tx.send(n);
                         // Fail all 4 attempts for Edit 1 (1..=4) AND the first
                         // attempt for Edit 2 (5); succeed on Edit 2's retry (6).
                         if n <= 5 {
@@ -847,11 +893,27 @@ mod tests {
                 full: Some(("First edit during outage".into(), FontScale::Md)),
                 prompter_wire: None,
             });
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(
-                attempts.load(Ordering::SeqCst),
-                (MAX_CONSECUTIVE_RETRIES + 1) as usize,
+            let expected_first = (MAX_CONSECUTIVE_RETRIES + 1) as usize;
+            for step in 1..=expected_first {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                        .await
+                        .expect("first edit attempt in time"),
+                    Some(step)
+                );
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                queue.state.lock().unwrap().pending.is_none(),
                 "first edit should exhaust its retry budget and stop"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), attempt_rx.recv())
+                    .await
+                    .is_err(),
+                "first edit must not exceed its retry budget"
             );
 
             // New edit arrives after retries were exhausted: its failure count
@@ -860,7 +922,19 @@ mod tests {
                 full: Some(("New edit after outage".into(), FontScale::Lg)),
                 prompter_wire: None,
             });
-            tokio::time::timeout(Duration::from_secs(2), done_notify.notified())
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("new edit attempt 5 in time"),
+                Some(5)
+            );
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("new edit retry attempt 6 in time"),
+                Some(6)
+            );
+            tokio::time::timeout(Duration::from_secs(5), done_notify.notified())
                 .await
                 .expect("new edit must get a fresh retry budget and succeed on retry");
             let got = delivered.lock().unwrap();
