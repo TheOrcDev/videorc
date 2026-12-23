@@ -173,9 +173,12 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_nv12_converter::tests::the_shader_converts_unless_the_video_processor_is_asked_for'
   ]),
   encoder: Object.freeze([
+    'encoder_bridge::tests::windows_d3d11_audio_start_ignores_a_picture_the_encoder_refused',
+    'encoder_bridge::tests::windows_d3d11_audio_starts_at_the_first_submitted_picture_not_the_first_output',
     'encoder_bridge::tests::windows_d3d11_primary_sequence_newer_only_for_unseen_publications',
     'encoder_bridge::tests::windows_d3d11_writer_carries_accepted_inputs_across_a_generation_replacement',
     'encoder_bridge::tests::windows_d3d11_writer_counts_the_inputs_media_foundation_took',
+    'encoder_bridge::tests::windows_d3d11_writer_fails_the_start_when_no_picture_ever_comes_out',
     'encoder_bridge::tests::windows_d3d11_writer_reports_session_totals_not_the_last_window',
     'windows_d3d11_device::runtime::encoder_worker_progress_tests::a_failed_worker_still_hands_over_the_inputs_it_took',
     'windows_d3d11_device::runtime::encoder_worker_progress_tests::windows_d3d11_writer_keeps_a_retired_generations_accepted_inputs',

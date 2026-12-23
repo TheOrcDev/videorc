@@ -8791,10 +8791,10 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
             // tick for good, and a 1080p30 take came up 3% short. The credit
             // came back 2-13 ms later on the GTX 1650 SUPER, so poll the
             // encoder and submit the newest frame at this tick's time.
-            let mut submission = (sequence, ticket);
+            let mut submission = (sequence, captured_at, ticket);
             let mut refused_since: Option<Instant> = None;
             loop {
-                let (sequence, ticket) = submission;
+                let (sequence, captured_at, ticket) = submission;
                 let submit_started_at = Instant::now();
                 let submitted = current_input.client.submit_encoder_texture(
                     ticket,
@@ -8805,6 +8805,22 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                 slot_loss.observe_submit(submit_started_at.elapsed());
                 match submitted {
                     Ok(progress) => {
+                        // #3322: audio sample zero is the first submitted
+                        // picture's own time, as on the CPU path. FFmpeg plays
+                        // that picture at zero (the encoder keeps submission
+                        // order and drops nothing), however long the encoder
+                        // holds it: taking the time when its access unit came
+                        // out put all sound that much ahead of the picture.
+                        let epoch = recording_epoch(captured_at, submit_started_at, frame_interval);
+                        if video_epoch.set(epoch).is_ok() {
+                            tracing::info!(
+                                role = ?current_input.role,
+                                picture_age_ms = submit_started_at
+                                    .saturating_duration_since(captured_at)
+                                    .as_millis() as u64,
+                                "Recording audio epoch established from the first D3D11 picture"
+                            );
+                        }
                         if let Some(previous) = last_submitted_sequence {
                             slot_loss.overwritten = slot_loss.overwritten.saturating_add(
                                 sequence.saturating_sub(previous).saturating_sub(1),
@@ -8902,11 +8918,11 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                                 break 'ticks;
                             }
                             // The refused ticket was released; lease the newest frame.
-                            let Some((sequence, _, ticket)) = current_input.latest_ticket() else {
+                            let Some(newest) = current_input.latest_ticket() else {
                                 pressure_skips = pressure_skips.saturating_add(1);
                                 break;
                             };
-                            submission = (sequence, ticket);
+                            submission = newest;
                             continue;
                         }
                         match wait_for_windows_d3d11_generation_replacement(
@@ -8951,7 +8967,6 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
 
         if !first_output_written && output_frames > 0 {
             first_output_written = true;
-            let _ = video_epoch.set(Instant::now());
             signal_encoder_bridge_startup(&mut startup_ready_tx, Ok(()));
         }
         if !first_output_written
@@ -11068,6 +11083,170 @@ mod tests {
         assert_eq!(stats.video_toolbox_output_frames, 2_939);
         assert_eq!(stats.video_toolbox_output_bytes, 38_044_000);
         assert_eq!(stats.output_queue_capacity_pressure_events, 112);
+    }
+
+    /// #3322: what one run of the real D3D11 writer over a fake encoder did.
+    #[cfg(target_os = "windows")]
+    struct WindowsD3d11WriterRun {
+        /// Audio sample zero, read when the writer reported its startup.
+        epoch: Option<Instant>,
+        startup: std::result::Result<(), String>,
+        /// Each picture offered to the encoder, in order: its own time, when
+        /// the encoder answered, and whether it took it.
+        offered: Vec<(Instant, Instant, bool)>,
+    }
+
+    /// Runs the real writer. The encoder holds `held_pictures` before its
+    /// first access unit and refuses the first `refusals` pictures; a newer
+    /// picture is published with every answer.
+    #[cfg(target_os = "windows")]
+    fn run_windows_d3d11_writer(held_pictures: usize, refusals: usize) -> WindowsD3d11WriterRun {
+        use crate::compositor::{CompositorFrameExportHandle, CompositorPixelFormat};
+        use crate::windows_d3d11_device::*;
+
+        const GENERATION: u64 = 1;
+        const ROLE: WindowsD3d11MediaRole = WindowsD3d11MediaRole::Record;
+        let selection = WindowsDxgiOutputSelection {
+            adapter_luid: DxgiAdapterLuid::from_u64(7),
+            output_index: 0,
+        };
+        let store: CompositorFrameStore =
+            Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
+        let publish = {
+            let store = store.clone();
+            let (release_sender, releases) =
+                WindowsD3d11TextureLeaseReleaseSender::bounded(8).unwrap();
+            move |sequence: u64| {
+                while releases.try_recv().is_ok() {}
+                let ticket = WindowsD3d11TextureLeaseTicket::new(
+                    WindowsD3d11TextureLeaseMetadata {
+                        generation: GENERATION,
+                        lease_id: WindowsD3d11TextureLeaseId::from_u64(sequence),
+                        adapter_luid: selection.adapter_luid,
+                        width: 64,
+                        height: 36,
+                        format: WindowsD3d11TextureFormat::Nv12,
+                        sequence,
+                        synchronization: WindowsD3d11SynchronizationToken {
+                            generation: GENERATION,
+                            fence_value: sequence,
+                        },
+                        role: ROLE,
+                    },
+                    release_sender.clone(),
+                )
+                .unwrap();
+                let captured_at = Instant::now();
+                store.lock().unwrap().publish_with_metadata(
+                    sequence,
+                    64,
+                    36,
+                    CompositorPixelFormat::d3d11_nv12(64, 36),
+                    CompositorFrameExportHandle::d3d11_texture(ticket),
+                    captured_at,
+                    Vec::new(),
+                );
+                captured_at
+            }
+        };
+        let offered = Arc::new(StdMutex::new(Vec::new()));
+        let mut newest = publish(1);
+        let client = {
+            let offered = offered.clone();
+            fake_encoder_media_client(
+                ROLE,
+                selection,
+                GENERATION,
+                held_pictures,
+                move |sequence| {
+                    let mut offered = offered.lock().unwrap();
+                    let taken = offered.len() >= refusals;
+                    offered.push((newest, Instant::now(), taken));
+                    newest = publish(sequence + 1);
+                    taken
+                },
+            )
+        };
+        let input = WindowsD3d11EncoderTicketSource::without_pump(client, store, ROLE, GENERATION);
+        let fifo_path =
+            std::env::temp_dir().join(format!("videorc-d3d11-epoch-{}", uuid::Uuid::new_v4()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let video_epoch = Arc::new(OnceLock::new());
+        let (startup_ready_tx, startup_ready_rx) = oneshot::channel();
+        let (diagnostics_tx, _diagnostics_rx) = watch::channel(None);
+        let params = WindowsD3d11RecordingWriterParams {
+            session_id: "d3d11-epoch".to_string(),
+            target_fps: 30,
+            fifo: File::create(&fifo_path).unwrap(),
+            input,
+            stop: stop.clone(),
+            terminal_failure: Arc::default(),
+            startup_ready_tx: Some(startup_ready_tx),
+            diagnostics_tx,
+            diagnostics_context: EncoderBridgeDiagnosticsContext::shared(),
+            video_epoch: video_epoch.clone(),
+            accounts_session_frames: false,
+        };
+        let writer = thread::spawn(move || write_windows_d3d11_recording_frames(params));
+        // The writer always answers: its first access unit, or its own
+        // startup deadline.
+        let startup = startup_ready_rx.blocking_recv().unwrap();
+        let epoch = video_epoch.get().copied();
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        let _ = std::fs::remove_file(&fifo_path);
+        let offered = offered.lock().unwrap().clone();
+        WindowsD3d11WriterRun {
+            epoch,
+            startup,
+            offered,
+        }
+    }
+
+    /// #3322: all sound sat about 100 ms before the picture in D3D11 takes,
+    /// because audio sample zero was the moment the encoder gave out its
+    /// first access unit. It is the first submitted picture's own time,
+    /// however many pictures the encoder holds first.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_d3d11_audio_starts_at_the_first_submitted_picture_not_the_first_output() {
+        for held_pictures in [0, 3, 12] {
+            let run = run_windows_d3d11_writer(held_pictures, 0);
+            assert_eq!(run.startup, Ok(()));
+            assert!(run.offered.len() > held_pictures);
+            let (captured_at, taken_at, _) = run.offered[0];
+            let epoch = run.epoch.expect("audio sample zero");
+            assert!(
+                (captured_at..=taken_at).contains(&epoch),
+                "{held_pictures} held: sound starts {:?} after the first picture was taken",
+                epoch.saturating_duration_since(taken_at)
+            );
+        }
+    }
+
+    /// #3322: a refused first picture never reaches the file, so it must not
+    /// set audio sample zero; the newer one the encoder takes does.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_d3d11_audio_start_ignores_a_picture_the_encoder_refused() {
+        let run = run_windows_d3d11_writer(3, 2);
+        assert_eq!(run.startup, Ok(()));
+        let (captured_at, taken_at, _) = *run
+            .offered
+            .iter()
+            .find(|(_, _, taken)| *taken)
+            .expect("a taken picture");
+        assert!((captured_at..=taken_at).contains(&run.epoch.expect("audio sample zero")));
+    }
+
+    /// #3322: an encoder that never gives out a picture still fails the
+    /// start; an early audio sample zero does not turn it into a take.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_d3d11_writer_fails_the_start_when_no_picture_ever_comes_out() {
+        let run = run_windows_d3d11_writer(usize::MAX, 0);
+        let error = run.startup.expect_err("no access unit, no take");
+        assert!(error.contains("startup access unit"), "{error}");
     }
 
     #[test]
