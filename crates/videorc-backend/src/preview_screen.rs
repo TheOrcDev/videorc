@@ -5753,7 +5753,23 @@ fn followed_window_capture_request(
         capture_request.requested_width,
         capture_request.requested_height,
     );
-    (size.0 >= 1.0 && size.1 >= 1.0 && wanted != running).then_some(capture_request)
+    (is_a_window_size(size) && wanted != running).then_some(capture_request)
+}
+
+/// W117: where a window is, from the window server's answer at this moment. A
+/// switch may use a list up to a second old (`listed`), and the window may have
+/// moved or been resized since. The list stands when the window server has no
+/// answer, or one without a size.
+#[cfg(any(target_os = "macos", test))]
+fn place_now(answer: Option<ScreenRect>, listed: ScreenRect) -> ScreenRect {
+    answer
+        .filter(|place| is_a_window_size((place.2, place.3)))
+        .unwrap_or(listed)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_a_window_size((width, height): (f64, f64)) -> bool {
+    width.is_finite() && height.is_finite() && width >= 1.0 && height >= 1.0
 }
 
 /// Plan 213 F2: the capture a running display's listed pixel size calls
@@ -9007,6 +9023,11 @@ mod macos {
                         Ok(NativeScreenCommand::Swap(request)) => {
                             let outcome =
                                 autoreleasepool(|_| swap_stream(&mut session, &request, &shared));
+                            // The wait was for the window before. The new one's
+                            // first frame starts its own.
+                            if outcome.is_ok() {
+                                window_settles_at = None;
+                            }
                             let _ = request.reply.send(outcome);
                         }
                         Ok(NativeScreenCommand::Resize(request)) => {
@@ -9389,18 +9410,18 @@ mod macos {
                 // real pixels via the containing display's point→pixel scale,
                 // mirroring the display path's pixel_width intent (see
                 // display_capture_dimensions).
-                let scale = window_backing_scale(content, &frame);
-                // W117: a switch may use a list up to a second old, and the
-                // window may have been resized since.
-                let (width, height) = crate::screen_capture::macos::window_place(window_id)
-                    .map_or((frame.size.width, frame.size.height), |place| {
-                        (place.2, place.3)
-                    });
+                // W117: the size, the scale and the place its frames are known
+                // by after a switch all come from where the window is now.
+                let place = place_now(
+                    crate::screen_capture::macos::window_place(window_id),
+                    screen_rect_of(&frame),
+                );
+                let scale = window_backing_scale(content, place);
                 Ok(SelectedContent {
-                    source_width: points_to_pixels(width, scale),
-                    source_height: points_to_pixels(height, scale),
+                    source_width: points_to_pixels(place.2, scale),
+                    source_height: points_to_pixels(place.3, scale),
                     filter,
-                    screen_rect: Some(screen_rect_of(&frame)),
+                    screen_rect: Some(place),
                     matched_protected_window_ids: None,
                 })
             }
@@ -10591,15 +10612,12 @@ mod macos {
     // space). Falls back to the first display's scale, then 1.0 — a wrong 1.0
     // only reproduces the old too-soft behavior, never an upscaled capture,
     // because choose_preview_dimensions still clamps at the source size.
-    fn window_backing_scale(
-        content: &SCShareableContent,
-        window_frame: &objc2_core_foundation::CGRect,
-    ) -> f64 {
+    fn window_backing_scale(content: &SCShareableContent, place: ScreenRect) -> f64 {
         let displays = unsafe { content.displays() };
         let displays = displays.iter().map(|display| unsafe {
             (display.displayID(), display.width() as f64, display.frame())
         });
-        scale_of_display_under(screen_rect_of(window_frame), displays)
+        scale_of_display_under(place, displays)
     }
 
     /// [`window_backing_scale`] for a window at `place` now, without a list of
@@ -11032,6 +11050,29 @@ mod tests {
                 "{window:?} at {scale}x"
             );
             assert_eq!(request.requested_fps, 60);
+        }
+    }
+
+    /// A switch takes the window's place of this moment over the list's, as a
+    /// whole: its frames are told apart by that place.
+    #[test]
+    fn a_switch_takes_the_window_where_it_is_now() {
+        let listed = (100.0, 80.0, 960.0, 656.0);
+        let resized = (100.0, 80.0, 640.0, 392.0);
+        assert_eq!(place_now(Some(resized), listed), resized);
+        assert_eq!(place_now(None, listed), listed);
+        for (width, height) in [
+            (0.0, 0.0),
+            (0.5, 392.0),
+            (640.0, 0.0),
+            (f64::NAN, 392.0),
+            (640.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                place_now(Some((100.0, 80.0, width, height)), listed),
+                listed,
+                "{width}x{height}"
+            );
         }
     }
 

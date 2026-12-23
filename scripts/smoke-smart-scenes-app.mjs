@@ -675,7 +675,8 @@ try {
       const verdict = windowFillsPictureVerdict({ ...frame, window: { width, height } })
       failures.push(...verdict.failures)
       const shape = status.requestedWidth / status.requestedHeight
-      if (Math.abs(shape - width / height) > 0.01)
+      // A status without a size must fail too, not pass as NaN.
+      if (!Number.isFinite(shape) || Math.abs(shape - width / height) > 0.01)
         failures.push(
           `the capture is ${status.requestedWidth}x${status.requestedHeight} for a ${width}x${height} window`
         )
