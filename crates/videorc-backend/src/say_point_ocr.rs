@@ -129,7 +129,11 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
     if !on_air(state).await {
         return Named::OffAir;
     }
-    let view = match crate::screen_frames::read_latest_screen(state).await {
+    let screen = match crate::screen_frames::screen_in_scene(state).await {
+        Ok(screen) => screen,
+        Err(refused) => return Named::Refused(refused),
+    };
+    let view = match screen.readable_frame() {
         Ok(view) => view,
         Err(refused) => return Named::Refused(refused),
     };
@@ -152,10 +156,6 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
     if !read.still_shown {
         return Named::Refused(Refused::Hidden);
     }
-    // The scene left the screen during the read (Off, Camera only): the same.
-    if let Err(refused) = crate::screen_frames::screen_in_scene(state).await {
-        return Named::Refused(refused);
-    }
     let pointer = control.latest_pointer().map(|point| (point.x, point.y));
     let found = crate::say_point_match::find(&query, &lines, pointer);
     drop(lines);
@@ -164,6 +164,12 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
     }
     if !on_air(state).await {
         return Named::OffAir;
+    }
+    // The last look before the mark: the scene left this screen during the
+    // read (Off, Camera only), or shows another one, where these places mean
+    // nothing.
+    if let Err(refused) = crate::screen_frames::still_in_scene(state, &screen).await {
+        return Named::Refused(refused);
     }
     match found {
         Some(rect) => {

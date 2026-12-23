@@ -24717,7 +24717,7 @@ mod tests {
     /// scene (plan 231 D18), or just being ended by Screen Off.
     #[tokio::test]
     async fn the_screen_is_read_only_while_the_scene_shows_it() {
-        use crate::screen_frames::{Refused, read_latest_screen, screen_in_scene};
+        use crate::screen_frames::{Refused, read_latest_screen, screen_in_scene, still_in_scene};
         const SCREEN: &str = "screen:1";
         let state = test_state();
         assert!(matches!(
@@ -24762,6 +24762,30 @@ mod tests {
             Ok(())
         );
         assert!(read_latest_screen(&state).await.is_ok());
+        // What was read stands only while that very capture is shown.
+        let read_from = screen_in_scene(&state).await.expect("the shown screen");
+        assert_eq!(still_in_scene(&state, &read_from).await, Ok(()));
+        assert_eq!(
+            shows(LayoutPreset::CameraOnly, Some(SCREEN)).await,
+            Err(Refused::NotInScene)
+        );
+        assert_eq!(
+            still_in_scene(&state, &read_from).await,
+            Err(Refused::NotInScene)
+        );
+        // Another screen took its place, in the scene and in the capture.
+        crate::preview_screen::test_install_live_screen_generation(
+            &state, "screen:2", 2, 1, &video,
+        )
+        .await;
+        assert_eq!(
+            shows(LayoutPreset::ScreenCamera, Some("screen:2")).await,
+            Ok(())
+        );
+        assert_eq!(
+            still_in_scene(&state, &read_from).await,
+            Err(Refused::NotInScene)
+        );
         // No scene at all.
         state.compositor.lock().await.scene = None;
         assert!(matches!(

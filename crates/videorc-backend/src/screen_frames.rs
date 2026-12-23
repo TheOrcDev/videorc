@@ -324,6 +324,18 @@ pub(crate) async fn screen_in_scene(
     shown.then_some(source).ok_or(Refused::NotInScene)
 }
 
+/// Whether the scene in use still shows the very capture that was read: not
+/// another screen or window that took its place meanwhile.
+pub(crate) async fn still_in_scene(
+    state: &AppState,
+    read_from: &crate::preview_screen::PreviewScreenFrameSource,
+) -> Result<(), Refused> {
+    let now = screen_in_scene(state).await?;
+    (now.source_key() == read_from.source_key() && now.generation() == read_from.generation())
+        .then_some(())
+        .ok_or(Refused::NotInScene)
+}
+
 /// BT.709 luma in integer weights that sum to 256.
 fn bt709_luma(r: u8, g: u8, b: u8) -> u8 {
     ((54 * u32::from(r) + 183 * u32::from(g) + 19 * u32::from(b) + 128) >> 8) as u8

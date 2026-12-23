@@ -1370,6 +1370,10 @@ pub struct Studio<B: StudioBackend> {
     stop_in_flight: Mutex<Option<InFlightStop>>,
     /// One exclusion request at a time, each with the newest list.
     exclusion_lock: tokio::sync::Mutex<()>,
+    /// Held while Screen Off's stop is on its way, and taken (after
+    /// `exclusion_lock`) before any screen start: a late stop never ends the
+    /// capture that On or a recording started after it.
+    screen_stop_lock: tokio::sync::Mutex<()>,
     /// The same for [`PROTECTED_WINDOWS_METHOD`], which never waits for a
     /// filter.
     protected_windows_lock: tokio::sync::Mutex<()>,
@@ -1622,6 +1626,7 @@ impl<B: StudioBackend> Studio<B> {
             start_lock: tokio::sync::Mutex::new(()),
             stop_lock: tokio::sync::Mutex::new(()),
             exclusion_lock: tokio::sync::Mutex::new(()),
+            screen_stop_lock: tokio::sync::Mutex::new(()),
             protected_windows_lock: tokio::sync::Mutex::new(()),
             camera_pick_lock: tokio::sync::Mutex::new(()),
             screen_privacy_presses: Default::default(),
@@ -2860,7 +2865,7 @@ impl<B: StudioBackend> Studio<B> {
         // S1.6b part 5a: the working sources against the list.
         self.reconcile_working_sources().await;
         if ask_again && result.is_ok() {
-            self.start_picked_screen_capture().await;
+            self.ask_screen_share_again().await;
         }
         result
     }
@@ -3573,6 +3578,7 @@ impl<B: StudioBackend> Studio<B> {
     /// (and takes a changed list in place).
     async fn prepare_session_capture(&self, sources: &SourceSelection, video: &VideoSettings) {
         let _one_at_a_time = self.exclusion_lock.lock().await;
+        drop(self.screen_stop_lock.lock().await);
         let request = {
             let mut inner = self.lock();
             inner.exclusion.session_video = Some(video.clone());
@@ -3615,9 +3621,22 @@ impl<B: StudioBackend> Studio<B> {
                 self.exclusion_lock.lock().await
             }
         };
-        if self.end_capture_when_off().await {
+        if self.session_holds_captures() || self.end_capture_when_off().await {
             return;
         }
+        self.start_selected_capture().await;
+    }
+
+    /// Refresh, for a Linux share that ended without a screen: asked again
+    /// in a recording too, where no pick could (P403).
+    async fn ask_screen_share_again(&self) {
+        let _one_at_a_time = self.exclusion_lock.lock().await;
+        drop(self.screen_stop_lock.lock().await);
+        self.start_selected_capture().await;
+    }
+
+    /// The selected screen's or window's start, `exclusion_lock` in hand.
+    async fn start_selected_capture(&self) {
         let request = {
             let inner = self.lock();
             let Connection::Connected { pid } = inner.connection else {
@@ -3632,11 +3651,18 @@ impl<B: StudioBackend> Studio<B> {
             .await;
     }
 
+    /// A recording or stream runs or is on its way: its captures are its own,
+    /// and no idle pick starts or ends one.
+    fn session_holds_captures(&self) -> bool {
+        self.session_owns_transport() || self.lock().session.start_pending()
+    }
+
     /// Ends the screen or window capture when Screen is Off and no recording
     /// or stream runs (a session ends its own once its switch to Off is
     /// confirmed). Answers whether that was so.
     async fn end_capture_when_off(&self) -> bool {
-        if self.session_owns_transport() {
+        let _before_any_start = self.screen_stop_lock.lock().await;
+        if self.session_holds_captures() {
             return false;
         }
         let off = {
