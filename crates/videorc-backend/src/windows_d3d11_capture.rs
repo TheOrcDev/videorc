@@ -237,8 +237,9 @@ pub(crate) fn open_capture_for_plan<D, W>(
         return Err(error);
     };
     tracing::warn!(
-        "Desktop Duplication could not open {}: {error}; capturing it through Windows Graphics Capture with the cursor drawn by Windows",
-        plan.selection.screen_id()
+        "Desktop Duplication could not open output {} on adapter {}: {error}; capturing it through Windows Graphics Capture with the cursor drawn by Windows",
+        plan.selection.output_index,
+        plan.selection.adapter_luid
     );
     open_wgc(fallback_plan)
         .map(|capture| {

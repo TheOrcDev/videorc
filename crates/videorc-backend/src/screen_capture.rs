@@ -2602,13 +2602,28 @@ mod tests {
 
     #[test]
     fn describes_windows_dxgi_display_detail() {
+        let mut display = crate::windows_displays::AttachedDisplay {
+            key: None,
+            adapter_index: 0,
+            adapter_luid: 0x3f1,
+            output_index: 1,
+            gdi_name: r"\\.\DISPLAY2".to_string(),
+            monitor: 1,
+            friendly_name: None,
+            adapter_name: Some("NVIDIA RTX".to_string()),
+            width: None,
+            height: None,
+        };
+        // The Windows smokes read the place from this line
+        // (`scripts/lib/windows-screen-id.mjs`).
         assert_eq!(
-            windows_dxgi_display_detail(Some("NVIDIA RTX"), r"\\.\DISPLAY1"),
-            r"Windows DXGI output \\.\DISPLAY1 on NVIDIA RTX."
+            windows_dxgi_display_detail(&display),
+            r"Windows DXGI output \\.\DISPLAY2 on NVIDIA RTX (adapter 00000000000003f1, output 1)."
         );
+        display.adapter_name = None;
         assert_eq!(
-            windows_dxgi_display_detail(None, r"\\.\DISPLAY1"),
-            r"Windows DXGI output \\.\DISPLAY1."
+            windows_dxgi_display_detail(&display),
+            r"Windows DXGI output \\.\DISPLAY2 on an unnamed GPU (adapter 00000000000003f1, output 1)."
         );
     }
 
