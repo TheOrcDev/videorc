@@ -527,6 +527,29 @@ test('plans, refuses mislabelled commit/version, uploads create-only, and enforc
     })
     assert.equal(gatedPass.required, true)
 
+    // Judging absent headers by the bytes is for the Linux candidate alone.
+    await assert.rejects(
+      () =>
+        assertStoredSymbolsForPublish({
+          platform: 'macos',
+          version: '0.39.12',
+          releaseId: '0.39.12-beta.1',
+          sourceCommit: COMMIT,
+          binaryIds,
+          targets,
+          transportFor,
+          inspect: async ({ artifact }) => ({
+            state: 'different',
+            contentType: artifact.contentType,
+            metadataSha256: null,
+            checksumSha256: null,
+            sha256: artifact.sha256,
+            sizeBytes: artifact.sizeBytes
+          })
+        }),
+      /archive check failed on fake .*: different/
+    )
+
     await assert.rejects(
       () =>
         assertStoredSymbolsForPublish({
@@ -621,7 +644,7 @@ test('Linux publisher gate verifies by build-time artifactSha256 without invokin
       releaseId: '0.39.12-beta.1',
       sourceCommit: COMMIT
     })
-    const seedFake = (objectKey, bytes, contentType) => {
+    const seedFake = (objectKey, bytes, contentType, meta = {}) => {
       const buf = Buffer.from(bytes)
       const digest = sha256(buf)
       mkdirSync(dirname(join(targetDir, objectKey)), { recursive: true })
@@ -635,7 +658,8 @@ test('Linux publisher gate verifies by build-time artifactSha256 without invokin
           contentType,
           etag: `"${digest.slice(0, 32)}"`,
           sha256: digest,
-          size: buf.length
+          size: buf.length,
+          ...meta
         })
       )
     }
@@ -677,6 +701,71 @@ test('Linux publisher gate verifies by build-time artifactSha256 without invokin
         }),
       /artifact SHA-256 mismatch/
     )
+
+    // The CI candidate uploader stores neither videorc-sha256 metadata nor a
+    // storage checksum (0.39.12's real envelope): the downloaded bytes decide.
+    const gate = () =>
+      assertStoredSymbolsForPublish({
+        platform: 'linux',
+        version: '0.39.12',
+        releaseId: '0.39.12-beta.1',
+        sourceCommit: COMMIT,
+        artifactSha256: appSha,
+        targets,
+        transportFor
+      })
+    const archiveKey = `${prefix}/${archiveName}`
+    const asCiStores = { sha256: null, checksumSha256: null }
+    const changed = Buffer.from(archiveBytes)
+    changed[0] ^= 1
+
+    seedFake(archiveKey, archiveBytes, 'application/gzip', asCiStores)
+    assert.equal((await gate()).required, true)
+
+    const refused = [
+      ['changed bytes', changed, 'application/gzip', asCiStores],
+      ['a cut archive', archiveBytes.subarray(1), 'application/gzip', asCiStores],
+      ['a longer archive', Buffer.concat([archiveBytes, changed]), 'application/gzip', asCiStores],
+      ['another content type', archiveBytes, 'application/zip', asCiStores],
+      [
+        'wrong metadata',
+        archiveBytes,
+        'application/gzip',
+        { ...asCiStores, sha256: 'f'.repeat(64) }
+      ],
+      [
+        'a wrong checksum',
+        archiveBytes,
+        'application/gzip',
+        { ...asCiStores, checksumSha256: Buffer.alloc(32, 1).toString('base64') }
+      ]
+    ]
+    for (const [what, bytes, contentType, meta] of refused) {
+      seedFake(archiveKey, bytes, contentType, meta)
+      await assert.rejects(gate, /archive check failed on fake:origin .*: different/, what)
+    }
+
+    rmSync(join(targetDir, archiveKey))
+    await assert.rejects(gate, /archive check failed on fake:origin .*: missing/)
+
+    // A manifest that names a file in public release space is refused even when
+    // that file holds the very bytes the manifest declares.
+    const manifestKey = `${prefix}/${SYMBOLS_MANIFEST_FILENAME}`
+    const publicKey = `releases/linux-beta/0.39.12-beta.1/${archiveName}`
+    seedFake(publicKey, archiveBytes, 'application/gzip')
+    const toRoot = '../'.repeat(prefix.split('/').length)
+    for (const name of [
+      `${toRoot}${publicKey}`,
+      publicKey,
+      'Videorc-0.39.12-linux-x64.AppImage',
+      undefined
+    ]) {
+      seedFake(manifestKey, JSON.stringify({ ...manifest, archive: name }), 'application/json')
+      await assert.rejects(gate, /unexpected linux symbols archive filename/, String(name))
+    }
+
+    rmSync(join(targetDir, manifestKey))
+    await assert.rejects(gate, /stored symbols manifest missing/)
   } finally {
     rmSync(targetDir, { recursive: true, force: true })
   }

@@ -983,6 +983,28 @@ export async function verifyPrivateSymbols({
 }
 
 /**
+ * Whether the stored archive is the one its manifest names. `inspect` downloads
+ * and hashes the whole object. The Linux archive is stored by
+ * `upload-linux-alpha-release.mjs`, which writes neither the
+ * `x-amz-meta-videorc-sha256` header nor a storage checksum, so `inspect` calls
+ * the right bytes "different". For Linux alone, headers that are absent are
+ * judged by the downloaded bytes; a header that is present and wrong still
+ * refuses.
+ */
+function storedSymbolsArchiveMatches({ platform, inspection, manifest }) {
+  if (inspection.state === 'identical') return true
+  return (
+    platform === 'linux' &&
+    inspection.state === 'different' &&
+    inspection.metadataSha256 === null &&
+    inspection.checksumSha256 === null &&
+    inspection.contentType === CONTENT_TYPES.linux &&
+    inspection.sha256 === manifest.archiveSha256 &&
+    inspection.sizeBytes === manifest.archiveSizeBytes
+  )
+}
+
+/**
  * Enforced pre-publish symbol gate called directly by the macOS, Windows, and
  * Linux GPUI publishers before their first write (on both `--upload` and
  * `--fake-target`). Exempts `0.39.11` and older by version
@@ -1089,6 +1111,9 @@ export async function assertStoredSymbolsForPublish({
         `refusing to publish ${platform} ${releaseId}: stored symbols on ${target.name} do not match final binaries${macBetaHint}:\n- ${verdict.problems.join('\n- ')}`
       )
     }
+    // The name comes from storage: one that is not a symbols archive (a path into
+    // public release space, an installer) never becomes a key.
+    assertSymbolsArchiveFilename(platform, manifest.archive)
     const archiveKey = `${prefix}/${manifest.archive}`
     const inspection = await inspect({
       artifact: {
@@ -1102,7 +1127,7 @@ export async function assertStoredSymbolsForPublish({
       config: target.config,
       transport
     })
-    if (inspection.state !== 'identical') {
+    if (!storedSymbolsArchiveMatches({ platform, inspection, manifest })) {
       throw new Error(
         `refusing to publish ${platform} ${releaseId}: stored symbols archive check failed on ${target.name} (${archiveKey}): ${inspection.state}`
       )
