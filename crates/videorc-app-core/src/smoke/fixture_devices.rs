@@ -29,6 +29,10 @@ pub const FIXTURE_CAMERA_ID: &str =
 /// Every fixture camera and microphone id.
 pub const FIXTURE_DEVICE_IDS: &[&str] = &[
     FIXTURE_CAMERA_ID,
+    "camera:avfoundation-native:766964656f72632d666978747572652d63616d6572612d31",
+    "camera:avfoundation-native:766964656f72632d666978747572652d63616d6572612d32",
+    "camera:avfoundation-native:766964656f72632d666978747572652d63616d6572612d33",
+    "camera:avfoundation-native:766964656f72632d666978747572652d63616d6572612d34",
     "parity-camera",
     "parity-microphone",
     "microphone:coreaudio:4294967295",

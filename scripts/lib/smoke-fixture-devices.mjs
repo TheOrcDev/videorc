@@ -8,6 +8,7 @@
  *
  * A fixture is known by its id, never its name: the dev fixture camera
  * (`VIDEORC_FIXTURE_CAMERA`, which the launcher lists for every debug launch),
+ * the numbered cameras beside it (`VIDEORC_FIXTURE_CAMERAS=1..4`, plan 279),
  * the room parity devices, and the backend's synthetic microphone and its
  * alternate.
  */
@@ -27,6 +28,10 @@ export const FIXTURE_CAMERA_ID =
 
 export const FIXTURE_DEVICE_IDS = Object.freeze([
   FIXTURE_CAMERA_ID,
+  'camera:avfoundation-native:766964656f72632d666978747572652d63616d6572612d31',
+  'camera:avfoundation-native:766964656f72632d666978747572652d63616d6572612d32',
+  'camera:avfoundation-native:766964656f72632d666978747572652d63616d6572612d33',
+  'camera:avfoundation-native:766964656f72632d666978747572652d63616d6572612d34',
   'parity-camera',
   'parity-microphone',
   'microphone:coreaudio:4294967295',
