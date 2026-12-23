@@ -1,51 +1,36 @@
-# Trial for #3404, never merged: with only Clips running, captions and Point
-# send nothing. The whole app on a hosted Mac, with a stand-in service, a test
-# microphone and a spoken test file. The control is 0.39.13, which must send.
-name: Trial 3404 only Clips
+# Trial for #3404, never merged: smoke:captions-live alone, several times, with
+# the programs run 51449028733 built (fix f7f1fbc4c, control 0.39.13).
+name: Trial 3404 captions live
 on:
   push:
     branches: [trial/3404-hosted-mac]
 permissions:
   contents: read
+  actions: read
 jobs:
-  only-clips:
+  captions-live:
     name: ${{ matrix.what }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - what: fix
-            sha: f7f1fbc4ca27921ff642e77e6f8a950d6fd210a9
-          - what: control
-            sha: ca821e2e97280cbddd74517b6e3fb83d939dba71
+        what: [fix, control]
     runs-on: macos-15
-    timeout-minutes: 110
+    timeout-minutes: 60
     env:
       VIDEORC_SMOKE_HOST_LOCK: '0'
       VIDEORC_SMOKE_MEMORY_CHECK: '0'
-      VIDEORC_SMOKE_BUILD_SLOTS: '0'
-      RUST_MIN_STACK: '8388608'
+      VIDEORC_APP: gpui
+      VIDEORC_GPUI_APP_BINARY: ${{ github.workspace }}/target/debug/Videorc
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          ref: ${{ matrix.sha }}
-          path: app-source
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Line tables only
-        run: |
-          mkdir -p "$HOME/.cargo"
-          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: rust
-          save-if: false
-          workspaces: |
-            .
-            app-source -> ../target
+          name: mac-kit-${{ matrix.what }}
+          path: ${{ runner.temp }}/kit
+          run-id: 51449028733
+          github-token: ${{ github.token }}
       - uses: pnpm/action-setup@v4
         with:
           version: 11.0.9
@@ -54,42 +39,18 @@ jobs:
         with:
           node-version: '24.6.0'
           cache: pnpm
-      - name: Build the app from the exact commit
-        timeout-minutes: 75
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      - run: |
+          mkdir -p target/debug && tar -xzf "$RUNNER_TEMP/kit/kit.tgz" -C target/debug
+          shasum -a 256 target/debug/Videorc target/debug/videorc-backend
+          command -v ffmpeg || brew install --quiet ffmpeg
+          pnpm install --frozen-lockfile
+      - name: Captions live, four times
         run: |
-          (command -v ffmpeg || brew install --quiet ffmpeg) &
-          cd app-source
-          [ "$(git rev-parse HEAD)" = "${{ matrix.sha }}" ]
-          cargo build -p videorc-backend --bin videorc-backend --bin videorc-mcp
-          cargo build -p videorc-app --bin Videorc
-          wait
-          ls -l "$CARGO_TARGET_DIR/debug/Videorc" "$CARGO_TARGET_DIR/debug/videorc-backend"
-          cd .. && pnpm install --frozen-lockfile
-      - run: tar -czf "$RUNNER_TEMP/kit.tgz" -C target/debug Videorc videorc-backend videorc-mcp
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mac-kit-${{ matrix.what }}
-          path: ${{ runner.temp }}/kit.tgz
-          retention-days: 2
-      - name: Only Clips, the whole app
-        id: clips
-        timeout-minutes: 20
-        run: bash scripts/check-3404/run.sh "$PWD/target/debug" "${{ matrix.what }}"
-      - name: Captions live smoke
-        if: ${{ !cancelled() && matrix.what == 'fix' && steps.clips.outcome != 'skipped' }}
-        timeout-minutes: 20
-        env:
-          VIDEORC_APP: gpui
-          VIDEORC_GPUI_APP_BINARY: ${{ github.workspace }}/target/debug/Videorc
-          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/captions-live
-        run: pnpm smoke:captions-live
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: only-clips-${{ matrix.what }}
-          # Printed lines and numbers only.
-          path: ${{ runner.temp }}/numbers
-          if-no-files-found: warn
-          retention-days: 7
+          bad=0
+          for n in 1 2 3 4; do
+            O="$RUNNER_TEMP/captions-live-$n"; mkdir -p "$O"
+            echo "=== try $n"
+            if VIDEORC_SMOKE_OUTPUT_DIR="$O" node scripts/smoke-captions-live-app.mjs; then echo "TRY $n: PASS"; else echo "TRY $n: FAIL"; bad=1
+              find "$O" -name 'backend.log' -exec tail -60 {} \; | cut -c1-260; fi
+          done
+          exit $bad

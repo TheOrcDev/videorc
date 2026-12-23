@@ -640,12 +640,34 @@ async function gpuiCaptionsPlatformReason(smoke) {
   }
 }
 
+var lookAgain = null
 async function setCaptionsMidSession(smoke, on) {
   if (gpuiApp) {
     const ui = createUiDriver(smoke)
     await ui.openTab('captions', { waitFor: { id: 'captions-enabled' } })
+    const look = async (when) =>
+      console.log(
+        `trial switch ${on ? 'on' : 'off'} ${when}: ${JSON.stringify({
+          checked: await ui.isChecked({ id: 'captions-enabled' }).catch((e) => e.message),
+          line: await ui.readText({ id: 'captions-switch-line' }).catch((e) => e.message),
+          status: await request(backend, timeoutMs, 'captions.status.get', {}).then((v) => [
+            v.state,
+            v.desiredEnabled,
+            v.reasonCode
+          ]),
+          recording: await request(backend, timeoutMs, 'recording.status', {}).then((v) => [
+            v.state,
+            v.replayOnly,
+            v.sessionId
+          ])
+        })}`
+      )
+    await look('before')
     if ((await ui.isChecked({ id: 'captions-enabled' })) !== on)
       await ui.click({ id: 'captions-enabled' })
+    await sleep(300)
+    await look('after')
+    lookAgain = look
     return
   }
   await smokeCommand(smoke, 'eval-js', {
@@ -1036,6 +1058,7 @@ async function waitForCaptionStatus(connection, predicate) {
     if (predicate(latest)) return latest
     await sleep(50)
   }
+  await lookAgain?.('at the timeout')
   throw new Error(`Timed out waiting for live caption status: ${JSON.stringify(latest)}`)
 }
 
