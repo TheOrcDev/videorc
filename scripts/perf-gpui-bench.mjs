@@ -485,7 +485,7 @@ function eventCounter(ws) {
 async function measureWindow(
   session,
   seconds,
-  { events, preview = false, front = 'main-window-focus' } = {}
+  { events, preview = false, front = 'main-window-focus', reading } = {}
 ) {
   await session.command(front).catch(() => undefined)
   await sleep(500)
@@ -498,12 +498,17 @@ async function measureWindow(
     if (linux) return linuxSnapshot([session.appPid, session.backendPid])
     return psSnapshot()
   }
+  // The phase's own reading spans the same time as the CPU's.
+  const readBefore = await reading?.()
+  const readAt = performance.now()
   const before = await snapshot()
   events?.start()
   const t0 = performance.now()
   await sleep(seconds * 1000)
   const after = await snapshot()
   const wall = (performance.now() - t0) / 1000
+  const readAfter = await reading?.()
+  const readSeconds = (performance.now() - readAt) / 1000
   const statesAfter = await session.command('main-window-state').catch(() => null)
   const renderSeconds = (performance.now() - renderStart) / 1000
   const eventStats = events?.stop(wall) ?? null
@@ -527,6 +532,7 @@ async function measureWindow(
     ...(progress ? { preview: progress } : {}),
     seconds: round(measurement.seconds, 1),
     redrawsPerSecond: renders,
+    ...(reading ? { reading: { before: readBefore, after: readAfter, seconds: readSeconds } } : {}),
     windowVisible: statesAfter?.visible ?? null,
     events: eventStats,
     load1: { before: loadBefore, after: load1() }
@@ -926,14 +932,17 @@ async function prompterPhase(session, args, events) {
     await session.command('notes-window-open')
     await sleep(500)
     if ((await play('state')).state !== wanted) await play('toggle')
-    await sleep(500)
-    const before = await play('state')
-    const from = performance.now()
-    const window = await measureWindow(session, args.recS, { events, front: 'notes-window-open' })
-    const after = await play('state')
-    const seconds = (performance.now() - from) / 1000
-    const failures = playWindowFailures({ before, after, wanted })
-    return { ...window, textRedraws: after.draws - before.draws, textSeconds: seconds, failures }
+    const { reading, ...window } = await measureWindow(session, args.recS, {
+      events,
+      front: 'notes-window-open',
+      reading: () => play('state')
+    })
+    return {
+      ...window,
+      textRedraws: reading.after.draws - reading.before.draws,
+      textSeconds: reading.seconds,
+      failures: playWindowFailures({ ...reading, wanted })
+    }
   }
   try {
     if ((await play('play')).asksFirst) await play('anyway')

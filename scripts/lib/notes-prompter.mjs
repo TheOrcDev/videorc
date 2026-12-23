@@ -41,9 +41,9 @@ export function placeFailures({ text, before, after, what }) {
 
 /**
  * Whether a window of the bench measured what it says: a Notes that paused by
- * itself costs nothing, and that is no pass.
+ * itself, or stood still for a part of it, costs less, and that is no pass.
  */
-export function playWindowFailures({ before, after, wanted }) {
+export function playWindowFailures({ before, after, seconds, wanted }) {
   const failures = [before, after]
     .filter((reading) => reading.state !== wanted)
     .map((reading) => `Notes is ${reading.state}, not ${wanted}`)
@@ -52,7 +52,11 @@ export function playWindowFailures({ before, after, wanted }) {
   if (wanted === 'playing') {
     if (!(moved > 0)) failures.push('the text did not move')
     if (!(draws > 0)) failures.push('playing drew nothing')
-  } else if (draws !== 0) failures.push(`it redrew ${draws} times while ${wanted}`)
+    failures.push(...paceFailures({ before, after, seconds }))
+  } else {
+    if (moved !== 0) failures.push(`the text moved ${moved} px while ${wanted}`)
+    if (draws !== 0) failures.push(`it redrew ${draws} times while ${wanted}`)
+  }
   return failures
 }
 
