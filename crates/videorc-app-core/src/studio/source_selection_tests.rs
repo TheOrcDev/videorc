@@ -12,6 +12,7 @@ fn device(id: &str, name: &str, kind: DeviceKind) -> Device {
         window_title: None,
         display_uuid: None,
         builtin: None,
+        only_known_display: None,
         id: id.to_string(),
         name: name.to_string(),
         kind,
@@ -628,4 +629,101 @@ fn share_choices_keep_unavailable_portal_entries_with_their_reason() {
 
     // No portal entries at all (macOS without sources): nothing to share.
     assert_eq!(share_choices(&[]), ShareChoices::default());
+}
+
+// ── a Windows screen is one monitor, never a position (0.39.14) ──────────
+
+const LEFT: &str = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+const RIGHT: &str = "screen:dxgi:monitor:ffeeddccbbaa99887766554433221100";
+const OLD_FIRST: &str = "screen:dxgi:0000000000012d99:0";
+
+fn picked(id: &str, name: &str) -> Value {
+    json!({ "screenId": id, "screenName": name })
+}
+
+#[test]
+fn an_unplugged_windows_monitor_is_missing_and_no_other_screen_stands_in() {
+    // The monitor left is listed first now, under the name the other one had.
+    let left_only_name = vec![device(RIGHT, "Display 1", DeviceKind::Screen)];
+    let next = reconcile(picked(LEFT, "Display 1"), &left_only_name);
+    assert_eq!(next.get("screenId"), None);
+    assert_eq!(next["wantedScreenId"], json!(LEFT));
+    let stand_in = source_stand_in(&next, SourceKind::Capture, &left_only_name).unwrap();
+    assert_eq!(stand_in_line(&stand_in), "Display 1 isn't connected");
+
+    // A scene switch during a recording changes nothing about that.
+    let held = reconcile_source_selection(
+        &next,
+        &left_only_name,
+        &ReconcileOptions {
+            hold_stand_ins: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    assert_eq!(held.get("screenId"), None);
+    assert_eq!(held["wantedScreenId"], json!(LEFT));
+
+    // Back: it is used again, in a recording too, for nothing stood in for it.
+    let both = vec![
+        device(LEFT, "Display 1", DeviceKind::Screen),
+        device(RIGHT, "Display 2", DeviceKind::Screen),
+    ];
+    for hold_stand_ins in [false, true] {
+        let back = reconcile_source_selection(
+            &next,
+            &both,
+            &ReconcileOptions {
+                hold_stand_ins,
+                ..ReconcileOptions::default()
+            },
+        );
+        assert_eq!(back["screenId"], json!(LEFT));
+        assert_eq!(back.get("wantedScreenId"), None);
+    }
+}
+
+#[test]
+fn reordered_and_identical_windows_monitors_keep_the_chosen_one() {
+    let reordered = vec![
+        device(RIGHT, "Acme 27", DeviceKind::Screen),
+        device(LEFT, "Acme 27", DeviceKind::Screen),
+    ];
+    let next = reconcile(picked(LEFT, "Acme 27"), &reordered);
+    assert_eq!(next["screenId"], json!(LEFT));
+    // The twin has the same name. A name is no monitor.
+    let twin = reconcile(picked(LEFT, "Acme 27"), &reordered[..1]);
+    assert_eq!(twin.get("screenId"), None);
+    let name_only = reconcile(json!({ "screenName": "Acme 27" }), &reordered);
+    assert_eq!(name_only["wantedScreenName"], json!("Acme 27"));
+}
+
+#[test]
+fn an_old_windows_screen_is_translated_once_or_asked_for_again() {
+    let mut only = device(RIGHT, "Acme 27", DeviceKind::Screen);
+    only.only_known_display = Some(true);
+    let next = reconcile(picked(OLD_FIRST, "Display 1"), &[only.clone()]);
+    assert_eq!(next["screenId"], json!(RIGHT));
+    assert_eq!(next["screenName"], json!("Acme 27"));
+    assert_eq!(next.get("wantedScreenId"), None);
+    // A new ID is one monitor: never translated to the only one here.
+    let new_id = reconcile(picked(LEFT, "Acme 27"), &[only]);
+    assert_eq!(new_id.get("screenId"), None);
+
+    // Another monitor is or was here: the old position could be either.
+    for list in [
+        vec![device(RIGHT, "Display 1", DeviceKind::Screen)],
+        vec![
+            device(LEFT, "Display 1", DeviceKind::Screen),
+            device(RIGHT, "Display 2", DeviceKind::Screen),
+        ],
+    ] {
+        let next = reconcile(picked(OLD_FIRST, "Display 1"), &list);
+        assert_eq!(next.get("screenId"), None);
+        assert_eq!(next["wantedScreenId"], json!(OLD_FIRST));
+        let stand_in = source_stand_in(&next, SourceKind::Capture, &list).unwrap();
+        assert_eq!(
+            stand_in_line(&stand_in),
+            "Choose your screen again. Videorc can't tell which one it was."
+        );
+    }
 }

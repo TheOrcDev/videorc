@@ -13,6 +13,7 @@ fn device(id: &str, kind: DeviceKind) -> Device {
         window_title: None,
         display_uuid: None,
         builtin: None,
+        only_known_display: None,
         id: id.into(),
         name: id.into(),
         kind,
@@ -366,4 +367,32 @@ fn a_scenes_unset_visual_sources_clear_the_current_ones() {
     assert_eq!(merged["testPattern"], true);
     assert_eq!(merged["microphoneId"], "mic", "not a visual source");
     assert!(merged.get("app").is_none());
+}
+
+#[test]
+fn a_saved_scene_on_windows_finds_its_monitor_or_none() {
+    const LEFT: &str = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+    const RIGHT: &str = "screen:dxgi:monitor:ffeeddccbbaa99887766554433221100";
+    let right = Device {
+        name: "Display 1".into(),
+        ..device(RIGHT, DeviceKind::Screen)
+    };
+    let missing = json!({"screenId": LEFT, "screenName": "Display 1"});
+    assert_eq!(scene_display(&missing, &[right.clone()]), None);
+    let visual = json!({"layout": default_layout(), "sources": missing, "background": null});
+    assert_eq!(with_scene_display(&visual, &[right.clone()]), visual);
+
+    // Saved by position: rewritten only when one monitor was ever here.
+    let old = json!({"screenId": "screen:dxgi:00000000000003f1:0", "screenName": "Display 1"});
+    assert_eq!(scene_display(&old, &[right.clone()]), None);
+    assert_eq!(scene_display_refresh(&old, &[right.clone()]), None);
+    let only = Device {
+        only_known_display: Some(true),
+        name: "Acme 27".into(),
+        ..right
+    };
+    assert_eq!(
+        scene_display_refresh(&old, &[only]),
+        Some((RIGHT.into(), "Acme 27".into(), None))
+    );
 }

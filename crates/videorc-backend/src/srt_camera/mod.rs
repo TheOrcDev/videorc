@@ -292,6 +292,7 @@ pub fn camera_device(state: &SrtInputState) -> Option<crate::protocol::Device> {
         window_title: None,
         display_uuid: None,
         builtin: None,
+        only_known_display: None,
         id: state.camera_id.clone(),
         name: state.camera_name.clone(),
         kind: crate::protocol::DeviceKind::Camera,

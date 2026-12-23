@@ -976,6 +976,7 @@ mod tests {
             window_title: None,
             display_uuid: None,
             builtin: None,
+            only_known_display: None,
             id: crate::linux_v4l2_camera::linux_v4l2_camera_id(path),
             name: name.to_string(),
             kind: crate::protocol::DeviceKind::Camera,
