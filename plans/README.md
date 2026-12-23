@@ -212,7 +212,9 @@
     Videorc, Quit Videorc), never a recording.
   - `StopOrigin::MenuBar` asks before ending a livestream; SF Symbols, red
     only while recording or on air; "Show Videorc in the menu bar" in
-    Settings → General, on by default.
+    Settings → General, on by default. Since 2026-12-23 the icon is
+    Videorc's own mark (`assets/brand/menu-bar/`), with a red dot while
+    recording and red waves on air.
   - Windows (`Shell_NotifyIconW`) and Linux (StatusNotifierItem over zbus)
     are follow-ups, with no `tray-icon` crate.
 - 2026-12-14: [Plan 263](263-screen-edge-light-ring.md), the owner's ask:
