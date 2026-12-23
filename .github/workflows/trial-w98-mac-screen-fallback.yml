@@ -1,28 +1,26 @@
-# Trial (W98), never merged: hosted macOS 15 proof + control for PR #3392.
-# Job A (`proof_pr3392`): runs on 8dc2af708's code:
-#   - 5 W98 4K 60 proof passes strictly against Videorc's published bundled
-#     FFmpeg 8.1.1 (sha256 verified from Videorc-0.39.14-mac-arm64.zip),
-#     including Pass 3 analyzer check (`verdict.pass`), Pass 4 real display,
-#     and Pass 5 virtual 2nd display (`CGVirtualDisplay`) + unplug refusal.
-#   - Headless `smoke:recording-studio` (`VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE=1`)
-#     using Homebrew FFmpeg on PATH / `VIDEORC_SMOKE_FFMPEG_PATH` and bundled
-#     FFmpeg 8.1.1 only in `VIDEORC_BUNDLED_FFMPEG_PATH`, with every skipped
-#     app/device smoke printed by name and why.
-# Job B (`control_e6f7489fb`): control run on `e6f7489fb` (0.39.15 without
-#   #3392) running the exact same headless `smoke:recording-studio` gates on
-#   the same kind of `macos-15` runner.
-# Uploads JSON/JSONL numbers only (no video, no screenshots).
-name: Trial W98 Mac Screen Fallback
+# Trial (W98), never merged: side-by-side `smoke:smart-scenes` comparison on
+# hosted macos-15 between PR #3392 (8dc2af708) and 0.39.15 control (e6f7489fb).
+#
+# Both jobs prebuild `videorc-backend` and the native preview addon before
+# running `smoke:smart-scenes` (avoiding the cold-compile 120s startup timeout
+# that prevented Job B from reaching `step switches` in run 51448998744), then
+# run two lines (up to 3 tries each if the app fails to reach `step switches`):
+#   Line 1: stock `smoke:smart-scenes` (`1280x720` fixture windows).
+#   Line 2: G7abz's `960x540` (exact 16:9 fitting inside the 1024x768 hosted
+#           screen without AppKit width clamping) as a runner-only patch,
+#           reverted immediately after.
+# Uploads JSON summaries only (no video, no screenshots).
+name: Trial W98 Mac Smart Scenes Comparison
 on:
   push:
     branches: [trial/w98-mac-screen-fallback]
 permissions:
   contents: read
 jobs:
-  proof_pr3392:
-    name: Job A - PR #3392 proof + headless studio gates (8dc2af708)
+  smart_scenes_pr3392:
+    name: Job A - smoke:smart-scenes on PR #3392 (8dc2af708)
     runs-on: macos-15
-    timeout-minutes: 150
+    timeout-minutes: 90
     env:
       RUST_MIN_STACK: '8388608'
     steps:
@@ -49,89 +47,103 @@ jobs:
         with:
           node-version: '24.6.0'
           cache: pnpm
-      - name: Stage published bundled FFmpeg 8.1.1 (sha256 verified)
+      - name: Install deps, Homebrew ffmpeg, and prebuild backend + native preview addon
+        timeout-minutes: 45
         run: |
           set -euo pipefail
-          ZIP="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
-          EXPECTED_SHA="8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30"
-          curl -fL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$ZIP"
-          ACTUAL_SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
-          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
-            echo "Published macOS app zip sha256 mismatch: expected $EXPECTED_SHA, got $ACTUAL_SHA" >&2
-            exit 1
-          fi
-          EXTRACT="$RUNNER_TEMP/published-app"
-          rm -rf "$EXTRACT"
-          ditto -x -k "$ZIP" "$EXTRACT"
-          mkdir -p "$PWD/vendor/ffmpeg"
-          rm -rf "$PWD/vendor/ffmpeg/current"
-          cp -R "$EXTRACT/Videorc.app/Contents/Resources/ffmpeg" "$PWD/vendor/ffmpeg/current"
-          chmod +x "$PWD/vendor/ffmpeg/current/bin/ffmpeg" "$PWD/vendor/ffmpeg/current/bin/ffprobe"
-          "$PWD/vendor/ffmpeg/current/bin/ffmpeg" -version
-      - name: Install JS deps, Homebrew ffmpeg (for studio gates), and build backend
-        timeout-minutes: 60
-        run: |
           (command -v ffmpeg || brew install --quiet ffmpeg) &
           brew_pid=$!
           pnpm install --frozen-lockfile
           cargo build -p videorc-backend --bin videorc-backend
+          pnpm build:native-preview-addon
           wait "$brew_pid"
           command -v ffmpeg
           ffmpeg -version | head -2
-      - name: Run hosted macOS W98 proof against bundled FFmpeg 8.1.1
-        id: w98_proof
-        timeout-minutes: 15
-        env:
-          VIDEORC_SMOKE_HOST_LOCK: '0'
-          VIDEORC_SMOKE_MEMORY_CHECK: '0'
-          VIDEORC_SMOKE_BUILD_SLOTS: '0'
-          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
-          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffprobe
-          VIDEORC_TRIAL_REPORT_PATH: ${{ runner.temp }}/w98-macos-hosted-proof.json
-        run: node scripts/trial-w98-macos-hosted-proof.mjs
-      - name: Run headless smoke:recording-studio gates and print skipped steps
-        if: ${{ !cancelled() }}
-        timeout-minutes: 60
-        env:
-          VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE: '1'
-          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
-          VIDEORC_BUNDLED_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffprobe
-          VIDEORC_RECORDING_STUDIO_RESULTS_DIR: ${{ runner.temp }}/recording-studio-pr3392
+          swift -e 'import AppKit; let s = NSScreen.main; print("NSScreen.main frame=", s?.frame ?? .zero, "visibleFrame=", s?.visibleFrame ?? .zero)'
+      - name: Line 1 - Stock smoke:smart-scenes (1280x720, up to 3 tries on startup timeout)
+        timeout-minutes: 20
         run: |
-          set -euo pipefail
-          # Remove this never-merged trial workflow file from the checkout so
-          # ci-rust-cache-workflow.test.mjs checks PR #3392's real workflow set.
-          rm -f .github/workflows/trial-w98-mac-screen-fallback.yml
+          set -uo pipefail
           export VIDEORC_SMOKE_FFMPEG_PATH="$(command -v ffmpeg)"
-          echo "Studio gates VIDEORC_SMOKE_FFMPEG_PATH=$VIDEORC_SMOKE_FFMPEG_PATH"
-          echo "Studio gates VIDEORC_BUNDLED_FFMPEG_PATH=$VIDEORC_BUNDLED_FFMPEG_PATH"
+          OUT_ROOT="$RUNNER_TEMP/pr3392-summaries/line1-stock-1280x720"
+          mkdir -p "$OUT_ROOT"
+          reached_switches=0
+          last_rc=1
+          for attempt in 1 2 3; do
+            dir="$RUNNER_TEMP/pr3392-stock-try${attempt}"
+            mkdir -p "$dir"
+            echo "=== PR #3392 Line 1 (stock 1280x720) attempt $attempt/3 ==="
+            pnpm smoke:smart-scenes -- --out "$dir"
+            last_rc=$?
+            if [[ -f "$dir/smart-scenes-summary.json" ]]; then
+              cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
+              has_switches="$(node -e "const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(s.steps && s.steps.switches ? 'yes' : 'no')" "$dir/smart-scenes-summary.json")"
+              echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
+              if [[ "$has_switches" == "yes" ]]; then
+                reached_switches=1
+                break
+              fi
+            else
+              echo "Attempt $attempt exit=$last_rc (no summary JSON)"
+            fi
+          done
+          echo "PR #3392 Line 1 final: reached_switches=$reached_switches exit=$last_rc"
+          exit "$last_rc"
+      - name: Line 2 - G7abz 960x540 (fits 16:9 inside 1024x768, up to 3 tries on startup timeout)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          export VIDEORC_SMOKE_FFMPEG_PATH="$(command -v ffmpeg)"
+          OUT_ROOT="$RUNNER_TEMP/pr3392-summaries/line2-960x540"
+          mkdir -p "$OUT_ROOT"
           node -e "
-            import('./scripts/lib/recording-studio-gates.mjs').then((m) => {
-              const headless = new Set(m.buildRecordingStudioGateSteps({ includeAppSmoke: false, includeDeviceSmoke: false }).map((s) => s.label));
-              const full = m.buildRecordingStudioGateSteps({ includeAppSmoke: true, includeDeviceSmoke: false });
-              const device = m.buildRecordingStudioGateSteps({ includeAppSmoke: true, includeDeviceSmoke: true });
-              const fullSet = new Set(full.map((s) => s.label));
-              console.log('=== Skipped app smokes (VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE=1: require interactive GUI/TCC session) ===');
-              for (const s of full) if (!headless.has(s.label)) console.log('SKIPPED: ' + s.label);
-              console.log('=== Skipped device smokes (require real macOS camera/mic hardware) ===');
-              for (const s of device) if (!fullSet.has(s.label)) console.log('SKIPPED: ' + s.label);
-            });
+            const fs = require('fs');
+            const p = 'scripts/smoke-smart-scenes-app.mjs';
+            let s = fs.readFileSync(p, 'utf8');
+            const before = s;
+            s = s.replaceAll('{ ...placement, width: 1280, height: 720 }', '{ ...placement, width: 960, height: 540 }');
+            s = s.replaceAll('{ x: 40, y: 40 }', '{ x: 20, y: 40 }');
+            s = s.replaceAll('{ x: 200, y: 230 }', '{ x: 50, y: 160 }');
+            if (s === before) throw new Error('Expected fixture window dimensions not found');
+            fs.writeFileSync(p, s);
           "
-          pnpm smoke:recording-studio -- --keep-going
+          git diff -- scripts/smoke-smart-scenes-app.mjs
+          reached_switches=0
+          last_rc=1
+          for attempt in 1 2 3; do
+            dir="$RUNNER_TEMP/pr3392-960x540-try${attempt}"
+            mkdir -p "$dir"
+            echo "=== PR #3392 Line 2 (960x540) attempt $attempt/3 ==="
+            pnpm smoke:smart-scenes -- --out "$dir"
+            last_rc=$?
+            if [[ -f "$dir/smart-scenes-summary.json" ]]; then
+              cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
+              has_switches="$(node -e "const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(s.steps && s.steps.switches ? 'yes' : 'no')" "$dir/smart-scenes-summary.json")"
+              echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
+              if [[ "$has_switches" == "yes" ]]; then
+                reached_switches=1
+                break
+              fi
+            else
+              echo "Attempt $attempt exit=$last_rc (no summary JSON)"
+            fi
+          done
+          git checkout -- scripts/smoke-smart-scenes-app.mjs
+          echo "PR #3392 Line 2 final: reached_switches=$reached_switches exit=$last_rc"
+          exit "$last_rc"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: w98-macos-hosted-proof-job-a
-          path: |
-            ${{ runner.temp }}/w98-macos-hosted-proof.json
-            ${{ runner.temp }}/recording-studio-pr3392/results.jsonl
+          name: w98-smart-scenes-pr3392-8dc2af708
+          path: ${{ runner.temp }}/pr3392-summaries
           if-no-files-found: warn
           retention-days: 7
 
-  control_e6f7489fb:
-    name: Job B - Control headless studio gates (e6f7489fb / 0.39.15)
+  smart_scenes_control_e6f7489fb:
+    name: Job B - smoke:smart-scenes control on 0.39.15 (e6f7489fb)
     runs-on: macos-15
-    timeout-minutes: 150
+    timeout-minutes: 90
     env:
       RUST_MIN_STACK: '8388608'
     steps:
@@ -160,51 +172,95 @@ jobs:
         with:
           node-version: '24.6.0'
           cache: pnpm
-      - name: Stage published bundled FFmpeg 8.1.1 (sha256 verified)
+      - name: Install deps, Homebrew ffmpeg, and prebuild backend + native preview addon
+        timeout-minutes: 45
         run: |
           set -euo pipefail
-          ZIP="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
-          EXPECTED_SHA="8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30"
-          curl -fL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$ZIP"
-          ACTUAL_SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
-          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
-            echo "Published macOS app zip sha256 mismatch: expected $EXPECTED_SHA, got $ACTUAL_SHA" >&2
-            exit 1
-          fi
-          EXTRACT="$RUNNER_TEMP/published-app"
-          rm -rf "$EXTRACT"
-          ditto -x -k "$ZIP" "$EXTRACT"
-          mkdir -p "$PWD/vendor/ffmpeg"
-          rm -rf "$PWD/vendor/ffmpeg/current"
-          cp -R "$EXTRACT/Videorc.app/Contents/Resources/ffmpeg" "$PWD/vendor/ffmpeg/current"
-          chmod +x "$PWD/vendor/ffmpeg/current/bin/ffmpeg" "$PWD/vendor/ffmpeg/current/bin/ffprobe"
-          "$PWD/vendor/ffmpeg/current/bin/ffmpeg" -version | head -2
-      - name: Install JS deps and Homebrew ffmpeg (for studio gates)
-        timeout-minutes: 30
-        run: |
           (command -v ffmpeg || brew install --quiet ffmpeg) &
           brew_pid=$!
           pnpm install --frozen-lockfile
+          cargo build -p videorc-backend --bin videorc-backend
+          pnpm build:native-preview-addon
           wait "$brew_pid"
           command -v ffmpeg
           ffmpeg -version | head -2
-      - name: Run headless smoke:recording-studio gates (control e6f7489fb)
-        timeout-minutes: 90
-        env:
-          VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE: '1'
-          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
-          VIDEORC_BUNDLED_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffprobe
-          VIDEORC_RECORDING_STUDIO_RESULTS_DIR: ${{ runner.temp }}/recording-studio-control
+          swift -e 'import AppKit; let s = NSScreen.main; print("NSScreen.main frame=", s?.frame ?? .zero, "visibleFrame=", s?.visibleFrame ?? .zero)'
+      - name: Line 1 - Stock smoke:smart-scenes (1280x720, up to 3 tries on startup timeout)
+        timeout-minutes: 20
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export VIDEORC_SMOKE_FFMPEG_PATH="$(command -v ffmpeg)"
-          echo "Control studio gates VIDEORC_SMOKE_FFMPEG_PATH=$VIDEORC_SMOKE_FFMPEG_PATH"
-          echo "Control studio gates VIDEORC_BUNDLED_FFMPEG_PATH=$VIDEORC_BUNDLED_FFMPEG_PATH"
-          pnpm smoke:recording-studio -- --keep-going
+          OUT_ROOT="$RUNNER_TEMP/control-summaries/line1-stock-1280x720"
+          mkdir -p "$OUT_ROOT"
+          reached_switches=0
+          last_rc=1
+          for attempt in 1 2 3; do
+            dir="$RUNNER_TEMP/control-stock-try${attempt}"
+            mkdir -p "$dir"
+            echo "=== Control e6f7489fb Line 1 (stock 1280x720) attempt $attempt/3 ==="
+            pnpm smoke:smart-scenes -- --out "$dir"
+            last_rc=$?
+            if [[ -f "$dir/smart-scenes-summary.json" ]]; then
+              cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
+              has_switches="$(node -e "const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(s.steps && s.steps.switches ? 'yes' : 'no')" "$dir/smart-scenes-summary.json")"
+              echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
+              if [[ "$has_switches" == "yes" ]]; then
+                reached_switches=1
+                break
+              fi
+            else
+              echo "Attempt $attempt exit=$last_rc (no summary JSON)"
+            fi
+          done
+          echo "Control e6f7489fb Line 1 final: reached_switches=$reached_switches exit=$last_rc"
+          exit "$last_rc"
+      - name: Line 2 - G7abz 960x540 (fits 16:9 inside 1024x768, up to 3 tries on startup timeout)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          export VIDEORC_SMOKE_FFMPEG_PATH="$(command -v ffmpeg)"
+          OUT_ROOT="$RUNNER_TEMP/control-summaries/line2-960x540"
+          mkdir -p "$OUT_ROOT"
+          node -e "
+            const fs = require('fs');
+            const p = 'scripts/smoke-smart-scenes-app.mjs';
+            let s = fs.readFileSync(p, 'utf8');
+            const before = s;
+            s = s.replaceAll('{ ...placement, width: 1280, height: 720 }', '{ ...placement, width: 960, height: 540 }');
+            s = s.replaceAll('{ x: 40, y: 40 }', '{ x: 20, y: 40 }');
+            s = s.replaceAll('{ x: 200, y: 230 }', '{ x: 50, y: 160 }');
+            if (s === before) throw new Error('Expected fixture window dimensions not found');
+            fs.writeFileSync(p, s);
+          "
+          git diff -- scripts/smoke-smart-scenes-app.mjs
+          reached_switches=0
+          last_rc=1
+          for attempt in 1 2 3; do
+            dir="$RUNNER_TEMP/control-960x540-try${attempt}"
+            mkdir -p "$dir"
+            echo "=== Control e6f7489fb Line 2 (960x540) attempt $attempt/3 ==="
+            pnpm smoke:smart-scenes -- --out "$dir"
+            last_rc=$?
+            if [[ -f "$dir/smart-scenes-summary.json" ]]; then
+              cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
+              has_switches="$(node -e "const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(s.steps && s.steps.switches ? 'yes' : 'no')" "$dir/smart-scenes-summary.json")"
+              echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
+              if [[ "$has_switches" == "yes" ]]; then
+                reached_switches=1
+                break
+              fi
+            else
+              echo "Attempt $attempt exit=$last_rc (no summary JSON)"
+            fi
+          done
+          git checkout -- scripts/smoke-smart-scenes-app.mjs
+          echo "Control e6f7489fb Line 2 final: reached_switches=$reached_switches exit=$last_rc"
+          exit "$last_rc"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: w98-macos-control-job-b-e6f7489fb
-          path: ${{ runner.temp }}/recording-studio-control/results.jsonl
+          name: w98-smart-scenes-control-e6f7489fb
+          path: ${{ runner.temp }}/control-summaries
           if-no-files-found: warn
           retention-days: 7
