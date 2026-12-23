@@ -9,10 +9,11 @@ permissions:
 jobs:
   capture:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 110
     env:
       VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED: '1'
       VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN: main
+      VIDEORC_BLIND_SPOTS_CAPTURE_SLOW: '1'
       VIDEORC_SMOKE_SKIP_PREBUILD: '1'
       VIDEORC_SMOKE_HOST_LOCK: '0'
       VIDEORC_SMOKE_MEMORY_CHECK: '0'
@@ -45,10 +46,10 @@ jobs:
           wait
           pnpm install --frozen-lockfile
       - name: Dry run
-        timeout-minutes: 12
+        timeout-minutes: 20
         run: VIDEORC_BLIND_SPOTS_CAPTURE_DRY=1 pnpm smoke:blind-spots-capture
       - name: The recording check
-        timeout-minutes: 15
+        timeout-minutes: 28
         env:
           VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/blind-spots
         run: pnpm smoke:blind-spots-capture
