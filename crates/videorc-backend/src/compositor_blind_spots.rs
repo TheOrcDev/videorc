@@ -506,7 +506,13 @@ pub struct DisplayGrab(Arc<BlindSpotsControl>);
 
 impl Drop for DisplayGrab {
     fn drop(&mut self) {
-        self.0.lock().grab.held -= 1;
+        let mut told = self.0.lock();
+        told.grab.held -= 1;
+        if told.grab.held == 0 {
+            // "Dark for a session" is over: the next look answers afresh.
+            told.status = None;
+            told.at = None;
+        }
     }
 }
 
