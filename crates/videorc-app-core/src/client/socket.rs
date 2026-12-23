@@ -431,6 +431,21 @@ impl BackendSocket {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, RpcError> {
+        self.request_with_turn(method, params, timeout, ()).await
+    }
+
+    /// [`Self::request_with_timeout`], dropping `turn` the moment the request
+    /// is in the outgoing queue (or gave up): whatever waits on `turn` is sent
+    /// after it. A first poll is not enough for that: while the queue is full
+    /// the request only waits for a place, and two that get theirs together
+    /// go in in whichever order their tasks wake.
+    pub async fn request_with_turn(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        turn: impl Send,
+    ) -> Result<Value, RpcError> {
         if self.closed_reason().is_some() {
             return Err(RpcError::not_connected(method));
         }
@@ -477,6 +492,7 @@ impl BackendSocket {
         };
         match tokio::time::timeout_at(deadline, outgoing.send(Message::text(text))).await {
             Ok(Ok(())) => {
+                drop(turn);
                 if let Ok(mut pending) = self.pending.lock()
                     && let Some(entry) = pending.get_mut(&id)
                 {

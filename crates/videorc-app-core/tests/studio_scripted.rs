@@ -13,6 +13,7 @@ use videorc_app_core::Logger;
 use videorc_app_core::client::methods::RemoteIntentAckParams;
 use videorc_app_core::client::{BackendEvent, RpcError};
 use videorc_app_core::studio::inspector::StartGates;
+use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
 use videorc_app_core::studio::session::READY_TO_START_MESSAGE;
 use videorc_app_core::studio::srt_input::GoOnPath;
 use videorc_app_core::studio::transport::{RecordButtonState, TransportView};
@@ -154,6 +155,11 @@ struct Script {
     takeovers: Vec<String>,
     sound_ids: Option<Vec<String>>,
     screen_hidden: bool,
+    /// Why it is hidden (`reason`), as the last hide said.
+    screen_hidden_for: Value,
+    /// A `screen.privacy.get` that read the state waits for a permit here
+    /// before its answer arrives; so does a hide or show that was sent.
+    privacy_answers_held: Option<Arc<Semaphore>>,
     remote_requests: Vec<(String, Value)>,
     /// Sidekick's settings (`cohost.settings.get`; none: not connected; a
     /// save merges its patch) and the plan (`entitlements.get`; none: not
@@ -167,6 +173,17 @@ struct Script {
 
 struct Scripted {
     script: Mutex<Script>,
+}
+
+impl Script {
+    /// `screen.privacy.*`'s answer.
+    fn screen_privacy(&self) -> Value {
+        let mut answer = json!({ "hidden": self.screen_hidden, "generation": 1 });
+        if !self.screen_hidden_for.is_null() {
+            answer["reason"] = self.screen_hidden_for.clone();
+        }
+        answer
+    }
 }
 
 impl Scripted {
@@ -593,6 +610,29 @@ impl StudioBackend for Scripted {
             .unwrap_or_else(|| Err(RpcError::not_connected(method)))
     }
 
+    /// Hide screen and Show screen, the only requests sent in turn.
+    async fn scene_request_with_turn(
+        &self,
+        method: &'static str,
+        params: Value,
+        turn: impl Send + 'static,
+    ) -> Result<Value, RpcError> {
+        assert!(matches!(method, "screen.hide" | "screen.show"));
+        let (answer, held) = {
+            let mut script = self.script.lock().unwrap();
+            script.screen_hidden = method == "screen.hide";
+            script.screen_hidden_for = params["reason"].clone();
+            script.remote_requests.push((method.to_string(), params));
+            (script.screen_privacy(), script.privacy_answers_held.clone())
+        };
+        // Sent; the answer is another matter.
+        drop(turn);
+        if let Some(held) = held {
+            held.acquire().await.unwrap().forget();
+        }
+        Ok(answer)
+    }
+
     /// S1.6b part 3b: a scene commit answers the committed scene at the next
     /// revision; the live proof's reads say it is drawn and on air.
     async fn scene_request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
@@ -602,6 +642,16 @@ impl StudioBackend for Scripted {
                 method,
                 "scene.layout.apply_preview" | "scene.layout.apply_live"
             );
+        if method == "screen.privacy.get" {
+            let (answer, held) = {
+                let script = self.script.lock().unwrap();
+                (script.screen_privacy(), script.privacy_answers_held.clone())
+            };
+            if let Some(held) = held {
+                held.acquire().await.unwrap().forget();
+            }
+            return Ok(answer);
+        }
         let gate = self.script.lock().unwrap().apply_gate.clone();
         if let (true, Some(gate)) = (applying, gate) {
             gate.acquire().await.unwrap().forget();
@@ -679,7 +729,7 @@ impl StudioBackend for Scripted {
                     .clone()
                     .ok_or_else(|| RpcError::not_connected(method))
             }
-            // A remote's banner and Hide screen keys.
+            // A remote's banner keys.
             "banners.list" => script
                 .banners
                 .clone()
@@ -692,12 +742,6 @@ impl StudioBackend for Scripted {
                     }
                     _ => Ok(json!({})),
                 }
-            }
-            "screen.privacy.get" => Ok(json!({ "hidden": script.screen_hidden, "generation": 1 })),
-            "screen.hide" | "screen.show" => {
-                script.remote_requests.push((method.to_string(), params));
-                script.screen_hidden = method == "screen.hide";
-                Ok(json!({ "hidden": script.screen_hidden, "generation": 2 }))
             }
             _ => Err(RpcError::not_connected(method)),
         }
@@ -8300,6 +8344,124 @@ async fn hide_screen_keys_hide_show_and_toggle_the_screen() {
             ("screen.show".to_string(), Value::Null),
         ]
     );
+}
+
+fn hide_request() -> (String, Value) {
+    ("screen.hide".to_string(), json!({ "reason": "you" }))
+}
+
+fn show_request() -> (String, Value) {
+    ("screen.show".to_string(), Value::Null)
+}
+
+/// Every press runs on its own task, so the runtime may start them in any
+/// order; the order they were pressed in is the order they go out in.
+#[tokio::test]
+async fn hide_and_show_presses_go_out_in_the_order_they_were_pressed() {
+    let (backend, studio) = remote_studio(|_| {}).await;
+    let (hide, show) = (studio.screen_privacy_turn(), studio.screen_privacy_turn());
+    // The later press's task runs first.
+    let (shown, hidden) = tokio::join!(
+        studio.press_screen_privacy(show, ScreenPrivacyPress::hidden(false)),
+        studio.press_screen_privacy(hide, ScreenPrivacyPress::hidden(true)),
+    );
+    assert!(shown.is_ok() && hidden.is_ok());
+    assert_eq!(remote_requests(&backend), [hide_request(), show_request()]);
+}
+
+/// A toggle reads the state first. A hide pressed while it reads goes out
+/// after what the toggle decided, never before it.
+#[tokio::test]
+async fn a_toggle_never_shows_the_screen_after_a_hide_pressed_later() {
+    let answers = Arc::new(Semaphore::new(0));
+    let (backend, studio) = remote_studio(|script| {
+        script.screen_hidden = true;
+        script.privacy_answers_held = Some(answers.clone());
+    })
+    .await;
+    let (toggle, hide) = (studio.screen_privacy_turn(), studio.screen_privacy_turn());
+    let (toggled, hidden, ()) = tokio::join!(
+        studio.press_screen_privacy(toggle, ScreenPrivacyPress::Toggle),
+        studio.press_screen_privacy(hide, ScreenPrivacyPress::hidden(true)),
+        async {
+            tokio::task::yield_now().await;
+            answers.add_permits(3);
+        },
+    );
+    assert!(toggled.is_ok() && hidden.is_ok());
+    assert_eq!(remote_requests(&backend), [show_request(), hide_request()]);
+}
+
+/// Two quick toggles on a hidden screen are a show, then a hide: the second
+/// reads what the first one left.
+#[tokio::test]
+async fn two_quick_toggles_undo_each_other() {
+    let answers = Arc::new(Semaphore::new(0));
+    let (backend, studio) = remote_studio(|script| {
+        script.screen_hidden = true;
+        script.privacy_answers_held = Some(answers.clone());
+    })
+    .await;
+    let (first, second) = (studio.screen_privacy_turn(), studio.screen_privacy_turn());
+    let (first, second, ()) = tokio::join!(
+        studio.press_screen_privacy(first, ScreenPrivacyPress::Toggle),
+        studio.press_screen_privacy(second, ScreenPrivacyPress::Toggle),
+        async {
+            tokio::task::yield_now().await;
+            answers.add_permits(4);
+        },
+    );
+    assert!(first.is_ok() && second.is_ok());
+    assert_eq!(remote_requests(&backend), [show_request(), hide_request()]);
+}
+
+/// A press follows the ones before it once they are sent; it never waits
+/// for the engine to answer them, and one that gave up holds nothing back.
+#[tokio::test]
+async fn a_press_never_waits_for_the_answer_to_the_one_before() {
+    let answers = Arc::new(Semaphore::new(0));
+    let (backend, studio) = remote_studio(|script| {
+        script.privacy_answers_held = Some(answers.clone());
+    })
+    .await;
+    drop(studio.screen_privacy_turn());
+    let (show, hide) = (studio.screen_privacy_turn(), studio.screen_privacy_turn());
+    let both = async {
+        tokio::join!(
+            studio.press_screen_privacy(show, ScreenPrivacyPress::hidden(false)),
+            studio.press_screen_privacy(hide, ScreenPrivacyPress::hidden(true)),
+        )
+    };
+    let unanswered = tokio::time::timeout(std::time::Duration::from_millis(50), both).await;
+    assert!(unanswered.is_err(), "nothing was answered yet");
+    assert_eq!(remote_requests(&backend), [show_request(), hide_request()]);
+}
+
+/// Follow shows the screen once the password manager is gone, but a hide the
+/// streamer pressed just before stays, though Follow has not heard of it.
+#[tokio::test]
+async fn follow_never_shows_the_screen_over_a_hide_the_streamer_pressed() {
+    let password_manager =
+        ScreenPrivacyPress::Hide(videorc_protocol::ScreenPrivacyReason::PasswordManager);
+    let (backend, studio) = remote_studio(|_| {}).await;
+    let press = |press| {
+        let turn = studio.screen_privacy_turn();
+        studio.press_screen_privacy(turn, press)
+    };
+    press(password_manager).await.unwrap();
+    press(ScreenPrivacyPress::hidden(true)).await.unwrap();
+    press(ScreenPrivacyPress::ShowAfterPasswordManager)
+        .await
+        .unwrap();
+    assert!(backend.script.lock().unwrap().screen_hidden);
+    remote_requests(&backend);
+    // Only the password manager's own hide is undone.
+    press(ScreenPrivacyPress::Show).await.unwrap();
+    press(password_manager).await.unwrap();
+    press(ScreenPrivacyPress::ShowAfterPasswordManager)
+        .await
+        .unwrap();
+    assert!(!backend.script.lock().unwrap().screen_hidden);
 }
 
 #[tokio::test]
