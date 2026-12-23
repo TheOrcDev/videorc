@@ -912,6 +912,8 @@ mod wayland {
         replay_latest: bool,
         /// The chrome's own buffers, likewise.
         chrome_released: Vec<bool>,
+        /// The newest first-picture callback the compositor answered.
+        first_shown: Option<u64>,
         /// The last occlusion probe the compositor answered ([`Occlusion`]).
         probe_answered: Option<u64>,
     }
@@ -1003,6 +1005,71 @@ mod wayland {
             if let wl_callback::Event::Done { .. } = event {
                 state.probe_answered = Some(state.probe_answered.unwrap_or_default().max(probe.0));
             }
+        }
+    }
+
+    /// The first picture after a map is on screen, with its position.
+    struct FirstShown(u64);
+
+    impl Dispatch<WlCallback, FirstShown> for State {
+        fn event(
+            state: &mut Self,
+            _: &WlCallback,
+            event: wl_callback::Event,
+            shown: &FirstShown,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { .. } = event {
+                state.first_shown = Some(state.first_shown.unwrap_or_default().max(shown.0));
+            }
+        }
+    }
+
+    /// Keeps the subsurface synchronised for its first picture after each map
+    /// so the first buffer and viewport destination commit atomically with the
+    /// parent window's `set_position`, then switches back to desync once the
+    /// compositor reports the picture shown. Sequence numbers ignore stale
+    /// callbacks from before an unmap.
+    struct FirstPictureSync {
+        armed: bool,
+        seq: u64,
+        pending: Option<u64>,
+    }
+
+    impl Default for FirstPictureSync {
+        fn default() -> Self {
+            Self {
+                armed: true,
+                seq: 0,
+                pending: None,
+            }
+        }
+    }
+
+    impl FirstPictureSync {
+        fn begin_first_picture(&mut self) -> Option<u64> {
+            if !self.armed {
+                return None;
+            }
+            self.armed = false;
+            self.seq += 1;
+            self.pending = Some(self.seq);
+            Some(self.seq)
+        }
+
+        fn on_shown(&mut self, seq: u64) -> bool {
+            if self.pending == Some(seq) {
+                self.pending = None;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn reset(&mut self) {
+            self.armed = true;
+            self.pending = None;
         }
     }
 
@@ -1180,6 +1247,7 @@ mod wayland {
         occlusion: Occlusion,
         parent_redraw: Option<tokio::sync::mpsc::Sender<()>>,
         parent_redraw_pending: bool,
+        first_sync: FirstPictureSync,
         wake_on_release: Option<ReleaseWake>,
     }
 
@@ -1247,13 +1315,21 @@ mod wayland {
                 occlusion: Occlusion::default(),
                 parent_redraw: None,
                 parent_redraw_pending: false,
+                first_sync: FirstPictureSync::default(),
                 wake_on_release: None,
             })
         }
 
-        /// Takes the probes the compositor answered and judges the one in
-        /// flight ([`Occlusion`]).
+        /// Takes the callbacks the compositor answered: returns the subsurface
+        /// to desync once its first mapped picture is on screen, and judges
+        /// the occlusion probe in flight ([`Occlusion`]).
         fn watch_occlusion(&mut self) {
+            if let Some(seq) = self.state.first_shown.take()
+                && self.first_sync.on_shown(seq)
+            {
+                self.subsurface.set_desync();
+                let _ = self.queue.flush();
+            }
             if let Some(seq) = self.state.probe_answered.take() {
                 self.occlusion.answered(seq);
             }
@@ -1276,6 +1352,7 @@ mod wayland {
                 let _ = redraw.try_send(());
             }
             if (self.mapping.can_present() && self.state.replay_latest)
+                || self.state.first_shown.is_some()
                 || self.state.probe_answered.is_some()
             {
                 return Ok(());
@@ -1375,8 +1452,9 @@ mod wayland {
 
         /// After a ring attaches (possibly with a new aspect ratio), update
         /// the subsurface position right away and ask the parent window to
-        /// commit it, so the first frame of a different-shaped recording
-        /// never flashes at the previous recording's offset.
+        /// commit it; `FirstPictureSync` holds the first buffer commit in
+        /// synchronised mode until that parent commit lands so the new shape
+        /// appears at its own offset.
         fn sync_position_for_ring(&mut self) {
             let Some(placement) = self.placement else {
                 return;
@@ -1414,6 +1492,9 @@ mod wayland {
             self.child.attach(None, 0, 0);
             self.viewport.set_destination(-1, -1);
             self.child.commit();
+            self.subsurface.set_desync();
+            self.first_sync.reset();
+            self.state.first_shown = None;
             let _ = self.queue.flush();
             self.occlusion.reset();
         }
@@ -1507,6 +1588,11 @@ mod wayland {
             }
             self.child
                 .damage_buffer(0, 0, info.width as i32, info.height as i32);
+            if let Some(seq) = self.first_sync.begin_first_picture() {
+                self.subsurface.set_sync();
+                self.child.frame(&self.queue.handle(), FirstShown(seq));
+                self.parent_redraw_pending = true;
+            }
             self.child.commit();
             true
         }
@@ -1882,6 +1968,23 @@ mod wayland {
             self.child.destroy();
             let _ = self.queue.flush();
         }
+    }
+
+    #[test]
+    fn first_picture_sync_arms_once_per_map_and_ignores_stale_callbacks() {
+        let mut sync = FirstPictureSync::default();
+        let first = sync.begin_first_picture().expect("first map arms sync");
+        assert_eq!(sync.begin_first_picture(), None, "second frame stays quiet");
+        // Unmap before the first callback lands, then map again.
+        sync.reset();
+        let second = sync.begin_first_picture().expect("remap re-arms sync");
+        assert_ne!(first, second);
+        assert!(
+            !sync.on_shown(first),
+            "stale callback from before unmap must not desync the new map"
+        );
+        assert!(sync.on_shown(second), "matching callback desyncs");
+        assert!(!sync.on_shown(second), "duplicate callback is a no-op");
     }
 
     #[test]
