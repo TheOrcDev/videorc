@@ -37,6 +37,10 @@ jobs:
         with:
           node-version: '24.6.0'
           cache: pnpm
+      - name: The test picture's program is good Swift
+        run: |
+          node -e "Promise.all(['screen-motion-stimulus', 'blind-spots-capture'].map((name) => import('./scripts/lib/' + name + '.mjs'))).then(([s, b]) => console.log(s.nativeStimulusSwift(false, { level: b.PICTURE_LEVEL, withoutMagenta: true, clock: b.PICTURE_CLOCK })))" > "$RUNNER_TEMP/stimulus.swift"
+          swiftc -typecheck "$RUNNER_TEMP/stimulus.swift"
       - name: Build
         timeout-minutes: 60
         run: |
