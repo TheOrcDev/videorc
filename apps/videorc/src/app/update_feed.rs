@@ -809,6 +809,8 @@ mod linux {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_millis(LINUX_UPDATE_NOTICE_TIMEOUT_MS))
+            // The changelog answers itself: a redirect is not our site.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(other)?;
         let mut response = client.get(url).send().await.map_err(|error| {

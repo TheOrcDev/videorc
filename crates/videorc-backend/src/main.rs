@@ -1037,6 +1037,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     {
         let entitlement_state = state.clone();
         tokio::spawn(async move {
+            web_host::ready().await;
             refresh_account_entitlements(&entitlement_state).await;
             let history_state = entitlement_state.clone();
             tokio::spawn(async move {
@@ -1049,6 +1050,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     {
         let discovery_state = state.clone();
         tokio::spawn(async move {
+            web_host::ready().await;
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
             loop {
                 tick.tick().await;
@@ -12673,7 +12675,7 @@ async fn handle_text_message_with_role(
         "webHost.get" => ServerResponse::ok(command.id, web_host::status()),
         "account.auth.begin_intent" => {
             // The browser page and the code exchange use the same host.
-            web_host::choose().await;
+            web_host::confirm().await;
             let web_origin =
                 (!cfg!(debug_assertions)).then(|| web_host::active_origin().to_string());
             let _account_transition = state.account_auth_transition.lock().await;
@@ -12805,6 +12807,7 @@ async fn handle_text_message_with_role(
             }
         }
         "account.windows_pilot_update_token" => {
+            web_host::ready().await;
             // Main's updater asks for a short-lived token that reads only the
             // Windows pilot feed. The account session never leaves the backend;
             // `null` means signed out, pilot closed, or the web was unreachable

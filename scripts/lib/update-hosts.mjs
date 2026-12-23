@@ -45,34 +45,51 @@ export async function readFrom(origin, path, { fetchImpl = fetch, keepText = fal
   }
 }
 
-const feedFiles = (text) => [...text.matchAll(/^\s*- url: (\S+)\s*$/gm)].map((match) => match[1])
+const feedFiles = (text) =>
+  [...text.matchAll(/^\s*- url: (\S+)\s*$/gm)].map((match) =>
+    match[1].replace(/^(['"])(.*)\1$/, '$2')
+  )
 
 /**
  * Compares every feed, the files it names and the changelog. `files: false`
  * skips the packages. Returns one row per path; a row that is not `ok` says why.
  */
 export async function compareUpdateHosts({ files = true, fetchImpl = fetch } = {}) {
-  const compare = async (path, keepText) => {
+  const compare = async (path, { keepText = false, mayBeOff = false } = {}) => {
     try {
       const [app, com] = await Promise.all(
         UPDATE_HOSTS.map((origin) => readFrom(origin, path, { fetchImpl, keepText }))
       )
       const same = app.status === com.status && app.sha256 === com.sha256
-      const published = app.status === 200 || app.status === 404
+      const published = (app.status === 200 && app.bytes > 0) || (mayBeOff && app.status === 404)
       const why = same
         ? published
           ? ''
-          : `both answered ${app.status}`
+          : `both answered ${app.status} with ${app.bytes} bytes`
         : `videorc.app ${app.status} ${app.sha256.slice(0, 12)}, videorc.com ${com.status} ${com.sha256.slice(0, 12)}`
-      return { path, ok: same && published, status: app.status, bytes: app.bytes, why, text: app.text }
+      return {
+        path,
+        ok: same && published,
+        status: app.status,
+        bytes: app.bytes,
+        why,
+        text: app.text
+      }
     } catch (error) {
       return { path, ok: false, status: 0, bytes: 0, why: error.message, text: '' }
     }
   }
   const rows = await Promise.all([
-    ...FEEDS.map(({ route, file }) => compare(`/api/updates/${route}${file}`, true)),
-    compare('/api/changelog', false)
+    ...FEEDS.map(({ route, file }) =>
+      compare(`/api/updates/${route}${file}`, { keepText: true, mayBeOff: true })
+    ),
+    compare('/api/changelog')
   ])
+  // One feed may be turned off for a rollback, never all of them.
+  FEEDS.forEach((_, index) => {
+    const allOff = rows.slice(0, FEEDS.length).every((row) => row.status === 404)
+    if (allOff) rows[index] = { ...rows[index], ok: false, why: 'every feed is off' }
+  })
   if (files) {
     const packages = new Set()
     FEEDS.forEach(({ route }, index) => {
@@ -85,9 +102,8 @@ export async function compareUpdateHosts({ files = true, fetchImpl = fetch } = {
     const queue = [...packages]
     const worker = async () => {
       for (let path = queue.shift(); path; path = queue.shift()) {
-        const row = await compare(path, false)
-        // A feed that names a file nobody can fetch is broken on both hosts.
-        rows.push(row.status === 404 ? { ...row, ok: false, why: 'named by the feed, not found' } : row)
+        const row = await compare(path)
+        rows.push(row)
       }
     }
     await Promise.all(Array.from({ length: 4 }, worker))

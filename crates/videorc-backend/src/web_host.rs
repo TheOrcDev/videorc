@@ -14,8 +14,12 @@ use videorc_protocol::web_hosts::{WEB_ORIGINS, is_unreachable};
 
 use crate::service_flags::{SERVICE_FLAGS_PATH, parse_service_flags};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// A choice ends within [`HEAD_START`] and one probe, 5 s: the app gives an
+/// account refresh 10 s, and the refresh itself still has to follow.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long the first host has before the second one is asked beside it.
+const HEAD_START: Duration = Duration::from_secs(1);
 const PROBE_MAX_BYTES: usize = 64 * 1024;
 
 /// The app hears a change (it opens Videorc's pages on the same host).
@@ -81,13 +85,28 @@ async fn probe(client: &reqwest::Client, origin: &str) -> Probe {
     }
 }
 
-/// The host to use, or `None` when neither could be told (offline): the
-/// caller keeps the one it has.
-async fn pick(client: &reqwest::Client, origins: [&str; 2]) -> Option<usize> {
-    if probe(client, origins[0]).await != Probe::Unreachable {
+/// The host to use, or `None` to keep `current`: neither could be told.
+///
+/// The first host is left only when it cannot be reached. Once left, it is
+/// taken back only when it answers as Videorc does, so a block page there
+/// never ends a sign-in or a show that works on the second.
+async fn pick(client: &reqwest::Client, origins: [&str; 2], current: usize) -> Option<usize> {
+    let mut first = std::pin::pin!(probe(client, origins[0]));
+    let (first, second) = match tokio::time::timeout(HEAD_START, &mut first).await {
+        Ok(first) => (first, None),
+        Err(_) => {
+            let (first, second) = tokio::join!(first, probe(client, origins[1]));
+            (first, Some(second))
+        }
+    };
+    if first == Probe::Videorc || (current == 0 && first == Probe::Other) {
         return Some(0);
     }
-    (probe(client, origins[1]).await == Probe::Videorc).then_some(1)
+    let second = match second {
+        Some(second) => second,
+        None => probe(client, origins[1]).await,
+    };
+    (second == Probe::Videorc).then_some(1)
 }
 
 fn probe_client() -> Option<reqwest::Client> {
@@ -109,7 +128,8 @@ pub async fn choose() -> bool {
     let Some(client) = probe_client() else {
         return false;
     };
-    let Some(index) = pick(&client, WEB_ORIGINS).await else {
+    let current = *ACTIVE.borrow();
+    let Some(index) = pick(&client, WEB_ORIGINS, current).await else {
         return false;
     };
     let changed = ACTIVE.send_if_modified(|active| std::mem::replace(active, index) != index);
@@ -117,6 +137,20 @@ pub async fn choose() -> bool {
         tracing::info!("[web-host] now using {}", WEB_ORIGINS[index]);
     }
     changed
+}
+
+/// For a sign-in: keeps the host in use while it answers, so the button does
+/// not wait for one that cannot be reached; else chooses again.
+pub async fn confirm() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Some(client) = probe_client() else {
+        return;
+    };
+    if probe(&client, active_origin()).await != Probe::Videorc {
+        choose().await;
+    }
 }
 
 /// Waits for this run's first choice, so the first signed-in request does
@@ -183,12 +217,16 @@ mod tests {
             (StatusCode::TEMPORARY_REDIRECT, false),
         ] {
             let (first, _) = host(status, flags).await;
-            assert_eq!(pick(&client, [&first, &second]).await, Some(0), "{status}");
+            assert_eq!(
+                pick(&client, [&first, &second], 0).await,
+                Some(0),
+                "{status}"
+            );
         }
         assert_eq!(asked.load(Ordering::SeqCst), 0, "a reached host is kept");
 
         let gone = unreachable_host().await;
-        assert_eq!(pick(&client, [&gone, &second]).await, Some(1));
+        assert_eq!(pick(&client, [&gone, &second], 0).await, Some(1));
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
@@ -207,7 +245,7 @@ mod tests {
         });
         let (second, asked) = host(StatusCode::OK, true).await;
         let client = probe_client().unwrap();
-        assert_eq!(pick(&client, [&first, &second]).await, Some(0));
+        assert_eq!(pick(&client, [&first, &second], 0).await, Some(0));
         assert_eq!(asked.load(Ordering::SeqCst), 0);
     }
 
@@ -224,7 +262,36 @@ mod tests {
         });
         let (second, _) = host(StatusCode::OK, true).await;
         let client = probe_client().unwrap();
-        assert_eq!(pick(&client, [&first, &second]).await, Some(1));
+        assert_eq!(pick(&client, [&first, &second], 0).await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn the_first_host_is_taken_back_only_when_it_answers_as_videorc() {
+        let client = probe_client().unwrap();
+        let (second, _) = host(StatusCode::OK, true).await;
+        let (back, _) = host(StatusCode::OK, true).await;
+        assert_eq!(pick(&client, [&back, &second], 1).await, Some(0));
+        for (status, flags) in [(StatusCode::FORBIDDEN, false), (StatusCode::OK, false)] {
+            let (block_page, _) = host(status, flags).await;
+            assert_eq!(pick(&client, [&block_page, &second], 1).await, Some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_first_host_leaves_time_for_the_account_refresh() {
+        // Accepts the connection and never speaks, as a dropped handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = format!("https://{}", listener.local_addr().unwrap());
+        let (second, _) = host(StatusCode::OK, true).await;
+        let client = probe_client().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(pick(&client, [&silent, &second], 0).await, Some(1));
+        let one = started.elapsed();
+        assert_eq!(pick(&client, [&silent, &silent], 0).await, None);
+        let both = started.elapsed() - one;
+        for took in [one, both] {
+            assert!(took < Duration::from_secs(6), "{took:?}");
+        }
     }
 
     #[tokio::test]
@@ -232,8 +299,8 @@ mod tests {
         let client = probe_client().unwrap();
         let gone = unreachable_host().await;
         let (block_page, _) = host(StatusCode::OK, false).await;
-        assert_eq!(pick(&client, [&gone, &block_page]).await, None);
+        assert_eq!(pick(&client, [&gone, &block_page], 0).await, None);
         let also_gone = unreachable_host().await;
-        assert_eq!(pick(&client, [&gone, &also_gone]).await, None);
+        assert_eq!(pick(&client, [&gone, &also_gone], 0).await, None);
     }
 }

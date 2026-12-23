@@ -96,6 +96,21 @@ pub fn failure_message(failure: UpdateFailure) -> String {
     }
 }
 
+/// Which of two failures says why: a second host that was reached answered,
+/// so its answer does (a feed turned off, a wrong file). The mirror's failure
+/// adds nothing to the first.
+fn telling_failure(
+    first: UpdateFailure,
+    second_route: FeedRoute,
+    second: UpdateFailure,
+) -> UpdateFailure {
+    if second_route == FeedRoute::SecondHost {
+        second
+    } else {
+        first
+    }
+}
+
 /// The feed an update was found on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FoundOn {
@@ -307,14 +322,23 @@ impl<T: Transport> UpdateFlow<T> {
         match self.download_from(FeedSource::Public(route), info, admit, on_status) {
             Ok(()) => {}
             Err(failure) => {
-                let again = retry_route(failure, false, route).map(FeedSource::Public);
-                let recovered = again.is_some_and(|source| {
-                    self.read_feed(source)
-                        .and_then(|info| self.download_from(source, &info, admit, on_status))
-                        .is_ok()
-                });
-                if !recovered {
-                    self.fail(failure, on_status);
+                let Some(second) = retry_route(failure, false, route) else {
+                    return self.fail(failure, on_status);
+                };
+                let source = FeedSource::Public(second);
+                let info = match self.read_feed(source) {
+                    // Just after a publish the two may differ for a minute:
+                    // an older build is never downloaded over this one.
+                    Ok(info) if !info.is_newer_than(&self.current) => {
+                        return self.fail(failure, on_status);
+                    }
+                    Ok(info) => info,
+                    Err(again) => {
+                        return self.fail(telling_failure(failure, second, again), on_status);
+                    }
+                };
+                if let Err(again) = self.download_from(source, &info, admit, on_status) {
+                    self.fail(telling_failure(failure, second, again), on_status);
                 }
             }
         }
@@ -369,15 +393,7 @@ impl<T: Transport> UpdateFlow<T> {
                 let route = retry_route(failure, false, FeedRoute::Primary).ok_or(failure)?;
                 match self.read_feed(FeedSource::Public(route)) {
                     Ok(info) => Ok((route, info)),
-                    // The second host was reached, so its answer is the one
-                    // that says why (a feed turned off, an error).
-                    Err(second)
-                        if route == FeedRoute::SecondHost
-                            && second != UpdateFailure::Unreachable =>
-                    {
-                        Err(second)
-                    }
-                    Err(_) => Err(failure),
+                    Err(again) => Err(telling_failure(failure, route, again)),
                 }
             }
         }
@@ -680,6 +696,61 @@ mod tests {
             check(&mut flow),
             vec![UpdateStatus::Checking, UpdateStatus::Unreachable]
         );
+    }
+
+    #[test]
+    fn a_download_that_moves_to_the_second_host_says_what_that_host_answered() {
+        for (answer, status) in [
+            (
+                Err(UpdateFailure::Status(503)),
+                error(UpdateFailure::Status(503)),
+            ),
+            (
+                Ok(b"not what was published".to_vec()),
+                error(UpdateFailure::Integrity),
+            ),
+            (Err(UpdateFailure::Unreachable), UpdateStatus::Unreachable),
+        ] {
+            let mut flow = flow(Scripted {
+                primary_feed: Some(Ok(feed("0.26.0"))),
+                primary_download: Some(Err(UpdateFailure::Unreachable)),
+                second_feed: Some(Ok(feed("0.26.0"))),
+                second_download: Some(answer),
+                ..Scripted::default()
+            });
+            check(&mut flow);
+            assert_eq!(download(&mut flow).last(), Some(&status));
+        }
+    }
+
+    #[test]
+    fn a_retry_never_downloads_a_release_that_is_not_newer() {
+        for older in ["0.25.2", "0.25.1"] {
+            for (first, on_second) in [
+                (UpdateFailure::Unreachable, true),
+                (UpdateFailure::Transport, false),
+            ] {
+                let old = || Some(Ok(feed(older)));
+                let mut flow = flow(Scripted {
+                    primary_feed: Some(Ok(feed("0.26.0"))),
+                    primary_download: Some(Err(first)),
+                    second_feed: on_second.then(old).flatten(),
+                    mirror_feed: (!on_second).then(old).flatten(),
+                    ..Scripted::default()
+                });
+                check(&mut flow);
+                download(&mut flow);
+                assert_eq!(
+                    flow.transport()
+                        .asked
+                        .iter()
+                        .filter(|asked| asked.starts_with("download"))
+                        .count(),
+                    1,
+                    "{older} {first:?}"
+                );
+            }
+        }
     }
 
     #[test]
