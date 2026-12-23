@@ -31,11 +31,14 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSBezierPath, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSImage,
-    NSImageCacheMode, NSLineCapStyle, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength, NSWindingRule, NSWindow, NSWindowNumberListOptions,
+    NSAffineTransformNSAppKitAdditions, NSApplication, NSBezierPath, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSGraphicsContext, NSImage, NSImageCacheMode,
+    NSLineCapStyle, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSWindingRule, NSWindow, NSWindowNumberListOptions,
 };
-use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString, NSUserDefaults};
+use objc2_foundation::{
+    NSAffineTransform, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use videorc_app_core::desktop::menu_bar_picture::{self, MARK_SIZE, PathStep, Point, RedShape};
@@ -514,8 +517,25 @@ fn rebuild(
 fn picture(icon: StatusItemIcon) -> Retained<NSImage> {
     let picture = menu_bar_picture::picture(icon);
     let mark = menu_bar_picture::mark();
-    let draw = block2::RcBlock::new(move |_: NSRect| {
-        NSColor::labelColor().setFill();
+    let template = picture.red.is_empty();
+    let draw = block2::RcBlock::new(move |into: NSRect| {
+        // AppKit may draw straight into the button, at a place and size of
+        // its own.
+        NSGraphicsContext::saveGraphicsState_class();
+        let place = NSAffineTransform::transform();
+        place.translateXBy_yBy(into.origin.x, into.origin.y);
+        place.scaleXBy_yBy(
+            into.size.width / picture.width,
+            into.size.height / MARK_SIZE,
+        );
+        place.concat();
+        // A template is only a mask, so its ink is solid: the label colour
+        // lets some of the bar through and would dim it twice.
+        if template {
+            NSColor::blackColor().setFill();
+        } else {
+            NSColor::labelColor().setFill();
+        }
         mark_path(&mark, picture.mark_x).fill();
         let red = NSColor::systemRedColor();
         red.setFill();
@@ -523,6 +543,7 @@ fn picture(icon: StatusItemIcon) -> Retained<NSImage> {
         for shape in picture.red {
             draw_red(shape);
         }
+        NSGraphicsContext::restoreGraphicsState_class();
         Bool::YES
     });
     let image = NSImage::imageWithSize_flipped_drawingHandler(
@@ -532,7 +553,7 @@ fn picture(icon: StatusItemIcon) -> Retained<NSImage> {
     );
     // Drawn anew each time: the menu bar can turn from light to dark.
     image.setCacheMode(NSImageCacheMode::Never);
-    image.setTemplate(picture.red.is_empty());
+    image.setTemplate(template);
     image.setAccessibilityDescription(Some(&NSString::from_str(APP_NAME)));
     image
 }
@@ -874,15 +895,16 @@ mod tests {
         );
     }
     /// `icon`'s picture at one pixel a point, as RGBA rows, drawn as on a
-    /// light or a dark menu bar.
-    fn pixels(icon: StatusItemIcon, dark: bool) -> Vec<Vec<[u8; 4]>> {
+    /// light or a dark menu bar, `inset` points in from every edge.
+    fn pixels(icon: StatusItemIcon, dark: bool, inset: usize) -> Vec<Vec<[u8; 4]>> {
         use objc2_app_kit::{
             NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBitmapImageRep,
-            NSDeviceRGBColorSpace, NSGraphicsContext,
+            NSDeviceRGBColorSpace,
         };
         let image = picture(icon);
         let size = image.size();
-        let (wide, high) = (size.width as usize, size.height as usize);
+        let wide = size.width as usize + inset * 2;
+        let high = size.height as usize + inset * 2;
         // SAFETY: AppKit allocates the planes itself (null), 8-bit RGBA.
         let bitmap = unsafe {
             NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
@@ -895,7 +917,7 @@ mod tests {
                 true,
                 false,
                 NSDeviceRGBColorSpace,
-                (wide * 4) as isize,
+                0,
                 32,
             )
         }
@@ -913,27 +935,30 @@ mod tests {
         let draw = block2::RcBlock::new(|| {
             NSGraphicsContext::saveGraphicsState_class();
             NSGraphicsContext::setCurrentContext(Some(&context));
-            image.drawInRect(NSRect::new(NSPoint::new(0.0, 0.0), size));
+            image.drawInRect(NSRect::new(NSPoint::new(inset as f64, inset as f64), size));
             context.flushGraphics();
             NSGraphicsContext::restoreGraphicsState_class();
         });
         NSAppearance::appearanceNamed(name)
             .expect("the system's appearance")
             .performAsCurrentDrawingAppearance(&draw);
-        // SAFETY: the bitmap owns `high` rows of `wide * 4` bytes and lives
+        let stride = bitmap.bytesPerRow() as usize;
+        // SAFETY: the bitmap owns `high` rows of `stride` bytes and lives
         // until the copy is made.
-        let bytes = unsafe { std::slice::from_raw_parts(bitmap.bitmapData(), wide * high * 4) };
+        let bytes = unsafe { std::slice::from_raw_parts(bitmap.bitmapData(), stride * high) };
         bytes
-            .chunks_exact(wide * 4)
-            .map(|row| row.as_chunks::<4>().0.to_vec())
+            .chunks_exact(stride)
+            .map(|row| row[..wide * 4].as_chunks::<4>().0.to_vec())
             .collect()
     }
 
     #[test]
     fn the_logo_takes_the_menu_bars_colour_and_the_dot_stays_red() {
         assert!(picture(StatusItemIcon::Idle).isTemplate());
+        let idle = pixels(StatusItemIcon::Idle, false, 0);
+        assert_eq!(idle[4][9][3], 255, "a template's ink is solid");
         for dark in [false, true] {
-            let rows = pixels(StatusItemIcon::Recording, dark);
+            let rows = pixels(StatusItemIcon::Recording, dark, 0);
             let forehead = rows[4][9];
             assert!(forehead[3] > 180, "the mark is painted: {forehead:?}");
             assert_eq!(forehead[0] > 128, dark, "readable on the bar: {forehead:?}");
@@ -945,10 +970,36 @@ mod tests {
             assert!(!picture(icon).isTemplate(), "a template has no red");
         }
         // On air: a red wave on each side, and the same forehead.
-        let rows = pixels(StatusItemIcon::OnAir, false);
+        let rows = pixels(StatusItemIcon::OnAir, false, 0);
         for x in [1, 24] {
             assert!(rows[8][x][0] > 100 && rows[8][x][1] < 110, "wave at {x}");
         }
-        assert_eq!(rows[4][13], pixels(StatusItemIcon::Recording, false)[4][9]);
+        assert_eq!(
+            rows[4][13],
+            pixels(StatusItemIcon::Recording, false, 0)[4][9]
+        );
+    }
+    /// The button may be larger than the picture: the picture keeps its shape
+    /// wherever AppKit puts it.
+    #[test]
+    fn the_picture_is_drawn_where_the_button_puts_it() {
+        for icon in [
+            StatusItemIcon::Idle,
+            StatusItemIcon::Recording,
+            StatusItemIcon::OnAir,
+        ] {
+            let at_the_corner = pixels(icon, false, 0);
+            let moved = pixels(icon, false, 3);
+            for (y, row) in moved.iter().enumerate() {
+                for (x, pixel) in row.iter().enumerate() {
+                    let expected = y
+                        .checked_sub(3)
+                        .and_then(|y| at_the_corner.get(y)?.get(x.checked_sub(3)?))
+                        .copied()
+                        .unwrap_or_default();
+                    assert_eq!(*pixel, expected, "{icon:?} at {x}, {y}");
+                }
+            }
+        }
     }
 }

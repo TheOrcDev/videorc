@@ -109,9 +109,10 @@ objc2-foundation = "0.3.2"
 # and the typed screen-parameters notification (`NSApplication`).
 # The menu bar item (`platform/macos/status_item.rs`, plan 265):
 # NSStatusBar/NSStatusItem, its NSMenu, and an NSImage drawn with NSBezierPath
-# in a block. All are in the crate's default features too; listed so the item
-# survives a later `default-features = false`.
-objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSApplication", "NSColor", "NSView", "NSWindow", "NSResponder", "NSPanel", "NSGraphics", "objc2-quartz-core", "NSScreen", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSMenu", "NSMenuItem", "NSImage", "NSBezierPath", "block2"] }
+# in a block (its tests read the pixels back from an NSBitmapImageRep). All are
+# in the crate's default features too; listed so the item survives a later
+# `default-features = false`.
+objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSApplication", "NSColor", "NSView", "NSWindow", "NSResponder", "NSPanel", "NSGraphics", "objc2-quartz-core", "NSScreen", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSMenu", "NSMenuItem", "NSImage", "NSBezierPath", "NSAffineTransform", "NSBitmapImageRep", "NSGraphicsContext", "block2"] }
 # Ring light: its bands are `CAGradientLayer`s. Blind spots: its lines are
 # `CAShapeLayer`s of `CGPath`s.
 objc2-quartz-core = { version = "0.3.2", features = ["CAGradientLayer", "CALayer", "CAMetalLayer", "CAShapeLayer", "CATransaction", "objc2-core-foundation", "objc2-metal"] }
