@@ -100,8 +100,8 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Under this width the controls take two rows.
-const WIDE: f32 = 600.0;
+/// Under this width the controls take two rows: "Play again" needs most of it.
+const WIDE: f32 = 640.0;
 const CONTROLS_ROW: f32 = 44.0;
 const PROGRESS: f32 = 2.0;
 /// Three digits, the caret after them, and their unit.
