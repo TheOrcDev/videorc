@@ -99,7 +99,7 @@ describe('native preview present metrics', () => {
     ['pauses of 150 ms with a moving source', () => [183, 0]],
     ['pauses of 150 ms with a held tick in between', () => [183, 33]],
     ['pauses of 150 ms right after a long hold', (index) => (index < 20 ? [1_000, 967] : [183, 0])],
-    ['a source that hangs', (index) => [1_000, index === 0 ? 231 : 0]]
+    ['a compositor that stalls', () => [1_000, 0]]
   ])('still reports %s', (_name, shown) => {
     const numbers = report(60, shown)
     expect(numbers.intervalP95Ms).toBeGreaterThan(100)

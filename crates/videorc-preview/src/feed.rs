@@ -3928,11 +3928,9 @@ mod tests {
         // It stalls right after a long hold.
         let after = report(&mut (0..60).map(|n| if n < 20 { (1_000, 967) } else { (183, 0) }));
         assert!(!quiet(after), "{after:?}");
-        // The source hangs: the picture is held, but not on purpose.
-        let hung = report(&mut (0..60).map(|_| (1_000, 0)));
-        assert!(!quiet(hung), "{hung:?}");
-        let hangs = report(&mut (0..60).map(|n| (1_000, if n == 0 { 231 } else { 0 })));
-        assert!(!quiet(hangs), "{hangs:?}");
+        // The compositor stalls: no picture comes, and none was held.
+        let stalled = report(&mut (0..60).map(|_| (1_000, 0)));
+        assert!(!quiet(stalled), "{stalled:?}");
 
         // A held picture shown again every 33 ms (a resize): the hold covers
         // those, so a stall before the next picture still shows.
