@@ -8005,14 +8005,14 @@ impl CompositorRuntime {
     /// The program scene the compositor composes right now, if one is
     /// installed (plan 216 A2: a change that keeps a source the program
     /// already composes never waits for that source).
+    pub(crate) fn composed_program_scene(&self) -> Option<&Scene> {
+        self.scene.as_ref()?.scene.as_ref()
+    }
+
     /// Whether the program scene shows this capture: a visible source names
     /// it. An empty screen slot (Screen is Off) names none.
     pub(crate) fn program_shows(&self, key: Option<&SourceKey>) -> bool {
         scene_accepts_source(self.scene.as_ref(), key)
-    }
-
-    pub(crate) fn composed_program_scene(&self) -> Option<&Scene> {
-        self.scene.as_ref()?.scene.as_ref()
     }
 
     pub(crate) fn source_edit_snapshot(&self) -> Option<CompositorSourceEdit> {
