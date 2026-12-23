@@ -77,7 +77,28 @@ jobs:
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
-              has_switches="$(node -e "const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(s.steps && s.steps.switches ? 'yes' : 'no')" "$dir/smart-scenes-summary.json")"
+              has_switches="$(node -e "
+                const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
+                const sw = s.steps && s.steps.switches;
+                if (!sw) { console.log('no'); process.exit(0); }
+                const rows = Array.isArray(sw.rows) ? sw.rows : [];
+                const byScene = {};
+                for (const r of rows) {
+                  const key = String(r.to || 'unknown');
+                  byScene[key] = byScene[key] || { switches: 0, affectedSwitches: 0, wrongLayoutFrames: 0, blackFrames: 0 };
+                  byScene[key].switches += 1;
+                  if ((r.wrongLayoutFrames || 0) > 0) byScene[key].affectedSwitches += 1;
+                  byScene[key].wrongLayoutFrames += (r.wrongLayoutFrames || 0);
+                  byScene[key].blackFrames += (r.blackFrames || 0);
+                }
+                console.error('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                  detail: sw.detail,
+                  wrongLayoutFramesTotal: sw.stats && sw.stats.pixels ? sw.stats.pixels.wrongLayoutFramesTotal : null,
+                  byScene,
+                  affectedRows: rows.filter((r) => (r.wrongLayoutFrames || 0) > 0).map((r) => ({ index: r.index, from: r.from, to: r.to, wrongLayoutFrames: r.wrongLayoutFrames }))
+                }));
+                console.log('yes');
+              " "$dir/smart-scenes-summary.json")"
               echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
               if [[ "$has_switches" == "yes" ]]; then
                 reached_switches=1
@@ -119,7 +140,28 @@ jobs:
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
-              has_switches="$(node -e "const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(s.steps && s.steps.switches ? 'yes' : 'no')" "$dir/smart-scenes-summary.json")"
+              has_switches="$(node -e "
+                const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
+                const sw = s.steps && s.steps.switches;
+                if (!sw) { console.log('no'); process.exit(0); }
+                const rows = Array.isArray(sw.rows) ? sw.rows : [];
+                const byScene = {};
+                for (const r of rows) {
+                  const key = String(r.to || 'unknown');
+                  byScene[key] = byScene[key] || { switches: 0, affectedSwitches: 0, wrongLayoutFrames: 0, blackFrames: 0 };
+                  byScene[key].switches += 1;
+                  if ((r.wrongLayoutFrames || 0) > 0) byScene[key].affectedSwitches += 1;
+                  byScene[key].wrongLayoutFrames += (r.wrongLayoutFrames || 0);
+                  byScene[key].blackFrames += (r.blackFrames || 0);
+                }
+                console.error('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                  detail: sw.detail,
+                  wrongLayoutFramesTotal: sw.stats && sw.stats.pixels ? sw.stats.pixels.wrongLayoutFramesTotal : null,
+                  byScene,
+                  affectedRows: rows.filter((r) => (r.wrongLayoutFrames || 0) > 0).map((r) => ({ index: r.index, from: r.from, to: r.to, wrongLayoutFrames: r.wrongLayoutFrames }))
+                }));
+                console.log('yes');
+              " "$dir/smart-scenes-summary.json")"
               echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
               if [[ "$has_switches" == "yes" ]]; then
                 reached_switches=1
@@ -202,7 +244,28 @@ jobs:
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
-              has_switches="$(node -e "const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(s.steps && s.steps.switches ? 'yes' : 'no')" "$dir/smart-scenes-summary.json")"
+              has_switches="$(node -e "
+                const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
+                const sw = s.steps && s.steps.switches;
+                if (!sw) { console.log('no'); process.exit(0); }
+                const rows = Array.isArray(sw.rows) ? sw.rows : [];
+                const byScene = {};
+                for (const r of rows) {
+                  const key = String(r.to || 'unknown');
+                  byScene[key] = byScene[key] || { switches: 0, affectedSwitches: 0, wrongLayoutFrames: 0, blackFrames: 0 };
+                  byScene[key].switches += 1;
+                  if ((r.wrongLayoutFrames || 0) > 0) byScene[key].affectedSwitches += 1;
+                  byScene[key].wrongLayoutFrames += (r.wrongLayoutFrames || 0);
+                  byScene[key].blackFrames += (r.blackFrames || 0);
+                }
+                console.error('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                  detail: sw.detail,
+                  wrongLayoutFramesTotal: sw.stats && sw.stats.pixels ? sw.stats.pixels.wrongLayoutFramesTotal : null,
+                  byScene,
+                  affectedRows: rows.filter((r) => (r.wrongLayoutFrames || 0) > 0).map((r) => ({ index: r.index, from: r.from, to: r.to, wrongLayoutFrames: r.wrongLayoutFrames }))
+                }));
+                console.log('yes');
+              " "$dir/smart-scenes-summary.json")"
               echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
               if [[ "$has_switches" == "yes" ]]; then
                 reached_switches=1
@@ -244,7 +307,28 @@ jobs:
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
-              has_switches="$(node -e "const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(s.steps && s.steps.switches ? 'yes' : 'no')" "$dir/smart-scenes-summary.json")"
+              has_switches="$(node -e "
+                const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
+                const sw = s.steps && s.steps.switches;
+                if (!sw) { console.log('no'); process.exit(0); }
+                const rows = Array.isArray(sw.rows) ? sw.rows : [];
+                const byScene = {};
+                for (const r of rows) {
+                  const key = String(r.to || 'unknown');
+                  byScene[key] = byScene[key] || { switches: 0, affectedSwitches: 0, wrongLayoutFrames: 0, blackFrames: 0 };
+                  byScene[key].switches += 1;
+                  if ((r.wrongLayoutFrames || 0) > 0) byScene[key].affectedSwitches += 1;
+                  byScene[key].wrongLayoutFrames += (r.wrongLayoutFrames || 0);
+                  byScene[key].blackFrames += (r.blackFrames || 0);
+                }
+                console.error('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                  detail: sw.detail,
+                  wrongLayoutFramesTotal: sw.stats && sw.stats.pixels ? sw.stats.pixels.wrongLayoutFramesTotal : null,
+                  byScene,
+                  affectedRows: rows.filter((r) => (r.wrongLayoutFrames || 0) > 0).map((r) => ({ index: r.index, from: r.from, to: r.to, wrongLayoutFrames: r.wrongLayoutFrames }))
+                }));
+                console.log('yes');
+              " "$dir/smart-scenes-summary.json")"
               echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
               if [[ "$has_switches" == "yes" ]]; then
                 reached_switches=1
