@@ -73,6 +73,10 @@ pub struct RemoteLanDevice {
     /// full control, as before.
     #[serde(default)]
     pub role: crate::settings_page::phone_role::PhoneRole,
+    /// Whether this phone may read Notes when `RemoteLanStatus::notes_enabled`
+    /// is on. Producers default to false until allowed explicitly.
+    #[serde(default)]
+    pub notes_allowed: bool,
 }
 
 /// `RemoteLanStatus`: the phone remote.
@@ -92,6 +96,9 @@ pub struct RemoteLanStatus {
     pub bind_error: Option<String>,
     #[serde(default)]
     pub pairing_expires_at: Option<String>,
+    /// Read-only Notes on paired phones. Off by default.
+    #[serde(default)]
+    pub notes_enabled: bool,
 }
 
 /// `RemoteLanPairing`: the one-shot QR ticket from `remote.lan.pairing.begin`.
@@ -315,6 +322,7 @@ mod tests {
             last_seen_at: seen.map(str::to_string),
             connected,
             role: crate::settings_page::phone_role::PhoneRole::Full,
+            notes_allowed: false,
         }
     }
 

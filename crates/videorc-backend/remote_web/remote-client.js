@@ -210,13 +210,18 @@ export class RemoteClient {
       this.attempt = 0
       this.lastChatSeq = null
       // Plan 267 P3: the role this phone has (an older desktop sends none).
-      this.setStatus('connected', { deviceName: message.deviceName, role: message.role })
+      this.setStatus('connected', {
+        deviceName: message.deviceName,
+        role: message.role,
+        notesAllowed: message.notesAllowed
+      })
       this.firstConnect?.resolve(this.credentials)
       this.firstConnect = null
     }
   }
 
   fatal(code, message) {
+    this.emit('notes', { allowed: false, cleared: true })
     this.setStatus('unpaired', { code, message })
     const error = Object.assign(new Error(message ?? code), { code })
     this.firstConnect?.reject(error)
@@ -268,6 +273,9 @@ export class RemoteClient {
         break
       case 'remote.highlight':
         this.emit('highlight', message.payload)
+        break
+      case 'remote.notes':
+        this.emit('notes', message.payload)
         break
     }
   }

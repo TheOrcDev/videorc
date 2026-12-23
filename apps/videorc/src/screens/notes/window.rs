@@ -201,6 +201,7 @@ pub fn agent_notes(
         return Ok(current);
     };
     notes::view::save(&prefs, &next, scale)?;
+    super::phone::publish_editor_now(&next, scale, cx);
     Ok(next)
 }
 
@@ -595,12 +596,20 @@ impl Notes {
             Ok(()) => self.save = SaveState::Saved,
             Err(_) => self.save = SaveState::Failed,
         }
+        if self.play.is_none() {
+            super::phone::publish_editor(&value, self.scale, cx);
+        }
         cx.notify();
     }
 
     /// The window is about to close: nothing typed is lost, nor the place.
-    fn closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_playing = self.play.is_some();
         self.flush_save(cx);
+        if was_playing && !self.load_failed {
+            let value = notes::clamp_text(&self.text.read(cx).value());
+            super::phone::publish_editor_now(&value, self.scale, cx);
+        }
         let place = self
             .played_place(window, cx)
             .unwrap_or_else(|| self.text.read(cx).cursor());
@@ -645,8 +654,9 @@ impl Notes {
                 self.save = SaveState::Saved;
                 self.text.update(cx, |state, cx| {
                     state.set_disabled(false, cx);
-                    state.set_value(text, window, cx);
+                    state.set_value(text.clone(), window, cx);
                 });
+                super::phone::publish_editor_now(&text, scale, cx);
             }
             Err(_) => {
                 self.load_failed = true;
