@@ -25452,7 +25452,9 @@ mod tests {
         tick(7).await;
         let new = taken(2).await.expect("the new window's picture");
         assert!(waited >= Duration::from_millis(100));
-        assert_eq!(u128::from(new.held_before_ms), waited.as_millis());
+        // The compositor may time a tick a little before its picture is out.
+        let apart = u128::from(new.held_before_ms).abs_diff(waited.as_millis());
+        assert!(apart <= 5, "{} ms, not {waited:?}", new.held_before_ms);
         commit(NEW, 3).await;
         tick(8).await;
         let next = taken(3).await.expect("one more picture");

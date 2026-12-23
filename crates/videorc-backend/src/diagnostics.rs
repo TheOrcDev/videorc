@@ -3496,6 +3496,24 @@ mod tests {
         assert!(parse_proc_stat_row("42 (cut", 4).is_none());
     }
 
+    /// The native rows once the child has its own name: on Linux spawn() can
+    /// return a moment before that.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn native_rows_once_named(pid: u32, name: &str) -> Vec<ProcessSampleRow> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows =
+                collect_native_process_rows().expect("the native sampler reads this process");
+            let named = rows
+                .iter()
+                .any(|row| row.pid == pid && executable_file_name(&row.command) == Some(name));
+            if named || std::time::Instant::now() >= deadline {
+                return rows;
+            }
+            std::thread::yield_now();
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn native_process_rows_read_own_rss_and_a_spawned_child() {
@@ -3508,19 +3526,7 @@ mod tests {
         };
         let own_pid = std::process::id();
 
-        // On Linux spawn() can return a moment before the child has its own name.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let rows = loop {
-            let rows =
-                collect_native_process_rows().expect("the native sampler reads this process");
-            let named = rows.iter().any(|row| {
-                row.pid == sleeper.child.id() && executable_file_name(&row.command) == Some("sleep")
-            });
-            if named || std::time::Instant::now() >= deadline {
-                break rows;
-            }
-            std::thread::yield_now();
-        };
+        let rows = native_rows_once_named(sleeper.child.id(), "sleep");
 
         let own = rows.iter().find(|row| row.pid == own_pid).expect("own row");
         assert!(own.rss_kib > 0, "own resident size is sampled");
@@ -3571,7 +3577,7 @@ mod tests {
         let own_pid = std::process::id();
         let fixture_pid = fixture.child.id();
 
-        let rows = collect_native_process_rows().expect("the native sampler reads this process");
+        let rows = native_rows_once_named(fixture_pid, "ffmpeg");
 
         let row = rows
             .iter()
