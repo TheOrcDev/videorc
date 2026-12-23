@@ -1021,6 +1021,31 @@ impl WindowsD3d11CfrSequencer {
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_D3D11_PRIVACY_EDGE_HOLD: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// Plan 210 S7 (Hide screen): the gate as the media loop last acted on it.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SeenPrivacy {
+    hidden: bool,
+    span: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl SeenPrivacy {
+    /// Whether the loop has an edge to act on now. A hide and its Show can
+    /// both come between two ticks (the span moved, the screen is visible
+    /// again): that is a Show edge like any other, or a native frame taken
+    /// while the screen was hidden could still take over. A Show and the next
+    /// hide between two ticks change nothing: the still is on air already.
+    fn edge(&mut self, now: crate::screen_privacy::ScreenPrivacyView) -> bool {
+        let edge = now.hidden != self.hidden || (!now.hidden && now.span != self.span);
+        *self = Self {
+            hidden: now.hidden,
+            span: now.span,
+        };
+        edge
+    }
+}
+
 /// Plan 210 S7 (Hide screen): whether the frame in hand at a Hide edge may be
 /// held. Only when it is the frame last published: a tick that acquired a
 /// newer frame and then skipped its publish (composition pressure, a startup
@@ -1280,6 +1305,9 @@ mod runtime {
         live_background_budget_notice: bool,
         /// Plan 274 S5: Point's mark this tick, ticked with Focus zoom.
         point: Option<crate::say_point::PointFrame>,
+        /// Plan 283: a performance check or a scene glide, during which
+        /// nothing is said about what the camera covers.
+        blind_spots_paused: bool,
     }
     impl WindowsLiveSources {
         pub(crate) fn new(state: &crate::state::AppState, session_id: &str) -> Self {
@@ -1391,6 +1419,7 @@ mod runtime {
                 live_background_budget_notice,
                 // The session's tick sets it with the zoom (`snapshot`).
                 point: None,
+                blind_spots_paused: compositor.blind_spots_paused(Instant::now()),
                 camera,
                 capture,
                 confirmed,
@@ -3070,6 +3099,14 @@ mod runtime {
         // owner keeps running, nothing is retired, and the next native frame
         // after a show takes over again.
         let screen_privacy = Arc::clone(&live_sources.state.screen_privacy);
+        // Hides from before this session are none of its edges; one in force
+        // now is the first.
+        let mut seen_privacy = super::SeenPrivacy {
+            hidden: false,
+            span: screen_privacy.view().span,
+        };
+        // Plan 283: from here on this loop's picture is the viewers' one.
+        let _blind_spots = live_sources.state.blind_spots.session_draws();
         let mut privacy_hidden = false;
         let mut privacy_resume_pending = false;
         let mut privacy_edge_hold_until: Option<Instant> = None;
@@ -3100,8 +3137,9 @@ mod runtime {
                     .is_some_and(|previous| {
                         frame_started_at.duration_since(previous) > frame_interval * 3 / 2
                     });
-            let privacy_hidden_now = screen_privacy.view().hidden;
-            if privacy_hidden_now != privacy_hidden {
+            let privacy_now = screen_privacy.view();
+            let privacy_hidden_now = privacy_now.hidden;
+            if seen_privacy.edge(privacy_now) {
                 privacy_hidden = privacy_hidden_now;
                 privacy_resume_pending = !privacy_hidden_now;
                 pending_capture = None;
@@ -3518,6 +3556,23 @@ mod runtime {
                     .as_ref()
                     .map(|frame| (frame.width, frame.height))
             };
+            // Plan 283: what the camera covers in this tick's picture.
+            if live_sources.state.blind_spots.enabled()
+                && let Some(committed) = committed.as_ref()
+            {
+                crate::compositor::blind_spots::publish_for_windows_tick(
+                    &live_sources.state,
+                    &committed.render_edit,
+                    (plan.primary.width, plan.primary.height),
+                    capture_dimensions,
+                    camera_frame
+                        .as_ref()
+                        .map(|frame| (frame.width, frame.height)),
+                    primary_live_background(committed).is_some()
+                        || committed.backgrounds.first().is_some_and(Option::is_some),
+                    committed.takeover_active || committed.blind_spots_paused,
+                );
+            }
             // Plan 274 S5: Point's mark under the banners, through the same
             // layers and uploads.
             let banner_frames = match committed.as_ref() {
@@ -4494,6 +4549,7 @@ mod runtime {
             live_background: None,
             live_background_budget_notice: false,
             point: None,
+            blind_spots_paused: false,
         };
         let primary = super::WindowsD3d11VideoPlan {
             width: 1280,
@@ -4687,6 +4743,7 @@ mod runtime {
                 live_background: Some(live_background.clone()),
                 live_background_budget_notice: false,
                 point: None,
+                blind_spots_paused: false,
             }
         };
         let primary = super::WindowsD3d11VideoPlan {
@@ -5482,6 +5539,7 @@ mod runtime {
             live_background: None,
             live_background_budget_notice: false,
             point: None,
+            blind_spots_paused: false,
         };
         let screen = Some((1920, 1080));
 
@@ -6902,6 +6960,29 @@ mod tests {
         let first_b = sequencer.advance(Some(1)).unwrap().unwrap();
         assert_eq!((first_b.output_sequence, first_b.source_sequence), (3, 1));
         assert!(sequencer.advance(Some(1)).is_err());
+    }
+
+    #[test]
+    fn windows_d3d11_sees_a_hide_and_its_show_between_two_ticks() {
+        use crate::protocol::ScreenPrivacyReason::You;
+        let gate = crate::screen_privacy::ScreenPrivacyGate::default();
+        let mut seen = SeenPrivacy::default();
+        assert!(!seen.edge(gate.view()));
+        // Both between two ticks: visible before and after, and still an edge.
+        gate.hide(You, "t".into());
+        gate.show();
+        assert!(seen.edge(gate.view()));
+        assert!(!seen.edge(gate.view()), "one edge, once");
+        // Each on its own tick.
+        gate.hide(You, "t".into());
+        assert!(seen.edge(gate.view()));
+        assert!(!seen.edge(gate.view()));
+        // A Show and the next hide between two ticks: still hidden.
+        gate.show();
+        gate.hide(You, "t".into());
+        assert!(!seen.edge(gate.view()));
+        gate.show();
+        assert!(seen.edge(gate.view()));
     }
 
     #[test]

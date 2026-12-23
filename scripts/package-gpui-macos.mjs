@@ -24,6 +24,7 @@
 // (an isolated profile), or `open <out>/Videorc.app`.
 
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,12 +34,24 @@ import {
   BACKEND,
   BRIDGE,
   EXECUTABLE,
+  SYMBOLS_DIR,
   bundleCopies,
   createBundleSymlinks,
   infoPlistValues,
   matchesFilter,
-  plistXml
+  plistXml,
+  splitAndStripMachOArgs,
+  symbolsArchiveFileName
 } from './lib/gpui-macos-bundle.mjs'
+import {
+  SYMBOLS_MANIFEST_FILENAME,
+  buildSymbolsManifest,
+  findOwnTextSymbolAddressesFromNm,
+  parseMachoDebugLineSizeFromOtool,
+  parseMachoUuidFromDwarfdump,
+  parseOwnSourceLocationFromAtos,
+  resolveBuildSourceCommit
+} from './lib/gpui-release-symbols.mjs'
 import { minosProblems, minosSummary } from './lib/macos-minos.mjs'
 import { scanApp } from './check-macos-minos.mjs'
 
@@ -62,6 +75,7 @@ function parseArgs(argv) {
       case '--version':
       case '--bridge':
       case '--ffmpeg':
+      case '--source-commit':
         options[flag.slice(2)] = value()
         break
       case '-h':
@@ -111,7 +125,11 @@ function copyFile(from, to) {
   fs.chmodSync(to, fs.statSync(from).mode & 0o777)
 }
 
-function main() {
+function sha256File(file) {
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+}
+
+async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
     console.log(
@@ -184,6 +202,91 @@ function main() {
     }
   }
 
+  // Plan 280: split DWARF symbols into `<out>/symbols/<name>.dSYM` (outside
+  // Videorc.app) and strip local symbols (`strip -x`) from the staged Mach-O
+  // executables before signing. Apple's `strip -x` rewrites the arm64
+  // linker-signed ad-hoc signature cleanly so unsigned local runs keep working.
+  const symbolsDir = path.join(out, SYMBOLS_DIR)
+  const symbolsPartial = path.join(out, `${SYMBOLS_DIR}.partial`)
+  fs.rmSync(symbolsPartial, { recursive: true, force: true })
+  fs.mkdirSync(symbolsPartial, { recursive: true })
+  const sourceByName = {
+    [EXECUTABLE]: path.join(binaries, EXECUTABLE),
+    [BACKEND]: path.join(binaries, BACKEND),
+    [BRIDGE]: bridge
+  }
+  const manifestEntries = []
+  for (const name of [EXECUTABLE, BACKEND, BRIDGE]) {
+    const file = path.join(contents, 'MacOS', name)
+    if (!fs.existsSync(file)) continue
+    const dsymPath = path.join(symbolsPartial, `${name}.dSYM`)
+    const prebuiltDsym = `${sourceByName[name]}.dSYM`
+    const args = splitAndStripMachOArgs({ binary: file, dsymPath })
+    if (fs.existsSync(prebuiltDsym)) {
+      fs.cpSync(prebuiltDsym, dsymPath, { recursive: true })
+    } else {
+      execFileSync('/usr/bin/dsymutil', args.dsymutil, { stdio: 'pipe' })
+    }
+    execFileSync('/usr/bin/strip', args.strip, { stdio: 'pipe' })
+    const binaryUuid = parseMachoUuidFromDwarfdump(
+      execFileSync('/usr/bin/dwarfdump', ['--uuid', file], { encoding: 'utf8', stdio: 'pipe' })
+    )
+    const dsymUuid = parseMachoUuidFromDwarfdump(
+      execFileSync('/usr/bin/dwarfdump', ['--uuid', dsymPath], { encoding: 'utf8', stdio: 'pipe' })
+    )
+    if (!binaryUuid || binaryUuid !== dsymUuid) {
+      throw new Error(
+        `Contents/MacOS/${name} UUID mismatch after symbol split (binary=${binaryUuid}, dSYM=${dsymUuid})`
+      )
+    }
+    const dwarfFile = path.join(dsymPath, 'Contents', 'Resources', 'DWARF', name)
+    if (!fs.existsSync(dwarfFile)) {
+      throw new Error(`missing DWARF payload inside ${dsymPath}`)
+    }
+    const debugLineBytes = parseMachoDebugLineSizeFromOtool(
+      execFileSync('/usr/bin/otool', ['-l', dwarfFile], { encoding: 'utf8', stdio: 'pipe' })
+    )
+    if (debugLineBytes <= 0) {
+      throw new Error(
+        `${dsymPath} has no __DWARF,__debug_line line table (dsymutil could not read object files; refusing to archive empty symbols)`
+      )
+    }
+    // Confirm our own crate's functions (not just Rust's std library) resolve
+    // to a real apps/ or crates/ .rs file and positive line number using
+    // `atos -fullPath` (unlike `dwarfdump --lookup`, `atos -fullPath` prints
+    // the full source path).
+    const sampleAddrs = await findOwnTextSymbolAddressesFromNm({
+      nmCommand: '/usr/bin/nm',
+      filePath: dwarfFile,
+      binaryName: name,
+      limit: 128
+    })
+    if (sampleAddrs.length === 0) {
+      throw new Error(
+        `${dsymPath} has no Videorc text symbols in nm output (refusing to archive symbols)`
+      )
+    }
+    const atosOut = execFileSync('/usr/bin/atos', ['-fullPath', '-o', dwarfFile, ...sampleAddrs], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+      maxBuffer: 16 * 1024 * 1024
+    })
+    const ownLoc = parseOwnSourceLocationFromAtos(atosOut)
+    if (!ownLoc) {
+      throw new Error(
+        `${dsymPath} failed own-crate line-number verification (atos -fullPath resolved no apps/ or crates/ .rs:line for ${name})`
+      )
+    }
+    manifestEntries.push({
+      binary: name,
+      symbolFile: `${SYMBOLS_DIR}/${name}.dSYM/Contents/Resources/DWARF/${name}`,
+      idKind: 'macho-uuid',
+      id: binaryUuid,
+      sizeBytes: fs.statSync(dwarfFile).size,
+      sha256: sha256File(dwarfFile)
+    })
+  }
+
   const plist = path.join(contents, 'Info.plist')
   fs.writeFileSync(plist, plistXml(values))
   fs.writeFileSync(path.join(contents, 'PkgInfo'), 'APPL????')
@@ -206,18 +309,43 @@ function main() {
 
   fs.rmSync(app, { recursive: true, force: true })
   fs.renameSync(partial, app)
+  fs.rmSync(symbolsDir, { recursive: true, force: true })
+  fs.renameSync(symbolsPartial, symbolsDir)
+  const symbolsArchive = path.join(out, symbolsArchiveFileName(version))
+  const symbolsArchivePartial = `${symbolsArchive}.partial`
+  fs.rmSync(symbolsArchivePartial, { force: true })
+  execFileSync('/usr/bin/tar', ['-czf', symbolsArchivePartial, '-C', out, SYMBOLS_DIR], {
+    stdio: 'pipe'
+  })
+  fs.renameSync(symbolsArchivePartial, symbolsArchive)
+  const symbolsManifestPath = path.join(out, SYMBOLS_MANIFEST_FILENAME)
+  const sourceCommit = resolveBuildSourceCommit({
+    explicit: options['source-commit'] ?? null,
+    repoRoot: root
+  })
+  const symbolsManifest = buildSymbolsManifest({
+    platform: 'macos',
+    version,
+    sourceCommit,
+    archive: path.basename(symbolsArchive),
+    archiveSha256: sha256File(symbolsArchive),
+    archiveSizeBytes: fs.statSync(symbolsArchive).size,
+    entries: manifestEntries
+  })
+  fs.writeFileSync(symbolsManifestPath, `${JSON.stringify(symbolsManifest, null, 2)}\n`)
 
   for (const warning of warnings) console.warn(`[package-gpui-macos] ${warning}`)
   console.log(`[package-gpui-macos] ${app} (${values.CFBundleShortVersionString}, unsigned)`)
   console.log(`[package-gpui-macos] binaries from ${binaries}`)
   console.log(
+    `[package-gpui-macos] symbols in ${symbolsDir} (${symbolsArchive}, ${symbolsManifestPath})`
+  )
+  console.log(
     `[package-gpui-macos] run: "${path.join(app, 'Contents/MacOS', EXECUTABLE)}" --profile <dir>`
   )
 }
 
-try {
-  main()
-} catch (error) {
+main().catch((error) => {
   console.error(`[package-gpui-macos] ${error instanceof Error ? error.message : error}`)
   process.exitCode = 1
-}
+})

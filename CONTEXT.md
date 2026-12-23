@@ -241,6 +241,16 @@ Preview, the status bar's "Zoom 2×" chip and ⌘K mirror it. Hide screen and
 a scene without a screen end it. Plan 269.
 _Avoid_: magnifier, spotlight, zoom to cursor, punch-in
 
+**Blind spots**:
+The outline Videorc draws on the streamer's own screen, while recording or
+live, of the part their camera covers in the viewers' picture, so nothing they
+want seen ends up under it. Viewers never see the outline: it is never in
+Videorc's own capture. Off until turned on under the Preview, and remembered.
+"Show for 3 seconds" shows it at any time; its key is unset until chosen in
+Settings → Shortcuts. It is a guide and promises nothing about privacy. Plan
+283.
+_Avoid_: safe area, camera guide, mask, protected zone
+
 **Point mark**:
 The soft ring Point draws where the pointer was when the streamer said
 "look at this" (or "right here", "circle this"), or pressed the Point here
@@ -469,6 +479,12 @@ _Avoid_: Captions window, caption viewer
 The two other windows, by these names.
 _Avoid_: Teleprompter, Preview window (as a title)
 
+**Play** (in Notes):
+Notes moves its text up by itself while you read it out loud, past the
+**reading line**: the row between the two marks, where your eyes stay. Edit
+goes back to typing. Inside Notes, free for everyone (plan 281).
+_Avoid_: teleprompter mode, autoscroll, presenter view
+
 **Chrome ground**:
 The still of Liquid Chrome that plan 208 put under every Videorc window. The
 owner removed it on 2026-10-29: windows are now the plain solid (chrome
@@ -516,8 +532,10 @@ _Avoid_: Do not disturb, DND, focus mode
 Videorc's icon in the macOS menu bar (plan 265). A click opens its menu,
 never a recording: the status bar's words and clock ("Recording 2:05"),
 then "Start recording", or while something runs "Stop recording" or "End
-livestream" (a talk show's livestream ends in the Studio), then "Open
-Videorc" and "Quit Videorc". Its icon turns red
+livestream" (a talk show's livestream ends in the Studio), then the quick
+actions ("Hide screen", "Mute microphone", "Save clip", "Switch scene"), the
+doors ("Open Videorc", "Open Notes", "Open Stream Manager", "Show last
+recording") and "Quit Videorc". Its icon turns red
 only while a recording or a livestream runs. The switch is "Show Videorc in
 the menu bar" in Settings → General. When the ports land, Windows calls the
 same place the notification area and Linux the system tray; copy takes the

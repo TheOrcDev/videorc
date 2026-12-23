@@ -39,9 +39,10 @@ use serde_json::Value;
 use videorc_protocol::{DeviceKind, DeviceStatus, RecordingState};
 
 use super::audio_mixer;
-use super::remote_actions::{BannerVerb, PrivacyMode, SoundVerb};
+use super::remote_actions::{BannerVerb, SoundVerb};
 use super::remote_app::{BuddyLiveVerb, RingLightVerb};
 use super::remote_room::{RemoteRoom, RoomKey};
+use super::screen_privacy_press::ScreenPrivacyPress;
 use super::session::{SessionActivity, SessionStartIntent};
 use super::{Connection, MicrophoneMode, StartOutcome, Studio, StudioBackend, StudioSnapshot};
 use crate::client::RemoteIntentEnvelope;
@@ -347,19 +348,26 @@ pub fn system_audio(snapshot: &StudioSnapshot) -> (Option<DeviceStatus>, bool) {
     (status, shown)
 }
 
+/// Whether the microphone is muted, wherever that was pressed: what the
+/// running session applied, else the saved switch.
+pub fn microphone_muted(snapshot: &StudioSnapshot) -> bool {
+    let saved = snapshot.settings.capture.audio.microphone_muted;
+    if session_active(snapshot) {
+        snapshot
+            .system_audio
+            .applied_microphone_muted
+            .unwrap_or(saved)
+    } else {
+        saved
+    }
+}
+
 /// The surface of one snapshot.
 pub fn surface_of(snapshot: &StudioSnapshot, extras: &RemoteExtras) -> RemoteSurface {
     let active = session_active(snapshot);
     let outputs = output_intent(snapshot, active);
     let capture = &snapshot.settings.capture;
-    let mic_muted = if active {
-        snapshot
-            .system_audio
-            .applied_microphone_muted
-            .unwrap_or(capture.audio.microphone_muted)
-    } else {
-        capture.audio.microphone_muted
-    };
+    let mic_muted = microphone_muted(snapshot);
     let (status, shown) = system_audio(snapshot);
     let available = status == Some(DeviceStatus::Available);
     let connected = matches!(snapshot.connection, Connection::Connected { .. });
@@ -976,9 +984,15 @@ impl<B: StudioBackend> Studio<B> {
                 self.remote_sound(SoundVerb::Stop, text_field(intent, "soundId"))
                     .await
             }
-            "screenHide" => self.remote_screen_privacy(PrivacyMode::Hide).await,
-            "screenShow" => self.remote_screen_privacy(PrivacyMode::Show).await,
-            "screenHideToggle" => self.remote_screen_privacy(PrivacyMode::Toggle).await,
+            "screenHide" => {
+                self.remote_screen_privacy(ScreenPrivacyPress::hidden(true))
+                    .await
+            }
+            "screenShow" => {
+                self.remote_screen_privacy(ScreenPrivacyPress::hidden(false))
+                    .await
+            }
+            "screenHideToggle" => self.remote_screen_privacy(ScreenPrivacyPress::Toggle).await,
             // Electron hands the intent id in as the clip's `requestId`; only
             // a talk show room's clip carries it, and app-core has none yet.
             "clipMark" => self.remote_clip_mark(intent.get("seconds")).await,

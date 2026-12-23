@@ -7,9 +7,13 @@ use gpui::{
 };
 use gpui_base::input::{Escape, InputEvent};
 use videorc_app_core::desktop::capture_protection::{ProtectionResult, WindowRole};
+#[cfg(target_os = "linux")]
+use videorc_app_core::desktop::linux::capture_exclusion::{Exclusion, InItsPlace};
 use videorc_app_core::notes::{
-    self, ARIA_LABEL, CAPTURE_EXPOSED_BODY, CAPTURE_EXPOSED_TITLE, FontScale, HIDDEN_FROM_CAPTURE,
-    LOAD_FAILED, PLACEHOLDER, PinError, RETRY, SAVE_FAILED, SaveState, TEXT_SIZE, WINDOW_NAME,
+    self, ARIA_LABEL, CAPTURE_EXPOSED_BODY, CAPTURE_EXPOSED_BODY_LINUX, CAPTURE_EXPOSED_TITLE,
+    CHECKING_CAPTURE, FontScale, HIDDEN_BY_BLACK_BOX, HIDDEN_BY_BLACK_BOX_WHY, HIDDEN_FROM_CAPTURE,
+    LOAD_FAILED, PLACEHOLDER, PLAY, PLAY_EMPTY, PinError, RETRY, SAVE_FAILED, SaveState, TEXT_SIZE,
+    VISIBLE_IN_CAPTURE, WINDOW_NAME,
 };
 use videorc_kit::{
     alert::{Alert, AlertVariant},
@@ -21,14 +25,18 @@ use videorc_kit::{
     status_bar::StatusBar,
     textarea::{Textarea, TextareaState},
     theme::{self, FONT, hsla},
+    tooltip::tooltip,
     window,
     window_frame::{WindowFrame, WindowHeader},
 };
 
 use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, NotesFrame};
+use super::play::{self, Play, PlayNotes};
 use crate::app::hide::{HideFromStream, when_armed};
 use crate::app::menus::ToggleNotes;
 use crate::platform;
+#[cfg(target_os = "linux")]
+use crate::platform::linux::hide_window::{HiddenWindow, finish as finish_hiding};
 
 /// The one window, its frame file, and whether the quit is closing it.
 struct Open {
@@ -36,6 +44,16 @@ struct Open {
     app_id: &'static str,
     window: Option<WindowHandle<Notes>>,
     quitting: bool,
+    /// The caret when it was last closed, or the line being read. Kept until
+    /// the app quits.
+    place: usize,
+    /// The desktop is getting ready to hide it (Linux); it opens after that.
+    /// Which opening this is: one that was called off must not finish another.
+    opening: Option<u32>,
+    #[cfg(target_os = "linux")]
+    openings: u32,
+    #[cfg(target_os = "linux")]
+    hiding: Option<HiddenWindow>,
     #[cfg(debug_assertions)]
     last_flushed_text: Option<String>,
     #[cfg(debug_assertions)]
@@ -53,16 +71,25 @@ pub fn install(cx: &mut App, frame: NotesFrame, app_id: &'static str) {
         app_id,
         window: None,
         quitting: false,
+        place: 0,
+        opening: None,
+        #[cfg(target_os = "linux")]
+        openings: 0,
+        #[cfg(target_os = "linux")]
+        hiding: None,
         #[cfg(debug_assertions)]
         last_flushed_text: None,
         #[cfg(debug_assertions)]
         flush_count: 0,
     });
+    play::bind_keys(cx);
     cx.on_action(|_: &ToggleNotes, cx| cx.defer(toggle));
     cx.on_window_closed(|cx, id| {
         let open = cx.global_mut::<Open>();
         if open.window.is_some_and(|window| window.window_id() == id) {
             open.window = None;
+            #[cfg(target_os = "linux")]
+            drop(open.hiding.take());
             open.frame.closed(open.quitting);
         }
     })
@@ -70,8 +97,10 @@ pub fn install(cx: &mut App, frame: NotesFrame, app_id: &'static str) {
     cx.on_app_quit(|cx| {
         let window = {
             let open = cx.global_mut::<Open>();
-            if open.window.is_some() && !open.quitting {
-                open.quitting = true;
+            // One that is still opening doesn't any more.
+            open.opening = None;
+            let first = !std::mem::replace(&mut open.quitting, true);
+            if open.window.is_some() && first {
                 open.frame.closed(true);
                 open.window
             } else {
@@ -81,7 +110,15 @@ pub fn install(cx: &mut App, frame: NotesFrame, app_id: &'static str) {
         if let Some(window) = window {
             let _ = window.update(cx, |this, _, cx| this.flush_save(cx));
         }
-        async {}
+        #[cfg(target_os = "linux")]
+        let hiding = cx.global_mut::<Open>().hiding.take();
+        // The desktop gets back what hiding Notes put there.
+        #[cfg(target_os = "linux")]
+        let finished = cx.background_spawn(async move { finish_hiding(hiding) });
+        async move {
+            #[cfg(target_os = "linux")]
+            finished.await;
+        }
     })
     .detach();
     if reopens {
@@ -149,8 +186,7 @@ pub fn agent_notes(
                 let Some(next) = next_text(&current) else {
                     return Ok(current);
                 };
-                this.text
-                    .update(cx, |state, cx| state.set_value(next.clone(), window, cx));
+                this.replace_text(next.clone(), window, cx);
                 this.flush_save(cx);
                 match this.save {
                     SaveState::Failed => Err(SAVE_FAILED.to_string()),
@@ -165,7 +201,14 @@ pub fn agent_notes(
         return Ok(current);
     };
     notes::view::save(&prefs, &next, scale)?;
+    super::phone::publish_editor_now(&next, scale, cx);
     Ok(next)
+}
+
+/// Open, or about to be.
+pub fn is_opening_or_open(cx: &App) -> bool {
+    cx.try_global::<Open>()
+        .is_some_and(|open| open.opening.is_some() || open.window.is_some())
 }
 
 /// The open window's view, for the smoke window commands.
@@ -189,9 +232,16 @@ pub fn toggle(cx: &mut App) {
     match open {
         Some(window) => {
             let _ = window.update(cx, |this, window, cx| {
-                this.flush_save(cx);
+                this.closing(window, cx);
                 window.remove_window();
             });
+        }
+        // Pressed again before it came up: it stays closed.
+        None if cx.global::<Open>().opening.is_some() => {
+            let open = cx.global_mut::<Open>();
+            open.opening = None;
+            #[cfg(target_os = "linux")]
+            drop(open.hiding.take());
         }
         None => show(cx),
     }
@@ -208,6 +258,81 @@ pub fn show(cx: &mut App) {
         });
         return;
     }
+    #[cfg(target_os = "linux")]
+    hide_then_open(cx);
+    #[cfg(not(target_os = "linux"))]
+    open_window(cx);
+}
+
+/// Notes has to be hidden from its first frame: the desktop is asked first,
+/// off this thread, and the window opens as soon as it is ready (or says it
+/// can't). A desktop that takes longer than [`OPEN_ANYWAY`] is not waited for.
+#[cfg(target_os = "linux")]
+fn hide_then_open(cx: &mut App) {
+    use videorc_app_core::desktop::linux::capture_exclusion::OwnWindow;
+
+    let open = cx.global_mut::<Open>();
+    if open.opening.is_some() {
+        return;
+    }
+    if crate::app::hide::notes_exclusion_withheld(WindowRole::Notes) {
+        return open_window(cx);
+    }
+    let hiding = HiddenWindow::prepare(OwnWindow {
+        pid: std::process::id(),
+        app_id: open.app_id.to_string(),
+        title: WINDOW_NAME.to_string(),
+    });
+    let mut state = hiding.state();
+    open.openings += 1;
+    let this = open.openings;
+    open.opening = Some(this);
+    open.hiding = Some(hiding);
+    cx.spawn(async move |cx| {
+        let timeout = cx.background_executor().timer(OPEN_ANYWAY);
+        tokio::select! {
+            _ = state.wait_for(|now| *now != Exclusion::Preparing) => {}
+            () = timeout => {}
+        }
+        let window = cx.update(|cx| {
+            // Not when it was called off meanwhile, or the app quits.
+            let open = cx.global_mut::<Open>();
+            if open.opening != Some(this) {
+                return None;
+            }
+            open.opening = None;
+            open_window(cx);
+            let open = cx.global_mut::<Open>();
+            if open.window.is_none() {
+                drop(open.hiding.take());
+            }
+            open.window
+        });
+        let Some(window) = window else {
+            return;
+        };
+        loop {
+            let now = *state.borrow_and_update();
+            let told = window.update(cx, |notes, window, cx| notes.desktop_says(now, window, cx));
+            if told.is_err() {
+                return;
+            }
+            if state.changed().await.is_err() {
+                break;
+            }
+        }
+        // Nobody watches any more, so nobody can say it is hidden.
+        let _ = window.update(cx, |notes, window, cx| {
+            notes.desktop_says(Exclusion::Exposed, window, cx)
+        });
+    })
+    .detach();
+}
+
+#[cfg(target_os = "linux")]
+const OPEN_ANYWAY: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn open_window(cx: &mut App) {
     let (frame, app_id) = {
         let open = cx.global::<Open>();
         (open.frame.clone(), open.app_id)
@@ -221,6 +346,9 @@ pub fn show(cx: &mut App) {
     let mut options = window::options(WINDOW_NAME, bounds);
     options.window_min_size = Some(min_size);
     options.app_id = Some(app_id.into());
+    // Notes is read while another app is in front: GPUI would halve its frames
+    // then. It draws only while its text moves, and never over 60 a second.
+    options.inactive_frame_interval = None;
     // On a Mac, Videorc's own capture leaves Notes out by its window number,
     // which exists only once the window does: open it off screen, and show it
     // when the capture knows it.
@@ -256,17 +384,25 @@ fn reveal_when_armed(window: WindowHandle<Notes>, cx: &mut App) {
 }
 
 pub struct Notes {
-    frame: NotesFrame,
-    text: gpui::Entity<TextareaState>,
-    scale: FontScale,
+    pub(super) frame: NotesFrame,
+    pub(super) text: gpui::Entity<TextareaState>,
+    pub(super) scale: FontScale,
     save: SaveState,
-    load_failed: bool,
-    capture_protected: bool,
+    pub(super) load_failed: bool,
+    pub(super) capture_protected: bool,
     /// The system took the window's own protection when it was made.
     system_protected: bool,
+    /// The desktop hasn't answered yet: neither hidden nor exposed is said.
+    checking: bool,
+    /// Hidden, with a black box in its place in the recording.
+    black_box: bool,
     /// On screen, or allowed there ([`OPENS_OFF_SCREEN`]).
     revealed: bool,
-    pinned: bool,
+    /// The text plays (plan 281) instead of being edited.
+    pub(super) play: Option<Play>,
+    /// Said yes to playing in a window the system can't hide, this run.
+    pub(super) exposure_accepted: bool,
+    pub(super) pinned: bool,
     pin_error: Option<PinError>,
     #[cfg(debug_assertions)]
     smoke_force_save_failure: bool,
@@ -277,7 +413,7 @@ pub struct Notes {
 }
 
 impl Notes {
-    fn new(frame: NotesFrame, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(frame: NotesFrame, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prefs = frame.prefs();
         let (loaded_text, scale, load_failed) = match notes::load(&prefs) {
             Ok((text, scale)) => (text, scale, false),
@@ -296,6 +432,13 @@ impl Notes {
             if load_failed {
                 state.set_disabled(true, cx);
             }
+            let text = state.value();
+            let mut place = cx.try_global::<Open>().map_or(0, |open| open.place);
+            place = place.min(text.len());
+            while !text.is_char_boundary(place) {
+                place -= 1;
+            }
+            state.set_selected_range(place..place, cx);
             state
         });
         let focus = cx.focus_handle();
@@ -306,19 +449,24 @@ impl Notes {
             move |_, window, _| frame.moved(window)
         });
         let this = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = this.update(cx, |notes, cx| notes.flush_save(cx));
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = this.update(cx, |notes, cx| notes.closing(window, cx));
             true
         });
-        let text_sub = cx.subscribe(&text, |this, state, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                let value = notes::clamp_text(&state.read(cx).value());
-                this.queue_save(value, cx);
-            }
-            if matches!(event, InputEvent::Blur) {
-                this.flush_save(cx);
-            }
-        });
+        let text_sub = cx.subscribe_in(
+            &text,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.played_text_changed(window, cx);
+                    let value = notes::clamp_text(&state.read(cx).value());
+                    this.queue_save(value, cx);
+                }
+                if matches!(event, InputEvent::Blur) {
+                    this.flush_save(cx);
+                }
+            },
+        );
         let capture = HideFromStream::apply(window, WindowRole::Notes, true, cx);
         let capture_protected = matches!(
             capture,
@@ -337,7 +485,20 @@ impl Notes {
             load_failed,
             capture_protected,
             system_protected: capture_protected,
+            #[cfg(target_os = "linux")]
+            // Only once the desktop is ready. Opened without waiting for it, this
+            // can show, and says so.
+            checking: cx.try_global::<Open>().is_some_and(|open| {
+                open.hiding
+                    .as_ref()
+                    .is_some_and(|hiding| *hiding.state().borrow() == Exclusion::Ready)
+            }),
+            #[cfg(not(target_os = "linux"))]
+            checking: false,
+            black_box: false,
             revealed: !OPENS_OFF_SCREEN,
+            play: None,
+            exposure_accepted: false,
             pinned,
             pin_error,
             #[cfg(debug_assertions)]
@@ -363,7 +524,59 @@ impl Notes {
             }
             window.activate_window();
         }
+        self.refresh_controls(window, cx);
         cx.notify();
+    }
+
+    /// What the desktop says about this window in a recording (Linux).
+    #[cfg(target_os = "linux")]
+    fn desktop_says(&mut self, now: Exclusion, window: &mut Window, cx: &mut Context<Self>) {
+        // Said to be exposed once, it is until the desktop says hidden.
+        self.checking &= now == Exclusion::Ready;
+        self.capture_protected = matches!(now, Exclusion::Hidden(_));
+        self.black_box = now == Exclusion::Hidden(InItsPlace::BlackBox);
+        self.protection_changed(window, cx);
+        cx.notify();
+    }
+
+    /// The status bar's word on recordings, here and while playing.
+    pub(super) fn capture_words(&self) -> &'static str {
+        match (self.capture_protected, self.black_box, self.checking) {
+            (true, false, _) => HIDDEN_FROM_CAPTURE,
+            (true, true, _) => HIDDEN_BY_BLACK_BOX,
+            (false, _, true) => CHECKING_CAPTURE,
+            (false, _, false) => VISIBLE_IN_CAPTURE,
+        }
+    }
+
+    /// Why a black box, for that word's tooltip.
+    pub(super) fn capture_tooltip(&self) -> Option<&'static str> {
+        (self.capture_protected && self.black_box).then_some(HIDDEN_BY_BLACK_BOX_WHY)
+    }
+
+    /// The red note: Notes can show in a recording.
+    pub(super) fn exposed_alert(&self, id: &'static str, border: gpui::Hsla) -> gpui::Div {
+        let body = if cfg!(target_os = "linux") {
+            CAPTURE_EXPOSED_BODY_LINUX
+        } else {
+            CAPTURE_EXPOSED_BODY
+        };
+        div()
+            .flex_none()
+            .w_full()
+            .p(px(8.))
+            .border_t_1()
+            .border_color(border)
+            .child(
+                Alert::new(id)
+                    .variant(AlertVariant::Destructive)
+                    .title(CAPTURE_EXPOSED_TITLE)
+                    .description(static_text(body)),
+            )
+    }
+
+    pub(super) fn is_exposed(&self) -> bool {
+        !self.capture_protected && !self.checking
     }
 
     fn queue_save(&mut self, value: String, cx: &mut Context<Self>) {
@@ -383,10 +596,30 @@ impl Notes {
             Ok(()) => self.save = SaveState::Saved,
             Err(_) => self.save = SaveState::Failed,
         }
+        if self.play.is_none() {
+            super::phone::publish_editor(&value, self.scale, cx);
+        }
         cx.notify();
     }
 
+    /// The window is about to close: nothing typed is lost, nor the place.
+    pub(super) fn closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_playing = self.play.is_some();
+        self.flush_save(cx);
+        if was_playing && !self.load_failed {
+            let value = notes::clamp_text(&self.text.read(cx).value());
+            super::phone::publish_editor_now(&value, self.scale, cx);
+        }
+        let place = self
+            .played_place(window, cx)
+            .unwrap_or_else(|| self.text.read(cx).cursor());
+        if cx.has_global::<Open>() {
+            cx.global_mut::<Open>().place = place;
+        }
+    }
+
     fn flush_save(&mut self, cx: &mut Context<Self>) {
+        self.flush_play_settings();
         if self.load_failed {
             return;
         }
@@ -421,8 +654,9 @@ impl Notes {
                 self.save = SaveState::Saved;
                 self.text.update(cx, |state, cx| {
                     state.set_disabled(false, cx);
-                    state.set_value(text, window, cx);
+                    state.set_value(text.clone(), window, cx);
                 });
+                super::phone::publish_editor_now(&text, scale, cx);
             }
             Err(_) => {
                 self.load_failed = true;
@@ -439,7 +673,20 @@ impl Notes {
         }
     }
 
-    fn set_scale(&mut self, scale: FontScale, cx: &mut Context<Self>) {
+    /// The whole text, set by the app itself (an agent, a smoke). The editor
+    /// says nothing about it, so the playing page is told here.
+    pub(super) fn replace_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.text
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.played_text_changed(window, cx);
+    }
+
+    pub(super) fn set_scale(&mut self, scale: FontScale, cx: &mut Context<Self>) {
         self.scale = scale;
         let value = notes::clamp_text(&self.text.read(cx).value());
         self.queue_save(value, cx);
@@ -468,6 +715,8 @@ impl Notes {
                 return Err("notes-window-parity-seed: captureProtected must be a bool.".into());
             };
             self.capture_protected = protected;
+            self.checking = false;
+            self.black_box = params.get("blackBox") == Some(&serde_json::Value::Bool(true));
         }
         if let Some(value) = params.get("loadFailed") {
             let Some(failed) = value.as_bool() else {
@@ -512,13 +761,28 @@ impl Notes {
         serde_json::json!({
             "alwaysOnTop": self.pinned,
             "protected": self.capture_protected,
+            "checking": self.checking,
+            "blackBox": self.black_box,
             // On screen, or allowed there (a Mac opens Notes off screen).
             "revealed": self.revealed,
             "fontScale": self.scale.id(),
             "text": self.text.read(cx).value().to_string(),
             "windowId": platform::current().capture_window_id(window),
             "sharingType": smoke_sharing_type(window),
+            "playing": self.play.is_some(),
         })
+    }
+
+    /// `notes-window-play`'s answer.
+    pub fn smoke_play_state(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        match &self.play {
+            Some(play) => play.smoke_state(window, cx),
+            None => serde_json::json!({ "state": "editing" }),
+        }
     }
 
     /// `notes-window-set-capture-protection {enabled}` (debug builds only): the window's OS sharing type, which is all
@@ -554,8 +818,7 @@ impl Notes {
         }
         if let Some(text) = text {
             let text = notes::clamp_text(&text);
-            self.text
-                .update(cx, |state, cx| state.set_value(text, window, cx));
+            self.replace_text(text, window, cx);
         }
         self.flush_save(cx);
         match self.save {
@@ -564,7 +827,7 @@ impl Notes {
         }
     }
 
-    fn set_pinned(&mut self, pinned: bool, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn set_pinned(&mut self, pinned: bool, window: &Window, cx: &mut Context<Self>) {
         let previous = self.pinned;
         self.pinned = pinned;
         self.pin_error = None;
@@ -644,12 +907,40 @@ fn smoke_sharing_type(window: &Window) -> Option<&'static str> {
 
 use crate::app::tab_focus::TabRoot as _;
 
+/// The word on recordings in a status bar, with why as its tooltip.
+pub(super) fn capture_line(
+    id: &'static str,
+    words: &'static str,
+    why: Option<&'static str>,
+) -> gpui::Stateful<gpui::Div> {
+    let line = div()
+        .id(id)
+        .min_w(px(0.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .child(static_text(words));
+    match why {
+        Some(why) => line.tooltip(tooltip(why)),
+        None => line,
+    }
+}
+
 impl Render for Notes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.play.is_some() {
+            let play = self.render_play(window, cx);
+            return div()
+                .size_full()
+                .tab_root(cx)
+                .child(WindowFrame::new().child(play))
+                .into_any_element();
+        }
         let t = theme::resolve(None, window, cx);
         let mac = cfg!(target_os = "macos");
         let scale = self.scale;
-        let words = notes::words_label(notes::word_count(&self.text.read(cx).value()));
+        let count = notes::word_count(&self.text.read(cx).value());
+        let empty = count == 0;
+        let words = notes::words_label(count);
         let save_words = self.save.words();
         let pinned = self.pinned;
         let pin_error = self.pin_error;
@@ -668,14 +959,12 @@ impl Render for Notes {
                     .child(save_words),
             );
         }
-        if self.capture_protected {
-            status = status.leading(
-                div()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(static_text(HIDDEN_FROM_CAPTURE)),
-            );
+        if !self.is_exposed() {
+            status = status.leading(capture_line(
+                "notes-capture",
+                self.capture_words(),
+                self.capture_tooltip(),
+            ));
         }
         status = status
             .child(
@@ -695,6 +984,10 @@ impl Render for Notes {
                     .option(
                         Segment::new(FontScale::Lg.id(), FontScale::Lg.label())
                             .tooltip(FontScale::Lg.aria_label()),
+                    )
+                    .option(
+                        Segment::new(FontScale::Xl.id(), FontScale::Xl.letter())
+                            .tooltip(FontScale::Xl.aria_label()),
                     )
                     .on_change({
                         let this = this.clone();
@@ -744,6 +1037,8 @@ impl Render for Notes {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
+            .key_context(play::EDIT_CONTEXT)
+            .on_action(cx.listener(|this, _: &PlayNotes, window, cx| this.play(window, cx)))
             .font_family(FONT);
         #[cfg(debug_assertions)]
         if let Some(marker) = smoke_marker() {
@@ -751,7 +1046,16 @@ impl Render for Notes {
         }
         root = root
             .child(crate::app::titlebar::wrap_header(
-                WindowHeader::new(WINDOW_NAME).mac(mac),
+                WindowHeader::new(WINDOW_NAME).mac(mac).child(
+                    crate::app::titlebar::stop_double_click(
+                        Button::new("notes-play")
+                            .label(PLAY)
+                            .icon(IconName::PlayFill)
+                            .disabled(self.load_failed || empty)
+                            .tooltip_with_action(if empty { PLAY_EMPTY } else { PLAY }, &PlayNotes)
+                            .on_click(cx.listener(|this, _, window, cx| this.play(window, cx))),
+                    ),
+                ),
             ))
             .child(
                 notes_body(
@@ -767,21 +1071,8 @@ impl Render for Notes {
                 })),
             );
 
-        if !self.capture_protected {
-            root = root.child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .p(px(8.))
-                    .border_t_1()
-                    .border_color(hsla(t.border))
-                    .child(
-                        Alert::new("notes-capture-exposed")
-                            .variant(AlertVariant::Destructive)
-                            .title(CAPTURE_EXPOSED_TITLE)
-                            .description(static_text(CAPTURE_EXPOSED_BODY)),
-                    ),
-            );
+        if self.is_exposed() {
+            root = root.child(self.exposed_alert("notes-capture-exposed", hsla(t.border)));
         }
         if self.load_failed {
             root = root.child(
@@ -854,6 +1145,7 @@ impl Render for Notes {
             .size_full()
             .tab_root(cx)
             .child(WindowFrame::new().child(root.child(status)))
+            .into_any_element()
     }
 }
 

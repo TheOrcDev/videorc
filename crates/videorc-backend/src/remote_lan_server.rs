@@ -38,6 +38,8 @@ const REMOTE_CLIENT_JS: &str = include_str!("../remote_web/remote-client.js");
 const HMAC_JS: &str = include_str!("../remote_web/hmac.js");
 /// Plan 267 P2: the Stage group's keys (pure, over `state.room`).
 const STAGE_JS: &str = include_str!("../remote_web/stage.js");
+/// Read-only Notes helpers for the phone remote (pure, no user data).
+const NOTES_JS: &str = include_str!("../remote_web/notes.js");
 const MANIFEST: &str = include_str!("../remote_web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../remote_web/icon.svg");
 /// YouTube's official icon, the same file the desktop app shows (plan 165,
@@ -81,6 +83,8 @@ pub struct RemoteLanDeviceStatus {
     pub connected: bool,
     /// Plan 267 P3: `full` or `producer`.
     pub role: remote_lan::LanRole,
+    /// Whether this phone is allowed to read Notes while Notes sharing is on.
+    pub notes_allowed: bool,
 }
 
 /// Renderer/admin-only. Carries no key material: device keys never leave the
@@ -97,6 +101,8 @@ pub struct RemoteLanStatus {
     pub bind_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pairing_expires_at: Option<String>,
+    /// Off until the user enables read-only Notes on paired phones.
+    pub notes_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +127,36 @@ pub struct BeginPairingParams {
 pub struct DeviceRoleParams {
     pub id: String,
     pub role: remote_lan::LanRole,
+}
+
+/// `remote.lan.notes.set`: turn read-only Notes on paired phones on or off.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetNotesEnabledParams {
+    pub enabled: bool,
+}
+
+/// `remote.lan.devices.notes`: allow or hide Notes for one paired phone.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceNotesParams {
+    pub id: String,
+    pub allowed: bool,
+}
+
+/// `remote.lan.notes.publish`: desktop-published live Notes text & prompter
+/// position. `text` and `font_scale` may be omitted on teleprompter position
+/// ticks so playback does not resend the full script body at 4 Hz. Never
+/// logged, never emitted on the global event bus.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishNotesParams {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub font_scale: Option<String>,
+    #[serde(default)]
+    pub prompter: Option<remote_lan::LanNotesPrompter>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,10 +195,12 @@ pub fn status(state: &AppState) -> RemoteLanStatus {
                 last_seen_at: device.last_seen_at.clone(),
                 connected: runtime.connected.get(&device.id).copied().unwrap_or(0) > 0,
                 role: device.role,
+                notes_allowed: remote_lan::device_notes_allowed(device),
             })
             .collect(),
         bind_error: runtime.bind_error.clone(),
         pairing_expires_at,
+        notes_enabled: runtime.persisted.notes_enabled,
     }
 }
 
@@ -323,8 +361,11 @@ pub fn disable(state: &AppState) -> anyhow::Result<RemoteLanStatus> {
             .map_err(|_| anyhow::anyhow!("Phone remote state unavailable."))?;
         runtime.persisted.enabled = false;
     }
-    persist(state)?;
+    // Fail closed: clear Notes and cut phones before touching the secret store
+    // so a locked keyring cannot leave private Notes visible on screen.
+    state.remote_lan.clear_notes();
     stop(state);
+    persist(state)?;
     Ok(publish_status(state))
 }
 
@@ -380,9 +421,10 @@ pub fn revoke_device(state: &AppState, params: DeviceParams) -> anyhow::Result<R
         .map_err(|_| anyhow::anyhow!("Phone remote state unavailable."))?
         .revoke_device(&params.id);
     if removed {
-        persist(state)?;
-        // Cut only this phone; the Stream Deck and other phones stay up.
+        // Cut only this phone before persisting so a secret-store failure
+        // cannot keep a revoked phone live; Stream Deck and other phones stay up.
         let _ = state.remote_lan.cuts.send(LanCut::Device(params.id));
+        persist(state)?;
     }
     Ok(publish_status(state))
 }
@@ -401,10 +443,101 @@ pub fn set_device_role(
         .map_err(|_| anyhow::anyhow!("Phone remote state unavailable."))?
         .set_device_role(&params.id, params.role);
     if changed {
-        persist(state)?;
+        state.remote_lan.notify_notes_policy_changed();
         let _ = state.remote_lan.cuts.send(LanCut::Device(params.id));
+        persist(state)?;
     }
     Ok(publish_status(state))
+}
+
+/// Turn read-only Notes on paired phones on or off. Turning it off wipes the
+/// backend's in-memory text and pushes a clear frame to every connected phone
+/// immediately (before persisting, so a secret-store error still clears phones).
+pub fn set_notes_enabled(
+    state: &AppState,
+    params: SetNotesEnabledParams,
+) -> anyhow::Result<RemoteLanStatus> {
+    let changed = {
+        let mut runtime = state
+            .remote_lan
+            .runtime
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Phone remote state unavailable."))?;
+        let changed = runtime.persisted.notes_enabled != params.enabled;
+        runtime.persisted.notes_enabled = params.enabled;
+        changed
+    };
+    if !params.enabled {
+        state.remote_lan.clear_notes();
+        if changed {
+            persist(state)?;
+        }
+    } else {
+        if changed {
+            persist(state)?;
+        }
+        state.remote_lan.notify_notes_policy_changed();
+    }
+    Ok(publish_status(state))
+}
+
+/// Allow or hide Notes for a single paired phone. Takes effect immediately on
+/// open sockets (pushes Notes or clears them at once without dropping chat or
+/// controls). Hiding notifies phones before persisting so a secret-store error
+/// cannot leave Notes on screen.
+pub fn set_device_notes(
+    state: &AppState,
+    params: DeviceNotesParams,
+) -> anyhow::Result<RemoteLanStatus> {
+    let changed = state
+        .remote_lan
+        .runtime
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Phone remote state unavailable."))?
+        .set_device_notes(&params.id, params.allowed);
+    if changed {
+        if !params.allowed {
+            state.remote_lan.notify_notes_policy_changed();
+            persist(state)?;
+        } else {
+            persist(state)?;
+            state.remote_lan.notify_notes_policy_changed();
+        }
+    }
+    Ok(publish_status(state))
+}
+
+/// Store the latest Notes snapshot for authorized paired phones. If Notes
+/// sharing is off, keeps the snapshot empty (defense in depth). Never logs
+/// note text and never emits on the global event bus.
+pub fn publish_notes(state: &AppState, params: PublishNotesParams) {
+    let enabled = state
+        .remote_lan
+        .runtime
+        .lock()
+        .map(|runtime| runtime.persisted.enabled && runtime.persisted.notes_enabled)
+        .unwrap_or(false);
+    if !enabled {
+        if !state.remote_lan.notes_tx.borrow().text.is_empty() {
+            state.remote_lan.clear_notes();
+        }
+        return;
+    }
+    state.remote_lan.publish_notes(
+        params.text.as_deref(),
+        params.font_scale.as_deref(),
+        params.prompter,
+    );
+}
+
+/// Whether `device_id` may read Notes right now (live check per socket send).
+pub(crate) fn device_may_read_notes(state: &AppState, device_id: &str) -> bool {
+    state
+        .remote_lan
+        .runtime
+        .lock()
+        .map(|runtime| runtime.device_may_read_notes(device_id))
+        .unwrap_or(false)
 }
 
 /// Plan 267 P3: whether a phone's frame is a key its role may not send.
@@ -459,6 +592,10 @@ pub fn lan_router(state: AppState) -> Router {
         .route(
             "/stage.js",
             get(|| async { asset("text/javascript; charset=utf-8", STAGE_JS) }),
+        )
+        .route(
+            "/notes.js",
+            get(|| async { asset("text/javascript; charset=utf-8", NOTES_JS) }),
         )
         .route(
             "/app.css",
@@ -717,6 +854,7 @@ async fn lan_session(mut socket: WebSocket, state: AppState, peer: IpAddr) {
             "deviceId": session.device_id,
             "deviceName": session.device_name,
             "role": session.role,
+            "notesAllowed": device_may_read_notes(&state, &session.device_id),
             "mac": session.ready_mac,
         }),
     )
@@ -1194,6 +1332,7 @@ mod tests {
                     created_at: "2026-09-18T10:00:00Z".to_string(),
                     last_seen_at: None,
                     role: crate::remote_lan::LanRole::Producer,
+                    notes_allowed: None,
                 });
             runtime.begin_pairing(Instant::now());
         }
@@ -1252,6 +1391,295 @@ mod tests {
             let mut map = headers(&[("host", "192.168.1.20:7420")]);
             map.insert("origin", HeaderValue::from_str(origin).unwrap());
             assert!(!origin_is_same_site(&map), "{origin} must be refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn notes_are_off_by_default_gated_for_producers_and_cleared_on_disable_or_revoke() {
+        let state = test_state();
+        state.remote_lan.runtime.lock().unwrap().persisted.enabled = true;
+        let mut global_events = state.events.subscribe();
+        let address = serve(&state).await;
+
+        let mut full = pair(&state, address, "Host iPhone").await;
+        // Notes is off by default: no unsolicited Notes frame is sent on connect.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), full.socket.next())
+                .await
+                .is_err(),
+            "no unsolicited Notes frame when Notes sharing is off"
+        );
+
+        // Publishing while Notes sharing is off must NOT store or deliver text.
+        publish_notes(
+            &state,
+            PublishNotesParams {
+                text: Some("SECRET_WHILE_OFF".into()),
+                font_scale: Some("lg".into()),
+                prompter: None,
+            },
+        );
+        assert!(state.remote_lan.notes_tx.borrow().text.is_empty());
+
+        // Pair a second phone and make it a Producer.
+        let producer_paired = pair(&state, address, "Producer iPad").await;
+        let producer_id = producer_paired.device_id.clone();
+        set_device_role(
+            &state,
+            DeviceRoleParams {
+                id: producer_id.clone(),
+                role: crate::remote_lan::LanRole::Producer,
+            },
+        )
+        .unwrap();
+        // Wait for the old producer socket to close, then reconnect as Producer.
+        drop(producer_paired);
+        let producer_key = {
+            let runtime = state.remote_lan.runtime.lock().unwrap();
+            let dev = runtime
+                .persisted
+                .devices
+                .iter()
+                .find(|d| d.id == producer_id)
+                .unwrap();
+            crate::remote_lan::b64_decode_32(&dev.key).unwrap()
+        };
+        let (mut prod_socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
+            .await
+            .unwrap();
+        let hello = next_json(&mut prod_socket).await.unwrap();
+        let server_nonce = hello["serverNonce"].as_str().unwrap().to_string();
+        let client_nonce = b64(&random_32());
+        let auth_mac = b64(&mac(&producer_key, &["auth", &server_nonce, &client_nonce]));
+        prod_socket
+            .send(WsMessage::Text(
+                serde_json::json!({
+                    "t": "auth",
+                    "deviceId": producer_id,
+                    "clientNonce": client_nonce,
+                    "mac": auth_mac,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let ready = next_json(&mut prod_socket).await.unwrap();
+        assert_eq!(ready["t"], "ready");
+        assert_eq!(ready["role"], "producer");
+        assert_eq!(ready["notesAllowed"], false);
+
+        // Turn Notes ON and publish live text + prompter position.
+        set_notes_enabled(&state, SetNotesEnabledParams { enabled: true }).unwrap();
+        let on_empty = next_json(&mut full.socket).await.unwrap();
+        assert_eq!(on_empty["event"], "remote.notes");
+        assert_eq!(on_empty["payload"]["allowed"], true);
+
+        let secret = "PRIVATE_TELEPROMPTER_LINE_42";
+        publish_notes(
+            &state,
+            PublishNotesParams {
+                text: Some(secret.into()),
+                font_scale: Some("xl".into()),
+                prompter: Some(crate::remote_lan::LanNotesPrompter {
+                    state: "playing".into(),
+                    place_chars: 12,
+                    progress: 400,
+                    words_per_minute: 160,
+                    count: None,
+                }),
+            },
+        );
+        let live = next_json(&mut full.socket).await.unwrap();
+        assert_eq!(live["event"], "remote.notes");
+        assert_eq!(live["payload"]["allowed"], true);
+        assert_eq!(live["payload"]["text"], secret);
+        assert_eq!(live["payload"]["fontScale"], "xl");
+        assert_eq!(live["payload"]["prompter"]["state"], "playing");
+        assert_eq!(live["payload"]["prompter"]["placeChars"], 12);
+
+        // Position-only prompter tick omits `text` on the wire while keeping
+        // the backend's stored text intact for new readers.
+        publish_notes(
+            &state,
+            PublishNotesParams {
+                text: None,
+                font_scale: None,
+                prompter: Some(crate::remote_lan::LanNotesPrompter {
+                    state: "playing".into(),
+                    place_chars: 24,
+                    progress: 800,
+                    words_per_minute: 160,
+                    count: None,
+                }),
+            },
+        );
+        let delta = next_json(&mut full.socket).await.unwrap();
+        assert_eq!(delta["event"], "remote.notes");
+        assert_eq!(delta["payload"]["allowed"], true);
+        assert!(
+            delta["payload"].get("text").is_none(),
+            "position-only tick must omit unchanged text: {delta}"
+        );
+        assert_eq!(delta["payload"]["prompter"]["placeChars"], 24);
+
+        // Producer MUST NOT have received anything containing the secret.
+        let prod_silent =
+            tokio::time::timeout(Duration::from_millis(200), prod_socket.next()).await;
+        assert!(
+            prod_silent.is_err(),
+            "Producer must not receive Notes updates until explicitly granted"
+        );
+
+        // Explicitly grant Notes to Producer -> receives live text at once.
+        set_device_notes(
+            &state,
+            DeviceNotesParams {
+                id: producer_id.clone(),
+                allowed: true,
+            },
+        )
+        .unwrap();
+        let prod_granted = next_json(&mut prod_socket).await.unwrap();
+        assert_eq!(prod_granted["event"], "remote.notes");
+        assert_eq!(prod_granted["payload"]["allowed"], true);
+        assert_eq!(prod_granted["payload"]["text"], secret);
+
+        // Hide Notes for Producer -> cleared immediately.
+        set_device_notes(
+            &state,
+            DeviceNotesParams {
+                id: producer_id.clone(),
+                allowed: false,
+            },
+        )
+        .unwrap();
+        let prod_cleared = next_json(&mut prod_socket).await.unwrap();
+        assert_eq!(prod_cleared["event"], "remote.notes");
+        assert_eq!(prod_cleared["payload"]["allowed"], false);
+        assert_eq!(prod_cleared["payload"]["cleared"], true);
+
+        // Phone cannot mutate Notes or change Notes settings.
+        for forbidden in [
+            "remote.lan.notes.set",
+            "remote.lan.devices.notes",
+            "remote.lan.notes.publish",
+        ] {
+            full.send_signed(serde_json::json!({ "id": forbidden, "method": forbidden }))
+                .await;
+            let resp = full.response(forbidden).await;
+            assert_eq!(resp["ok"], false);
+            assert_eq!(resp["error"]["code"], "forbidden-method");
+        }
+
+        // Turning Notes OFF clears Full phone immediately and wipes backend text.
+        set_notes_enabled(&state, SetNotesEnabledParams { enabled: false }).unwrap();
+        let full_cleared = next_json(&mut full.socket).await.unwrap();
+        assert_eq!(full_cleared["event"], "remote.notes");
+        assert_eq!(full_cleared["payload"]["allowed"], false);
+        assert_eq!(full_cleared["payload"]["cleared"], true);
+        assert!(state.remote_lan.notes_tx.borrow().text.is_empty());
+
+        // Turn Notes back ON, publish, then revoke Full phone -> receives clear before close.
+        set_notes_enabled(&state, SetNotesEnabledParams { enabled: true }).unwrap();
+        let _ = next_json(&mut full.socket).await.unwrap();
+        publish_notes(
+            &state,
+            PublishNotesParams {
+                text: Some("BEFORE_REVOKE".into()),
+                font_scale: Some("lg".into()),
+                prompter: None,
+            },
+        );
+        let before_revoke = next_json(&mut full.socket).await.unwrap();
+        assert_eq!(before_revoke["payload"]["text"], "BEFORE_REVOKE");
+        revoke_device(
+            &state,
+            DeviceParams {
+                id: full.device_id.clone(),
+                name: None,
+            },
+        )
+        .unwrap();
+        let clear_before_close = next_json(&mut full.socket).await.unwrap();
+        assert_eq!(clear_before_close["event"], "remote.notes");
+        assert_eq!(clear_before_close["payload"]["cleared"], true);
+        assert!(next_json(&mut full.socket).await.is_none());
+
+        // Verify Notes text NEVER entered the global ServerEvent bus.
+        while let Ok(event) = global_events.try_recv() {
+            let serialized = serde_json::to_string(&event).unwrap();
+            assert!(!serialized.contains(secret), "global event leaked notes");
+            assert!(
+                !serialized.contains("BEFORE_REVOKE"),
+                "global event leaked notes"
+            );
+            assert_ne!(event.event, "remote.notes");
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_and_revoke_always_deliver_clear_frame_before_closing() {
+        let state = test_state();
+        let address = serve(&state).await;
+
+        for round in 0..20 {
+            {
+                let mut runtime = state.remote_lan.runtime.lock().unwrap();
+                runtime.persisted.enabled = true;
+                runtime.persisted.notes_enabled = true;
+            }
+            let mut phone = pair(&state, address, &format!("Phone {round}")).await;
+            // Initial allowed frame on connect.
+            let initial = next_json(&mut phone.socket).await.unwrap();
+            assert_eq!(initial["event"], "remote.notes");
+            assert_eq!(initial["payload"]["allowed"], true);
+
+            publish_notes(
+                &state,
+                PublishNotesParams {
+                    text: Some(format!("SECRET_ROUND_{round}")),
+                    font_scale: Some("lg".into()),
+                    prompter: None,
+                },
+            );
+            let live = next_json(&mut phone.socket).await.unwrap();
+            assert_eq!(live["payload"]["text"], format!("SECRET_ROUND_{round}"));
+
+            if round % 2 == 0 {
+                // Disable Phone remote completely (clears notes AND cuts all).
+                disable(&state).unwrap();
+            } else {
+                revoke_device(
+                    &state,
+                    DeviceParams {
+                        id: phone.device_id.clone(),
+                        name: None,
+                    },
+                )
+                .unwrap();
+            }
+
+            let cleared = next_json(&mut phone.socket).await;
+            assert!(
+                cleared.as_ref().is_some_and(|frame| {
+                    frame["event"] == "remote.notes"
+                        && frame["payload"]["allowed"] == false
+                        && frame["payload"]["cleared"] == true
+                }),
+                "round {round}: phone must receive clear frame before close, got {cleared:?}"
+            );
+            assert!(
+                next_json(&mut phone.socket).await.is_none(),
+                "round {round}: socket must close after clear frame"
+            );
+            // Remove device left over from `disable` rounds so we stay under the 16-device cap.
+            let _ = state
+                .remote_lan
+                .runtime
+                .lock()
+                .unwrap()
+                .revoke_device(&phone.device_id);
         }
     }
 }

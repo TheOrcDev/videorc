@@ -1060,6 +1060,7 @@ impl StudioPage {
             .flatten();
         div()
             .id("studio-stage-foot")
+            .relative()
             .flex()
             .items_center()
             .gap(px(8.))
@@ -1071,7 +1072,10 @@ impl StudioPage {
             .children(crate::focus_zoom::studio_control(cx))
             // Plan 274 S2: Point beside them.
             .children(crate::point::studio_control(cx))
+            // Plan 283: Blind spots beside them, where it can be drawn.
+            .children(crate::blind_spots::studio_control(cx))
             .child(div().flex_1().min_w_0().children(end))
+            .children(crate::point::missed_line(cx))
             .into_any_element()
     }
 
@@ -1403,8 +1407,12 @@ impl Render for StudioPage {
             });
         // P117/P118: the degraded preview's alert under the stage, in both
         // shapes; the Show stage has none.
-        let health = (!preview_replaced && self.preview_notes.read(cx).has_alert())
-            .then(|| self.preview_notes.clone());
+        let health = (!preview_replaced && self.preview_notes.read(cx).has_alert()).then(|| {
+            // Below Point's private line, which reaches 16 px down.
+            div()
+                .when(crate::point::missed_shows(cx), |it| it.pt(px(8.)))
+                .child(self.preview_notes.clone())
+        });
         let stage_column = div()
             .id("studio-preview-column")
             .flex()

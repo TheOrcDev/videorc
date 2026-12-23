@@ -87,6 +87,9 @@ pub fn supported(action: &str) -> bool {
         || ((action == videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE
             || action == videorc_app_core::desktop::global_shortcuts::POINT_HERE)
             && pointer_readable())
+        // Plan 283: only where the outline can be drawn.
+        || (action == videorc_app_core::desktop::global_shortcuts::BLIND_SPOTS_PEEK
+            && crate::blind_spots::supported())
         || videorc_app_core::desktop::global_shortcuts::scene_slot_position(action).is_some()
 }
 /// Plan 269 S6: where the backend can read the pointer: macOS, Windows and
@@ -120,6 +123,11 @@ impl ShortcutActions for StudioActions {
             crate::ring_light::request_toggle();
             return;
         }
+        // Plan 283: the outline lives on GPUI's thread, as the ring light.
+        if action == videorc_app_core::desktop::global_shortcuts::BLIND_SPOTS_PEEK {
+            crate::blind_spots::request_peek();
+            return;
+        }
         // Plan 269 S1: Focus zoom is the backend's; the key only asks it.
         if action == videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE {
             let studio = self.studio.clone();
@@ -143,11 +151,10 @@ impl ShortcutActions for StudioActions {
         }
         let studio = self.studio.clone();
         let action = action.to_string();
+        let privacy_turn = (action == "screen-hide-toggle").then(|| studio.screen_privacy_turn());
         self.runtime.spawn(async move {
-            use serde_json::Value;
-            use videorc_app_core::protocol::ScreenPrivacy;
             use videorc_app_core::studio::MicrophoneMode;
-            use videorc_app_core::studio::scene_on_stream::screen_privacy_request;
+            use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
             use videorc_app_core::{SessionPhase, StopOrigin};
             let snapshot = studio.snapshot();
             let replay_only = snapshot.session.status.replay_only;
@@ -191,18 +198,11 @@ impl ShortcutActions for StudioActions {
                 // Electron `toggleScreenHidden`: read `screen.privacy.get`,
                 // then `screen.hide` / `screen.show`.
                 "screen-hide-toggle" => {
-                    let hidden = match studio
-                        .backend()
-                        .request("screen.privacy.get", Value::Null)
-                        .await
-                    {
-                        Ok(value) => serde_json::from_value::<ScreenPrivacy>(value)
-                            .map(|privacy| privacy.hidden)
-                            .unwrap_or(false),
-                        Err(_) => false,
-                    };
-                    let (method, params) = screen_privacy_request(hidden);
-                    let _ = studio.backend().request(method, params).await;
+                    if let Some(turn) = privacy_turn {
+                        let _ = studio
+                            .press_screen_privacy(turn, ScreenPrivacyPress::Toggle)
+                            .await;
+                    }
                 }
                 "mic-toggle" => {
                     studio.set_microphone_muted(MicrophoneMode::Toggle).await;
@@ -853,6 +853,15 @@ mod tests {
             videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
         ));
         assert!(!super::supported("ring-light"));
+    }
+
+    /// Plan 283: the key is taken only where there is an outline to show.
+    #[test]
+    fn show_blind_spots_is_supported_where_it_can_be_drawn() {
+        assert_eq!(
+            super::supported(videorc_app_core::desktop::global_shortcuts::BLIND_SPOTS_PEEK),
+            crate::blind_spots::supported()
+        );
     }
 
     /// Plan 274 S1 and plan 269 S6: Point here and Focus zoom's key, where

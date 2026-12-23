@@ -16,6 +16,7 @@ import {
   EXECUTABLE,
   MANAGED_KEY,
   STARTUP_WM_CLASS,
+  SYMBOLS_DIR,
   URL_MIME_TYPE,
   URL_SCHEME,
   appImageFileName,
@@ -25,7 +26,9 @@ import {
   isPackageVersion,
   matchesFilter,
   mksquashfsArgs,
-  packageCopies
+  packageCopies,
+  splitAndStripElfArgs,
+  symbolsArchiveFileName
 } from './gpui-linux-package.mjs'
 import { LINUX_LIBRARY, LINUX_STAGED_FILES } from './onnxruntime-pin.mjs'
 
@@ -216,6 +219,21 @@ test("mksquashfs gets electron-builder's arguments", () => {
 
 test('the hicolor icon is where AppImage tools look', () => {
   assert.equal(APPIMAGE_ICON, `usr/share/icons/hicolor/256x256/apps/${DESKTOP_ICON_FILE}`)
+})
+
+test('splitAndStripElfArgs extracts separate debug symbols before stripping', () => {
+  assert.equal(SYMBOLS_DIR, 'symbols')
+  assert.equal(symbolsArchiveFileName('0.39.11'), 'Videorc-0.39.11-linux-x64-symbols.tar.gz')
+  assert.throws(() => symbolsArchiveFileName('0.39'))
+  assert.deepEqual(
+    splitAndStripElfArgs({ binary: '/stage/Videorc', debugFile: '/out/symbols/Videorc.debug' }),
+    {
+      extract: ['--only-keep-debug', '/stage/Videorc', '/out/symbols/Videorc.debug'],
+      strip: ['--strip-all', '/stage/Videorc']
+    }
+  )
+  assert.throws(() => splitAndStripElfArgs({ binary: '', debugFile: '/out/a.debug' }))
+  assert.throws(() => splitAndStripElfArgs({ binary: '/stage/a', debugFile: '' }))
 })
 
 test("the launcher entries name the GPUI app's window class, its app id", () => {

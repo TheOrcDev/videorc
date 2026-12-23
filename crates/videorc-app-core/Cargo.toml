@@ -7,6 +7,9 @@ publish = false
 description = "Plan 260: The Videorc app without a UI: the typed backend client, the supervisor, the Studio state machine and every page's view-model, the smoke command server, settings."
 
 [dependencies]
+# Backtrace frames with module-relative offsets (`app_crash_log`), so
+# stripped release builds stay offline-symbolicatable with external symbols.
+backtrace = "0.3"
 # The typed client's WebSocket and its request/event plumbing.
 futures-util = "0.3"
 tokio-tungstenite = "0.29"
@@ -54,9 +57,10 @@ tokio = { version = "1.48", features = ["io-util", "macros", "net", "process", "
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# The recordings folder's free space (`GetDiskFreeSpaceExW`), as Node's `statfs`.
+# The recordings folder's free space (`GetDiskFreeSpaceExW`, as Node's
+# `statfs`) and module bases for crash backtrace RVAs (`GetModuleHandleExW`).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
 tempfile = "3"

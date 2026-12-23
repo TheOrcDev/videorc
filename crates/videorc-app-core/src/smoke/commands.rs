@@ -150,6 +150,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "app-menu-activate",
     "app-menu-key",
     "apply-native-preview-host-commands",
+    "blind-spots-set",
+    "blind-spots-state",
     "camera-extension-request",
     "captions-state",
     "captions-window-close",
@@ -225,6 +227,7 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "notes-window-open",
     #[cfg(debug_assertions)]
     "notes-window-parity-seed",
+    "notes-window-play",
     "notes-window-save-document",
     "notes-window-set-bounds",
     #[cfg(debug_assertions)]

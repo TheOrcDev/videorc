@@ -99,7 +99,9 @@ export async function launchScreenMotionStimulus(options = {}) {
       outputDirectory: options.outputDirectory,
       ffmpegPath: options.ffmpegPath,
       teardownOptions: options.teardownOptions,
-      freeze: options.freeze === true
+      freeze: options.freeze === true,
+      level: options.level,
+      withoutMagenta: options.withoutMagenta === true
     })
   }
 
@@ -232,11 +234,13 @@ async function launchNativeScreenMotionStimulus({
   outputDirectory,
   ffmpegPath,
   teardownOptions,
-  freeze = false
+  freeze = false,
+  level,
+  withoutMagenta = false
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'videorc-screen-motion-'))
   const swiftPath = join(dir, 'stimulus.swift')
-  writeFileSync(swiftPath, nativeStimulusSwift(freeze), 'utf8')
+  writeFileSync(swiftPath, nativeStimulusSwift(freeze, { level, withoutMagenta }), 'utf8')
 
   const child = spawn('swift', [swiftPath, String(x), String(y), String(width), String(height)], {
     detached: true,
@@ -868,7 +872,24 @@ end tell`
   }
 }
 
-function nativeStimulusSwift(freeze = false) {
+/** The picture's magenta, and what a check that looks for a magenta gets. */
+const MAGENTA = 'calibratedRed: 1.0, green: 0.17, blue: 0.84'
+const NOT_MAGENTA = 'calibratedRed: 1.0, green: 0.55, blue: 0.1'
+
+/**
+ * The native picture's program. `level` (an NSWindow level) lets a window that
+ * is being checked lie above it; the default covers everything.
+ * `withoutMagenta` draws orange in its place.
+ */
+export function nativeStimulusSwift(freeze = false, { level, withoutMagenta = false } = {}) {
+  const swift = nativeStimulusProgram(
+    freeze,
+    Number.isInteger(level) ? `NSWindow.Level(rawValue: ${level})` : '.screenSaver'
+  )
+  return withoutMagenta ? swift.replaceAll(MAGENTA, NOT_MAGENTA) : swift
+}
+
+function nativeStimulusProgram(freeze, level) {
   return `import Cocoa
 
 let title = "Videorc Motion Stimulus"
@@ -1030,7 +1051,7 @@ window.title = title
 window.contentView = view
 window.isFloatingPanel = true
 window.hidesOnDeactivate = false
-window.level = .screenSaver
+window.level = ${level}
 window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 let targetScreen = NSScreen.screens.first { screen in
   let convertedTopY = screen.frame.maxY - yValue

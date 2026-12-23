@@ -107,6 +107,26 @@ describe('Linux Alpha candidate storage', () => {
     const electronPlan = await buildLinuxCandidateStoragePlan(seeded)
     const gpuiManifest = { ...seeded.manifest, app: 'gpui' }
     await writeFile(seeded.manifestPath, `${JSON.stringify(gpuiManifest)}\n`)
+    // Plan 280: GPUI candidates fail closed if their split symbols archive or
+    // Build ID manifest is missing (Electron candidates do not need them).
+    await assert.rejects(
+      () => buildLinuxCandidateStoragePlan({ ...seeded, manifest: gpuiManifest }),
+      (error) =>
+        error instanceof LinuxReleaseCandidateError &&
+        (error.code === 'missing-candidate-symbols' ||
+          error.code === 'missing-candidate-symbols-manifest')
+    )
+    await writeFile(
+      join(seeded.releaseDir, 'Videorc-0.10.0-linux-x64-symbols.tar.gz'),
+      'debug-tarball'
+    )
+    await assert.rejects(
+      () => buildLinuxCandidateStoragePlan({ ...seeded, manifest: gpuiManifest }),
+      (error) =>
+        error instanceof LinuxReleaseCandidateError &&
+        error.code === 'missing-candidate-symbols-manifest'
+    )
+    await writeFile(join(seeded.releaseDir, 'symbols-manifest.json'), '{"schemaVersion":1}\n')
     const gpuiPlan = await buildLinuxCandidateStoragePlan({ ...seeded, manifest: gpuiManifest })
 
     assert.equal(electronPlan.prefix, `candidates/linux-alpha/0.10.0-alpha.1/${sourceCommit}`)
@@ -119,6 +139,15 @@ describe('Linux Alpha candidate storage', () => {
     assert.notEqual(gpuiPlan.candidateIdentity, electronPlan.candidateIdentity)
     assert.ok(
       gpuiPlan.artifacts.every((artifact) => artifact.objectKey.startsWith(`${gpuiPlan.prefix}/`))
+    )
+    const gpuiKeys = gpuiPlan.artifacts.map((artifact) => artifact.objectKey)
+    assert.ok(
+      gpuiKeys.includes(`${gpuiPlan.prefix}/symbols/Videorc-0.10.0-linux-x64-symbols.tar.gz`),
+      'GPUI Linux candidate must permanently store its split symbols archive privately'
+    )
+    assert.ok(
+      gpuiKeys.includes(`${gpuiPlan.prefix}/symbols/symbols-manifest.json`),
+      'GPUI Linux candidate must store its symbols manifest privately'
     )
   })
 

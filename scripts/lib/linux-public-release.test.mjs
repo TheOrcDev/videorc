@@ -103,10 +103,40 @@ function seed(root, objectKey, bytes, contentType = 'application/octet-stream') 
   )
 }
 
-function seedCandidate(root, { manifest = candidateManifest(), appImage = APPIMAGE } = {}) {
+function seedCandidateSymbols(root, prefix, manifest, { artifactSha256 = manifest.sha256 } = {}) {
+  const archiveName = `Videorc-${manifest.bundleVersion}-linux-x64-symbols.tar.gz`
+  const archiveBytes = Buffer.from('fake linux symbols archive')
+  const archiveSha = sha256(archiveBytes)
+  const symManifest = {
+    schemaVersion: 1,
+    platform: 'linux',
+    version: manifest.bundleVersion,
+    sourceCommit: manifest.sourceCommit,
+    artifactSha256,
+    archive: archiveName,
+    archiveSha256: archiveSha,
+    archiveSizeBytes: archiveBytes.length,
+    entries: ['Videorc', 'videorc-backend', 'videorc-mcp'].map((binary, idx) => ({
+      binary,
+      symbolFile: `symbols/${binary}.debug`,
+      idKind: 'elf-gnu-build-id',
+      id: `${idx + 1}`.repeat(40),
+      sizeBytes: 100,
+      sha256: sha256(Buffer.from(binary))
+    }))
+  }
+  seed(root, `${prefix}/symbols/${archiveName}`, archiveBytes, 'application/gzip')
+  seed(root, `${prefix}/symbols/symbols-manifest.json`, jsonText(symManifest), 'application/json')
+}
+
+function seedCandidate(
+  root,
+  { manifest = candidateManifest(), appImage = APPIMAGE, withSymbols = true } = {}
+) {
   seed(root, `${PREFIX}/${FILENAME}`, appImage)
   seed(root, `${PREFIX}/${FILENAME}.sha256`, formatSha256File(manifest), 'text/plain')
   seed(root, `${PREFIX}/release.json`, jsonText(manifest), 'application/json')
+  if (withSymbols) seedCandidateSymbols(root, PREFIX, manifest)
   return manifest
 }
 
@@ -181,11 +211,12 @@ function betaWaiver(overrides = {}) {
     ...overrides
   }
 }
-function seedBetaCandidate(root) {
+function seedBetaCandidate(root, { withSymbols = true } = {}) {
   const manifest = betaCandidateManifest()
   seed(root, `${BETA_PREFIX}/${FILENAME}`, APPIMAGE)
   seed(root, `${BETA_PREFIX}/${FILENAME}.sha256`, formatSha256File(manifest), 'text/plain')
   seed(root, `${BETA_PREFIX}/release.json`, jsonText(manifest), 'application/json')
+  if (withSymbols) seedCandidateSymbols(root, BETA_PREFIX, manifest)
   return manifest
 }
 
@@ -961,6 +992,49 @@ describe('pnpm release:publish:gpui:linux-download', () => {
     const failed = run(...common, '--verify')
     assert.equal(failed.status, 1)
     assert.equal(failed.stdout, '')
+  })
+
+  it('refuses --fake-target when stored symbols are missing or bound to another AppImage', () => {
+    const repo = gitRepo()
+    repo.commitRecord(waiver())
+    const missingOrigin = fakeOrigin()
+    seedCandidate(missingOrigin.root, { withSymbols: false })
+    const missing = run(
+      '--release-id',
+      RELEASE_ID,
+      '--repo',
+      repo.dir,
+      '--record-ref',
+      'main',
+      '--fake-target',
+      missingOrigin.root,
+      '--work-dir',
+      join(scratch(), 'work-missing')
+    )
+    assert.equal(missing.status, 1)
+    assert.match(missing.stderr, /stored symbols manifest missing/)
+    assert.equal(existsSync(join(missingOrigin.root, PUBLIC)), false)
+
+    const mismatchOrigin = fakeOrigin()
+    const manifest = seedCandidate(mismatchOrigin.root, { withSymbols: false })
+    seedCandidateSymbols(mismatchOrigin.root, PREFIX, manifest, {
+      artifactSha256: 'f'.repeat(64)
+    })
+    const mismatch = run(
+      '--release-id',
+      RELEASE_ID,
+      '--repo',
+      repo.dir,
+      '--record-ref',
+      'main',
+      '--fake-target',
+      mismatchOrigin.root,
+      '--work-dir',
+      join(scratch(), 'work-mismatch')
+    )
+    assert.equal(mismatch.status, 1)
+    assert.match(mismatch.stderr, /artifact SHA-256 mismatch/)
+    assert.equal(existsSync(join(mismatchOrigin.root, PUBLIC)), false)
   })
 
   it('fails closed on an empty flag value instead of falling back', () => {

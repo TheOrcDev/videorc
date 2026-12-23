@@ -300,14 +300,27 @@ pub(super) struct UnchangedTicks {
     /// Set by the run loop. Direct calls of the publish path (the tests)
     /// compose every tick, as before.
     pub enabled: bool,
+    /// The app takes each picture by lease, and is refused one of a scene that
+    /// is no longer the committed one (`select_presented_frame`).
+    pub leased: bool,
     last: Option<(UnchangedTickKey, Instant, PublishedEcho)>,
     held: u64,
+    /// The last tick that published or held: where a held tick's time starts.
+    last_tick_at: Option<Instant>,
+    /// Time held since the last picture the app could take
+    /// ([`Self::held_time`]).
+    held_time: Duration,
 }
+
+/// The most one held tick may account for. A longer wait for a tick is the
+/// compositor's own stall.
+const HELD_TICK_MAX: Duration = Duration::from_millis(100);
 
 impl UnchangedTicks {
     pub(super) fn for_run() -> Self {
         Self {
             enabled: !always_compose(),
+            leased: cfg!(target_os = "macos"),
             ..Self::default()
         }
     }
@@ -317,12 +330,14 @@ impl UnchangedTicks {
     pub(super) fn enabled_for_test() -> Self {
         Self {
             enabled: true,
+            leased: true,
             ..Self::default()
         }
     }
 
     /// Whether this tick holds the last picture. `key` is `None` when the
-    /// tick may not hold (ineligible run or an animated layer).
+    /// tick may not hold (ineligible run or an animated layer). A source that
+    /// hangs looks still too: Health sees it by the age of its picture.
     pub(super) fn hold(
         &mut self,
         key: Option<&UnchangedTickKey>,
@@ -342,7 +357,16 @@ impl UnchangedTicks {
             return None;
         }
         self.held = self.held.saturating_add(1);
-        Some(echo.clone())
+        let echo = echo.clone();
+        self.count_as_held(now);
+        Some(echo)
+    }
+
+    /// The app stays on the picture it has this tick, on purpose.
+    fn count_as_held(&mut self, now: Instant) {
+        self.held_time += self.last_tick_at.replace(now).map_or(Duration::ZERO, |at| {
+            now.saturating_duration_since(at).min(HELD_TICK_MAX)
+        });
     }
 
     /// The tick composed and published: remember what it drew.
@@ -356,6 +380,32 @@ impl UnchangedTicks {
             return;
         }
         self.last = key.map(|key| (key, now, echo));
+        self.last_tick_at = Some(now);
+    }
+
+    /// How long the picture before the one published now was held on purpose.
+    /// The presenter takes it off its gap between the two: on a still screen
+    /// that gap is a second by design, and says nothing about how it presents.
+    pub(super) fn held_time(&self) -> Duration {
+        self.held_time
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_held_time_for_test(&mut self, held_time: Duration) {
+        self.held_time = held_time;
+    }
+
+    /// The picture that carries [`Self::held_time`] is out at `now`. One the
+    /// app is refused (`takeable` is false) leaves the time to the next: the app
+    /// stays on the picture it has. While a scene waits for its new capture
+    /// (`waiting`, bounded by `LEG_SCENE_HOLD_MAX`) every picture is refused,
+    /// and that wait is on purpose too.
+    pub(super) fn picture_out(&mut self, now: Instant, takeable: bool, waiting: bool) {
+        if takeable || !self.leased {
+            self.held_time = Duration::ZERO;
+        } else if waiting {
+            self.count_as_held(now);
+        }
     }
 
     /// The tick composed but published nothing (a retained native frame, a
@@ -663,5 +713,57 @@ mod tests {
         let t0 = Instant::now();
         ticks.published(Some(key(1)), t0, echo());
         assert!(ticks.hold(Some(&key(1)), t0).is_none());
+    }
+
+    /// The time the presenter may take off its gap: the held second of a still
+    /// picture, but not the compositor's own stall.
+    #[test]
+    fn held_time_counts_the_held_ticks_but_no_stall() {
+        let frame = Duration::from_millis(33);
+        let t0 = Instant::now();
+        let mut ticks = UnchangedTicks::enabled_for_test();
+        ticks.published(Some(key(1)), t0, echo());
+        for n in 1..=30 {
+            assert!(ticks.hold(Some(&key(1)), t0 + frame * n).is_some());
+        }
+        assert_eq!(ticks.held_time().as_millis(), 990);
+
+        // The compositor stalls for half a second between two held ticks.
+        let mut ticks = UnchangedTicks::enabled_for_test();
+        ticks.published(Some(key(1)), t0, echo());
+        let late = t0 + Duration::from_millis(500);
+        assert!(ticks.hold(Some(&key(1)), late).is_some());
+        assert_eq!(ticks.held_time(), HELD_TICK_MAX);
+    }
+
+    /// Only a picture the app can take spends the held time. The ones it is
+    /// refused while a new capture starts add their own.
+    #[test]
+    fn a_refused_picture_leaves_the_held_time_to_the_next() {
+        let frame = Duration::from_millis(33);
+        let t0 = Instant::now();
+        let held_after = |leased, waiting| {
+            let mut ticks = UnchangedTicks {
+                leased,
+                ..UnchangedTicks::enabled_for_test()
+            };
+            ticks.published(Some(key(1)), t0, echo());
+            for n in 1..=10 {
+                assert!(ticks.hold(Some(&key(1)), t0 + frame * n).is_some());
+            }
+            for n in 11..=15 {
+                ticks.picture_out(t0 + frame * n, false, waiting);
+                ticks.published(None, t0 + frame * n, echo());
+            }
+            let held_ms = ticks.held_time().as_millis();
+            ticks.picture_out(t0 + frame * 16, true, false);
+            assert_eq!(ticks.held_time(), Duration::ZERO);
+            held_ms
+        };
+        assert_eq!(held_after(true, true), 495);
+        // A commit crossed one picture: the wait for the next is no hold.
+        assert_eq!(held_after(true, false), 330);
+        // Without a lease the app shows every picture.
+        assert_eq!(held_after(false, true), 0);
     }
 }

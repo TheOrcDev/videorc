@@ -80,6 +80,7 @@ pub mod audio_mixer;
 pub mod audio_section;
 pub mod backend;
 pub mod backgrounds;
+pub mod blind_spots;
 pub mod camera_background;
 pub mod camera_background_art;
 pub mod camera_background_frames;
@@ -147,6 +148,7 @@ pub mod scene_switch;
 pub mod scenes;
 pub mod scenes_section;
 pub mod scheduled;
+pub mod screen_privacy_press;
 pub mod screen_views;
 pub mod session;
 pub mod settings;
@@ -1373,6 +1375,8 @@ pub struct Studio<B: StudioBackend> {
     protected_windows_lock: tokio::sync::Mutex<()>,
     /// Idle camera requests run in order, each reading the newest pick.
     camera_pick_lock: tokio::sync::Mutex<()>,
+    /// Hide screen and Show screen go out in the order they were pressed.
+    screen_privacy_presses: screen_privacy_press::ScreenPrivacyPresses,
     /// One settings batch in flight at a time.
     settings_flush: tokio::sync::Mutex<()>,
     /// The settings retry's deadline moved; the driver looks again.
@@ -1620,6 +1624,7 @@ impl<B: StudioBackend> Studio<B> {
             exclusion_lock: tokio::sync::Mutex::new(()),
             protected_windows_lock: tokio::sync::Mutex::new(()),
             camera_pick_lock: tokio::sync::Mutex::new(()),
+            screen_privacy_presses: Default::default(),
             settings_flush: tokio::sync::Mutex::new(()),
             settings_retry: Notify::new(),
             ffmpeg_ping: tokio::sync::Mutex::new(()),

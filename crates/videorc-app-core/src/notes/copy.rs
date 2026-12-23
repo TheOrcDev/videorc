@@ -13,12 +13,20 @@ pub const ARIA_LABEL: &str = "Notes for this recording";
 
 /// Status-bar line while capture protection holds.
 pub const HIDDEN_FROM_CAPTURE: &str = "Hidden from recordings and streams";
+/// The same line where the desktop draws a black box over the window
+/// (Hyprland), and what it means.
+pub const HIDDEN_BY_BLACK_BOX: &str = "Hidden: recordings show a black box";
+pub const HIDDEN_BY_BLACK_BOX_WHY: &str = "Hyprland draws a black box where Notes is, in recordings and streams. To avoid the box, put Notes on a screen you don't record.";
+/// Until the desktop has answered (Linux).
+pub const CHECKING_CAPTURE: &str = "Checking if recordings show this…";
 
 /// Capture-exposed alert title.
 pub const CAPTURE_EXPOSED_TITLE: &str = "These notes can appear in your recording";
 
 /// Capture-exposed alert body.
 pub const CAPTURE_EXPOSED_BODY: &str = "Videorc couldn't hide this window from screen capture. Keep it off the screen you capture, or close it.";
+/// The same on Linux, where only some desktops can hide a window.
+pub const CAPTURE_EXPOSED_BODY_LINUX: &str = "Your desktop isn't hiding this window from screen capture. Keep it off the screen you capture, read it on your phone in Settings → Remote, or close it.";
 
 /// Load-failure status line.
 pub const LOAD_FAILED: &str = "Couldn't open your notes. Nothing was changed.";
@@ -43,9 +51,34 @@ pub const SAVE_FAILED_LABEL: &str = "Not saved";
 pub const FONT_SM: &str = "Small";
 pub const FONT_MD: &str = "Medium";
 pub const FONT_LG: &str = "Large";
+pub const FONT_XL: &str = "Extra large";
 pub const FONT_SM_ARIA: &str = "Small text";
 pub const FONT_MD_ARIA: &str = "Medium text";
 pub const FONT_LG_ARIA: &str = "Large text";
+
+pub const FONT_XL_ARIA: &str = "Extra large text";
+
+// Playing the text (plan 281). The window stays Notes; the button is Play.
+pub const PLAY: &str = "Play";
+pub const PAUSE: &str = "Pause";
+pub const PLAY_AGAIN: &str = "Play again";
+pub const EDIT: &str = "Edit";
+pub const PLAY_EMPTY: &str = "Write something first.";
+pub const PLAY_NAME: &str = "Your notes, read-only";
+pub const BACK_LINE: &str = "Back a line";
+pub const SLOWER: &str = "Slower";
+pub const FASTER: &str = "Faster";
+pub const PACE: &str = "Pace";
+pub const MOTION: &str = "How the text moves";
+pub const MOTION_SMOOTH: &str = "Smooth";
+pub const MOTION_LINES: &str = "Line by line";
+pub const NOTES_CHANGED: &str = "Notes changed";
+/// The status bar where the system can't hide the window.
+pub const VISIBLE_IN_CAPTURE: &str = "Shows in screen recordings";
+/// Before the first Play where the window can't be hidden (Linux).
+pub const PLAY_EXPOSED_TITLE: &str = "Your script can show in a recording";
+pub const PLAY_EXPOSED_BODY: &str = "Videorc can't hide this window on this system. Put Notes on a screen you don't record, or record one window instead of the screen.";
+pub const PLAY_ANYWAY: &str = "Play anyway";
 
 /// `PIN_ERROR_LABELS.failed`.
 pub const PIN_FAILED: &str = "Couldn't keep on top";

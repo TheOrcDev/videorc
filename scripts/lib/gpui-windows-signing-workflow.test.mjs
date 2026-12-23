@@ -229,6 +229,62 @@ test('NSIS is unpacked only with the lockfile’s 7zip-bin, itself hash-checked'
   )
 })
 
+test('Plan 280: gpui-build checks public key up front, secret-scans, encrypts, deletes plain zip, and uploads only encrypted PDB symbols for 1 day', () => {
+  const build = sign.jobs['gpui-build']
+  const names = build.steps.map((step) => step.name)
+  const sourceStep = build.steps.find((step) =>
+    /^Verify the source is on protected main/.test(step.name)
+  )
+  assert.match(sourceStep.run, /config\/release-windows-symbols-public\.pem/)
+  assert.match(sourceStep.run, /PRIVATE\\s\+KEY/)
+  const checkKeyStep = build.steps.find((step) =>
+    /^Validate Windows symbols encryption public key/.test(step.name)
+  )
+  assert.ok(checkKeyStep, 'missing early public key validation step')
+  assert.ok(
+    names.indexOf(checkKeyStep.name) <
+      names.findIndex((name) => /^Build unsigned GPUI staging payload/.test(name)),
+    'public key validation must run before the Rust/FFmpeg build'
+  )
+  assert.match(
+    checkKeyStep.run,
+    /encrypt-gpui-symbols\.mjs --check-key --public-key config\/release-windows-symbols-public\.pem/
+  )
+  const buildStep = build.steps.find((step) =>
+    /^Build unsigned GPUI staging payload/.test(step.name)
+  )
+  assert.match(buildStep.run, /Videorc-\$\(\$env:VERSION\)-win-x64-symbols\.zip/)
+  // Cargo writes underscore PDB filenames for hyphenated binaries on MSVC.
+  assert.match(buildStep.run, /target\/release\/Videorc\.pdb/)
+  assert.match(buildStep.run, /target\/release\/videorc_backend\.pdb/)
+  assert.match(buildStep.run, /target\/release\/videorc_mcp\.pdb/)
+  assert.doesNotMatch(buildStep.run, /videorc-backend\.pdb|videorc-mcp\.pdb/)
+  assert.match(
+    buildStep.run,
+    /build-windows-symbols-manifest\.mjs.*--source-commit \$env:SOURCE_SHA --require-oauth-env/
+  )
+  assert.match(
+    buildStep.run,
+    /encrypt-gpui-symbols\.mjs --input \$symbolsZip --output \$symbolsEnc --public-key config\/release-windows-symbols-public\.pem --delete-input/
+  )
+  assert.match(buildStep.run, /Plaintext symbols zip still exists after encryption/)
+  const symUpload = build.steps.find((step) =>
+    /^Upload one-day encrypted Windows GPUI PDB symbols handoff/.test(step.name)
+  )
+  assert.ok(symUpload, 'missing encrypted PDB symbols handoff upload step')
+  assert.equal(symUpload.with['retention-days'], 1)
+  assert.equal(symUpload.with['if-no-files-found'], 'error')
+  const uploadedPaths = symUpload.with.path.trim().split('\n')
+  assert.deepEqual(uploadedPaths, [
+    'target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip.enc',
+    'target/gpui-package/windows/symbols-manifest.json'
+  ])
+  for (const entry of uploadedPaths) {
+    assert.doesNotMatch(entry, /\.pdb$/i, 'must never upload raw .pdb files')
+    assert.doesNotMatch(entry, /\.zip$/i, 'must never upload unencrypted .zip files')
+  }
+})
+
 test('the signed upload names the exact installer, and no GPUI run block holds an expression', () => {
   const upload = gpuiSign.steps.find((step) => /^Upload the signed GPUI installer/.test(step.name))
   const paths = upload.with.path.trim().split('\n')
@@ -264,7 +320,7 @@ test('B1: the signing job writes and checks latest.yml, release.json and the .sh
   })
   assert.match(
     write.run,
-    /node scripts\/write-gpui-windows-candidate\.mjs --dir \$env:GPUI_PACKAGE_ROOT --release-id \$env:RELEASE_ID --source-commit \$env:SOURCE_SHA --publisher \$env:VIDEORC_WINDOWS_PUBLISHER_NAME\n\s*if \(\$LASTEXITCODE -ne 0\) \{ throw/
+    /node scripts\/write-gpui-windows-candidate\.mjs --dir \$env:GPUI_PACKAGE_ROOT --release-id \$env:RELEASE_ID --source-commit \$env:SOURCE_SHA --publisher \$env:VIDEORC_WINDOWS_PUBLISHER_NAME --staged \$stageRoot\n\s*if \(\$LASTEXITCODE -ne 0\) \{ throw/
   )
   assert.match(
     write.run,

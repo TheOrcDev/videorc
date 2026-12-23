@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import {
   BRIDGE_COMPAT_LINK,
   BUNDLE_ID,
+  SYMBOLS_DIR,
   URL_SCHEME,
   USAGE_DESCRIPTIONS,
   bundleCopies,
@@ -16,7 +17,9 @@ import {
   infoPlistValues,
   isBundleVersion,
   matchesFilter,
-  plistXml
+  plistXml,
+  splitAndStripMachOArgs,
+  symbolsArchiveFileName
 } from './gpui-macos-bundle.mjs'
 import { readLinkPosix, symlinkSkipReason } from './test-symlink-support.mjs'
 
@@ -183,6 +186,24 @@ test('the MCP bridge compat link matches Electron Resources path', () => {
   assert.equal(BRIDGE_COMPAT_LINK.at, `Resources/${fileMatch[1]}`)
   assert.equal(BRIDGE_COMPAT_LINK.target, `../MacOS/${fileMatch[1]}`)
   assert.equal(BRIDGE_COMPAT_LINK.whenPresent, `MacOS/${fileMatch[1]}`)
+})
+
+test('splitAndStripMachOArgs extracts a dSYM bundle before stripping local symbols', () => {
+  assert.equal(SYMBOLS_DIR, 'symbols')
+  assert.equal(symbolsArchiveFileName('0.39.11'), 'Videorc-0.39.11-mac-arm64-symbols.tar.gz')
+  assert.throws(() => symbolsArchiveFileName('0.39'))
+  assert.deepEqual(
+    splitAndStripMachOArgs({
+      binary: '/stage/Videorc.app/Contents/MacOS/Videorc',
+      dsymPath: '/out/symbols/Videorc.dSYM'
+    }),
+    {
+      dsymutil: ['/stage/Videorc.app/Contents/MacOS/Videorc', '-o', '/out/symbols/Videorc.dSYM'],
+      strip: ['-x', '/stage/Videorc.app/Contents/MacOS/Videorc']
+    }
+  )
+  assert.throws(() => splitAndStripMachOArgs({ binary: '', dsymPath: '/out/a.dSYM' }))
+  assert.throws(() => splitAndStripMachOArgs({ binary: '/stage/a', dsymPath: '' }))
 })
 
 test(

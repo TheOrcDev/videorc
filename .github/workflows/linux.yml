@@ -28,12 +28,16 @@ jobs:
     if: ${{ needs.scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.scope.outputs.linux_heavy == 'true' }}
     runs-on: ubuntu-latest
     # The Test step compiles with CARGO_BUILD_JOBS=1 (the runner ran out of
-    # memory with more). Before the CI-only profile that took 36-44 min, and a
-    # 45-minute limit cancelled a green suite. Plan 242 S21: with the profile,
-    # the last 150 runs took 8.2 min at p50 and 11.4 at p95, and cold-cache
-    # pushes up to 33 min; 60 keeps room for a cold cache and fails a run
-    # that slows down past it.
-    timeout-minutes: 60
+    # memory with more). Plan 242 S21 measured 8.2 min at p50, 11.4 at p95
+    # and up to 33 min cold before Plan 260 workspace crates, ONNX Runtime
+    # and Point OCR grew the job. By 2026-12-22 warm runs take 21-26 min
+    # (51154492935 20.9 min, 51172297798 25.8 min), and a cold build after
+    # cache eviction (51183846252 / job 158088275515) hit the 60-minute
+    # limit with ~6,070 of 6,781 tests passed (Plan 260 18.7 min, Clippy
+    # 7.2 min, Test compile 27.6 min, ~7-7.5 min test run, 0.7 min Point
+    # budget, ~1.5 min cache save on main -> ~64 min total). 90 keeps ~40%
+    # headroom for a cold build on a slow runner while still failing hangs.
+    timeout-minutes: 90
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -104,6 +108,10 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
         with:
+          # Only main saves the ~1.9 GB Rust cache; PRs and dispatch branches
+          # (like gate/next-*) restore from main without filling GitHub's
+          # 10 GB repo cache limit and evicting main's shared caches.
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: true
 
       - name: Plan 260 crates (clippy + test)
@@ -176,8 +184,9 @@ jobs:
             say_point_ocr::platform::tests::a_warm_read_alone_is_in_budget \
             say_point_ocr::platform::tests::quitting_during_a_load_never_crashes \
             compositor::tests::a_name_said_on_linux_marks_its_words \
+            compositor::tests::a_full_screen_on_linux_says_it_ran_out_of_time \
             compositor::tests::names_turned_off_on_linux_give_their_memory_back 2>&1 | tee budget.log
-          grep -q 'test result: ok\. 4 passed' budget.log
+          grep -q 'test result: ok\. 5 passed' budget.log
 
       - name: PipeWire wrap post-link check
         # Review 2026-11-28 I10 (#2528): no libwebrtc pw_* stub may stay

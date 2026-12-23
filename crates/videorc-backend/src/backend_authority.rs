@@ -607,6 +607,11 @@ mod remote_role_tests {
             "remote.lan.devices.revoke",
             // Plan 267 P3: a phone can never change its own role.
             "remote.lan.devices.role",
+            // Notes sharing and per-phone Notes grants stay desktop-only;
+            // a phone can never enable Notes, grant itself access, or edit Notes.
+            "remote.lan.notes.set",
+            "remote.lan.devices.notes",
+            "remote.lan.notes.publish",
             "liveChat.snapshot",
             "liveChat.send",
             "liveChat.moderation.request",

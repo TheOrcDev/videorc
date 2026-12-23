@@ -55,6 +55,7 @@ import {
   DIR_ICON,
   EXECUTABLE,
   PACKAGE_DIR,
+  SYMBOLS_DIR,
   appImageFileName,
   appRunScript,
   desktopEntryText,
@@ -62,8 +63,22 @@ import {
   isPackageVersion,
   matchesFilter,
   mksquashfsArgs,
-  packageCopies
+  packageCopies,
+  splitAndStripElfArgs,
+  symbolsArchiveFileName
 } from './lib/gpui-linux-package.mjs'
+import {
+  SYMBOLS_MANIFEST_FILENAME,
+  buildSymbolsManifest,
+  findOwnTextSymbolAddressesFromNm,
+  parseElfDebugLineSizeFromReadelf,
+  parseElfGnuBuildIdFromReadelf,
+  parseOwnSourceLocationFromAddr2line,
+  readPackagedBinaryIds,
+  resolveBuildSourceCommit,
+  scanFilesForBundledSecrets,
+  verifyBinariesMatchSymbolsManifest
+} from './lib/gpui-release-symbols.mjs'
 import { formatSha256File } from './lib/linux-alpha-release.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -88,6 +103,7 @@ function parseArgs(argv) {
       case '--ffmpeg':
       case '--onnxruntime':
       case '--appimage-tools':
+      case '--source-commit':
         options[flag.slice(2)] = value()
         break
       case '--appimage':
@@ -304,6 +320,103 @@ async function main() {
     }
   }
 
+  // Plan 280: split debug/symbol tables into `<out>/symbols/<name>.debug`
+  // (outside the AppDir/AppImage) and strip the staged ELF binaries so crash
+  // reports stay offline-symbolicatable without shipping symbol tables.
+  const symbolsDir = path.join(out, SYMBOLS_DIR)
+  const symbolsArchive = path.join(out, symbolsArchiveFileName(version))
+  const symbolsManifestPath = path.join(out, SYMBOLS_MANIFEST_FILENAME)
+  let symbolsWritten = false
+  if (process.platform === 'linux') {
+    const symbolsPartial = path.join(out, `${SYMBOLS_DIR}.partial`)
+    fs.rmSync(symbolsPartial, { recursive: true, force: true })
+    fs.mkdirSync(symbolsPartial, { recursive: true })
+    const manifestEntries = []
+    const debugFiles = []
+    for (const name of [EXECUTABLE, BACKEND, BRIDGE]) {
+      const file = path.join(partial, name)
+      if (!fs.existsSync(file)) continue
+      const debugFile = path.join(symbolsPartial, `${name}.debug`)
+      const args = splitAndStripElfArgs({ binary: file, debugFile })
+      run('objcopy', args.extract)
+      fs.chmodSync(debugFile, 0o644)
+      run('objcopy', args.strip)
+      const binaryId = parseElfGnuBuildIdFromReadelf(run('readelf', ['-n', file]).stdout)
+      const debugId = parseElfGnuBuildIdFromReadelf(run('readelf', ['-n', debugFile]).stdout)
+      if (!binaryId || binaryId !== debugId) {
+        throw new Error(
+          `${name} GNU Build ID mismatch after symbol split (binary=${binaryId}, debug=${debugId})`
+        )
+      }
+      const debugLineBytes = parseElfDebugLineSizeFromReadelf(
+        run('readelf', ['-S', '-W', debugFile]).stdout
+      )
+      if (debugLineBytes <= 0) {
+        throw new Error(
+          `${debugFile} has no .debug_line line table (refusing to archive empty symbols)`
+        )
+      }
+      // Confirm our own crate's functions (not just Rust's std library) resolve
+      // to a real apps/ or crates/ .rs file and positive line number.
+      const sampleAddrs = await findOwnTextSymbolAddressesFromNm({
+        filePath: debugFile,
+        binaryName: name,
+        limit: 128
+      })
+      if (sampleAddrs.length === 0) {
+        throw new Error(
+          `${debugFile} has no Videorc text symbols in nm output (refusing to archive symbols)`
+        )
+      }
+      const ownLoc = parseOwnSourceLocationFromAddr2line(
+        run('addr2line', ['-f', '-C', '-e', debugFile, ...sampleAddrs]).stdout
+      )
+      if (!ownLoc) {
+        throw new Error(
+          `${debugFile} failed own-crate line-number verification (addr2line resolved no apps/ or crates/ .rs:line for ${name})`
+        )
+      }
+      manifestEntries.push({
+        binary: name,
+        symbolFile: `${SYMBOLS_DIR}/${name}.debug`,
+        idKind: 'elf-gnu-build-id',
+        id: binaryId,
+        sizeBytes: fs.statSync(debugFile).size,
+        sha256: sha256File(debugFile)
+      })
+      debugFiles.push(debugFile)
+      symbolsWritten = true
+    }
+    const secretScan = await scanFilesForBundledSecrets({ files: debugFiles })
+    if (!secretScan.ok) {
+      throw new Error(
+        `refusing to package Linux symbols (bundled OAuth secret detected):\n- ${secretScan.findings.join('\n- ')}`
+      )
+    }
+    fs.rmSync(symbolsDir, { recursive: true, force: true })
+    fs.renameSync(symbolsPartial, symbolsDir)
+    if (symbolsWritten) {
+      const archivePartial = `${symbolsArchive}.partial`
+      fs.rmSync(archivePartial, { force: true })
+      run('tar', ['-czf', archivePartial, '-C', out, SYMBOLS_DIR])
+      fs.renameSync(archivePartial, symbolsArchive)
+      const sourceCommit = resolveBuildSourceCommit({
+        explicit: options['source-commit'] ?? null,
+        repoRoot: root
+      })
+      const manifest = buildSymbolsManifest({
+        platform: 'linux',
+        version,
+        sourceCommit,
+        archive: path.basename(symbolsArchive),
+        archiveSha256: sha256File(symbolsArchive),
+        archiveSizeBytes: fs.statSync(symbolsArchive).size,
+        entries: manifestEntries
+      })
+      fs.writeFileSync(symbolsManifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+    }
+  }
+
   fs.writeFileSync(path.join(partial, DESKTOP_FILE), desktopEntryText({ version }))
   const appRun = path.join(partial, APP_RUN)
   fs.writeFileSync(appRun, appRunScript())
@@ -319,6 +432,9 @@ async function main() {
   for (const warning of warnings) console.warn(`[package-gpui-linux] ${warning}`)
   console.log(`[package-gpui-linux] ${packageRoot} (${version}, unsigned)`)
   console.log(`[package-gpui-linux] binaries from ${binaries}`)
+  if (symbolsWritten) {
+    console.log(`[package-gpui-linux] symbols in ${symbolsDir} (${symbolsArchive})`)
+  }
   console.log(
     `[package-gpui-linux] run on Linux: "${path.join(packageRoot, EXECUTABLE)}" --profile <dir>`
   )
@@ -332,6 +448,34 @@ async function main() {
     version,
     toolsDir: options['appimage-tools'] ?? process.env.APPIMAGE_TOOLS_PATH?.trim() ?? null
   })
+  if (symbolsWritten && fs.existsSync(symbolsManifestPath)) {
+    // Plan 280: extract the packed AppImage right here on Linux, verify every
+    // binary's ELF GNU Build ID matches the symbols manifest, and bind the
+    // finished AppImage's SHA-256 into symbols-manifest.json so the release Mac
+    // publisher can verify symbols by hash without running the AppImage.
+    const packedIds = readPackagedBinaryIds('linux', appImage.output)
+    const rawManifest = JSON.parse(fs.readFileSync(symbolsManifestPath, 'utf8'))
+    const verdict = verifyBinariesMatchSymbolsManifest({
+      manifest: rawManifest,
+      binaryIds: packedIds,
+      expectedPlatform: 'linux',
+      expectedVersion: version,
+      expectedSourceCommit: rawManifest.sourceCommit ?? null
+    })
+    if (!verdict.ok) {
+      throw new Error(
+        `packed AppImage ELF build IDs do not match ${SYMBOLS_MANIFEST_FILENAME}:\n- ${verdict.problems.join('\n- ')}`
+      )
+    }
+    const boundManifest = buildSymbolsManifest({
+      ...rawManifest,
+      artifactSha256: appImage.sha256
+    })
+    fs.writeFileSync(symbolsManifestPath, `${JSON.stringify(boundManifest, null, 2)}\n`)
+    console.log(
+      `[package-gpui-linux] verified AppImage ELF build IDs and bound artifactSha256 into ${SYMBOLS_MANIFEST_FILENAME}`
+    )
+  }
   console.log(
     `[package-gpui-linux] ${appImage.output} (${appImage.size} bytes, sha256 ${appImage.sha256}, unsigned)`
   )

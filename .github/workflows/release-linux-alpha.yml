@@ -311,6 +311,10 @@ jobs:
       - name: Build unsigned Linux AppImage
         if: ${{ inputs.app == 'electron' }}
         env:
+          # Plan 280: Electron's packager does not split/strip ELF debuginfo;
+          # keep release debuginfo off here so videorc-backend never ships
+          # embedded DWARF tables in an Electron Linux build.
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
           VIDEORC_LINUX_ACCEPTANCE_STATUS: pending
           VIDEORC_LINUX_RELEASE_STAGE: candidate
           VIDEORC_RELEASE_ID: ${{ inputs.release_id }}
@@ -363,6 +367,10 @@ jobs:
               --platform linux \
               --package "${VIDEORC_RELEASE_DIR}/Videorc-${version}-linux-x64.AppImage" \
               --dir "${VIDEORC_RELEASE_DIR}/Videorc"
+            pnpm release:symbols:verify -- \
+              --platform linux \
+              --app "${VIDEORC_RELEASE_DIR}/Videorc-${version}-linux-x64.AppImage" \
+              --manifest "${VIDEORC_RELEASE_DIR}/symbols-manifest.json"
           fi
 
       - name: Record Ubuntu 24.04 packaged-smoke follow-up

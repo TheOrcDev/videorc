@@ -756,6 +756,10 @@ main {
   border-top: 1px solid var(--hairline);
 }
 
+.tabs[data-notes='true'] {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+
 .tabs button {
   height: 44px;
   border-radius: var(--radius-row);
@@ -778,4 +782,207 @@ main {
   * {
     transition: none !important;
   }
+}
+
+/* Explicit Dark / Light override for the Notes reader (defaults to system
+   prefers-color-scheme; uses the exact same desktop tokens above). */
+html[data-theme='dark'] {
+  --bg: #070707;
+  --card: #0d0d0d;
+  --text: #f5f5f5;
+  --text-2: #a1a1a1;
+  --text-3: #868686;
+  --hairline: oklch(1 0 0 / 10%);
+  --hover: oklch(1 0 0 / 8%);
+  --pressed: oklch(1 0 0 / 12%);
+  --selected-edge: rgba(245, 245, 245, 0.25);
+  --focus: rgba(255, 255, 255, 0.7);
+  --red: oklch(0.62 0.24 27);
+  --green: oklch(0.7 0.15 150);
+  --ground-image: url('/chrome-ground-dark.webp');
+  --ground-cover: 0.82;
+  --chrome-plate-top: oklch(1 0 0 / 14%);
+  --chrome-plate-bottom: oklch(1 0 0 / 4%);
+  --chrome-plate-hi: oklch(1 0 0 / 16%);
+  --chrome-plate-rim: oklch(1 0 0 / 5%);
+  color-scheme: dark;
+}
+
+html[data-theme='light'] {
+  --bg: #fafafa;
+  --card: #ffffff;
+  --text: #0f0f0f;
+  --text-2: #5b5b5b;
+  --text-3: #6f6f6f;
+  --hairline: oklch(0 0 0 / 12%);
+  --hover: oklch(0 0 0 / 6%);
+  --pressed: oklch(0 0 0 / 10%);
+  --selected-edge: rgba(15, 15, 15, 0.25);
+  --focus: rgba(0, 0, 0, 0.6);
+  --red: oklch(0.55 0.24 27);
+  --green: oklch(0.55 0.14 150);
+  --ground-image: url('/chrome-ground-light.webp');
+  --ground-cover: 0.86;
+  --chrome-plate-top: oklch(0 0 0 / 9%);
+  --chrome-plate-bottom: oklch(0 0 0 / 3%);
+  --chrome-plate-hi: oklch(1 0 0 / 90%);
+  --chrome-plate-rim: oklch(0 0 0 / 7%);
+  color-scheme: light;
+}
+
+/* Read-only Notes view (arm's-length teleprompter reading) -------------- */
+
+.notes-view {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.notes-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px calc(env(safe-area-inset-right) + 12px) 8px calc(env(safe-area-inset-left) + 12px);
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg);
+}
+
+.notes-sizes {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-row);
+  background: var(--card);
+}
+
+.notes-sizes button {
+  min-width: 34px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: calc(var(--radius-row) - 2px);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: center;
+}
+
+.notes-sizes button[aria-pressed='true'] {
+  color: var(--text);
+  font-weight: 600;
+  background-image: linear-gradient(to bottom, var(--chrome-plate-top), var(--chrome-plate-bottom));
+  box-shadow:
+    inset 0 1px 0 var(--chrome-plate-hi),
+    inset 0 0 0 1px var(--chrome-plate-rim);
+}
+
+.notes-chip {
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-row);
+  background: var(--card);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.notes-chip:active {
+  background: var(--pressed);
+}
+
+.notes-pill {
+  padding: 3px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-chip);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Subtle horizontal reading band while desktop teleprompter is playing. */
+.notes-guide {
+  position: absolute;
+  top: calc(51px + (100% - 51px) * 0.22);
+  right: 0;
+  left: 0;
+  height: 58px;
+  border-top: 1px solid var(--selected-edge);
+  border-bottom: 1px solid var(--hairline);
+  background: var(--hover);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.notes-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 20px calc(env(safe-area-inset-right) + 20px) 48px calc(env(safe-area-inset-left) + 20px);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.notes-scroll[data-prompter='true'] {
+  padding-top: 22vh;
+  padding-bottom: 62vh;
+}
+
+.notes-content {
+  max-width: 34ch;
+  margin: 0 auto;
+  color: var(--text);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  overflow-wrap: break-word;
+}
+
+.notes-content[data-size='sm'] {
+  font-size: 20px;
+  line-height: 1.48;
+}
+
+.notes-content[data-size='md'] {
+  font-size: 26px;
+  line-height: 1.45;
+}
+
+.notes-content[data-size='lg'] {
+  font-size: 32px;
+  line-height: 1.42;
+}
+
+.notes-content[data-size='xl'] {
+  font-size: 42px;
+  line-height: 1.36;
+}
+
+.notes-line {
+  margin: 0 0 0.55em;
+  transition: opacity 160ms ease;
+}
+
+.notes-scroll[data-prompter='true'] .notes-line[data-past='true'] {
+  opacity: 0.45;
+}
+
+.notes-scroll[data-prompter='true'] .notes-line[data-active='true'] {
+  opacity: 1;
+}
+
+.notes-blank {
+  margin: 0 0 0.35em;
+  min-height: 0.7em;
+}
+
+.notes-truncated {
+  max-width: 34ch;
+  margin: 24px auto 0;
+  color: var(--text-2);
+  font-size: 13px;
 }

@@ -5337,7 +5337,8 @@ mod tests {
     /// always. A hold that spoke for the presenter's own times hid a real stall
     /// from Health (the Mac check of #3312: 150 ms pauses for ten seconds, and
     /// not a word). This runs the real compositor loop.
-    /// Only macOS holds a picture; elsewhere every tick publishes one.
+    /// Only macOS holds a picture of a live source; elsewhere every tick
+    /// publishes one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_slow_presenter_is_reported_while_pictures_are_held() {
         const SCREEN: &str = "screen:screencapturekit:slow-presenter";
@@ -5356,6 +5357,7 @@ mod tests {
             crate::preview_screen::test_publish_screen_bgra(&state, 2, picture, Instant::now())
                 .await
         );
+        crate::compositor::test_show_live_screen(&state, SCREEN, &video).await;
         create_preview_surface(
             state.clone(),
             PreviewSurfaceCreateParams {

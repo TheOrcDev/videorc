@@ -448,6 +448,16 @@ describe('native preview in-process driver', () => {
       inputToPresentLatencyMs: 31,
       inputToPresentLatencyP95Ms: 31
     })
+
+    // Held on purpose for eight seconds at 60 fps, and a little early.
+    nowMs = 9_016
+    const held = await driver.presentCompositorHandoff({
+      ...request,
+      handoff: { ...request.handoff, frameId: 5 },
+      heldBeforeMs: 7_999,
+      targetFps: 60
+    })
+    expect(held?.presentFps).toBeCloseTo(60.1, 1)
   })
 
   it('queries native metrics on telemetry ticks rather than every present', async () => {

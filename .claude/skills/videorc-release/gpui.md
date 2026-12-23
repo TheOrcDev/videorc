@@ -257,6 +257,122 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
 
 ## Publishing (OWNER ONLY, every step)
 
+- **Archive and verify private debug symbols first (Plan 280, before any cleanup or public upload).**
+  `package:gpui:macos` splits `.dSYM` bundles into `<dir>/symbols/` and writes
+  `<dir>/Videorc-<V'>-mac-arm64-symbols.tar.gz` plus `<dir>/symbols-manifest.json`
+  (stamped with the build's `sourceCommit`) outside `Videorc.app`. Before
+  cleaning `<dir>` or publishing the feed, store them permanently in private
+  release storage (never under `releases/`, `updates/`, or `changelog/`) and
+  verify the final signed/stapled binaries match. From `0.39.12` onward,
+  `release:upload:gpui:macos`, `release:upload:gpui:windows`, and
+  `release:publish:gpui:linux-download` enforce this check before their first
+  write on both `--fake-target` and `--upload` (dry runs report symbol readiness
+  without writing), and refuse to publish if stored symbols are missing or IDs
+  differ. For macOS betas after `-beta.1`, pass `--release-id <V'>-beta.<N>` to
+  `release:upload:gpui:macos`:
+  ```sh
+  pnpm release:symbols:upload -- --platform macos \
+    --file <dir>/Videorc-<V'>-mac-arm64-symbols.tar.gz \
+    --manifest <dir>/symbols-manifest.json \
+    --release-id <V'>-beta.<N> --source-commit <sha> \
+    --upload --confirm-release-id <V'>-beta.<N>
+  pnpm release:symbols:verify -- --platform macos \
+    --app <dir>/Videorc.app \
+    --release-id <V'>-beta.<N> --source-commit <sha>
+  ```
+  - **Windows:** `gpui-build` secret-scans the PDBs, encrypts the zip with
+    `config/release-windows-symbols-public.pem` (fresh random AES-256-GCM key
+    wrapped with RSA-OAEP), deletes the plain zip, and uploads only
+    `Videorc-<V>-win-x64-symbols.zip.enc` and `symbols-manifest.json` as a
+    **1-day** handoff artifact (`gpui-windows-symbols-*`). `gpui-sign` records
+    the signed PE CodeView `RSDS` IDs in `release.json` (`binaryIds`), so the
+    release Mac never needs to unpack the NSIS installer. **Within 1 day of the
+    build and BEFORE publishing the installer**, download both
+    `gpui-windows-signed-*` and `gpui-windows-symbols-*` on the release Mac,
+    point `VIDEORC_SYMBOLS_PRIVATE_KEY_FILE` at the release Mac private key
+    (`~/.videorc-signing/windows-symbols-private.pem`; never in GitHub, the
+    repo, logs, or CLI args), decrypt/verify/archive the symbols in one
+    command, and verify against `release.json` (also enforced automatically by
+    `release:upload:gpui:windows` for `0.39.12+`):
+    ```sh
+    VIDEORC_SYMBOLS_PRIVATE_KEY_FILE="$HOME/.videorc-signing/windows-symbols-private.pem" \
+      pnpm release:symbols:decrypt-upload -- --platform windows \
+        --encrypted <symbols-dir>/Videorc-<V>-win-x64-symbols.zip.enc \
+        --manifest <symbols-dir>/symbols-manifest.json \
+        --release-id <V>-beta.<N> --source-commit <sha> \
+        --upload --confirm-release-id <V>-beta.<N>
+    pnpm release:symbols:verify -- --platform windows \
+      --release-manifest <signed-dir>/release.json \
+      --release-id <V>-beta.<N> --source-commit <sha>
+    ```
+    - **Private key policy (no backup):** `~/.videorc-signing/windows-symbols-private.pem`
+      exists **only on the release Mac** (no backup). Already-archived symbols in
+      private storage (`symbols/windows/...`) are stored decrypted and remain
+      usable. If the release Mac or the key file is lost, symbols of earlier
+      Windows builds that were **not decrypted and uploaded yet** cannot be
+      decrypted; those builds need a new key pair and a rebuild, and all next
+      builds use the new pair.
+    - **Replacing the Windows symbols key pair:**
+      1. First archive (decrypt and upload) all pending Windows builds whose
+         symbols are still needed. On the release Mac, confirm no private key
+         exists (move or delete an old one explicitly only after archiving
+         pending builds; `openssl genpkey -out` overwrites silently), then
+         generate a new 4096-bit RSA pair and export only the public half:
+         ```sh
+         mkdir -p ~/.videorc-signing && chmod 700 ~/.videorc-signing
+         test ! -e ~/.videorc-signing/windows-symbols-private.pem || { echo "Key exists; archive pending builds first" >&2; exit 1; }
+         (umask 077 && openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 \
+           -out ~/.videorc-signing/windows-symbols-private.pem)
+         openssl pkey -in ~/.videorc-signing/windows-symbols-private.pem \
+           -pubout -out /tmp/release-windows-symbols-public.pem
+         ```
+      2. Copy `/tmp/release-windows-symbols-public.pem` to
+         `config/release-windows-symbols-public.pem` in the repo (never copy or
+         commit the private key), validate it, and confirm the repo public key
+         and the release Mac private key's public half produce the exact same
+         SPKI DER SHA-256 hash:
+         ```sh
+         node scripts/encrypt-gpui-symbols.mjs --check-key \
+           --public-key config/release-windows-symbols-public.pem
+         openssl pkey -pubin -in config/release-windows-symbols-public.pem \
+           -outform DER | shasum -a 256
+         # On the release Mac (prints only the hash):
+         openssl pkey -in ~/.videorc-signing/windows-symbols-private.pem \
+           -pubout -outform DER | shasum -a 256
+         ```
+      3. Commit and merge `config/release-windows-symbols-public.pem` before
+         starting the next Windows build. Any rebuild of an unarchived Windows
+         release must use a `source_commit` that contains the new public key
+         (building an older commit would encrypt to the lost key again without
+         error).
+  - **Linux:** `package:gpui:linux --appimage` extracts the finished AppImage on
+    Ubuntu 24.04, verifies every binary's ELF GNU Build ID against the split
+    `.debug` files, and records the AppImage's `artifactSha256` in
+    `symbols-manifest.json`; `release-linux-alpha.yml` (`app=gpui`) stores both
+    under `candidates/linux-alpha/<releaseId>/<sourceCommit>/gpui/symbols/`
+    (never copied to public `releases/linux-*`). On the release Mac,
+    `release:publish:gpui:linux-download` (and `release:symbols:verify`) checks
+    stored symbols by AppImage SHA-256 without executing the AppImage or needing
+    `readelf`:
+    ```sh
+    pnpm release:symbols:verify -- --platform linux \
+      --app <work-dir>/Videorc-<V>-linux-x64.AppImage \
+      --release-id <V>-beta.<N> --source-commit <sha>
+    ```
+  - **Symbolicating crash records:** match the record's `buildId` (`LC_UUID` on
+    macOS, ELF GNU Build ID on Linux) to `symbols-manifest.json` in private
+    storage, then feed the recorded `[<module>+0x<offset>]` (already adjusted to
+    `frame.ip() - 1` minus load base) directly to the platform tool. On macOS,
+    after `strip -x`, the inline symbol names printed by `backtrace` in the raw
+    crash log can name the nearest remaining exported symbol rather than the
+    stripped local function; always trust the offset and resolve it with `atos`:
+    ```sh
+    # macOS (dSYM matching buildId / LC_UUID)
+    atos -o symbols/Videorc.dSYM/Contents/Resources/DWARF/Videorc -offset 0x<offset>
+    # Linux (.debug matching buildId / GNU Build ID)
+    addr2line -f -C -i -e symbols/Videorc.debug 0x<offset>
+    ```
+
 - Credentials are the macOS release ones of this skill: `VIDEORC_RELEASE_UPLOAD_*`
   for every configured origin, host-only endpoints, mirrors first and the primary
   last, the same `release:sync:origins` replay for a blocked mirror.

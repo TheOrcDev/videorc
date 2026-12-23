@@ -13,6 +13,7 @@ import type {
   NativePreviewRealSurfacePresentRequest
 } from '../shared/native-preview-host-driver'
 import { normalizePreviewSurfaceBounds } from '../shared/native-preview-bounds'
+import { NativePreviewOwnGaps } from './native-preview-present-metrics'
 
 type HelperChildProcess = Pick<
   ChildProcessWithoutNullStreams,
@@ -127,7 +128,7 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
   private readonly ownedProcessPids = new Set<number>()
   private terminalOwnershipError: Error | null = null
   private suppressedPresentFailureCount = 0
-  private presentTimestampsMs: number[] = []
+  private readonly ownGaps = new NativePreviewOwnGaps()
   private presentIntervalsMs: number[] = []
   private inputToPresentLatenciesMs: number[] = []
   private helperRoundTripMs: number[] = []
@@ -179,7 +180,7 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
   }
 
   resetMetrics(): void {
-    this.presentTimestampsMs = []
+    this.ownGaps.reset()
     this.presentIntervalsMs = []
     this.inputToPresentLatenciesMs = []
     this.helperRoundTripMs = []
@@ -278,13 +279,16 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
     request: NativePreviewRealSurfacePresentRequest
   ): NativePresentMetrics {
     const nowMs = this.nowMs()
-    const previousPresentMs = this.presentTimestampsMs.at(-1)
-    this.presentTimestampsMs.push(nowMs)
-    if (typeof previousPresentMs === 'number' && nowMs >= previousPresentMs) {
-      this.presentIntervalsMs.push(nowMs - previousPresentMs)
-    }
-    while (this.presentTimestampsMs.length > NATIVE_PRESENT_SAMPLE_LIMIT) {
-      this.presentTimestampsMs.shift()
+    const gapMs = this.ownGaps.record(
+      {
+        frameId: request.handoff.frameId,
+        heldBeforeMs: request.heldBeforeMs,
+        targetFps: request.targetFps
+      },
+      nowMs
+    )
+    if (gapMs !== undefined) {
+      this.presentIntervalsMs.push(gapMs)
     }
     while (this.presentIntervalsMs.length > NATIVE_PRESENT_SAMPLE_LIMIT - 1) {
       this.presentIntervalsMs.shift()
@@ -300,7 +304,9 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
     // for every 60Hz present recomputed them far past their consumption rate.
     const cache = this.percentileMetricsCache
     const percentileFields =
-      cache && nowMs - cache.computedAtMs < PERCENTILE_METRICS_CACHE_TTL_MS
+      cache &&
+      nowMs >= cache.computedAtMs &&
+      nowMs - cache.computedAtMs < PERCENTILE_METRICS_CACHE_TTL_MS
         ? cache.fields
         : (this.percentileMetricsCache = {
             computedAtMs: nowMs,
@@ -311,6 +317,7 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
               nativePreviewHelperRoundTripP95Ms: percentile(this.helperRoundTripMs, 0.95),
               nativePreviewPlacementRoundTripP95Ms: percentile(this.placementRoundTripMs, 0.95),
               nativePreviewPresentRoundTripP95Ms: percentile(this.helperRoundTripMs, 0.95),
+              presentFps: this.ownGaps.presentFps(),
               intervalP95Ms: percentile(this.presentIntervalsMs, 0.95),
               intervalP99Ms: percentile(this.presentIntervalsMs, 0.99)
             }
@@ -329,16 +336,15 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
       nativePreviewPlacementRoundTripP95Ms: percentileFields.nativePreviewPlacementRoundTripP95Ms,
       nativePreviewPresentRoundTripP95Ms: percentileFields.nativePreviewPresentRoundTripP95Ms
     }
-    if (this.presentTimestampsMs.length < 2) {
+    if (this.presentIntervalsMs.length === 0) {
       return {
         ...helperMetrics,
         ...latencyMetrics
       }
     }
-    const elapsedMs = this.presentTimestampsMs.at(-1)! - this.presentTimestampsMs[0]
     return {
-      presentFps:
-        elapsedMs > 0 ? ((this.presentTimestampsMs.length - 1) * 1000) / elapsedMs : undefined,
+      // The first gap has a rate at once, not only when the cache is next filled.
+      presentFps: percentileFields.presentFps ?? this.ownGaps.presentFps(),
       intervalP95Ms: percentileFields.intervalP95Ms,
       intervalP99Ms: percentileFields.intervalP99Ms,
       ...helperMetrics,
