@@ -14,6 +14,7 @@ use videorc_kit::{
     theme::{self, TypeScale, hsla},
     tokens::text,
 };
+use videorc_protocol::web_hosts::{UPDATE_ORIGINS, is_unreachable};
 
 use super::{DialogsHost, after_open_change};
 
@@ -232,13 +233,13 @@ impl DialogsHost {
             .map(|whats_new| {
                 (
                     c::FULL_RELEASE_NOTES,
-                    a::release_notes_url("https://videorc.com", &whats_new.entry.version),
+                    a::release_notes_url(UPDATE_ORIGINS[0], &whats_new.entry.version),
                 )
             })
             .unwrap_or_else(|| {
                 (
                     c::OPEN_CHANGELOG,
-                    a::web_link("https://videorc.com", "changelog"),
+                    a::web_link(UPDATE_ORIGINS[0], "changelog"),
                 )
             });
         dialog
@@ -289,13 +290,14 @@ fn entries_since(
 
 async fn fetch_platform_entries() -> Result<Vec<a::ChangelogEntry>, ()> {
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(8))
         .timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() < 3
                 && attempt.url().scheme() == "https"
                 && matches!(
                     attempt.url().host_str(),
-                    Some("videorc.com" | "www.videorc.com")
+                    Some("www.videorc.com" | "www.videorc.app")
                 )
             {
                 attempt.follow()
@@ -305,13 +307,14 @@ async fn fetch_platform_entries() -> Result<Vec<a::ChangelogEntry>, ()> {
         }))
         .build()
         .map_err(|_| ())?;
-    let mut response = client
-        .get("https://videorc.com/api/changelog")
-        .send()
-        .await
-        .map_err(|_| ())?
-        .error_for_status()
-        .map_err(|_| ())?;
+    let ask = |origin: &str| client.get(format!("{origin}/api/changelog")).send();
+    let answer = match ask(UPDATE_ORIGINS[0]).await {
+        Err(error) if is_unreachable(error.is_connect(), error.is_timeout(), &error) => {
+            ask(UPDATE_ORIGINS[1]).await
+        }
+        answer => answer,
+    };
+    let mut response = answer.map_err(|_| ())?.error_for_status().map_err(|_| ())?;
     if !response.status().is_success() {
         return Err(());
     }

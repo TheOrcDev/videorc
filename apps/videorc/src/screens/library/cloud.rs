@@ -454,7 +454,10 @@ impl LibraryScreen {
                 }
             }
             c::CloudRowAction::OpenWeb => {
-                cx.open_url("https://videorc.com/account/recordings");
+                crate::app::accounts::open_videorc_page(
+                    "https://videorc.com/account#cloud-recordings",
+                    cx,
+                );
             }
             c::CloudRowAction::Reveal => {}
         }

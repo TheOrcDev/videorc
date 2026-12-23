@@ -417,7 +417,7 @@ test("the dev-default marker is the backend's own DEV_API_BASE_URL", () => {
   const constant = /const DEV_API_BASE_URL: &str = "([^"]+)";/.exec(source)?.[1]
   assert.equal(constant, DEV_API_BASE_MARKER)
   // ...and the release path still ignores the override: the reason the marker works.
-  assert.match(source, /if !dev_build \{[^}]*return PRODUCTION_API_BASE_URL/s)
+  assert.match(source, /if !dev_build \{[^}]*return crate::web_host::active_origin\(\)/s)
 })
 
 test('a backend honours VIDEORC_API_BASE_URL only when its binary carries the dev default', () => {

@@ -21,6 +21,12 @@
   S6's sherpa-onnx), a model downloader (274 D7), a camera frame reader
   (275 S1, 276 C2, 277 B2) and on-device speech (274 S6). This plan owns
   them once.
+- **F5, on-device speech, was stopped by the owner on 2026-12-23. Don't
+  start it again without a new decision.** The two models measured on Linux
+  found 208 and 172 of 220 test phrases, and the better one (188 MB) was
+  trained on GigaSpeech, whose terms limit its recordings to non-commercial
+  research. [Plan 274 S6](274-say-it-see-it.md#slice-s6--on-device-hearing-stopped)
+  has the details. Speech stays on the gateway.
 - **State:** PLANNED 2026-12-20. Research and plan only; no product code.
   D1-D4 are TAKEN AS DEFAULTS 2026-12-20: the owner closed the decision
   page (Q404-Q407) without choosing, so each recommended answer stands
@@ -35,9 +41,8 @@
   claims word times from Moonshine on Windows and Linux.
 - **Base:** `origin/main` `44d310486` (2026-12-20).
 - **Route:** Orchestrator, then Implementation (recording-studio area),
-  Claude Hub Opus. Review by Neon (cross-model). F3a's packaging and F5's
-  spike are good Neon lanes (wide reading: ONNX Runtime releases and build
-  flags, sherpa-onnx's build, licences).
+  Claude Hub Opus. Review by Neon (cross-model). F3a's packaging is
+  a good Neon lane (wide reading: ONNX Runtime releases and build flags, licences).
 
 ## What it is, in one paragraph
 
@@ -53,7 +58,7 @@ giving boxes, head turn and keypoints inside the process only. **F3a** one
 ONNX Runtime for Windows and Linux, shipped and signed with the app and
 loaded only from beside the backend; **F3b** a model store that downloads larger models on first use from our own
 release storage and checks each against a checksum built into the app.
-**F5** `local_stt`: on-device speech on the same microphone tap captions
+**F5** (stopped) `local_stt`: on-device speech on the same microphone tap captions
 use, giving partial words within a second, word times where the engine
 gives them, and phrase starts, so Say it see it, B-cam's
 auto cuts and later voice markers and offline captions share one engine.
@@ -65,10 +70,10 @@ auto cuts and later voice markers and offline captions share one engine.
 | F1 camera frame reader              | 275 S1 (pre-effect grey tap, D2), 276 C2 (pulse), 277 B2 (face follow)                                                                               |
 | F1's screen side                    | 274 S4 (OCR on macOS) and S5 (OCR on Windows and Linux)                                                                                              |
 | F2 `camera_face`, macOS             | 276 C2 (landmarks for skin patches), 277 B2 (box and yaw)                                                                                            |
-| F3a ONNX Runtime                    | 258 S10/S11 (selfie segmentation), 274 S5 (PP-OCRv5 on Linux), 275 R1 (hand landmarker off macOS), 276 C4, 277 B5, F4, F5                            |
-| F3b model store                     | 274 S5 (OCR models), 275 R1 (hand model), F5 (speech model)                                                                                          |
+| F3a ONNX Runtime                    | 258 S10/S11 (selfie segmentation), 274 S5 (PP-OCRv5 on Linux), 275 R1 (hand landmarker off macOS), 276 C4, 277 B5, F4                                |
+| F3b model store                     | 274 S5 (OCR models), 275 R1 (hand model)                                                                                                             |
 | F4 `camera_face`, Windows and Linux | 276 C4 (replaces `Windows.Media.FaceAnalysis` and `tract-onnx` YuNet), 277 B5 (replaces BlazeFace)                                                   |
-| F5 `local_stt`                      | 274 S6 (replaces its own sherpa-onnx bundle and `say_point_listen.rs`), 277 B4 (phrase starts, not typing), later voice markers and offline captions |
+| F5 `local_stt` (stopped)            | 274 S6 (replaces its own sherpa-onnx bundle and `say_point_listen.rs`), 277 B4 (phrase starts, not typing), later voice markers and offline captions |
 
 Each of those plans says "depends on plan 278 Fn" in its slice; their
 threads update their own plans.
@@ -282,7 +287,10 @@ roll, pitch, keypoints5, landmarks: Option<…> }] }`, coordinates
 - **Budget**: p95 15 ms or less per detection at 320 px on Warchief's CPU
   and on a mid-range Windows laptop; at most 3 % of one core at 10 Hz.
 
-### F5: `local_stt`, on-device speech behind `captions.rs`
+### F5: `local_stt`, on-device speech behind `captions.rs` (stopped)
+
+> **Stopped by the owner on 2026-12-23** (see [Status](#status)). Kept as a
+> record of the design; none of it is on main.
 
 - **What its users need** (and nothing more): English, a short grammar of
   pointing phrases and names (plan 274), phrase starts that are not typing
@@ -365,7 +373,7 @@ estimated }`, times on the session timeline. A subscriber can ask for
 | F2/F4 `camera_face`          | F2, Vision, landmarks                                         | F4, YuNet, five keypoints                                             | F4, YuNet, five keypoints                   |
 | F3a ONNX Runtime             | None (D3)                                                     | Built from source, static CRT, signed by us, loaded by path           | Microsoft's release, glibc-checked, by path |
 | F3b model store and Settings | Yes (for any future large Core ML model)                      | Yes                                                                   | Yes                                         |
-| F5 `local_stt`               | macOS 26+: SpeechAnalyzer (12.0 floor kept); older: none (D4) | sherpa-onnx streaming Zipformer + Silero on F3a                       | Same                                        |
+| F5 `local_stt` (stopped)     | macOS 26+: SpeechAnalyzer (12.0 floor kept); older: none (D4) | sherpa-onnx streaming Zipformer + Silero on F3a                       | Same                                        |
 
 ## Owner decisions
 
@@ -373,14 +381,14 @@ Taken as defaults on 2026-12-20: the owner closed the decision page
 (Q404-Q407) without answering, so the recommended answer for each is what
 the slices build. **The owner did not choose these.** Each can be changed
 before the slice that uses it starts (D1 and D3 by F3a, D2 by F1's camera
-side, D4 by F5).
+side). D4 has no use while F5 is stopped.
 
 | #   | Question                                                   | Choices                                                                                 | Default taken (recommended; owner did not choose)                                  |
 | --- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | D1  | How models reach the computer                              | Tiny ones in the app, large ones downloaded on first use / All downloaded / All bundled | **Tiny in the app, large on first use** (checksummed, from our release storage)    |
 | D2  | May analysis read the camera before the background effect? | Yes, a small grey copy that never leaves the worker / Never                             | **Yes, grey and small, derived data only** (Paper deck needs it; nothing is shown) |
 | D3  | ONNX Runtime on macOS                                      | None, Apple frameworks only / Bundle it there too                                       | **None** (keeps the Mac app smaller; Vision and Core ML cover every macOS use)     |
-| D4  | On-device speech on macOS 25 and older                     | None, cloud or off / Run sherpa-onnx there (needs D3's bundle)                          | **None**                                                                           |
+| D4  | On-device speech on macOS 25 and older (F5 is stopped)     | None, cloud or off / Run sherpa-onnx there (needs D3's bundle)                          | **None**                                                                           |
 
 ## Slices
 
@@ -397,8 +405,7 @@ Battle order:
    Windows and Linux; D1). Size S-M.
 6. F4 `camera_face` on Windows and Linux (F1 camera side, F3a; YuNet is
    bundled, so not F3b). Size S.
-7. F5 `local_stt` (F3a and F3b for Windows and Linux; D4). Size M-L,
-   starts with a two-day spike.
+7. F5 `local_stt`: **stopped by the owner, 2026-12-23**.
 8. F6 One build and one smoke per platform on main (all merged).
 
 ## Slice F1 — Frame reader, camera side
@@ -548,7 +555,12 @@ Windows box, as in F2, with `pnpm perf:gpui` within budget on Warchief; per
 AGENTS.md, Windows process tests run 25 times.
 **Out of scope:** Windows Studio Effects' own framing; NPU paths.
 
-## Slice F5 — `local_stt`
+## Slice F5 — `local_stt` (stopped)
+
+> **Stopped by the owner on 2026-12-23. Don't build it.** Its spike ran on
+> Linux: 208 of 220 phrases found with the 188 MB model, 172 with the 73 MB
+> one, and an unclear licence for the better one (GigaSpeech). See
+> [Plan 274 S6](274-say-it-see-it.md#slice-s6--on-device-hearing-stopped).
 
 **Goal:** on-device phrases and partial words within 1 s, with word times
 where the engine gives them, one engine for every feature that listens.
@@ -596,21 +608,24 @@ their own plans); languages other than English.
 ## Slice F6 — One build and one smoke per platform on main
 
 **Goal:** prove the merged foundation once per platform.
-**Depends on:** all slices merged.
+**Depends on:** F1 to F4 merged. F5 is stopped and not part of it.
 **Steps:** build the GPUI app from main on the Mac, Warchief and a Windows
 box (the packaged app, so the package gates run); `pnpm smoke:camera-vision`
 (all steps that apply); `pnpm smoke:camera-background -- --effect all`
 (F1 beside the effect stage); `pnpm perf:gpui` with no subscriber and with
-a face and a speech subscriber.
+a face subscriber.
 **Done when:** all green or a named reason per box; then plans 274-277's
 dependent slices may start on it.
 
 ## Risks and unknowns
 
-- **sherpa-onnx and one runtime.** Its Windows CPU build does not take a
+- **The four F5 risks below only matter if F5 is ever started again** (the
+  owner stopped it on 2026-12-23): sherpa-onnx, the two about
+  SpeechAnalyzer, and the small model's accuracy.
+- **F5 (stopped): sherpa-onnx and one runtime.** Its Windows CPU build does not take a
   pre-installed runtime cleanly today, and its default runtime version may
-  differ from ours. The spike decides; the fallback (the Zipformer on
-  `ort` directly) costs a transducer search of our own.
+  differ from ours. The spike ran the Zipformer on `ort` directly instead,
+  which costs a transducer search of our own.
 - **Building ONNX Runtime on Windows** with the static CRT is a long CI
   job and one more thing to update per release; it runs only when the
   pinned tag changes, and its output is checksummed like FFmpeg's. If it
@@ -618,17 +633,15 @@ dependent slices may start on it.
   and needs its own review.
 - **Package size.** ONNX Runtime adds tens of MB to the Windows and Linux
   packages (measured in F3a). The Mac app adds nothing (D3).
-- **SpeechAnalyzer and old Macs.** A Swift library built carelessly for
+- **F5 (stopped): SpeechAnalyzer and old Macs.** A Swift library built carelessly for
   macOS 26 would stop the backend loading on 12-25. The 12.0 floor, weak
-  linking and `check-macos-minos` in the Done when prevent it; the spike
-  also loads it on an older macOS.
-- **SpeechAnalyzer permissions** are expected to need only the microphone;
-  the spike confirms on the packaged backend before any user sees a
-  prompt.
-- **Small streaming model accuracy.** The 20M Zipformer may miss uncommon
-  names on screen; the step-up model costs more CPU and download. Plan 274
-  only needs short phrases and on-screen words, which the spike's fixture
-  measures.
+  linking and `check-macos-minos` in the Done when would prevent it, and it would
+  have to be loaded on an older macOS first. Never started.
+- **F5 (stopped): SpeechAnalyzer permissions** were expected to need only the
+  microphone. Never confirmed.
+- **F5 (stopped): small streaming model accuracy.** Measured on Linux: 208 of
+  220 phrases with the 188 MB model, 172 with the 73 MB one
+  ([Plan 274 S6](274-say-it-see-it.md#slice-s6--on-device-hearing-stopped)).
 - **A screen readback on Windows** touches the capture's D3D11 device. It
   runs only on demand, on the device's own thread, at a reduced size, and
   is timed in the screen-side smoke.

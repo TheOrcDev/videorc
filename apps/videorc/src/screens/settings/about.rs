@@ -15,6 +15,7 @@ use videorc_kit::{
     progress::Progress,
     settings_row::SettingsRow,
 };
+use videorc_protocol::web_hosts::UPDATE_ORIGINS;
 
 /// `OPEN_HEALTH_LABEL`.
 const OPEN_HEALTH: &str = "Open Health";
@@ -43,7 +44,11 @@ impl SettingsScreen {
         );
         let updates: AnyElement =
             match update_view {
-                UpdateRowView::Error { title, description } => Alert::new("update-error")
+                UpdateRowView::Error {
+                    title,
+                    description,
+                    download,
+                } => Alert::new("update-error")
                     .variant(AlertVariant::Warning)
                     .title(title)
                     // A text node, so a screen reader hears why the check failed.
@@ -52,11 +57,29 @@ impl SettingsScreen {
                         description,
                     ))
                     .action(
-                        Button::new("update-try-again")
-                            .label(u::copy::TRY_AGAIN)
-                            .size(ButtonSize::Xs)
-                            .variant(ButtonVariant::Outline)
-                            .on_click(|_, _, cx| crate::app::updater::check(cx)),
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("update-try-again")
+                                    .label(u::copy::TRY_AGAIN)
+                                    .size(ButtonSize::Xs)
+                                    .variant(ButtonVariant::Outline)
+                                    .on_click(|_, _, cx| crate::app::updater::check(cx)),
+                            )
+                            .children(download.and_then(|control| {
+                                let UpdateRowControl::Link { label, page } = control else {
+                                    return None;
+                                };
+                                let url = a::web_link(UPDATE_ORIGINS[0], page);
+                                Some(
+                                    Button::new("update-download-elsewhere")
+                                        .label(label)
+                                        .size(ButtonSize::Xs)
+                                        .variant(ButtonVariant::Outline)
+                                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                                )
+                            })),
                     )
                     .into_any_element(),
                 UpdateRowView::Row {
@@ -140,7 +163,7 @@ impl SettingsScreen {
         // and the external-link mark.
         let mut links = GroupedList::new().label(a::copy::LINKS);
         for (label, context, page) in a::ABOUT_LINKS {
-            let url = a::web_link("https://videorc.com", page);
+            let url = a::web_link(UPDATE_ORIGINS[0], page);
             let mut row = ListRow::new(gpui::SharedString::from(format!("web-link-{page}")), label)
                 .child(icon(IconName::ArrowSquareOut, 16., muted))
                 .on_click(move |_, _, cx| cx.open_url(&url));
@@ -217,7 +240,7 @@ fn update_control(control: UpdateRowControl, ink: Hsla, fill_ink: Hsla) -> AnyEl
             button.into_any_element()
         }
         UpdateRowControl::Link { label, page } => {
-            let url = a::web_link("https://videorc.com", page);
+            let url = a::web_link(UPDATE_ORIGINS[0], page);
             // The words, then the trailing ExternalLinkIcon.
             Button::new("update-link")
                 .accessibility_label(label)

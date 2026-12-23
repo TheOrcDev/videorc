@@ -141,7 +141,7 @@ pub const RELEASE_NOTES_TITLE: &str = "Release Notes";
 
 /// `appMenuReleaseNotesUrl`: this version's page.
 pub fn release_notes_url(version: &str) -> String {
-    format!("https://www.videorc.com/releases/{version}")
+    format!("https://www.videorc.app/releases/{version}")
 }
 
 /// What an app item does.
@@ -814,7 +814,7 @@ mod tests {
         ));
         assert_eq!(
             release_notes_url("0.20.1"),
-            "https://www.videorc.com/releases/0.20.1"
+            "https://www.videorc.app/releases/0.20.1"
         );
     }
 

@@ -503,7 +503,9 @@ impl CaptionsPanel {
                         .label(VIEW_PREMIUM)
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                        .on_click(move |_, _, cx| {
+                            crate::app::accounts::open_videorc_page(&url, cx)
+                        }),
                 );
             }
             fields.push(alert.into_any_element());

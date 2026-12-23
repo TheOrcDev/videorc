@@ -87,7 +87,7 @@ and nothing is downloaded.
 
 ### Linux
 
-`LinuxNotice`: an installed build asks `https://www.videorc.com/api/changelog`
+`LinuxNotice`: an installed build asks `https://www.videorc.app/api/changelog` (videorc.com when that cannot be reached)
 (a dev run asks only `VIDEORC_LINUX_UPDATE_NOTICE_URL`), at launch and every
 thirty minutes, and says whether a newer Linux release is out. Download and
 Restart to install do nothing.

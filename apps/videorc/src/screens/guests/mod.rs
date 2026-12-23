@@ -735,7 +735,12 @@ impl Render for GuestsPanel {
                     Button::new("guests-premium")
                         .label(livestream_copy::VIEW_PREMIUM)
                         .variant(ButtonVariant::Outline)
-                        .on_click(|_, _, cx| cx.open_url("https://videorc.com/account")),
+                        .on_click(|_, _, cx| {
+                            crate::app::accounts::open_videorc_page(
+                                "https://videorc.com/account",
+                                cx,
+                            )
+                        }),
                 );
             }
             notices = notices.child(alert);

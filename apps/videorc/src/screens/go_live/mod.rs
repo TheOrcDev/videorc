@@ -1090,7 +1090,7 @@ impl Render for GoLiveDialog {
                     Button::new("go-live-view-premium")
                         .label(dest_copy::VIEW_PREMIUM)
                         .variant(ButtonVariant::Outline)
-                        .on_click(move |_, _, cx| crate::app::menus::open_url_or_capture(url, cx)),
+                        .on_click(move |_, _, cx| crate::app::accounts::open_videorc_page(url, cx)),
                 );
             }
             body = body.child(alert);
