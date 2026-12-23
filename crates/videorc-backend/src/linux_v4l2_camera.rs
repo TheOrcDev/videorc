@@ -39,6 +39,7 @@ pub struct V4l2Roots {
     pub sysfs_class: PathBuf,
     pub dev: PathBuf,
     pub by_id: PathBuf,
+    pub by_path: PathBuf,
 }
 
 impl Default for V4l2Roots {
@@ -47,6 +48,7 @@ impl Default for V4l2Roots {
             sysfs_class: PathBuf::from("/sys/class/video4linux"),
             dev: PathBuf::from("/dev"),
             by_id: PathBuf::from("/dev/v4l/by-id"),
+            by_path: PathBuf::from("/dev/v4l/by-path"),
         }
     }
 }
@@ -73,6 +75,94 @@ pub fn node_access(path: &Path) -> NodeAccess {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct V4l2UsbSysfsInfo {
+    vendor: String,
+    product: String,
+    serial: Option<String>,
+    usb_port: Option<String>,
+}
+
+struct DiscoveredV4l2Node {
+    node: String,
+    dev_path: PathBuf,
+    name: String,
+    by_id: Option<PathBuf>,
+    by_path: Option<PathBuf>,
+    usb: Option<V4l2UsbSysfsInfo>,
+}
+
+/// Reads the USB `(idVendor, idProduct, serial)` and USB bus-port name from a
+/// V4L2 node's sysfs `device` hierarchy (`/sys/class/video4linux/videoN/device`).
+fn read_usb_sysfs_info(sysfs_node: &Path) -> Option<V4l2UsbSysfsInfo> {
+    let device_dir = sysfs_node.join("device");
+    if !device_dir.exists() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(&device_dir).unwrap_or(device_dir);
+    let mut current = resolved.as_path();
+    for _ in 0..4 {
+        if let (Some(vendor), Some(product)) = (
+            read_trimmed(&current.join("idVendor")).filter(|value| !value.is_empty()),
+            read_trimmed(&current.join("idProduct")).filter(|value| !value.is_empty()),
+        ) {
+            let serial = read_trimmed(&current.join("serial")).filter(|value| !value.is_empty());
+            let usb_port = current
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| looks_like_linux_usb_port(name));
+            return Some(V4l2UsbSysfsInfo {
+                vendor: vendor.to_ascii_lowercase(),
+                product: product.to_ascii_lowercase(),
+                serial,
+                usb_port,
+            });
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    None
+}
+
+fn looks_like_linux_usb_port(name: &str) -> bool {
+    let Some((bus, port)) = name.split_once('-') else {
+        return false;
+    };
+    !bus.is_empty()
+        && bus.bytes().all(|byte| byte.is_ascii_digit())
+        && !port.is_empty()
+        && port
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+}
+
+/// Whether a group of two or more V4L2 nodes sharing USB `(idVendor, idProduct)`
+/// or V4L2 card name must switch to `/dev/v4l/by-path` ids (plan 279 M1):
+/// udev keeps only one `/dev/v4l/by-id` link for serial-less twins (pointing at
+/// the last node), leaving the other with an unstable `/dev/videoN`. Any group
+/// where a member lacks `by-id`, lacks a USB `serial`, or shares its `serial`
+/// with another member uses `by-path` for every node in the group.
+fn twin_group_needs_by_path(nodes: &[&DiscoveredV4l2Node]) -> bool {
+    if nodes.len() < 2 {
+        return false;
+    }
+    let mut seen_serials: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for node in nodes {
+        if node.by_id.is_none() {
+            return true;
+        }
+        let Some(serial) = node.usb.as_ref().and_then(|usb| usb.serial.as_deref()) else {
+            return true;
+        };
+        if !seen_serials.insert(serial) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Camera rows for every V4L2 capture node under `roots`.
 pub fn list_v4l2_cameras(roots: &V4l2Roots, access: impl Fn(&Path) -> NodeAccess) -> Vec<Device> {
     let Ok(entries) = std::fs::read_dir(&roots.sysfs_class) else {
@@ -90,11 +180,10 @@ pub fn list_v4l2_cameras(roots: &V4l2Roots, access: impl Fn(&Path) -> NodeAccess
         .collect::<Vec<_>>();
     nodes.sort_by_key(|(number, ..)| *number);
 
-    nodes
+    let discovered: Vec<DiscoveredV4l2Node> = nodes
         .into_iter()
         .filter_map(|(_, node, sysfs)| {
             let dev_path = roots.dev.join(&node);
-            let device_path = stable_path_for(&roots.by_id, &node).unwrap_or(dev_path.clone());
             let name = read_trimmed(&sysfs.join("name"))
                 .map(|name| name.trim_end_matches(':').trim().to_string())
                 .filter(|name| !name.is_empty())
@@ -104,43 +193,148 @@ pub fn list_v4l2_cameras(roots: &V4l2Roots, access: impl Fn(&Path) -> NodeAccess
             if crate::virtual_camera::is_videorc_camera_linux(&name) {
                 return None;
             }
-            let (status, detail) = match access(&dev_path) {
-                NodeAccess::Ok => (
-                    DeviceStatus::Available,
-                    format!("V4L2 {}", dev_path.display()),
-                ),
-                NodeAccess::PermissionDenied => (
-                    DeviceStatus::PermissionRequired,
-                    format!(
-                        "Cannot open {}: add your user to the `video` group (sudo usermod -aG video $USER) and log in again.",
-                        dev_path.display()
+            let by_id = stable_path_for(&roots.by_id, &node);
+            let by_path = stable_path_for(&roots.by_path, &node);
+            let usb = read_usb_sysfs_info(&sysfs);
+            Some(DiscoveredV4l2Node {
+                node,
+                dev_path,
+                name,
+                by_id,
+                by_path,
+                usb,
+            })
+        })
+        .collect();
+
+    let mut use_by_path = vec![false; discovered.len()];
+    let mut by_usb_vid_pid: std::collections::HashMap<(&str, &str), Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut by_card_name: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, node) in discovered.iter().enumerate() {
+        if let Some(usb) = node.usb.as_ref() {
+            by_usb_vid_pid
+                .entry((usb.vendor.as_str(), usb.product.as_str()))
+                .or_default()
+                .push(index);
+        }
+        by_card_name
+            .entry(node.name.as_str())
+            .or_default()
+            .push(index);
+    }
+    for indices in by_usb_vid_pid.values().chain(by_card_name.values()) {
+        let group: Vec<&DiscoveredV4l2Node> = indices.iter().map(|&idx| &discovered[idx]).collect();
+        if twin_group_needs_by_path(&group) {
+            for &idx in indices {
+                use_by_path[idx] = true;
+            }
+        }
+    }
+
+    discovered
+        .into_iter()
+        .zip(use_by_path)
+        .map(|(entry, is_twin_by_path)| {
+            let port_suffix = entry
+                .usb
+                .as_ref()
+                .and_then(|usb| usb.usb_port.as_deref())
+                .map(|port| format!(" · USB {port}"))
+                .unwrap_or_default();
+            if is_twin_by_path {
+                if let Some(by_path) = entry.by_path {
+                    let (status, detail) =
+                        v4l2_node_status_detail(&entry.dev_path, &port_suffix, access(&entry.dev_path));
+                    return Device {
+                        app: None,
+                        window_title: None,
+                        display_uuid: None,
+                        builtin: None,
+                        id: linux_v4l2_camera_id(&by_path.to_string_lossy()),
+                        name: entry.name,
+                        kind: DeviceKind::Camera,
+                        status,
+                        detail: Some(detail),
+                        width: None,
+                        height: None,
+                    };
+                }
+                // Twins without a `/dev/v4l/by-path` link cannot be told apart
+                // stably across boots or replugs: refuse rather than falling
+                // back to an unstable `/dev/videoN` (plan 279 M1).
+                return Device {
+                    app: None,
+                    window_title: None,
+                    display_uuid: None,
+                    builtin: None,
+                    id: format!(
+                        "camera:linux-v4l2-ambiguous:{}",
+                        crate::audio::encode_hex(entry.node.as_bytes())
                     ),
-                ),
-                NodeAccess::Missing => (
-                    DeviceStatus::Unavailable,
-                    format!("{} is listed in sysfs but cannot be opened.", dev_path.display()),
-                ),
-            };
-            Some(Device {
+                    name: entry.name,
+                    kind: DeviceKind::Camera,
+                    status: DeviceStatus::Unavailable,
+                    detail: Some(format!(
+                        "Two identical cameras could not be told apart by USB port (no /dev/v4l/by-path link for {}). Plug it into another USB port or reconnect it.",
+                        entry.dev_path.display()
+                    )),
+                    width: None,
+                    height: None,
+                };
+            }
+
+            let device_path = entry.by_id.unwrap_or_else(|| entry.dev_path.clone());
+            let (status, detail) =
+                v4l2_node_status_detail(&entry.dev_path, &port_suffix, access(&entry.dev_path));
+            Device {
                 app: None,
                 window_title: None,
                 display_uuid: None,
                 builtin: None,
                 id: linux_v4l2_camera_id(&device_path.to_string_lossy()),
-                name,
+                name: entry.name,
                 kind: DeviceKind::Camera,
                 status,
                 detail: Some(detail),
                 width: None,
                 height: None,
-            })
+            }
         })
         .collect()
 }
 
-/// The `/dev/v4l/by-id` link that resolves to `node` (e.g. `video0`).
-fn stable_path_for(by_id: &Path, node: &str) -> Option<PathBuf> {
-    let mut links = std::fs::read_dir(by_id)
+fn v4l2_node_status_detail(
+    dev_path: &Path,
+    port_suffix: &str,
+    access: NodeAccess,
+) -> (DeviceStatus, String) {
+    match access {
+        NodeAccess::Ok => (
+            DeviceStatus::Available,
+            format!("V4L2 {}{port_suffix}", dev_path.display()),
+        ),
+        NodeAccess::PermissionDenied => (
+            DeviceStatus::PermissionRequired,
+            format!(
+                "Cannot open {}: add your user to the `video` group (sudo usermod -aG video $USER) and log in again.",
+                dev_path.display()
+            ),
+        ),
+        NodeAccess::Missing => (
+            DeviceStatus::Unavailable,
+            format!(
+                "{} is listed in sysfs but cannot be opened.",
+                dev_path.display()
+            ),
+        ),
+    }
+}
+
+/// The `/dev/v4l/by-id` or `/dev/v4l/by-path` link that resolves to `node` (e.g. `video0`).
+fn stable_path_for(links_dir: &Path, node: &str) -> Option<PathBuf> {
+    let mut links = std::fs::read_dir(links_dir)
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -2184,6 +2378,7 @@ mod tests {
         let sysfs = root.join("sys");
         let dev = root.join("dev");
         let by_id = root.join("by-id");
+        let by_path = root.join("by-path");
         for (node, name, index) in [
             ("video0", "FaceTime HD Camera (Built-in): ", "0"),
             ("video1", "FaceTime HD Camera (Built-in): ", "1"),
@@ -2197,6 +2392,7 @@ mod tests {
         }
         std::fs::create_dir_all(&dev).unwrap();
         std::fs::create_dir_all(&by_id).unwrap();
+        std::fs::create_dir_all(&by_path).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(
             "../../video0",
@@ -2209,6 +2405,7 @@ mod tests {
                 sysfs_class: sysfs,
                 dev,
                 by_id,
+                by_path,
             },
         )
     }
@@ -2281,6 +2478,255 @@ mod tests {
             ..V4l2Roots::default()
         };
         assert!(list_v4l2_cameras(&roots, |_| NodeAccess::Ok).is_empty());
+    }
+
+    #[cfg(unix)]
+    struct FakeUsbNode<'a> {
+        node: &'a str,
+        card_name: &'a str,
+        usb_port: &'a str,
+        vendor: &'a str,
+        product: &'a str,
+        serial: Option<&'a str>,
+        by_id_name: Option<&'a str>,
+        by_path_name: Option<&'a str>,
+    }
+
+    #[cfg(unix)]
+    fn add_fake_usb_node(root: &Path, roots: &V4l2Roots, spec: FakeUsbNode<'_>) {
+        let usb_dev = root.join("devices").join(spec.usb_port);
+        let usb_iface = usb_dev.join(format!("{}:1.0", spec.usb_port));
+        std::fs::create_dir_all(&usb_iface).unwrap();
+        std::fs::write(usb_dev.join("idVendor"), format!("{}\n", spec.vendor)).unwrap();
+        std::fs::write(usb_dev.join("idProduct"), format!("{}\n", spec.product)).unwrap();
+        if let Some(serial) = spec.serial {
+            std::fs::write(usb_dev.join("serial"), format!("{serial}\n")).unwrap();
+        }
+        let sysfs_node = roots.sysfs_class.join(spec.node);
+        std::fs::create_dir_all(&sysfs_node).unwrap();
+        std::fs::write(sysfs_node.join("name"), format!("{}\n", spec.card_name)).unwrap();
+        std::fs::write(sysfs_node.join("index"), "0\n").unwrap();
+        std::os::unix::fs::symlink(&usb_iface, sysfs_node.join("device")).unwrap();
+        if let Some(link) = spec.by_id_name {
+            std::os::unix::fs::symlink(format!("../../{}", spec.node), roots.by_id.join(link))
+                .unwrap();
+        }
+        if let Some(link) = spec.by_path_name {
+            std::os::unix::fs::symlink(format!("../../{}", spec.node), roots.by_path.join(link))
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn empty_fake_roots(tag: &str) -> (PathBuf, V4l2Roots) {
+        let root =
+            std::env::temp_dir().join(format!("videorc-v4l2-{tag}-{}", uuid::Uuid::new_v4()));
+        let roots = V4l2Roots {
+            sysfs_class: root.join("sys"),
+            dev: root.join("dev"),
+            by_id: root.join("by-id"),
+            by_path: root.join("by-path"),
+        };
+        std::fs::create_dir_all(&roots.sysfs_class).unwrap();
+        std::fs::create_dir_all(&roots.dev).unwrap();
+        std::fs::create_dir_all(&roots.by_id).unwrap();
+        std::fs::create_dir_all(&roots.by_path).unwrap();
+        (root, roots)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serial_less_twins_both_use_by_path_ids_even_when_one_has_a_by_id_link() {
+        let (root, roots) = empty_fake_roots("twins-serial-less");
+        // udev keeps one by-id link (pointing at video2) while video0 has none.
+        add_fake_usb_node(
+            &root,
+            &roots,
+            FakeUsbNode {
+                node: "video0",
+                card_name: "USB Camera",
+                usb_port: "1-2.1",
+                vendor: "046d",
+                product: "0825",
+                serial: None,
+                by_id_name: None,
+                by_path_name: Some("pci-0000:00:14.0-usb-0:2.1:1.0-video-index0"),
+            },
+        );
+        add_fake_usb_node(
+            &root,
+            &roots,
+            FakeUsbNode {
+                node: "video2",
+                card_name: "USB Camera",
+                usb_port: "1-3",
+                vendor: "046d",
+                product: "0825",
+                serial: None,
+                by_id_name: Some("usb-046d_USB_Camera-video-index0"),
+                by_path_name: Some("pci-0000:00:14.0-usb-0:3:1.0-video-index0"),
+            },
+        );
+        let devices = list_v4l2_cameras(&roots, |_| NodeAccess::Ok);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(devices.len(), 2);
+        assert_eq!(
+            devices[0].id,
+            linux_v4l2_camera_id(
+                &roots
+                    .by_path
+                    .join("pci-0000:00:14.0-usb-0:2.1:1.0-video-index0")
+                    .to_string_lossy()
+            )
+        );
+        assert_eq!(
+            devices[1].id,
+            linux_v4l2_camera_id(
+                &roots
+                    .by_path
+                    .join("pci-0000:00:14.0-usb-0:3:1.0-video-index0")
+                    .to_string_lossy()
+            )
+        );
+        assert_ne!(devices[0].id, devices[1].id);
+        assert!(devices[0].detail.as_deref().unwrap().contains("USB 1-2.1"));
+        assert!(devices[1].detail.as_deref().unwrap().contains("USB 1-3"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_camera_and_distinct_serial_twins_keep_by_id_ids() {
+        // Single serial-less camera keeps by-id so saved scenes keep working.
+        let (root_single, roots_single) = empty_fake_roots("single-by-id");
+        add_fake_usb_node(
+            &root_single,
+            &roots_single,
+            FakeUsbNode {
+                node: "video0",
+                card_name: "USB Camera",
+                usb_port: "1-2.1",
+                vendor: "046d",
+                product: "0825",
+                serial: None,
+                by_id_name: Some("usb-046d_USB_Camera-video-index0"),
+                by_path_name: Some("pci-0000:00:14.0-usb-0:2.1:1.0-video-index0"),
+            },
+        );
+        let single = list_v4l2_cameras(&roots_single, |_| NodeAccess::Ok);
+        let _ = std::fs::remove_dir_all(&root_single);
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            single[0].id,
+            linux_v4l2_camera_id(
+                &roots_single
+                    .by_id
+                    .join("usb-046d_USB_Camera-video-index0")
+                    .to_string_lossy()
+            )
+        );
+
+        // Twins with distinct USB serials both keep by-id.
+        let (root_serial, roots_serial) = empty_fake_roots("twins-serial");
+        add_fake_usb_node(
+            &root_serial,
+            &roots_serial,
+            FakeUsbNode {
+                node: "video0",
+                card_name: "HD Pro Webcam C920",
+                usb_port: "1-2.1",
+                vendor: "046d",
+                product: "0892",
+                serial: Some("SERIAL-AAA"),
+                by_id_name: Some("usb-046d_C920_SERIAL-AAA-video-index0"),
+                by_path_name: Some("pci-0000:00:14.0-usb-0:2.1:1.0-video-index0"),
+            },
+        );
+        add_fake_usb_node(
+            &root_serial,
+            &roots_serial,
+            FakeUsbNode {
+                node: "video2",
+                card_name: "HD Pro Webcam C920",
+                usb_port: "1-3",
+                vendor: "046d",
+                product: "0892",
+                serial: Some("SERIAL-BBB"),
+                by_id_name: Some("usb-046d_C920_SERIAL-BBB-video-index0"),
+                by_path_name: Some("pci-0000:00:14.0-usb-0:3:1.0-video-index0"),
+            },
+        );
+        let serial_twins = list_v4l2_cameras(&roots_serial, |_| NodeAccess::Ok);
+        let _ = std::fs::remove_dir_all(&root_serial);
+        assert_eq!(serial_twins.len(), 2);
+        assert_eq!(
+            serial_twins[0].id,
+            linux_v4l2_camera_id(
+                &roots_serial
+                    .by_id
+                    .join("usb-046d_C920_SERIAL-AAA-video-index0")
+                    .to_string_lossy()
+            )
+        );
+        assert_eq!(
+            serial_twins[1].id,
+            linux_v4l2_camera_id(
+                &roots_serial
+                    .by_id
+                    .join("usb-046d_C920_SERIAL-BBB-video-index0")
+                    .to_string_lossy()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn twins_with_identical_serial_use_by_path_and_missing_by_path_is_refused() {
+        let (root, roots) = empty_fake_roots("twins-dup-serial");
+        add_fake_usb_node(
+            &root,
+            &roots,
+            FakeUsbNode {
+                node: "video0",
+                card_name: "Cheap Cam",
+                usb_port: "1-2",
+                vendor: "1bcf",
+                product: "2c99",
+                serial: Some("0001"),
+                by_id_name: Some("usb-Cheap_Cam_0001-video-index0"),
+                by_path_name: Some("pci-0000:00:14.0-usb-0:2:1.0-video-index0"),
+            },
+        );
+        add_fake_usb_node(
+            &root,
+            &roots,
+            FakeUsbNode {
+                node: "video2",
+                card_name: "Cheap Cam",
+                usb_port: "1-3",
+                vendor: "1bcf",
+                product: "2c99",
+                serial: Some("0001"),
+                by_id_name: Some("usb-Cheap_Cam_0001-video-index0-alt"),
+                by_path_name: None,
+            },
+        );
+        let devices = list_v4l2_cameras(&roots, |_| NodeAccess::Ok);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].status, DeviceStatus::Available);
+        assert_eq!(
+            devices[0].id,
+            linux_v4l2_camera_id(
+                &roots
+                    .by_path
+                    .join("pci-0000:00:14.0-usb-0:2:1.0-video-index0")
+                    .to_string_lossy()
+            )
+        );
+        // The twin lacking a by-path link is refused rather than given unstable /dev/video2.
+        assert_eq!(devices[1].status, DeviceStatus::Unavailable);
+        assert!(devices[1].detail.as_deref().unwrap().contains("by-path"));
     }
 
     fn mode(code: &[u8; 4], width: u32, height: u32, max_fps: f64) -> V4l2Mode {

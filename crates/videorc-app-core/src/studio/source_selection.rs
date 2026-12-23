@@ -1260,6 +1260,13 @@ fn unlisted(input: &PickerInput<'_>) -> Option<(String, String, Option<&'static 
 /// `devicePickerListStatus` (no search: the Studio's pickers have none).
 pub fn picker_view(input: &PickerInput<'_>) -> PickerView {
     let copy = picker_copy(input.kind);
+    let labels = picker_device_labels(input.kind, &input.devices);
+    let label_for = |device: &Device| {
+        labels
+            .get(device.id.as_str())
+            .cloned()
+            .unwrap_or_else(|| device.name.clone())
+    };
     let (label, status, placeholder) = if let Some(selection) = input.selection_label {
         (selection.to_string(), None, false)
     } else if let Some(device) = input
@@ -1268,7 +1275,7 @@ pub fn picker_view(input: &PickerInput<'_>) -> PickerView {
         .and_then(|value| input.devices.iter().find(|device| device.id == value))
     {
         (
-            device.name.clone(),
+            label_for(device),
             device_status_label(Some(&device.status)),
             false,
         )
@@ -1304,7 +1311,7 @@ pub fn picker_view(input: &PickerInput<'_>) -> PickerView {
     }
     let item = |device: &&Device| PickerItem {
         value: device.id.clone(),
-        label: device.name.clone(),
+        label: label_for(device),
         status: device_status_label(Some(&device.status))
             .unwrap_or_default()
             .to_string(),
@@ -1348,6 +1355,36 @@ pub fn picker_view(input: &PickerInput<'_>) -> PickerView {
         items,
         list_status: list_status.to_string(),
     }
+}
+
+/// Ensures two cameras with the same raw name never render identical labels in
+/// the camera picker (plan 279 M1). Already-distinct names (including backend
+/// `"USB Camera (1) · USB …"` labels) are kept verbatim.
+fn picker_device_labels<'a>(
+    kind: SourceKind,
+    devices: &[&'a Device],
+) -> std::collections::HashMap<&'a str, String> {
+    if kind != SourceKind::Camera {
+        return std::collections::HashMap::new();
+    }
+    let mut groups: std::collections::HashMap<&str, Vec<&'a Device>> =
+        std::collections::HashMap::new();
+    for &device in devices {
+        let trimmed = device.name.trim();
+        if !trimmed.is_empty() {
+            groups.entry(trimmed).or_default().push(device);
+        }
+    }
+    let mut labels = std::collections::HashMap::new();
+    for (base, group) in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        for (ordinal, device) in group.into_iter().enumerate() {
+            labels.insert(device.id.as_str(), format!("{base} ({})", ordinal + 1));
+        }
+    }
+    labels
 }
 
 #[cfg(test)]

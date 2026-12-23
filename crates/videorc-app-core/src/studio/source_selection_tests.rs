@@ -629,3 +629,92 @@ fn share_choices_keep_unavailable_portal_entries_with_their_reason() {
     // No portal entries at all (macOS without sources): nothing to share.
     assert_eq!(share_choices(&[]), ShareChoices::default());
 }
+
+#[test]
+fn twin_cameras_each_get_their_own_picker_entry_and_never_guess_on_ambiguous_name() {
+    let twin_1 = device(
+        "camera:windows-dshow:5553422043616d657261~1111111111111111",
+        "USB Camera (1) · USB port 2800b706",
+        DeviceKind::Camera,
+    );
+    let twin_2 = device(
+        "camera:windows-dshow:5553422043616d657261~2222222222222222",
+        "USB Camera (2) · USB port 3a11c902",
+        DeviceKind::Camera,
+    );
+    let listed = [twin_1.clone(), twin_2.clone()];
+    let cameras = camera_picker_devices(&listed);
+
+    // Picking either twin writes its own id and label.
+    let pick_2 = build_camera_sources(&json!({}), &cameras, Some(&twin_2.id));
+    assert_eq!(pick_2["cameraId"], json!(twin_2.id));
+    assert_eq!(pick_2["cameraName"], json!(twin_2.name));
+
+    let view = picker_view(&PickerInput {
+        kind: SourceKind::Camera,
+        devices: cameras.clone(),
+        value: Some(twin_2.id.clone()),
+        selected_name: Some(twin_2.name.clone()),
+        selected_device: None,
+        discovery_pending: false,
+        none_label: Some("Off"),
+        selection_label: None,
+        group_by_kind: false,
+    });
+    assert_eq!(view.label, "USB Camera (2) · USB port 3a11c902");
+    assert_eq!(view.items[1].label, "USB Camera (1) · USB port 2800b706");
+    assert_eq!(view.items[2].label, "USB Camera (2) · USB port 3a11c902");
+    assert!(view.items[2].selected && !view.items[1].selected);
+
+    // Defensive fallback: if two raw cameras share an identical name, the
+    // picker still gives them distinct labels.
+    let raw_1 = device("camera:1", "USB Camera", DeviceKind::Camera);
+    let raw_2 = device("camera:2", "USB Camera", DeviceKind::Camera);
+    let raw_list = [raw_1, raw_2];
+    let raw_view = picker_view(&PickerInput {
+        kind: SourceKind::Camera,
+        devices: camera_picker_devices(&raw_list),
+        value: Some("camera:2".into()),
+        selected_name: None,
+        selected_device: None,
+        discovery_pending: false,
+        none_label: Some("Off"),
+        selection_label: None,
+        group_by_kind: false,
+    });
+    assert_eq!(raw_view.label, "USB Camera (2)");
+    assert_eq!(raw_view.items[1].label, "USB Camera (1)");
+    assert_eq!(raw_view.items[2].label, "USB Camera (2)");
+
+    // Ambiguous name fallback is refused: a saved old Windows hex id never
+    // silently resolves to a twin, and a missing twin id never falls back by
+    // name to the other twin.
+    assert_eq!(
+        crate::scenes::model::find_remembered_source(
+            Some("camera:windows-dshow:5553422043616d657261"),
+            Some("USB Camera"),
+            &cameras,
+            None,
+        ),
+        None
+    );
+    assert_eq!(
+        crate::scenes::model::find_remembered_source(
+            Some("camera:windows-dshow:5553422043616d657261~3333333333333333"),
+            Some("USB Camera (1) · USB port 2800b706"),
+            &cameras,
+            None,
+        ),
+        None
+    );
+    let raw_refs = camera_picker_devices(&raw_list);
+    assert_eq!(
+        crate::scenes::model::find_remembered_source(
+            Some("camera:missing"),
+            Some("USB Camera"),
+            &raw_refs,
+            None,
+        ),
+        None
+    );
+}

@@ -1580,10 +1580,102 @@ fn resolve_dshow_name(inventory: &str, selected: &str) -> Result<String> {
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn resolve_dshow_video_name(inventory: &str, selected: &str) -> Result<String> {
-    resolve_dshow_kind(inventory, selected, "(video)")
+    let identity = crate::camera_capture::WindowsDshowCameraIdentity {
+        friendly_name: selected.to_string(),
+        instance_hash: None,
+    };
+    resolve_dshow_video_identity(inventory, &identity)
 }
 
-fn resolve_dshow_kind(inventory: &str, selected: &str, kind: &str) -> Result<String> {
+/// Resolves a parsed Windows DirectShow camera identity against FFmpeg's
+/// `-list_devices true -f dshow -i dummy` stderr output (plan 279 M1).
+///
+/// - Twin ids (`instance_hash == Some(...)`) match only by the `@device_pnp_...`
+///   moniker's normalized PnP device instance path hash, never by friendly name.
+/// - Legacy hex-of-name ids (`instance_hash == None`) match by friendly name
+///   only when unique; when two or more cameras share the name, resolution
+///   refuses with a plain reason instead of guessing.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn resolve_dshow_video_identity(
+    inventory: &str,
+    identity: &crate::camera_capture::WindowsDshowCameraIdentity,
+) -> Result<String> {
+    let devices = parse_dshow_inventory(inventory, "(video)");
+    if let Some(wanted_hash) = identity.instance_hash.as_deref() {
+        let mut matched_devices: Vec<&str> = Vec::new();
+        for (_, alternates) in &devices {
+            let matching_moniker = alternates.iter().find(|alternate| {
+                alternate.len() >= "@device_pnp_".len()
+                    && alternate[.."@device_pnp_".len()].eq_ignore_ascii_case("@device_pnp_")
+                    && crate::camera_capture::windows_pnp_device_instance_path(alternate)
+                        .map(|inst| crate::camera_capture::windows_pnp_instance_hash(&inst))
+                        .as_deref()
+                        == Some(wanted_hash)
+            });
+            if let Some(moniker) = matching_moniker {
+                matched_devices.push(moniker.as_str());
+            }
+        }
+        if matched_devices.is_empty() {
+            let same_name_present = devices
+                .iter()
+                .any(|(name, _)| name == &identity.friendly_name);
+            let reason = if same_name_present {
+                format!(
+                    "Could not find `{}` on its saved USB port. Plug it back into the port it used, or choose it again in Sources.",
+                    identity.friendly_name
+                )
+            } else {
+                format!(
+                    "`{}` isn't connected. Plug it back into the port it used, or choose another camera in Sources.",
+                    identity.friendly_name
+                )
+            };
+            return Err(WorkerStartError::new(
+                WorkerStartFailureKind::DeviceNotInInventory,
+                reason,
+            )
+            .into());
+        }
+        if matched_devices.len() > 1 {
+            return Err(WorkerStartError::new(
+                WorkerStartFailureKind::DeviceNotInInventory,
+                format!(
+                    "More than one `{}` matched the same USB port, so Videorc can't tell them apart. Plug it back into the port it used, or choose it again in Sources.",
+                    identity.friendly_name
+                ),
+            )
+            .into());
+        }
+        return validate_dshow_moniker(&devices, matched_devices[0]);
+    }
+
+    let matching: Vec<_> = devices
+        .iter()
+        .filter(|(name, _)| name == &identity.friendly_name)
+        .collect();
+    if matching.is_empty() {
+        return Err(WorkerStartError::new(
+            WorkerStartFailureKind::DeviceNotInInventory,
+            "The selected DirectShow device is missing or its friendly name is ambiguous",
+        )
+        .into());
+    }
+    if matching.len() > 1 {
+        return Err(WorkerStartError::new(
+            WorkerStartFailureKind::DeviceNotInInventory,
+            format!(
+                "More than one `{}` is connected, so Videorc can't tell which one this scene used. Plug it back into the port it used, or choose it again in Sources.",
+                identity.friendly_name
+            ),
+        )
+        .into());
+    }
+    let target = preferred_dshow_moniker(&matching[0].1).unwrap_or(&identity.friendly_name);
+    validate_dshow_moniker(&devices, target)
+}
+
+fn parse_dshow_inventory(inventory: &str, kind: &str) -> Vec<(String, Vec<String>)> {
     // Every alternative name a device lists, in FFmpeg's order. One device can
     // list several: a USB camera behind the Windows Camera Frame Server has its
     // own `@device_pnp_` moniker and a `@device_sw_` proxy after it.
@@ -1604,6 +1696,25 @@ fn resolve_dshow_kind(inventory: &str, selected: &str, kind: &str) -> Result<Str
             }
         }
     }
+    devices
+}
+
+fn validate_dshow_moniker(devices: &[(String, Vec<String>)], target: &str) -> Result<String> {
+    if target.is_empty()
+        || target.contains(['\0', '\r', '\n', ':', '='])
+        || devices
+            .iter()
+            .filter(|(_, alternates)| alternates.iter().any(|alternate| alternate == target))
+            .count()
+            > 1
+    {
+        bail!("The selected DirectShow alternative name is ambiguous");
+    }
+    Ok(target.into())
+}
+
+fn resolve_dshow_kind(inventory: &str, selected: &str, kind: &str) -> Result<String> {
+    let devices = parse_dshow_inventory(inventory, kind);
     let matching: Vec<_> = devices
         .iter()
         .filter(|(name, _)| name == selected)
@@ -1616,17 +1727,7 @@ fn resolve_dshow_kind(inventory: &str, selected: &str, kind: &str) -> Result<Str
         .into());
     }
     let target = preferred_dshow_moniker(&matching[0].1).unwrap_or(selected);
-    if target.is_empty()
-        || target.contains(['\0', '\r', '\n', ':', '='])
-        || devices
-            .iter()
-            .filter(|(_, alternates)| alternates.iter().any(|alternate| alternate == target))
-            .count()
-            > 1
-    {
-        bail!("The selected DirectShow alternative name is ambiguous");
-    }
-    Ok(target.into())
+    validate_dshow_moniker(&devices, target)
 }
 
 /// The moniker to open a device by: its own `@device_pnp_` interface when it
@@ -5435,6 +5536,94 @@ mod tests {
         let shared =
             format!("{inventory}\n[dshow] \"Other\" (video)\n[dshow] Alternative name \"{pnp}\"\n");
         assert!(resolve_dshow_video_name(&shared, "HD Pro Webcam C920").is_err());
+    }
+
+    #[test]
+    fn dshow_twin_cameras_each_resolve_to_their_own_moniker_and_never_guess() {
+        use crate::camera_capture::{
+            MediaFoundationCameraEntry, parse_windows_dshow_camera_identity,
+            windows_cameras_from_media_foundation, windows_dshow_camera_device_id,
+        };
+
+        let mf_link_1 = r"\\?\USB#VID_046D&PID_0892&MI_00#6&2800B706&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL";
+        let mf_link_2 = r"\\?\USB#VID_046D&PID_0892&MI_00#6&3A11C902&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL";
+        let dshow_pnp_1 = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&2800b706&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        let dshow_pnp_2 = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&3a11c902&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        let proxy_1 = r"@device_sw_{860BB310-5D01-11D0-BD3B-00A0C911CE86}\{A3FCE0F5-1111}";
+        let proxy_2 = r"@device_sw_{860BB310-5D01-11D0-BD3B-00A0C911CE86}\{A3FCE0F5-2222}";
+
+        let devices = windows_cameras_from_media_foundation(vec![
+            MediaFoundationCameraEntry {
+                friendly_name: "USB Camera".to_string(),
+                symbolic_link: Some(mf_link_1.to_string()),
+            },
+            MediaFoundationCameraEntry {
+                friendly_name: "USB Camera".to_string(),
+                symbolic_link: Some(mf_link_2.to_string()),
+            },
+        ]);
+        let id_1 = parse_windows_dshow_camera_identity(&devices[0].id).unwrap();
+        let id_2 = parse_windows_dshow_camera_identity(&devices[1].id).unwrap();
+
+        let two_cam_inventory = format!(
+            r#"[dshow] "USB Camera" (video)
+[dshow]   Alternative name "{dshow_pnp_1}"
+[dshow]   Alternative name "{proxy_1}"
+[dshow] "USB Camera" (video)
+[dshow]   Alternative name "{dshow_pnp_2}"
+[dshow]   Alternative name "{proxy_2}""#
+        );
+        assert_eq!(
+            resolve_dshow_video_identity(&two_cam_inventory, &id_1).unwrap(),
+            dshow_pnp_1
+        );
+        assert_eq!(
+            resolve_dshow_video_identity(&two_cam_inventory, &id_2).unwrap(),
+            dshow_pnp_2
+        );
+
+        // Old hex-of-name id resolves while unambiguous (only one "USB Camera")...
+        let one_cam_inventory = format!(
+            r#"[dshow] "USB Camera" (video)
+[dshow]   Alternative name "{dshow_pnp_1}"
+[dshow]   Alternative name "{proxy_1}""#
+        );
+        let legacy =
+            parse_windows_dshow_camera_identity(&windows_dshow_camera_device_id("USB Camera"))
+                .unwrap();
+        assert_eq!(
+            resolve_dshow_video_identity(&one_cam_inventory, &legacy).unwrap(),
+            dshow_pnp_1
+        );
+
+        // ...and refuses with the named reason when two twins are present.
+        let ambiguous_error = resolve_dshow_video_identity(&two_cam_inventory, &legacy)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ambiguous_error
+                .to_ascii_lowercase()
+                .contains("plug it back into the port it used"),
+            "{ambiguous_error}"
+        );
+
+        // A twin id never falls back to another twin or another USB port.
+        let moved_error = resolve_dshow_video_identity(&one_cam_inventory, &id_2)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            moved_error
+                .to_ascii_lowercase()
+                .contains("plug it back into the port it used"),
+            "{moved_error}"
+        );
+
+        // A twin id never matches a `@device_sw_` proxy with no PnP instance path.
+        let proxy_only = format!(
+            r#"[dshow] "USB Camera" (video)
+[dshow]   Alternative name "{proxy_1}""#
+        );
+        assert!(resolve_dshow_video_identity(&proxy_only, &id_1).is_err());
     }
 
     #[test]

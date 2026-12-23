@@ -653,17 +653,37 @@ pub fn find_remembered_source<'a>(
     {
         return Some(exact);
     }
+    // Plan 279 M1: a Windows twin id (`~<instance-hash>`) is bound to one
+    // physical USB port; if that id is absent, never guess another camera by
+    // name.
+    if source_id.is_some_and(is_windows_twin_camera_id) {
+        return None;
+    }
     let name = source_name.map(str::trim).filter(|name| !name.is_empty())?;
-    candidates
+    let by_name: Vec<&&&Device> = candidates
         .iter()
-        .find(|device| device.name.trim() == name)
-        .or_else(|| {
-            candidates.iter().find(|device| {
-                device.kind == DeviceKind::Camera
-                    && format!("{} · iPhone camera", device.name.trim()) == name
-            })
+        .filter(|device| device.name.trim() == name)
+        .collect();
+    if by_name.len() == 1 {
+        return Some(**by_name[0]);
+    }
+    if by_name.len() > 1 {
+        // Two listed devices share this exact name; never guess the first one.
+        return None;
+    }
+    let by_iphone: Vec<&&&Device> = candidates
+        .iter()
+        .filter(|device| {
+            device.kind == DeviceKind::Camera
+                && format!("{} · iPhone camera", device.name.trim()) == name
         })
-        .map(|device| **device)
+        .collect();
+    (by_iphone.len() == 1).then(|| **by_iphone[0])
+}
+
+fn is_windows_twin_camera_id(id: &str) -> bool {
+    id.strip_prefix("camera:windows-dshow:")
+        .is_some_and(|rest| rest.contains('~'))
 }
 
 fn source_str<'a>(sources: &'a Value, key: &str) -> Option<&'a str> {

@@ -1218,9 +1218,25 @@ pub(crate) async fn start_preview_camera_for_layout_until_transition_complete(
 }
 
 #[cfg(target_os = "windows")]
+fn resolve_windows_camera_in_inventory(
+    inventory: &str,
+    camera_id: &str,
+    fallback_name: &str,
+) -> Result<String, String> {
+    if let Some(identity) = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id) {
+        crate::audio_capture_adapter::resolve_dshow_video_identity(inventory, &identity)
+            .map_err(|error| error.to_string())
+    } else {
+        crate::audio_capture_adapter::resolve_dshow_video_name(inventory, fallback_name)
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
 async fn resolve_windows_camera_target(
     state: &AppState,
     ffmpeg: &str,
+    camera_id: &str,
     selected: &str,
 ) -> Result<String, String> {
     #[cfg(test)]
@@ -1231,8 +1247,7 @@ async fn resolve_windows_camera_target(
         .test_dshow_inventory
         .clone()
     {
-        return crate::audio_capture_adapter::resolve_dshow_video_name(&inventory, selected)
-            .map_err(|error| error.to_string());
+        return resolve_windows_camera_in_inventory(&inventory, camera_id, selected);
     }
     #[cfg(not(test))]
     let _ = state;
@@ -1244,6 +1259,7 @@ async fn resolve_windows_camera_target(
         .try_acquire_owned()
         .map_err(|_| "Camera inventory is still closing. Retry shortly.".to_string())?;
     let ffmpeg = ffmpeg.to_string();
+    let camera_id = camera_id.to_string();
     let selected = selected.to_string();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -1260,11 +1276,11 @@ async fn resolve_windows_camera_target(
             WINDOWS_CAMERA_INVENTORY_TIMEOUT,
         )
         .map_err(|error| format!("Could not verify the selected camera: {error}"))?;
-        crate::audio_capture_adapter::resolve_dshow_video_name(
+        resolve_windows_camera_in_inventory(
             &String::from_utf8_lossy(&output.stderr),
+            &camera_id,
             &selected,
         )
-        .map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| format!("Camera inventory owner failed: {error}"))?
@@ -1354,7 +1370,7 @@ async fn start_preview_camera_with_owner(
         // Plan 258 S2: the fixture camera has no DirectShow device to resolve.
         Ok(unique_id)
     } else {
-        resolve_windows_camera_target(&state, &ffmpeg_path, &unique_id).await
+        resolve_windows_camera_target(&state, &ffmpeg_path, &camera_id, &unique_id).await
     } {
         Ok(target) => target,
         Err(error) => {
