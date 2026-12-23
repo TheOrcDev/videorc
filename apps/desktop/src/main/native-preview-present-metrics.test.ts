@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
-import { NativePreviewPresentMetrics } from './native-preview-present-metrics'
+import {
+  NativePreviewLatencies,
+  NativePreviewPresentMetrics
+} from './native-preview-present-metrics'
 
 describe('native preview present metrics', () => {
   it('measures native present cadence and input-to-present latency', () => {
@@ -23,6 +26,72 @@ describe('native preview present metrics', () => {
       inputToPresentLatencyMs: 31,
       inputToPresentLatencyP95Ms: 31
     })
+  })
+
+  // The same steps are in the native feed's tests (`feed.rs`).
+  it('keeps the app busy after a closed window only until the next one shows', () => {
+    let nowMs = 1_000
+    const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
+    const show = (gapMs: number, frameAgeMs: number): { p95: number; age: number } => {
+      nowMs += gapMs
+      const shown = metrics.record({ frameAgeMs })
+      return { p95: shown.inputToPresentLatencyP95Ms!, age: shown.inputToPresentLatencyMs! }
+    }
+    for (let picture = 0; picture < 300; picture += 1) {
+      expect(show(33, 12)).toEqual({ p95: 12, age: 12 })
+    }
+    // Closed: the last capture again each second. Busy at once by its age, and
+    // by the P95 too when it lasts, as for a capture that hangs.
+    for (let second = 1; second <= 15; second += 1) {
+      expect(show(1_000, 12 + second * 1_000).age).toBeGreaterThan(150)
+    }
+    expect(show(1_000, 16_012).p95).toBeGreaterThan(1_000)
+    // The new window: quiet from its first picture on, though it is still.
+    for (let picture = 0; picture < 300; picture += 1) {
+      expect(show(picture === 0 ? 400 : 1_000, 20).p95).toBeLessThanOrEqual(50)
+    }
+    // An app that is late with new captures is still busy, also when it is on
+    // time now and then.
+    for (let picture = 0; picture < 60; picture += 1) {
+      show(183, picture % 4 === 3 ? 20 : 170)
+    }
+    expect(show(183, 20)).toEqual({ p95: 170, age: 20 })
+    // And after a source that went quiet, its late pictures count again.
+    show(1_000, 1_170)
+    expect(show(183, 170)).toEqual({ p95: 170, age: 170 })
+    // One picture in ten is suddenly late, by more than the time since the one
+    // before it: no repeat, so they all count.
+    for (let picture = 0; picture < 900; picture += 1) {
+      show(33, picture % 10 === 5 ? 200 : 20)
+    }
+    expect(show(33, 20)).toEqual({ p95: 200, age: 20 })
+    // On time again, then closed on a busy computer: the ages are less exact.
+    for (let picture = 0; picture < 900; picture += 1) {
+      show(33, 20)
+    }
+    for (let second = 1; second <= 50; second += 1) {
+      show(1_000, 20 + (second % 2 === 0 ? 30 : 0) + second * 1_000)
+    }
+    expect(show(400, 20)).toEqual({ p95: 20, age: 20 })
+  })
+
+  it('takes no late picture for a repeat when the clock steps back, nor an age that is no number', () => {
+    const latencies = new NativePreviewLatencies()
+    latencies.record(10_000, 170)
+    latencies.record(5_000, 170)
+    latencies.record(5_033, 20)
+    expect(latencies.percentile(1)).toBe(170)
+    expect(latencies.percentile(0.5)).toBe(170)
+
+    // A broken age ends no quiet spell; the next capture does.
+    latencies.reset()
+    latencies.record(1_000, 20)
+    latencies.record(2_000, 1_020)
+    latencies.record(3_000, Number.POSITIVE_INFINITY)
+    expect(latencies.percentile(1)).toBe(1_020)
+    latencies.record(4_000, 20)
+    expect(latencies.percentile(1)).toBe(20)
+    expect(latencies.percentile(0.5)).toBe(20)
   })
 
   it('resets only the measurement window', () => {
