@@ -224,6 +224,11 @@ setting's in `settings_page/mod.rs`.
   back to the list, {name}.", "Unlinked, {name}." and "Linked: {name} on
   {platform} and {name} on {platform}." (one name when both match); the
   wave says "Hey {name}!". Never promise chat: nothing in Community posts.
+- Blind spots (plan 283) is the feature and its switch, under the Preview,
+  with "Blind spots settings" on its caret. The popover's button is "Show for
+  3 seconds"; the key and ⌘K say "Show blind spots for 3 seconds". ⌘K also has
+  "Turn on Blind spots" and "Turn off Blind spots". It is a guide: never say
+  it protects, guarantees or hides anything.
 - Point (plan 274) reads the same everywhere. The feature and its switch are
   **Point**, under the Preview, with "Point settings" on its caret; the key
   is **Point here** (in Settings → Shortcuts and ⌘K), and the chip

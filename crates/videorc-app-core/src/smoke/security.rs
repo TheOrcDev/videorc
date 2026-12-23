@@ -492,6 +492,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // launch env asks; these never change that. Never packaged.
     "ring-light-set",
     "ring-light-state",
+    // Plan 283: the blind spots switch and Peek through the controller's own
+    // paths, and its window as the system reports it. A smoke run's outline
+    // is invisible unless its launch env asks. Never packaged.
+    "blind-spots-set",
+    "blind-spots-state",
     // Plan 263: the main window closed as its close button closes it (a
     // smoke-launched app may have no active window for Close Window).
     // Debug builds only; never packaged.

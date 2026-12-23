@@ -13,14 +13,14 @@ export const MIN_SEEN_RATIO = 0.01
 export const MIN_MOVING_FRAMES = 10
 
 /** Every frame's marker share, and how many of the last `tail` frames moved. */
-export function readFrames(bytes, { width, height, tail = 30 }) {
+export function readFrames(bytes, { width, height, tail = 30, marker = NOTES_MARKER }) {
   const size = width * height * 3
   const ratios = []
   let moving = 0
   const count = Math.floor(bytes.length / size)
   for (let index = 0; index < count; index += 1) {
     const frame = bytes.subarray(index * size, (index + 1) * size)
-    ratios.push(markerRatio(frame, NOTES_MARKER))
+    ratios.push(markerRatio(frame, marker))
     if (index > 0 && index >= count - tail) {
       const before = bytes.subarray((index - 1) * size, index * size)
       if (!sameFrame(before, frame)) moving += 1
@@ -42,7 +42,7 @@ const near = (a, b) => Math.abs(a - b) <= 2
 const size = (window) => `${window.width}x${window.height} at ${window.x},${window.y}`
 
 /** Where the test picture is in the windows on screen, or -1. */
-function pictureAt(windows, picture) {
+export function pictureAt(windows, picture) {
   return windows.findIndex((window) =>
     ['x', 'y', 'width', 'height'].every((side) => near(window[side], picture[side]))
   )
