@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   NativePreviewLatencies,
+  NativePreviewOwnGaps,
   NativePreviewPresentMetrics
 } from './native-preview-present-metrics'
 
@@ -145,7 +146,7 @@ describe('native preview present metrics', () => {
     let nowMs = 1_000
     let heldTotalMs = 0
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
-    let last = metrics.record({ frameId: 0 })
+    let last = metrics.record({ frameId: 0, heldTotalMs })
     for (let index = 0; index < count; index += 1) {
       const [gapMs, heldMs] = shown(index)
       nowMs += gapMs
@@ -269,10 +270,10 @@ describe('native preview present metrics', () => {
   it('still reports a late picture after a held one was shown again', () => {
     let nowMs = 1_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
-    metrics.record({ frameId: 1 })
+    metrics.record({ frameId: 1, heldTotalMs: 0 })
     for (let index = 0; index < 9; index += 1) {
       nowMs += 33
-      metrics.record({ frameId: 1 })
+      metrics.record({ frameId: 1, heldTotalMs: 0 })
     }
     // 1150 ms for a picture held for 967: the next one came 150 ms late.
     nowMs += 703 + 150
@@ -284,7 +285,7 @@ describe('native preview present metrics', () => {
   it('calls a held picture shown again no slow frame', () => {
     let nowMs = 1_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
-    metrics.record({ frameId: 0 })
+    metrics.record({ frameId: 0, heldTotalMs: 0 })
     for (let picture = 1; picture <= 30; picture += 1) {
       // A resize, 800 ms into the held second.
       nowMs += 800
@@ -336,10 +337,29 @@ describe('native preview present metrics', () => {
     expect(metrics.record({ frameId: 2, heldTotalMs: 467 + 967 }).intervalP99Ms).toBe(33)
   })
 
+  // The same steps are in `a_picture_that_says_no_hold_hides_no_stall_after_it`
+  // of the native feed.
+  it.each([60_000, undefined])(
+    'hides no stall after a picture that says no hold (%s)',
+    (before) => {
+      let nowMs = 1_000
+      const gaps = new NativePreviewOwnGaps()
+      const show = (frameId: number, gapMs: number, heldTotalMs?: number) =>
+        gaps.record({ frameId, heldTotalMs }, (nowMs += gapMs))
+      show(1, 0, before)
+      expect(show(2, 33)).toBe(33)
+      expect(show(3, 33)).toBe(33)
+      expect(show(4, 5_000, 60_000)).toBe(5_000)
+      // Held again, and then a new run.
+      expect(show(5, 1_000, 60_967)).toBe(33)
+      expect(show(6, 33, 0)).toBe(33)
+    }
+  )
+
   it('takes the hold off for presents that name no frame', () => {
     let nowMs = 1_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
-    metrics.record({})
+    metrics.record({ heldTotalMs: 0 })
     nowMs += 1_000
     expect(metrics.record({ heldTotalMs: 967 }).intervalP95Ms).toBe(33)
   })
@@ -347,9 +367,9 @@ describe('native preview present metrics', () => {
   it('never lets a clock that steps back hide a stall', () => {
     let nowMs = 10_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
-    metrics.record({ frameId: 1 })
+    metrics.record({ frameId: 1, heldTotalMs: 0 })
     nowMs -= 5_000
-    metrics.record({ frameId: 1 })
+    metrics.record({ frameId: 1, heldTotalMs: 0 })
     // Held for 33 ms on purpose, and 150 ms late.
     nowMs += 183
     expect(metrics.record({ frameId: 2, heldTotalMs: 33 }).intervalP95Ms).toBe(150)

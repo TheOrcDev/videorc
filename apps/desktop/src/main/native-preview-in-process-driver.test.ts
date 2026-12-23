@@ -439,7 +439,8 @@ describe('native preview in-process driver', () => {
     nowMs = 1_016
     const status = await driver.presentCompositorHandoff({
       ...request,
-      handoff: { ...request.handoff, frameId: 4 }
+      handoff: { ...request.handoff, frameId: 4 },
+      heldTotalMs: 0
     })
 
     expect(status).toMatchObject({

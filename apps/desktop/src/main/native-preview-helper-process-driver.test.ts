@@ -389,7 +389,7 @@ describe('native-preview-helper-process-driver', () => {
     // The clock steps back: the numbers from before it are gone.
     clockMs = 200
     await present(4, 210)
-    await expect(present(5, 250)).resolves.toMatchObject({ presentFps: 25 })
+    await expect(present(5, 250, { heldTotalMs: 0 })).resolves.toMatchObject({ presentFps: 25 })
 
     // Held on purpose for eight seconds at 60 fps, and a little early.
     const held = await present(6, 8_250, { heldTotalMs: 7_999, targetFps: 60 })

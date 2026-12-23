@@ -1,6 +1,9 @@
 export interface NativePreviewPresentMetricInput {
   frameId?: number
-  /** How long the compositor's run had held pictures on purpose, in all. */
+  /**
+   * How long the compositor's run had held pictures on purpose, in all. A picture
+   * that says nothing leaves the total known so far.
+   */
   heldTotalMs?: number
   /** The rate the compositor draws at. */
   targetFps?: number
@@ -37,7 +40,7 @@ const LOWEST_TARGET_FPS = 30
  */
 export class NativePreviewOwnGaps {
   private last:
-    | { presentedAtMs: number; frameId?: number; shownAtMs: number; heldTotalMs: number }
+    | { presentedAtMs: number; frameId?: number; shownAtMs: number; heldTotalMs?: number }
     | undefined
   /**
    * Each picture of the last seconds, for the rate: from the first time the one
@@ -57,7 +60,7 @@ export class NativePreviewOwnGaps {
     const again =
       last !== undefined && input.frameId !== undefined && last.frameId === input.frameId
     this.targetFps = input.targetFps ?? this.targetFps
-    const lastHeldTotalMs = last?.heldTotalMs ?? 0
+    const lastHeldTotalMs = last?.heldTotalMs
     const heldTotalMs = input.heldTotalMs ?? lastHeldTotalMs
     this.last = {
       presentedAtMs: nowMs,
@@ -75,7 +78,12 @@ export class NativePreviewOwnGaps {
     const gapMs = nowMs - last.shownAtMs
     // What came on top since the last picture shown, whatever was skipped in
     // between. A lower total is a new run's, all of it held since then.
-    const heldSinceMs = heldTotalMs >= lastHeldTotalMs ? heldTotalMs - lastHeldTotalMs : heldTotalMs
+    const heldSinceMs =
+      heldTotalMs === undefined || lastHeldTotalMs === undefined
+        ? 0
+        : heldTotalMs >= lastHeldTotalMs
+          ? heldTotalMs - lastHeldTotalMs
+          : heldTotalMs
     const heldMs = Math.min(gapMs, heldSinceMs)
     const ownMs = gapMs - heldMs
     this.rated.push({ atMs: nowMs, ownMs, heldMs })

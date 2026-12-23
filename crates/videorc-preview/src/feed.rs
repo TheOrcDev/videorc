@@ -669,8 +669,9 @@ struct ShownPicture {
     picture: u64,
     /// When it was first shown.
     since: Instant,
-    /// What its run had held by then ([`Telemetry::note_picture`]).
-    held_total_ms: u32,
+    /// What its run had held by then ([`Telemetry::note_picture`]), as far as
+    /// the pictures shown said.
+    held_total_ms: Option<u32>,
 }
 
 /// A picture for the rate: from the first time the one before it was shown to
@@ -687,9 +688,13 @@ struct RatedPicture {
 
 impl Telemetry {
     /// `picture` was shown at `at`. The compositor's run had held pictures for
-    /// `held_total_ms` on purpose when it drew this one.
-    pub(crate) fn note_picture(&mut self, at: Instant, picture: u64, held_total_ms: u32) {
+    /// `held_total_ms` on purpose when it drew this one. A picture of another
+    /// source (a Windows recording's own) says nothing, and leaves the total
+    /// known so far.
+    pub(crate) fn note_picture(&mut self, at: Instant, picture: u64, held_total_ms: Option<u32>) {
         let last = self.picture_shown;
+        let last_total_ms = last.and_then(|last| last.held_total_ms);
+        let held_total_ms = held_total_ms.or(last_total_ms);
         // The same picture again, after a resize say: no gap ends here.
         if last.is_none_or(|last| last.picture != picture) {
             self.picture_shown = Some(ShownPicture {
@@ -701,9 +706,9 @@ impl Telemetry {
                 // What came on top since the last picture shown, whatever was
                 // skipped in between. A lower total is a new run's, all of it
                 // held since then.
-                let held_ms = held_total_ms
-                    .checked_sub(last.held_total_ms)
-                    .unwrap_or(held_total_ms);
+                let held_ms = last_total_ms
+                    .zip(held_total_ms)
+                    .map_or(0, |(before, now)| now.checked_sub(before).unwrap_or(now));
                 self.rate_picture(at, last.since, held_ms);
             }
         }
@@ -713,10 +718,8 @@ impl Telemetry {
     /// A new picture, nothing held.
     #[cfg(test)]
     pub(crate) fn note_commit(&mut self, at: Instant) {
-        let (picture, held_total_ms) = self
-            .picture_shown
-            .map_or((0, 0), |last| (last.picture + 1, last.held_total_ms));
-        self.note_picture(at, picture, held_total_ms);
+        let picture = self.picture_shown.map_or(0, |last| last.picture + 1);
+        self.note_picture(at, picture, None);
     }
 
     /// What a `preview.frameReady` says of the compositor.
@@ -1711,7 +1714,7 @@ impl<S: LeaseSocket> Lease<S> {
             acquired_at: Instant::now(),
             frame_scene_revision: frame.frame_scene_revision.or(frame.scene_revision),
             frame_age_ms: frame.frame_age_ms,
-            held_total_ms: frame.held_total_ms.unwrap_or(0),
+            held_total_ms: frame.held_total_ms,
         }))
     }
 
@@ -1779,7 +1782,7 @@ struct Leased {
     /// S3.1b: how old the frame was when it was leased.
     frame_age_ms: Option<u64>,
     /// How long the compositor's run had held pictures on purpose.
-    held_total_ms: u32,
+    held_total_ms: Option<u32>,
 }
 
 /// The measurement's raw material.
@@ -3923,11 +3926,11 @@ mod tests {
             let mut t = Telemetry::default();
             let mut at = Instant::now();
             let mut held_total_ms = 0;
-            t.note_picture(at, 0, held_total_ms);
+            t.note_picture(at, 0, Some(held_total_ms));
             for (picture, (gap_ms, held_ms)) in (1..).zip(shown) {
                 at += Duration::from_millis(gap_ms);
                 held_total_ms += held_ms;
-                t.note_picture(at, picture, held_total_ms);
+                t.note_picture(at, picture, Some(held_total_ms));
             }
             let params = t.present_params();
             (params.interval_p95_ms.unwrap(), params.present_fps.unwrap())
@@ -3985,10 +3988,10 @@ mod tests {
         let mut at = Instant::now();
         for picture in 0..4 {
             let held_total_ms = picture as u32 * 967;
-            t.note_picture(at, picture, held_total_ms);
+            t.note_picture(at, picture, Some(held_total_ms));
             for _ in 0..9 {
                 at += Duration::from_millis(33);
-                t.note_picture(at, picture, held_total_ms);
+                t.note_picture(at, picture, Some(held_total_ms));
             }
             at += Duration::from_millis(703 + 150);
         }
@@ -4005,13 +4008,13 @@ mod tests {
         for pictures in 1..=30 {
             let mut t = Telemetry::default();
             let mut at = Instant::now();
-            t.note_picture(at, 0, 0);
+            t.note_picture(at, 0, Some(0));
             for picture in 1..=pictures {
                 let held_total_ms = picture as u32 * 967;
                 t.note_picture(
                     at + Duration::from_millis(800),
                     picture - 1,
-                    held_total_ms - 967,
+                    Some(held_total_ms - 967),
                 );
                 let resized = t.present_params().interval_p95_ms;
                 assert!(
@@ -4019,7 +4022,7 @@ mod tests {
                     "{pictures}: {resized:?}"
                 );
                 at += Duration::from_millis(1_000);
-                t.note_picture(at, picture, held_total_ms);
+                t.note_picture(at, picture, Some(held_total_ms));
                 let next = t.present_params().interval_p95_ms.unwrap();
                 assert!(next <= 50.0, "{pictures}: {next}");
             }
@@ -4036,18 +4039,18 @@ mod tests {
             let mut t = Telemetry::default();
             let mut at = Instant::now();
             let mut held_total_ms = 0;
-            t.note_picture(at, 0, held_total_ms);
+            t.note_picture(at, 0, Some(held_total_ms));
             for picture in 1..=still {
                 at += Duration::from_millis(1_000);
                 held_total_ms += 967;
-                t.note_picture(at, picture, held_total_ms);
+                t.note_picture(at, picture, Some(held_total_ms));
             }
             // It moves after most of a second. Nobody shows that picture.
             at += Duration::from_millis(900);
             held_total_ms += 867;
             for picture in still + 2..still + 200 {
                 at += Duration::from_millis(33);
-                t.note_picture(at, picture, held_total_ms);
+                t.note_picture(at, picture, Some(held_total_ms));
                 let fps = t.present_params().present_fps.unwrap();
                 assert!(fps >= 27.0, "{still} s still, picture {picture}: {fps}");
             }
@@ -4063,10 +4066,35 @@ mod tests {
     fn a_new_run_counts_its_held_time_from_nothing() {
         let mut t = Telemetry::default();
         let at = Instant::now();
-        t.note_picture(at, 900, 60_000);
-        t.note_picture(at + Duration::from_millis(500), 1, 467);
-        t.note_picture(at + Duration::from_millis(1_500), 2, 467 + 967);
+        t.note_picture(at, 900, Some(60_000));
+        t.note_picture(at + Duration::from_millis(500), 1, Some(467));
+        t.note_picture(at + Duration::from_millis(1_500), 2, Some(467 + 967));
         assert_eq!(t.own_gaps, [33.0, 33.0]);
+    }
+
+    /// A Windows recording shows its own pictures, which say nothing of a hold.
+    /// After Stop the compositor's last one is back, with the total it had: a
+    /// stall right then still shows, and so it does when the app opened during
+    /// the recording. The same steps are in
+    /// `native-preview-present-metrics.test.ts`.
+    #[test]
+    fn a_picture_that_says_no_hold_hides_no_stall_after_it() {
+        for before in [Some(60_000), None] {
+            let mut t = Telemetry::default();
+            let mut at = Instant::now();
+            let mut show = |picture, gap_ms, held_total_ms| {
+                at += Duration::from_millis(gap_ms);
+                t.note_picture(at, picture, held_total_ms);
+            };
+            show(1, 0, before);
+            show(2, 33, None);
+            show(3, 33, None);
+            show(4, 5_000, Some(60_000));
+            // Held again, and then a new run.
+            show(5, 1_000, Some(60_967));
+            show(6, 33, Some(0));
+            assert_eq!(t.own_gaps, [33.0, 33.0, 5_000.0, 33.0, 33.0], "{before:?}");
+        }
     }
 
     /// A window closed for 15 s and then a still one: Health said "App busy" for
@@ -4142,16 +4170,20 @@ mod tests {
             let mut at = Instant::now();
             let mut picture = 0;
             let mut held_total_ms = 0;
-            t.note_picture(at, picture, held_total_ms);
+            t.note_picture(at, picture, Some(held_total_ms));
             for (count, held_ms, own_ms) in runs {
                 for _ in 0..*count {
                     if redrawn {
-                        t.note_picture(at + Duration::from_millis(10), picture, held_total_ms);
+                        t.note_picture(
+                            at + Duration::from_millis(10),
+                            picture,
+                            Some(held_total_ms),
+                        );
                     }
                     at += Duration::from_millis(u64::from(*held_ms) + own_ms);
                     picture += 1;
                     held_total_ms += held_ms;
-                    t.note_picture(at, picture, held_total_ms);
+                    t.note_picture(at, picture, Some(held_total_ms));
                 }
             }
             t.present_params().present_fps.unwrap()
