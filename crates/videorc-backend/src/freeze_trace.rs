@@ -24,6 +24,68 @@ pub struct Counts {
     pub drawn: u64,
 }
 
+/// The capture's buffers seen last, newest last, and the frames of them that
+/// Videorc still keeps (identity, sequence).
+static BUFFERS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static FRAMES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "macos")]
+pub fn buffer(id: u32) {
+    if path().is_none() {
+        return;
+    }
+    let mut buffers = BUFFERS.lock().unwrap_or_else(|p| p.into_inner());
+    buffers.retain(|seen| *seen != id);
+    buffers.push(id);
+    if buffers.len() > 12 {
+        buffers.remove(0);
+    }
+}
+
+pub fn frame_made(identity: u64, sequence: u64) {
+    if path().is_some() {
+        FRAMES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((identity, sequence));
+    }
+}
+
+pub fn frame_gone(identity: u64) {
+    if path().is_some() {
+        FRAMES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(made, _)| *made != identity);
+    }
+}
+
+/// `id:uses` for each buffer (`gone` when macOS let go of it), then the
+/// sequences Videorc keeps.
+fn held() -> String {
+    #[cfg(target_os = "macos")]
+    let buffers = BUFFERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|id| match objc2_io_surface::IOSurfaceRef::lookup(*id) {
+            Some(surface) => format!("{id}:{}", surface.use_count()),
+            None => format!("{id}:gone"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    #[cfg(not(target_os = "macos"))]
+    let buffers = String::new();
+    let frames = FRAMES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|(_, sequence)| sequence.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("BUFFERS {buffers} | KEEPS {frames}")
+}
+
 static COUNTS: OnceLock<Mutex<Counts>> = OnceLock::new();
 
 fn path() -> Option<&'static str> {
@@ -65,6 +127,7 @@ pub fn count(change: impl FnOnce(&mut Counts)) {
                     std::mem::replace(&mut *counts, next)
                 };
                 line(&format!("{now:?}"));
+                line(&held());
             }
         });
         Mutex::default()

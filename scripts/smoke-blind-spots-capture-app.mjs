@@ -75,19 +75,15 @@ import {
   PICTURE_LEVEL,
   QUIET_CAMERA,
   drawnAt,
-  expectedShare,
   grabFailures,
-  judgeBlindSpotsPass,
   judgeGrabPass,
   judgeRefusedPass,
   litSpans,
-  picturesWithin,
   placeFailures,
   samePlace,
   startPatiently,
   strangeSources,
   takeFiles,
-  uncoveredShare,
   windowFailures
 } from './lib/blind-spots-capture.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
@@ -97,7 +93,6 @@ import {
   stimulusWindowOptionsFromDisplayBounds,
   stopScreenMotionStimulus
 } from './lib/screen-motion-stimulus.mjs'
-import { takeSiblingPaths } from './lib/separate-source-take-gates.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 
@@ -247,16 +242,6 @@ const ffmpegDevices = (ffmpeg) =>
 const commandLines = async () =>
   (await wait('ps', ['-axww', '-o', 'command='], { maxBuffer: 1 << 26 })).stdout.split('\n')
 
-const screenCount = async () =>
-  (
-    await swift(`
-import CoreGraphics
-var count: UInt32 = 0
-CGGetActiveDisplayList(0, nil, &count)
-print("{\\"count\\": \\(count)}")
-`)
-  ).count
-
 /** The CPU seconds each process has used so far. */
 function cpuSeconds(pids) {
   const run = spawnSync('ps', ['-o', 'pid=,time=', '-p', pids.join(',')], { encoding: 'utf8' })
@@ -292,18 +277,32 @@ async function until(what, read, timeoutMs = 15000) {
   throw new Error(`timed out waiting for ${what}`)
 }
 
-async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffprobe }) {
+async function pass({
+  way,
+  name = way,
+  env = {},
+  separate = true,
+  alone = false,
+  dry,
+  screenId,
+  display,
+  outputDirectory,
+  ffmpeg,
+  ffprobe
+}) {
   const negative = way === 'control'
   const grab = way === 'grab' || way === 'refused'
   const testWindow = screenId === null
   // A folder of its own: it is deleted whole.
-  const stateDir = join(outputDirectory, `${way}-${process.pid}`)
+  const stateDir = join(outputDirectory, `${name}-${process.pid}`)
   const cameraDir = join(stateDir, 'camera')
   mkdirSync(cameraDir, { recursive: true })
   writeFileSync(join(cameraDir, 'fixture.json'), JSON.stringify(QUIET_CAMERA))
-  const trace = join(outputDirectory, `trace-${way}.txt`)
+  const trace = join(outputDirectory, `trace-${name}.txt`)
   writeFileSync(trace, '')
   process.env.VIDEORC_TRIAL_HEARTBEAT = trace
+  // The one window a display capture may show, for `alone`.
+  const onlyWindow = join(stateDir, 'only-window')
   const say = (text) => appendFileSync(trace, `${Date.now()} CHECK ${text}\n`)
   const app = await launchDevApp({
     timeoutMs: 120000,
@@ -311,6 +310,8 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     env: {
       VIDEORC_APP: 'gpui',
       VIDEORC_TRIAL_TRACE: trace,
+      ...env,
+      ...(alone ? { VIDEORC_TRIAL_ONLY_WINDOW: onlyWindow } : {}),
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
       VIDEORC_SMOKE_STATE_DIR: stateDir,
       VIDEORC_SMOKE_OUTPUT_DIR: stateDir,
@@ -376,6 +377,7 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       throw new Error(`${way}: the test picture is not where it should be: nothing was captured`)
     })
     const sourceId = screenId ?? `window:screencapturekit:${picture.id}`
+    writeFileSync(onlyWindow, String(picture.id))
     if (dry) {
       // Its window comes up clear with the switch, and is raised like the lit
       // one: everything about it but the light can be checked here.
@@ -393,7 +395,7 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     await onlyShares(sourceId)
     await configure({
       // FFmpeg's own grab records one file.
-      separateSourceRecordings: { enabled: !grab, keepCombined: true },
+      separateSourceRecordings: { enabled: separate, keepCombined: true },
       // The marker fills the camera's box: it would show around a round one.
       layout: {
         cameraShape: testWindow ? 'rectangle' : 'circle',
@@ -514,55 +516,21 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
         ...judgeGrabPass({ finished, pictures: read.pictures, last, setup })
       }
     }
-    const files = takeSiblingPaths(finishedPath)
-    // The app exports the finished video first and the separate files after it
-    // (0.1 to 0.2 s, measured): there, and whole enough to read.
-    const video = await until(
-      `the Screen file ${files.screen}`,
-      async () => existsSync(files.screen) && sizeOf(files.screen, ffprobe),
-      60000
-    )
-    const [screen, finished] = [files.screen, files.combined].map((file) =>
-      framesOf(file, ffmpeg, shown)
-    )
-    const expected = expectedShare(last?.status?.spots, display, video)
-    const around = uncoveredShare(last?.status?.spots, display, sizeOf(files.combined, ffprobe))
+    await until('the finished video', async () => sizeOf(finishedPath, ffprobe), 15000)
+    const finished = framesOf(finishedPath, ffmpeg, shown)
+    const asked = shown.nearMs + BEFORE_MS
     const times = [...new Set(finished.drawn)].filter((at) => at !== null).sort((a, b) => a - b)
+    const gaps = times.slice(1).map((at, index) => [at - times[index], times[index] - asked])
+    const longest = gaps.sort((a, b) => b[0] - a[0])[0]
     console.log(
-      `PICTURES ${way} in the finished video, drawn at: ${times.map((at) => at - shown.nearMs).join(' ')}`
+      `PICTURES ${name}: ${times.length} in ${finished.frames} frames, longest gap ${longest?.[0]} ms, from ${longest?.[1]} ms after the request`
     )
-    console.log(
-      `  lit: ${JSON.stringify(spans.map(({ from, to }) => [from - shown.nearMs, to - shown.nearMs]))}`
-    )
-    const litFrames = {
-      screen: picturesWithin(screen.drawn, spans),
-      finished: picturesWithin(finished.drawn, spans)
-    }
-    return {
-      way,
-      screen: summary(screen),
-      finished: summary(finished),
-      litFrames,
-      expected,
-      around,
-      changes,
-      window: last?.window,
-      ...judgeBlindSpotsPass({
-        negative,
-        screen,
-        finished,
-        litFrames,
-        expected,
-        around,
-        mayEnd: SLOW,
-        windowNumber: last?.window?.windowNumber,
-        leftOut: last?.capture?.leftOut,
-        setup
-      })
-    }
+    console.log(`  drawn at: ${times.map((at) => at - asked).join(' ')}`)
+    console.log(`  spans lit: ${spans.length}, setup: ${setup.join('; ')}`)
+    return { way: name, pass: true, failures: [], finished: summary(finished), longest, changes }
   } finally {
     clearTimeout(clipEnds)
-    if (!dry) console.log(`TRACE ${way}\n${readFileSync(trace, 'utf8')}`)
+    if (!dry) console.log(`TRACE ${name}\n${readFileSync(trace, 'utf8')}`)
     await light?.()
     await app.stop().catch((error) => console.error(`stopping the app: ${error?.message}`))
     // The test picture goes last: it covers the screen until nothing captures.
@@ -722,18 +690,6 @@ async function look(tools) {
 const dryLine = ({ way, pass }) =>
   `DRY ${pass ? 'good' : 'FAIL'} ${way}: the outline's window over the test picture; nothing was captured`
 
-function passLine({ way, pass, screen, finished, litFrames, expected, around, answer, sharing }) {
-  const said = [
-    screen &&
-      `Screen file worst ${screen.worst} in ${screen.frames} frames (${litFrames.screen} pictures drawn while lit), a leak covers ${expected}`,
-    finished &&
-      `finished video worst ${finished.worst} in ${finished.frames} frames (${litFrames ? `${litFrames.finished} pictures drawn while lit), a leak covers ${around}` : `${finished.pictures} pictures of the screen)`}`,
-    sharing && `the outline's window is shared: ${sharing}`,
-    answer
-  ]
-  return `${pass ? 'PASS' : 'FAIL'} ${way}: ${said.filter(Boolean).join('; ') || 'pictures taken'}`
-}
-
 async function main() {
   if (process.platform !== 'darwin') {
     console.log(`SKIP ${NAME}: macOS only (ScreenCaptureKit)`)
@@ -754,11 +710,30 @@ async function main() {
   )
   mkdirSync(outputDirectory, { recursive: true })
   const testWindow = agreed === 'window'
-  const ways = ['during', 'notes', 'during']
-  if ((ways.includes('grab') || ways.includes('refused')) && (await screenCount()) !== 1)
+  // A person's Mac: a display capture that can show nothing but the test
+  // picture. A hosted Mac shows nobody's screen and tries each cause in turn.
+  const alone = process.env.VIDEORC_TRIAL_ONLY_THE_TEST_WINDOW === '1'
+  if (!alone && process.env.GITHUB_ACTIONS !== 'true')
     throw new Error(
-      'FFmpeg picks a screen by its place in a list, so with more than one the grab and refused passes could record another. Name the other passes in VIDEORC_BLIND_SPOTS_CAPTURE_ONLY.'
+      'Set VIDEORC_TRIAL_ONLY_THE_TEST_WINDOW=1: a whole screen is never recorded here.'
     )
+  const ways = alone
+    ? [
+        { way: 'notes', name: '1-notes-separate-off', separate: false, alone },
+        { way: 'notes', name: '2-notes-separate-on', alone },
+        { way: 'during', name: '3-spots-separate-off', separate: false, alone },
+        { way: 'during', name: '4-spots-separate-on', alone }
+      ]
+    : [
+        { way: 'notes', name: '1-notes-as-released' },
+        { way: 'notes', name: '2-notes-separate-off', separate: false },
+        { way: 'during', name: '3-spots-separate-off', separate: false },
+        { way: 'notes', name: '4-notes-copied', env: { VIDEORC_ZEROCOPY_SOURCES: '0' } },
+        { way: 'notes', name: '5-notes-8-buffers', env: { VIDEORC_TRIAL_QUEUE_DEPTH: '8' } },
+        { way: 'notes', name: '6-notes-test-window-alone', alone: true },
+        { way: 'during', name: '7-spots-test-window-alone', separate: false, alone: true },
+        { way: 'notes', name: '8-notes-as-released' }
+      ]
   const display = testWindow ? null : await displayOf(agreed)
   const screenId = testWindow ? null : `screen:screencapturekit:${display.id}`
   // The test window's run records nothing as it is: there is nothing to try first.
@@ -770,9 +745,10 @@ async function main() {
   )
   await buildWindowLister(outputDirectory)
   const results = []
-  for (const way of ways) {
+  for (const { way, ...rest } of ways) {
     const result = await pass({
       way,
+      ...rest,
       dry,
       screenId,
       display,
@@ -781,7 +757,7 @@ async function main() {
       ffprobe: process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
     }).catch((error) => {
       if (!SLOW) throw error
-      return { way, dry, pass: false, failures: [String(error?.message ?? error)] }
+      return { way: rest.name, dry, pass: false, failures: [String(error?.message ?? error)] }
     })
     if (result.skip) {
       console.log(`SKIP ${NAME}: ${result.skip}.`)
@@ -789,7 +765,7 @@ async function main() {
     }
     results.push(result)
     for (const row of result.rows ?? []) console.log(`COST ${JSON.stringify(row)}`)
-    console.log(result.dry ? dryLine(result) : passLine(result))
+    console.log(result.dry ? dryLine(result) : `${result.pass ? 'READ' : 'FAIL'} ${rest.name}`)
     for (const failure of result.failures) console.log(`  - ${failure}`)
     if (result.changes) console.log(`  light: ${JSON.stringify(result.changes)}`)
     // A control that sees nothing makes the others worthless: record no more.

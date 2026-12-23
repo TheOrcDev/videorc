@@ -512,6 +512,9 @@ impl<P, M> StoredFrame<P, M> {
 
 impl<P, M> Drop for StoredFrame<P, M> {
     fn drop(&mut self) {
+        if self.source_pixel_buffer.is_some() {
+            crate::freeze_trace::frame_gone(self.storage.identity);
+        }
         let Some(pool) = self.recycle_pool.as_ref().and_then(Weak::upgrade) else {
             return;
         };
@@ -952,6 +955,9 @@ impl<P, M> FrameStore<P, M> {
             storage,
             captured_at,
         });
+        if frame.source_pixel_buffer.is_some() {
+            crate::freeze_trace::frame_made(frame.storage.identity, sequence);
+        }
         // SAFETY: `frame` now owns the storage at a stable heap address, and
         // callers can only retain it through the structurally pinned wrapper.
         unsafe {

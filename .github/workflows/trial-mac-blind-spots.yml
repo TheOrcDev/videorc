@@ -1,9 +1,9 @@
 # Trial (plan 283), never merged: the Blind spots recording check on a hosted
 # Mac, whose screen belongs to nobody.
-name: Trial Mac freeze 0.39.13
+name: Trial Mac freeze cause
 on:
   push:
-    branches: [trial/283-freeze-released]
+    branches: [trial/283-freeze-cause]
 permissions:
   contents: read
 jobs:
@@ -13,7 +13,7 @@ jobs:
       matrix:
         os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 105
     env:
       VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED: '1'
       VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN: main
@@ -24,6 +24,14 @@ jobs:
       RUST_MIN_STACK: '8388608'
     steps:
       - uses: actions/checkout@v4
+      - name: A plain program with 3 buffers that keeps some of them
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          swiftc -O scripts/trial/keep.swift -o "$RUNNER_TEMP/keep"
+          for i in 1 2; do yes > /dev/null & done
+          for kept in "0 0" "1 0" "2 0" "3 0" "1 1" "2 1"; do "$RUNNER_TEMP/keep" 3 $kept || true; done
+          kill $(jobs -p)
       - uses: dtolnay/rust-toolchain@stable
       - name: Line tables only; the backend optimised, as the repo has it
         run: |
@@ -54,7 +62,7 @@ jobs:
           wait
           pnpm install --frozen-lockfile
       - name: The recording check
-        timeout-minutes: 28
+        timeout-minutes: 35
         env:
           VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/blind-spots
         run: pnpm smoke:blind-spots-capture

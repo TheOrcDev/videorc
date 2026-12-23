@@ -66,6 +66,12 @@ const PREVIEW_SCREEN_MAX_PRODUCTION_CAPTURE_WIDTH: u32 = 3840;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 const PREVIEW_SCREEN_MAX_PRODUCTION_CAPTURE_HEIGHT: u32 = 2160;
 const PREVIEW_SCREEN_CAPTURE_QUEUE_DEPTH: u32 = 3;
+fn trial_queue_depth() -> u32 {
+    std::env::var("VIDEORC_TRIAL_QUEUE_DEPTH")
+        .ok()
+        .and_then(|depth| depth.parse().ok())
+        .unwrap_or(PREVIEW_SCREEN_CAPTURE_QUEUE_DEPTH)
+}
 const PREVIEW_SCREEN_TIMING_WINDOW: usize = 180;
 const SCREEN_CAPTUREKIT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
 const SCREEN_CAPTUREKIT_DISCOVERY_ATTEMPTS: u32 = 2;
@@ -2052,7 +2058,7 @@ impl ScreenCaptureTimingWindow {
             row_copy_p95_ms: percentile(&self.row_copy_ms, 95),
             publish_p95_ms: percentile(&self.publish_ms, 95),
             frame_bytes: self.frame_bytes,
-            capture_queue_depth: PREVIEW_SCREEN_CAPTURE_QUEUE_DEPTH,
+            capture_queue_depth: trial_queue_depth(),
         }
     }
 }
@@ -5595,7 +5601,7 @@ fn select_preview_screen_capture_request(
         requested_fps: video.fps.clamp(1, 120),
         include_cursor,
         exclude_current_process_windows,
-        queue_depth: PREVIEW_SCREEN_CAPTURE_QUEUE_DEPTH,
+        queue_depth: trial_queue_depth(),
         preserves_aspect_ratio: true,
         scales_to_fit: matches!(source_kind, PreviewScreenSourceKind::Window),
     }
@@ -9075,12 +9081,37 @@ mod macos {
                         config.protected_overlay_window_ids
                     );
                 }
-                let filter = unsafe {
-                    SCContentFilter::initWithDisplay_excludingWindows(
-                        SCContentFilter::alloc(),
-                        &display,
-                        &excluded,
-                    )
+                // Trial: with this set, a display capture shows the test
+                // picture's window alone, or does not start. It never falls
+                // back to the whole screen.
+                let filter = if let Ok(path) = std::env::var("VIDEORC_TRIAL_ONLY_WINDOW") {
+                    let only = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|id| id.trim().parse::<u32>().ok())
+                        .and_then(|id| find_window(content, id))
+                        .ok_or_else(|| {
+                            crate::freeze_trace::line("FILTER refused: no test window");
+                            NativeScreenStartup::SourceMissing(
+                                "Trial: the test window is not on the screen.".to_string(),
+                            )
+                        })?;
+                    crate::freeze_trace::line("FILTER shows the test window alone");
+                    let windows = NSArray::from_retained_slice(&[only]);
+                    unsafe {
+                        SCContentFilter::initWithDisplay_includingWindows(
+                            SCContentFilter::alloc(),
+                            &display,
+                            &windows,
+                        )
+                    }
+                } else {
+                    unsafe {
+                        SCContentFilter::initWithDisplay_excludingWindows(
+                            SCContentFilter::alloc(),
+                            &display,
+                            &excluded,
+                        )
+                    }
                 };
                 let logical_width = positive_u32(unsafe { display.width() });
                 let logical_height = positive_u32(unsafe { display.height() });
@@ -9830,6 +9861,9 @@ mod macos {
             return;
         }
 
+        if let Some(surface) = CVPixelBufferGetIOSurface(Some(&pixel_buffer)) {
+            crate::freeze_trace::buffer(surface.id());
+        }
         // Asked after the frame was taken, so a window that was on the display
         // then is still seen (`protected_windows`).
         let protected_answer = protected_windows_answer(shared);
