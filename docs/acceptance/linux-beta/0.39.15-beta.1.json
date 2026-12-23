@@ -12,7 +12,7 @@
     "sha256": "97597d335e77008ac0f80c785527b719120788c329f7f50a4c543c72ea0d9f04",
     "sizeBytes": 198609400
   },
-  "decidedAt": "2026-12-23T20:54:37Z",
+  "decidedAt": "2026-12-23T20:54:37.000Z",
   "decidedBy": "release-owner",
   "basis": "owner-declared-stable",
   "statement": "Linux 0.39.15 is a Beta on the release owner's waiver. No physical acceptance pass ran on the Tier 1 boxes. The owner judged the Linux app stable from Alpha use.",
