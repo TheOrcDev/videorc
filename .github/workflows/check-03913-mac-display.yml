@@ -1,0 +1,86 @@
+# Throwaway comparison for 0.39.13, the code before #3376 (branch check/03913-mac-display-before, never merged):
+# the real ScreenCaptureKit recording of a whole display, on a hosted Mac.
+# No camera, no microphone, no secrets, nothing uploaded.
+name: 'Check 0.39.13: whole display on a Mac, before #3376'
+
+on:
+  push:
+    branches: [check/03913-mac-display-before]
+
+permissions:
+  contents: read
+
+jobs:
+  display:
+    name: Record a whole display
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: What this runs on
+        run: |
+          sw_vers
+          git rev-parse HEAD^
+          git diff --name-only HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/check-03913-mac-display.yml
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fast build profile, as CI's sentinel
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n[profile.dev.package.videorc-backend]\nopt-level = 0\n' >> "$HOME/.cargo/config.toml"
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+
+      - name: Install dependencies and FFmpeg
+        run: |
+          pnpm install --frozen-lockfile
+          command -v ffmpeg || brew install --quiet ffmpeg
+          ffmpeg -hide_banner -version | head -1
+
+      - name: Build the backend
+        run: cargo build --locked -p videorc-backend --bin videorc-backend
+
+      - name: 'Smoke: record a whole display through ScreenCaptureKit'
+        run: pnpm smoke:screen-recording-real
+        env:
+          RUST_MIN_STACK: '8388608'
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/screen-real
+          # The test window is a Swift script that this small machine compiles
+          # first: give it time. The recording itself must show the motion.
+          VIDEORC_SCREEN_MOTION_SETTLE_MS: '30000'
+          VIDEORC_SCREEN_MOTION_VERIFY_VISIBLE: '0'
+          VIDEORC_SMOKE_TIMEOUT_MS: '300000'
+
+      - name: What was recorded
+        if: always()
+        run: |
+          find "$RUNNER_TEMP/screen-real" -type f -size +1k | head -40
+          find "$RUNNER_TEMP/screen-real" -type f \( -name '*.mkv' -o -name '*.mp4' -o -name '*.mov' \) | while read -r f; do
+            echo "== $f"
+            ffprobe -v error -count_frames -show_entries stream=codec_type,width,height,avg_frame_rate,nb_read_frames:format=duration -of default=nw=1 "$f" || true
+            ffmpeg -v error -i "$f" -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -frames:v 3 -f null - || true
+          done
