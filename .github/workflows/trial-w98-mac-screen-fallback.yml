@@ -1,20 +1,17 @@
-# Trial (W98), never merged: hosted macOS 15 proof for PR #3392.
-# Drives the real debug videorc-backend binary and Videorc's published bundled
-# FFmpeg 8.1.1 (verified by sha256 from Videorc-0.39.14-mac-arm64.zip) on a
-# hosted runner whose screen belongs to nobody:
-#   1. Missing chosen display at 4K 60 refuses with plain copy, no ffmpeg avfoundation spawn.
-#   2. Chosen window at 4K 60 refuses with plain copy, no ffmpeg avfoundation spawn.
-#   3. Screen Off + Camera Off (synthetic mic) at 4K 60 opens no display, records solid black
-#      3840x2160 (no testsrc2, no 880 Hz tone), awaits the published MP4, and passes
-#      scripts/lib/recording-analyzer.mjs.
-#   4. Real chosen display at 4K 60 opens the exact Capture screen index resolved from
-#      CGGetActiveDisplayList + bundled FFmpeg 8.1.1 -list_devices and finishes a 3840x2160 MP4.
-#   5. Best-effort virtual second display (CGVirtualDisplay): if supported on the runner,
-#      picks the second display, confirms its index, removes it, and proves 4K 60 refuses
-#      instead of recording the remaining first display. Non-blocking if unsupported.
-#   6. Headless `smoke:recording-studio` (`VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE=1`) using
-#      the bundled FFmpeg 8.1.1, printing every skipped part by name and why.
-# Every pass runs and reports even if an earlier one fails. Uploads JSON/JSONL numbers only.
+# Trial (W98), never merged: hosted macOS 15 proof + control for PR #3392.
+# Job A (`proof_pr3392`): runs on 8dc2af708's code:
+#   - 5 W98 4K 60 proof passes strictly against Videorc's published bundled
+#     FFmpeg 8.1.1 (sha256 verified from Videorc-0.39.14-mac-arm64.zip),
+#     including Pass 3 analyzer check (`verdict.pass`), Pass 4 real display,
+#     and Pass 5 virtual 2nd display (`CGVirtualDisplay`) + unplug refusal.
+#   - Headless `smoke:recording-studio` (`VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE=1`)
+#     using Homebrew FFmpeg on PATH / `VIDEORC_SMOKE_FFMPEG_PATH` and bundled
+#     FFmpeg 8.1.1 only in `VIDEORC_BUNDLED_FFMPEG_PATH`, with every skipped
+#     app/device smoke printed by name and why.
+# Job B (`control_e6f7489fb`): control run on `e6f7489fb` (0.39.15 without
+#   #3392) running the exact same headless `smoke:recording-studio` gates on
+#   the same kind of `macos-15` runner.
+# Uploads JSON/JSONL numbers only (no video, no screenshots).
 name: Trial W98 Mac Screen Fallback
 on:
   push:
@@ -22,13 +19,11 @@ on:
 permissions:
   contents: read
 jobs:
-  proof:
+  proof_pr3392:
+    name: Job A - PR #3392 proof + headless studio gates (8dc2af708)
     runs-on: macos-15
     timeout-minutes: 150
     env:
-      VIDEORC_SMOKE_HOST_LOCK: '0'
-      VIDEORC_SMOKE_MEMORY_CHECK: '0'
-      VIDEORC_SMOKE_BUILD_SLOTS: '0'
       RUST_MIN_STACK: '8388608'
     steps:
       - uses: actions/checkout@v4
@@ -73,15 +68,23 @@ jobs:
           cp -R "$EXTRACT/Videorc.app/Contents/Resources/ffmpeg" "$PWD/vendor/ffmpeg/current"
           chmod +x "$PWD/vendor/ffmpeg/current/bin/ffmpeg" "$PWD/vendor/ffmpeg/current/bin/ffprobe"
           "$PWD/vendor/ffmpeg/current/bin/ffmpeg" -version
-      - name: Install JS deps and build backend
+      - name: Install JS deps, Homebrew ffmpeg (for studio gates), and build backend
         timeout-minutes: 60
         run: |
+          (command -v ffmpeg || brew install --quiet ffmpeg) &
+          brew_pid=$!
           pnpm install --frozen-lockfile
           cargo build -p videorc-backend --bin videorc-backend
+          wait "$brew_pid"
+          command -v ffmpeg
+          ffmpeg -version | head -2
       - name: Run hosted macOS W98 proof against bundled FFmpeg 8.1.1
         id: w98_proof
         timeout-minutes: 15
         env:
+          VIDEORC_SMOKE_HOST_LOCK: '0'
+          VIDEORC_SMOKE_MEMORY_CHECK: '0'
+          VIDEORC_SMOKE_BUILD_SLOTS: '0'
           VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
           VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffprobe
           VIDEORC_TRIAL_REPORT_PATH: ${{ runner.temp }}/w98-macos-hosted-proof.json
@@ -91,12 +94,17 @@ jobs:
         timeout-minutes: 60
         env:
           VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE: '1'
-          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
           VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
           VIDEORC_BUNDLED_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffprobe
-          VIDEORC_RECORDING_STUDIO_RESULTS_DIR: ${{ runner.temp }}/recording-studio
+          VIDEORC_RECORDING_STUDIO_RESULTS_DIR: ${{ runner.temp }}/recording-studio-pr3392
         run: |
-          export PATH="$PWD/vendor/ffmpeg/current/bin:$PATH"
+          set -euo pipefail
+          # Remove this never-merged trial workflow file from the checkout so
+          # ci-rust-cache-workflow.test.mjs checks PR #3392's real workflow set.
+          rm -f .github/workflows/trial-w98-mac-screen-fallback.yml
+          export VIDEORC_SMOKE_FFMPEG_PATH="$(command -v ffmpeg)"
+          echo "Studio gates VIDEORC_SMOKE_FFMPEG_PATH=$VIDEORC_SMOKE_FFMPEG_PATH"
+          echo "Studio gates VIDEORC_BUNDLED_FFMPEG_PATH=$VIDEORC_BUNDLED_FFMPEG_PATH"
           node -e "
             import('./scripts/lib/recording-studio-gates.mjs').then((m) => {
               const headless = new Set(m.buildRecordingStudioGateSteps({ includeAppSmoke: false, includeDeviceSmoke: false }).map((s) => s.label));
@@ -113,9 +121,90 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: w98-macos-hosted-proof
+          name: w98-macos-hosted-proof-job-a
           path: |
             ${{ runner.temp }}/w98-macos-hosted-proof.json
-            ${{ runner.temp }}/recording-studio/results.jsonl
+            ${{ runner.temp }}/recording-studio-pr3392/results.jsonl
+          if-no-files-found: warn
+          retention-days: 7
+
+  control_e6f7489fb:
+    name: Job B - Control headless studio gates (e6f7489fb / 0.39.15)
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e6f7489fb2ee2f55a9add2b5a408f1c72774a514
+      - uses: dtolnay/rust-toolchain@stable
+      - name: CI-only fast backend build profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<'TOML'
+          [profile.dev]
+          debug = "line-tables-only"
+          [profile.dev.package.videorc-backend]
+          opt-level = 0
+          TOML
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: Stage published bundled FFmpeg 8.1.1 (sha256 verified)
+        run: |
+          set -euo pipefail
+          ZIP="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          EXPECTED_SHA="8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30"
+          curl -fL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$ZIP"
+          ACTUAL_SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "Published macOS app zip sha256 mismatch: expected $EXPECTED_SHA, got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          EXTRACT="$RUNNER_TEMP/published-app"
+          rm -rf "$EXTRACT"
+          ditto -x -k "$ZIP" "$EXTRACT"
+          mkdir -p "$PWD/vendor/ffmpeg"
+          rm -rf "$PWD/vendor/ffmpeg/current"
+          cp -R "$EXTRACT/Videorc.app/Contents/Resources/ffmpeg" "$PWD/vendor/ffmpeg/current"
+          chmod +x "$PWD/vendor/ffmpeg/current/bin/ffmpeg" "$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          "$PWD/vendor/ffmpeg/current/bin/ffmpeg" -version | head -2
+      - name: Install JS deps and Homebrew ffmpeg (for studio gates)
+        timeout-minutes: 30
+        run: |
+          (command -v ffmpeg || brew install --quiet ffmpeg) &
+          brew_pid=$!
+          pnpm install --frozen-lockfile
+          wait "$brew_pid"
+          command -v ffmpeg
+          ffmpeg -version | head -2
+      - name: Run headless smoke:recording-studio gates (control e6f7489fb)
+        timeout-minutes: 90
+        env:
+          VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE: '1'
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
+          VIDEORC_BUNDLED_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffprobe
+          VIDEORC_RECORDING_STUDIO_RESULTS_DIR: ${{ runner.temp }}/recording-studio-control
+        run: |
+          set -euo pipefail
+          export VIDEORC_SMOKE_FFMPEG_PATH="$(command -v ffmpeg)"
+          echo "Control studio gates VIDEORC_SMOKE_FFMPEG_PATH=$VIDEORC_SMOKE_FFMPEG_PATH"
+          echo "Control studio gates VIDEORC_BUNDLED_FFMPEG_PATH=$VIDEORC_BUNDLED_FFMPEG_PATH"
+          pnpm smoke:recording-studio -- --keep-going
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: w98-macos-control-job-b-e6f7489fb
+          path: ${{ runner.temp }}/recording-studio-control/results.jsonl
           if-no-files-found: warn
           retention-days: 7

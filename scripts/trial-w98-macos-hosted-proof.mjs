@@ -588,7 +588,7 @@ try {
         stats.yMinLowest >= 14 &&
         stats.yMaxHighest <= 18 &&
         stats.satMaxHighest <= 2
-      const analyzerPassed = analysis?.verdict?.ok === true
+      const analyzerPassed = analysis?.verdict?.pass === true
       const pass = {
         startedState: started?.state ?? null,
         stoppedState: stopped?.state ?? null,
@@ -603,7 +603,7 @@ try {
         signalStats: stats,
         analyzer: analysis
           ? {
-              ok: analysis.verdict.ok,
+              pass: analysis.verdict.pass,
               failures: analysis.verdict.failures,
               warnings: analysis.verdict.warnings,
               durationSeconds: analysis.metrics.durationSeconds,
