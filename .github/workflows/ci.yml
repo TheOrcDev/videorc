@@ -76,14 +76,16 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
         with:
-          # Stable across stacked PR branches and the sentinel job below.
-          # Without shared-key, rust-cache folds `github.job` into the key; the
-          # sentinel already restored `shared-key: rust`, so this job never
-          # saved under the key the sentinel looked for, and stacked branches
-          # that never finished a save kept compiling deps cold.
+          # Stable across PR branches and the sentinel job below. Without
+          # shared-key, rust-cache folds `github.job` into the key; sentinel
+          # already restores `shared-key: rust`. Only main saves the ~2.4 GB
+          # cache so PRs and dispatch branches restore main's cache instead of
+          # filling GitHub's 10 GB repo cache limit and evicting main.
           shared-key: rust
-          # The job never finished, so the cache was never saved and every run
-          # rebuilt every dependency cold. Save the deps even on failure.
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          # On main, save compiled deps even if a later test fails so the next
+          # main run does not rebuild every dependency cold. When save-if is
+          # false (PRs and non-main branches), rust-cache skips saving either way.
           cache-on-failure: true
 
       - name: Set up pnpm
