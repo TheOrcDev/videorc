@@ -2323,7 +2323,7 @@ pub fn apply_compositor_stats(
     frame_age_ms: u64,
     repeated_frames: u64,
     late_fps: f64,
-    dropped_frames: u64,
+    new_dropped_frames: u64,
     render_frame_time_p50_ms: f64,
     render_frame_time_p95_ms: f64,
     render_frame_time_p99_ms: f64,
@@ -2360,8 +2360,12 @@ pub fn apply_compositor_stats(
     };
     stats.preview_late_fps = if preview_presenting { late_fps } else { 0.0 };
     stats.preview_latency_ms = preview_presenting.then_some(frame_age_ms);
+    // The presenter adds its own drops to the same count, so both only ever
+    // add: a total written over the other's made old drops look new.
     stats.preview_dropped_frames = if preview_presenting {
-        dropped_frames
+        stats
+            .preview_dropped_frames
+            .saturating_add(new_dropped_frames)
     } else {
         0
     };
@@ -3495,7 +3499,6 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn native_process_rows_read_own_rss_and_a_spawned_child() {
-        // spawn() returns once the child has exec'd, so it is listed by name at once.
         let sleeper = OwnedTestChild {
             child: Command::new("/bin/sleep")
                 .arg("30")
@@ -3505,7 +3508,19 @@ mod tests {
         };
         let own_pid = std::process::id();
 
-        let rows = collect_native_process_rows().expect("the native sampler reads this process");
+        // On Linux spawn() can return a moment before the child has its own name.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let rows = loop {
+            let rows =
+                collect_native_process_rows().expect("the native sampler reads this process");
+            let named = rows.iter().any(|row| {
+                row.pid == sleeper.child.id() && executable_file_name(&row.command) == Some("sleep")
+            });
+            if named || std::time::Instant::now() >= deadline {
+                break rows;
+            }
+            std::thread::yield_now();
+        };
 
         let own = rows.iter().find(|row| row.pid == own_pid).expect("own row");
         assert!(own.rss_kib > 0, "own resident size is sampled");

@@ -117,11 +117,24 @@ setting's in `settings_page/mod.rs`.
   it but offers no End livestream. While the local session rests ("Ready",
   or "Failed" until the next status), the room's "On air" or "Recording"
   takes its word.
-- Then "Open Videorc" and "Quit Videorc".
+- Then the quick actions, always in this order (plan 265, D10): "Hide
+  screen" (or "Show screen" while it is hidden), "Mute microphone" with a
+  tick while muted (never "Unmute microphone": the tick says it), "Save clip"
+  and "Switch scene" with the scenes in the Studio's order.
+- Then the doors: "Open Videorc", "Open Notes", "Open Stream Manager" (the
+  comments' window; never "Open Comments") and "Show last recording". Then
+  "Quit Videorc".
+- An entry with nothing it could be about is left out: no microphone chosen,
+  Clips off, one scene, no recording yet. One that is there but can't run now
+  is dimmed, with its reason on the line under it, in the app's own words:
+  Hide screen's refusal, "Saving MP4…", "The local recording file is
+  missing." While Videorc reconnects, the first line is the reason for all
+  of them.
 - Its name for a screen reader: "Videorc, Ready", "Videorc, Recording",
   "Videorc, On air". No clock.
-- The setting reads "Show Videorc in the menu bar" · "Start and stop
-  recording from the menu bar, even when Videorc's window is closed." It
+- The setting reads "Show Videorc in the menu bar" · "Record, hide your
+  screen, mute your microphone and more from the menu bar, even when
+  Videorc's window is closed." It
   shows on macOS only until the Windows ("notification area") and Linux
   ("system tray") items land; each platform's word comes from a platform
   helper, never a literal.
@@ -211,6 +224,11 @@ setting's in `settings_page/mod.rs`.
   back to the list, {name}.", "Unlinked, {name}." and "Linked: {name} on
   {platform} and {name} on {platform}." (one name when both match); the
   wave says "Hey {name}!". Never promise chat: nothing in Community posts.
+- Blind spots (plan 283) is the feature and its switch, under the Preview,
+  with "Blind spots settings" on its caret. The popover's button is "Show for
+  3 seconds"; the key and ⌘K say "Show blind spots for 3 seconds". ⌘K also has
+  "Turn on Blind spots" and "Turn off Blind spots". It is a guide: never say
+  it protects, guarantees or hides anything.
 - Point (plan 274) reads the same everywhere. The feature and its switch are
   **Point**, under the Preview, with "Point settings" on its caret; the key
   is **Point here** (in Settings → Shortcuts and ⌘K), and the chip
@@ -222,13 +240,21 @@ setting's in `settings_page/mod.rs`.
   Premium and the key is not, so the Premium line adds one sentence:
   "Saying “look at this” is part of Videorc Premium. The Point here key
   works without it.", with "View Premium". Every line that says saying it
-  can't work ends by saying the key still does. A choice not built yet is
+  can't work ends by saying the key still does. Where the pointer can't be
+  found the popover says why in one line at its top, as Focus zoom's does:
+  over a window shared on Linux, "Point can't find the pointer over a shared
+  window here. Share the screen to point.", with "Naming things works."
+  where it does. A choice not built yet is
   shown off with "… comes in a later update." Names ("the Save button",
   "line 40", "where it says …", "the error at the bottom") need "Pointing
   and names"; where the screen can't be read yet that choice is off with
   "Naming things on screen comes to this computer in a later update." A
   name that finds no single place marks nothing and shows "Didn’t find
-  ‘{words}’" under the Point control for 3 s, seen only by the creator. The words live in `crates/videorc-app-core/src/studio/point.rs`, and its
+  ‘{words}’" under the Point control for 3 s, seen only by the creator. A
+  screen that can't be read in time says "Too much text to read in time." in
+  the same place for 6 s, with "Say where, like “at the top”." where that
+  would help. Either goes sooner once a mark comes or names go off, and
+  neither is ever a toast. The words live in `crates/videorc-app-core/src/studio/point.rs`, and its
   tests pin them. Never "laser", "pointer mode", "annotate" or "wake word".
 - Premium, always the same sentence and action: "{Feature} is part of
   Videorc Premium." with one "View Premium" button.

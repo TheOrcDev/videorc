@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use tokio::fs;
@@ -839,6 +839,9 @@ struct UncommittedCaptureProcess {
     rejected_start_terminal: Option<PublishedSessionStartTerminal>,
     stderr_monitor: Option<tokio::task::JoinHandle<()>>,
     preview_stdout_monitor: Option<tokio::task::JoinHandle<()>>,
+    /// The legacy graph's claim on the display, kept until its FFmpeg has
+    /// exited ([`claim_display_for_legacy_start`]).
+    display_read: Option<crate::screen_privacy::DirectDisplayRead>,
     #[cfg(test)]
     cleanup_completed: Option<oneshot::Sender<()>>,
 }
@@ -852,9 +855,18 @@ impl UncommittedCaptureProcess {
             rejected_start_terminal: None,
             stderr_monitor: None,
             preview_stdout_monitor: None,
+            display_read: None,
             #[cfg(test)]
             cleanup_completed: None,
         }
+    }
+
+    fn with_display_read(
+        mut self,
+        display_read: Option<crate::screen_privacy::DirectDisplayRead>,
+    ) -> Self {
+        self.display_read = display_read;
+        self
     }
 
     fn with_rejected_start_cleanup(
@@ -951,6 +963,7 @@ impl UncommittedCaptureProcess {
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
+        drop(self.display_read.take());
         // FIFO names and registrations remain owned until the child has
         // closed every read handle. This is especially important on Windows,
         // where deleting a named-pipe registration before reap can let a new
@@ -1011,6 +1024,7 @@ impl Drop for UncommittedCaptureProcess {
         let terminal = self.rejected_start_terminal.take();
         let stderr_monitor = self.stderr_monitor.take();
         let preview_stdout_monitor = self.preview_stdout_monitor.take();
+        let display_read = self.display_read.take();
         if let Some(monitor) = preview_stdout_monitor.as_ref() {
             monitor.abort();
         }
@@ -1030,6 +1044,7 @@ impl Drop for UncommittedCaptureProcess {
                 if let Some(mut child) = child {
                     let _ = child.wait().await;
                 }
+                drop(display_read);
                 drain_ffmpeg_stderr_monitor(stderr_monitor, FFMPEG_STDERR_DRAIN_TIMEOUT).await;
                 abort_ffmpeg_preview_monitor(preview_stdout_monitor).await;
                 if let Some(terminal) = terminal.as_ref() {
@@ -2556,6 +2571,9 @@ pub struct ActiveRecording {
     /// W50: set for a take that started with camera and screen off, with the
     /// live sources that joined it since.
     voice_take: Option<VoiceTakeJoin>,
+    /// Plan 283: held while FFmpeg grabs a Mac's display itself, so the blind
+    /// spots outline stays dark.
+    _display_grab: Option<crate::compositor::blind_spots::DisplayGrab>,
     pub mode: String,
     pub audio_tracks: Vec<AudioTrack>,
     pub pipeline: RecordingPipeline,
@@ -2897,6 +2915,7 @@ pub(crate) fn test_active_recording_stub(session_id: &str) -> ActiveRecording {
         capture_epoch: Arc::new(std::sync::OnceLock::new()),
         capture_started_fallback: Instant::now(),
         voice_take: None,
+        _display_grab: None,
         mode: "record".to_string(),
         audio_tracks: Vec::new(),
         pipeline: RecordingPipeline::new(false, true, &[]),
@@ -3776,19 +3795,6 @@ pub async fn live_scene_edit_refusal(state: &AppState) -> Option<&'static str> {
         .map(|_| LIVE_SCENE_EDIT_REFUSED_MESSAGE)
 }
 
-/// Plan 210 S7.5: whether this session's screen reaches its output through
-/// FFmpeg's own display grab (the legacy graph: avfoundation, gdigrab or
-/// x11grab) instead of the gated frame store. Every compositor path (the
-/// encoder bridge on Metal, CPU and Linux, the direct D3D11 recording, the
-/// Windows D3D11 media session) reads the store Hide screen covers; the
-/// legacy graph never does, so Hide screen cannot cover it.
-fn session_reads_display_directly(active: &ActiveRecording) -> bool {
-    let bridge = active.encoder_bridge.is_some() || active.encoder_bridge_stream.is_some();
-    #[cfg(target_os = "windows")]
-    let bridge = bridge || active.windows_d3d11_media.is_some();
-    !bridge
-}
-
 /// What a refused legacy start says after the exact Hide screen copy.
 pub const SCREEN_HIDE_LEGACY_START_DETAIL: &str = "This profile records through the legacy FFmpeg capture path, which cannot hide the screen; show the screen first, or choose a profile the encoder bridge supports.";
 
@@ -3799,13 +3805,37 @@ pub const SCREEN_HIDE_LEGACY_START_DETAIL: &str = "This profile records through 
 /// bridge records the gated store's still and starts as always.
 fn refuse_legacy_start_while_hidden(use_encoder_bridge: bool, hidden: bool) -> Result<()> {
     if !use_encoder_bridge && hidden {
-        bail!(
-            "{} {}",
-            crate::screen_privacy::SCREEN_HIDE_UNAVAILABLE_LEGACY,
-            SCREEN_HIDE_LEGACY_START_DETAIL
-        );
+        return Err(legacy_start_while_hidden_refusal());
     }
     Ok(())
+}
+
+fn legacy_start_while_hidden_refusal() -> anyhow::Error {
+    anyhow!(
+        "{} {}",
+        crate::screen_privacy::SCREEN_HIDE_UNAVAILABLE_LEGACY,
+        SCREEN_HIDE_LEGACY_START_DETAIL
+    )
+}
+
+/// The same check where it counts, right before FFmpeg is spawned: the start
+/// takes long enough after [`refuse_legacy_start_while_hidden`] for a hide to
+/// land in between. The legacy graph (avfoundation, gdigrab or x11grab) reads
+/// the display itself, so it may start only while the screen is visible, and
+/// from here until that FFmpeg has exited a hide is refused rather than
+/// uncovered. Every compositor path (the encoder bridge on Metal, CPU and
+/// Linux, the direct D3D11 recording, the Windows D3D11 media session) reads
+/// the gated stores and needs no claim.
+fn claim_display_for_legacy_start(
+    use_encoder_bridge: bool,
+    gate: &Arc<crate::screen_privacy::ScreenPrivacyGate>,
+) -> Result<Option<crate::screen_privacy::DirectDisplayRead>> {
+    if use_encoder_bridge {
+        return Ok(None);
+    }
+    gate.read_display_directly()
+        .map(Some)
+        .map_err(|_hidden| legacy_start_while_hidden_refusal())
 }
 
 /// Plan 258 D8: what a session refused for its camera background says.
@@ -3878,17 +3908,6 @@ fn refuse_legacy_start_with_srt_camera(
         );
     }
     Ok(())
-}
-
-/// `Some(session_id)` while a session that reads the display directly runs:
-/// `screen.hide` refuses with [`crate::screen_privacy::SCREEN_HIDE_UNAVAILABLE_LEGACY`]
-/// and `screen.privacy.get` says why.
-pub async fn active_session_reads_display_directly(state: &AppState) -> Option<String> {
-    let recording = state.recording.lock().await;
-    recording
-        .as_ref()
-        .filter(|active| session_reads_display_directly(active))
-        .map(|active| active.session_id.clone())
 }
 
 /// Plan 186 S4: recompose the legacy FFmpeg overlay frame when the banner
@@ -5653,6 +5672,9 @@ async fn start_session_with_timeline(
     refuse_legacy_start_while_hidden(use_encoder_bridge, state.screen_privacy.view().hidden)?;
     refuse_legacy_start_with_camera_effect(use_encoder_bridge, &params)?;
     refuse_legacy_start_with_srt_camera(use_encoder_bridge, &params)?;
+    // Plan 283: FFmpeg's own display grab leaves no window out on macOS.
+    let display_grab = (cfg!(target_os = "macos") && !use_encoder_bridge)
+        .then(|| crate::compositor::blind_spots::hold_for_display_grab(&state));
     // Plan 258 S3: the session's layout carries the camera's background; the
     // live camera's stage takes it before the session reads a frame.
     crate::preview_camera::apply_camera_background(&state, &params.layout).await;
@@ -7380,6 +7402,9 @@ async fn start_session_with_timeline(
     // is blocked on `_session_start_publication_fence` until the child, monitor,
     // and `state.recording` owner are all published and therefore drainable.
     ensure_session_start_process_live(&state)?;
+    // Plan 210 S7.5: decided for good here. A hide since the check at the top
+    // refuses this start; one after it is refused itself.
+    let display_read = claim_display_for_legacy_start(use_encoder_bridge, &state.screen_privacy)?;
 
     publish_authorized_session_start(
         &state,
@@ -7472,6 +7497,7 @@ async fn start_session_with_timeline(
                     );
                     let mut uncommitted_capture_process =
                         UncommittedCaptureProcess::new(child, startup_resources)
+                            .with_display_read(display_read)
                             .with_rejected_start_cleanup(
                                 state.clone(),
                                 &session_id,
@@ -7572,6 +7598,7 @@ async fn start_session_with_timeline(
     // audio can join its writer. Known fallible branches below additionally
     // await reaping, guaranteeing the FIFO read end is closed before return.
     let mut uncommitted_capture_process = UncommittedCaptureProcess::new(child, startup_resources)
+        .with_display_read(display_read)
         .with_rejected_start_cleanup(state.clone(), &session_id, output_path.clone())
         .with_rejected_start_terminal(published_session_start.take_terminal());
     session_row_guard.disarm();
@@ -8419,6 +8446,7 @@ async fn start_session_with_timeline(
         capture_epoch: video_epoch.clone(),
         capture_started_fallback: Instant::now(),
         voice_take: (gate_still_by_design && output_path.is_some()).then(VoiceTakeJoin::default),
+        _display_grab: display_grab,
         mode: mode.to_string(),
         audio_tracks,
         pipeline,
@@ -8611,6 +8639,7 @@ async fn start_session_with_timeline(
             .await;
         return Err(error);
     }
+    let display_read = uncommitted_capture_process.display_read.take();
     let (child, session_start_admission, ffmpeg_stderr_monitor) =
         uncommitted_capture_process.commit();
     pending_active.source_iso =
@@ -8803,6 +8832,7 @@ async fn start_session_with_timeline(
         stop_intent_receiver,
         session_id.clone(),
         SessionMonitorContext {
+            display_read,
             ffmpeg_live_audio_session: ffmpeg_live_audio_monitor_session,
             ffmpeg_stderr_monitor,
             output_path: output_path.clone(),
@@ -12021,6 +12051,8 @@ pub(crate) struct PostRecordingGate {
 }
 
 struct SessionMonitorContext {
+    /// The legacy graph's claim on the display, let go once FFmpeg exits.
+    display_read: Option<crate::screen_privacy::DirectDisplayRead>,
     ffmpeg_live_audio_session: Option<SharedFfmpegLiveAudioSession>,
     ffmpeg_stderr_monitor: Option<tokio::task::JoinHandle<()>>,
     output_path: Option<PathBuf>,
@@ -13292,6 +13324,7 @@ async fn monitor_session(
     context: SessionMonitorContext,
 ) {
     let SessionMonitorContext {
+        display_read,
         ffmpeg_live_audio_session,
         ffmpeg_stderr_monitor,
         output_path,
@@ -13299,6 +13332,9 @@ async fn monitor_session(
     } = context;
     let (status, stop_intent_preceded_exit) =
         wait_for_process_exit_ordered(child.wait(), stop_intent).await;
+    // FFmpeg reads the display no more, however long this session takes to
+    // finish: Hide screen is available again.
+    drop(display_read);
     mark_stop_timeline(&state, RecordingStopPhase::FfmpegExit);
     let stop_timeline_session_id = session_id.clone();
     if !drain_ffmpeg_stderr_monitor(ffmpeg_stderr_monitor, FFMPEG_STDERR_DRAIN_TIMEOUT).await {
@@ -23952,6 +23988,8 @@ async fn hand_over_replay_only_session(
     // switched off (or the ring stops for any reason) a Record landing in
     // that window met "A capture session is active or finalizing"
     // (retest 151); wait for the terminal edge instead, on the same bound.
+    // The app waits longer for a slow one before it sends its start
+    // (`session_start_readiness`): here every other command waits too.
     let wait_deadline = Instant::now() + REPLAY_HANDOVER_CLEANUP_TIMEOUT;
     let session_id = loop {
         let (replay_only_session, slot_empty) = {
@@ -23973,9 +24011,9 @@ async fn hand_over_replay_only_session(
         }
         if Instant::now() >= wait_deadline {
             if finishing {
-                bail!("The last session is still finishing. Try again in a moment.");
+                bail!(LAST_SESSION_STILL_FINISHING);
             }
-            bail!("Clips are still starting. Try again in a moment.");
+            bail!(CLIPS_STILL_STARTING);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
@@ -24089,6 +24127,54 @@ const INTERRUPTION_HANDOVER_ATTEMPTS: u32 = 3;
 /// How long the handover waits for the buffer session's microphone and slot
 /// to release before the real session is admitted.
 const REPLAY_HANDOVER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+const LAST_SESSION_STILL_FINISHING: &str =
+    "The last session is still finishing. Try again in a moment.";
+const CLIPS_STILL_STARTING: &str = "Clips are still starting. Try again in a moment.";
+
+/// How long the database may stay taken before a start counts it as held up:
+/// longer than any ordinary query, far shorter than a disk that stalls.
+const DATABASE_HELD_AFTER: Duration = Duration::from_millis(20);
+
+/// `session.start.ready`: whether a start sent now would sit waiting for the
+/// last session, or for Clips to come up first. The app asks this before it
+/// sends Record or Go Live, because a start holds back every command that
+/// arrives behind it (Hide screen, a takeover, a mute, its own Stop) until it
+/// answers. Only reads, and never waits for the disk itself.
+pub(crate) async fn session_start_readiness(
+    state: &AppState,
+) -> crate::protocol::SessionStartReadiness {
+    let ending = match state.recording.lock().await.as_ref() {
+        // Clips stopping: Record would wait for that stop to end.
+        Some(active) => active.replay_only && active.stop_requested,
+        None => state.capture_interruption.capture_is_finalizing(),
+    };
+    // A start stores its Library row first, behind whatever holds the
+    // database (the ended session's notes on a busy disk).
+    let message = if ending || database_is_held(state).await {
+        Some(LAST_SESSION_STILL_FINISHING)
+    } else if crate::replay_buffer::start_in_flight(state) {
+        // The hand-over waits for that start to become its session.
+        Some(CLIPS_STILL_STARTING)
+    } else {
+        None
+    };
+    crate::protocol::SessionStartReadiness {
+        ready: message.is_none(),
+        message: message.map(str::to_string),
+    }
+}
+
+async fn database_is_held(state: &AppState) -> bool {
+    let until = tokio::time::Instant::now() + DATABASE_HELD_AFTER;
+    while !state.database.is_free() {
+        if tokio::time::Instant::now() >= until {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    false
+}
 
 /// How long an admitted start waits for the previous session's microphone
 /// cleanup (and the standby microphone's re-open) before refusing.
@@ -32861,7 +32947,12 @@ pub fn emit_health_event(
     crate::watchdog::observe_health_event(state, session_id, code, message);
     // Plan 181: a buffer-only session has no `sessions` row, so its events
     // are stored without the session id instead of failing the foreign key.
-    let session_id = session_id.filter(|id| !crate::replay_buffer::is_rowless_session(state, id));
+    if session_id.is_some_and(|id| crate::replay_buffer::is_rowless_session(state, id)) {
+        let event = crate::storage::Database::new_health_event(None, level, code, message);
+        store_health_event_in_background(state, event.clone());
+        state.emit_event("health.event", event);
+        return Ok(());
+    }
     let event = state
         .database
         .add_health_event(session_id, level, code, message)?;
@@ -32873,6 +32964,25 @@ pub fn emit_health_event(
     }
     state.emit_event("health.event", event);
     Ok(())
+}
+
+/// Stores a buffer-only session's health note off the caller's path. Clips
+/// keeps nothing in the Library, so nothing waits for the note, and its Stop
+/// must not either: the database syncs every write to the disk, a busy disk
+/// can hold one for seconds, and a Record pressed right after waits for that
+/// Stop (it gave up after 5 s, 2026-12-22).
+fn store_health_event_in_background(state: &AppState, event: crate::protocol::HealthEvent) {
+    let database = state.database.clone();
+    let store = move || {
+        if let Err(error) = database.insert_health_event(&event) {
+            tracing::warn!("Could not store the health note {}: {error:#}", event.code);
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(store)),
+        // A plain thread: nothing async waits behind it.
+        Err(_) => store(),
+    }
 }
 
 /// Folds a start/stop latency timeline into `diagnostics.stats` and persists
@@ -35582,24 +35692,71 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Plan 210 S7.5: only the legacy FFmpeg graph reads the display outside
-    /// the gated frame store.
+    /// Plan 210 S7.5: the claim a legacy start takes right before it spawns
+    /// FFmpeg. A hide that landed since the check at the top of the start wins
+    /// and the start is refused; from the claim on the hide is refused, until
+    /// that FFmpeg has exited, not until the session is finalized. A start on
+    /// the bridge takes none and never holds up a hide.
     #[tokio::test]
-    async fn hide_screen_refuses_only_the_legacy_ffmpeg_session() {
+    async fn a_hide_and_a_legacy_start_never_both_win() {
         let state = test_state();
-        assert_eq!(active_session_reads_display_directly(&state).await, None);
-        let legacy = test_active_recording_stub("legacy-session");
-        assert!(legacy.encoder_bridge.is_none() && legacy.encoder_bridge_stream.is_none());
-        assert!(session_reads_display_directly(&legacy));
-        *state.recording.lock().await = Some(legacy);
+        let hide = || {
+            state.screen_privacy.hide_and_tell(
+                crate::protocol::ScreenPrivacyReason::You,
+                "t".into(),
+                |_| {},
+            )
+        };
+        // The start passed its first check; the hide lands before the spawn.
+        refuse_legacy_start_while_hidden(false, state.screen_privacy.view().hidden).unwrap();
+        assert!(hide().is_ok());
+        let error = claim_display_for_legacy_start(false, &state.screen_privacy)
+            .expect_err("FFmpeg must not open the display while the screen is hidden")
+            .to_string();
         assert_eq!(
-            active_session_reads_display_directly(&state)
-                .await
-                .as_deref(),
-            Some("legacy-session")
+            error,
+            format!(
+                "{} {SCREEN_HIDE_LEGACY_START_DETAIL}",
+                crate::screen_privacy::SCREEN_HIDE_UNAVAILABLE_LEGACY
+            )
         );
-        *state.recording.lock().await = None;
-        assert_eq!(active_session_reads_display_directly(&state).await, None);
+        assert!(
+            claim_display_for_legacy_start(true, &state.screen_privacy)
+                .unwrap()
+                .is_none(),
+            "the bridge records the still"
+        );
+        state.screen_privacy.show_and_tell(|_| {});
+
+        // The other order: FFmpeg reads the display, so the hide is refused.
+        let claim = claim_display_for_legacy_start(false, &state.screen_privacy).unwrap();
+        assert!(claim.is_some());
+        assert_eq!(hide(), Err(crate::screen_privacy::HideUnavailable));
+        assert!(!state.screen_privacy.view().hidden);
+
+        // Rejected before it committed: the claim goes once FFmpeg is reaped.
+        let child = spawn_owned_tokio(&mut long_running_capture_command()).unwrap();
+        let mut process = UncommittedCaptureProcess::new(child, CaptureStartupResources::default())
+            .with_display_read(claim);
+        assert_eq!(hide(), Err(crate::screen_privacy::HideUnavailable));
+        process.terminate_and_reap_before_fifo_writer_join().await;
+        assert!(hide().is_ok(), "the claim outlived its FFmpeg");
+        state.screen_privacy.show_and_tell(|_| {});
+
+        // Dropped (a cancelled start): the same, from the task that reaps it.
+        let claim = claim_display_for_legacy_start(false, &state.screen_privacy).unwrap();
+        let child = spawn_owned_tokio(&mut long_running_capture_command()).unwrap();
+        drop(
+            UncommittedCaptureProcess::new(child, CaptureStartupResources::default())
+                .with_display_read(claim),
+        );
+        timeout(Duration::from_secs(5), async {
+            while state.screen_privacy.display_is_read_directly() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the claim outlived its FFmpeg");
     }
 
     /// Plan 210 D8: while hidden the store never advances (held frames are
@@ -35629,7 +35786,7 @@ mod tests {
         state
             .screen_privacy
             .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
-        assert!(crate::preview_screen::hold_screen_now(&state).await);
+        assert!(crate::preview_screen::hold_screen_now(&state));
         let still = preview_screen_latest_frame_info(&state)
             .await
             .expect("the still is in the store");
@@ -38514,6 +38671,8 @@ mod tests {
             screen_sequence: None,
             has_image_source: false,
             published_at: Instant::now(),
+            content_current_at: Instant::now(),
+            held_before_ms: 0,
         }
     }
 
@@ -41399,6 +41558,7 @@ mod tests {
                 stop_intent_receiver,
                 monitor_session_id,
                 SessionMonitorContext {
+                    display_read: None,
                     ffmpeg_live_audio_session: None,
                     ffmpeg_stderr_monitor: None,
                     output_path: None,
@@ -41411,6 +41571,71 @@ mod tests {
             )
             .await;
         })
+    }
+
+    /// A session that is finishing never holds up a hide: its FFmpeg has
+    /// exited and reads the display no more, so the claim is gone while the
+    /// finalizer still waits (here for `state.recording`; a slow disk is the
+    /// same wait).
+    #[tokio::test]
+    async fn a_finishing_legacy_session_lets_go_of_the_display_when_ffmpeg_exits() {
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let claim = claim_display_for_legacy_start(false, &state.screen_privacy).unwrap();
+        let (child, stdin) = spawn_test_stdin_sink().await;
+        let (stop_intent_sender, stop_intent_receiver) = oneshot::channel();
+        let mut active = test_active_recording_stub("finishing-legacy");
+        active.pid = child.id().expect("owned stdin-sink pid");
+        active.stop_intent_sender = Some(stop_intent_sender);
+        active._capture_permit = Some(state.ffmpeg_work.begin_capture_when_available().await);
+        *state.recording.lock().await = Some(active);
+        let finalization_block = state.recording.clone().lock_owned().await;
+        let monitor = tokio::spawn(monitor_session(
+            state.clone(),
+            child,
+            stop_intent_receiver,
+            "finishing-legacy".to_string(),
+            SessionMonitorContext {
+                display_read: claim,
+                ffmpeg_live_audio_session: None,
+                ffmpeg_stderr_monitor: None,
+                output_path: None,
+                post_recording_gate: PostRecordingGate {
+                    intended_fps: None,
+                    expect_audio: false,
+                    still_by_design: false,
+                },
+            },
+        ));
+        sleep(Duration::from_millis(50)).await;
+        assert!(
+            state.screen_privacy.display_is_read_directly(),
+            "FFmpeg still runs"
+        );
+        drop(stdin);
+        timeout(Duration::from_secs(5), async {
+            while state.screen_privacy.display_is_read_directly() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the claim waited for the session to finish");
+        assert!(!monitor.is_finished(), "the session is still finishing");
+        assert!(
+            state
+                .screen_privacy
+                .hide_and_tell(
+                    crate::protocol::ScreenPrivacyReason::You,
+                    "t".into(),
+                    |_| {}
+                )
+                .is_ok()
+        );
+        drop(finalization_block);
+        timeout(Duration::from_secs(10), monitor)
+            .await
+            .expect("the session finishes")
+            .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -41539,6 +41764,7 @@ mod tests {
             stop_intent_receiver,
             session_id.clone(),
             SessionMonitorContext {
+                display_read: None,
                 ffmpeg_live_audio_session: None,
                 ffmpeg_stderr_monitor: None,
                 output_path: Some(output_path.clone()),
@@ -41649,6 +41875,7 @@ mod tests {
                 stop_intent_receiver,
                 monitor_session_id,
                 SessionMonitorContext {
+                    display_read: None,
                     ffmpeg_live_audio_session: None,
                     ffmpeg_stderr_monitor: None,
                     output_path: None,
@@ -41893,6 +42120,7 @@ mod tests {
             capture_epoch: Arc::new(std::sync::OnceLock::new()),
             capture_started_fallback: Instant::now(),
             voice_take: None,
+            _display_grab: None,
             mode: "stream".to_string(),
             audio_tracks: Vec::new(),
             pipeline: RecordingPipeline::new(false, true, &[]),
@@ -42360,6 +42588,145 @@ mod tests {
             .await
             .expect("idle hand-over");
         assert!(waited_from.elapsed() < Duration::from_millis(100));
+    }
+
+    /// 2026-12-22: a busy disk held a Clips stop for 9.5 s and Record gave up
+    /// at 5. The app asks this until the last session has ended.
+    #[tokio::test]
+    async fn a_start_is_not_ready_while_the_last_session_ends_or_holds_the_database() {
+        let state = test_state();
+        assert!(session_start_readiness(&state).await.ready);
+
+        state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission")
+            .commit();
+        let waiting = session_start_readiness(&state).await;
+        assert!(!waiting.ready);
+        assert_eq!(
+            waiting.message.as_deref(),
+            Some(LAST_SESSION_STILL_FINISHING)
+        );
+        state.capture_interruption.capture_finished();
+        assert!(session_start_readiness(&state).await.ready);
+
+        // Its notes are still on their way to a slow disk.
+        let (locked_sender, locked) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let database = state.database.clone();
+        let busy_disk = std::thread::spawn(move || {
+            let _held = database.lock().expect("database");
+            let _ = locked_sender.send(());
+            let _ = released.recv_timeout(Duration::from_secs(4));
+        });
+        locked.await.expect("the database is busy");
+        let asked = Instant::now();
+        assert!(!session_start_readiness(&state).await.ready);
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "asking never waits"
+        );
+        release.send(()).expect("the writer still holds it");
+        busy_disk.join().expect("the writer");
+        assert!(session_start_readiness(&state).await.ready);
+
+        // Clips coming back on: the hand-over would wait for that start.
+        let clips_starting = crate::replay_buffer::begin_start_in_flight(&state);
+        let waiting = session_start_readiness(&state).await;
+        assert!(!waiting.ready);
+        assert_eq!(waiting.message.as_deref(), Some(CLIPS_STILL_STARTING));
+        drop(clips_starting);
+        assert!(session_start_readiness(&state).await.ready);
+    }
+
+    /// Stop on a Clips-only session while another write holds the database, as
+    /// a slow disk does: it ends at once, and its notes are stored afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clips_only_stop_never_waits_for_the_database() {
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let session_id = "clips-only-slow-disk";
+        crate::replay_buffer::register_rowless_session(&state, session_id);
+        state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission")
+            .commit();
+        let (locked_sender, locked) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let database = state.database.clone();
+        let busy_disk = std::thread::spawn(move || {
+            let _held = database.lock().expect("database");
+            let _ = locked_sender.send(());
+            // Bounded, so a stop that does wait fails the test, not the run.
+            let _ = released.recv_timeout(Duration::from_secs(4));
+        });
+        locked.await.expect("the database is busy");
+
+        let (child, stdin) = spawn_test_stdin_sink().await;
+        let (stop_intent_sender, stop_intent_receiver) = oneshot::channel();
+        let mut active = test_active_recording_stub(session_id);
+        active.pid = child.id().expect("owned stdin-sink pid");
+        active.stdin = Some(stdin);
+        active.replay_only = true;
+        active.stop_intent_sender = Some(stop_intent_sender);
+        active._capture_permit = Some(state.ffmpeg_work.begin_capture_when_available().await);
+        *state.recording.lock().await = Some(active);
+        let monitor = tokio::spawn(monitor_session(
+            state.clone(),
+            child,
+            stop_intent_receiver,
+            session_id.to_string(),
+            SessionMonitorContext {
+                display_read: None,
+                ffmpeg_live_audio_session: None,
+                ffmpeg_stderr_monitor: None,
+                output_path: None,
+                post_recording_gate: PostRecordingGate {
+                    intended_fps: None,
+                    expect_audio: false,
+                    still_by_design: false,
+                },
+            },
+        ));
+        // The clock, not `timeout`: a stop that blocks its thread on the
+        // database never lets a timer fire.
+        let pressed = Instant::now();
+        let stopped = timeout(Duration::from_secs(3), stop_recording(state.clone())).await;
+        let took = pressed.elapsed();
+        let idle = state.capture_interruption.capture_admission_is_idle();
+        let _ = release.send(());
+        busy_disk.join().expect("busy disk");
+        assert!(
+            took < Duration::from_secs(2),
+            "the stop ends while the database is busy, not after {took:?}"
+        );
+        let stopped = stopped.expect("the stop settles").expect("stop status");
+        assert!(matches!(stopped.state, RecordingState::Idle), "{stopped:?}");
+        assert!(idle, "Record may start");
+        timeout(Duration::from_secs(2), monitor)
+            .await
+            .expect("monitor completes")
+            .expect("monitor task");
+
+        let stored = || {
+            let conn = state.database.lock().expect("database");
+            conn.query_row(
+                "SELECT COUNT(*) FROM health_events
+                 WHERE code = 'recording-finalized' AND session_id IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count notes")
+        };
+        timeout(Duration::from_secs(2), async {
+            while stored() != 1 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the note is stored once the database is free");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -51989,6 +52356,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             rejected_start_terminal: terminal.take_terminal(),
             stderr_monitor: Some(monitor),
             preview_stdout_monitor: None,
+            display_read: None,
             cleanup_completed: Some(completed_sender),
         };
         row_guard.disarm();
@@ -53365,6 +53733,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             capture_epoch: Arc::new(std::sync::OnceLock::new()),
             capture_started_fallback: Instant::now(),
             voice_take: None,
+            _display_grab: None,
             mode: "record".to_string(),
             audio_tracks: audio_tracks.clone(),
             pipeline: RecordingPipeline::new(true, false, &audio_tracks),

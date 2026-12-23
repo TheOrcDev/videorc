@@ -3,6 +3,7 @@
 //! these with the kit; prefs live in `notes-window.json`.
 
 pub mod copy;
+pub mod prompter;
 pub mod view;
 
 pub use copy::*;

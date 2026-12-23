@@ -12,6 +12,7 @@ pub mod accounts;
 pub mod adoption;
 pub mod app_crash_log;
 pub mod assets;
+pub mod blind_spots;
 pub mod buddy;
 pub mod bundled;
 pub mod captions;

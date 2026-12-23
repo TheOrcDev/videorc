@@ -171,10 +171,58 @@ impl Drop for SurfaceBackingNode {
     }
 }
 
+/// Where the captured screen or window sits inside its frame, in fractions of
+/// the frame, as the capture itself reported it for this one frame. A window
+/// resized since the capture started doesn't fill the frame any more.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContentPlace {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl ContentPlace {
+    /// The picture fills its frame.
+    pub const WHOLE: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+
+    /// `rect` (x, y, width, height) times `scale`, in the pixels of a frame of
+    /// `frame`. `None` for a report that can't be about this frame: no area,
+    /// or more than a rounded pixel outside it. Such a report is no place,
+    /// and nobody guesses one from it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS reports one
+    pub fn reported(rect: (f64, f64, f64, f64), scale: f64, frame: (u32, u32)) -> Option<Self> {
+        const ROUNDING: f64 = 1.5;
+        let (frame_width, frame_height) = (f64::from(frame.0), f64::from(frame.1));
+        let (left, top) = (rect.0 * scale, rect.1 * scale);
+        let (right, bottom) = (left + rect.2 * scale, top + rect.3 * scale);
+        // Written so that a NaN fails it.
+        let inside = scale > 0.0
+            && left >= -ROUNDING
+            && top >= -ROUNDING
+            && right <= frame_width + ROUNDING
+            && bottom <= frame_height + ROUNDING;
+        let (left, top) = (left.max(0.0), top.max(0.0));
+        let (right, bottom) = (right.min(frame_width), bottom.min(frame_height));
+        (inside && right - left >= 1.0 && bottom - top >= 1.0).then(|| Self {
+            x: left / frame_width,
+            y: top / frame_height,
+            width: (right - left) / frame_width,
+            height: (bottom - top) / frame_height,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct FrameStorage {
     identity: u64,
     surface_backing: Option<SurfaceBackingNode>,
+    content: Option<ContentPlace>,
 }
 
 impl FrameStorage {
@@ -182,6 +230,7 @@ impl FrameStorage {
         tracker: &Arc<SurfaceBackingTracker>,
         captured_at: Instant,
         surface_backing_estimated_bytes: Option<u64>,
+        content: Option<ContentPlace>,
     ) -> Self {
         let identity = next_frame_storage_identity();
         let surface_backing = surface_backing_estimated_bytes
@@ -189,6 +238,7 @@ impl FrameStorage {
         Self {
             identity,
             surface_backing,
+            content,
         }
     }
 
@@ -218,6 +268,7 @@ impl FrameStorage {
         Self {
             identity: next_frame_storage_identity(),
             surface_backing: None,
+            content: None,
         }
     }
 }
@@ -451,6 +502,11 @@ impl<P, M> StoredFrame<P, M> {
     /// Unlike a source sequence, this never resets when a capture session restarts.
     pub fn storage_identity(&self) -> u64 {
         self.storage.identity
+    }
+
+    /// Where the picture sits in this frame, when the capture said so (macOS).
+    pub fn content(&self) -> Option<ContentPlace> {
+        self.storage.content
     }
 }
 
@@ -723,6 +779,7 @@ impl<P, M> FrameStore<P, M> {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -738,6 +795,37 @@ impl<P, M> FrameStore<P, M> {
         bytes: Vec<u8>,
         source_iosurface: Option<RetainedIoSurface>,
         source_pixel_buffer: Option<RetainedPixelBuffer>,
+    ) -> FrameHandle<P, M>
+    where
+        M: Default,
+    {
+        self.publish_placed_with_source_handles(
+            sequence,
+            width,
+            height,
+            pixel_format,
+            captured_at,
+            bytes,
+            source_iosurface,
+            source_pixel_buffer,
+            None,
+        )
+    }
+
+    /// [`Self::publish_with_source_handles`], with where the capture said the
+    /// picture sits in the frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_placed_with_source_handles(
+        &mut self,
+        sequence: u64,
+        width: u32,
+        height: u32,
+        pixel_format: P,
+        captured_at: Instant,
+        bytes: Vec<u8>,
+        source_iosurface: Option<RetainedIoSurface>,
+        source_pixel_buffer: Option<RetainedPixelBuffer>,
+        content: Option<ContentPlace>,
     ) -> FrameHandle<P, M>
     where
         M: Default,
@@ -760,6 +848,7 @@ impl<P, M> FrameStore<P, M> {
             source_pixel_buffer,
             None,
             surface_backing_estimated_bytes,
+            content,
         )
     }
 
@@ -788,6 +877,7 @@ impl<P, M> FrameStore<P, M> {
             None,
             None,
             Some(surface_backing_estimated_bytes),
+            None,
         )
     }
 
@@ -818,6 +908,7 @@ impl<P, M> FrameStore<P, M> {
             None,
             Some(source_d3d11_texture),
             None,
+            None,
         )
     }
 
@@ -835,6 +926,7 @@ impl<P, M> FrameStore<P, M> {
         source_pixel_buffer: Option<RetainedPixelBuffer>,
         source_d3d11_texture: Option<RetainedD3D11Texture>,
         surface_backing_estimated_bytes: Option<u64>,
+        content: Option<ContentPlace>,
     ) -> FrameHandle<P, M> {
         if self.latest.take().is_some() {
             self.frames_replaced = self.frames_replaced.saturating_add(1);
@@ -844,6 +936,7 @@ impl<P, M> FrameStore<P, M> {
             &self.surface_backing_tracker.tracker,
             captured_at,
             surface_backing_estimated_bytes,
+            content,
         );
         let frame = FrameHandle::new(StoredFrame {
             sequence,
@@ -920,6 +1013,62 @@ pub(crate) fn fill_with_pixel(bytes: &mut [u8], pixel: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_about_another_frame_is_no_place() {
+        let frame = (1920, 1080);
+        // A rounded pixel over the edge is that edge.
+        assert_eq!(
+            ContentPlace::reported((0.0, 0.0, 960.5, 540.5), 2.0, frame),
+            Some(ContentPlace::WHOLE)
+        );
+        let refused = [
+            // Larger than the frame, as one in other units would be.
+            ((0.0, 0.0, 1920.0, 1080.0), 2.0),
+            ((-10.0, 0.0, 900.0, 500.0), 2.0),
+            // No area.
+            ((0.0, 0.0, 0.0, 540.0), 2.0),
+            ((0.0, 0.0, 960.0, 540.0), 0.0),
+            ((0.0, 0.0, -960.0, -540.0), -2.0),
+            ((0.0, 0.0, 960.0, 540.0), f64::NAN),
+            ((f64::NAN, 0.0, 960.0, 540.0), 2.0),
+            ((0.0, 0.0, f64::INFINITY, 540.0), 2.0),
+        ];
+        for (rect, scale) in refused {
+            assert_eq!(
+                ContentPlace::reported(rect, scale, frame),
+                None,
+                "{rect:?} at {scale}"
+            );
+        }
+        assert_eq!(
+            ContentPlace::reported((0.0, 0.0, 960.0, 540.0), 2.0, (0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_frame_keeps_the_place_its_capture_reported() {
+        let mut store = FrameStore::<()>::new(1);
+        let place = ContentPlace::reported((0.0, 0.0, 450.0, 540.0), 2.0, (1662, 1080));
+        assert!(place.is_some());
+        let placed = store.publish_placed_with_source_handles(
+            1,
+            1662,
+            1080,
+            (),
+            Instant::now(),
+            Vec::new(),
+            None,
+            None,
+            place,
+        );
+        assert_eq!(placed.content(), place);
+        // The next frame says its own, never the last one's.
+        let next = store.publish(2, 1662, 1080, (), Instant::now(), Vec::new());
+        assert_eq!(next.content(), None);
+        assert_eq!(placed.content(), place);
+    }
 
     #[test]
     fn fill_with_pixel_covers_every_whole_pixel() {

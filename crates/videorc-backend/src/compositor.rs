@@ -36,6 +36,8 @@ use crate::linux_gl_compositor::{
 };
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
+#[path = "compositor_blind_spots.rs"]
+pub(crate) mod blind_spots;
 #[path = "compositor_leg_cost.rs"]
 mod leg_cost;
 use leg_cost::{CompositorLeg, LegCost, LegCostWindow, TickLegCosts};
@@ -67,9 +69,9 @@ use crate::preview_camera::{
     preview_camera_restart_snapshot_is_frameless_zombie, try_preview_camera_frame_source,
 };
 use crate::preview_screen::{
-    PreviewScreenFrameInfo, PreviewScreenFrameSource, PreviewScreenPixelFormat,
-    preview_screen_frame_source, preview_screen_recovery_evidence, preview_screen_restart_snapshot,
-    try_preview_screen_frame_source,
+    ConfirmedScreenFrame, PreviewScreenFrameInfo, PreviewScreenFrameSource,
+    PreviewScreenPixelFormat, preview_screen_frame_source, preview_screen_recovery_evidence,
+    preview_screen_restart_snapshot, try_preview_screen_frame_source,
 };
 use crate::protocol::{
     BackgroundFit, CameraShape, CameraTransform, CompositorBackend, CompositorFramePipelineStatus,
@@ -154,6 +156,11 @@ pub struct CompositorFrameExportHandle {
     /// (the benchmark's, or a dev/smoke scene). The packaged backstop
     /// refuses it to the Preview.
     test_pattern_scene: bool,
+    /// How long the picture before this one was held on purpose
+    /// ([`unchanged_tick::UnchangedTicks::held_time`]). It travels with the
+    /// picture: looked up in the evidence, a busy compositor lock lost it, and
+    /// the Preview took the held second for a slow frame.
+    held_before_ms: u32,
     #[cfg(target_os = "macos")]
     pub(crate) metal_target: Option<Arc<crate::metal_compositor::MetalCompositorTargetPixelBuffer>>,
     d3d11_texture: Option<WindowsD3d11TextureLeaseTicket>,
@@ -170,6 +177,15 @@ impl CompositorFrameExportHandle {
         self.benchmark = benchmark;
         self.test_pattern_scene = test_pattern_scene;
         self
+    }
+
+    pub(crate) fn with_held_before_ms(mut self, held_before_ms: u32) -> Self {
+        self.held_before_ms = held_before_ms;
+        self
+    }
+
+    pub(crate) fn held_before_ms(&self) -> u32 {
+        self.held_before_ms
     }
 
     pub(crate) fn is_benchmark(&self) -> bool {
@@ -194,6 +210,7 @@ impl CompositorFrameExportHandle {
             d3d11_texture: None,
             benchmark: false,
             test_pattern_scene: false,
+            held_before_ms: 0,
         }
     }
 
@@ -206,6 +223,7 @@ impl CompositorFrameExportHandle {
             d3d11_texture: Some(ticket),
             benchmark: false,
             test_pattern_scene: false,
+            held_before_ms: 0,
         }
     }
 
@@ -1407,6 +1425,12 @@ pub struct CompositorFrameEvidence {
     pub screen_sequence: Option<u64>,
     pub has_image_source: bool,
     pub published_at: Instant,
+    /// When this picture's source was last known to look like this: what the
+    /// Preview's delay is measured from (see [`content_current_at`]).
+    pub content_current_at: Instant,
+    /// How long the picture before this one was held on purpose
+    /// ([`unchanged_tick::UnchangedTicks::held_time`]).
+    pub held_before_ms: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1514,11 +1538,17 @@ struct CompositorLiveSources {
     last_screen_frame: Option<FrameHandle<PreviewScreenPixelFormat>>,
     /// The capture generation `last_screen_frame` came from.
     last_screen_frame_generation: Option<u64>,
+    /// When the capture last said `last_screen_frame` still is the screen.
+    last_screen_confirmed_at: Option<Instant>,
     /// The screen frame each scene slot drew last tick (plan 210 S3): a leg
     /// whose own scene has not yet named the adopted capture keeps drawing
     /// it, so a commit that lands on one leg before the other never puts
     /// the next window under the other leg's layout.
     leg_screen_holds: LegScreenHolds,
+    /// Hide screen as this tick read it ([`Self::observe_privacy`]).
+    screen_hidden: bool,
+    /// The hide span whose edge the frames held above are covered for.
+    privacy_covered_span: Option<u64>,
     camera_fetch: LiveSourceFetchState,
     screen_fetch: LiveSourceFetchState,
     adopted_scene_revisions: Option<(Option<u64>, Option<u64>)>,
@@ -1983,6 +2013,7 @@ impl CompositorLiveSources {
         {
             self.last_screen_frame = None;
             self.last_screen_frame_generation = None;
+            self.last_screen_confirmed_at = None;
             self.leg_screen_holds = LegScreenHolds::default();
         }
         let missing_binding = [&cache.snapshot, &cache.simulcast_snapshot]
@@ -2101,6 +2132,53 @@ impl CompositorLiveSources {
         self.last_camera_frame.clone()
     }
 
+    /// Read Hide screen once for the tick, before anything is drawn. The
+    /// frames held here outlive their store's cover (the picture of a window
+    /// just left, or of a capture a start is replacing), so the first hidden
+    /// tick of each hide replaces every one with the still, and
+    /// [`Self::latest_screen_frame`] takes nothing but stills from then on.
+    /// The program is covered on that tick, whatever `screen.hide` has got to
+    /// and whatever lock a start holds.
+    fn observe_privacy(&mut self, view: crate::screen_privacy::ScreenPrivacyView) {
+        self.screen_hidden = view.hidden;
+        if !view.hidden || self.privacy_covered_span == Some(view.span) {
+            return;
+        }
+        self.privacy_covered_span = Some(view.span);
+        // Nearly always one picture held three times: one still for all.
+        let mut still: Option<FrameHandle<PreviewScreenPixelFormat>> = None;
+        for held in [
+            &mut self.last_screen_frame,
+            &mut self.leg_screen_holds.primary.frame,
+            &mut self.leg_screen_holds.simulcast.frame,
+        ] {
+            let Some(frame) = held.as_mut() else {
+                continue;
+            };
+            let cover = match still.as_ref() {
+                Some(still) if (still.width, still.height) == (frame.width, frame.height) => {
+                    still.clone()
+                }
+                _ => crate::preview_screen::hidden_still_frame(frame),
+            };
+            *frame = cover.clone();
+            still = Some(cover);
+        }
+    }
+
+    /// The adopted capture's newest frame, or while the screen is hidden its
+    /// still and nothing else, with the capture's last word on it.
+    fn try_fetch_screen_frame(
+        &self,
+        source: &PreviewScreenFrameSource,
+    ) -> Result<Option<ConfirmedScreenFrame>, ()> {
+        if self.screen_hidden {
+            source.try_latest_confirmed_still()
+        } else {
+            source.try_latest_confirmed_frame()
+        }
+    }
+
     /// The screen frame to draw this tick (plan 210 S3): the newest frame
     /// of the adopted capture generation, else the frame held from before a
     /// switch until that generation delivers. The source gates the store by
@@ -2122,30 +2200,37 @@ impl CompositorLiveSources {
         }
         let generation = source.generation();
         if self.last_screen_frame.is_none() {
-            if let Ok(Some(frame)) = source.try_latest_frame_result() {
+            if let Ok(Some((frame, confirmed_at))) = self.try_fetch_screen_frame(&source) {
                 self.last_screen_frame = Some(frame);
                 self.last_screen_frame_generation = Some(generation);
+                self.last_screen_confirmed_at = confirmed_at;
             }
             return self.last_screen_frame.clone();
         }
 
-        match source.try_latest_frame_result() {
+        match self.try_fetch_screen_frame(&source) {
             Ok(frame) => {
                 self.screen_fetch.record_fresh_lock();
-                if let Some(frame) = frame {
+                if let Some((frame, confirmed_at)) = frame {
                     self.last_screen_frame = Some(frame);
                     self.last_screen_frame_generation = Some(generation);
+                    self.last_screen_confirmed_at = confirmed_at;
                 }
             }
             Err(()) => {
                 self.screen_fetch.record_try_lock_miss();
-                if should_blocking_refresh_live_source(
-                    self.screen_fetch.consecutive_try_lock_misses,
-                    self.last_screen_frame.as_ref(),
-                ) {
-                    if let Some(frame) = source.latest_frame_blocking() {
+                // While hidden what is held is a still already: nothing to
+                // wait for.
+                if !self.screen_hidden
+                    && should_blocking_refresh_live_source(
+                        self.screen_fetch.consecutive_try_lock_misses,
+                        self.last_screen_frame.as_ref(),
+                    )
+                {
+                    if let Some((frame, confirmed_at)) = source.latest_confirmed_frame_blocking() {
                         self.last_screen_frame = Some(frame);
                         self.last_screen_frame_generation = Some(generation);
+                        self.last_screen_confirmed_at = confirmed_at;
                     }
                     self.screen_fetch.record_blocking_refresh();
                 } else {
@@ -2163,6 +2248,19 @@ impl CompositorLiveSources {
             self.screen_fetch.hold_streak.observe(held);
         }
         self.last_screen_frame.clone()
+    }
+
+    /// The capture's last word on `frame`, and on no other picture: a leg
+    /// may still draw an older one than the newest read. A picture held
+    /// across a switch keeps the last word it got, so it ages from there, and
+    /// a next target that never delivers reads as late.
+    fn screen_confirmed_at(
+        &self,
+        frame: Option<&FrameHandle<PreviewScreenPixelFormat>>,
+    ) -> Option<Instant> {
+        let newest = self.last_screen_frame.as_ref()?;
+        self.last_screen_confirmed_at
+            .filter(|_| frame.is_some_and(|frame| frame.as_ptr() == newest.as_ptr()))
     }
 
     /// Whether the frame on air came from the adopted capture generation
@@ -2695,7 +2793,7 @@ fn apply_focus_zoom_for_tick(
     control: &crate::focus_zoom::FocusZoomControl,
     point: PointZoom,
     benchmark: bool,
-    last_screen_frame_size: Option<(u32, u32)>,
+    last_screen_content: Option<crate::frame_store::ContentPlace>,
     snapshot: Option<CompositorSceneSnapshot>,
     simulcast: Option<CompositorSceneSnapshot>,
 ) -> (
@@ -2724,9 +2822,6 @@ fn apply_focus_zoom_for_tick(
         }
         return (snapshot, simulcast);
     }
-    // Plan 269 (Neon review): a window capture fits the window into its
-    // buffer, so the pointer is placed by the last frame's size.
-    let frame_size = last_screen_frame_size;
     let now = Instant::now();
     let legs = focus_zoom_legs(
         control,
@@ -2735,7 +2830,7 @@ fn apply_focus_zoom_for_tick(
         snapshot,
         simulcast,
         now,
-        |selection| crate::focus_zoom_pointer::read_pointer(selection, frame_size),
+        |selection| crate::focus_zoom_pointer::read_pointer(selection, last_screen_content),
     );
     if legs.turned_off {
         let scene = legs
@@ -2814,10 +2909,19 @@ fn focus_zoom_legs(
     }
 }
 
-/// Plan 274 S1: whether Point can read a pointer here (macOS, Windows,
-/// Linux X11; plan 269 S6), or the debug pointer (`test.focusZoom.pointer`) on any platform.
-fn point_pointer_readable(focus_zoom: &crate::focus_zoom::FocusZoomControl) -> bool {
-    crate::focus_zoom_pointer::platform_supported() || focus_zoom.pointer_override().is_some()
+/// Plan 274 S1: whether Point can place the pointer on what `snapshot`
+/// captures (plan 269 S6: as Focus zoom, not over a window shared through
+/// Linux's portal). The debug pointer (`test.focusZoom.pointer`) always can.
+fn point_pointer(
+    focus_zoom: &crate::focus_zoom::FocusZoomControl,
+    snapshot: Option<&CompositorSceneSnapshot>,
+) -> crate::focus_zoom_pointer::PointerPlatform {
+    if focus_zoom.pointer_override().is_some() {
+        return crate::focus_zoom_pointer::PointerPlatform::Readable;
+    }
+    crate::focus_zoom_pointer::availability_for(
+        snapshot.and_then(|snapshot| snapshot.selected_sources.as_ref()),
+    )
 }
 
 /// Plan 274 S1: advance Point one tick against the program scene (before
@@ -2833,18 +2937,18 @@ fn point_frame_for_tick(
     control: &crate::say_point::PointControl,
     focus_zoom: &crate::focus_zoom::FocusZoomControl,
     benchmark: bool,
-    takeover: bool,
     capturing: bool,
-    last_screen_frame_size: Option<(u32, u32)>,
+    last_screen_content: Option<crate::frame_store::ContentPlace>,
     snapshot: Option<&CompositorSceneSnapshot>,
 ) -> (Option<crate::say_point::PointFrame>, bool) {
     let now = Instant::now();
     let world = crate::say_point::PointWorld {
         scene: snapshot.and_then(|snapshot| snapshot.scene.as_ref()),
         hidden: state.screen_privacy.view().hidden,
-        takeover,
+        // As `point_world` reads it, so a mark and its reason agree.
+        takeover: snapshot.is_some_and(|snapshot| snapshot.active_screen.is_some()),
         benchmark,
-        pointer_readable: point_pointer_readable(focus_zoom),
+        pointer: point_pointer(focus_zoom, snapshot),
     };
     let result = control.tick(
         crate::say_point::PointTick {
@@ -2854,10 +2958,10 @@ fn point_frame_for_tick(
             capturing,
             now,
         },
-        |selection| crate::focus_zoom_pointer::read_pointer(selection, last_screen_frame_size),
+        |selection| crate::focus_zoom_pointer::read_pointer(selection, last_screen_content),
     );
-    if result.marking_changed || result.available_changed {
-        state.emit_event(crate::say_point::CHANGED_EVENT, control.status(world, now));
+    if result.marking_changed {
+        control.tell_mark(world, now, |status| emit_point_changed(state, status));
     }
     (result.frame, result.zoom_cut)
 }
@@ -2921,15 +3025,89 @@ fn point_canvas_mapping(
     background_drawn: bool,
     point: crate::focus_zoom::SourcePoint,
 ) -> Option<(f64, f64, bool)> {
-    let scene = snapshot.scene.as_ref()?;
-    let source = &scene.sources[crate::focus_zoom::base_source_index(scene)?];
+    let placement = base_source_placement(snapshot, canvas, screen, background_drawn)?;
+    let fit = placement.fit;
     let (width, height) = canvas;
+    let x = point.x * f64::from(placement.source_width);
+    let y = point.y * f64::from(placement.source_height);
+    let slack = 0.5;
+    let in_crop = x >= fit.source_x - slack
+        && y >= fit.source_y - slack
+        && x <= fit.source_x + fit.source_width + slack
+        && y <= fit.source_y + fit.source_height + slack;
+    let (canvas_x, canvas_y) = placement.to_canvas(x, y);
+    let on_canvas = (0.0..=f64::from(width)).contains(&canvas_x)
+        && (0.0..=f64::from(height)).contains(&canvas_y);
+    Some((canvas_x, canvas_y, in_crop && on_canvas))
+}
+
+/// The scene background's stage as this leg draws it: none unless the
+/// background's picture really renders.
+fn drawn_stage(
+    snapshot: &CompositorSceneSnapshot,
+    background_drawn: bool,
+) -> Option<BackgroundStage> {
+    let scene = snapshot.scene.as_ref()?;
     let margin = if background_drawn && scene.background.is_some() {
         background_stage_margin(scene.background.as_ref())
     } else {
         0.0
     };
-    let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
+    Some(BackgroundStage::for_scene(scene, &snapshot.layout, margin))
+}
+
+/// How a source's own pixels sit on the canvas, both ways.
+#[derive(Debug, Clone, Copy)]
+struct BasePlacement {
+    fit: SourceFit,
+    source_width: u32,
+    source_height: u32,
+    mirror_x: bool,
+}
+
+impl BasePlacement {
+    /// A source pixel on the canvas.
+    fn to_canvas(self, x: f64, y: f64) -> (f64, f64) {
+        let fit = &self.fit;
+        let canvas_x = fit.x as f64 + (x - fit.source_x) * f64::from(fit.width) / fit.source_width;
+        let canvas_y =
+            fit.y as f64 + (y - fit.source_y) * f64::from(fit.height) / fit.source_height;
+        (self.mirrored(canvas_x), canvas_y)
+    }
+
+    /// The part of the whole source, 0 to 1 across it, under a canvas pixel.
+    fn to_source(self, x: f64, y: f64) -> (f64, f64) {
+        let fit = &self.fit;
+        let x = fit.source_x
+            + (self.mirrored(x) - fit.x as f64) * fit.source_width / f64::from(fit.width);
+        let y = fit.source_y + (y - fit.y as f64) * fit.source_height / f64::from(fit.height);
+        (
+            x / f64::from(self.source_width),
+            y / f64::from(self.source_height),
+        )
+    }
+
+    fn mirrored(self, canvas_x: f64) -> f64 {
+        if self.mirror_x {
+            2.0 * self.fit.x as f64 + f64::from(self.fit.width) - canvas_x
+        } else {
+            canvas_x
+        }
+    }
+}
+
+/// Where the scene's base capture source lands on a `canvas`: Point maps
+/// source points onto it, Blind spots (plan 283) canvas points back.
+fn base_source_placement(
+    snapshot: &CompositorSceneSnapshot,
+    canvas: (u32, u32),
+    screen: Option<(u32, u32)>,
+    background_drawn: bool,
+) -> Option<BasePlacement> {
+    let scene = snapshot.scene.as_ref()?;
+    let source = &scene.sources[crate::focus_zoom::base_source_index(scene)?];
+    let (width, height) = canvas;
+    let stage = drawn_stage(snapshot, background_drawn)?;
     let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
     let rect = scene_source_rect_pixels(&transform, width, height)?;
     let options = scene_blit_options(
@@ -2958,21 +3136,12 @@ fn point_canvas_mapping(
         crop,
         options.pan,
     )?;
-    let x = point.x * f64::from(source_width);
-    let y = point.y * f64::from(source_height);
-    let slack = 0.5;
-    let in_crop = x >= fit.source_x - slack
-        && y >= fit.source_y - slack
-        && x <= fit.source_x + fit.source_width + slack
-        && y <= fit.source_y + fit.source_height + slack;
-    let mut canvas_x = fit.x as f64 + (x - fit.source_x) * f64::from(fit.width) / fit.source_width;
-    if options.mirror_x {
-        canvas_x = 2.0 * fit.x as f64 + f64::from(fit.width) - canvas_x;
-    }
-    let canvas_y = fit.y as f64 + (y - fit.source_y) * f64::from(fit.height) / fit.source_height;
-    let on_canvas = (0.0..=f64::from(width)).contains(&canvas_x)
-        && (0.0..=f64::from(height)).contains(&canvas_y);
-    Some((canvas_x, canvas_y, in_crop && on_canvas))
+    Some(BasePlacement {
+        fit,
+        source_width,
+        source_height,
+        mirror_x: options.mirror_x,
+    })
 }
 
 /// Plan 274 S4: how far a named thing's box is padded, in canvas pixels:
@@ -3762,13 +3931,26 @@ impl CompositorRuntime {
 
 /// Plan 269 (Neon review): after Hide screen, Show, or anything else that
 /// changes whether a zoom can run, settle it at once and tell the app. A
-/// hide must not leave a zoom armed to come back on Show.
+/// hide must not leave a zoom armed to come back on Show. Point's reason
+/// turns on the same things, so it is told here too (plan 274).
 pub async fn settle_focus_zoom(state: &AppState) {
+    state.compositor.lock().await.settle_and_tell(state);
+}
+
+fn emit_point_changed(state: &AppState, status: &crate::protocol::PointStatus) {
+    state.emit_event(crate::say_point::CHANGED_EVENT, status);
+}
+
+/// [`settle_focus_zoom`] for the `hides`th hide, which ends a zoom from
+/// before it even when the Show came before this got the compositor's lock (a
+/// start can hold it).
+pub async fn settle_focus_zoom_after_hide(state: &AppState, hides: u64) {
+    let compositor = state.compositor.lock().await;
     let hidden = state.screen_privacy.view().hidden;
-    let status = state.compositor.lock().await.settle_focus_zoom(hidden);
-    if let Some(status) = status {
-        state.emit_event(crate::focus_zoom::CHANGED_EVENT, status);
-    }
+    let zoom = compositor
+        .focus_zoom
+        .settle_after_hide(hides, compositor.focus_zoom_world(hidden));
+    compositor.tell_settled(state, hidden, zoom);
 }
 
 /// `compositor.focusZoom.set`: store the request and tell every client.
@@ -3776,12 +3958,15 @@ pub async fn set_focus_zoom(
     state: &AppState,
     params: crate::protocol::FocusZoomParams,
 ) -> crate::protocol::FocusZoomStatus {
-    let hidden = state.screen_privacy.view().hidden;
+    let privacy = state.screen_privacy.view();
+    let hidden = privacy.hidden;
     let status = {
         let compositor = state.compositor.lock().await;
+        // A hide since the last request ended that zoom, settled or not.
+        compositor.focus_zoom.end_asked_before(privacy.span);
         let available = compositor.focus_zoom_status(hidden).available;
         let next = next_focus_zoom_request(compositor.focus_zoom.request(), &params, available);
-        compositor.focus_zoom.set(next);
+        compositor.focus_zoom.set_after(privacy.span, next);
         let status = compositor.focus_zoom_status(hidden);
         compositor.focus_zoom.reported(&status);
         status
@@ -3813,10 +3998,11 @@ pub async fn set_focus_zoom_pointer_override(
         }),
         _ => None,
     };
-    let hidden = state.screen_privacy.view().hidden;
     let compositor = state.compositor.lock().await;
     compositor.focus_zoom.set_pointer_override(pointer);
-    compositor.focus_zoom_status(hidden)
+    // Point can mark with it where it can't find the real one.
+    compositor.settle_and_tell(state);
+    compositor.focus_zoom_status(state.screen_privacy.view().hidden)
 }
 
 impl CompositorRuntime {
@@ -3830,7 +4016,7 @@ impl CompositorRuntime {
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.active_screen.is_some()),
             benchmark: self.benchmark_scene.is_some(),
-            pointer_readable: point_pointer_readable(&self.focus_zoom),
+            pointer: point_pointer(&self.focus_zoom, self.scene.as_ref()),
         }
     }
 
@@ -3839,7 +4025,7 @@ impl CompositorRuntime {
     /// then (Neon review, #3282).
     pub(crate) fn point_marks_can_show(&self, hidden: bool) -> bool {
         crate::say_point::unavailable_reason(crate::say_point::PointWorld {
-            pointer_readable: true,
+            pointer: crate::focus_zoom_pointer::PointerPlatform::Readable,
             ..self.point_world(hidden)
         })
         .is_none()
@@ -3848,18 +4034,53 @@ impl CompositorRuntime {
     fn point_status(&self, hidden: bool) -> crate::protocol::PointStatus {
         self.point.status(self.point_world(hidden), Instant::now())
     }
+
+    /// Bring Focus zoom in line with the scene and Hide screen, and tell
+    /// clients what changed for it and for Point. Hide screen is read here,
+    /// with the runtime locked: read before the lock, a stop that waited
+    /// behind a hide would tell the state from before it (Neon review,
+    /// #3337).
+    pub(crate) fn settle_and_tell(&self, state: &AppState) {
+        let hidden = state.screen_privacy.view().hidden;
+        self.tell_settled(state, hidden, self.settle_focus_zoom(hidden));
+    }
+
+    /// Tell clients the Focus zoom status that was just settled, and settle
+    /// Point for the same `hidden`.
+    fn tell_settled(
+        &self,
+        state: &AppState,
+        hidden: bool,
+        zoom: Option<crate::protocol::FocusZoomStatus>,
+    ) {
+        if let Some(zoom) = zoom {
+            state.emit_event(crate::focus_zoom::CHANGED_EVENT, zoom);
+        }
+        self.point
+            .settle(self.point_world(hidden), Instant::now(), |status| {
+                emit_point_changed(state, status)
+            });
+    }
+
+    /// Tell every client Point's status (`point.changed`).
+    fn tell_point(&self, state: &AppState) -> crate::protocol::PointStatus {
+        let hidden = state.screen_privacy.view().hidden;
+        self.point
+            .tell(self.point_world(hidden), Instant::now(), |status| {
+                emit_point_changed(state, status)
+            })
+    }
 }
 
 /// Plan 274 S1: tell every client Point's status (`point.changed`).
 pub async fn emit_point_status(state: &AppState) {
-    let status = point_status(state).await;
-    state.emit_event(crate::say_point::CHANGED_EVENT, status);
+    state.compositor.lock().await.tell_point(state);
 }
 
 /// `point.get`.
 pub async fn point_status(state: &AppState) -> crate::protocol::PointStatus {
-    let hidden = state.screen_privacy.view().hidden;
-    state.compositor.lock().await.point_status(hidden)
+    let compositor = state.compositor.lock().await;
+    compositor.point_status(state.screen_privacy.view().hidden)
 }
 
 /// `point.set`: store the settings, bring Sidekick's listening in line
@@ -3884,9 +4105,7 @@ pub async fn set_point(
     }
     // One `point.changed` for the whole change (Neon review, #3278).
     crate::captions::sync_listen_for_point_quiet(state).await;
-    let status = point_status(state).await;
-    state.emit_event(crate::say_point::CHANGED_EVENT, &status);
-    status
+    state.compositor.lock().await.tell_point(state)
 }
 
 /// Why `point.mark` refused.
@@ -3903,9 +4122,8 @@ pub async fn point_mark(
     state: &AppState,
     params: crate::protocol::PointMarkParams,
 ) -> Result<crate::protocol::PointStatus, PointRefusal> {
-    let hidden = state.screen_privacy.view().hidden;
     let compositor = state.compositor.lock().await;
-    let status = compositor.point_status(hidden);
+    let status = compositor.point_status(state.screen_privacy.view().hidden);
     if let Some(reason) = status.unavailable_reason.clone() {
         return Err(PointRefusal {
             code: "point-unavailable",
@@ -3918,14 +4136,9 @@ pub async fn point_mark(
 
 /// `point.clear`: remove the mark now.
 pub async fn point_clear(state: &AppState) -> crate::protocol::PointStatus {
-    let hidden = state.screen_privacy.view().hidden;
-    let status = {
-        let compositor = state.compositor.lock().await;
-        compositor.point.clear();
-        compositor.point_status(hidden)
-    };
-    state.emit_event(crate::say_point::CHANGED_EVENT, &status);
-    status
+    let compositor = state.compositor.lock().await;
+    compositor.point.clear();
+    compositor.tell_point(state)
 }
 
 /// `test.point.utterance` (debug builds with the smoke switch only): hear
@@ -5286,6 +5499,8 @@ async fn start_synthetic_compositor_with_lifecycle(
             stop_rx.clone(),
             previous_scene_status.6,
         ));
+        // Any other run starts without a check's scene.
+        compositor.settle_and_tell(state);
     }
 
     spawn_compositor_health_supervisor(
@@ -6737,6 +6952,38 @@ impl CompositorRuntime {
     }
 }
 
+/// A scene that shows this live screen and nothing else.
+#[cfg(test)]
+pub(crate) async fn test_show_live_screen(
+    state: &AppState,
+    screen_id: &str,
+    video: &crate::protocol::VideoSettings,
+) {
+    let layout = crate::protocol::default_layout_settings();
+    let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
+        transition_ms: None,
+        sources: crate::protocol::SourceSelection {
+            screen_id: Some(screen_id.to_string()),
+            window_id: None,
+            camera_id: None,
+            microphone_id: None,
+            test_pattern: false,
+        },
+        layout: layout.clone(),
+        video: Some(video.clone()),
+        background: None,
+        protected_overlay_window_ids: Vec::new(),
+    });
+    state.compositor.lock().await.scene = Some(CompositorSceneSnapshot {
+        synthetic_hard_content: false,
+        selected_sources: None,
+        revision: 1,
+        scene: Some(scene),
+        layout,
+        active_screen: None,
+    });
+}
+
 pub async fn compositor_latest_frame_evidence(state: &AppState) -> Option<CompositorFrameEvidence> {
     state.compositor.lock().await.frame_evidence.back().copied()
 }
@@ -7293,13 +7540,9 @@ async fn update_compositor_scene_with_selection_and_prepare_hook(
         compositor.reap_editor_draft(now);
         // Plan 269 (Neon review): a scene without a screen ends a zoom now,
         // and a scene edit that changes whether one can run is told.
-        let zoom = compositor.settle_focus_zoom(state.screen_privacy.view().hidden);
-        (compositor.status.clone(), zoom)
+        compositor.settle_and_tell(state);
+        compositor.status.clone()
     };
-    let (status, zoom) = status;
-    if let Some(zoom) = zoom {
-        state.emit_event(crate::focus_zoom::CHANGED_EVENT, zoom);
-    }
     state.emit_event("compositor.status", status.clone());
     status
 }
@@ -7627,7 +7870,7 @@ impl CompositorRuntime {
         true
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(target_os = "windows")]
     pub(crate) fn windows_takeover_active(&self) -> bool {
         self.scene
             .as_ref()
@@ -7703,9 +7946,9 @@ impl CompositorRuntime {
     /// `source_render_edit`, which the CPU tick's Focus zoom never touches.
     /// This ticks Point and Focus zoom for one session tick, as the CPU tick
     /// does (Point first, so its Zoom look steers this tick's zoom), and
-    /// crops both legs the same way. A window capture is never placed on
-    /// Windows, so no frame size is needed. Returns Point's mark for this
-    /// tick too, which the session draws on each leg
+    /// crops both legs the same way. Windows captures whole displays only,
+    /// which fill their frame, so there is no place to pass. Returns Point's
+    /// mark for this tick too, which the session draws on each leg
     /// ([`windows_point_mark_draws`], plan 274 S5).
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn focus_zoomed_render_edit(
@@ -7719,7 +7962,6 @@ impl CompositorRuntime {
             &self.point,
             &self.focus_zoom,
             benchmark,
-            self.windows_takeover_active(),
             true,
             None,
             Some(&edit.primary),
@@ -8464,6 +8706,8 @@ async fn run_synthetic_compositor_loop(
     let mut repeated_frames = 0_u64;
     let mut late_pictures = LatePictures::default();
     let mut dropped_frames = 0_u64;
+    // Not yet added to the diagnostics: a window that can't publish keeps them.
+    let mut new_dropped_frames = 0_u64;
     let mut window_started_at = Instant::now();
     let mut previous_tick_at: Option<Instant> = None;
     let mut last_render_ms: Option<f64> = None;
@@ -8569,6 +8813,7 @@ async fn run_synthetic_compositor_loop(
                     if expected_frames > 1 {
                         skipped_intervals = expected_frames - 1;
                         dropped_frames = dropped_frames.saturating_add(skipped_intervals);
+                        new_dropped_frames = new_dropped_frames.saturating_add(skipped_intervals);
                         late_pictures.note_skipped(skipped_intervals);
                     }
                 }
@@ -9193,7 +9438,16 @@ async fn run_synthetic_compositor_loop(
                     }
                     let sources = latest_source_statuses.clone();
                     let frame_age_ms = if published.primary_published {
-                        compositor_frame_age_ms(&sources, fallback_frame_age_ms)
+                        compositor_frame_age_ms(
+                            &sources,
+                            live_sources
+                                .last_screen_confirmed_at
+                                // A picture held from the target before is
+                                // not the one this status is about.
+                                .filter(|_| live_sources.screen_frame_is_current())
+                                .map(|at| at.elapsed().as_millis() as u64),
+                            fallback_frame_age_ms,
+                        )
                     } else {
                         fallback_frame_age_ms
                     };
@@ -9288,7 +9542,7 @@ async fn run_synthetic_compositor_loop(
                             frame_age_ms,
                             repeated_frames,
                             late_pictures.per_second(elapsed),
-                            dropped_frames,
+                            std::mem::take(&mut new_dropped_frames),
                             p50,
                             p95,
                             p99,
@@ -12335,6 +12589,7 @@ fn publish_compositor_frame(
     let source_fetch_started_at = Instant::now();
     let scene_snapshot_started_at = Instant::now();
     render_cache.refresh_nonblocking(state);
+    live_sources.observe_privacy(state.screen_privacy.view());
     live_sources.adopt_for_scene(state, render_cache);
     let camera_identity = live_sources
         .camera
@@ -12400,12 +12655,11 @@ fn publish_compositor_frame(
         &render_cache.point,
         &render_cache.focus_zoom,
         render_cache.benchmark,
-        active_image_source.is_some(),
         render_cache.capture_leased,
         live_sources
             .last_screen_frame
             .as_ref()
-            .map(|frame| (frame.width, frame.height)),
+            .and_then(|frame| frame.content()),
         snapshot.as_ref(),
     );
     // Plan 269 S1: Focus zoom crops the base capture source of both legs,
@@ -12422,7 +12676,7 @@ fn publish_compositor_frame(
         live_sources
             .last_screen_frame
             .as_ref()
-            .map(|frame| (frame.width, frame.height)),
+            .and_then(|frame| frame.content()),
         snapshot,
         simulcast_snapshot,
     );
@@ -12591,6 +12845,11 @@ fn publish_compositor_frame(
         primary_screen_frame,
         published_at,
     );
+    let current_at = content_current_at(
+        captured_at,
+        primary_camera_frame.is_none() && primary_screen_frame.is_some(),
+        live_sources.screen_confirmed_at(primary_screen_frame),
+    );
     // Default to the platform-appropriate CPU state: on macOS, not reaching
     // the Metal path is a genuine fallback (kept honest with a reason below);
     // off macOS there is no Metal backend to fall back FROM, so the CPU
@@ -12710,6 +12969,24 @@ fn publish_compositor_frame(
             picture_drawn(background_image_source.as_ref()),
         ),
     );
+    // Plan 283: what the camera covers in this very picture, for the app's
+    // outline on the real screen. One atomic read while it is off.
+    if state.blind_spots.compositor_speaks() {
+        blind_spots::publish_for_tick(
+            state,
+            blind_spots::Tick {
+                snapshot: snapshot.as_ref(),
+                canvas: (width, height),
+                screen: primary_screen_frame.map(|frame| (frame.width, frame.height)),
+                content: primary_screen_frame.and_then(|frame| frame.content()),
+                camera: blind_spots::drawn_camera_size(primary_camera_frame),
+                background_drawn: picture_drawn(background_image_source.as_ref()),
+                paused: render_cache.benchmark
+                    || active_image_source.is_some()
+                    || blind_spots::gliding(render_cache.transition.as_ref(), Instant::now()),
+            },
+        );
+    }
     // What the primary leg draws above the scene: its compose reads these,
     // and so does the question of whether another leg repeats it (PH-01).
     let primary_draws = LegOverlayDraws {
@@ -12878,7 +13155,7 @@ fn publish_compositor_frame(
         return CompositorPublishResult {
             primary_published: false,
             held_unchanged: true,
-            fallback_frame_age_ms: captured_at.elapsed().as_millis() as u64,
+            fallback_frame_age_ms: current_at.elapsed().as_millis() as u64,
             fingerprint,
             compositor_backend: echo.compositor_backend,
             compositor_fallback_reason: echo.compositor_fallback_reason,
@@ -12888,6 +13165,7 @@ fn publish_compositor_frame(
             timings,
         };
     }
+    let held_before_ms = live_sources.unchanged.held_time().as_millis() as u32;
     // PH-01: set by the split stream leg below when what it draws this tick
     // is the program's picture, on the primary's canvas; otherwise why not.
     #[cfg(target_os = "macos")]
@@ -13090,7 +13368,8 @@ fn publish_compositor_frame(
                     .with_scene_flags(
                         render_cache.benchmark,
                         scene_shows_test_pattern_source(snapshot.as_ref()),
-                    ),
+                    )
+                    .with_held_before_ms(held_before_ms),
                 captured_at,
                 bytes,
             );
@@ -13615,10 +13894,20 @@ fn publish_compositor_frame(
         screen_sequence: fingerprint.screen,
         has_image_source,
         published_at,
+        content_current_at: current_at,
+        held_before_ms,
     };
+    // Whether a lease hands this picture out: it needs the evidence, and the
+    // committed scene.
+    let mut takeable = false;
     if primary_published
         && let Ok(mut compositor) = state.compositor.try_lock()
         && set_latest_frame_evidence_if_current_run(&mut compositor, run_id, evidence)
+        && {
+            let committed = compositor.status.scene_revision;
+            takeable = committed.is_none() || committed == evidence.scene_revision;
+            true
+        }
         && let Some(receipt) = compositor.source_edit_receipt.as_ref()
         && compositor
             .native_source_output_authority
@@ -13679,6 +13968,16 @@ fn publish_compositor_frame(
             }
         }
     }
+    if primary_published {
+        let waiting = live_sources
+            .leg_screen_holds
+            .primary
+            .waiting_since
+            .is_some();
+        live_sources
+            .unchanged
+            .picture_out(published_at, takeable, waiting);
+    }
     let (fallback_frame_age_ms, fingerprint) = if retain_previous_native_frame {
         let age = frame_store
             .lock()
@@ -13700,7 +13999,7 @@ fn publish_compositor_frame(
             }),
         )
     } else {
-        (captured_at.elapsed().as_millis() as u64, fingerprint)
+        (current_at.elapsed().as_millis() as u64, fingerprint)
     };
     if primary_published && !retain_previous_native_frame {
         live_sources.unchanged.published(
@@ -13806,6 +14105,22 @@ fn compositor_frame_content_captured_at(
         .map(|frame| frame.captured_at)
         .or_else(|| screen_frame.map(|frame| frame.captured_at))
         .unwrap_or(fallback)
+}
+
+/// When the picture was last known to be what its source shows. A screen that
+/// doesn't change sends no new picture, so the age of its last one is no
+/// delay: the capture's own word that nothing changed is. A capture that hangs
+/// says nothing, so its picture keeps ageing and still reads as late. Only
+/// ScreenCaptureKit gives that word; everywhere else this is the capture time.
+fn content_current_at(
+    captured_at: Instant,
+    from_screen: bool,
+    screen_confirmed_at: Option<Instant>,
+) -> Instant {
+    match screen_confirmed_at {
+        Some(confirmed_at) if from_screen => captured_at.max(confirmed_at),
+        _ => captured_at,
+    }
 }
 
 /// Compose and publish one auxiliary leg (the split stream leg, an ISO leg,
@@ -15084,6 +15399,7 @@ fn try_update_compositor_frame_progress(
         metal_target_iosurface_id: compositor.status.metal_target_iosurface_id,
         metal_target_width: compositor.status.metal_target_width,
         metal_target_height: compositor.status.metal_target_height,
+        held_before_ms: None,
         updated_at: compositor.status.updated_at.clone(),
     })
 }
@@ -15236,10 +15552,24 @@ fn try_compositor_source_statuses(
     Some(sources)
 }
 
-fn compositor_frame_age_ms(sources: &[CompositorSourceStatus], fallback: u64) -> u64 {
+/// The oldest source of the picture. A still screen is as old as the
+/// capture's last word on it ([`content_current_at`]).
+fn compositor_frame_age_ms(
+    sources: &[CompositorSourceStatus],
+    screen_confirmed_age_ms: Option<u64>,
+    fallback: u64,
+) -> u64 {
     sources
         .iter()
-        .filter_map(|source| source.frame_age_ms)
+        .filter_map(|source| {
+            let age = source.frame_age_ms?;
+            Some(match (&source.kind, screen_confirmed_age_ms) {
+                (CompositorSourceKind::Screen | CompositorSourceKind::Window, Some(confirmed)) => {
+                    age.min(confirmed)
+                }
+                _ => age,
+            })
+        })
         .max()
         .unwrap_or(fallback)
 }
@@ -18546,6 +18876,169 @@ mod tests {
             scene: Some(scene),
             layout,
             active_screen: None,
+        }
+    }
+
+    /// Load `sources` as the app does while nothing records
+    /// (`scene.load_from_capture_config`).
+    async fn load_idle(state: &AppState, sources: &SourceSelection) {
+        let picked = test_scene_snapshot_with_selection(LayoutPreset::ScreenOnly, sources.clone());
+        crate::live_layout::commit_idle_scene_with_layout(
+            state,
+            &picked.scene.expect("a scene"),
+            picked.layout,
+            None,
+            sources,
+        )
+        .await
+        .expect("an idle load");
+    }
+
+    /// Whose pointer the next tick reads, for Focus zoom and for the Point
+    /// here key: the two sources asked for.
+    async fn pointer_read_over(state: &AppState) -> [Option<SourceSelection>; 2] {
+        let compositor = state.compositor.lock().await;
+        let snapshot = compositor.scene.clone();
+        let zoom = crate::focus_zoom::FocusZoomControl::default();
+        zoom.set(crate::focus_zoom::FocusZoomRequest {
+            on: true,
+            ..Default::default()
+        });
+        let mut zoomed = None;
+        focus_zoom_legs(
+            &zoom,
+            false,
+            PointZoom::default(),
+            snapshot.clone(),
+            None,
+            Instant::now(),
+            |selection| {
+                zoomed = Some(selection.clone());
+                None
+            },
+        );
+        let point = crate::say_point::PointControl::default();
+        point.press(None);
+        let mut pointed = None;
+        point.tick(
+            crate::say_point::PointTick {
+                world: crate::say_point::PointWorld {
+                    pointer: crate::focus_zoom_pointer::PointerPlatform::Readable,
+                    ..compositor.point_world(false)
+                },
+                selection: snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.selected_sources.as_ref()),
+                pointer_override: None,
+                capturing: false,
+                now: Instant::now(),
+            },
+            |selection| {
+                pointed = Some(selection.clone());
+                None
+            },
+        );
+        [zoomed, pointed]
+    }
+
+    fn picked(screen: Option<&str>, window: Option<&str>) -> SourceSelection {
+        SourceSelection {
+            screen_id: screen.map(ToString::to_string),
+            window_id: window.map(ToString::to_string),
+            camera_id: None,
+            microphone_id: None,
+            test_pattern: false,
+        }
+    }
+
+    /// Lab check (plan 274): while nothing recorded, the scene never said
+    /// which screen or window it showed. Focus zoom and Point had no pointer
+    /// in the Preview before the first session, and the last session's
+    /// screen after it.
+    #[tokio::test]
+    async fn an_idle_scene_reads_the_pointer_over_what_it_shows() {
+        let state = test_state();
+        let first = picked(Some("screen:1"), None);
+        load_idle(&state, &first).await;
+        let over = |sources: &SourceSelection| [Some(sources.clone()), Some(sources.clone())];
+        assert_eq!(pointer_read_over(&state).await, over(&first), "no session");
+
+        // A session on another screen, then the app's own pick again.
+        let session = picked(Some("screen:2"), None);
+        let recorded =
+            test_scene_snapshot_with_selection(LayoutPreset::ScreenOnly, session.clone());
+        let revision = state
+            .compositor
+            .lock()
+            .await
+            .status
+            .scene_revision
+            .unwrap_or(0)
+            + 1;
+        update_compositor_scene_with_selected_sources(
+            &state,
+            CompositorSceneUpdateParams {
+                revision,
+                scene: recorded.scene,
+                layout: recorded.layout,
+                active_screen: None,
+                transition_ms: None,
+            },
+            &session,
+        )
+        .await;
+        assert_eq!(pointer_read_over(&state).await, over(&session));
+        load_idle(&state, &first).await;
+        assert_eq!(pointer_read_over(&state).await, over(&first), "after one");
+
+        // Another screen, then a window, picked in the scene.
+        for next in [
+            picked(Some("screen:3"), None),
+            picked(None, Some("window:1")),
+        ] {
+            load_idle(&state, &next).await;
+            assert_eq!(pointer_read_over(&state).await, over(&next));
+        }
+
+        // Moving something in the scene is not a pick: it keeps the source.
+        let scene = state.scene.lock().await.clone();
+        crate::live_layout::commit_scene_with_current_layout(&state, &scene)
+            .await
+            .expect("an edit");
+        let window = picked(None, Some("window:1"));
+        assert_eq!(pointer_read_over(&state).await, over(&window));
+    }
+
+    /// A screen or window that disappears leaves the app's pick (it comes
+    /// back as `wanted…` or a stand-in), so the next load must drop it here.
+    #[tokio::test]
+    async fn an_idle_source_that_disappears_is_not_kept() {
+        let state = test_state();
+        for gone in [
+            picked(Some("screen:1"), None),
+            picked(None, Some("window:1")),
+        ] {
+            load_idle(&state, &gone).await;
+            assert_eq!(
+                pointer_read_over(&state).await,
+                [Some(gone.clone()), Some(gone)]
+            );
+            // Nothing stands in for it: the scene keeps an empty screen, and
+            // there is no pointer to read over that on any system.
+            let nothing = picked(None, None);
+            load_idle(&state, &nothing).await;
+            assert_eq!(
+                pointer_read_over(&state).await,
+                [Some(nothing.clone()), Some(nothing.clone())]
+            );
+            assert!(crate::focus_zoom_pointer::read_pointer(&nothing, None).is_none());
+            // Another screen stands in for it.
+            let stand_in = picked(Some("screen:2"), None);
+            load_idle(&state, &stand_in).await;
+            assert_eq!(
+                pointer_read_over(&state).await,
+                [Some(stand_in.clone()), Some(stand_in)]
+            );
         }
     }
 
@@ -24154,11 +24647,218 @@ mod tests {
         assert_eq!(named, expected);
     }
 
+    /// Point places the pointer where Focus zoom does: not over a window
+    /// shared on Linux, where it marked nothing and gave no reason.
+    #[test]
+    fn point_and_focus_zoom_place_the_pointer_alike() {
+        use crate::focus_zoom_pointer::{PointerPlatform, availability, availability_for};
+        let focus_zoom = crate::focus_zoom::FocusZoomControl::default();
+        let mut shared = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen:1"), None);
+        let sources = shared.selected_sources.as_mut().expect("sources");
+        sources.window_id = Some("window:portal:1".to_string());
+        let placed = point_pointer(&focus_zoom, Some(&shared));
+        assert_eq!(placed, availability_for(shared.selected_sources.as_ref()));
+        if cfg!(target_os = "linux") {
+            assert_ne!(placed, PointerPlatform::Readable);
+        } else {
+            assert_eq!(placed, availability());
+        }
+        focus_zoom.set_pointer_override(Some(crate::focus_zoom::SourcePoint { x: 0.5, y: 0.5 }));
+        assert_eq!(
+            point_pointer(&focus_zoom, Some(&shared)),
+            PointerPlatform::Readable
+        );
+    }
+
+    /// Lab check: a window picked while nothing draws. The app hears Point's
+    /// new reason with the scene, not on a later tick.
+    #[tokio::test]
+    async fn an_idle_scene_tells_points_new_reason() {
+        let state = test_state();
+        let before = point_status(&state).await;
+        assert_eq!(
+            before.unavailable_reason.as_deref(),
+            Some(crate::say_point::NO_SCREEN_REASON)
+        );
+        let mut events = state.events.subscribe();
+        load_idle(&state, &picked(None, Some("window:portal:window"))).await;
+        load_idle(&state, &picked(None, Some("window:portal:other"))).await;
+        let after = point_status(&state).await;
+        assert_ne!(after.unavailable_reason, before.unavailable_reason);
+        assert_eq!(after.available, focus_zoom_status(&state).await.available);
+        // Told once: the second window changes nothing for Point.
+        let told = point_reasons(&mut events);
+        assert_eq!(told, [serde_json::json!(after.unavailable_reason)]);
+    }
+
+    /// The reasons told in `point.changed` since the last call.
+    fn point_reasons(
+        events: &mut broadcast::Receiver<crate::protocol::ServerEvent>,
+    ) -> Vec<serde_json::Value> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.event == crate::say_point::CHANGED_EVENT)
+            .map(|event| event.payload["unavailableReason"].clone())
+            .collect()
+    }
+
+    /// Neon review (#3337): a stop, or anything else that settles, can wait
+    /// for the runtime while the screen is hidden. It must tell the hidden
+    /// screen, not the one from before it waited.
+    #[tokio::test]
+    async fn a_settle_that_waited_behind_a_hide_tells_the_hidden_screen() {
+        let state = test_state();
+        load_idle(&state, &picked(Some("screen:1"), None)).await;
+        point_status(&state).await;
+        let mut events = state.events.subscribe();
+        let runtime = state.compositor.lock().await;
+        let waiting = settle_focus_zoom(&state);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        state
+            .screen_privacy
+            .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+        drop(runtime);
+        waiting.await;
+        let hidden = serde_json::json!(crate::say_point::HIDDEN_REASON);
+        assert_eq!(point_reasons(&mut events), [hidden]);
+    }
+
+    /// Hide screen and Show tell Point's reason at once, with nothing drawing.
+    #[tokio::test]
+    async fn the_hide_command_tells_points_reason_without_a_tick() {
+        let state = test_state();
+        load_idle(&state, &picked(Some("screen:1"), None)).await;
+        let before = point_status(&state).await;
+        let mut events = state.events.subscribe();
+        for (method, params, reason) in [
+            (
+                "screen.hide",
+                serde_json::json!({ "reason": "you" }),
+                serde_json::json!(crate::say_point::HIDDEN_REASON),
+            ),
+            (
+                "screen.show",
+                serde_json::json!({}),
+                serde_json::json!(before.unavailable_reason),
+            ),
+        ] {
+            let command = serde_json::from_value(serde_json::json!({
+                "id": method, "method": method, "params": params,
+            }))
+            .expect("a command");
+            crate::screen_privacy_rpc::apply(&state, command)
+                .finish(&state)
+                .await;
+            assert_eq!(point_reasons(&mut events), [reason], "{method}");
+        }
+    }
+
+    /// The debug pointer finds what the real one can't, and the app hears.
+    #[tokio::test]
+    async fn the_debug_pointer_settles_points_reason() {
+        let state = test_state();
+        load_idle(&state, &picked(None, Some("window:portal:window"))).await;
+        let before = point_status(&state).await;
+        let mut events = state.events.subscribe();
+        let params = |x, y| crate::protocol::FocusZoomPointerParams { x, y };
+        set_focus_zoom_pointer_override(&state, params(Some(0.5), Some(0.5))).await;
+        assert!(point_status(&state).await.available);
+        set_focus_zoom_pointer_override(&state, params(None, None)).await;
+        let told = point_reasons(&mut events);
+        if before.available {
+            assert!(told.is_empty());
+        } else {
+            let again = serde_json::json!(before.unavailable_reason);
+            assert_eq!(told, [serde_json::Value::Null, again]);
+        }
+    }
+
+    /// The `point.notFound` payloads sent since the last call.
+    fn private_lines(
+        events: &mut broadcast::Receiver<crate::protocol::ServerEvent>,
+    ) -> Vec<serde_json::Value> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.event == crate::say_point_ocr::NOT_FOUND_EVENT)
+            .map(|event| event.payload)
+            .collect()
+    }
+
+    /// A read that ran out of time tells the creator, on every system, and
+    /// says nothing once no mark could show or the screen was hidden.
+    #[tokio::test]
+    async fn a_read_out_of_time_says_so_only_while_a_mark_could_show() {
+        use crate::say_point_match::{NameQuery, Place};
+        use crate::say_point_ocr::{Named, out_of_time};
+        let state = test_state();
+        let point = state.compositor.lock().await.point.clone();
+        let mut events = state.events.subscribe();
+        let save = NameQuery {
+            words: vec!["save".to_string()],
+            ..NameQuery::default()
+        };
+        // Names are off.
+        assert_eq!(
+            out_of_time(&state, &point, &save, true, true).await,
+            Named::Ignored
+        );
+        point.set(&crate::protocol::PointSetParams {
+            enabled: Some(true),
+            listen: Some(crate::protocol::PointListen::PointingAndNames),
+            ..Default::default()
+        });
+        // No screen is on air.
+        assert_eq!(
+            out_of_time(&state, &point, &save, true, true).await,
+            Named::OffAir
+        );
+        state.compositor.lock().await.scene = Some(test_scene_snapshot(
+            LayoutPreset::ScreenOnly,
+            Some("screen:1"),
+            None,
+        ));
+        // The screen was hidden during the read.
+        assert_eq!(
+            out_of_time(&state, &point, &save, false, true).await,
+            Named::Refused(crate::screen_frames::Refused::Hidden)
+        );
+        // The reader still warmed up: the text was not to blame.
+        assert_eq!(
+            out_of_time(&state, &point, &save, true, false).await,
+            Named::TooSlow
+        );
+        assert!(private_lines(&mut events).is_empty());
+        let said = |say_where: bool| serde_json::json!({ "words": "save", "outOfTime": true, "sayWhere": say_where });
+        assert_eq!(
+            out_of_time(&state, &point, &save, true, true).await,
+            Named::TooSlow
+        );
+        // Only Linux reads less when told where.
+        let helps = cfg!(target_os = "linux");
+        assert_eq!(private_lines(&mut events), [said(helps)]);
+        let at_the_top = NameQuery {
+            place: Some(Place::Top),
+            ..save
+        };
+        out_of_time(&state, &point, &at_the_top, true, true).await;
+        assert_eq!(private_lines(&mut events), [said(false)]);
+    }
+
     /// A state for Point's names on Linux: the word reader's files in a store
     /// of its own, and a fixture capture with the terminal shot on air (the
     /// lab has no screen share portal). The folder is the caller's to remove.
     #[cfg(target_os = "linux")]
     async fn a_screen_to_name_on_linux(name: &str) -> (AppState, std::path::PathBuf) {
+        let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
+        let shot = image::load_from_memory(png).unwrap().to_rgba8();
+        a_picture_to_name_on_linux(name, shot).await
+    }
+
+    /// [`a_screen_to_name_on_linux`] with `shot` on the screen.
+    #[cfg(target_os = "linux")]
+    async fn a_picture_to_name_on_linux(
+        name: &str,
+        mut shot: image::RgbaImage,
+    ) -> (AppState, std::path::PathBuf) {
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../models/manifest.json")).unwrap();
         let model = manifest["models"]
@@ -24184,8 +24884,6 @@ mod tests {
         state.models = crate::model_store::ModelStore::beside(&data.join("videorc.db"), |_| {});
 
         let screen = "screen:portal:1";
-        let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
-        let mut shot = image::load_from_memory(png).unwrap().to_rgba8();
         shot.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
         let video = VideoSettings {
             preset: VideoPreset::Custom,
@@ -24240,6 +24938,15 @@ mod tests {
         }
     }
 
+    /// [`say_until_not`] with all the time a slow machine needs to read: for
+    /// what a name does. `a_warm_read_alone_is_in_budget` is for how fast.
+    #[cfg(target_os = "linux")]
+    async fn say_unhurried(state: &AppState, text: &str, not: &[&str]) -> String {
+        crate::say_point_ocr::TEST_BUDGET
+            .scope(Duration::from_secs(20), say_until_not(state, text, not))
+            .await
+    }
+
     /// Plan 274 S5 on Linux, from what is said to the mark: the model from
     /// the store, the capture's frame, the read, the match.
     #[cfg(target_os = "linux")]
@@ -24251,7 +24958,7 @@ mod tests {
         // The first phrase may come while the model still loads.
         let error = "the mismatched types error";
         assert_eq!(
-            say_until_not(&state, error, &["TooSlow", "Failed"]).await,
+            say_unhurried(&state, error, &["TooSlow", "Failed"]).await,
             "Marked"
         );
         let point = state.compositor.lock().await.point.clone();
@@ -24260,13 +24967,55 @@ mod tests {
         // What is not on the screen marks nothing.
         point.clear();
         assert_eq!(
-            say_until_not(&state, "the frobnicate button", &[]).await,
+            say_unhurried(&state, "the frobnicate button", &[]).await,
             "NotFound"
         );
         // A model that was removed is not read with (`models.remove`).
         state.models.remove(crate::say_point_ocr::MODEL).await;
         crate::say_point_ocr::warm(&state);
-        assert_eq!(say_until_not(&state, error, &["Marked"]).await, "Failed");
+        assert_eq!(say_unhurried(&state, error, &["Marked"]).await, "Failed");
+        set_names(&state, false).await;
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// A screen full of small text is too much to read in time: nothing is
+    /// marked, and the creator is told to say where.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "timed: run it alone"]
+    async fn a_full_screen_on_linux_says_it_ran_out_of_time() {
+        // The terminal's text at half its size, all over the screen.
+        let png = include_bytes!("../tests/fixtures/point/terminal-error-1080p.png");
+        let shot = image::load_from_memory(png).unwrap().to_rgba8();
+        let text = image::imageops::crop_imm(&shot, 0, 0, 760, 400).to_image();
+        let text = image::imageops::resize(&text, 380, 200, image::imageops::FilterType::Triangle);
+        let mut full = image::RgbaImage::new(shot.width(), shot.height());
+        image::imageops::tile(&mut full, &text);
+        let (state, data) = a_picture_to_name_on_linux("point-full", full).await;
+        set_names(&state, true).await;
+        // The model is loaded and warm before the phrase that counts.
+        assert_eq!(
+            say_unhurried(&state, "the save button", &["TooSlow", "Failed"]).await,
+            "NotFound"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut events = state.events.subscribe();
+        let started = Instant::now();
+        assert_eq!(
+            say_until_not(&state, "the save button", &[]).await,
+            "TooSlow"
+        );
+        let took = started.elapsed();
+        assert_eq!(
+            private_lines(&mut events),
+            [serde_json::json!({ "words": "save", "outOfTime": true, "sayWhere": true })]
+        );
+        let started = Instant::now();
+        let heard = say_until_not(&state, "the save button at the top", &[]).await;
+        println!(
+            "A full screen: gave up after {took:?}; its top third: {heard} after {:?}",
+            started.elapsed()
+        );
         set_names(&state, false).await;
         let _ = std::fs::remove_dir_all(data);
     }
@@ -24294,7 +25043,7 @@ mod tests {
         let before = held();
         set_names(&state, true).await;
         assert_eq!(
-            say_until_not(&state, error, &["TooSlow", "Failed"]).await,
+            say_unhurried(&state, error, &["TooSlow", "Failed"]).await,
             "Marked"
         );
         let on = settled().await;
@@ -24448,7 +25197,7 @@ mod tests {
         sequence: u64,
         live_sources: &mut CompositorLiveSources,
         render_cache: &mut CompositorRenderCache,
-    ) {
+    ) -> CompositorPublishResult {
         publish_compositor_frame(
             state,
             "metadata-preview-picture-test",
@@ -24473,7 +25222,76 @@ mod tests {
             ChatOverlayLegs::OFF,
             LiveBackgroundLeg::unmeasured(&mut None),
             ProgramLeg::off(&mut ProgramLegState::default()),
+        )
+    }
+
+    /// A live source that hangs sends the same picture for ever, just like a
+    /// still one, so its ticks are held too, and count as held on purpose. The hold must never make it look
+    /// healthy: every tick, held or not, reports how old the picture is, and
+    /// the source's delivery count stands still (Health and recovery read
+    /// these).
+    /// Only macOS holds a picture; elsewhere each tick publishes it again.
+    #[tokio::test]
+    async fn a_hung_live_source_is_never_hidden_by_a_held_picture() {
+        const SCREEN: &str = "screen:screencapturekit:hung";
+        let state = test_state();
+        let video = tiny_video();
+        crate::preview_screen::test_install_live_screen_generation(&state, SCREEN, 7, 1, &video)
+            .await;
+        // The capture's last picture came nine seconds ago.
+        let picture = vec![200; (video.width * video.height * 4) as usize];
+        let captured_at = Instant::now() - Duration::from_secs(9);
+        assert!(
+            crate::preview_screen::test_publish_screen_bgra(&state, 2, picture, captured_at).await
         );
+        test_show_live_screen(&state, SCREEN, &video).await;
+        state.compositor.lock().await.run_id = Some("metadata-preview-picture-test".to_string());
+        let mut live_sources = CompositorLiveSources::refresh(&state).await;
+        live_sources.unchanged = unchanged_tick::UnchangedTicks::enabled_for_test();
+        let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+        let mut tick = async |sequence: u64| {
+            let result = publish_native_preview_tick_without_gpu(
+                &state,
+                sequence,
+                &mut live_sources,
+                &mut render_cache,
+            )
+            .await;
+            (
+                result.held_unchanged,
+                result.fallback_frame_age_ms,
+                live_sources.fetch_stats().screen_fresh_serves,
+            )
+        };
+
+        let (held, age_ms, _) = tick(1).await;
+        assert!(!held && age_ms >= 9_000, "{age_ms} ms");
+        for sequence in 2..5 {
+            let hung_for = captured_at.elapsed().as_millis() as u64;
+            let (held, age_ms, fresh) = tick(sequence).await;
+            assert_eq!(held, cfg!(target_os = "macos"), "tick {sequence}");
+            assert!(age_ms >= hung_for, "tick {sequence}: {age_ms} ms");
+            // The first read of the picture counts from the second tick on.
+            assert_eq!(fresh, 1, "tick {sequence} counted a delivery");
+        }
+        // What the Preview is handed says so too.
+        let evidence = compositor_latest_frame_evidence(&state)
+            .await
+            .expect("a published picture");
+        assert!(evidence.content_current_at.elapsed() >= Duration::from_secs(9));
+
+        // Only the capture's own word makes the picture current, and once it
+        // falls silent the delay grows from that word.
+        let said_at = Instant::now() - Duration::from_secs(2);
+        crate::preview_screen::test_confirm_screen_current(&state, said_at).await;
+        for sequence in 5..8 {
+            let silent_for = said_at.elapsed().as_millis() as u64;
+            let (_, age_ms, _) = tick(sequence).await;
+            assert!(
+                (silent_for..5_000).contains(&age_ms),
+                "tick {sequence}: {age_ms} ms"
+            );
+        }
     }
 
     fn latest_frame_bytes_len(store: &CompositorFrameStore) -> usize {
@@ -24484,6 +25302,114 @@ mod tests {
             .expect("native preview frame")
             .bytes
             .len()
+    }
+
+    /// The picture itself says how long the one before it was held, and says it
+    /// once.
+    #[tokio::test]
+    async fn a_picture_carries_the_time_the_one_before_it_was_held() {
+        let state = test_state();
+        let mut live_sources = CompositorLiveSources::default();
+        live_sources
+            .unchanged
+            .set_held_time_for_test(Duration::from_millis(967));
+        let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+        let store = compositor_frame_store(&state).await;
+        for (sequence, held_before_ms) in [(1, 967), (2, 0)] {
+            publish_native_preview_tick_without_gpu(
+                &state,
+                sequence,
+                &mut live_sources,
+                &mut render_cache,
+            )
+            .await;
+            let picture = store.lock().unwrap().latest().expect("a picture");
+            assert_eq!(picture.sequence, sequence);
+            assert_eq!(picture.metadata.held_before_ms(), held_before_ms);
+        }
+    }
+
+    /// A window swap (the Mac check of #3354; a screen takes the same path): the
+    /// scene names the next window
+    /// before its capture delivers, so the compositor keeps drawing the old
+    /// scene, and the app is refused those pictures. The first picture of the
+    /// new scene says that the app waited on purpose, or Health reads the wait
+    /// as "Slow display".
+    #[tokio::test]
+    async fn the_wait_for_a_swapped_window_is_no_gap_of_the_apps() {
+        use super::preview_frame_lease::select_presented_frame;
+        const RUN: &str = "metadata-preview-picture-test";
+        const OLD: &str = "screen:screencapturekit:old";
+        const NEW: &str = "screen:screencapturekit:new";
+        let state = test_state();
+        let video = tiny_video();
+        let commit = async |window: &str, revision: u64| {
+            test_show_live_screen(&state, window, &video).await;
+            let mut compositor = state.compositor.lock().await;
+            compositor.run_id = Some(RUN.to_string());
+            compositor.scene.as_mut().unwrap().revision = revision;
+            compositor.status.scene_revision = Some(revision);
+        };
+        let deliver = async |window: &str, generation: u64| {
+            crate::preview_screen::test_install_live_screen_generation(
+                &state, window, generation, 1, &video,
+            )
+            .await;
+        };
+        // The picture of this tick, if the app gets it for the committed scene.
+        let taken = async |revision: u64| {
+            let compositor = state.compositor.lock().await;
+            select_presented_frame(&compositor, RUN, Some(revision)).map(|(_, evidence)| evidence)
+        };
+
+        deliver(OLD, 1).await;
+        commit(OLD, 1).await;
+        let mut live_sources = CompositorLiveSources::refresh(&state).await;
+        live_sources.unchanged = unchanged_tick::UnchangedTicks::enabled_for_test();
+        let mut tick = async |sequence: u64| {
+            let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+            publish_native_preview_tick_without_gpu(
+                &state,
+                sequence,
+                &mut live_sources,
+                &mut render_cache,
+            )
+            .await;
+        };
+        tick(1).await;
+        let first = taken(1).await.expect("the old window's picture");
+        assert_eq!(first.held_before_ms, 0);
+
+        // The next window is picked, and its capture has not delivered yet.
+        commit(NEW, 2).await;
+        let mut waited = Duration::ZERO;
+        let mut last_tick_at = first.published_at;
+        for sequence in 2..7 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tick(sequence).await;
+            assert!(taken(2).await.is_none(), "tick {sequence}");
+            let evidence = compositor_latest_frame_evidence(&state).await.unwrap();
+            assert_eq!(
+                (evidence.sequence, evidence.scene_revision),
+                (sequence, Some(1))
+            );
+            waited += evidence
+                .published_at
+                .duration_since(last_tick_at)
+                .min(Duration::from_millis(100));
+            last_tick_at = evidence.published_at;
+        }
+
+        // It delivers: the first picture carries the wait, the next doesn't.
+        deliver(NEW, 2).await;
+        tick(7).await;
+        let new = taken(2).await.expect("the new window's picture");
+        assert!(waited >= Duration::from_millis(100));
+        assert_eq!(u128::from(new.held_before_ms), waited.as_millis());
+        commit(NEW, 3).await;
+        tick(8).await;
+        let next = taken(3).await.expect("one more picture");
+        assert_eq!(next.held_before_ms, 0);
     }
 
     // C5 (Linux idle): the no-GPU native preview publishes metadata frames
@@ -25715,27 +26641,11 @@ mod tests {
         assert!(sources.latest_screen_frame(true).is_some());
         assert!(!sources.take_late_read(), "the read got the newest picture");
         let source = sources.screen.clone().expect("screen source");
-        let frame_captured_at = |captured_at| {
-            crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
-                storage: crate::frame_store::FrameStorage::untracked(),
-                sequence: 1,
-                width: 1,
-                height: 1,
-                pixel_format: PreviewScreenPixelFormat::Bgra8,
-                metadata: (),
-                bytes: vec![0, 0, 0, 255],
-                source_iosurface: None,
-                source_pixel_buffer: None,
-                source_d3d11_texture: None,
-                recycle_pool: None,
-                captured_at,
-            })
-        };
 
         // Dated ahead, so a slow test machine never ages it into a blocking
         // read, which would wait for the lock held right here.
         sources.last_screen_frame =
-            Some(frame_captured_at(Instant::now() + Duration::from_secs(60)));
+            Some(tiny_screen_frame(Instant::now() + Duration::from_secs(60)));
         let publishing = source.hold_store_for_test();
         assert!(sources.latest_screen_frame(true).is_some());
         drop(publishing);
@@ -25743,7 +26653,7 @@ mod tests {
         assert!(!sources.take_late_read(), "a late read counts for one tick");
 
         // An older picture: the tick waits for the lock and gets the newest.
-        sources.last_screen_frame = Some(frame_captured_at(
+        sources.last_screen_frame = Some(tiny_screen_frame(
             Instant::now() - COMPOSITOR_LIVE_SOURCE_CONTENDED_RECOVERY_AFTER * 2,
         ));
         let (locked, is_locked) = std::sync::mpsc::channel();
@@ -25757,6 +26667,93 @@ mod tests {
         assert!(sources.latest_screen_frame(true).is_some());
         capture.join().expect("capture thread");
         assert!(!sources.take_late_read(), "the miss was made good");
+    }
+
+    fn tiny_screen_frame(captured_at: Instant) -> FrameHandle<PreviewScreenPixelFormat> {
+        crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
+            storage: crate::frame_store::FrameStorage::untracked(),
+            sequence: 1,
+            width: 1,
+            height: 1,
+            pixel_format: PreviewScreenPixelFormat::Bgra8,
+            metadata: (),
+            bytes: vec![0, 0, 0, 255],
+            source_iosurface: None,
+            source_pixel_buffer: None,
+            source_d3d11_texture: None,
+            recycle_pool: None,
+            captured_at,
+        })
+    }
+
+    /// The Preview's delay on a screen that doesn't change: the age of its
+    /// last picture read as lag ("App busy"). The capture's word that nothing
+    /// changed counts instead, and a capture that hangs gives none.
+    #[tokio::test]
+    async fn a_still_screen_is_no_delay_but_a_hung_capture_is() {
+        let state = test_state();
+        crate::preview_screen::test_install_live_screen_generation(
+            &state,
+            "screen:screencapturekit:still",
+            7,
+            41,
+            &tiny_video(),
+        )
+        .await;
+        let mut sources = CompositorLiveSources::refresh(&state).await;
+        let read = |sources: &mut CompositorLiveSources| {
+            sources.latest_screen_frame(true).expect("a picture");
+            sources.last_screen_confirmed_at
+        };
+        // The last picture is a minute old, and nothing vouches for it.
+        let now = Instant::now() + Duration::from_secs(60);
+        let captured_at = now - Duration::from_secs(60);
+        let delay =
+            |confirmed_at| now.duration_since(content_current_at(captured_at, true, confirmed_at));
+        assert_eq!(delay(read(&mut sources)), Duration::from_secs(60));
+
+        // Idle callbacks keep coming: as late as the last of them.
+        for age_ms in [2_000, 20] {
+            let said_at = now - Duration::from_millis(age_ms);
+            crate::preview_screen::test_confirm_screen_current(&state, said_at).await;
+            assert_eq!(delay(read(&mut sources)), Duration::from_millis(age_ms));
+        }
+        // An old word never takes back a newer one, or a newer picture.
+        crate::preview_screen::test_confirm_screen_current(&state, now - Duration::from_secs(9))
+            .await;
+        let confirmed_at = read(&mut sources);
+        assert_eq!(delay(confirmed_at), Duration::from_millis(20));
+        assert_eq!(content_current_at(now, true, confirmed_at), now);
+        // A camera in the picture is judged by its own pictures.
+        assert_eq!(
+            content_current_at(captured_at, false, confirmed_at),
+            captured_at
+        );
+
+        // The word is about that picture only: a leg that still draws an
+        // older one gets none.
+        let on_air = sources.last_screen_frame.clone();
+        assert_eq!(sources.screen_confirmed_at(on_air.as_ref()), confirmed_at);
+        let older = Some(tiny_screen_frame(captured_at));
+        assert_eq!(sources.screen_confirmed_at(older.as_ref()), None);
+
+        // A switch to a window that never delivers: the picture before holds
+        // and ages from the last word about it, whatever the capture says.
+        crate::preview_screen::test_swap_live_screen_generation(&state, "window:next:1", 42).await;
+        let (mut sources, _, _) = sources.refresh_sources_nonblocking(&state);
+        crate::preview_screen::test_confirm_screen_current(&state, now).await;
+        assert_eq!(delay(read(&mut sources)), Duration::from_millis(20));
+        assert!(!sources.screen_frame_is_current());
+        assert_eq!(
+            sources.screen_confirmed_at(on_air.as_ref()),
+            confirmed_at,
+            "nothing vouches for it from here on"
+        );
+
+        // The next target starts without the word about the one before.
+        crate::preview_screen::test_advance_live_screen_generation(&state, 43).await;
+        let (mut sources, _, _) = sources.refresh_sources_nonblocking(&state);
+        assert_eq!(read(&mut sources), None);
     }
 
     #[tokio::test]
@@ -25844,6 +26841,8 @@ mod tests {
                     screen_sequence: None,
                     has_image_source: false,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
+                    held_before_ms: 0,
                 });
             compositor.run_id = Some("run".to_string());
         }
@@ -25971,6 +26970,8 @@ mod tests {
                     screen_sequence: Some(3),
                     has_image_source: true,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
+                    held_before_ms: 0,
                 });
 
             let stale_updated = set_latest_frame_evidence_if_current_run(
@@ -25986,6 +26987,8 @@ mod tests {
                     screen_sequence: Some(1),
                     has_image_source: true,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
+                    held_before_ms: 0,
                 },
             );
 
@@ -26011,6 +27014,8 @@ mod tests {
                     screen_sequence: Some(4),
                     has_image_source: true,
                     published_at: Instant::now(),
+                    content_current_at: Instant::now(),
+                    held_before_ms: 0,
                 },
             );
 
@@ -26040,6 +27045,8 @@ mod tests {
             screen_sequence: None,
             has_image_source: image,
             published_at: Instant::now(),
+            content_current_at: Instant::now(),
+            held_before_ms: 0,
         };
         let params = |camera_required: bool| CompositorStartupBarrierParams {
             width: 1920,
@@ -26147,6 +27154,8 @@ mod tests {
                 // barrier measures are exactly the writer's sleeps, however
                 // late the host runs them. On a running clock this is now.
                 published_at: tokio::time::Instant::now().into_std(),
+                content_current_at: tokio::time::Instant::now().into_std(),
+                held_before_ms: 0,
             });
     }
 
@@ -26698,6 +27707,8 @@ mod tests {
                 screen_sequence: None,
                 has_image_source: false,
                 published_at: now - Duration::from_millis(age_ms),
+                content_current_at: now - Duration::from_millis(age_ms),
+                held_before_ms: 0,
             };
 
         // Preview-sized frames followed by one capture-sized frame: the
@@ -26783,6 +27794,8 @@ mod tests {
                     screen_sequence: Some(sequence),
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
+                    content_current_at: now - Duration::from_millis(offset_ms),
+                    held_before_ms: 0,
                 },
             )
             .await;
@@ -26835,6 +27848,8 @@ mod tests {
                     screen_sequence: Some(sequence),
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
+                    content_current_at: now - Duration::from_millis(offset_ms),
+                    held_before_ms: 0,
                 },
             )
             .await;
@@ -32083,7 +33098,10 @@ mod tests {
             },
         ];
 
-        assert_eq!(compositor_frame_age_ms(&sources, 0), 130);
+        assert_eq!(compositor_frame_age_ms(&sources, None, 0), 130);
+        // A still screen the capture vouches for; one that hangs stays late.
+        assert_eq!(compositor_frame_age_ms(&sources, Some(20), 0), 42);
+        assert_eq!(compositor_frame_age_ms(&sources, Some(9_000), 0), 130);
     }
 
     fn test_stream_screen(id: &str) -> StreamScreen {

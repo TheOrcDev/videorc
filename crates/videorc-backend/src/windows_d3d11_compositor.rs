@@ -1056,6 +1056,51 @@ fn source_fit(
     }
 }
 
+/// Plan 283: this file's fit, for the test that keeps it beside the CPU and
+/// Metal paths' (`compositor::source_fit`): the box, then the source window.
+#[cfg(test)]
+pub(crate) fn fit_for_parity_test(
+    source: (u32, u32),
+    rect: crate::scene_geometry::SignedPixelRect,
+    contain: bool,
+    [left, top, right, bottom]: [f64; 4],
+) -> [f64; 8] {
+    let fit = source_fit(
+        WindowsD3d11OutputDimensions {
+            width: source.0,
+            height: source.1,
+        },
+        WindowsD3d11PixelRect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        },
+        if contain {
+            WindowsD3d11SceneFit::Contain
+        } else {
+            WindowsD3d11SceneFit::Cover
+        },
+        WindowsD3d11Crop {
+            left: left as f32,
+            top: top as f32,
+            right: right as f32,
+            bottom: bottom as f32,
+        },
+    )
+    .expect("a fit");
+    [
+        fit.destination.x as f64,
+        fit.destination.y as f64,
+        f64::from(fit.destination.width),
+        f64::from(fit.destination.height),
+        f64::from(fit.source_x),
+        f64::from(fit.source_y),
+        f64::from(fit.source_width),
+        f64::from(fit.source_height),
+    ]
+}
+
 pub(crate) fn bt709_video_range_reference(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     let r = i32::from(r);
     let g = i32::from(g);

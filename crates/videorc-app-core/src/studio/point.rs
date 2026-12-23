@@ -24,7 +24,8 @@ pub const CLEAR_METHOD: &str = "point.clear";
 /// The backend's event for every change.
 pub const CHANGED_EVENT: &str = "point.changed";
 /// A spoken name with no single clear match (plan 274 S4); its payload is
-/// `{ "words": "Save" }`. Shown privately, never on stream.
+/// `{ "words": "Save" }`, with `"outOfTime": true` when the screen could not
+/// be read in time. Shown privately, never on stream.
 pub const NOT_FOUND_EVENT: &str = "point.notFound";
 /// The Studio settings' field.
 pub const SETTINGS_FIELD: &str = "point";
@@ -249,6 +250,11 @@ impl PointPrefs {
         studio.set(SETTINGS_FIELD, Value::Object(field));
     }
 
+    /// Whether names ("the Save button") are listened for.
+    pub fn wants_names(self) -> bool {
+        self.enabled && self.listen == PointListen::PointingAndNames
+    }
+
     /// `point.set` with these prefs, the cloud AI consent the app holds and
     /// the system's Reduce Motion (a Zoom mark cuts instead of easing).
     pub fn params(self, consent: bool, reduce_motion: bool) -> Value {
@@ -290,16 +296,19 @@ pub fn status_lines(status: Option<&PointStatus>, wayland: bool) -> Vec<String> 
         .as_ref()
         .filter(|_| !status.available)
     {
-        if wayland && reason == PLATFORM_REASON {
-            let names = if status.names_available {
-                WAYLAND_NAMES
-            } else {
-                ""
-            };
-            lines.push(format!("{WAYLAND_LINE}{names}"));
+        let words = if wayland && reason == PLATFORM_REASON {
+            WAYLAND_LINE
         } else {
-            lines.push(reason.clone());
-        }
+            reason
+        };
+        let names = if status.names_available
+            && (words == WAYLAND_LINE || reason == SHARED_WINDOW_REASON)
+        {
+            NAMES_WORK
+        } else {
+            ""
+        };
+        lines.push(format!("{words}{names}"));
     }
     if status.enabled
         && let Some(line) = hearing_line(&status.hearing)
@@ -312,10 +321,15 @@ pub fn status_lines(status: Option<&PointStatus>, wayland: bool) -> Vec<String> 
 /// The backend's reason when it can't read the pointer here.
 pub const PLATFORM_REASON: &str =
     "Point here needs the pointer, and Videorc can't read it on this computer yet.";
+/// The backend's reason over a window shared through Linux's portal, which
+/// never says where the window is.
+pub const SHARED_WINDOW_REASON: &str =
+    "Point can't find the pointer over a shared window here. Share the screen to point.";
 /// Plan 274 §2: Wayland's honest line.
 pub const WAYLAND_LINE: &str = "Wayland doesn't share where the pointer is, so \u{201c}look at this\u{201d} can't find it here.";
-/// Added where names work there (Neon review, #3279: not before).
-const WAYLAND_NAMES: &str = " Naming things works.";
+/// Added to both where names work (Neon review, #3279: not before): they
+/// need no pointer.
+const NAMES_WORK: &str = " Naming things works.";
 /// Saying it is Premium while it goes through Sidekick's listening (D5).
 pub const PREMIUM_LINE: &str = "Saying \u{201c}look at this\u{201d} is part of Videorc Premium. The Point here key works without it.";
 pub const VIEW_PREMIUM: &str = "View Premium";
@@ -377,22 +391,72 @@ pub fn not_found_line(words: &str) -> String {
     format!("Didn\u{2019}t find \u{2018}{}\u{2019}", words.trim())
 }
 
-/// How long the "Didn't find" line stays.
-pub const NOT_FOUND_SECONDS: u64 = 3;
+/// The private line when the screen has more text than Point can read in
+/// time.
+pub const OUT_OF_TIME_LINE: &str = "Too much text to read in time.";
+/// The same, where naming a part of the screen would help.
+pub const SAY_WHERE_LINE: &str =
+    "Too much text to read in time. Say where, like \u{201c}at the top\u{201d}.";
+
+/// Why a spoken name marked nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Missed {
+    NotFound(String),
+    OutOfTime { say_where: bool },
+}
+
+impl Missed {
+    /// What the creator reads, privately.
+    pub fn line(&self) -> String {
+        match self {
+            Missed::NotFound(words) => not_found_line(words),
+            Missed::OutOfTime { say_where: true } => SAY_WHERE_LINE.to_string(),
+            Missed::OutOfTime { say_where: false } => OUT_OF_TIME_LINE.to_string(),
+        }
+    }
+
+    /// How long the line stays: longer when there is more to read.
+    pub fn seconds(&self) -> u64 {
+        match self {
+            Missed::NotFound(_) => 3,
+            Missed::OutOfTime { .. } => 6,
+        }
+    }
+}
+
+/// Whether `status` takes the private line away before its time (Neon
+/// review, #3311): a mark came, no mark could show any more, or the backend
+/// is gone. Where only the pointer is missing names still mark.
+pub fn ends_missed(status: Option<&PointStatus>) -> bool {
+    status.is_none_or(|status| {
+        let names_can_mark = status.available
+            || matches!(
+                status.unavailable_reason.as_deref(),
+                Some(PLATFORM_REASON | SHARED_WINDOW_REASON)
+            );
+        status.marking || !names_can_mark
+    })
+}
 
 /// A backend answer or event as the status, if it is one.
 pub fn parse_status(value: &Value) -> Option<PointStatus> {
     serde_json::from_value(value.clone()).ok()
 }
 
-/// A `point.notFound` payload's words.
-pub fn parse_not_found(value: &Value) -> Option<String> {
+/// What a `point.notFound` payload says.
+pub fn parse_missed(value: &Value) -> Option<Missed> {
+    let is = |field: &str| value.get(field).and_then(Value::as_bool) == Some(true);
+    if is("outOfTime") {
+        return Some(Missed::OutOfTime {
+            say_where: is("sayWhere"),
+        });
+    }
     value
         .get("words")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|words| !words.is_empty())
-        .map(str::to_string)
+        .map(|words| Missed::NotFound(words.to_string()))
 }
 
 impl<B: StudioBackend> Studio<B> {
@@ -625,6 +689,18 @@ mod tests {
                 "Wayland doesn't share where the pointer is, so \u{201c}look at this\u{201d} can't find it here. Naming things works."
             ]
         );
+        // A window shared on Linux: where to point instead, on any session.
+        let mut window = ready(json!({ "on": false }));
+        window.available = false;
+        window.unavailable_reason = Some(SHARED_WINDOW_REASON.into());
+        assert_eq!(status_lines(Some(&window), false), [SHARED_WINDOW_REASON]);
+        window.names_available = true;
+        assert_eq!(
+            status_lines(Some(&window), false),
+            [
+                "Point can't find the pointer over a shared window here. Share the screen to point. Naming things works."
+            ]
+        );
         // Point off: no line about hearing.
         let mut off = premium.clone();
         off.enabled = false;
@@ -675,6 +751,8 @@ mod tests {
             LISTENING_LINE.to_string(),
             NAMES_LATER_LINE.to_string(),
             not_found_line("Save"),
+            OUT_OF_TIME_LINE.to_string(),
+            SAY_WHERE_LINE.to_string(),
         ];
         for look in LOOKS {
             every.push(tooltip_words(PointPrefs {
@@ -715,11 +793,62 @@ mod tests {
             "Didn\u{2019}t find \u{2018}Save\u{2019}"
         );
         assert_eq!(
-            parse_not_found(&json!({ "words": "Deploy" })).as_deref(),
-            Some("Deploy")
+            parse_missed(&json!({ "words": "Deploy" })),
+            Some(Missed::NotFound("Deploy".to_string()))
         );
-        assert_eq!(parse_not_found(&json!({ "words": "  " })), None);
-        assert_eq!(parse_not_found(&json!({})), None);
+        assert_eq!(parse_missed(&json!({ "words": "  " })), None);
+        assert_eq!(parse_missed(&json!({})), None);
+    }
+
+    /// Neon review (#3311): after "say where", the mark that followed stood
+    /// beside a line that said there was none.
+    #[test]
+    fn the_private_line_ends_with_a_mark_or_once_none_could_show() {
+        let quiet = ready(json!({ "on": true, "message": "Listening." }));
+        assert!(!ends_missed(Some(&quiet)));
+        assert!(ends_missed(None), "the backend is gone");
+        let marked = PointStatus {
+            marking: true,
+            ..quiet.clone()
+        };
+        assert!(ends_missed(Some(&marked)));
+        let cannot = |reason: &str| PointStatus {
+            available: false,
+            unavailable_reason: Some(reason.to_string()),
+            ..quiet.clone()
+        };
+        assert!(ends_missed(Some(&cannot(
+            "Point is off while the screen is hidden."
+        ))));
+        // Wayland and a shared window: only the pointer is missing.
+        assert!(!ends_missed(Some(&cannot(PLATFORM_REASON))));
+        assert!(!ends_missed(Some(&cannot(SHARED_WINDOW_REASON))));
+
+        let names = PointPrefs {
+            enabled: true,
+            listen: PointListen::PointingAndNames,
+            ..PointPrefs::default()
+        };
+        assert!(names.wants_names());
+        let off = PointPrefs {
+            enabled: false,
+            ..names
+        };
+        let pointing_only = PointPrefs {
+            listen: PointListen::Pointing,
+            ..names
+        };
+        assert!(!off.wants_names() && !pointing_only.wants_names());
+    }
+
+    #[test]
+    fn out_of_time_says_so_and_asks_where_only_if_that_helps() {
+        let line = |say_where: bool| {
+            let payload = json!({ "words": "Save", "outOfTime": true, "sayWhere": say_where });
+            parse_missed(&payload).expect("missed").line()
+        };
+        assert_eq!(line(true), SAY_WHERE_LINE);
+        assert_eq!(line(false), OUT_OF_TIME_LINE);
     }
 
     #[test]

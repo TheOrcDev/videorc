@@ -49,6 +49,7 @@ use videorc_app_core::livestream::cloud_status::CloudStatus;
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::room_frames::RemoteSource;
 use videorc_app_core::studio::room_media::RoomMedia;
+use videorc_app_core::studio::scene_on_stream::HeardScreenPrivacy;
 use videorc_app_core::studio::screen_views::{PREVIEW_REPLACED_BY_SHOW_STAGE, TalkShowRoomView};
 use videorc_app_core::studio::source_selection::{
     SourceKind, camera_picker_devices, share_choices,
@@ -80,7 +81,6 @@ use portrait::{PortraitFills, TileDraw, tile_draw};
 pub(crate) use room_person::{PERSON_ROW_PX, person_thumb};
 use room_person::{PersonRowParts, count_label, person_row, request_row};
 use videorc_app_core::guests::picture_fit::Size as PictureSize;
-use videorc_protocol::ScreenPrivacy;
 
 const STAGE_CANVAS: StageCanvas = StageCanvas {
     width: 1920,
@@ -199,8 +199,7 @@ pub struct ShowStage {
     /// Mute hold, screen share and Rename/Remove/Ban for a guest's row.
     moderation: Entity<GuestModeration>,
     /// Hide screen's backend state (`useScreenPrivacy`), mirrored here.
-    privacy: ScreenPrivacy,
-    privacy_revision: u64,
+    privacy: HeardScreenPrivacy,
     /// The takeover on air, by its picture (`screens.active`): the managed
     /// Program's "Muted for takeover" badge and its picture over the stage.
     takeover_image: Option<std::path::PathBuf>,
@@ -273,8 +272,7 @@ impl ShowStage {
         let moderation = cx.new(|_| GuestModeration::new(studio.clone(), runtime.clone()));
         cx.observe(&moderation, |_, _, cx| cx.notify()).detach();
         let mut stage = Self {
-            privacy: ScreenPrivacy::default(),
-            privacy_revision: 0,
+            privacy: HeardScreenPrivacy::default(),
             takeover_image: None,
             takeover_revision: 0,
             portraits: PortraitFills::default(),
@@ -298,7 +296,8 @@ impl ShowStage {
             share_picker: DialogHandle::new(false),
             close_confirm: DialogHandle::new(false),
         };
-        stage.watch_privacy(cx);
+        let (studio, runtime) = (stage.studio.clone(), stage.runtime.clone());
+        crate::screens::screen_privacy::watch(&mut stage, studio, runtime, cx);
         stage.watch_takeover(cx);
         stage.watch_program_graphics(cx);
         stage.watch_program_avatar(cx);

@@ -1133,6 +1133,11 @@ pub struct AppState {
     /// Hide screen (plan 210 S7): the gate every screen capture publishes
     /// through. In memory only; a launch starts visible.
     pub screen_privacy: Arc<crate::screen_privacy::ScreenPrivacyGate>,
+    /// The windows Videorc's own screen capture must leave out (Notes).
+    pub protected_windows: Arc<crate::protected_windows::ProtectedWindows>,
+    /// Blind spots (plan 283): whether a client wants them, and what it last
+    /// heard. In memory only; a launch starts off.
+    pub blind_spots: Arc<crate::compositor::blind_spots::BlindSpotsControl>,
     /// Videorc Camera (plan 214): the saved switch, the output and the weak
     /// lease over the preview run.
     pub virtual_camera: Arc<crate::virtual_camera_service::VirtualCameraService>,
@@ -1561,6 +1566,8 @@ impl AppState {
             preview_camera: Arc::new(tokio::sync::Mutex::new(initial_preview_camera_state())),
             preview_screen: Arc::new(tokio::sync::Mutex::new(initial_preview_screen_state())),
             screen_privacy: Arc::new(crate::screen_privacy::ScreenPrivacyGate::default()),
+            protected_windows: Arc::new(crate::protected_windows::ProtectedWindows::default()),
+            blind_spots: Arc::default(),
             virtual_camera: Arc::new(
                 crate::virtual_camera_service::VirtualCameraService::default(),
             ),

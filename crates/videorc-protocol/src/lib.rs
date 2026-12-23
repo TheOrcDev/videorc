@@ -411,6 +411,16 @@ pub enum DeviceStatus {
     PermissionRequired,
 }
 
+/// `session.start.ready`: whether a start sent now would sit waiting for the
+/// last session to end, and what to say if it never does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStartReadiness {
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingStatus {
@@ -1452,6 +1462,64 @@ pub struct FocusZoomPointerParams {
     pub x: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f64>,
+}
+
+/// `blindSpots.set` (plan 283): whether the backend says where the camera
+/// covers the screen. The app turns it on only while an outline can show.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BlindSpotsParams {
+    pub enabled: bool,
+}
+
+/// A rectangle on the real desktop, top-left origin: global points on macOS
+/// (as `CGDisplayBounds`), physical pixels of the virtual screen on Windows.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlindSpotRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The camera's shape inside its `frame`. A circle is the largest one that
+/// fits, centred; `radius` is in the rectangles' units.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum BlindSpotShape {
+    #[default]
+    Rectangle,
+    Circle,
+    Rounded {
+        radius: f64,
+    },
+}
+
+/// One camera's blind spot: what is under it is its `shape` in `frame`, cut
+/// by `covered`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlindSpot {
+    /// The whole camera box, which can reach past the screen's edge.
+    pub frame: BlindSpotRect,
+    /// The part of it that lies over the shared screen or window.
+    pub covered: BlindSpotRect,
+    pub shape: BlindSpotShape,
+}
+
+/// Blind spots as the backend holds them: the answer to `blindSpots.set` and
+/// the `blindSpots.changed` event. No `spots` means nothing is covered now
+/// (no camera over the screen, a hidden screen, a takeover, a scene glide).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlindSpotsStatus {
+    pub enabled: bool,
+    /// The captured screen or window the spots are on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub spots: Vec<BlindSpot>,
 }
 
 /// Plan 274 (Point): how a Point mark looks. Circle is the default (D3);
@@ -5091,6 +5159,11 @@ pub struct CompositorFrameReady {
     pub metal_target_width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metal_target_height: Option<u32>,
+    /// How long the compositor held the picture before this one on purpose,
+    /// because nothing had changed: no part of the presenter's gap between
+    /// the two. Only a leased frame says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_before_ms: Option<u32>,
     pub updated_at: String,
 }
 
@@ -5567,6 +5640,15 @@ pub struct PreviewScreenStatus {
     /// source, another platform) and from older backends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_protected_window_ids: Option<Vec<u32>>,
+}
+
+/// `screen.protectedWindows.set`: every window (by its number in the system's
+/// capture API) that Videorc's own screen capture must leave out from now on.
+/// Sent before such a window is shown, and after it closed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScreenProtectedWindowsParams {
+    pub window_ids: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

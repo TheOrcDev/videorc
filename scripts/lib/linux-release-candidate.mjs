@@ -1,6 +1,8 @@
 import { readFile, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 
+import { symbolsArchiveFileName } from './gpui-linux-package.mjs'
+import { SYMBOLS_MANIFEST_FILENAME } from './gpui-release-symbols.mjs'
 import {
   assertIsolatedLinuxObjectKey,
   assertLinuxAlphaReleaseManifest,
@@ -24,6 +26,8 @@ const MAX_DOWNLOAD_BYTES = Object.freeze({
   'ffmpeg-source': 2 * 1024 * 1024,
   manifest: 64 * 1024,
   sha256: 1024,
+  symbols: 2 * 1024 * 1024 * 1024,
+  'symbols-manifest': 64 * 1024,
   'update-feed': 1024 * 1024
 })
 
@@ -33,6 +37,8 @@ const CONTENT_TYPES = Object.freeze({
   'ffmpeg-source': 'text/plain; charset=utf-8',
   manifest: 'application/json',
   sha256: 'text/plain; charset=utf-8',
+  symbols: 'application/gzip',
+  'symbols-manifest': 'application/json',
   'update-feed': 'text/yaml; charset=utf-8'
 })
 
@@ -163,6 +169,20 @@ export function linuxCandidateObjectDescriptors(manifest) {
     descriptor('ffmpeg-license', 'FFMPEG-LICENSE.txt', `${prefix}/FFMPEG-LICENSE.txt`),
     descriptor('ffmpeg-source', 'FFMPEG-SOURCE.txt', `${prefix}/FFMPEG-SOURCE.txt`)
   ]
+  // Plan 280: stripped GPUI Linux builds keep their split `.debug` archive and
+  // Build ID manifest permanently under the private candidate prefix (never
+  // promoted to public `releases/` downloads).
+  if (normalizeLinuxAlphaApp(manifest.app) === 'gpui') {
+    const archive = symbolsArchiveFileName(manifest.bundleVersion)
+    descriptors.push(descriptor('symbols', `symbols/${archive}`, `${prefix}/symbols/${archive}`))
+    descriptors.push(
+      descriptor(
+        'symbols-manifest',
+        `symbols/${SYMBOLS_MANIFEST_FILENAME}`,
+        `${prefix}/symbols/${SYMBOLS_MANIFEST_FILENAME}`
+      )
+    )
+  }
   for (const item of descriptors) {
     assertIsolatedLinuxObjectKey(item.objectKey)
     if (!item.objectKey.startsWith(`${prefix}/`)) {
@@ -195,7 +215,9 @@ export async function buildLinuxCandidateStoragePlan({
     ['update-feed', join(releaseDir, LINUX_ALPHA_UPDATE_FEED_NAME)],
     ['manifest', manifestPath],
     ['ffmpeg-license', ffmpegLicensePath],
-    ['ffmpeg-source', ffmpegSourcePath]
+    ['ffmpeg-source', ffmpegSourcePath],
+    ['symbols', join(releaseDir, symbolsArchiveFileName(manifest.bundleVersion))],
+    ['symbols-manifest', join(releaseDir, SYMBOLS_MANIFEST_FILENAME)]
   ])
   const artifacts = await Promise.all(
     linuxCandidateObjectDescriptors(manifest).map(async (item) => {

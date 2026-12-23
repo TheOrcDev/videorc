@@ -909,7 +909,7 @@ async fn a_swap_while_hidden_cuts_to_a_frosted_still_never_the_live_window() {
     state
         .screen_privacy
         .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
-    assert!(crate::preview_screen::hold_screen_now(&state).await);
+    assert!(crate::preview_screen::hold_screen_now(&state));
     crate::preview_screen::test_swap_live_screen_generation(&state, "window:beta", 2).await;
     assert!(
         crate::preview_screen::test_publish_screen_bgra(&state, 22, stripes(), Instant::now())
@@ -946,7 +946,7 @@ async fn a_swap_while_hidden_cuts_to_a_frosted_still_never_the_live_window() {
     );
 
     state.screen_privacy.show();
-    assert!(crate::preview_screen::release_screen_now(&state).await);
+    assert!(crate::preview_screen::release_screen_now(&state));
     // Plan 210 D8: the held picture goes back on air only once the capture
     // proves it is still the screen after the show (an idle callback).
     crate::preview_screen::test_confirm_screen_current(&state, Instant::now()).await;
@@ -1020,7 +1020,7 @@ async fn a_hide_during_an_in_flight_swap_never_keeps_the_previous_window_live() 
     state
         .screen_privacy
         .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
-    assert!(crate::preview_screen::hold_screen_now(&state).await);
+    assert!(crate::preview_screen::hold_screen_now(&state));
     scene.revision = 2;
     scene.scene.as_mut().unwrap().sources[0].device_id = Some("window:beta".into());
     state.compositor.lock().await.scene = Some(scene);
@@ -1053,7 +1053,7 @@ async fn a_hide_during_an_in_flight_swap_never_keeps_the_previous_window_live() 
     );
 
     state.screen_privacy.show();
-    assert!(crate::preview_screen::release_screen_now(&state).await);
+    assert!(crate::preview_screen::release_screen_now(&state));
     // Plan 210 D8: the held picture goes back on air only once the capture
     // proves it is still the screen after the show (an idle callback).
     crate::preview_screen::test_confirm_screen_current(&state, Instant::now()).await;
@@ -2497,7 +2497,7 @@ async fn hidden_screen_frost_reaches_every_leg() {
         state
             .screen_privacy
             .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
-        assert!(crate::preview_screen::hold_screen_now(&state).await);
+        assert!(crate::preview_screen::hold_screen_now(&state));
         for tick in 2..6_u64 {
             assert!(
                 crate::preview_screen::test_publish_screen_bgra(
@@ -2578,7 +2578,7 @@ async fn hidden_screen_frost_reaches_every_leg() {
                 .is_some_and(|shown_at| before_show <= shown_at),
             "the frame must not be taken after the Show"
         );
-        assert!(crate::preview_screen::release_screen_now(&state).await);
+        assert!(crate::preview_screen::release_screen_now(&state));
         assert!(
             crate::preview_screen::test_publish_screen_bgra(&state, 7, stripes(), before_show)
                 .await
@@ -2713,4 +2713,144 @@ async fn hide_screen_render(
         assert_eq!(result.compositor_backend, CompositorBackend::Metal);
     }
     result
+}
+
+/// A picture of one-pixel-pair stripes: its luma alternates hard along a row,
+/// which nothing in the hidden still does.
+fn stripes_bgra(phase: usize) -> Vec<u8> {
+    let mut bytes = vec![0_u8; 64 * 36 * 4];
+    for (index, px) in bytes.chunks_exact_mut(4).enumerate() {
+        let on = ((index % 64) / 2 + phase).is_multiple_of(2);
+        px[..3].fill(if on { 255 } else { 0 });
+        px[3] = 255;
+    }
+    bytes
+}
+
+/// The hardest luma step along the middle row of a `width` x `height` YUV
+/// picture: over 100 while live stripes show, under 40 for the still.
+fn middle_row_step(yuv: &[u8], width: usize, height: usize) -> u8 {
+    let row = &yuv[(height / 2) * width..][..width];
+    row[8..width - 8]
+        .windows(2)
+        .map(|pair| pair[0].abs_diff(pair[1]))
+        .max()
+        .unwrap_or(0)
+}
+
+/// A start that was under way never brings the screen back: the compositor
+/// holds the last picture of a capture the start is replacing, whose store is
+/// gone, on the program (the recording and the Preview) and on the vertical
+/// stream leg. The hide's first tick covers both, with every lock a start can
+/// hold held, and before `screen.hide` has covered any store.
+#[tokio::test]
+async fn a_hide_during_a_start_covers_the_picture_held_for_every_leg() {
+    let state = state();
+    let mut scene = snapshot(SceneSourceKind::Window);
+    scene.scene.as_mut().unwrap().sources[0].device_id = Some("window:alpha".into());
+    let stream_store = Arc::new(StdMutex::new(FrameStore::new(2)));
+    {
+        let mut compositor = state.compositor.lock().await;
+        compositor.scene = Some(scene.clone());
+        compositor.simulcast_scene = Some(scene.clone());
+        compositor.stream_frame_store = Some(stream_store.clone());
+    }
+    install_screen(&state, "window:alpha", 1, 11, [0, 255, 0, 255]).await;
+    assert!(
+        crate::preview_screen::test_publish_screen_bgra(
+            &state,
+            20,
+            stripes_bgra(0),
+            Instant::now()
+        )
+        .await
+    );
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let program_store = compositor_frame_store(&state).await;
+    let steps = || {
+        let program = program_store.lock().unwrap().latest().unwrap();
+        let vertical = stream_store.lock().unwrap().latest().unwrap();
+        (
+            middle_row_step(&program.bytes, 64, 36),
+            middle_row_step(&vertical.bytes, 36, 64),
+        )
+    };
+    publish_dual(&state, &mut sources, &mut cache, 1).await;
+    let (program, vertical) = steps();
+    assert!(
+        program > 100 && vertical > 100,
+        "live on both legs: {program}, {vertical}"
+    );
+
+    // The start takes the next capture in: another store, whose first frame
+    // the scene does not name yet, so both legs hold alpha's last picture.
+    install_screen(&state, "window:beta", 2, 1, [255, 0, 0, 255]).await;
+    let (refreshed, _, _) = std::mem::take(&mut sources).refresh_sources_nonblocking(&state);
+    sources = refreshed;
+    publish_dual(&state, &mut sources, &mut cache, 2).await;
+    let (program, vertical) = steps();
+    assert!(
+        program > 100 && vertical > 100,
+        "alpha is held on both legs: {program}, {vertical}"
+    );
+
+    let slot = state.preview_screen.lock().await;
+    let recording = state.recording.lock().await;
+    state
+        .screen_privacy
+        .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+    for sequence in 3..6 {
+        publish_dual(&state, &mut sources, &mut cache, sequence).await;
+        let (program, vertical) = steps();
+        assert!(
+            program < 40 && vertical < 40,
+            "the screen is on air after the hide, tick {sequence}: {program}, {vertical}"
+        );
+    }
+    drop((slot, recording));
+
+    // Shown and hidden again between two ticks is a new hide: covered again.
+    state.screen_privacy.show();
+    state
+        .screen_privacy
+        .hide(crate::protocol::ScreenPrivacyReason::You, "t2".into());
+    publish_dual(&state, &mut sources, &mut cache, 6).await;
+    let (program, vertical) = steps();
+    assert!(program < 40 && vertical < 40, "{program}, {vertical}");
+}
+
+/// The compositor reads the gate itself: a live frame still in the store when
+/// the hide lands is never drawn, however late `screen.hide` covers the store.
+#[tokio::test]
+async fn a_live_frame_not_covered_yet_is_never_drawn_while_hidden() {
+    let state = state();
+    let mut scene = snapshot(SceneSourceKind::Screen);
+    scene.scene.as_mut().unwrap().sources[0].device_id = Some("screen:fixture".into());
+    state.compositor.lock().await.scene = Some(scene);
+    install_screen(&state, "screen:fixture", 1, 11, [0, 255, 0, 255]).await;
+    assert!(
+        crate::preview_screen::test_publish_screen_bgra(
+            &state,
+            20,
+            stripes_bgra(0),
+            Instant::now()
+        )
+        .await
+    );
+    // Hidden before this run's first tick, as when Record restarts the run.
+    state
+        .screen_privacy
+        .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    for _ in 0..3 {
+        publish(&state, &mut sources, &mut cache).await;
+        let step = middle_row_step(&latest_bytes(&state).await, 64, 36);
+        assert!(step < 40, "the uncovered live frame was drawn: {step}");
+    }
+    assert!(crate::preview_screen::hold_screen_now(&state));
+    publish(&state, &mut sources, &mut cache).await;
+    assert!(sources.last_screen_frame.is_some(), "the still is on air");
+    assert!(middle_row_step(&latest_bytes(&state).await, 64, 36) < 40);
 }

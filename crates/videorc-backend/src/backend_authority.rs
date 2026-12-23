@@ -607,6 +607,11 @@ mod remote_role_tests {
             "remote.lan.devices.revoke",
             // Plan 267 P3: a phone can never change its own role.
             "remote.lan.devices.role",
+            // Notes sharing and per-phone Notes grants stay desktop-only;
+            // a phone can never enable Notes, grant itself access, or edit Notes.
+            "remote.lan.notes.set",
+            "remote.lan.devices.notes",
+            "remote.lan.notes.publish",
             "liveChat.snapshot",
             "liveChat.send",
             "liveChat.moderation.request",
@@ -631,7 +636,12 @@ mod remote_role_tests {
     /// hide-only tool through the renderer in S8.
     #[test]
     fn hide_screen_methods_admit_renderer_and_admin_only() {
-        for method in ["screen.hide", "screen.show", "screen.privacy.get"] {
+        for method in [
+            "screen.hide",
+            "screen.show",
+            "screen.privacy.get",
+            "screen.protectedWindows.set",
+        ] {
             assert!(authorize_backend_method(BackendRole::Renderer, method, false).is_ok());
             assert!(authorize_backend_method(BackendRole::Admin, method, false).is_ok());
             assert!(

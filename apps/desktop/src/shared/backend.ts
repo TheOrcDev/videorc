@@ -3088,6 +3088,11 @@ export interface CompositorFrameReady {
   metalTargetIosurfaceId?: number
   metalTargetWidth?: number
   metalTargetHeight?: number
+  /**
+   * How long the compositor held the picture before this one on purpose,
+   * because nothing had changed. Only a leased frame says so.
+   */
+  heldBeforeMs?: number
   updatedAt: string
 }
 
@@ -6995,6 +7000,7 @@ export interface RemoteLanDevice {
   createdAt: string
   lastSeenAt?: string
   connected: boolean
+  notesAllowed?: boolean
 }
 
 export interface RemoteLanStatus {
@@ -7006,6 +7012,7 @@ export interface RemoteLanStatus {
   devices: RemoteLanDevice[]
   bindError?: string
   pairingExpiresAt?: string
+  notesEnabled?: boolean
 }
 
 /** The one place the single-use pairing secret exists outside the backend:

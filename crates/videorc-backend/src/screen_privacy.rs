@@ -26,7 +26,7 @@
 //! until a frame arrives that can be trusted to be from after the Show.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::protocol::{ScreenPrivacy, ScreenPrivacyReason};
@@ -54,6 +54,52 @@ pub struct ScreenPrivacyGate {
     /// later one, which only holds more).
     shown_at_nanos: AtomicU64,
     details: StdMutex<ScreenPrivacyDetails>,
+    /// Held across an edge and the event that tells it, so clients hear the
+    /// edges in the order they happened, whichever socket sent them.
+    edge_order: StdMutex<()>,
+    /// Every capture's store that publishes through this gate, registered as
+    /// it is made ([`Self::register_store`]). A hide covers them all, so one
+    /// a start or a swap has made but not installed yet is covered too, and
+    /// covering waits for no lock a start holds.
+    stores: StdMutex<Vec<Weak<dyn ScreenPrivacyStore>>>,
+}
+
+/// A capture's store, as Hide screen sees it: something to cover on a hide
+/// and to let go on a Show. Both read the gate's state at that moment, so a
+/// call that comes late, behind a newer edge, does what that edge wants.
+pub trait ScreenPrivacyStore: std::fmt::Debug + Send + Sync {
+    /// Hidden: replace the picture in the store with the still. Returns
+    /// whether this call covered one.
+    fn cover_if_hidden(&self) -> bool;
+    /// Visible: note that a picture held while hidden waits for the capture's
+    /// proof. Returns whether one does.
+    fn release_if_shown(&self) -> bool;
+}
+
+/// A hide refused because a legacy FFmpeg graph reads the display itself
+/// ([`SCREEN_HIDE_UNAVAILABLE_LEGACY`]): it never succeeds uncovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HideUnavailable;
+
+/// A legacy start refused because the screen is hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayHidden;
+
+/// Held for as long as an FFmpeg process may read the display itself,
+/// outside every gated store: taken right before it is spawned, dropped once
+/// it has exited. The gate gives it out only while the screen is visible and
+/// refuses a hide while one is out, under one lock, so a hide and a legacy
+/// start can never both win.
+#[derive(Debug)]
+pub struct DirectDisplayRead {
+    gate: Arc<ScreenPrivacyGate>,
+}
+
+impl Drop for DirectDisplayRead {
+    fn drop(&mut self) {
+        let mut details = self.gate.lock_details();
+        details.direct_display_reads = details.direct_display_reads.saturating_sub(1);
+    }
 }
 
 /// The process-wide origin [`ScreenPrivacyGate`] dates its Show edge from.
@@ -66,6 +112,8 @@ fn privacy_clock_origin() -> Instant {
 struct ScreenPrivacyDetails {
     since: Option<String>,
     reason: Option<ScreenPrivacyReason>,
+    /// The [`DirectDisplayRead`]s out.
+    direct_display_reads: usize,
 }
 
 /// What a publish point needs from the gate: two atomic loads.
@@ -79,6 +127,81 @@ pub struct ScreenPrivacyView {
 }
 
 impl ScreenPrivacyGate {
+    fn lock_details(&self) -> std::sync::MutexGuard<'_, ScreenPrivacyDetails> {
+        self.details
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `screen.hide`: close the gate and `tell` the new state, in the order
+    /// the edges happen. Never waits for a capture, a session or the disk.
+    /// Refused, with nothing changed, while an FFmpeg reads the display.
+    pub fn hide_and_tell(
+        &self,
+        reason: ScreenPrivacyReason,
+        since: String,
+        tell: impl FnOnce(&ScreenPrivacy),
+    ) -> Result<ScreenPrivacy, HideUnavailable> {
+        let _order = self
+            .edge_order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let privacy = self.try_hide(reason, since)?;
+        tell(&privacy);
+        Ok(privacy)
+    }
+
+    /// `screen.show`, told like [`Self::hide_and_tell`].
+    pub fn show_and_tell(&self, tell: impl FnOnce(&ScreenPrivacy)) -> ScreenPrivacy {
+        let _order = self
+            .edge_order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let privacy = self.show();
+        tell(&privacy);
+        privacy
+    }
+
+    /// The right to read the display outside the gated stores (the legacy
+    /// FFmpeg graph), only while the screen is visible.
+    pub fn read_display_directly(self: &Arc<Self>) -> Result<DirectDisplayRead, DisplayHidden> {
+        let mut details = self.lock_details();
+        if self.view().hidden {
+            return Err(DisplayHidden);
+        }
+        details.direct_display_reads += 1;
+        Ok(DirectDisplayRead {
+            gate: Arc::clone(self),
+        })
+    }
+
+    /// Whether an FFmpeg reads the display itself right now, so a hide would
+    /// be refused.
+    pub fn display_is_read_directly(&self) -> bool {
+        self.lock_details().direct_display_reads > 0
+    }
+
+    pub fn register_store(&self, store: Weak<dyn ScreenPrivacyStore>) {
+        let mut stores = self
+            .stores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stores.retain(|store| store.strong_count() > 0);
+        stores.push(store);
+    }
+
+    /// The stores alive now. The list's lock is not held while they are
+    /// covered: a capture starting meanwhile registers a store that frosts
+    /// its own first frame.
+    pub fn stores(&self) -> Vec<Arc<dyn ScreenPrivacyStore>> {
+        self.stores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
     pub fn view(&self) -> ScreenPrivacyView {
         let (hidden, span) = unpack(self.packed.load(Ordering::Acquire));
         let shown_at = match self.shown_at_nanos.load(Ordering::Acquire) {
@@ -95,11 +218,15 @@ impl ScreenPrivacyGate {
     /// Hide. A second hide while hidden changes nothing except the reason: a
     /// hide by the streamer outranks a password-manager hide (D11: "unless
     /// you hid it yourself"), and `since` keeps the first edge.
-    pub fn hide(&self, reason: ScreenPrivacyReason, since: String) -> ScreenPrivacy {
-        let mut details = self
-            .details
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn try_hide(
+        &self,
+        reason: ScreenPrivacyReason,
+        since: String,
+    ) -> Result<ScreenPrivacy, HideUnavailable> {
+        let mut details = self.lock_details();
+        if details.direct_display_reads > 0 {
+            return Err(HideUnavailable);
+        }
         let mut current = self.packed.load(Ordering::Acquire);
         loop {
             let (hidden, span) = unpack(current);
@@ -124,14 +251,18 @@ impl ScreenPrivacyGate {
                 Err(observed) => current = observed,
             }
         }
-        self.snapshot_locked(&details)
+        Ok(self.snapshot_locked(&details))
+    }
+
+    /// The gate alone: tests that cover the stores themselves.
+    #[cfg(test)]
+    pub fn hide(&self, reason: ScreenPrivacyReason, since: String) -> ScreenPrivacy {
+        self.try_hide(reason, since)
+            .expect("no FFmpeg reads the display in this test")
     }
 
     pub fn show(&self) -> ScreenPrivacy {
-        let mut details = self
-            .details
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut details = self.lock_details();
         let mut current = self.packed.load(Ordering::Acquire);
         loop {
             let (hidden, span) = unpack(current);
@@ -164,10 +295,7 @@ impl ScreenPrivacyGate {
     }
 
     pub fn snapshot(&self) -> ScreenPrivacy {
-        let details = self
-            .details
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let details = self.lock_details();
         self.snapshot_locked(&details)
     }
 
@@ -208,6 +336,26 @@ pub struct ScreenPrivacyCursor {
     /// The Show whose first undated delivery this publish point already
     /// held back ([`ScreenFrameTime::DeliveredFrom`]).
     undated_show_held: Option<Instant>,
+    /// When this publish point opened for its capture. A Show after that
+    /// holds the next undated delivery even when no frame met the hide: a
+    /// hide and a Show can both pass between two frames, with nothing
+    /// covered, and that delivery may be from between them.
+    opened_at: Option<Instant>,
+}
+
+impl ScreenPrivacyCursor {
+    /// The cursor of a publish point that opens now.
+    pub fn opened_now() -> Self {
+        Self {
+            opened_at: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    /// Whether a frame from before `shown_at` may still be on its way here.
+    fn may_predate(&self, shown_at: Instant) -> bool {
+        self.frosted_span.is_some() || self.opened_at.is_some_and(|at| at <= shown_at)
+    }
 }
 
 /// What a publish point knows about when its frame showed the screen.
@@ -267,10 +415,10 @@ pub fn admit_screen_frame(
 ///   cannot prove the frame came after the Show, and the covered frame wins.
 /// - An undated frame whose delivery began before (or at) the Show holds. So does
 ///   the first one delivered after it, once per Show, at a publish point that
-///   covered a hide: it may be a frame the capture took before the Show and
-///   queued behind the one in flight. The next one is trusted.
-/// - A publish point that never covered a hide (a capture started after the
-///   Show) publishes as always.
+///   covered a hide or was open before the Show: it may be a frame the capture
+///   took before the Show and queued behind the one in flight. The next one is
+///   trusted.
+/// - A publish point opened after the Show publishes as always.
 pub fn admit_screen_frame_at(
     view: ScreenPrivacyView,
     cursor: &mut ScreenPrivacyCursor,
@@ -291,7 +439,7 @@ pub fn admit_screen_frame_at(
             ScreenFrameAdmission::Hold
         }
         ScreenFrameTime::DeliveredFrom(_) => {
-            if cursor.frosted_span.is_some() && cursor.undated_show_held != Some(shown_at) {
+            if cursor.may_predate(shown_at) && cursor.undated_show_held != Some(shown_at) {
                 cursor.undated_show_held = Some(shown_at);
                 ScreenFrameAdmission::Hold
             } else {
@@ -1153,6 +1301,37 @@ mod tests {
         let mut fresh = ScreenPrivacyCursor::default();
         assert_eq!(
             admit_screen_frame_at(gate.view(), &mut fresh, delivered(Instant::now())),
+            ScreenFrameAdmission::Publish
+        );
+    }
+
+    /// A hide and a Show can both pass between two frames, with no frame to
+    /// frost. An undated capture that was open before the Show still holds
+    /// the next delivery: it may be from while the screen was hidden.
+    #[test]
+    fn an_undated_capture_holds_after_a_hide_no_frame_met() {
+        let gate = gate();
+        let delivered = || ScreenFrameTime::DeliveredFrom(Instant::now());
+        let mut cursor = ScreenPrivacyCursor::opened_now();
+        assert_eq!(
+            admit_screen_frame_at(gate.view(), &mut cursor, delivered()),
+            ScreenFrameAdmission::Publish
+        );
+        gate.hide(ScreenPrivacyReason::You, "t".into());
+        gate.show();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(
+            admit_screen_frame_at(gate.view(), &mut cursor, delivered()),
+            ScreenFrameAdmission::Hold,
+            "a frame from while the screen was hidden was published"
+        );
+        assert_eq!(
+            admit_screen_frame_at(gate.view(), &mut cursor, delivered()),
+            ScreenFrameAdmission::Publish
+        );
+        let mut opened_after = ScreenPrivacyCursor::opened_now();
+        assert_eq!(
+            admit_screen_frame_at(gate.view(), &mut opened_after, delivered()),
             ScreenFrameAdmission::Publish
         );
     }

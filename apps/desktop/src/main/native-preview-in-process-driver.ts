@@ -252,7 +252,10 @@ export function createNativePreviewInProcessDriver(
         throw new Error('Native preview layer is no longer attached after presentation.')
       }
       const cadence = presentMetrics.record({
+        frameId: request.handoff.frameId,
         frameAgeMs: request.frameAgeMs,
+        heldBeforeMs: request.heldBeforeMs,
+        targetFps: request.targetFps,
         compositorUpdatedAt: request.compositorUpdatedAt
       })
       const telemetryTimestampMs = telemetryNowMs()

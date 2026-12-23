@@ -79,18 +79,88 @@ impl FracRect {
     }
 }
 
-/// One recognised word.
-#[derive(Debug, Clone, PartialEq)]
+/// Overwrite a string's initialized heap bytes with zeroes before freeing them
+/// so finalized screen-text buffers do not linger in freed allocator memory.
+pub(crate) fn wipe_string(text: &mut String) {
+    // SAFETY: `0..text.len()` are initialized bytes owned exclusively by
+    // `text`; zeroes are valid UTF-8, and volatile writes plus a compiler
+    // fence prevent dead-store elimination right before drop.
+    let bytes = unsafe { text.as_bytes_mut() };
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, aligned, exclusively borrowed `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    text.clear();
+}
+
+/// Overwrite a `Vec<char>`'s heap elements with NUL before freeing them.
+fn wipe_chars(chars: &mut Vec<char>) {
+    for ch in chars.iter_mut() {
+        // SAFETY: `ch` is a valid, aligned, exclusively borrowed `char`.
+        unsafe { std::ptr::write_volatile(ch, '\0') };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    chars.clear();
+}
+
+/// A heap string holding screen text that wipes its bytes on drop (even on
+/// early return or unwind).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct WipedString(pub String);
+
+impl std::ops::Deref for WipedString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for WipedString {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0);
+    }
+}
+
+/// One recognised word. Wipes its heap text on drop and never prints the text
+/// in `Debug`.
+#[derive(Clone, PartialEq)]
 pub struct OcrWord {
     pub text: String,
     pub rect: FracRect,
 }
 
-/// One recognised line, its words in reading order.
-#[derive(Debug, Clone, PartialEq)]
+impl Drop for OcrWord {
+    fn drop(&mut self) {
+        wipe_string(&mut self.text);
+    }
+}
+
+impl std::fmt::Debug for OcrWord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcrWord")
+            .field("text_len", &self.text.len())
+            .field("rect", &self.rect)
+            .finish()
+    }
+}
+
+/// One recognised line, its words in reading order. Never prints its words'
+/// text in `Debug`.
+#[derive(Clone, PartialEq)]
 pub struct OcrLine {
     pub words: Vec<OcrWord>,
     pub rect: FracRect,
+}
+
+impl std::fmt::Debug for OcrLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcrLine")
+            .field("words", &self.words.len())
+            .field("rect", &self.rect)
+            .finish()
+    }
 }
 
 impl OcrLine {
@@ -173,6 +243,18 @@ impl Place {
         let region = self.region();
         cx >= region.x && cx <= region.right() && cy >= region.y && cy <= region.bottom()
     }
+
+    /// Whether any part of `rect` is in the place, its edges too: only then
+    /// can the centre of something inside `rect` be.
+    fn touches(self, rect: &FracRect) -> bool {
+        /// Far less than a pixel, for the sums' rounding.
+        const SLACK: f64 = 1e-6;
+        let region = self.region();
+        rect.x <= region.right() + SLACK
+            && rect.right() >= region.x - SLACK
+            && rect.y <= region.bottom() + SLACK
+            && rect.bottom() >= region.y - SLACK
+    }
 }
 
 /// A spoken name: "the Save button", "where it says deploy", "line 40",
@@ -196,6 +278,41 @@ impl NameQuery {
             (true, Some(NameKind::Error)) => "the error".to_string(),
             _ => self.words.join(" "),
         }
+    }
+
+    /// Whether saying where would leave lines out of
+    /// [`Self::lines_that_matter`].
+    pub fn a_place_would_help(&self) -> bool {
+        self.place.is_none() && self.place_narrows()
+    }
+
+    /// An error named by its words can't be narrowed: whether any row on
+    /// the whole screen reads as an error decides how they are looked for.
+    fn place_narrows(&self) -> bool {
+        self.kind != Some(NameKind::Error) || self.words.is_empty()
+    }
+
+    /// Which of the `lines` on the screen, by their boxes, can change what
+    /// [`find`] says: with a place, those that reach into it. A reader that
+    /// pays for each line leaves the rest out.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn lines_that_matter(&self, lines: &[FracRect]) -> Vec<usize> {
+        let Some(place) = self.place.filter(|_| self.place_narrows()) else {
+            return (0..lines.len()).collect();
+        };
+        // A row's match is the whole row, so it is read whole.
+        let row = if self.kind == Some(NameKind::Error) || self.line_number.is_some() {
+            rows(lines)
+        } else {
+            (0..lines.len()).collect()
+        };
+        let mut spans: Vec<Option<FracRect>> = vec![None; lines.len()];
+        for (line, &row) in lines.iter().zip(&row) {
+            spans[row] = Some(spans[row].map_or(*line, |span| span.union(line)));
+        }
+        (0..lines.len())
+            .filter(|&index| spans[row[index]].is_some_and(|span| place.touches(&span)))
+            .collect()
     }
 }
 
@@ -229,26 +346,42 @@ fn is_error_word(word: &str) -> bool {
 }
 
 /// Fold a word for comparison: lower case, letters and digits only.
+/// Pre-computes the exact UTF-8 byte length so the buffer never reallocates
+/// and leaves unwiped intermediate copies on the heap.
 pub fn fold(word: &str) -> String {
-    word.chars()
+    let byte_len: usize = word
+        .chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
-        .collect()
+        .map(char::len_utf8)
+        .sum();
+    let mut out = String::with_capacity(byte_len);
+    for ch in word
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+    {
+        out.push(ch);
+    }
+    out
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    let mut current = vec![0; b.len() + 1];
+    let mut b_chars = Vec::with_capacity(b.chars().count());
+    b_chars.extend(b.chars());
+    let mut previous: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut current = vec![0; b_chars.len() + 1];
     for (i, ca) in a.chars().enumerate() {
         current[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
+        for (j, cb) in b_chars.iter().enumerate() {
             let substitute = previous[j] + usize::from(ca != *cb);
             current[j + 1] = substitute.min(previous[j + 1] + 1).min(current[j] + 1);
         }
         std::mem::swap(&mut previous, &mut current);
     }
-    previous[b.len()]
+    let distance = previous[b_chars.len()];
+    wipe_chars(&mut b_chars);
+    distance
 }
 
 /// How well an on-screen word matches a spoken one (both folded): 1 when
@@ -266,11 +399,21 @@ fn word_quality(spoken: &str, seen: &str) -> Option<f64> {
 }
 
 /// A word as read, folded, with its file-name stem ("notes.txt" is also
-/// "notes") so a spoken name need not say the extension.
+/// "notes") so a spoken name need not say the extension. Wipes its heap text
+/// on drop.
 struct Seen {
     word: String,
     stem: Option<String>,
     rect: FracRect,
+}
+
+impl Drop for Seen {
+    fn drop(&mut self) {
+        wipe_string(&mut self.word);
+        if let Some(stem) = &mut self.stem {
+            wipe_string(stem);
+        }
+    }
 }
 
 impl Seen {
@@ -333,23 +476,29 @@ struct Candidate {
 }
 
 fn folded_line(line: &OcrLine) -> Vec<Seen> {
-    line.words
-        .iter()
-        .map(|word| {
-            let folded = fold(&word.text);
-            let stem = word
-                .text
-                .split_once('.')
-                .map(|(stem, _)| fold(stem))
-                .filter(|stem| !stem.is_empty() && *stem != folded);
-            Seen {
-                word: folded,
-                stem,
-                rect: word.rect,
+    let mut out = Vec::new();
+    for word in &line.words {
+        let mut folded = fold(&word.text);
+        if folded.is_empty() {
+            wipe_string(&mut folded);
+            continue;
+        }
+        let stem = word.text.split_once('.').and_then(|(stem, _)| {
+            let mut stem = fold(stem);
+            if stem.is_empty() || stem == folded {
+                wipe_string(&mut stem);
+                None
+            } else {
+                Some(stem)
             }
-        })
-        .filter(|seen| !seen.word.is_empty())
-        .collect()
+        });
+        out.push(Seen {
+            word: folded,
+            stem,
+            rect: word.rect,
+        });
+    }
+    out
 }
 
 /// The visual row a gutter number starts: its own line plus the nearest
@@ -382,7 +531,7 @@ fn on_row(line: &FracRect, other: &FracRect) -> bool {
 /// Each line's visual row, as the index of one line on it: lines joined
 /// through near neighbours on the same row, transitively, so a row a reader
 /// split into three or more spans is still one row (Neon review, #3282).
-fn rows(lines: &[OcrLine]) -> Vec<usize> {
+fn rows(lines: &[FracRect]) -> Vec<usize> {
     fn root(row: &mut [usize], mut index: usize) -> usize {
         while row[index] != index {
             row[index] = row[row[index]];
@@ -393,7 +542,7 @@ fn rows(lines: &[OcrLine]) -> Vec<usize> {
     let mut row: Vec<usize> = (0..lines.len()).collect();
     for a in 0..lines.len() {
         for b in a + 1..lines.len() {
-            let (first, second) = (&lines[a].rect, &lines[b].rect);
+            let (first, second) = (&lines[a], &lines[b]);
             if on_row(first, second) || on_row(second, first) {
                 let (ra, rb) = (root(&mut row, a), root(&mut row, b));
                 if ra != rb {
@@ -428,7 +577,11 @@ fn candidates(query: &NameQuery, lines: &[OcrLine], need_error_word: bool) -> Ve
     }
     let errors_only = query.kind == Some(NameKind::Error);
     let labelled = matches!(query.kind, Some(NameKind::Button | NameKind::Tab));
-    let rows_found = if errors_only { rows(lines) } else { Vec::new() };
+    let rows_found = if errors_only {
+        rows(&lines.iter().map(|line| line.rect).collect::<Vec<_>>())
+    } else {
+        Vec::new()
+    };
     let row_of = &rows_found;
     let on_its_row = |index: usize| {
         let row = row_of.get(index).copied();
@@ -681,6 +834,97 @@ mod tests {
         assert_eq!(find(&query, &lines, None), Some(lines[0].rect));
         let query = named(&["save"], None, Some(Place::Middle));
         assert_eq!(find(&query, &lines, None), None);
+    }
+
+    /// The lines a place leaves out never change the answer, on screens
+    /// full of the same few words, with rows split into spans.
+    #[test]
+    fn the_lines_a_place_leaves_out_never_change_the_answer() {
+        const TEXTS: [&str; 8] = [
+            "Save",
+            "error[E0308]: mismatched types",
+            "12",
+            "12 let name = save",
+            "Last deploy failed",
+            "Deploy",
+            "mismatched types",
+            "open the file",
+        ];
+        const PLACES: [Place; 9] = [
+            Place::Top,
+            Place::Bottom,
+            Place::Left,
+            Place::Right,
+            Place::TopLeft,
+            Place::TopRight,
+            Place::BottomLeft,
+            Place::BottomRight,
+            Place::Middle,
+        ];
+        let mut seed = 7_u64;
+        let mut roll = |below: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % below
+        };
+        let error = Some(NameKind::Error);
+        let mut queries = vec![
+            named(&["save"], None, None),
+            named(&["save"], Some(NameKind::Line), None),
+            named(&["deploy"], Some(NameKind::Button), None),
+            named(&[], error, None),
+            named(&["mismatched", "types"], error, None),
+        ];
+        queries.push(NameQuery {
+            line_number: Some(12),
+            ..NameQuery::default()
+        });
+        let (mut left_out, mut marked) = (0, [0; 6]);
+        for _ in 0..3_000 {
+            let lines: Vec<OcrLine> = (0..2 + roll(7))
+                .map(|_| {
+                    let (x, y) = (roll(17) as f64 * 0.05, roll(12) as f64 * 0.08);
+                    line(x, y, TEXTS[roll(TEXTS.len())])
+                })
+                .collect();
+            // The detector's boxes are a little wider than the words.
+            let boxes: Vec<FracRect> = lines
+                .iter()
+                .map(|line| FracRect {
+                    x: line.rect.x - 0.004,
+                    w: line.rect.w + 0.008,
+                    ..line.rect
+                })
+                .collect();
+            for (index, query) in queries.iter().enumerate() {
+                assert_eq!(query.lines_that_matter(&boxes).len(), lines.len());
+                for place in PLACES {
+                    let query = NameQuery {
+                        place: Some(place),
+                        ..query.clone()
+                    };
+                    let kept = query.lines_that_matter(&boxes);
+                    left_out += lines.len() - kept.len();
+                    let part: Vec<OcrLine> =
+                        kept.iter().map(|&index| lines[index].clone()).collect();
+                    let found = find(&query, &lines, None);
+                    assert_eq!(find(&query, &part, None), found, "{query:?} in {lines:?}");
+                    marked[index] += usize::from(found.is_some());
+                }
+            }
+        }
+        assert!(left_out > 100_000, "only {left_out} left out");
+        assert!(marked.iter().all(|&found| found > 100), "{marked:?}");
+    }
+
+    #[test]
+    fn saying_where_helps_unless_it_was_said_or_can_not() {
+        let error = Some(NameKind::Error);
+        assert!(named(&["save"], None, None).a_place_would_help());
+        assert!(named(&[], error, None).a_place_would_help());
+        assert!(!named(&["save"], None, Some(Place::Top)).a_place_would_help());
+        assert!(!named(&["types"], error, None).a_place_would_help());
     }
 
     #[test]
@@ -1028,5 +1272,46 @@ mod tests {
                 (found, expected) => panic!("{label}: found {found:?}, expected {expected:?}"),
             }
         }
+    }
+
+    #[test]
+    fn read_text_buffers_are_wiped_in_place_and_redacted_in_debug() {
+        let mut text = String::from("INVENTED-MARKER-7Q9K2X4M");
+        let len = text.len();
+        let cap = text.capacity();
+        wipe_string(&mut text);
+        assert!(text.is_empty());
+        assert_eq!(text.capacity(), cap);
+        // SAFETY: `0..len` in the spare capacity were initialized to zeroes by
+        // `wipe_string` and have not been deallocated.
+        let backing = unsafe { text.as_mut_vec().spare_capacity_mut() };
+        assert!(
+            backing[..len]
+                .iter()
+                .all(|slot| unsafe { slot.assume_init_read() } == 0)
+        );
+
+        let mut chars: Vec<char> = "INVENTED-CHARS-8P3N5V6W".chars().collect();
+        let char_len = chars.len();
+        let char_cap = chars.capacity();
+        wipe_chars(&mut chars);
+        assert!(chars.is_empty());
+        assert_eq!(chars.capacity(), char_cap);
+        // SAFETY: `0..char_len` in the spare capacity were initialized to `'\0'`
+        // by `wipe_chars` and have not been deallocated.
+        let backing_chars = chars.spare_capacity_mut();
+        assert!(
+            backing_chars[..char_len]
+                .iter()
+                .all(|slot| unsafe { slot.assume_init_read() } == '\0')
+        );
+
+        let word = OcrWord {
+            text: "INVENTED-DEBUG-SECRET-3M6T9R2B".to_string(),
+            rect: rect(0.1, 0.2, 0.3, 0.05),
+        };
+        assert!(!format!("{word:?}").contains("INVENTED-DEBUG-SECRET"));
+        let ocr_line = OcrLine::from_words(vec![word]).unwrap();
+        assert!(!format!("{ocr_line:?}").contains("INVENTED-DEBUG-SECRET"));
     }
 }

@@ -96,7 +96,7 @@ pub(crate) async fn acquire_preview_frame(
 /// The frame a lease for `run_id` at `scene_revision` would hand main, with
 /// its evidence: every rule of `acquire` but the lease permit and the Metal
 /// handoff (tests read it; CPU frames have no handoff).
-fn select_presented_frame(
+pub(crate) fn select_presented_frame(
     compositor: &CompositorRuntime,
     run_id: &str,
     scene_revision: Option<u64>,
@@ -156,10 +156,11 @@ fn acquire(
             scene_revision,
             frame_scene_revision: evidence.scene_revision,
             frames_rendered: frame.sequence,
-            frame_age_ms: Some(frame.captured_at.elapsed().as_millis() as u64),
+            frame_age_ms: Some(evidence.content_current_at.elapsed().as_millis() as u64),
             metal_target_iosurface_id: Some(target.iosurface_id),
             metal_target_width: Some(target.width),
             metal_target_height: Some(target.height),
+            held_before_ms: Some(evidence.held_before_ms),
             updated_at: Utc::now().to_rfc3339(),
         },
         _retained: frame,
@@ -258,6 +259,8 @@ mod presented_store_tests {
             screen_sequence: None,
             has_image_source: false,
             published_at: Instant::now(),
+            content_current_at: Instant::now(),
+            held_before_ms: 0,
         }
     }
 
@@ -453,6 +456,8 @@ mod tests {
             screen_sequence: None,
             has_image_source: false,
             published_at: Instant::now(),
+            content_current_at: Instant::now(),
+            held_before_ms: 0,
         });
         assert!(acquire(&runtime, "old-run", Some(7)).is_none());
         assert!(acquire(&runtime, "preview-run", Some(6)).is_none());

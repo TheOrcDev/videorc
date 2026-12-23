@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::methods::HealthPing;
@@ -23,6 +23,8 @@ const WAIT: Duration = Duration::from_secs(5);
 
 enum Action {
     Send(String),
+    /// Reads nothing more until the sender goes, like a stalled engine.
+    HoldReads(oneshot::Receiver<()>),
     Close,
 }
 
@@ -212,6 +214,9 @@ async fn serve(
                     if sink.send(Message::text(text)).await.is_err() {
                         break;
                     }
+                }
+                Some(Action::HoldReads(released)) => {
+                    let _ = released.await;
                 }
                 Some(Action::Close) | None => {
                     let _ = sink.close().await;
@@ -699,4 +704,66 @@ async fn close_says_closed_even_when_the_reader_never_saw_it() {
         .expect("wait_closed returns once closed");
     assert_eq!(reason, super::socket::CLIENT_CLOSED);
     server.abort();
+}
+
+/// #3323's review: a stalled engine leaves the outgoing queue full, and a
+/// press waits for a place in it. When places come free together, the task
+/// that wakes first goes in first, so the later press must not even try
+/// before the earlier one is in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hide_and_show_keep_their_order_through_a_full_queue() {
+    use crate::studio::screen_privacy_press::ScreenPrivacyPress;
+    use crate::studio::{Studio, StudioConfig};
+
+    let mut fake = FakeBackend::start().await;
+    let (_backend_tx, backend) = watch::channel(ready_state(&fake, 1));
+    let filter = EventFilter::include([names::RECORDING_STATUS]);
+    let (client, _events) = BackendClient::start(backend, config(filter, Logger::silent()));
+    client.wait_connected(WAIT).await.unwrap();
+    let client = Arc::new(client);
+    let studio = Studio::new(client.clone(), StudioConfig::default());
+
+    let (release, held) = oneshot::channel();
+    fake.act(Action::HoldReads(held));
+    // More than the connection's own buffers take, then small ones until one
+    // finds no place, and still none a moment later.
+    let mut waiting = Vec::new();
+    let mut fillers = 0;
+    loop {
+        let padding = if fillers < 6 { 8 << 20 } else { 0 };
+        let (turn, mut queued) = oneshot::channel::<()>();
+        let mut request = Box::pin(client.request_with_turn(
+            "never.answers",
+            json!({ "padding": "x".repeat(padding) }),
+            turn,
+        ));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        if queued.try_recv() == Err(oneshot::error::TryRecvError::Empty) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(futures_util::poll!(&mut request).is_pending());
+            if queued.try_recv() == Err(oneshot::error::TryRecvError::Empty) {
+                break;
+            }
+        }
+        waiting.push(request);
+        fillers += 1;
+        assert!(fillers < 2_000, "the queue never filled");
+    }
+
+    let (hide, show) = (studio.screen_privacy_turn(), studio.screen_privacy_turn());
+    let mut hidden = Box::pin(studio.press_screen_privacy(hide, ScreenPrivacyPress::hidden(true)));
+    let mut shown = Box::pin(studio.press_screen_privacy(show, ScreenPrivacyPress::hidden(false)));
+    assert!(futures_util::poll!(&mut hidden).is_pending());
+    assert!(futures_util::poll!(&mut shown).is_pending());
+
+    // The engine reads again: every place comes free, and the later press's
+    // task wakes first.
+    drop(release);
+    for _ in 0..fillers {
+        while fake.next_command().await.1["method"] != "never.answers" {}
+    }
+    let (shown, hidden) = tokio::join!(shown, hidden);
+    assert!(shown.is_ok() && hidden.is_ok(), "{shown:?} {hidden:?}");
+    assert_eq!(fake.next_command().await.1["method"], "screen.hide");
+    assert_eq!(fake.next_command().await.1["method"], "screen.show");
 }

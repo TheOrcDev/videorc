@@ -10,7 +10,7 @@ use videorc_protocol::{
     AudioProcessingUpdateParams, AudioProcessingUpdateResult, BackendHealth, DeviceList,
     PreviewScreenStartParams, PreviewScreenStatus, RecordingStatus, Scene, SessionDetailListParams,
     SessionHealthEventsPage, SessionListPage, SessionListParams, SessionLogsPage,
-    SessionStopParams, SoundboardState, StartSessionParams, StreamScreen,
+    SessionStartReadiness, SessionStopParams, SoundboardState, StartSessionParams, StreamScreen,
 };
 
 use crate::client::methods::Method;
@@ -19,8 +19,8 @@ use crate::client::methods::{
     AgentIntentListen, AgentIntentListenParams, AgentSurfacePublish, AgentsStatusGet,
     AudioProcessingUpdate, CloudShowResume, DevicesList, HealthPing, PreviewScreenStart,
     RecordingStatusGet, RemoteIntentAck, RemoteIntentAckParams, RemoteSurfacePublish, SceneGet,
-    SessionHealthEventsList, SessionLogsList, SessionStart, SessionStop, SessionsList,
-    SupportBundleExport,
+    SessionHealthEventsList, SessionLogsList, SessionStart, SessionStartReady, SessionStop,
+    SessionsList, SupportBundleExport,
 };
 use crate::client::{BackendClient, RpcError};
 use videorc_protocol::ui_settings::{
@@ -48,6 +48,19 @@ pub trait StudioBackend: Send + Sync + 'static {
         &self,
         params: UiSettingsSetParams,
     ) -> impl Future<Output = Result<UiSettingsChange, RpcError>> + Send;
+    /// Whether a start sent now would wait for the last session
+    /// (`session.start.ready`). A backend that can't say (a test fake) is
+    /// ready.
+    fn session_start_ready(
+        &self,
+    ) -> impl Future<Output = Result<SessionStartReadiness, RpcError>> + Send {
+        async {
+            Ok(SessionStartReadiness {
+                ready: true,
+                message: None,
+            })
+        }
+    }
     fn session_start(
         &self,
         params: StartSessionParams,
@@ -278,6 +291,21 @@ pub trait StudioBackend: Send + Sync + 'static {
         let _ = params;
         async move { Err(RpcError::not_connected(method)) }
     }
+    /// [`Self::scene_request`], dropping `turn` once nothing sent later can
+    /// reach the backend first. A backend that can't tell holds it until the
+    /// answer: the order is kept, only slower.
+    fn scene_request_with_turn(
+        &self,
+        method: &'static str,
+        params: Value,
+        turn: impl Send + 'static,
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send {
+        async move {
+            let answer = self.scene_request(method, params).await;
+            drop(turn);
+            answer
+        }
+    }
     /// Plan 220 S3.5a: the Livestream page's requests by name (the platform
     /// accounts, the stream keys, X Live), as the backend's JSON. A backend
     /// without them (a test fake) answers nothing.
@@ -382,6 +410,10 @@ impl StudioBackend for BackendClient {
             "ui.settings.set",
             self.request("ui.settings.set", params).await?,
         )
+    }
+
+    async fn session_start_ready(&self) -> Result<SessionStartReadiness, RpcError> {
+        self.call::<SessionStartReady>(&()).await
     }
 
     async fn session_start(&self, params: StartSessionParams) -> Result<RecordingStatus, RpcError> {
@@ -508,6 +540,15 @@ impl StudioBackend for BackendClient {
 
     async fn scene_request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
         self.request(method, params).await
+    }
+
+    async fn scene_request_with_turn(
+        &self,
+        method: &'static str,
+        params: Value,
+        turn: impl Send + 'static,
+    ) -> Result<Value, RpcError> {
+        self.request_with_turn(method, params, turn).await
     }
 
     async fn livestream_request(

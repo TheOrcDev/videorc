@@ -6,14 +6,11 @@
 //! both), its reason on hover while refused. No toast: the chip says it.
 
 use gpui::{AnyElement, Context, div, prelude::*, px};
-use serde_json::Value;
-use tokio::sync::broadcast::error::RecvError;
-use videorc_app_core::BackendEvent;
 use videorc_app_core::studio::Connection;
 use videorc_app_core::studio::scene_on_stream::{
-    SCREEN_PRIVACY_CHANGED_EVENT, SCREEN_PRIVACY_GET_METHOD, ScreenPrivacyView,
-    screen_privacy_outcome, screen_privacy_request, screen_privacy_view,
+    HeardScreenPrivacy, ScreenPrivacyView, screen_privacy_outcome, screen_privacy_view,
 };
+use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
@@ -21,92 +18,26 @@ use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::theme::hsla;
 use videorc_kit::tokens::Theme;
 use videorc_kit::tooltip::{tooltip, tooltip_with_accelerator};
-use videorc_protocol::ScreenPrivacy;
 
 use super::ShowStage;
+use crate::screens::screen_privacy::{self, ShowsScreenPrivacy};
 
-impl ShowStage {
-    /// The state, read now and on every connection, heard on every change
-    /// (`useScreenPrivacy`).
-    pub(super) fn watch_privacy(&mut self, cx: &mut Context<Self>) {
-        let mut events = self.studio.backend().subscribe();
-        cx.spawn(async move |this, cx| {
-            loop {
-                let event = match events.recv().await {
-                    Ok(event) => Some(event),
-                    Err(RecvError::Lagged(_)) => None,
-                    Err(RecvError::Closed) => break,
-                };
-                // Only what the match below reads hops to the UI thread.
-                if let Some(event) = &event
-                    && !crate::app::backend_events::wants(event, &[SCREEN_PRIVACY_CHANGED_EVENT])
-                {
-                    continue;
-                }
-                let alive = this.update(cx, |stage, cx| match event {
-                    None
-                    | Some(BackendEvent::Ready(_))
-                    | Some(BackendEvent::EventsLagged(_))
-                    | Some(BackendEvent::ClientLagged { .. }) => stage.read_privacy(cx),
-                    Some(BackendEvent::Untyped { event, payload })
-                        if event == SCREEN_PRIVACY_CHANGED_EVENT =>
-                    {
-                        if let Ok(privacy) = serde_json::from_value::<ScreenPrivacy>(payload) {
-                            stage.privacy_changed(privacy, cx);
-                        }
-                        stage.read_privacy(cx);
-                    }
-                    Some(_) => {}
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-        self.read_privacy(cx);
+impl ShowsScreenPrivacy for ShowStage {
+    fn heard_privacy(&mut self) -> &mut HeardScreenPrivacy {
+        &mut self.privacy
     }
 
-    /// `screen.privacy.get`; a change heard meanwhile wins over the answer.
-    fn read_privacy(&mut self, cx: &mut Context<Self>) {
-        self.privacy_revision += 1;
-        let expected = self.privacy_revision;
-        let studio = self.studio.clone();
-        let job = self.runtime.spawn(async move {
-            studio
-                .backend()
-                .request(SCREEN_PRIVACY_GET_METHOD, Value::Null)
-                .await
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(value)) = job.await else {
-                return;
-            };
-            let Ok(privacy) = serde_json::from_value::<ScreenPrivacy>(value) else {
-                return;
-            };
-            this.update(cx, |stage, cx| {
-                if stage.privacy_revision == expected {
-                    stage.privacy = privacy;
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn privacy_changed(&mut self, privacy: ScreenPrivacy, cx: &mut Context<Self>) {
-        self.privacy_revision += 1;
-        self.privacy = privacy;
+    fn privacy_moved(&mut self, cx: &mut Context<Self>) {
         cx.notify();
     }
+}
 
+impl ShowStage {
     pub(super) fn privacy_view(&self) -> ScreenPrivacyView {
         let snapshot = self.studio.snapshot();
         let shortcuts = snapshot.settings.studio.global_shortcuts();
         screen_privacy_view(
-            &self.privacy,
+            self.privacy.now(),
             None,
             &shortcuts,
             matches!(snapshot.connection, Connection::Connected { .. }),
@@ -119,11 +50,12 @@ impl ShowStage {
             return;
         }
         let hidden = view.hidden;
-        let (method, params) = screen_privacy_request(hidden);
+        let press = ScreenPrivacyPress::hidden(!hidden);
         let studio = self.studio.clone();
+        let turn = studio.screen_privacy_turn();
         let job = self
             .runtime
-            .spawn(async move { studio.backend().request(method, params).await });
+            .spawn(async move { studio.press_screen_privacy(turn, press).await });
         cx.spawn(async move |this, cx| {
             let Ok(answer) = job.await else {
                 return;
@@ -134,7 +66,7 @@ impl ShowStage {
                     stage.studio.post_press_answers(vec![notice]);
                 }
                 if let Some(privacy) = outcome.privacy {
-                    stage.privacy_changed(privacy, cx);
+                    screen_privacy::answered(stage, privacy, cx);
                 }
             })
             .ok();

@@ -78,6 +78,27 @@
           <button type="button" data-action="forget">Forget this computer…</button>
         </div>
       </section>
+
+      <section id="view-notes" class="view notes-view" hidden aria-label="Notes">
+        <div class="notes-bar">
+          <div id="notes-sizes" class="notes-sizes" role="group" aria-label="Text size">
+            <button type="button" data-notes-size="sm" aria-pressed="false">S</button>
+            <button type="button" data-notes-size="md" aria-pressed="false">M</button>
+            <button type="button" data-notes-size="lg" aria-pressed="true">L</button>
+            <button type="button" data-notes-size="xl" aria-pressed="false">XL</button>
+          </div>
+          <span id="notes-prompter-pill" class="notes-pill" hidden></span>
+          <span class="spring"></span>
+          <button id="notes-theme" type="button" class="notes-chip" aria-label="Theme">Auto</button>
+        </div>
+        <div id="notes-guide" class="notes-guide" aria-hidden="true" hidden></div>
+        <div id="notes-scroll" class="notes-scroll">
+          <div id="notes-content" class="notes-content" data-size="lg"></div>
+          <p id="notes-truncated" class="notes-truncated" hidden></p>
+          <p id="notes-empty" class="empty"></p>
+        </div>
+        <button id="notes-follow" class="jump" type="button" hidden>Follow desktop</button>
+      </section>
     </main>
 
     <div id="snack" class="snack" role="status" hidden></div>
@@ -85,6 +106,9 @@
     <nav id="tabs" class="tabs" hidden>
       <button type="button" data-view="comments" aria-pressed="true">Chat</button>
       <button type="button" data-view="deck" aria-pressed="false">Controls</button>
+      <button type="button" data-view="notes" id="tab-notes" aria-pressed="false" hidden>
+        Notes
+      </button>
     </nav>
 
     <noscript>Videorc Remote needs JavaScript.</noscript>

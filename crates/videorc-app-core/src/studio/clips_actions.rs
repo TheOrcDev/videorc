@@ -324,17 +324,19 @@ impl Inner {
     }
 
     /// `recording.status`, once applied: the session that ran to Idle, the
-    /// ring that died re-armed after the next session, a pass.
+    /// ring that died re-armed after the next session, a pass. `status` is
+    /// the one that holds, or the Clips buffer's own while a waiting start
+    /// keeps the Studio's.
     pub(super) fn clips_on_recording_status(
         &mut self,
         previous: &videorc_protocol::RecordingState,
+        status: &videorc_protocol::RecordingStatus,
     ) -> bool {
-        let status = self.session.status().clone();
         let ran_to_idle = idle_ends_session_that_ran(Some(previous), &status.state);
         let switch_on = self.clips_switch_on();
         let commands = self.clips.ring.on_recording_status(
             &status.state,
-            session_is_replay_only(&status),
+            session_is_replay_only(status),
             ran_to_idle,
             switch_on,
         );

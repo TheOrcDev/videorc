@@ -24,6 +24,8 @@ use crate::screens::{captions, notes, stream_manager};
 
 /// The commands this handler takes, sorted.
 pub const WINDOW_COMMANDS: &[&str] = &[
+    "blind-spots-set",
+    "blind-spots-state",
     "captions-window-close",
     "captions-window-open",
     "captions-window-set-bounds",
@@ -49,10 +51,13 @@ pub const WINDOW_COMMANDS: &[&str] = &[
     "notes-window-open",
     #[cfg(debug_assertions)]
     "notes-window-parity-seed",
+    "notes-window-play",
     "notes-window-save-document",
     "notes-window-set-bounds",
     #[cfg(debug_assertions)]
     "notes-window-set-capture-protection",
+    #[cfg(debug_assertions)]
+    "notes-window-set-minimized",
     "notes-window-state",
     "raise-window",
     "ring-light-set",
@@ -97,6 +102,9 @@ fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value
             "closed": crate::app::exit::ExitGuard::smoke_close_main(cx)
         })),
         // Plan 263 R2: the ring light, in the launch's presentation.
+        // Plan 283: the outline, in the launch's presentation.
+        "blind-spots-set" => crate::blind_spots::smoke_set(params, cx),
+        "blind-spots-state" => crate::blind_spots::smoke_state(cx),
         "ring-light-set" => crate::ring_light::smoke_set(params, cx),
         "ring-light-state" => crate::ring_light::smoke_state(cx),
         // The Captions reader (⇧⌘C), as Electron's smoke opens it.
@@ -154,6 +162,25 @@ fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value
             .map_err(|_| NOTES_CLOSED.to_string())??;
             Ok(notes_state(None, cx))
         }
+        // Debug builds only: Notes to the Dock and back (`smoke:notes-capture`).
+        #[cfg(debug_assertions)]
+        "notes-window-set-minimized" => {
+            let Some(minimized) = params.get("minimized").and_then(Value::as_bool) else {
+                return Err("notes-window-set-minimized needs minimized: true or false.".into());
+            };
+            let handle = notes::window::handle(cx).ok_or(NOTES_CLOSED)?;
+            handle
+                .update(cx, |_, window, _| {
+                    if minimized {
+                        window.minimize_window();
+                        Ok(())
+                    } else {
+                        platform::current().show_window(window, false)
+                    }
+                })
+                .map_err(|_| NOTES_CLOSED.to_string())??;
+            Ok(notes_state(None, cx))
+        }
         #[cfg(debug_assertions)]
         "notes-window-parity-seed" => {
             if params.get("resetFlush") == Some(&Value::Bool(true)) {
@@ -182,6 +209,16 @@ fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value
             let mut answer = notes_state(None, cx);
             answer["flush"] = flush;
             Ok(answer)
+        }
+        // Plan 281: Notes playing its text. `action` as the window's own
+        // controls do it; the answer is the player's state.
+        "notes-window-play" => {
+            let view = notes::window::view(cx).ok_or(NOTES_CLOSED)?;
+            view.update(cx, |notes, window, cx| {
+                notes.smoke_play(params, window, cx)?;
+                Ok::<_, String>(notes.smoke_play_state(window, cx))
+            })
+            .map_err(|_| NOTES_CLOSED.to_string())?
         }
         "notes-window-save-document" => {
             let text = match params.get("text") {

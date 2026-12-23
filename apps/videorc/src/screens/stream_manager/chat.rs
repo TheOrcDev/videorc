@@ -31,7 +31,6 @@ use videorc_app_core::editor::inspector::{
 use videorc_app_core::livestream::chat_commands::{
     ChatCommandReplyFailed, ChatCommandsSummary, failure_key, reply_failed_line,
 };
-use videorc_app_core::protocol::ScreenPrivacyReason;
 use videorc_app_core::stream_manager::buddy::{CommentMarks, row_mark};
 use videorc_app_core::stream_manager::completions::{
     BannerCommandAction, BannerRef, CompletionRow, ComposerCommand, DEFAULT_CLIP_SECONDS,
@@ -56,6 +55,7 @@ use videorc_app_core::stream_manager::send::{
 };
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::families;
+use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
 use videorc_app_core::studio::screen_views::talk_show_room_in;
 use videorc_app_core::user_error::{Failure, REMOVE_THE_MESSAGE, toast_user_error};
 use videorc_kit::tabular_nums::TabularNums;
@@ -1800,16 +1800,12 @@ impl ChatPane {
                 true
             }
             ComposerCommand::Privacy { hidden } => {
-                let backend = self.studio.backend().clone();
-                let job = self.runtime.spawn(async move {
-                    if hidden {
-                        backend
-                            .request("screen.hide", json!({ "reason": ScreenPrivacyReason::You }))
-                            .await
-                    } else {
-                        backend.request("screen.show", Value::Null).await
-                    }
-                });
+                let studio = self.studio.clone();
+                let turn = studio.screen_privacy_turn();
+                let press = ScreenPrivacyPress::hidden(hidden);
+                let job = self
+                    .runtime
+                    .spawn(async move { studio.press_screen_privacy(turn, press).await });
                 cx.spawn(async move |this, cx| {
                     let result = job.await;
                     let _ = this.update(cx, |pane, cx| {

@@ -176,11 +176,17 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // debug builds only (a release build answers no handler), and never in
     // a packaged app's harness (not in PACKAGED_SMOKE_COMMAND_NAMES).
     "force-app-panic",
+    // Plan 281: Notes playing its text (`smoke:notes-prompter`, the bench).
+    "notes-window-play",
     // The Notes window turns its OS capture protection off for a debug smoke run only, so the parity sweep can take a
     // picture of it (it is hidden from capture by design, and the app's own capture-page goes through the same
     // screencapture). Compiled out of release builds: no handler, no name; never in PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "notes-window-set-capture-protection",
+    // Notes to the Dock and back, for `smoke:notes-capture` (a recording that starts while Notes is minimized).
+    // Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "notes-window-set-minimized",
     // Debug-only parity seed for Notes window unreachable states (capture exposed, load/save failure, pin error)
     // and close-flush observation. Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
@@ -486,6 +492,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // launch env asks; these never change that. Never packaged.
     "ring-light-set",
     "ring-light-state",
+    // Plan 283: the blind spots switch and Peek through the controller's own
+    // paths, and its window as the system reports it. A smoke run's outline
+    // is invisible unless its launch env asks. Never packaged.
+    "blind-spots-set",
+    "blind-spots-state",
     // Plan 263: the main window closed as its close button closes it (a
     // smoke-launched app may have no active window for Close Window).
     // Debug builds only; never packaged.

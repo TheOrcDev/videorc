@@ -13,6 +13,7 @@ use videorc_app_core::Logger;
 use videorc_app_core::client::methods::RemoteIntentAckParams;
 use videorc_app_core::client::{BackendEvent, RpcError};
 use videorc_app_core::studio::inspector::StartGates;
+use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
 use videorc_app_core::studio::session::READY_TO_START_MESSAGE;
 use videorc_app_core::studio::srt_input::GoOnPath;
 use videorc_app_core::studio::transport::{RecordButtonState, TransportView};
@@ -30,8 +31,8 @@ use videorc_protocol::{
     AudioProcessingUpdateParams, AudioProcessingUpdateResult, BackendConnection, BackendHealth,
     Device, DeviceKind, DeviceList, DeviceStatus, HealthEvent, HealthLevel,
     PreviewScreenSourceKind, PreviewScreenStartParams, PreviewScreenState, PreviewScreenStatus,
-    RecordingState, RecordingStatus, Scene, SceneSourceKind, SessionStopParams, StartSessionParams,
-    ToolStatus,
+    RecordingState, RecordingStatus, Scene, SceneSourceKind, SessionStartReadiness,
+    SessionStopParams, StartSessionParams, ToolStatus,
 };
 
 const WRITER: &str = "studio:test";
@@ -56,6 +57,10 @@ struct Script {
     settings_sent: Vec<UiSettingsSetParams>,
     /// `session.start` waits for a permit here when set.
     start_gate: Option<Arc<Semaphore>>,
+    /// `session.start.ready` says the last session is still finishing.
+    last_session_finishing: bool,
+    /// `session.start.ready` waits for a permit here when set.
+    start_ready_gate: Option<Arc<Semaphore>>,
     /// `session.stop` waits for a permit here when set.
     stop_gate: Option<Arc<Semaphore>>,
     /// The store, as the backend would hold it.
@@ -68,6 +73,11 @@ struct Script {
     /// S2.6c: every `preview.screen.start`, in order.
     screen_starts: Vec<PreviewScreenStartParams>,
     screen_start_fails: bool,
+    /// Every `screen.protectedWindows.set`, and whether it fails.
+    protected_windows: Vec<Value>,
+    protected_windows_fail: bool,
+    /// How many of the next ones fail.
+    protected_windows_failures: usize,
     /// Idle Camera picks start the picked camera, or stop it for Off.
     camera_requests: Vec<(String, Value)>,
     /// S3.5c: the livestream RPCs' answers by method (one each, in order;
@@ -145,6 +155,13 @@ struct Script {
     takeovers: Vec<String>,
     sound_ids: Option<Vec<String>>,
     screen_hidden: bool,
+    /// Hides and shows asked, which the backend counts.
+    screen_presses: u64,
+    /// Why it is hidden (`reason`), as the last hide said.
+    screen_hidden_for: Value,
+    /// A `screen.privacy.get` that read the state waits for a permit here
+    /// before its answer arrives; so does a hide or show that was sent.
+    privacy_answers_held: Option<Arc<Semaphore>>,
     remote_requests: Vec<(String, Value)>,
     /// Sidekick's settings (`cohost.settings.get`; none: not connected; a
     /// save merges its patch) and the plan (`entitlements.get`; none: not
@@ -158,6 +175,20 @@ struct Script {
 
 struct Scripted {
     script: Mutex<Script>,
+}
+
+impl Script {
+    /// `screen.privacy.*`'s answer.
+    fn screen_privacy(&self) -> Value {
+        let mut answer = json!({
+            "hidden": self.screen_hidden,
+            "generation": 1 + self.screen_presses,
+        });
+        if !self.screen_hidden_for.is_null() {
+            answer["reason"] = self.screen_hidden_for.clone();
+        }
+        answer
+    }
 }
 
 impl Scripted {
@@ -320,6 +351,19 @@ impl StudioBackend for Scripted {
             put,
             delete: params.delete,
             writer: params.writer,
+        })
+    }
+
+    async fn session_start_ready(&self) -> Result<SessionStartReadiness, RpcError> {
+        self.note("session.start.ready");
+        let gate = self.script.lock().unwrap().start_ready_gate.clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        let finishing = self.script.lock().unwrap().last_session_finishing;
+        Ok(SessionStartReadiness {
+            ready: !finishing,
+            message: finishing.then(|| LAST_SESSION_STILL_FINISHING.to_string()),
         })
     }
 
@@ -571,6 +615,30 @@ impl StudioBackend for Scripted {
             .unwrap_or_else(|| Err(RpcError::not_connected(method)))
     }
 
+    /// Hide screen and Show screen, the only requests sent in turn.
+    async fn scene_request_with_turn(
+        &self,
+        method: &'static str,
+        params: Value,
+        turn: impl Send + 'static,
+    ) -> Result<Value, RpcError> {
+        assert!(matches!(method, "screen.hide" | "screen.show"));
+        let (answer, held) = {
+            let mut script = self.script.lock().unwrap();
+            script.screen_hidden = method == "screen.hide";
+            script.screen_presses += 1;
+            script.screen_hidden_for = params["reason"].clone();
+            script.remote_requests.push((method.to_string(), params));
+            (script.screen_privacy(), script.privacy_answers_held.clone())
+        };
+        // Sent; the answer is another matter.
+        drop(turn);
+        if let Some(held) = held {
+            held.acquire().await.unwrap().forget();
+        }
+        Ok(answer)
+    }
+
     /// S1.6b part 3b: a scene commit answers the committed scene at the next
     /// revision; the live proof's reads say it is drawn and on air.
     async fn scene_request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
@@ -580,6 +648,16 @@ impl StudioBackend for Scripted {
                 method,
                 "scene.layout.apply_preview" | "scene.layout.apply_live"
             );
+        if method == "screen.privacy.get" {
+            let (answer, held) = {
+                let script = self.script.lock().unwrap();
+                (script.screen_privacy(), script.privacy_answers_held.clone())
+            };
+            if let Some(held) = held {
+                held.acquire().await.unwrap().forget();
+            }
+            return Ok(answer);
+        }
         let gate = self.script.lock().unwrap().apply_gate.clone();
         if let (true, Some(gate)) = (applying, gate) {
             gate.acquire().await.unwrap().forget();
@@ -638,6 +716,18 @@ impl StudioBackend for Scripted {
                     .clone()
                     .ok_or_else(|| RpcError::not_connected(method))
             }
+            "screen.protectedWindows.set" => {
+                if script.protected_windows_failures > 0 {
+                    script.protected_windows_failures -= 1;
+                    return Err(RpcError::not_connected(method));
+                }
+                if script.protected_windows_fail {
+                    return Err(RpcError::not_connected(method));
+                }
+                script.calls.push(method.to_string());
+                script.protected_windows.push(params);
+                Ok(json!({}))
+            }
             "scene.load_from_capture_config" => {
                 script.scene_loads.push(params);
                 script
@@ -645,7 +735,7 @@ impl StudioBackend for Scripted {
                     .clone()
                     .ok_or_else(|| RpcError::not_connected(method))
             }
-            // A remote's banner and Hide screen keys.
+            // A remote's banner keys.
             "banners.list" => script
                 .banners
                 .clone()
@@ -658,12 +748,6 @@ impl StudioBackend for Scripted {
                     }
                     _ => Ok(json!({})),
                 }
-            }
-            "screen.privacy.get" => Ok(json!({ "hidden": script.screen_hidden, "generation": 1 })),
-            "screen.hide" | "screen.show" => {
-                script.remote_requests.push((method.to_string(), params));
-                script.screen_hidden = method == "screen.hide";
-                Ok(json!({ "hidden": script.screen_hidden, "generation": 2 }))
             }
             _ => Err(RpcError::not_connected(method)),
         }
@@ -2004,6 +2088,198 @@ async fn a_bootstrap_health_ping_that_errors_is_asked_again() {
     assert!(studio.snapshot().health.ffmpeg_available());
 }
 
+const LAST_SESSION_STILL_FINISHING: &str =
+    "The last session is still finishing. Try again in a moment.";
+
+/// A Record pressed while a slow disk keeps the last session finishing: the
+/// Studio and its start, which waits.
+async fn record_behind_a_slow_session(
+    backend: &Arc<Scripted>,
+) -> (Arc<Studio<Scripted>>, tokio::task::JoinHandle<StartOutcome>) {
+    backend.with(|script| {
+        script.last_session_finishing = true;
+        script.takeovers = vec!["brb".to_string()];
+    });
+    let studio = new_studio(backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    let starting = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    eventually("Record shows it is starting", || {
+        studio.snapshot().session.status.state == RecordingState::Starting
+    })
+    .await;
+    (studio, starting)
+}
+
+#[tokio::test]
+async fn record_waits_for_a_slow_last_session_without_holding_anything_back() {
+    // The backend holds every command behind a running start, so the wait is
+    // the app's: no start is sent until the last session has ended.
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(backend.count("session.start"), 0);
+    let waiting = transport(&studio);
+    assert_eq!(waiting.stop_label, "Stop recording");
+    assert!(waiting.record_enabled, "Stop is there to press");
+
+    // Hide screen, a takeover and a mute go through while it waits.
+    for key in [
+        json!({ "kind": "screenHide" }),
+        json!({ "kind": "takeoverShow", "assetId": "brb" }),
+        json!({ "kind": "micMute" }),
+    ] {
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            press(&backend, &studio, key.clone()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{key} waited"));
+        assert_eq!(answer, accepted_ack(), "{key}");
+    }
+    let sent: Vec<String> = remote_requests(&backend)
+        .into_iter()
+        .map(|(method, _)| method)
+        .collect();
+    assert_eq!(sent, ["screen.hide", "screens.activate"]);
+    assert_eq!(backend.count("session.start"), 0, "still waiting");
+
+    backend.with(|script| script.last_session_finishing = false);
+    assert_eq!(starting.await.unwrap(), StartOutcome::Started);
+    assert_eq!(backend.count("session.start"), 1);
+    assert!(
+        backend.script.lock().unwrap().started_with[0]
+            .audio
+            .microphone_muted,
+        "the recording starts muted"
+    );
+}
+
+#[tokio::test]
+async fn stop_ends_a_record_that_still_waits() {
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    let pressed = std::time::Instant::now();
+    studio.request_stop(StopOrigin::Button).await;
+    assert!(pressed.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(starting.await.unwrap(), StartOutcome::Cancelled);
+    let after = studio.snapshot();
+    assert_eq!(after.session.phase, SessionPhase::Idle);
+    assert!(!after.session.start_pending && !after.session.stop_pending);
+    assert!(after.session.start_failure.is_none(), "nothing failed");
+    assert_eq!(backend.count("session.start"), 0);
+
+    // The next Record starts as ever.
+    backend.with(|script| script.last_session_finishing = false);
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+}
+
+/// Paused time: the wait looks for a Stop on a timer, which never runs out
+/// here before the backend's answer does.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_comes_as_the_wait_ends_still_cancels_the_start() {
+    // The last answer says the session ended, or that it never will.
+    for finishing in [false, true] {
+        let backend = Scripted::new();
+        let (studio, starting) = record_behind_a_slow_session(&backend).await;
+        if finishing {
+            // Past the longest wait, so the next answer gives up.
+            tokio::time::sleep(std::time::Duration::from_millis(29_990)).await;
+        }
+        let gate = Arc::new(Semaphore::new(0));
+        backend.with(|script| script.start_ready_gate = Some(gate.clone()));
+        let asked = backend.count("session.start.ready");
+        eventually("the wait asks again", || {
+            backend.count("session.start.ready") > asked
+        })
+        .await;
+        backend.with(|script| script.last_session_finishing = finishing);
+        let stopping = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.request_stop(StopOrigin::Button).await }
+        });
+        while !studio.snapshot().session.stop_pending {
+            tokio::task::yield_now().await;
+        }
+        gate.add_permits(1);
+        assert_eq!(
+            starting.await.unwrap(),
+            StartOutcome::Cancelled,
+            "finishing: {finishing}"
+        );
+        stopping.await.unwrap();
+        assert_eq!(backend.count("session.start"), 0, "finishing: {finishing}");
+        let after = studio.snapshot().session;
+        assert_eq!(after.phase, SessionPhase::Idle);
+        assert!(after.start_failure.is_none(), "nothing failed");
+    }
+}
+
+/// The Clips buffer a start waits for reports its own end in the middle of
+/// the wait: the Studio keeps showing the start, and its Stop still works.
+#[tokio::test]
+async fn clips_ending_during_the_wait_leave_the_start_and_its_stop_in_place() {
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    for state in [
+        RecordingState::Recording,
+        RecordingState::Stopping,
+        RecordingState::Idle,
+        RecordingState::Failed,
+    ] {
+        studio
+            .handle_event(BackendEvent::RecordingStatus(Box::new(RecordingStatus {
+                replay_only: true,
+                ..status(state.clone(), Some("clips-1"))
+            })))
+            .await;
+        let session = studio.snapshot().session;
+        assert_eq!(session.status.state, RecordingState::Starting, "{state:?}");
+        assert_eq!(session.intent, Some(SessionStartIntent::RECORD));
+        assert!(studio.session_owns_transport(), "{state:?}");
+        let shown = transport(&studio);
+        assert!(shown.active && shown.record_enabled, "{state:?}");
+        assert_eq!(shown.stop_label, "Stop recording", "{state:?}");
+    }
+    // A remote's Stop is no "nothing is running".
+    let answer = press(&backend, &studio, json!({ "kind": "recordStop" })).await;
+    assert_eq!(answer, accepted_ack());
+    assert_eq!(starting.await.unwrap(), StartOutcome::Cancelled);
+    assert_eq!(backend.count("session.start"), 0);
+}
+
+#[tokio::test]
+async fn quitting_while_record_waits_leaves_nothing_started() {
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    // The app's runtime drops the start's task as it goes.
+    starting.abort();
+    assert!(starting.await.unwrap_err().is_cancelled());
+    backend.with(|script| script.last_session_finishing = false);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(backend.count("session.start"), 0);
+    assert_eq!(studio.snapshot().session.phase, SessionPhase::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn record_gives_up_on_a_last_session_that_never_ends() {
+    let backend = Scripted::new();
+    let (studio, starting) = record_behind_a_slow_session(&backend).await;
+    let asked = tokio::time::Instant::now();
+    assert_eq!(
+        starting.await.unwrap(),
+        StartOutcome::Refused {
+            message: LAST_SESSION_STILL_FINISHING.to_string()
+        }
+    );
+    assert!(asked.elapsed() >= std::time::Duration::from_secs(29));
+    assert_eq!(backend.count("session.start"), 0);
+    assert_eq!(studio.snapshot().session.phase, SessionPhase::Idle);
+}
+
 #[tokio::test]
 async fn a_stop_during_a_record_start_reads_stopping_at_once_then_stops_it() {
     // Owner decision Q156 (Electron parity): during a Record start, Record's
@@ -2790,6 +3066,58 @@ async fn a_hidden_window_reaches_the_capture_before_the_first_frame_and_in_place
             .protected_overlay_window_ids
             .is_empty()
     );
+}
+
+/// Notes is told to the backend before it is shown, with no capture running
+/// and to every new backend before that one can start a capture.
+#[tokio::test]
+async fn a_protected_window_is_told_to_every_backend_before_it_may_show() {
+    let told = |backend: &Scripted| backend.script.lock().unwrap().protected_windows.clone();
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+
+    // No backend yet: the one to come may still be recording from before a
+    // crash, so the window waits, and that backend hears of it first.
+    assert!(!studio.declare_protected_windows(vec![412]).await);
+    assert!(told(&backend).is_empty());
+    studio.handle_event(ready()).await;
+    assert_eq!(told(&backend), vec![json!({ "windowIds": [412] })]);
+    let calls = backend.calls();
+    let first = calls
+        .iter()
+        .position(|call| call == "screen.protectedWindows.set")
+        .expect("the list is sent");
+    if let Some(start) = calls.iter().position(|call| call == "preview.screen.start") {
+        assert!(first < start, "{calls:?}");
+    }
+
+    // Idle, no capture: still sent (a capture may be starting right now).
+    assert!(studio.declare_protected_windows(vec![7, 412, 0, 7]).await);
+    assert_eq!(
+        told(&backend).last(),
+        Some(&json!({ "windowIds": [7, 412] }))
+    );
+
+    // Refused, or gone while it may still be recording: it may not show yet.
+    backend.script.lock().unwrap().protected_windows_fail = true;
+    assert!(!studio.declare_protected_windows(vec![9]).await);
+    backend.script.lock().unwrap().protected_windows_fail = false;
+
+    // A new backend is told the newest list, the refused one included.
+    let before = told(&backend).len();
+    studio.handle_event(ready()).await;
+    assert_eq!(told(&backend).len(), before + 1);
+    assert_eq!(told(&backend).last(), Some(&json!({ "windowIds": [9] })));
+
+    // One that stumbles still hears it before its bootstrap goes on.
+    let before = told(&backend).len();
+    backend.script.lock().unwrap().protected_windows_failures = 2;
+    studio.handle_event(ready()).await;
+    assert_eq!(told(&backend).len(), before + 1);
+
+    // Nothing hidden any more: an empty list is a list.
+    assert!(studio.declare_protected_windows(Vec::new()).await);
+    assert_eq!(told(&backend).last(), Some(&json!({ "windowIds": [] })));
 }
 
 fn live_screen(source: &str) -> BackendEvent {
@@ -8022,6 +8350,148 @@ async fn hide_screen_keys_hide_show_and_toggle_the_screen() {
             ("screen.show".to_string(), Value::Null),
         ]
     );
+}
+
+fn hide_request() -> (String, Value) {
+    ("screen.hide".to_string(), json!({ "reason": "you" }))
+}
+
+fn show_request() -> (String, Value) {
+    ("screen.show".to_string(), Value::Null)
+}
+
+/// Every press runs on its own task, so the runtime may start them in any
+/// order; the order they were pressed in is the order they go out in.
+#[tokio::test]
+async fn hide_and_show_presses_go_out_in_the_order_they_were_pressed() {
+    let (backend, studio) = remote_studio(|_| {}).await;
+    let (hide, show) = (studio.screen_privacy_turn(), studio.screen_privacy_turn());
+    // The later press's task runs first.
+    let (shown, hidden) = tokio::join!(
+        studio.press_screen_privacy(show, ScreenPrivacyPress::hidden(false)),
+        studio.press_screen_privacy(hide, ScreenPrivacyPress::hidden(true)),
+    );
+    assert!(shown.is_ok() && hidden.is_ok());
+    assert_eq!(remote_requests(&backend), [hide_request(), show_request()]);
+}
+
+/// A toggle reads the state first. A hide pressed while it reads goes out
+/// after what the toggle decided, never before it.
+#[tokio::test]
+async fn a_toggle_never_shows_the_screen_after_a_hide_pressed_later() {
+    let answers = Arc::new(Semaphore::new(0));
+    let (backend, studio) = remote_studio(|script| {
+        script.screen_hidden = true;
+        script.privacy_answers_held = Some(answers.clone());
+    })
+    .await;
+    let (toggle, hide) = (studio.screen_privacy_turn(), studio.screen_privacy_turn());
+    let (toggled, hidden, ()) = tokio::join!(
+        studio.press_screen_privacy(toggle, ScreenPrivacyPress::Toggle),
+        studio.press_screen_privacy(hide, ScreenPrivacyPress::hidden(true)),
+        async {
+            tokio::task::yield_now().await;
+            answers.add_permits(3);
+        },
+    );
+    assert!(toggled.is_ok() && hidden.is_ok());
+    assert_eq!(remote_requests(&backend), [show_request(), hide_request()]);
+}
+
+/// Two quick toggles on a hidden screen are a show, then a hide: the second
+/// reads what the first one left.
+#[tokio::test]
+async fn two_quick_toggles_undo_each_other() {
+    let answers = Arc::new(Semaphore::new(0));
+    let (backend, studio) = remote_studio(|script| {
+        script.screen_hidden = true;
+        script.privacy_answers_held = Some(answers.clone());
+    })
+    .await;
+    let (first, second) = (studio.screen_privacy_turn(), studio.screen_privacy_turn());
+    let (first, second, ()) = tokio::join!(
+        studio.press_screen_privacy(first, ScreenPrivacyPress::Toggle),
+        studio.press_screen_privacy(second, ScreenPrivacyPress::Toggle),
+        async {
+            tokio::task::yield_now().await;
+            answers.add_permits(4);
+        },
+    );
+    assert!(first.is_ok() && second.is_ok());
+    assert_eq!(remote_requests(&backend), [show_request(), hide_request()]);
+}
+
+/// A press follows the ones before it once they are sent; it never waits
+/// for the engine to answer them, and one that gave up holds nothing back.
+#[tokio::test]
+async fn a_press_never_waits_for_the_answer_to_the_one_before() {
+    let answers = Arc::new(Semaphore::new(0));
+    let (backend, studio) = remote_studio(|script| {
+        script.privacy_answers_held = Some(answers.clone());
+    })
+    .await;
+    drop(studio.screen_privacy_turn());
+    let (show, hide) = (studio.screen_privacy_turn(), studio.screen_privacy_turn());
+    let both = async {
+        tokio::join!(
+            studio.press_screen_privacy(show, ScreenPrivacyPress::hidden(false)),
+            studio.press_screen_privacy(hide, ScreenPrivacyPress::hidden(true)),
+        )
+    };
+    let unanswered = tokio::time::timeout(std::time::Duration::from_millis(50), both).await;
+    assert!(unanswered.is_err(), "nothing was answered yet");
+    assert_eq!(remote_requests(&backend), [show_request(), hide_request()]);
+}
+
+/// Follow shows the screen once the password manager is gone, but a hide the
+/// streamer pressed just before stays, though Follow has not heard of it.
+#[tokio::test]
+async fn follow_never_shows_the_screen_over_a_hide_the_streamer_pressed() {
+    let password_manager =
+        ScreenPrivacyPress::Hide(videorc_protocol::ScreenPrivacyReason::PasswordManager);
+    let (backend, studio) = remote_studio(|_| {}).await;
+    let press = |press| {
+        let turn = studio.screen_privacy_turn();
+        studio.press_screen_privacy(turn, press)
+    };
+    press(password_manager).await.unwrap();
+    press(ScreenPrivacyPress::hidden(true)).await.unwrap();
+    press(ScreenPrivacyPress::ShowAfterPasswordManager)
+        .await
+        .unwrap();
+    assert!(backend.script.lock().unwrap().screen_hidden);
+    remote_requests(&backend);
+    // Only the password manager's own hide is undone.
+    press(ScreenPrivacyPress::Show).await.unwrap();
+    press(password_manager).await.unwrap();
+    press(ScreenPrivacyPress::ShowAfterPasswordManager)
+        .await
+        .unwrap();
+    assert!(!backend.script.lock().unwrap().screen_hidden);
+}
+
+/// The menu bar's Show screen: the hide its menu opened on, never a newer one,
+/// however far behind the menu is.
+#[tokio::test]
+async fn a_show_for_one_hide_never_ends_a_later_one() {
+    let (backend, studio) = remote_studio(|_| {}).await;
+    let press = |press| {
+        let turn = studio.screen_privacy_turn();
+        studio.press_screen_privacy(turn, press)
+    };
+    let generation = |answer: Value| answer["generation"].as_u64().unwrap();
+    let first = generation(press(ScreenPrivacyPress::hidden(true)).await.unwrap());
+    press(ScreenPrivacyPress::Show).await.unwrap();
+    let second = generation(press(ScreenPrivacyPress::hidden(true)).await.unwrap());
+    assert_ne!(first, second);
+    press(ScreenPrivacyPress::ShowGeneration(first))
+        .await
+        .unwrap();
+    assert!(backend.script.lock().unwrap().screen_hidden, "still hidden");
+    press(ScreenPrivacyPress::ShowGeneration(second))
+        .await
+        .unwrap();
+    assert!(!backend.script.lock().unwrap().screen_hidden);
 }
 
 #[tokio::test]

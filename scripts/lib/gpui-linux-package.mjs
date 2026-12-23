@@ -29,6 +29,7 @@ export { matchesFilter }
 
 export const APP_NAME = 'Videorc'
 export const PACKAGE_DIR = 'Videorc'
+export const SYMBOLS_DIR = 'symbols'
 export const EXECUTABLE = 'Videorc'
 export const BACKEND = 'videorc-backend'
 export const BRIDGE = 'videorc-mcp'
@@ -211,6 +212,17 @@ export function appImageFileName(version) {
 }
 
 /**
+ * Plan 280: private symbol archive written beside the AppImage (never inside
+ * it) and stored permanently in private release storage.
+ */
+export function symbolsArchiveFileName(version) {
+  if (!isPackageVersion(version)) {
+    throw new Error(`not a release version: ${JSON.stringify(version)}`)
+  }
+  return `${APP_NAME}-${version}-linux-x64-symbols.tar.gz`
+}
+
+/**
  * mksquashfs's arguments, electron-builder's own (`appImageUtil.js`): the
  * image starts after the runtime (`-offset`), every file owned by root, no
  * xattrs or fragments, default compression.
@@ -229,6 +241,20 @@ export function mksquashfsArgs({ stageDir, output, offset }) {
     '-no-xattrs',
     '-no-fragments'
   ]
+}
+
+/**
+ * Plan 280: `objcopy` arguments to split debug/symbol tables into an external
+ * `.debug` file (keeping the matching GNU Build ID on both sides) and strip
+ * the packaged ELF binary. Pure.
+ */
+export function splitAndStripElfArgs({ binary, debugFile }) {
+  if (!binary || typeof binary !== 'string') throw new Error('binary path is required')
+  if (!debugFile || typeof debugFile !== 'string') throw new Error('debugFile path is required')
+  return {
+    extract: ['--only-keep-debug', binary, debugFile],
+    strip: ['--strip-all', binary]
+  }
 }
 
 /**

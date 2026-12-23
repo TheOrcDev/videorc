@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // The installer gate builds hardened production bytes. Its CDP recovery probe
 // needs a second, explicitly test-only package; do not enable hooks in that installer.
-import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -11,7 +10,7 @@ import {
   FORCE_PID_FALLBACK_ENV,
   shouldForcePidFallback
 } from './lib/main-window-recovery-crash.mjs'
-import { runWindowsRecoveryTestBuild } from './lib/windows-recovery-test-build.mjs'
+import { runNodeCommand, runWindowsRecoveryTestBuild } from './lib/windows-recovery-test-build.mjs'
 
 if (process.platform !== 'win32') throw new Error('Windows recovery requires a Windows host.')
 const repoRoot = resolve(import.meta.dirname, '..')
@@ -64,25 +63,21 @@ try {
   console.log(
     'Building a separate CDP-enabled recovery test package; production installer remains hardened.'
   )
-  const report = runWindowsRecoveryTestBuild({
+  const report = await runWindowsRecoveryTestBuild({
     repoRoot,
     productionExecutable: realpathSync(resolve(productionExecutable)),
     testDirectory,
     viteCli: packageCli('electron-vite', 'electron-vite'),
     builderCli: packageCli('electron-builder', 'electron-builder'),
     env,
+    preparePackDirectory(dir) {
+      mkdirSync(dir, { recursive: true })
+    },
     run(args, options) {
-      const result = spawnSync(process.execPath, args, {
-        ...options,
-        stdio: 'inherit',
-        windowsHide: true
-      })
-      if (result.error) throw result.error
-      if (result.status !== 0)
-        throw new Error(`${args[0]} failed: exit=${result.status}, signal=${result.signal}`)
+      return runNodeCommand(args, options)
     }
   })
   writeFileSync(join(outputDirectory, 'test-package.json'), `${JSON.stringify(report, null, 2)}\n`)
 } finally {
-  rmSync(testDirectory, { recursive: true, force: true, maxRetries: 3 })
+  rmSync(testDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
 }

@@ -1065,6 +1065,9 @@ pub(crate) async fn switch_session_video_source(
             .expect("validated under same source mutex");
             (status, snapshot)
         };
+        // Another screen or window can change whether the pointer is found
+        // (Neon review, #3337).
+        compositor.settle_and_tell(state);
         let committed_scene = scene.clone();
         drop(compositor);
         drop(screen);
@@ -2680,15 +2683,26 @@ pub async fn commit_scene_with_layout_with_transition(
     .await
 }
 
+/// The scene the app loads while nothing records, with the `sources` its
+/// config selects: Focus zoom and Point place the pointer by them, and
+/// without them had no pointer (or the last session's) in the Preview.
 pub async fn commit_idle_scene_with_layout(
     state: &AppState,
     scene: &Scene,
     layout: crate::protocol::LayoutSettings,
     message: Option<String>,
+    sources: &SourceSelection,
 ) -> Result<SceneCommitStatus> {
     let now_millis = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
     commit_scene_with_layout_at_time_with_policy(
-        state, scene, layout, message, now_millis, true, None, None,
+        state,
+        scene,
+        layout,
+        message,
+        now_millis,
+        true,
+        None,
+        Some(sources),
     )
     .await
 }
@@ -4900,10 +4914,11 @@ mod tests {
         let state = test_state();
         *state.recording.lock().await = Some(crate::recording::test_active_recording_stub("check"));
         let scene_before = state.scene.lock().await.clone();
-        let scene = scene_from_capture_config(config(LayoutPreset::CameraOnly, true, false));
+        let params = config(LayoutPreset::CameraOnly, true, false);
+        let scene = scene_from_capture_config(params.clone());
 
         let error =
-            commit_idle_scene_with_layout(&state, &scene, layout(LayoutPreset::CameraOnly), None)
+            commit_idle_scene_with_layout(&state, &scene, params.layout, None, &params.sources)
                 .await
                 .expect_err("an idle reload never commits over a session");
 
