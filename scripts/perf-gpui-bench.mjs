@@ -28,7 +28,8 @@
 //   `sources`, recorded with every window, before calling a scene empty.
 // - static: the same with the capture and the camera hidden in the layout, so
 //   the scene draws nothing that moves (plan 272). A window that still drew one,
-//   or could not say, is an error and gives no number.
+//   or could not say, is an error and gives no number. Linux still draws an
+//   unchanged picture each tick: its number is a still scene's cost, no saving.
 // - idle-pattern: the same with the test pattern moving in the preview.
 // - record: CPU while recording the test pattern (Space, as a person does);
 //   stop → final file ready; the backend's own stop phases.
@@ -756,16 +757,33 @@ async function quietRun({ args, runDir, results }) {
         await setClips(session, false)
         const show = (sourceVisibility) =>
           session.command('studio-scene-layout', { patch: { sourceVisibility } })
-        // A seeded profile may hide a source itself: put back what was there.
-        const before = (await session.rpc('compositor.status'))?.sceneLayout?.sourceVisibility
-        if (!before) throw new Error('the scene layout has no source visibility to put back')
+        // A seeded profile may hide a source, or frame its camera, itself: put
+        // back what was there.
+        const { onStreamId: id, workingVisual: look } = await session.command('studio-scenes-state')
+        if (!look) throw new Error('the scene has no look to put back')
+        // Nothing drawn is nothing to hide. A profile that has picked no screen
+        // is there already, and refuses a change of a layout that needs one.
+        const hide = (await compositorSources(session))?.length !== 0
+        const putBack = async () => {
+          // The change above put the camera's own framing back to its preset, and
+          // only the whole look brings it back. With the camera off nothing draws
+          // that framing, and the app refuses the look.
+          const framed = look.layout.cameraTransformMode === 'custom' && look.sources.cameraId
+          if (!framed) return show(look.layout.sourceVisibility)
+          const reply = await session
+            .command('studio-scene-apply', { id, visual: look })
+            .catch((error) => ({ message: error.message }))
+          if (reply.applied) return
+          await show(look.layout.sourceVisibility)
+          throw new Error(`the camera's framing was not put back: ${reply.message ?? 'no reason'}`)
+        }
+        if (hide) await show({ camera: false, capture: false })
         let measured
         try {
-          await show({ camera: false, capture: false })
           await sleep(args.settleS * 1000)
           measured = await measureWindow(session, args.idleS, { events, preview: true })
         } finally {
-          await show(before)
+          if (hide) await putBack()
         }
         if (measured.sources?.length !== 0)
           throw new Error(
