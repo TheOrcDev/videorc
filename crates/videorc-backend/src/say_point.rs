@@ -1799,11 +1799,12 @@ mod tests {
             &control,
             &s,
             start,
-            start + Duration::from_secs(6),
+            start + Duration::from_secs(12),
             pt(0.3, 0.3),
         );
+        // Older than the pointer's history: too late.
         assert_eq!(
-            control.hear(P, now - Duration::from_millis(4_500), now),
+            control.hear(P, now - Duration::from_millis(10_500), now),
             Heard::TooLate
         );
         assert!(!control.marking(now));

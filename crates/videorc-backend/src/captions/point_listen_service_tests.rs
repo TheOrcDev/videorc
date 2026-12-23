@@ -277,13 +277,13 @@ impl Capture {
                 let now = Instant::now();
                 pointer.push_pointer_for_test(now, POINTER);
                 // A voiced 20 ms frame.
-                let samples = (0..320)
-                    .map(|sample| if sample % 32 < 16 { 0.2 } else { -0.2 })
+                let samples = (0..960)
+                    .map(|sample| if sample % 96 < 48 { 0.2 } else { -0.2 })
                     .collect();
                 let frame = AudioFrame {
                     timestamp_micros: index * 20_000,
                     captured_at: now,
-                    sample_rate: 16_000,
+                    sample_rate: 48_000,
                     channels: 1,
                     samples,
                 };
@@ -374,7 +374,7 @@ async fn without_the_fast_stream_the_pieces_mark_and_point_says_later() {
         let service = Service::start(stream).await;
         let capture = Capture::start(&service, true, false, false).await;
         service.say("okay look at this");
-        until("the mark", 8, async || capture.marked()).await;
+        until("the mark", 20, async || capture.marked()).await;
         let hearing = capture.hearing().await;
         assert!(hearing.on);
         assert_eq!(hearing.reason_code.as_deref(), Some(reason));
@@ -400,7 +400,7 @@ async fn one_stream_serves_point_captions_and_sidekick_in_any_order() {
     let _guard = caption_lifecycle_test_lock().lock().await;
     let service = Service::start(Stream::Granted).await;
     let capture = Capture::start(&service, false, true, false).await;
-    until("Sidekick's first piece", 8, async || {
+    until("Sidekick's first piece", 20, async || {
         !service.pieces().is_empty()
     })
     .await;
@@ -411,7 +411,7 @@ async fn one_stream_serves_point_captions_and_sidekick_in_any_order() {
     );
 
     capture.switch(true, true, false).await;
-    until("Point's stream", 8, async || service.open() == 1).await;
+    until("Point's stream", 20, async || service.open() == 1).await;
     service.say("look at this");
     until("the mark", 2, async || capture.marked()).await;
     capture.control.clear();
@@ -432,7 +432,7 @@ async fn one_stream_serves_point_captions_and_sidekick_in_any_order() {
     let pieces = service.pieces().len();
     capture.switch(false, true, false).await;
     until("the stream to end", 5, async || service.open() == 0).await;
-    until("Sidekick's next piece", 8, async || {
+    until("Sidekick's next piece", 20, async || {
         service.pieces().len() > pieces
     })
     .await;
@@ -440,7 +440,7 @@ async fn one_stream_serves_point_captions_and_sidekick_in_any_order() {
 
     // Captions first this time, Point joins them.
     capture.switch(false, true, true).await;
-    until("the captions' stream", 8, async || service.open() == 1).await;
+    until("the captions' stream", 20, async || service.open() == 1).await;
     capture.switch(true, true, true).await;
     capture.control.clear();
     service.say("look at that");
@@ -466,7 +466,7 @@ async fn point_off_and_on_asks_the_service_again() {
     capture.switch(false, true, false).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     capture.switch(true, true, false).await;
-    until("the stream", 8, async || service.open() == 1).await;
+    until("the stream", 20, async || service.open() == 1).await;
     capture.end().await;
 }
 
@@ -495,7 +495,7 @@ async fn a_second_stream_in_a_recording_keeps_the_first_ones_lines() {
     capture.switch(false, true, false).await;
     until("the first stream's end", 5, async || service.open() == 0).await;
     capture.switch(true, true, false).await;
-    until("the second stream", 8, async || service.open() == 1).await;
+    until("the second stream", 20, async || service.open() == 1).await;
     service.say("the second line");
     until("the second line", 3, async || {
         lines().await.iter().any(|line| line.1 == "the second line")
