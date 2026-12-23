@@ -1,0 +1,65 @@
+# Trial (W98), never merged: hosted macOS 15 proof for PR #3392.
+# Drives the real debug videorc-backend binary and real ffmpeg on a hosted
+# runner whose screen belongs to nobody:
+#   1. Missing chosen display at 4K 60 refuses with plain copy, no ffmpeg avfoundation spawn.
+#   2. Chosen window at 4K 60 refuses with plain copy, no ffmpeg avfoundation spawn.
+#   3. Screen Off + Camera Off at 4K 60 opens no display and records solid black 3840x2160
+#      (no testsrc2 moving bars, no 880 Hz sine tone), verified with ps sampling + ffprobe + signalstats.
+#   4. Real chosen display at 4K 60 opens the exact Capture screen index resolved from
+#      CGGetActiveDisplayList + ffmpeg -list_devices and finishes a valid 3840x2160 recording.
+#   5. Best-effort virtual second display (CGVirtualDisplay): if supported on the runner,
+#      picks the second display, confirms its index, removes it, and proves 4K 60 refuses
+#      instead of recording the remaining first display. Non-blocking if unsupported by the runner.
+# Uploads JSON numbers only (no video, no screenshots).
+name: Trial W98 Mac Screen Fallback
+on:
+  push:
+    branches: [trial/w98-mac-screen-fallback]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Line tables only; backend fast build
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: Build backend and install ffmpeg
+        timeout-minutes: 60
+        run: |
+          (command -v ffmpeg || brew install --quiet ffmpeg) &
+          cargo build -p videorc-backend --bin videorc-backend
+          wait
+          pnpm install --frozen-lockfile
+      - name: Run hosted macOS W98 proof
+        timeout-minutes: 15
+        env:
+          VIDEORC_TRIAL_REPORT_PATH: ${{ runner.temp }}/w98-macos-hosted-proof.json
+        run: node scripts/trial-w98-macos-hosted-proof.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: w98-macos-hosted-proof
+          path: ${{ runner.temp }}/w98-macos-hosted-proof.json
+          if-no-files-found: warn
+          retention-days: 7
