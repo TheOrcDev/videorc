@@ -2904,7 +2904,7 @@ mod runtime {
 
     /// A media client whose encoder is a stand-in, for tests that drive the
     /// D3D11 writer without a GPU. `take` answers each submitted picture's
-    /// sequence: `false` refuses it as backpressure. The first access unit
+    /// sequence and PTS: `false` refuses it as backpressure. The first access unit
     /// comes out once `held_pictures` later pictures were taken, as a
     /// pipelined hardware encoder does; then they follow in order.
     #[cfg(test)]
@@ -2913,7 +2913,7 @@ mod runtime {
         selection: WindowsDxgiOutputSelection,
         generation: u64,
         held_pictures: usize,
-        mut take: impl FnMut(u64) -> bool + Send + 'static,
+        mut take: impl FnMut(u64, i64) -> bool + Send + 'static,
     ) -> WindowsD3d11MediaClient {
         let (worker_commands, worker_receiver) = mpsc::sync_channel(1);
         let worker = Arc::new(WindowsD3d11EncoderWorkerShared {
@@ -2970,7 +2970,7 @@ mod runtime {
                     } => {
                         let sequence = ticket.metadata().sequence;
                         drop(ticket);
-                        if !take(sequence) {
+                        if !take(sequence, input_pts_100ns) {
                             let _ = reply.send(Err(WindowsD3d11EncoderSubmissionFailure {
                                 error: WindowsD3d11Error::new(
                                     WindowsD3d11ErrorCode::EncoderBackpressure,
