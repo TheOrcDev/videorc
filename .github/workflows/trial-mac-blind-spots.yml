@@ -13,7 +13,7 @@ jobs:
       matrix:
         os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 105
+    timeout-minutes: 90
     env:
       VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED: '1'
       VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN: main
@@ -24,14 +24,8 @@ jobs:
       RUST_MIN_STACK: '8388608'
     steps:
       - uses: actions/checkout@v4
-      - name: A plain program with 3 buffers that keeps some of them
-        continue-on-error: true
-        timeout-minutes: 8
-        run: |
-          swiftc -O scripts/trial/keep.swift -o "$RUNNER_TEMP/keep"
-          for i in 1 2; do yes > /dev/null & done
-          for kept in "0 0" "1 0" "2 0" "3 0" "1 1" "2 1"; do "$RUNNER_TEMP/keep" 3 $kept || true; done
-          kill $(jobs -p)
+      - name: When this job must be done
+        run: echo "VIDEORC_TRIAL_DONE_BY=$(( ($(date +%s) + 72 * 60) * 1000 ))" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - name: Line tables only; the backend optimised, as the repo has it
         run: |
@@ -66,6 +60,15 @@ jobs:
         env:
           VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/blind-spots
         run: pnpm smoke:blind-spots-capture
+      - name: A plain program with 3 buffers that keeps some of them
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+          swiftc -O scripts/trial/keep.swift -o "$RUNNER_TEMP/keep"
+          for i in 1 2; do yes > /dev/null & done
+          for kept in "0 0" "1 0" "2 0" "3 0" "1 1" "2 1"; do "$RUNNER_TEMP/keep" 3 $kept || true; done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

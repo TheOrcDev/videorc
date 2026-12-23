@@ -11,6 +11,10 @@ let (depth, newest, first) = (numbers[0], numbers[1], numbers[2])
 print("#### \(depth) buffers, keeps the newest \(newest) and the first \(first)")
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+DispatchQueue.global().asyncAfter(deadline: .now() + 40) {
+  print("GAVE UP after 40 s")
+  exit(2)
+}
 
 final class Moving: NSView {
   var step = 0

@@ -745,7 +745,18 @@ async function main() {
   )
   await buildWindowLister(outputDirectory)
   const results = []
-  for (const { way, ...rest } of ways) {
+  // Short of time, the 8 buffers go first; the default settings never do.
+  const doneBy = Number(process.env.VIDEORC_TRIAL_DONE_BY ?? Infinity)
+  const began = Date.now()
+  for (const [index, { way, ...rest }] of ways.entries()) {
+    const perClip = (Date.now() - began) / Math.max(index, 1)
+    if (
+      rest.env?.VIDEORC_TRIAL_QUEUE_DEPTH &&
+      Date.now() + perClip * (ways.length - index) > doneBy
+    ) {
+      console.log(`LEFT OUT ${rest.name}: the job would take too long`)
+      continue
+    }
     const result = await pass({
       way,
       ...rest,
