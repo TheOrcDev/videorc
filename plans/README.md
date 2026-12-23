@@ -1,5 +1,25 @@
 # Implementation Plans
 
+- 2026-12-22: [Plan 283](283-blind-spots.md), the owner's pick (W71, round 3
+  ideas Q443): **Blind spots**. While recording or streaming a screen (or a
+  single window on macOS), Videorc draws a quiet, click-through outline on
+  your own real screen showing where your camera covers the viewers' picture;
+  viewers never see it. DECIDED 2026-12-22, no code, reviewed by Opus
+  (`S4z:P7998:G7u20`, all 8 findings folded in). The owner took all four
+  recommended answers (`Q445`, `Q445a`–`Q445c`): dashed hairline + corners,
+  always while recording or live, cameras only in v1, and free. Reuses
+  `compositor.rs`'s `f64` `source_fit` (extracted to `scene_geometry.rs` with
+  a parity test against Windows D3D11), Point's coordinate mapping as the
+  round-trip test oracle, Ring light's native click-through presenters, and
+  capture exclusion (macOS ScreenCaptureKit filter + arming + PR #3329 hard
+  dependency; Windows `WDA_EXCLUDEFROMCAPTURE` on per-box tight `HWND`s).
+  Linux: KDE Plasma 6.6+ (`excludeFromCapture`, PR #3338) in a later lab-
+  verified slice; Hyprland's black-box route, GNOME, Sway, and X11 stay
+  honestly unavailable. First version (B1, B2a, B2b, B3, B4): pure geometry
+  - event, macOS presenter & solid-block capture smoke, Studio control,
+    Windows presenter, perf & real-Mac check. Later (B5–B8): Chat & Avatar
+    overlays, vertical 9:16 output, Linux KDE Plasma 6.6+, near-pointer &
+    out-of-frame modes.
 - 2026-12-22: [Plan 282](282-leak-guard.md), the owner's pick (W70): Leak
   guard. A key or password Videorc recognises on the shared screen reaches
   viewers as a joke value (`sk-nice-try`) or a plain cover. DECIDED
