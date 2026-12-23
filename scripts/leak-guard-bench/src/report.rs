@@ -133,6 +133,36 @@ fn spill(cover: &Cover, secrets: &[Secret]) -> f64 {
     (cover.rect.w - inside).max(0.0) / letter
 }
 
+/// The word for a time or a load. A slow hosted machine settles nothing, but a
+/// reader that came back with nothing has not passed anywhere.
+fn in_time(pass: bool, nothing: usize, reads: usize) -> String {
+    if nothing > 0 || reads == 0 {
+        format!("**NO PASS**: {nothing} of {reads} reads found nothing")
+    } else if pass {
+        "**pass**".into()
+    } else {
+        "unsettled here: repeat on a real machine".into()
+    }
+}
+
+impl Read {
+    /// Every screen has text on it, so finding none is a failure too.
+    fn trouble(&self) -> Option<String> {
+        let words = self.parts.iter().flatten().any(|line| !line.is_empty());
+        let why = match &self.error {
+            Some(why) => why.as_str(),
+            None if words => return None,
+            None => "no words were found",
+        };
+        let again = match self.second_try {
+            Some(true) => "; a second try found words",
+            Some(false) => "; nor did a second try",
+            None => "",
+        };
+        Some(format!("{why}{again}"))
+    }
+}
+
 /// Pages, pages with a wrong cover, wrong covers.
 #[derive(Default)]
 struct Pages(usize, usize, usize);
@@ -157,7 +187,7 @@ fn section(
         let label = format!("{}/{}", screen.set, screen.name);
         let trouble = match read {
             None => Some("no read".to_string()),
-            Some(read) => read.error.clone(),
+            Some(read) => read.trouble(),
         };
         // What was not read is not covered: its secrets count as shown, and a
         // page without a secret does not count as clean.
@@ -268,7 +298,7 @@ fn section(
     if !failed.is_empty() {
         let _ = writeln!(
             out,
-            "**Not read: {} screens.** Their secrets count as shown.\n\n{}\n",
+            "**Not read, although there is text: {} screens.** Their secrets count as shown, and they are no clean pages.\n\n{}\n",
             failed.len(),
             failed.join("\n")
         );
@@ -316,16 +346,14 @@ fn section(
     }
     // The worse of the runs counts.
     let time = |out: &mut String, label: &str, what: &str, pass: f64, stop: Option<f64>| {
-        let found = loads
+        let found: Vec<_> = loads
             .iter()
             .flat_map(|l| &l.rows)
-            .filter(|t| t.mode == mode && t.what == what);
-        if let Some(p95) = found.map(|t| t.p95).reduce(f64::max) {
-            let word = if p95 <= pass {
-                "**pass**"
-            } else {
-                "unsettled here: repeat on a real machine"
-            };
+            .filter(|t| t.mode == mode && t.what == what)
+            .collect();
+        if let Some(p95) = found.iter().map(|t| t.p95).reduce(f64::max) {
+            let nothing = found.iter().map(|t| t.nothing.reads()).sum();
+            let word = in_time(p95 <= pass, nothing, found.iter().map(|t| t.reads).sum());
             let stop = stop.map_or("-".into(), |s| format!("{s:.0} ms"));
             let _ = writeln!(
                 out,
@@ -333,13 +361,38 @@ fn section(
             );
         }
     };
-    time(
-        out,
-        "A few changed rows, 1080p",
-        load::FEW_1080,
-        40.0,
-        Some(100.0),
-    );
+    // The rule that decides, set before any built-in reader was timed: the
+    // smallest piece around the changed rows that every run read safely.
+    let safe: Vec<_> = loads
+        .iter()
+        .filter_map(|l| load::smallest_piece(l, mode))
+        .collect();
+    if loads
+        .iter()
+        .any(|l| l.pieces.iter().any(|p| p.mode == mode))
+    {
+        let height = safe.iter().map(|p| p.height).max().unwrap_or(0);
+        let pieces = || {
+            loads
+                .iter()
+                .flat_map(|l| &l.pieces)
+                .filter(|p| p.mode == mode && p.height == height)
+        };
+        let nothing = pieces().map(|p| p.nothing.reads()).sum();
+        let p95 = pieces().map(|p| p.p95).fold(0.0, f64::max);
+        let (piece, word) = if safe.len() < loads.len() {
+            ("no piece is safe".to_string(), "**NO PASS**".to_string())
+        } else {
+            (
+                format!("{p95:.0} ms, read as {height} px"),
+                in_time(p95 <= 40.0, nothing, pieces().map(|p| p.reads).sum()),
+            )
+        };
+        let _ = writeln!(
+            out,
+            "| A few changed rows, 1080p, in the smallest safe piece, 95 % within | {piece} | 40 ms | 100 ms | {word} |"
+        );
+    }
     time(
         out,
         "A full editor page, 1080p",
@@ -355,12 +408,14 @@ fn section(
         None,
     );
     let runs = |what: &str| {
-        loads
+        let of: Vec<_> = loads
             .iter()
             .flat_map(|l| &l.runs)
             .filter(|r| r.mode == mode && r.what == what)
-            .map(|r| r.cores)
-            .reduce(f64::max)
+            .collect();
+        let cores = of.iter().map(|r| r.cores).reduce(f64::max)?;
+        let nothing: usize = of.iter().map(|r| r.nothing.reads()).sum();
+        Some((cores, nothing, of.iter().map(|r| r.reads).sum()))
     };
     for (label, what, pass, stop) in [
         (
@@ -376,12 +431,8 @@ fn section(
             "-",
         ),
     ] {
-        if let Some(cores) = runs(what) {
-            let word = if cores <= pass {
-                "**pass**"
-            } else {
-                "unsettled here: repeat on a real machine"
-            };
+        if let Some((cores, nothing, reads)) = runs(what) {
+            let word = in_time(cores <= pass, nothing, reads);
             let _ = writeln!(out, "| {label} | {cores:.2} | {pass} | {stop} | {word} |");
         }
     }
@@ -432,6 +483,17 @@ fn section(
     );
 }
 
+fn nothing(of: &load::Nothing) -> String {
+    match of.reads() {
+        0 => "0".into(),
+        reads => format!(
+            "**{reads}** ({} on a second try; {})",
+            of.second_try,
+            of.which.join(", ")
+        ),
+    }
+}
+
 fn machine(out: &mut String, load: &Load, run: usize) {
     let _ = writeln!(out, "## Time and load, run {run}\n");
     let _ = writeln!(
@@ -446,24 +508,58 @@ fn machine(out: &mut String, load: &Load, run: usize) {
     }
     let _ = writeln!(
         out,
-        "\n| Reader | What | Reads | First | Typical | 95 % within | Worst | Processor time a read |\n| --- | --- | --- | --- | --- | --- | --- | --- |"
+        "\nEvery picture is full of text. The times are those of the reads that found words.\n\n| Reader | What | Reads | Found nothing | First | Typical | 95 % within | Worst | Processor time a read |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     );
     for t in &load.rows {
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {:.0} ms | {:.0} ms | {:.0} ms | {:.0} ms | {:.0} ms |",
-            t.mode, t.what, t.reads, t.first, t.typical, t.p95, t.worst, t.cpu
+            "| {} | {} | {} | {} | {:.0} ms | {:.0} ms | {:.0} ms | {:.0} ms | {:.0} ms |",
+            t.mode,
+            t.what,
+            t.reads,
+            nothing(&t.nothing),
+            t.first,
+            t.typical,
+            t.p95,
+            t.worst,
+            t.cpu
         );
     }
     let _ = writeln!(
         out,
-        "\n| Reader | 10 seconds of | Cores busy | Reads a second | Memory before | Reader ready | Most | After letting go |\n| --- | --- | --- | --- | --- | --- | --- | --- |"
+        "\nThe same changed rows, read with more of the screen around them. Letters are those found in the changed rows.\n\n| Reader | Rows read | Reads | Found nothing | Letters | Typical | 95 % within |\n| --- | --- | --- | --- | --- | --- | --- |"
+    );
+    for p in &load.pieces {
+        let _ = writeln!(
+            out,
+            "| {} | {} px | {} | {} | {} | {:.0} ms | {:.0} ms |",
+            p.mode,
+            p.height,
+            p.reads,
+            nothing(&p.nothing),
+            p.letters,
+            p.typical,
+            p.p95
+        );
+    }
+    let _ = writeln!(
+        out,
+        "\n| Reader | 10 seconds of | Found nothing | Cores busy | Reads a second | Memory before | Reader ready | Most | After letting go |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     );
     for r in &load.runs {
         let _ = writeln!(
             out,
-            "| {} | {} | {:.2} | {:.1} | {:.0} MB | {:.0} MB | {:.0} MB | {:.0} MB |",
-            r.mode, r.what, r.cores, r.reads_a_second, r.before, r.warm, r.most, r.after
+            "| {} | {} | {} of {} | {:.2} | {:.1} | {:.0} MB | {:.0} MB | {:.0} MB | {:.0} MB |",
+            r.mode,
+            r.what,
+            r.nothing.reads(),
+            r.reads,
+            r.cores,
+            r.reads_a_second,
+            r.before,
+            r.warm,
+            r.most,
+            r.after
         );
     }
     let _ = writeln!(out, "\nFinding what changed, whole picture, one core:\n");

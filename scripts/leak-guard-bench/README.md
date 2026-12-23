@@ -34,18 +34,32 @@ shows; "partly" is a miss, and "not a trace left" is counted beside it. Every
 report starts with its control: with no covers, the judge must find ink in every
 secret and see all of it. If not, no number in the report counts.
 
-A screen that was not read counts against the reader: its secrets show, and it is
-no clean page. Wrong covers are counted on pages with and without secrets, and so
+A screen that was not read, or in which no words were found, counts against the
+reader: its secrets show, and it is no clean page. Wrong covers are counted on pages with and without secrets, and so
 is how much a right cover hides besides its secret.
 
 ## Time and load
 
-Each kind of load runs in a process of its own, twice, and the worse run counts. A
-read that fails, or finds no words, ends the run: a reader that does nothing is
-fast. A few changed rows are cut out of the picture first, and that is in the time.
+Each kind of load runs in a process of its own, twice, and the worse run counts.
+Every picture is full of text. A read that fails or finds no words is counted, its
+time is left out, and the row it belongs to is a **NO PASS**: a reader that does
+nothing is fast. The same picture is then read once more, only to tell whether it
+always fails. A few changed rows are cut out of the picture first, and that is in the time.
 A whole picture comes ready from the capture, so making it is not. On Windows,
 `shrunk` is what the app does today (at most 2560 px a side) and `parts` reads a
 larger picture in overlapping parts, with every pixel.
+
+**How much must be read for a few changed rows?** In the first hosted run Windows
+found nothing in a strip of three clear lines (and Apple's accurate level found
+nothing on a full page, once). So the same rows are also read with
+more of the screen around them: 66, 132, 264 and 528 px. The rule that decides was
+set before any of these numbers existed: the smallest piece in which no read came
+back empty and which gave at least 95 % of the letters found in the 528 px piece,
+in both runs. Its time is the one held against the 40 ms of the stop rule. No such
+piece is a NO PASS.
+
+Apple's accurate level gets fewer reads, and only the pages the stop rule asks
+about; it took seconds a page on the hosted Mac.
 
 ## Running it
 

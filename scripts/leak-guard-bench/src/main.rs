@@ -78,6 +78,10 @@ pub struct Read {
     pub mode: String,
     pub ms: f64,
     pub error: Option<String>,
+    /// After a read that failed or found no words: did the same picture, read
+    /// once more, give words? Only told; the first read is what counts.
+    #[serde(default)]
+    pub second_try: Option<bool>,
     /// Lines of words, for each part the picture was read in.
     pub parts: Vec<Vec<Vec<Word>>>,
 }
@@ -110,6 +114,9 @@ fn read(shots: &Path, out: &Path) {
             let started = Instant::now();
             let read = engine.read(&ready);
             let ms = started.elapsed().as_secs_f64() * 1e3;
+            let words =
+                |read: &Result<reader::Parts, String>| read.as_ref().is_ok_and(reader::found_words);
+            let second_try = (!words(&read)).then(|| words(&engine.read(&ready)));
             let (parts, error) = match read {
                 Ok(parts) => (parts, None),
                 Err(why) => (Vec::new(), Some(why)),
@@ -136,6 +143,7 @@ fn read(shots: &Path, out: &Path) {
                 mode: mode.name().into(),
                 ms,
                 error,
+                second_try,
                 parts,
             };
             serde_json::to_writer(&mut out, &read).expect("a read");

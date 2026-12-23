@@ -24,7 +24,7 @@ jobs:
       matrix:
         system: [macos-15, windows-latest]
     runs-on: ${{ matrix.system }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -38,6 +38,7 @@ jobs:
           node screens/render.mjs shots
 
       - name: Build the tool and check its rules and judge
+        id: build
         run: |
           cargo test --release
           cargo build --release
@@ -49,14 +50,19 @@ jobs:
           cargo run --release --quiet -- load shots load-1.json
           cargo run --release --quiet -- load shots load-2.json
 
+      # Also when the time part broke: what is found matters most.
       - name: Read every screen
+        id: read
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo run --release --quiet -- read shots reads.jsonl
 
       # The held-out set is not in this report: its score is taken once the
       # rules are frozen, from the reads below.
       - name: Report
+        if: ${{ !cancelled() && steps.read.outcome == 'success' }}
         run: |
-          cargo run --release --quiet -- score shots reads.jsonl load-1.json,load-2.json tuning,our-code > report.md
+          loads=$(ls load-?.json 2>/dev/null | paste -sd, - || true)
+          cargo run --release --quiet -- score shots reads.jsonl "${loads:--}" tuning,our-code > report.md
           if [ "$RUNNER_OS" = macOS ]; then
             { sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; } > machine.txt
           else

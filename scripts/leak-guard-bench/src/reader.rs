@@ -8,6 +8,10 @@ use crate::say_point_match::OcrLine;
 /// two parts show the same words.
 pub type Parts = Vec<Vec<OcrLine>>;
 
+pub fn found_words(parts: &Parts) -> bool {
+    parts.iter().flatten().any(|line| !line.words.is_empty())
+}
+
 /// What a mode reads with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -244,9 +248,9 @@ mod here {
     }
 }
 
+pub use here::Engine;
 #[cfg(windows)]
 pub use here::note;
-pub use here::{Engine, Ready};
 
 #[cfg(not(windows))]
 pub fn note() -> String {
