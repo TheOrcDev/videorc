@@ -35,7 +35,8 @@
   Deck, agents; S3 look and place under the camera; S4 several scripts and
   cues; S5 waits when you stop talking (any language, no model); S6 retake
   points for Clean cut, headings as markers, scene cues; S7 follows your
-  words, on-device only, on plan 278's F5 (not built yet); S8 mirror and a
+  words, on-device only, on plan 278's F5 (stopped by the owner on
+  2026-12-23, so S7 is on hold); S8 mirror and a
   second display; S9 one build and smoke. Linux can't hide the text and says
   so.
 - 2026-12-22: [Plan 280](280-faster-lighter-smaller.md), the owner's ask
@@ -78,9 +79,8 @@
   `camera_face` (Vision landmarks on macOS, YuNet on Windows and Linux);
   F3a one ONNX Runtime for Windows and Linux (static CRT, signed by us,
   loaded only by path, glibc-checked; none on macOS) and F3b a model store
-  with checksummed first-use downloads; F5 `local_stt` behind `captions.rs`
-  (SpeechAnalyzer on macOS 26+ with the 12.0 floor kept; a streaming
-  Zipformer and Silero in sherpa-onnx on the same runtime elsewhere); F6
+  with checksummed first-use downloads; F5 `local_stt`, on-device speech,
+  STOPPED by the owner on 2026-12-23; F6
   one build and smoke per platform. D1-D4 taken as the recommended
   defaults (the owner closed the page without choosing).
 - 2026-12-20: [Plan 277](277-b-cam.md), the owner's pick from the round 2
@@ -95,27 +95,29 @@
   follow (macOS), B3 a sharp capture, B4 auto cuts on emphasis with a cut
   log, B5 face follow on Windows and Linux, B6 the side-view spike, B7 a
   watch list, B8 one build and smoke on main. Face detection, the frame
-  reader, the ONNX runtime and on-device speech come from plan 278 (Camera
-  vision foundation). D1-D10 taken as the recommended defaults (the
+  reader and the ONNX runtime come from plan 278 (Camera vision
+  foundation). D1-D10 taken as the recommended defaults (the
   owner closed the page without choosing).
 - 2026-12-20: [Plan 274](274-say-it-see-it.md), the owner's pick (W44,
   round 2 idea 3): **Say it, see it**. While recording or live, the creator
   says "look at this" or "the error at the bottom" and a ring, highlight or
-  zoom lands on that spot on every output. DECIDED 2026-12-20, no code.
+  zoom lands on that spot on every output. DECIDED 2026-12-20; S1 to S5
+  are built and on main.
   S1 (about a week, macOS): pointing phrases from Sidekick's listening mark where the
   pointer was when the word was said (a 4 s pointer history), plus a Point
   here key; drawn once at the compositor choke point, the Screen file clean.
   S2 Studio control, S3 Highlight and Zoom looks, S4 names by on-device OCR
   (Vision through objc2), S5 Windows (Windows.Media.Ocr, the D3D11 mark) and
-  Linux (PP-OCRv5; Wayland names only), S6 on-device hearing, S7
+  Linux (PP-OCRv5; Wayland names only), S6 on-device hearing
+  (STOPPED by the owner on 2026-12-23), S7
   accessibility names (later), S8 a research spike for things with no words,
   S9 one build and smoke on main. From plan 278 (Camera vision
   foundation): F1's screen side (`screen_frames.rs`) for S4/S5, F3a's ONNX
-  Runtime and F3b's model store for S5, F5's `local_stt` for S6; S1-S3
+  Runtime and F3b's model store for S5; S1-S3
   need none of them. Revised after Neon's reviews. The owner took
   all eight recommended answers (D1-D8): the control is called Point (key
-  Point here), no wake word, Circle, Sidekick's stream first, Premium while
-  cloud and free once on-device, Screen file clean, Linux OCR models
+  Point here), no wake word, Circle, Sidekick's stream, voice
+  Premium (the key is free), Screen file clean, Linux OCR models
   downloaded (matches plan 278 D1), and a research spike only for things
   with no words.
 - 2026-12-20: [Plan 275](275-paper-deck.md), the owner's pick (one of
