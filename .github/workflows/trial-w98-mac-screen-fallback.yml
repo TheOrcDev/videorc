@@ -1,16 +1,19 @@
 # Trial (W98), never merged: hosted macOS 15 proof for PR #3392.
-# Drives the real debug videorc-backend binary and real ffmpeg on a hosted
-# runner whose screen belongs to nobody:
+# Drives the real debug videorc-backend binary and Videorc's own bundled
+# FFmpeg 8.1.1 (built via `pnpm ffmpeg:build:macos`) on a hosted runner whose
+# screen belongs to nobody:
 #   1. Missing chosen display at 4K 60 refuses with plain copy, no ffmpeg avfoundation spawn.
 #   2. Chosen window at 4K 60 refuses with plain copy, no ffmpeg avfoundation spawn.
-#   3. Screen Off + Camera Off at 4K 60 opens no display and records solid black 3840x2160
-#      (no testsrc2 moving bars, no 880 Hz sine tone), verified with ps sampling + ffprobe + signalstats.
+#   3. Screen Off + Camera Off (synthetic mic) at 4K 60 opens no display, records solid black
+#      3840x2160 (no testsrc2, no 880 Hz tone), and passes scripts/lib/recording-analyzer.mjs.
 #   4. Real chosen display at 4K 60 opens the exact Capture screen index resolved from
-#      CGGetActiveDisplayList + ffmpeg -list_devices and finishes a valid 3840x2160 recording.
+#      CGGetActiveDisplayList + bundled FFmpeg 8.1.1 -list_devices and finishes a 3840x2160 file.
 #   5. Best-effort virtual second display (CGVirtualDisplay): if supported on the runner,
 #      picks the second display, confirms its index, removes it, and proves 4K 60 refuses
-#      instead of recording the remaining first display. Non-blocking if unsupported by the runner.
-# Uploads JSON numbers only (no video, no screenshots).
+#      instead of recording the remaining first display. Non-blocking if unsupported.
+#   6. Headless `smoke:recording-studio` (`VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE=1`) using
+#      the bundled FFmpeg 8.1.1.
+# Uploads JSON/JSONL numbers only (no video, no screenshots).
 name: Trial W98 Mac Screen Fallback
 on:
   push:
@@ -20,18 +23,24 @@ permissions:
 jobs:
   proof:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       VIDEORC_SMOKE_HOST_LOCK: '0'
       VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
       RUST_MIN_STACK: '8388608'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Line tables only; backend fast build
+      - name: CI-only fast backend build profile
         run: |
           mkdir -p "$HOME/.cargo"
-          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+          cat >> "$HOME/.cargo/config.toml" <<'TOML'
+          [profile.dev]
+          debug = "line-tables-only"
+          [profile.dev.package.videorc-backend]
+          opt-level = 0
+          TOML
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust
@@ -44,22 +53,39 @@ jobs:
         with:
           node-version: '24.6.0'
           cache: pnpm
-      - name: Build backend and install ffmpeg
+      - name: Install JS deps, build bundled FFmpeg 8.1.1, and build backend
         timeout-minutes: 60
         run: |
-          (command -v ffmpeg || brew install --quiet ffmpeg) &
-          cargo build -p videorc-backend --bin videorc-backend
-          wait
           pnpm install --frozen-lockfile
-      - name: Run hosted macOS W98 proof
+          pnpm ffmpeg:build:macos &
+          ffmpeg_pid=$!
+          cargo build -p videorc-backend --bin videorc-backend
+          wait "$ffmpeg_pid"
+          "$PWD/vendor/ffmpeg/current/bin/ffmpeg" -version | head -2
+      - name: Run hosted macOS W98 proof against bundled FFmpeg 8.1.1
         timeout-minutes: 15
         env:
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
+          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffprobe
           VIDEORC_TRIAL_REPORT_PATH: ${{ runner.temp }}/w98-macos-hosted-proof.json
         run: node scripts/trial-w98-macos-hosted-proof.mjs
+      - name: Run headless smoke:recording-studio gates
+        timeout-minutes: 60
+        env:
+          VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE: '1'
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
+          VIDEORC_BUNDLED_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffprobe
+          VIDEORC_RECORDING_STUDIO_RESULTS_DIR: ${{ runner.temp }}/recording-studio
+        run: |
+          export PATH="$PWD/vendor/ffmpeg/current/bin:$PATH"
+          pnpm smoke:recording-studio
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: w98-macos-hosted-proof
-          path: ${{ runner.temp }}/w98-macos-hosted-proof.json
+          path: |
+            ${{ runner.temp }}/w98-macos-hosted-proof.json
+            ${{ runner.temp }}/recording-studio/results.jsonl
           if-no-files-found: warn
           retention-days: 7

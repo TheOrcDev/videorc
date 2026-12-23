@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { devAppSpawnOptions, stopProcess } from './lib/app-launcher.mjs'
+import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 if (process.platform !== 'darwin' || process.env.GITHUB_ACTIONS !== 'true') {
@@ -22,6 +23,8 @@ const EXPECTED_MISSING_SCREEN_MSG =
   "Videorc can't find the screen you chose. Pick it again in Sources."
 const EXPECTED_WINDOW_LEGACY_MSG =
   "Window capture can't run with this recording setting. Choose a screen, or choose 30 fps."
+
+const SYNTHETIC_MICROPHONE_ID = 'microphone:coreaudio:4294967295'
 
 const VIDEO_4K60 = Object.freeze({
   preset: 'record-4k60-experimental',
@@ -227,13 +230,18 @@ function measureSignalStats(filePath) {
   return { frames, yMinLowest, yMaxHighest, satMaxHighest }
 }
 
-function buildSessionParams({ screenId = null, windowId = null, video = VIDEO_4K60 }) {
+function buildSessionParams({
+  screenId = null,
+  windowId = null,
+  microphoneId = null,
+  video = VIDEO_4K60
+}) {
   return {
     sources: {
       screenId,
       windowId,
       cameraId: null,
-      microphoneId: null,
+      microphoneId,
       testPattern: false
     },
     layout: {
@@ -282,7 +290,7 @@ async function withBackend(extraEnv, fn) {
           ...process.env,
           VIDEORC_DISABLE_AUTO_PREVIEW: '1',
           VIDEORC_DISABLE_BACKEND_REAP: '1',
-          VIDEORC_SMOKE_DISABLE_NATIVE_MICROPHONE: '1',
+          VIDEORC_CAPTION_CONTRACT_TEST: '1',
           VIDEORC_BUNDLED_FFMPEG_PATH: ffmpegPath,
           VIDEORC_BUNDLED_FFPROBE_PATH: ffprobePath,
           VIDEORC_FFMPEG_PATH: ffmpegPath,
@@ -516,15 +524,20 @@ try {
       }
     }
 
-    // Pass 3: Screen Off + Camera Off at 4K 60 opens NO display, emits NO testsrc2 / sine,
-    // and records solid black 3840x2160 frames matching 1080p with everything off.
+    // Pass 3: Screen Off + Camera Off (voice-only with synthetic microphone) at
+    // 4K 60 opens NO display, emits NO testsrc2 / sine, and records solid black
+    // 3840x2160 frames matching 1080p with everything off.
     {
       const sampler = startFfmpegProcessSampler(50)
       const started = await request(
         ws,
         timeoutMs,
         'session.start',
-        buildSessionParams({ screenId: null, windowId: null })
+        buildSessionParams({
+          screenId: null,
+          windowId: null,
+          microphoneId: SYNTHETIC_MICROPHONE_ID
+        })
       )
       await sleep(2500)
       const stopped = await request(ws, timeoutMs, 'session.stop', {})
@@ -533,6 +546,16 @@ try {
         stopped?.outputPath ?? started?.outputPath ?? listRecordings(recordingsDir)[0]
       const probe = outputPath && existsSync(outputPath) ? probeVideoFile(outputPath) : null
       const stats = outputPath && existsSync(outputPath) ? measureSignalStats(outputPath) : null
+      const analysis =
+        outputPath && existsSync(outputPath)
+          ? await analyzeRecording(outputPath, {
+              ffmpegPath,
+              ffprobePath,
+              intendedFps: 60,
+              microphoneAvailable: false,
+              gates: { requireMotion: false }
+            })
+          : null
       const stream = probe?.streams?.[0] ?? null
       const sawBlankCanvas = sampled.commands.some((cmd) =>
         cmd.includes('color=c=black:s=3840x2160:r=60')
@@ -546,6 +569,7 @@ try {
         stats.yMinLowest >= 14 &&
         stats.yMaxHighest <= 18 &&
         stats.satMaxHighest <= 2
+      const analyzerPassed = analysis?.verdict?.ok === true
       const pass = {
         startedState: started?.state ?? null,
         stoppedState: stopped?.state ?? null,
@@ -558,6 +582,17 @@ try {
         height: stream?.height ?? null,
         codec: stream?.codec_name ?? null,
         signalStats: stats,
+        analyzer: analysis
+          ? {
+              ok: analysis.verdict.ok,
+              failures: analysis.verdict.failures,
+              warnings: analysis.verdict.warnings,
+              durationSeconds: analysis.metrics.durationSeconds,
+              hasAudio: analysis.metrics.hasAudio,
+              cadenceFps: analysis.metrics.cadenceFps,
+              avSkewMs: analysis.metrics.avSkewMs
+            }
+          : null,
         ok:
           started?.state === 'recording' &&
           !avfoundationVideoSeen &&
@@ -566,7 +601,8 @@ try {
           sawBlankCanvas &&
           stream?.width === 3840 &&
           stream?.height === 2160 &&
-          solidBlack
+          solidBlack &&
+          analyzerPassed
       }
       report.passes.screenOffCameraOff4k60Blank = pass
       if (!pass.ok) {
