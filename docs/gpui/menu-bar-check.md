@@ -58,11 +58,13 @@ Open the main window once with Open Videorc.
    screen: it scrolls.
 8. **Save clip.** With Clips on for 30 seconds, pick it: the same message as
    the Stream Manager's Clip gives. Turn Clips off again.
-9. **Show last recording.** Pick it: Finder opens on the newest take of this
-   profile. Move that file to another folder, open the menu twice: the entry
-   is dimmed, and "The local recording file is missing." is under it. Put the
-   file back. Record a few seconds, stop, and open the menu at once:
-   "Saving MP4…" shows while it saves, if it takes long enough to see.
+9. **Show last recording.** Record a few seconds, stop, and open the menu at
+   once: the entry is there, for the recording that just ended, not the one
+   before. "Saving MP4…" shows under it while it saves, if it takes long enough
+   to see. Open the menu again a little later and pick it: Finder opens on that
+   same recording. Move that file to another folder, open the menu twice: the
+   entry is dimmed, and "The local recording file is missing." is under it. Put
+   the file back.
 10. **Keyboard and VoiceOver.** ⌃F8, arrow to the icon, ↓ opens the menu; the
     arrows, → into Switch scene, Return and Esc work. VoiceOver reads each
     row, "dimmed" where it is, and the tick on Mute microphone and the scene.
