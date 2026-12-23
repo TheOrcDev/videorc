@@ -38,7 +38,9 @@
 use chrono::{DateTime, Utc};
 
 use videorc_protocol::cloud_recording_run::CloudRecordingRun;
-use videorc_protocol::{RecordingState, ReplayBufferState, ScreenPrivacy, SessionListItem};
+use videorc_protocol::{
+    RecordingState, RecordingStatus, ReplayBufferState, ScreenPrivacy, SessionListItem,
+};
 
 use crate::library::view::{is_finalizing, may_be_start_failed, session_mode_recorded};
 use crate::livestream::go_live_copy::START_RECORDING_COMMAND;
@@ -49,7 +51,7 @@ use crate::studio::inspector::StartGates;
 use crate::studio::remote::microphone_muted;
 use crate::studio::scene_on_stream::{screen_privacy_action_label, screen_privacy_disabled_reason};
 use crate::studio::screen_views::{STOP_CLOUD_RECORDING_LABEL, STOPPING_LABEL, TalkShowOutputs};
-use crate::studio::session::{StopTarget, session_is_live};
+use crate::studio::session::{StopTarget, is_active_state, session_is_live};
 use crate::studio::start_blocked_copy::ENGINE_STARTING;
 use crate::studio::transport::{
     ALSO_RECORDS_LABEL, GoLiveButtonState, RecordButtonState, STARTING_LABEL, StatusBarView,
@@ -512,13 +514,18 @@ pub enum LastRecording {
 }
 
 /// The newest recording that has ended, of the Library's rows: made here,
-/// with a file of its own. Never the one running (`live`), an import, a copy
-/// or a cut of another recording, or the Screen or Camera file beside a
-/// Combined one.
+/// with a file of its own. Never the one running, an import, a copy or a cut
+/// of another recording, or the Screen or Camera file beside a Combined one.
+/// `status` is the Studio's session: once it has ended it still names the
+/// recording it was, which is then the newest one.
 pub fn newest_recording<'a>(
     sessions: &'a [SessionListItem],
-    live: Option<&str>,
+    status: &RecordingStatus,
 ) -> Option<&'a SessionListItem> {
+    let live = status
+        .session_id
+        .as_deref()
+        .filter(|_| is_active_state(&status.state));
     sessions
         .iter()
         .filter(|session| {
@@ -1046,7 +1053,6 @@ mod tests {
     use crate::studio::test_support::{health, ready_snapshot, set_status};
     use chrono::TimeZone;
     use std::time::Instant;
-    use videorc_protocol::{RecordingState, RecordingStatus};
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 8, 12, 0, 0).unwrap()
@@ -2382,13 +2388,21 @@ mod tests {
         serde_json::from_value(row).unwrap()
     }
 
+    /// The Studio's session, on the recording "live".
+    fn session(state: RecordingState) -> RecordingStatus {
+        RecordingStatus {
+            session_id: Some("live".to_string()),
+            ..status(state, false)
+        }
+    }
+
     #[test]
     fn the_last_recording_is_the_newest_finished_one_made_here() {
         use serde_json::json;
         let old = take("old", "2026-12-01T10:00:00Z", json!({}));
         let newest = |others: Vec<SessionListItem>| {
             let rows: Vec<_> = others.into_iter().chain([old.clone()]).collect();
-            newest_recording(&rows, Some("live")).map(|row| row.id.clone())
+            newest_recording(&rows, &session(RecordingState::Recording)).map(|row| row.id.clone())
         };
         let later = "2026-12-02T10:00:00Z";
         assert_eq!(newest(vec![]).as_deref(), Some("old"));
@@ -2430,7 +2444,35 @@ mod tests {
             Some("old"),
             "the one being recorded is not finished"
         );
-        assert!(newest_recording(&[], None).is_none());
+        assert!(newest_recording(&[], &session(RecordingState::Idle)).is_none());
+    }
+
+    /// The Studio's session keeps the id of the recording that just ended:
+    /// that one is the newest, not one to pass over.
+    #[test]
+    fn a_recording_that_just_ended_is_the_last_one() {
+        use serde_json::json;
+        let rows = [
+            take("live", "2026-12-02T10:00:00Z", json!({})),
+            take("old", "2026-12-01T10:00:00Z", json!({})),
+        ];
+        let newest = |rows: &[SessionListItem], state| {
+            newest_recording(rows, &session(state)).map(|row| row.id.clone())
+        };
+        for state in [RecordingState::Idle, RecordingState::Failed] {
+            assert_eq!(newest(&rows, state.clone()).as_deref(), Some("live"));
+            // The first recording of all.
+            assert_eq!(newest(&rows[..1], state).as_deref(), Some("live"));
+        }
+        for state in [
+            RecordingState::Starting,
+            RecordingState::Recording,
+            RecordingState::Streaming,
+            RecordingState::Stopping,
+        ] {
+            assert_eq!(newest(&rows, state.clone()).as_deref(), Some("old"));
+            assert_eq!(newest(&rows[..1], state), None);
+        }
     }
 
     #[test]

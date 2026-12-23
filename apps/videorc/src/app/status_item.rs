@@ -335,7 +335,7 @@ async fn find_last_recording(
 ) -> Result<(LastRecording, Option<PathBuf>), String> {
     let sessions = sessions(studio).await?;
     let status = studio.snapshot().session.status;
-    let newest = newest_recording(&sessions, status.session_id.as_deref());
+    let newest = newest_recording(&sessions, &status);
     let path = match newest {
         // Until its MP4 is saved the file it would name is not the one to
         // show.
