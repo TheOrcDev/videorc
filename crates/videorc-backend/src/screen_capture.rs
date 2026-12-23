@@ -1159,6 +1159,76 @@ pub(crate) mod macos {
         Ok(select_app_window(params, running, &windows))
     }
 
+    /// What the window server says about `windows` now, and only those.
+    fn describe_windows(windows: &[u32]) -> Option<CFRetained<objc2_core_foundation::CFArray>> {
+        use objc2_core_foundation::CFArray;
+        use objc2_core_graphics::CGWindowListCreateDescriptionFromArray;
+
+        // The array holds the window numbers themselves, not objects: no
+        // callbacks (`CGWindowListCreateDescriptionFromArray`).
+        let mut numbers: Vec<*const std::ffi::c_void> =
+            windows.iter().map(|id| *id as usize as *const _).collect();
+        // SAFETY: `numbers` holds `numbers.len()` pointer-sized values, which
+        // CFArray copies and, without callbacks, never dereferences.
+        let asked = unsafe {
+            CFArray::new(
+                None,
+                numbers.as_mut_ptr(),
+                numbers.len() as isize,
+                std::ptr::null(),
+            )
+        }?;
+        // SAFETY: an array of CGWindowIDs, as the call asks for.
+        unsafe { CGWindowListCreateDescriptionFromArray(Some(&asked)) }
+    }
+
+    /// A described window's place, in screen points.
+    fn described_place(
+        window: &objc2_foundation::NSDictionary<NSString, objc2::runtime::AnyObject>,
+    ) -> Option<crate::protected_windows::Rect> {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSDictionary;
+
+        let bounds = window
+            .objectForKey(ns_string!("kCGWindowBounds"))
+            .and_then(|value| value.downcast::<NSDictionary>().ok())?;
+        let side = |name: &NSString| -> Option<f64> {
+            // SAFETY: a CGRect's dictionary: four strings to numbers.
+            let bounds = unsafe {
+                &*(objc2::rc::Retained::as_ptr(&bounds) as *const NSDictionary<NSString, AnyObject>)
+            };
+            bounds
+                .objectForKey(name)?
+                .downcast::<NSNumber>()
+                .ok()
+                .map(|value| value.doubleValue())
+        };
+        Some((
+            side(ns_string!("X"))?,
+            side(ns_string!("Y"))?,
+            side(ns_string!("Width"))?,
+            side(ns_string!("Height"))?,
+        ))
+    }
+
+    /// Where a window is at this moment, or `None` when it is gone.
+    pub(crate) fn window_place(window_id: u32) -> Option<crate::protected_windows::Rect> {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSDictionary;
+
+        let list = describe_windows(&[window_id])?;
+        if list.count() == 0 {
+            return None;
+        }
+        // SAFETY: the index is within the array.
+        let described = unsafe { list.value_at_index(0) };
+        if described.is_null() {
+            return None;
+        }
+        // SAFETY: as in `window_presence`: toll-free bridged dictionaries.
+        described_place(unsafe { &*(described as *const NSDictionary<NSString, AnyObject>) })
+    }
+
     /// One `CGWindowListCopyWindowInfo(kCGWindowListOptionAll)` pass. The
     /// on-screen-only and including-window options both drop a minimized or
     /// hidden window (probed 2026-11-06), so the whole list is scanned for
@@ -1168,8 +1238,7 @@ pub(crate) mod macos {
     /// as yes: the caller holds a frame rather than show one.
     pub(crate) fn windows_on_displays(windows: &[u32], displays: &[u32]) -> bool {
         use objc2::runtime::AnyObject;
-        use objc2_core_foundation::CFArray;
-        use objc2_core_graphics::{CGDisplayBounds, CGWindowListCreateDescriptionFromArray};
+        use objc2_core_graphics::CGDisplayBounds;
         use objc2_foundation::NSDictionary;
 
         use crate::protected_windows::{Rect, rects_overlap};
@@ -1177,24 +1246,7 @@ pub(crate) mod macos {
         if displays.is_empty() {
             return true;
         }
-        // The array holds the window numbers themselves, not objects: no
-        // callbacks (`CGWindowListCreateDescriptionFromArray`).
-        let mut numbers: Vec<*const std::ffi::c_void> =
-            windows.iter().map(|id| *id as usize as *const _).collect();
-        // SAFETY: `numbers` holds `numbers.len()` pointer-sized values, which
-        // CFArray copies and, without callbacks, never dereferences.
-        let Some(asked) = (unsafe {
-            CFArray::new(
-                None,
-                numbers.as_mut_ptr(),
-                numbers.len() as isize,
-                std::ptr::null(),
-            )
-        }) else {
-            return true;
-        };
-        // SAFETY: an array of CGWindowIDs, as the call asks for.
-        let Some(list) = (unsafe { CGWindowListCreateDescriptionFromArray(Some(&asked)) }) else {
+        let Some(list) = describe_windows(windows) else {
             return true;
         };
         let displays: Vec<Rect> = displays
@@ -1225,29 +1277,7 @@ pub(crate) mod macos {
             if !on_screen {
                 continue;
             }
-            let bounds = window
-                .objectForKey(ns_string!("kCGWindowBounds"))
-                .and_then(|value| value.downcast::<NSDictionary>().ok());
-            let side = |name: &NSString| -> Option<f64> {
-                // SAFETY: a CGRect's dictionary: four strings to numbers.
-                let bounds = unsafe {
-                    &*(objc2::rc::Retained::as_ptr(bounds.as_ref()?)
-                        as *const NSDictionary<NSString, AnyObject>)
-                };
-                bounds
-                    .objectForKey(name)?
-                    .downcast::<NSNumber>()
-                    .ok()
-                    .map(|value| value.doubleValue())
-            };
-            let place = (|| {
-                Some((
-                    side(ns_string!("X"))?,
-                    side(ns_string!("Y"))?,
-                    side(ns_string!("Width"))?,
-                    side(ns_string!("Height"))?,
-                ))
-            })();
+            let place = described_place(window);
             let Some(place) = place else {
                 return true;
             };
