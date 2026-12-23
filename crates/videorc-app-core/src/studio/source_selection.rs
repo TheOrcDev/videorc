@@ -1177,8 +1177,21 @@ pub const WINDOWS_SCREEN_GONE: &str =
 
 /// `missingWindowsScreenReason`: why a start waits when the chosen Windows
 /// screen is not there. Nothing stands in for it, so the take would have no
-/// screen at all.
-pub fn missing_windows_screen_reason(sources: &Value, devices: &[Device]) -> Option<&'static str> {
+/// screen at all. Only where Screen set to None would wait too: a scene that
+/// shows a screen, with nothing else in its place (`scene_source_gaps`).
+pub fn missing_windows_screen_reason(
+    layout: &Value,
+    sources: &Value,
+    devices: &[Device],
+) -> Option<&'static str> {
+    let visual = json!({ "layout": layout, "sources": sources });
+    if get(Some(sources), "captureOff") == Some(&Value::Bool(true))
+        || !scene_source_gaps(&visual, devices)
+            .iter()
+            .any(|gap| gap.source == GapSource::Screen)
+    {
+        return None;
+    }
     if !text_of(sources, "wantedScreenId").is_some_and(|id| is_windows_screen_source_id(&id))
         || text_of(sources, "screenId").is_some()
         || text_of(sources, "windowId").is_some()

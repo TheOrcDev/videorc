@@ -641,6 +641,10 @@ fn picked(id: &str, name: &str) -> Value {
     json!({ "screenId": id, "screenName": name })
 }
 
+fn screen_only() -> Value {
+    json!({ "layoutPreset": "screen-only" })
+}
+
 #[test]
 fn an_unplugged_windows_monitor_is_missing_and_no_other_screen_stands_in() {
     // The monitor left is listed first now, under the name the other one had.
@@ -652,7 +656,7 @@ fn an_unplugged_windows_monitor_is_missing_and_no_other_screen_stands_in() {
     assert_eq!(stand_in_line(&stand_in), "Display 1 isn't connected");
     // No take without the screen it should show.
     assert_eq!(
-        missing_windows_screen_reason(&next, &left_only_name),
+        missing_windows_screen_reason(&screen_only(), &next, &left_only_name),
         Some("Your screen isn't connected. Reconnect it or choose another.")
     );
 
@@ -684,12 +688,18 @@ fn an_unplugged_windows_monitor_is_missing_and_no_other_screen_stands_in() {
         );
         assert_eq!(back["screenId"], json!(LEFT));
         assert_eq!(back.get("wantedScreenId"), None);
-        assert_eq!(missing_windows_screen_reason(&back, &both), None);
+        assert_eq!(
+            missing_windows_screen_reason(&screen_only(), &back, &both),
+            None
+        );
     }
     // The Mac's stand-in is unchanged, and so is its start.
     let mac = reconcile(picked("gone", "Gone"), &devices());
     assert!(mac.get("screenId").is_some());
-    assert_eq!(missing_windows_screen_reason(&mac, &devices()), None);
+    assert_eq!(
+        missing_windows_screen_reason(&screen_only(), &mac, &devices()),
+        None
+    );
 }
 
 #[test]
@@ -736,7 +746,7 @@ fn an_old_windows_screen_is_translated_once_or_asked_for_again() {
             "Choose your screen again. Videorc can't tell which one you used before."
         );
         assert_eq!(
-            missing_windows_screen_reason(&next, &list),
+            missing_windows_screen_reason(&screen_only(), &next, &list),
             Some(PICK_SCREEN_AGAIN)
         );
     }

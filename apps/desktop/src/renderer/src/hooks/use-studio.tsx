@@ -142,6 +142,7 @@ import {
   sceneMicrophone,
   sceneNameError,
   sceneSourceProblems,
+  missingWindowsScreenReason,
   sceneSourcesTurnedOff,
   sourceVisibilityFromScene,
   withSceneDisplay,
@@ -330,7 +331,6 @@ import {
   layoutPresetMemoryPatch,
   layoutPresetOrientation,
   mergeSourceKind,
-  missingWindowsScreenReason,
   STORAGE_KEYS,
   streamOutputVideosForTargets,
   streamOutputVideoSettings,
@@ -16544,9 +16544,11 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       if (sourceOff) {
         return sourceOff
       }
-      const missingScreen = layoutShowsScreen(config.layout)
-        ? missingWindowsScreenReason(config.sources, deviceList.devices)
-        : null
+      const missingScreen = missingWindowsScreenReason(
+        config.layout,
+        config.sources,
+        deviceList.devices
+      )
       if (missingScreen) {
         return missingScreen
       }

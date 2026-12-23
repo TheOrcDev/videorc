@@ -10,10 +10,14 @@ import {
   defaultCaptureConfig,
   findRememberedSource,
   isOldWindowsScreenSourceId,
+  isWindowsScreenSourceId,
+  PICK_SCREEN_AGAIN,
+  sourceStandIn,
   layoutPresetNeedsCamera,
   layoutPresetNeedsScreen,
   normalizeLayoutSettings,
   normalizeSourceVisibility,
+  WINDOWS_SCREEN_GONE,
   wantedSourceSelection
 } from './capture'
 import { BUILTIN_LAYOUTS } from './layout-framing-memory'
@@ -580,6 +584,29 @@ export function sceneSourcesTurnedOff(
     screen: visual.sources.captureOff === true && off('screen'),
     camera: visual.sources.cameraOff === true && off('camera')
   }
+}
+
+/**
+ * Why a start waits when the chosen Windows screen is not there, or null.
+ * Nothing stands in for it, so the take would have no screen at all. Only where
+ * Screen set to None would wait too: a scene that shows a screen, with nothing
+ * else in its place.
+ */
+export function missingWindowsScreenReason(
+  layout: LayoutSettings,
+  sources: SourceSelection,
+  devices: readonly Device[]
+): string | null {
+  if (!isWindowsScreenSourceId(sources.wantedScreenId) || sources.captureOff === true) return null
+  if (sources.screenId || sources.windowId) return null
+  const gaps = sceneSourceGaps(
+    { layout, sources: usingVisualSources(sources), background: null },
+    devices
+  )
+  if (!gaps.some((gap) => gap.source === 'screen')) return null
+  return sourceStandIn(sources, 'capture', [...devices])?.pickAgain
+    ? PICK_SCREEN_AGAIN
+    : WINDOWS_SCREEN_GONE
 }
 
 export function sceneSourceProblems(visual: SceneVisual, devices: readonly Device[]): string[] {

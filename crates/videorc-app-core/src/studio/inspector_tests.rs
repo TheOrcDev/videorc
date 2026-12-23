@@ -323,6 +323,75 @@ fn camera_off_with_a_screen_records_the_screen() {
     );
 }
 
+/// A chosen Windows screen that is unplugged stops a start only where Screen
+/// set to None already does: in a scene that shows it. Camera-only takes, voice
+/// takes, app scenes and the test pattern need no screen.
+#[test]
+fn a_missing_windows_screen_blocks_only_a_scene_that_shows_it() {
+    const GONE: &str = "Your screen isn't connected. Reconnect it or choose another.";
+    let missing = json!({
+        "wantedScreenId": "screen:dxgi:monitor:00112233445566778899aabbccddeeff",
+        "wantedScreenName": "Acme 27",
+        "cameraId": "camera:1",
+        "microphoneId": "microphone:1"
+    });
+    let mut state = idle();
+    let mut blocked = |layout: &Value, sources: &Value| {
+        state.settings.capture_doc["layout"] = layout.clone();
+        state.settings.capture_doc["sources"] = sources.clone();
+        [
+            record_blocked_reason(&state, &none()),
+            live_stream_blocked_reason(&state, &none()),
+        ]
+    };
+    let with = |changes: Value| {
+        let mut sources = missing.clone();
+        for (key, value) in changes.as_object().unwrap() {
+            sources[key] = value.clone();
+        }
+        sources
+    };
+    let screen_none = json!({
+        "captureOff": true, "cameraId": "camera:1", "microphoneId": "microphone:1"
+    });
+
+    let mut shows_screen = 0;
+    for layout in [
+        json!({ "layoutPreset": "screen-only" }),
+        json!({ "layoutPreset": "screen-camera" }),
+        json!({ "layoutPreset": "side-by-side" }),
+        json!({ "layoutPreset": "camera-only" }),
+        json!({ "layoutPreset": "vertical-screen-only" }),
+        json!({ "layoutPreset": "vertical-screen-camera" }),
+        json!({ "layoutPreset": "vertical-camera-top" }),
+        json!({ "layoutPreset": "vertical-camera-bottom" }),
+        json!({ "layoutPreset": "vertical-split" }),
+        json!({ "layoutPreset": "screen-camera", "arrangementMode": "freeform" }),
+    ] {
+        let none_blocks = blocked(&layout, &screen_none)[0].is_some();
+        shows_screen += usize::from(none_blocks);
+        let expected = none_blocks.then(|| GONE.to_string());
+        assert_eq!(
+            blocked(&layout, &missing),
+            [expected.clone(), expected],
+            "{layout}"
+        );
+    }
+    assert_eq!(shows_screen, 9, "every one but camera-only");
+
+    let camera_only = json!({ "layoutPreset": "camera-only" });
+    let screen_camera = json!({ "layoutPreset": "screen-camera" });
+    assert_eq!(blocked(&camera_only, &missing), [None, None]);
+    // Voice only: Screen and Camera off, whatever screen was used before.
+    let voice = with(json!({ "captureOff": true, "cameraOff": true, "cameraId": "" }));
+    for layout in [&screen_camera, &camera_only] {
+        assert_eq!(blocked(layout, &voice)[0], None, "{layout}");
+    }
+    // The test pattern is in the screen's place.
+    let pattern = with(json!({ "testPattern": true }));
+    assert_eq!(blocked(&screen_camera, &pattern), [None, None]);
+}
+
 /// W50 review: Camera off before any screen was chosen is not "Camera off
 /// with a screen": nothing would be recorded or streamed, so both starts
 /// keep saying why. A window, the test pattern or an app scene fills the

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { Device } from './backend'
+import type { Device, LayoutPreset } from './backend'
 import { defaultCaptureConfig, reconcileSourceSelection } from './capture'
 import {
   visualSources,
@@ -11,6 +11,7 @@ import {
   type VisualSources,
   hydrateSceneLibrary,
   hydrateWorkingScene,
+  missingWindowsScreenReason,
   normalizeSavedBackground,
   normalizeSceneVisual,
   resolveSavedBackground,
@@ -769,5 +770,81 @@ describe("a saved scene's Windows screen (0.39.14)", () => {
       screenName: 'Display 1',
       screenUuid: undefined
     })
+  })
+})
+
+describe('a missing Windows screen at Record and Go Live', () => {
+  const wanted = {
+    wantedScreenId: 'screen:dxgi:monitor:00112233445566778899aabbccddeeff',
+    wantedScreenName: 'Acme 27',
+    cameraId: 'camera:1'
+  }
+  const other: Device = {
+    id: 'screen:dxgi:monitor:ffeeddccbbaa99887766554433221100',
+    name: 'Acme 27',
+    kind: 'screen',
+    status: 'available'
+  }
+  const camera: Device = { id: 'camera:1', name: 'Cam', kind: 'camera', status: 'available' }
+  const devices = [other, camera]
+  const layoutOf = (layoutPreset: LayoutPreset) => ({
+    ...defaultCaptureConfig.layout,
+    layoutPreset
+  })
+
+  it('waits only in a scene that shows the screen, as Screen set to None does', () => {
+    const blocking = (
+      [
+        'screen-only',
+        'screen-camera',
+        'side-by-side',
+        'camera-only',
+        'vertical-screen-only',
+        'vertical-screen-camera',
+        'vertical-camera-top',
+        'vertical-camera-bottom',
+        'vertical-split'
+      ] as const
+    ).filter((preset) => {
+      const reason = missingWindowsScreenReason(layoutOf(preset), wanted, devices)
+      const none = sceneSourcesTurnedOff(
+        {
+          layout: layoutOf(preset),
+          sources: { captureOff: true, cameraId: 'camera:1' },
+          background: null
+        },
+        devices
+      ).screen
+      expect(reason !== null, preset).toBe(none)
+      if (reason)
+        expect(reason).toBe("Your screen isn't connected. Reconnect it or choose another.")
+      return reason !== null
+    })
+    expect(blocking).toHaveLength(8)
+    expect(blocking).not.toContain('camera-only')
+  })
+
+  it('never stops a take that needs no screen', () => {
+    const layout = layoutOf('screen-camera')
+    expect(missingWindowsScreenReason(layoutOf('camera-only'), wanted, devices)).toBeNull()
+    expect(
+      missingWindowsScreenReason(
+        layout,
+        { ...wanted, captureOff: true, cameraId: undefined },
+        devices
+      )
+    ).toBeNull()
+    expect(missingWindowsScreenReason(layout, { ...wanted, testPattern: true }, devices)).toBeNull()
+    expect(missingWindowsScreenReason(layout, { screenId: other.id }, devices)).toBeNull()
+  })
+
+  it('asks again for a screen saved by position', () => {
+    expect(
+      missingWindowsScreenReason(
+        layoutOf('screen-only'),
+        { wantedScreenId: 'screen:dxgi:0000000000012d99:0' },
+        devices
+      )
+    ).toBe("Choose your screen again. Videorc can't tell which one you used before.")
   })
 })

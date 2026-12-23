@@ -410,11 +410,12 @@ fn start_source_blocked_reason(
     }
     let (screen, camera) = scene_sources_turned_off(&visual, &snapshot.sources.devices.devices);
     let (shows_screen, _) = scene_layout_shows(&visual);
-    if shows_screen
-        && let Some(sources) = snapshot.settings.capture_doc.get("sources")
-        && let Some(reason) =
-            missing_windows_screen_reason(sources, &snapshot.sources.devices.devices)
-    {
+    let capture = &snapshot.settings.capture_doc;
+    if let Some(reason) = missing_windows_screen_reason(
+        capture.get("layout").unwrap_or(&Value::Null),
+        capture.get("sources").unwrap_or(&Value::Null),
+        &snapshot.sources.devices.devices,
+    ) {
         return Some(reason.to_string());
     }
     if camera && !screen && shows_screen && screen_source_chosen(&visual) {
