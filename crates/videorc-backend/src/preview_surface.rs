@@ -235,7 +235,8 @@ pub(crate) async fn suspend_preview_compositor_for_d3d11(
             .d3d11_compositor_suspension
             .as_ref()
             .is_some_and(|reservation| {
-                reservation.stop_pending_run_id.as_deref() == Some(run_id.as_str())
+                reservation.media_generation == media_generation
+                    && reservation.stop_pending_run_id.as_deref() == Some(run_id.as_str())
             })
         {
             surface.d3d11_compositor_suspension = None;
@@ -290,6 +291,18 @@ pub(crate) async fn suspend_preview_compositor_for_d3d11(
 fn release_d3d11_preview(surface: &mut PreviewSurfaceRuntime, media_generation: u64) {
     if surface.d3d11_preview_generation == Some(media_generation) {
         surface.d3d11_preview_generation = None;
+    }
+}
+
+/// Drops the reservation of `media_generation`, never a newer session's.
+#[cfg(any(target_os = "windows", test))]
+fn release_d3d11_reservation(surface: &mut PreviewSurfaceRuntime, media_generation: u64) {
+    if surface
+        .d3d11_compositor_suspension
+        .as_ref()
+        .is_some_and(|reservation| reservation.media_generation == media_generation)
+    {
+        surface.d3d11_compositor_suspension = None;
     }
 }
 
@@ -384,13 +397,7 @@ async fn restore_suspended_preview_compositor(
         {
             let mut surface = state.preview_surface.lock().await;
             release_d3d11_preview(&mut surface, media_generation);
-            if surface
-                .d3d11_compositor_suspension
-                .as_ref()
-                .is_some_and(|reservation| reservation.media_generation == media_generation)
-            {
-                surface.d3d11_compositor_suspension = None;
-            }
+            release_d3d11_reservation(&mut surface, media_generation);
         }
         reconcile_live_preview_compositor(&state).await;
         return;
@@ -398,23 +405,25 @@ async fn restore_suspended_preview_compositor(
     if let Err(skip) =
         restore_suspended_preview_compositor_on_reservation(&state, media_generation).await
     {
-        let newer_generation_owns = matches!(
+        if matches!(
             skip,
             PreviewCompositorRestoreSkip::GenerationMismatch { .. }
-        );
-        if !newer_generation_owns && capture_owns_compositor(&state) {
+        ) {
+            // A handover, not a failure: the newer generation draws the
+            // Preview, and its own restore runs when it ends.
+            state.emit_log("info", skip.message(media_generation));
+            return;
+        }
+        if capture_owns_compositor(&state) {
             // Nothing failed: the ending take, or the one that follows it,
             // holds the capture. The reconcile runs again when it ends.
             reconcile_live_preview_compositor(&state).await;
             return;
         }
         report_preview_compositor_restore_skip(&state, media_generation, skip);
-        // A newer generation still owns the preview pixels; its own restore
-        // runs when it ends. Every other skip may leave the surface with no
-        // producer, so start one whenever the surface is live and idle.
-        if !newer_generation_owns {
-            ensure_live_preview_surface_has_compositor(&state, media_generation).await;
-        }
+        // Every skip left may leave the surface with no producer, so start
+        // one whenever the surface is live and idle.
+        ensure_live_preview_surface_has_compositor(&state, media_generation).await;
     }
 }
 
@@ -440,6 +449,10 @@ async fn restore_suspended_preview_compositor_on_reservation_with_hook(
         let _surface_lifecycle = state.preview_surface_lifecycle.lock().await;
         let mut surface = state.preview_surface.lock().await;
         release_d3d11_preview(&mut surface, media_generation);
+        if let Some(reserved) = surface.d3d11_preview_generation {
+            release_d3d11_reservation(&mut surface, media_generation);
+            return Err(PreviewCompositorRestoreSkip::GenerationMismatch { reserved });
+        }
         let Some(reservation) = surface.d3d11_compositor_suspension.as_ref() else {
             return Err(PreviewCompositorRestoreSkip::NoReservation);
         };
@@ -475,7 +488,8 @@ async fn restore_suspended_preview_compositor_on_reservation_with_hook(
             surface
                 .d3d11_compositor_suspension
                 .as_ref()
-                .map(|reservation| reservation.media_generation),
+                .map(|reservation| reservation.media_generation)
+                .max(surface.d3d11_preview_generation),
         )
     };
     if let Some(reserved) = suspended_generation {
@@ -509,12 +523,15 @@ async fn ensure_live_preview_surface_has_compositor(state: &AppState, media_gene
         (
             surface.status.state.clone(),
             surface.run_id.clone(),
-            surface.d3d11_compositor_suspension.is_some(),
+            preview_compositor_is_suspended(&surface),
         )
     };
+    if suspended {
+        // A newer D3D11 session draws the Preview; its own end restores it.
+        return;
+    }
     let compositor = crate::compositor::compositor_status(state).await;
     let restored = surface_state == PreviewSurfaceState::Live
-        && !suspended
         && surface_run_id.is_some()
         && surface_run_id == compositor.run_id
         && compositor.state == CompositorState::Live
@@ -4558,6 +4575,66 @@ mod tests {
         destroy_preview_surface(&state)
             .await
             .expect("preview surface lifecycle available");
+    }
+
+    /// The Preview was opened again during a take, and the next session
+    /// claimed it with no run to suspend: the take's restore is a handover.
+    #[tokio::test]
+    async fn an_older_restore_leaves_a_newer_claim_alone_and_warns_of_nothing() {
+        let state = test_state();
+        live_test_surface(&state).await;
+        let older = suspend_preview_compositor_for_d3d11(&state, 71)
+            .await
+            .expect("live preview owns a suspendable compositor");
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        live_test_surface(&state).await;
+        let newer = suspend_preview_compositor_for_d3d11(&state, 72)
+            .await
+            .expect("the next session claims the Preview");
+
+        older.restore().await;
+        assert_no_cpu_compositor(&state, "after the older restore").await;
+        assert_eq!(
+            state.preview_surface.lock().await.d3d11_preview_generation,
+            Some(72)
+        );
+        assert_no_restore_warning(&state);
+
+        newer.restore().await;
+        wait_for_the_idle_preview(&state).await;
+        assert_no_restore_warning(&state);
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
+    #[tokio::test]
+    async fn a_claim_during_a_restore_is_named_as_the_newer_generation() {
+        let state = test_state();
+        live_test_surface(&state).await;
+        let mut older = suspend_preview_compositor_for_d3d11(&state, 73)
+            .await
+            .expect("live preview owns a suspendable compositor");
+        older.restored = true; // restored by hand below
+        let claimed = state.clone();
+        let restored =
+            restore_suspended_preview_compositor_on_reservation_with_hook(&state, 73, |point| {
+                if matches!(point, PreviewCompositorReconcilePoint::BeforeStart { .. }) {
+                    claimed
+                        .preview_surface
+                        .try_lock()
+                        .expect("no one holds the surface at this point")
+                        .d3d11_preview_generation = Some(74);
+                }
+            })
+            .await;
+        assert_eq!(
+            restored,
+            Err(PreviewCompositorRestoreSkip::GenerationMismatch { reserved: 74 })
+        );
+        assert_no_cpu_compositor(&state, "after the claim").await;
     }
 
     /// The session claims the Preview while the idle run is starting, before
