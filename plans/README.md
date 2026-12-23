@@ -21,15 +21,10 @@
     overlays, vertical 9:16 output, Linux KDE Plasma 6.6+, near-pointer &
     out-of-frame modes.
 - 2026-12-22: [Plan 282](282-leak-guard.md), the owner's pick (W70): Leak
-  guard. A key or password Videorc recognises on the shared screen reaches
-  viewers as a joke value (`sk-nice-try`) or a plain cover. DECIDED
-  2026-12-22; only S0 may start. A picture with changed text goes to the
-  outputs only after it was read, so only the screen waits, for one read;
-  camera and sound don't. The cover is drawn at the capture source, where
-  Hide screen works. S0 measures the Mac and Windows readers first, with a
-  stop rule. First version S0 to S4 on macOS, then S5 Windows, S6 smooth
-  scrolling, S7 Linux when a faster reader exists, S8 your own list. It
-  helps; it never promises to protect.
+  guard, joke values over keys and passwords on the shared screen. STOPPED
+  2026-12-23 by the owner after S0; nothing was built into the app. On unseen
+  test screens the built-in readers hid the whole secret in 78 % of the cases
+  on the Mac and 38 % on Windows; the plan needed 95 % and stops under 90 %.
 - 2026-12-22: [Plan 281](281-teleprompter-in-notes.md), the owner's ask
   (W59): a teleprompter in Notes. DECIDED 2026-12-22: inside Notes,
   everything free (voice too), voice after the first version, built now. S1 is
