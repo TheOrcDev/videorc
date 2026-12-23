@@ -6,6 +6,7 @@ import {
   cargoBinaryLayout,
   checkBudgets,
   cpuBetween,
+  drawnSources,
   isCargoProfileBinary,
   parseCpuTime,
   parsePsRows,
@@ -17,6 +18,30 @@ import {
   summarize,
   summarizeAll
 } from './perf-gpui-bench.mjs'
+
+test('only the sources the scene draws are reported, by kind and rate', () => {
+  const screen = { kind: 'screen', state: 'live', sourceFps: 60, sourceId: 'display-1' }
+  const camera = { kind: 'camera', state: 'starting', sourceId: 'cam-1' }
+  const status = (screenVisible, cameraVisible) => ({
+    sources: [screen, camera],
+    sceneSources: [
+      { kind: 'screen', visible: screenVisible },
+      { kind: 'camera', visible: cameraVisible }
+    ]
+  })
+  assert.deepEqual(drawnSources(status(true, true)), [
+    { kind: 'screen', state: 'live', sourceFps: 60 },
+    { kind: 'camera', state: 'starting', sourceFps: null }
+  ])
+  // A hidden capture stays in the backend's own list, still running.
+  assert.deepEqual(drawnSources(status(false, true)), [
+    { kind: 'camera', state: 'starting', sourceFps: null }
+  ])
+  assert.deepEqual(drawnSources(status(false, false)), [])
+  // No answer is unknown, never "nothing drawn".
+  assert.equal(drawnSources(null), null)
+  assert.equal(drawnSources({ sources: [screen] }), null)
+})
 
 test('the Library seed uses the py launcher on Windows and python3 elsewhere', () => {
   assert.deepEqual(pythonCommand({ platform: 'win32', env: {} }), {
