@@ -3088,6 +3088,11 @@ export interface CompositorFrameReady {
   metalTargetIosurfaceId?: number
   metalTargetWidth?: number
   metalTargetHeight?: number
+  /**
+   * How long the compositor held the picture before this one on purpose,
+   * because nothing had changed. Only a leased frame says so.
+   */
+  heldBeforeMs?: number
   updatedAt: string
 }
 

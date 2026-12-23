@@ -713,6 +713,7 @@ impl Reader {
             let source_sequence = leased.source_sequence;
             let scene_revision = leased.scene_revision;
             let source_live = leased.source_live;
+            let held_before_ms = leased.held_before_ms;
             // S4.2c: the presenter first (it only needs the slot's index and
             // answers when the server has read it), then the upload.
             // B1: GPUI's image presenter (Windows', and Linux's without a
@@ -860,7 +861,7 @@ impl Reader {
                 t.frame_width = width;
                 t.frame_height = height;
                 let committed_at = commit_at.unwrap_or_else(Instant::now);
-                t.note_commit(committed_at);
+                t.note_picture(committed_at, source_sequence, held_before_ms);
                 t.note_latency(age_ms);
                 // Only a frame with live (or unreported) sources can prove
                 // the layout reached the screen.
