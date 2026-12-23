@@ -609,11 +609,13 @@ impl Render for CloudResumeSlot {
             // streamer can copy it (`cloud-resume-notice.tsx:54`,
             // `select-text`).
             .when_some(card.notice.pointer, |body, pointer| {
+                // The site this network can reach, as every link does.
+                let pointer = crate::app::accounts::videorc_words(pointer, cx);
                 body.child(
                     div()
                         .id("cloud-continue-pointer")
                         .role(gpui::Role::Status)
-                        .aria_label(pointer)
+                        .aria_label(pointer.clone())
                         .child(SelectableText::new("cloud-continue-pointer-text", pointer)),
                 )
             })
