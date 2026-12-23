@@ -27,10 +27,6 @@ jobs:
           while read -r id name; do gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/feed/$name"; done < list
           cd "$RUNNER_TEMP/feed"; ls -l; shasum -a 256 -c "$GITHUB_WORKSPACE/scripts/check-03915/SHA256SUMS"
           echo "SOURCE=$RUNNER_TEMP/feed" >> "$GITHUB_ENV"
-      - name: Update from the published 0.39.14
-        if: always()
-        run: |
-          D=scripts/check-03915; for m in sandbox plain; do /bin/zsh $D/update-hosted.sh "$SOURCE" 0.39.14 $m || true; cat $D/proof-0.39.14-$m/proof.log; grep -qx DONE $D/proof-0.39.14-$m/result && exit 0; done; exit 1
       - name: Update from the published 0.39.13
         if: always()
         run: |

@@ -30,6 +30,7 @@ say() { echo "[$(date -u +%H:%M:%S)] $*"; }
 stop_pid() { [ -n "$1" ] || return 0; local k; k=($(pgrep -P $1)); kill $1 $k 2>/dev/null; return 0; }
 cleanup() { [ -n "$SRV" ] && kill $SRV 2>/dev/null; [ -n "$WATCH" ] && kill $WATCH 2>/dev/null; [ -n "$STREAM" ] && kill $STREAM 2>/dev/null; }
 diag() { # why it failed, in the app's own words
+  say "updater lines:"; grep -hs '\[updater\]' $P/app1.out $P/app2.out | cut -c1-300 | head -20
   say "processes:"; ps -axo pid,ppid,etime,command | grep -i videorc | grep -v grep | cut -c1-200
   for f in $P/app1.out $P/app2.out $P/feed-server.log $PROFILE/logs/*(N); do echo "--- $f"; tail -40 $f | cut -c1-300; done
 }
@@ -91,7 +92,10 @@ PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));pr
 python3 -I -m http.server $PORT --bind 127.0.0.1 --directory $FEED > $P/feed-server.log 2>&1 &
 SRV=$!
 sleep 1
-curl -sf http://127.0.0.1:$PORT/latest-mac.yml | head -1 || fail "feed server"
+# On a hosted Mac the server can take half a minute to start listening (it looks up the host name first).
+for i in $(seq 1 120); do curl -sf -m 5 http://127.0.0.1:$PORT/latest-mac.yml > $P/feed-answer.yml && break; sleep 1; done
+grep -qx "version: $NEW" $P/feed-answer.yml || fail "the feed server does not answer"
+say "feed server answers after ${i} tries: $(head -1 $P/feed-answer.yml)"
 fi
 
 say "sensor watcher"
