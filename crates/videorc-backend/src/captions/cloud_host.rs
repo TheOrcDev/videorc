@@ -516,6 +516,11 @@ async fn release_room_chunks(state: &AppState, show_id: &str) {
 /// S24 handoff seam: retire consent before joining a losing provider task.
 /// Source-generation and controller-epoch identities deliberately stay separate.
 pub async fn ownership_lost(state: &AppState, show_id: &str) {
+    release_lost_room(state, show_id).await;
+    super::sync_point_after_room(state).await;
+}
+
+async fn release_lost_room(state: &AppState, show_id: &str) {
     // The guests' stream of this show stops with the room, host mic or not.
     super::guest_lane::stop_for_show(state, show_id).await;
     {

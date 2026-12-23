@@ -35,6 +35,10 @@ struct Service {
     most_open: AtomicU64,
     settled: StdMutex<Vec<f64>>,
     pieces: StdMutex<Vec<String>>,
+    /// Every open stream ends when this changes, as a dropped connection does.
+    cut: tokio::sync::watch::Sender<()>,
+    /// Pieces wait this long for their answer.
+    piece_delay: StdMutex<Duration>,
 }
 
 impl Service {
@@ -50,6 +54,8 @@ impl Service {
             most_open: AtomicU64::new(0),
             settled: StdMutex::new(Vec::new()),
             pieces: StdMutex::new(Vec::new()),
+            cut: tokio::sync::watch::Sender::new(()),
+            piece_delay: StdMutex::new(Duration::ZERO),
         });
         let app = axum::Router::new()
             .route(
@@ -142,6 +148,8 @@ async fn piece(
         .map(|(purpose, _)| purpose.to_string())
         .expect("every piece names its purpose");
     service.pieces.lock().unwrap().push(purpose);
+    let delay = *service.piece_delay.lock().unwrap();
+    tokio::time::sleep(delay).await;
     let said = service.says.lock().unwrap().take().unwrap_or("and so on");
     axum::Json(serde_json::json!({
         "text": said,
@@ -164,12 +172,18 @@ async fn stream_socket(
 
 async fn run_stream(service: Arc<Service>, mut socket: WebSocket) {
     service.sockets.fetch_add(1, Ordering::SeqCst);
+    let mut cut = service.cut.subscribe();
     let open = service.open.fetch_add(1, Ordering::SeqCst) + 1;
     service.most_open.fetch_max(open, Ordering::SeqCst);
     let text = |value: serde_json::Value| WsMessage::Text(value.to_string().into());
     let mut heard = 0usize;
     let mut turn = 0;
-    while let Some(Ok(message)) = socket.recv().await {
+    loop {
+        let message = tokio::select! {
+            message = socket.recv() => message,
+            _ = cut.changed() => break,
+        };
+        let Some(Ok(message)) = message else { break };
         match message {
             WsMessage::Text(frame) if frame.contains("audio-done") => {
                 let _ = socket
@@ -213,6 +227,8 @@ struct Capture {
     state: AppState,
     control: Arc<crate::say_point::PointControl>,
     present: Arc<AtomicBool>,
+    /// Whether the microphone hears a voice or a silence.
+    voice: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
     feeder: tokio::task::JoinHandle<()>,
 }
@@ -269,6 +285,8 @@ impl Capture {
             fast_stream_refused: None,
         }));
         let pointer = control.clone();
+        let voice = Arc::new(AtomicBool::new(true));
+        let speaking = voice.clone();
         let feeder = tokio::spawn(async move {
             let mut index = 0u64;
             let mut tick = tokio::time::interval(Duration::from_millis(20));
@@ -276,9 +294,14 @@ impl Capture {
                 tick.tick().await;
                 let now = Instant::now();
                 pointer.push_pointer_for_test(now, POINTER);
-                // A voiced 20 ms frame.
+                // A 20 ms frame.
+                let level = if speaking.load(Ordering::Acquire) {
+                    0.2
+                } else {
+                    0.0
+                };
                 let samples = (0..960)
-                    .map(|sample| if sample % 96 < 48 { 0.2 } else { -0.2 })
+                    .map(|sample| if sample % 96 < 48 { level } else { -level })
                     .collect();
                 let frame = AudioFrame {
                     timestamp_micros: index * 20_000,
@@ -297,6 +320,7 @@ impl Capture {
             state,
             control,
             present,
+            voice,
             task,
             feeder,
         }
@@ -470,6 +494,107 @@ async fn point_off_and_on_asks_the_service_again() {
     capture.end().await;
 }
 
+/// The stream ends during a silence and the service gives no other one: no
+/// piece goes up that could tell Point, and still it says at once that marks
+/// come later.
+#[tokio::test]
+async fn a_stream_lost_in_a_silence_never_leaves_point_saying_it_listens() {
+    let _guard = caption_lifecycle_test_lock().lock().await;
+    for (answer, reason) in [
+        (Stream::Off, "marks-later"),
+        (Stream::MinutesUsed, "captions-minutes-used"),
+    ] {
+        let service = Service::start(Stream::Granted).await;
+        let capture = Capture::start(&service, true, false, false).await;
+        until("Point to say it listens", 5, async || {
+            let hearing = capture.hearing().await;
+            hearing.on && hearing.reason_code.is_none()
+        })
+        .await;
+        capture.voice.store(false, Ordering::Release);
+        *service.stream.lock().unwrap() = answer;
+        service.cut.send_replace(());
+        until("the stream to end", 5, async || service.open() == 0).await;
+        until("Point to say what is left", 20, async || {
+            capture.hearing().await.reason_code.as_deref() == Some(reason)
+        })
+        .await;
+        assert!(service.pieces().is_empty(), "a silence never goes up");
+        capture.end().await;
+    }
+}
+
+/// Sidekick already listens in pieces when Point turns on: Point's stream
+/// isn't open yet, so Point gets ready, and says it listens once it is open.
+#[tokio::test]
+async fn point_joining_sidekick_says_it_listens_only_once_the_stream_is_open() {
+    let _guard = caption_lifecycle_test_lock().lock().await;
+    let service = Service::start(Stream::Granted).await;
+    let capture = Capture::start(&service, false, true, false).await;
+    until("Sidekick to listen", 20, async || {
+        capture.state.captions.lock().await.listen_ready
+    })
+    .await;
+    // Stands for the running task, which this test holds itself.
+    capture.state.captions.lock().await.task = Some(tokio::spawn(std::future::pending()));
+    let hearing = sync_listen_for_point(&capture.state).await;
+    assert_eq!(
+        (hearing.on, hearing.reason_code.as_deref()),
+        (true, Some("starting"))
+    );
+    until("Point to say it listens", 20, async || {
+        let hearing = capture.hearing().await;
+        hearing.on && hearing.reason_code.is_none()
+    })
+    .await;
+    assert_eq!(service.open(), 1);
+    if let Some(task) = capture.state.captions.lock().await.task.take() {
+        task.abort();
+    }
+    capture.end().await;
+}
+
+/// The move to the fast stream waits a moment for the piece on its way. When
+/// the service is slower than that, the lost seconds are counted.
+#[tokio::test]
+async fn a_piece_given_up_for_the_stream_counts_as_lost_audio() {
+    let _guard = caption_lifecycle_test_lock().lock().await;
+    let service = Service::start(Stream::Granted).await;
+    *service.piece_delay.lock().unwrap() = Duration::from_secs(30);
+    let capture = Capture::start(&service, false, true, false).await;
+    until("a piece on its way", 20, async || {
+        !service.pieces().is_empty()
+    })
+    .await;
+    // Nothing else waits: only the piece on its way can be lost.
+    capture.voice.store(false, Ordering::Release);
+    let lost = CAPTION_AUDIO_MILLIS_DROPPED.load(Ordering::Relaxed);
+    capture.switch(true, true, false).await;
+    until("the stream", 20, async || service.open() == 1).await;
+    let lost = CAPTION_AUDIO_MILLIS_DROPPED.load(Ordering::Relaxed) - lost;
+    assert!(lost >= 2_900, "only {lost} ms counted");
+    capture.end().await;
+}
+
+/// A talk-show room closed: Point no longer says it can't hear there.
+#[tokio::test]
+async fn point_stops_naming_the_talk_show_once_the_room_closes() {
+    let _guard = caption_lifecycle_test_lock().lock().await;
+    let service = Service::start(Stream::Granted).await;
+    let capture = Capture::start(&service, false, false, false).await;
+    capture.control.set_hearing(crate::protocol::PointHearing {
+        on: false,
+        reason_code: Some("talk-show".to_string()),
+        message: None,
+    });
+    cloud_host::ownership_lost(&capture.state, "show-a").await;
+    assert_eq!(
+        capture.hearing().await.reason_code.as_deref(),
+        Some("no-capture")
+    );
+    capture.end().await;
+}
+
 /// Two streams in one recording (captions off and on, or Point) name their
 /// first line alike. 0.39.12 numbered every task's sockets from 1, so the
 /// second stream's lines took the first one's place in the subtitles.
@@ -511,36 +636,33 @@ async fn a_second_stream_in_a_recording_keeps_the_first_ones_lines() {
     capture.end().await;
 }
 
-/// A refused stream never says a wrong thing about listening itself.
+/// Point says "Listening" only over an open stream, and a refused one never
+/// says a wrong thing about listening itself.
 #[test]
 fn hearing_says_what_reaches_point() {
-    let code = |listening: CohostListening, refused| {
-        let hearing = point_hearing_of(&listening, refused);
+    use FastStreamRefusal::{MinutesUsed, Unavailable};
+    let code = |listening: CohostListening, stream| {
+        let hearing = point_hearing_of(&listening, stream);
         (hearing.on, hearing.reason_code)
     };
-    assert_eq!(code(CohostListening::on(None), None), (true, None));
-    assert_eq!(
-        code(
-            CohostListening::on(None),
-            Some(FastStreamRefusal::Unavailable)
+    let on = || CohostListening::on(None);
+    assert_eq!(code(on(), FastStream::Open), (true, None));
+    for (listening, stream, reason) in [
+        (on(), FastStream::Closed, "starting"),
+        (CohostListening::starting(), FastStream::Closed, "starting"),
+        (on(), FastStream::Refused(Unavailable), "marks-later"),
+        (
+            on(),
+            FastStream::Refused(MinutesUsed),
+            "captions-minutes-used",
         ),
-        (true, Some("marks-later".into()))
-    );
-    assert_eq!(
-        code(
-            CohostListening::on(None),
-            Some(FastStreamRefusal::MinutesUsed)
-        ),
-        (true, Some("captions-minutes-used".into()))
-    );
-    assert_eq!(
-        code(CohostListening::starting(), None),
-        (true, Some("starting".into()))
-    );
+    ] {
+        assert_eq!(code(listening, stream), (true, Some(reason.into())));
+    }
     assert_eq!(
         code(
             CohostListening::blocked("listen-monthly-quota-exhausted", "Used up."),
-            Some(FastStreamRefusal::MinutesUsed)
+            FastStream::Refused(MinutesUsed)
         ),
         (false, Some("listen-monthly-quota-exhausted".into()))
     );

@@ -21120,6 +21120,7 @@ fn cloud_hooks(state: &AppState) -> cloud_show::CloudHooks {
                             .take();
                         room_camera_source::set_kept_for_room(false);
                         preview_camera::return_camera_from_talk_show(&state).await;
+                        captions::sync_point_after_room(&state).await;
                         Ok(())
                     }
                 }
