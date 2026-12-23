@@ -72,6 +72,8 @@ struct Script {
     started_into: Vec<Option<String>>,
     /// S2.6c: every `preview.screen.start`, in order.
     screen_starts: Vec<PreviewScreenStartParams>,
+    /// A screen start answers only once this is notified.
+    screen_start_waits: Option<Arc<tokio::sync::Notify>>,
     screen_start_fails: bool,
     /// Every `screen.protectedWindows.set`, and whether it fails.
     protected_windows: Vec<Value>,
@@ -783,6 +785,10 @@ impl StudioBackend for Scripted {
         params: PreviewScreenStartParams,
     ) -> Result<PreviewScreenStatus, RpcError> {
         self.note("preview.screen.start");
+        let waits = self.script.lock().unwrap().screen_start_waits.clone();
+        if let Some(waits) = waits {
+            waits.notified().await;
+        }
         let mut script = self.script.lock().unwrap();
         if script.screen_start_fails {
             return Err(RpcError::new(
@@ -794,6 +800,11 @@ impl StudioBackend for Scripted {
         let reused = !script.screen_starts.is_empty();
         script.screen_starts.push(params);
         Ok(screen_status(reused))
+    }
+
+    async fn preview_screen_stop(&self) -> Result<PreviewScreenStatus, RpcError> {
+        self.note("preview.screen.stop");
+        Ok(screen_status(false))
     }
 }
 
@@ -4342,6 +4353,106 @@ async fn an_idle_screen_pick_moves_the_screen_capture_to_the_pick() {
         .select_source_device(SourceKind::Camera, Some("camera:1"))
         .await;
     assert_eq!(backend.count("preview.screen.start"), 2);
+}
+
+/// Screen Off ends the capture itself, not only its place in the scene: it
+/// used to run on until Videorc was restarted. On starts it again. A scene
+/// that shows no screen keeps it (plan 231 D18).
+#[tokio::test]
+async fn an_idle_screen_off_ends_the_capture_and_on_starts_it_again() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("the pick lands");
+    let started = backend.count("preview.screen.start");
+    assert_eq!(backend.count("preview.screen.stop"), 0);
+
+    studio
+        .select_source_device(SourceKind::Capture, None)
+        .await
+        .expect("Off lands");
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+    assert_eq!(backend.count("preview.screen.start"), started);
+
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("On lands");
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+    assert_eq!(backend.count("preview.screen.start"), started + 1);
+
+    // Camera only keeps the running capture for the switch back.
+    studio
+        .update_capture_config(|config| {
+            config["layout"]["layoutPreset"] = json!("camera-only");
+        })
+        .await
+        .expect("the layout lands");
+    studio.start_scene_captures().await;
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+}
+
+/// Waits for the `count`th `method` call.
+async fn until_count(backend: &Scripted, method: &str, count: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while backend.count(method) < count {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{method} was not called {count} time(s)"));
+}
+
+/// Off while the capture is still starting (a share dialog can keep it there
+/// for as long as nobody answers) does not wait for that start.
+#[tokio::test]
+async fn screen_off_does_not_wait_for_a_start_that_hangs() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.screen_start_waits = Some(release.clone());
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let picking = {
+        let studio = studio.clone();
+        tokio::spawn(async move {
+            studio
+                .select_source_device(SourceKind::Capture, Some(SCREEN))
+                .await
+        })
+    };
+    until_count(&backend, "preview.screen.start", 1).await;
+    let turning_off = {
+        let studio = studio.clone();
+        tokio::spawn(async move { studio.select_source_device(SourceKind::Capture, None).await })
+    };
+    until_count(&backend, "preview.screen.stop", 1).await;
+    release.notify_one();
+    picking.await.unwrap().expect("the pick lands");
+    turning_off.await.unwrap().expect("Off lands");
+    // Whatever the start left behind is off too.
+    assert!(backend.count("preview.screen.stop") >= 1);
+    assert_eq!(backend.count("preview.screen.start"), 1);
 }
 
 /// The idle reload only commits the scene. The camera's capture must follow
