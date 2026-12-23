@@ -848,6 +848,7 @@ impl Reader {
             }
             let mut scene_proof: Option<(u64, f64)> = None;
             if shown && let Ok(mut t) = self.telemetry.lock() {
+                let aged_at = Instant::now();
                 let age_ms = videorc_preview_ring::now_micros().saturating_sub(captured_at_micros)
                     as f64
                     / 1000.0;
@@ -862,7 +863,7 @@ impl Reader {
                 t.frame_height = height;
                 let committed_at = commit_at.unwrap_or_else(Instant::now);
                 t.note_picture(committed_at, source_sequence, held_before_ms);
-                t.note_latency(age_ms);
+                t.note_latency(aged_at, age_ms);
                 // Only a frame with live (or unreported) sources can prove
                 // the layout reached the screen.
                 if source_live != Some(false)

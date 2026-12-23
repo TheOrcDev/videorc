@@ -113,10 +113,64 @@ export class NativePreviewOwnGaps {
   }
 }
 
+/** Health calls the app busy when the picture on screen is older than this. */
+const QUIET_SOURCE_MS = 150
+/**
+ * Two ages of one capture differ by the time between them, give or take this or a
+ * tenth of that time (the native feed's ages are less exact).
+ */
+const SAME_CAPTURE_MS = 5
+
+/**
+ * How old each picture was when it was shown. While a source is quiet (its
+ * window closed, or its capture hung) the same capture is shown again, a second
+ * older each time, and Health says so. Its next capture ends that: kept, those
+ * ages were the P95 of the still window after it for minutes. The native feed
+ * counts the same way (`Telemetry::note_latency`).
+ */
+export class NativePreviewLatencies {
+  private samplesMs: number[] = []
+  private latest: { atMs: number; latencyMs: number } | undefined
+  /** How many of the last samples are one old capture, shown again. */
+  private quietSamples = 0
+
+  record(atMs: number, latencyMs: number): void {
+    if (!Number.isFinite(latencyMs)) {
+      return
+    }
+    const latest = this.latest
+    // Negative when the clock stepped back: nothing says it is a repeat then.
+    const passedMs = latest === undefined ? -1 : atMs - latest.atMs
+    const again =
+      latest !== undefined &&
+      passedMs >= 0 &&
+      // More than the time passed is no repeat: the app was late.
+      Math.abs(latencyMs - latest.latencyMs - passedMs) <= Math.max(SAME_CAPTURE_MS, passedMs / 10)
+    this.latest = { atMs, latencyMs }
+    if (!again) {
+      this.samplesMs.length = Math.max(0, this.samplesMs.length - this.quietSamples)
+      this.quietSamples = 0
+    } else if (latencyMs > QUIET_SOURCE_MS) {
+      this.quietSamples += 1
+    }
+    recordLimited(this.samplesMs, latencyMs)
+  }
+
+  percentile(rank: number): number | undefined {
+    return percentile(this.samplesMs, rank)
+  }
+
+  reset(): void {
+    this.samplesMs = []
+    this.latest = undefined
+    this.quietSamples = 0
+  }
+}
+
 export class NativePreviewPresentMetrics {
   private readonly ownGaps = new NativePreviewOwnGaps()
   private presentIntervalsMs: number[] = []
-  private inputLatenciesMs: number[] = []
+  private readonly inputLatencies = new NativePreviewLatencies()
   private cachedPercentiles:
     | { computedAtMs: number; fields: NativePreviewPresentMetricSnapshot }
     | undefined
@@ -138,7 +192,7 @@ export class NativePreviewPresentMetrics {
 
     const inputToPresentLatencyMs = inputLatencyMs(input, nowMs)
     if (inputToPresentLatencyMs !== undefined) {
-      recordLimited(this.inputLatenciesMs, inputToPresentLatencyMs)
+      this.inputLatencies.record(nowMs, inputToPresentLatencyMs)
     }
 
     const telemetryFields = this.telemetryFields(nowMs)
@@ -156,7 +210,7 @@ export class NativePreviewPresentMetrics {
   reset(): void {
     this.ownGaps.reset()
     this.presentIntervalsMs = []
-    this.inputLatenciesMs = []
+    this.inputLatencies.reset()
     this.cachedPercentiles = undefined
     this.refreshCount = 0
   }
@@ -174,9 +228,9 @@ export class NativePreviewPresentMetrics {
       presentFps: this.ownGaps.presentFps(),
       intervalP95Ms: percentile(this.presentIntervalsMs, 0.95),
       intervalP99Ms: percentile(this.presentIntervalsMs, 0.99),
-      inputToPresentLatencyP50Ms: percentile(this.inputLatenciesMs, 0.5),
-      inputToPresentLatencyP95Ms: percentile(this.inputLatenciesMs, 0.95),
-      inputToPresentLatencyP99Ms: percentile(this.inputLatenciesMs, 0.99)
+      inputToPresentLatencyP50Ms: this.inputLatencies.percentile(0.5),
+      inputToPresentLatencyP95Ms: this.inputLatencies.percentile(0.95),
+      inputToPresentLatencyP99Ms: this.inputLatencies.percentile(0.99)
     }
     this.cachedPercentiles = { computedAtMs: nowMs, fields }
     this.refreshCount += 1
