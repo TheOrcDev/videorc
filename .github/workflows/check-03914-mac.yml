@@ -1,0 +1,51 @@
+# Check for 0.39.14, never merged: the two update addresses and the update
+# itself on a hosted Mac. scripts/check-03914/CANDIDATE says which app:
+# "published 0.39.13" (the counter-check: it only knows videorc.com, so the
+# cases with .com blocked must fail), or "draft", the signed candidate from a
+# private draft release, which only a token with write access can read.
+name: Check 0.39.14 on a hosted Mac
+on:
+  push:
+    branches: [check/03914-mac-update]
+permissions:
+  contents: write
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DRAFT: check-0.39.14-mac-candidate
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The app to check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/feed" "$RUNNER_TEMP/new"
+          if [ "$(cat scripts/check-03914/CANDIDATE)" = draft ]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$DRAFT\")|.assets[]|\"\(.id) \(.name)\"" > "$RUNNER_TEMP/list"
+            while read -r id name; do gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/feed/$name"; done < "$RUNNER_TEMP/list"
+          else
+            curl -sSfL -o "$RUNNER_TEMP/feed/Videorc-0.39.13-mac-arm64.zip" https://www.videorc.com/api/updates/gpui/Videorc-0.39.13-mac-arm64.zip
+          fi
+          cd "$RUNNER_TEMP/feed"; ls -l; shasum -a 256 -c "$GITHUB_WORKSPACE/scripts/check-03914/SHA256SUMS"
+          ditto -x -k Videorc-*-mac-arm64.zip "$RUNNER_TEMP/new"
+          codesign --verify --strict --deep "$RUNNER_TEMP/new/Videorc.app"; spctl -a -vvv -t exec "$RUNNER_TEMP/new/Videorc.app"
+      - name: Signed app, nothing blocked, .com, .app and both blocked
+        if: always()
+        run: |
+          rc=0; for c in none com app both; do echo "=== $c"; /bin/zsh scripts/check-03914/address.sh "$RUNNER_TEMP/new/Videorc.app" $c || rc=1; done; exit $rc
+      - name: An older copy finds and downloads the published version, videorc.com blocked
+        if: always()
+        run: /bin/zsh scripts/check-03914/blocked-hosted.sh "$RUNNER_TEMP/new/Videorc.app" com
+      - name: The same, videorc.app blocked
+        if: always()
+        run: /bin/zsh scripts/check-03914/blocked-hosted.sh "$RUNNER_TEMP/new/Videorc.app" app
+      - name: Update from the published 0.39.13
+        if: always()
+        run: |
+          [ "$(cat scripts/check-03914/CANDIDATE)" = draft ] || { echo "not in the counter-check"; exit 0; }
+          /bin/zsh scripts/check-03914/update-hosted.sh "$RUNNER_TEMP/feed" || true
+          cat scripts/check-03914/proof/proof.log; grep -qx DONE scripts/check-03914/proof/result
