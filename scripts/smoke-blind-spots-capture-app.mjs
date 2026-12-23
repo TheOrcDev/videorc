@@ -333,7 +333,8 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
         state,
         picture,
         outputDirectory,
-        ffmpeg
+        ffmpeg,
+        ffprobe
       })
     const before = ['control', 'on', 'grab', 'refused'].includes(way)
     let idle = null
@@ -513,7 +514,7 @@ async function cost({ app, command, set, lights, state }) {
  * other. Never a piece of the screen.
  */
 async function look(tools) {
-  const { command, set, lights, state, picture, outputDirectory, ffmpeg } = tools
+  const { command, set, lights, state, picture, outputDirectory, ffmpeg, ffprobe } = tools
   const page = async (name) => {
     const { file } = await command('capture-page', { name })
     copyFileSync(file, join(outputDirectory, `${name}.png`))
@@ -545,7 +546,9 @@ async function look(tools) {
       const alone = (id, file) => wait('/usr/sbin/screencapture', ['-x', '-o', `-l${id}`, file])
       await alone(picture.id, under)
       await alone(number, over)
-      const scale = sizeOf(under, 'ffprobe').width / picture.width
+      const size = sizeOf(under, ffprobe)
+      if (!size) throw new Error(`look: ${ffprobe} could not read the picture of the test window`)
+      const scale = size.width / picture.width
       const at = [outline.x - picture.x, outline.y - picture.y].map((side) =>
         Math.round(side * scale)
       )
@@ -623,7 +626,8 @@ async function main() {
     )
   const display = testWindow ? null : await displayOf(agreed)
   const screenId = testWindow ? null : `screen:screencapturekit:${display.id}`
-  const dry = process.env.VIDEORC_BLIND_SPOTS_CAPTURE_DRY === '1'
+  // The test window's run records nothing as it is: there is nothing to try first.
+  const dry = !testWindow && process.env.VIDEORC_BLIND_SPOTS_CAPTURE_DRY === '1'
   console.log(
     testWindow
       ? 'nothing is recorded: a test window is shared'
