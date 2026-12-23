@@ -13,6 +13,14 @@ fn item<'a>(source: &'a str, start: &str) -> &'a str {
     &source[from..from + len]
 }
 
+/// A top-level item that is one line.
+fn line<'a>(source: &'a str, start: &str) -> &'a str {
+    let from = source
+        .find(start)
+        .unwrap_or_else(|| panic!("no {start:?} in the backend any more"));
+    source[from..].split_inclusive('\n').next().expect("a line")
+}
+
 /// The body of `mod platform { … }` behind `cfg`, without its tests.
 fn platform(source: &str, cfg: &str) -> String {
     let start = format!("{cfg}\nmod platform {{\n");
@@ -74,6 +82,11 @@ fn main() {
         item(&words, "pub struct OcrWord {"),
         "#[derive(Debug, Clone)]\n",
         item(&words, "pub struct OcrLine {"),
+        // The Mac reader holds each line's text in a string that wipes itself.
+        item(&words, "pub(crate) fn wipe_string("),
+        line(&words, "pub(crate) struct WipedString("),
+        item(&words, "impl std::ops::Deref for WipedString {"),
+        item(&words, "impl Drop for WipedString {"),
     ]
     .concat();
 
