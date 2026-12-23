@@ -267,8 +267,13 @@ jobs:
     # when the pull request changes this job's own tooling.
     if: ${{ needs.scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.scope.outputs.windows_heavy == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.windows_incident_tooling == 'true')) }}
     runs-on: windows-latest
-    # Recent runs: 44-56 min. Capped near an hour; diagnostics only.
-    timeout-minutes: 65
+    # Warm runs take 45-55 min (main 51154492936 49.5 min, 51172297583 54.5 min).
+    # Cold runs without a cargo cache take 60.2-63.6 min (gate/next-7 51183841251
+    # 62.6 min: 25.4 min build + 3.8 min OpenH264 + 30.1 min matrices + 1.7 min
+    # cache save). Since cache-on-failure is off, hitting the old 65-minute cap
+    # on main skipped saving the cache and kept the next run cold; 80 keeps ~25%
+    # headroom for a cold main build while still capping a diagnostics-only job.
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
