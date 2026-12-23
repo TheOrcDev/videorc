@@ -3089,10 +3089,10 @@ export interface CompositorFrameReady {
   metalTargetWidth?: number
   metalTargetHeight?: number
   /**
-   * How long the compositor held the picture before this one on purpose,
-   * because nothing had changed. Only a leased frame says so.
+   * How long the compositor had held pictures on purpose, in all, because
+   * nothing had changed. Only a leased frame says so.
    */
-  heldBeforeMs?: number
+  heldTotalMs?: number
   updatedAt: string
 }
 

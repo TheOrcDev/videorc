@@ -886,67 +886,71 @@ impl RemoteLanShared {
         font_scale: Option<&str>,
         prompter: Option<LanNotesPrompter>,
     ) {
-        let rev = self.next_notes_revision();
-        let prev = self.notes_tx.borrow().clone();
-        let snapshot = match raw_text {
-            Some(raw_text) => {
-                let mut next = LanNotesSnapshot::build(
-                    rev,
-                    raw_text,
-                    font_scale.unwrap_or(prev.font_scale.as_str()),
-                    prompter,
-                );
-                if next.text == prev.text
-                    && next.truncated == prev.truncated
-                    && next.font_scale == prev.font_scale
-                    && prev.text_revision != 0
-                {
-                    next.text_revision = prev.text_revision;
+        self.notes_tx.send_modify(|slot| {
+            let rev = self.next_notes_revision();
+            let prev = slot.as_ref();
+            let snapshot = match raw_text {
+                Some(raw_text) => {
+                    let mut next = LanNotesSnapshot::build(
+                        rev,
+                        raw_text,
+                        font_scale.unwrap_or(prev.font_scale.as_str()),
+                        prompter,
+                    );
+                    if next.text == prev.text
+                        && next.truncated == prev.truncated
+                        && next.font_scale == prev.font_scale
+                        && prev.text_revision != 0
+                    {
+                        next.text_revision = prev.text_revision;
+                    }
+                    next
                 }
-                next
-            }
-            None => {
-                let next_scale = font_scale
-                    .map(sanitize_notes_font_scale)
-                    .unwrap_or_else(|| prev.font_scale.clone());
-                let scale_changed = next_scale != prev.font_scale;
-                LanNotesSnapshot {
-                    revision: rev,
-                    text_revision: if scale_changed || prev.text_revision == 0 {
-                        rev
-                    } else {
-                        prev.text_revision
-                    },
-                    text: prev.text.clone(),
-                    truncated: prev.truncated,
-                    font_scale: next_scale,
-                    prompter: sanitize_notes_prompter(prompter),
+                None => {
+                    let next_scale = font_scale
+                        .map(sanitize_notes_font_scale)
+                        .unwrap_or_else(|| prev.font_scale.clone());
+                    let scale_changed = next_scale != prev.font_scale;
+                    LanNotesSnapshot {
+                        revision: rev,
+                        text_revision: if scale_changed || prev.text_revision == 0 {
+                            rev
+                        } else {
+                            prev.text_revision
+                        },
+                        text: prev.text.clone(),
+                        truncated: prev.truncated,
+                        font_scale: next_scale,
+                        prompter: sanitize_notes_prompter(prompter),
+                    }
                 }
-            }
-        };
-        self.notes_tx.send_replace(Arc::new(snapshot));
+            };
+            *slot = Arc::new(snapshot);
+        });
     }
 
     /// Clear in-memory Notes text and wake every connected LAN socket so
     /// previously authorized phones clear their screen immediately.
     pub fn clear_notes(&self) {
-        let rev = self.next_notes_revision();
-        self.notes_tx.send_replace(Arc::new(LanNotesSnapshot {
-            revision: rev,
-            text_revision: rev,
-            ..LanNotesSnapshot::default()
-        }));
+        self.notes_tx.send_modify(|slot| {
+            let rev = self.next_notes_revision();
+            *slot = Arc::new(LanNotesSnapshot {
+                revision: rev,
+                text_revision: rev,
+                ..LanNotesSnapshot::default()
+            });
+        });
     }
 
     /// Re-notify connected LAN sockets after a per-device permission or toggle
     /// change without discarding the current in-memory Notes text.
     pub fn notify_notes_policy_changed(&self) {
-        let rev = self.next_notes_revision();
-        let current = self.notes_tx.borrow().as_ref().clone();
-        self.notes_tx.send_replace(Arc::new(LanNotesSnapshot {
-            revision: rev,
-            ..current
-        }));
+        self.notes_tx.send_modify(|slot| {
+            let rev = self.next_notes_revision();
+            let mut next = slot.as_ref().clone();
+            next.revision = rev;
+            *slot = Arc::new(next);
+        });
     }
 }
 
@@ -1767,5 +1771,44 @@ mod tests {
         assert!(clamped.truncated);
         assert_eq!(clamped.text.chars().count(), MAX_LAN_NOTES_CHARS);
         assert_eq!(clamped.font_scale, "md");
+
+        // Concurrent position-only ticks and policy notifications must never
+        // restore cleared text via a stale snapshot copy.
+        let shared = new_remote_lan_slot(LanRuntime::default());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w_shared = shared.clone();
+        let w_done = done.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..2_000usize {
+                if w_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                w_shared.publish_notes(
+                    None,
+                    None,
+                    Some(LanNotesPrompter {
+                        state: "playing".into(),
+                        place_chars: i,
+                        progress: 500,
+                        words_per_minute: 150,
+                        count: None,
+                    }),
+                );
+                w_shared.notify_notes_policy_changed();
+            }
+        });
+        shared.publish_notes(Some("Live line"), Some("lg"), None);
+        std::thread::yield_now();
+        shared.clear_notes();
+        for _ in 0..500 {
+            assert!(
+                shared.notes_tx.borrow().text.is_empty(),
+                "concurrent position-only tick or policy notify restored cleared text"
+            );
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(shared.notes_tx.borrow().text.is_empty());
     }
 }

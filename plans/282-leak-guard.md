@@ -1,22 +1,18 @@
 # Plan 282: Leak guard
 
-> **Executor instructions**: this is a plan. Nothing here is built, and
-> only S0 has the owner's go (2026-12-22). S0 is a
-> measurement with a stop rule: no later slice starts before its numbers are
-> in and passed. PRs are drafts until their batch is done, one PR per area
-> (`AGENTS.md`, and put that in any brief for a helper). On Warchief wrap
-> backend compiles in `flock /tmp/videorc-backend-build.lock`. Test secrets
-> are always invented and put together at run time from split pieces: never
-> commit a string shaped like a real key (secret scanning blocks the push,
-> and a reader can't tell it is fake).
+> **STOPPED on 2026-12-23.** S0 measured the built-in readers and hit the stop
+> rule on both systems, and the owner decided to end it (Q452). Nothing was
+> built into the app. Don't start any slice below; the plan stays as a record.
 
 ## Status
 
 - **Asked by** the owner on 2026-12-22 (W70), picked from the ideas page
   "New ideas nobody else has": a real key or password is on the creator's
   screen, and viewers see a fake one in its place.
-- **State:** DECIDED 2026-12-22: the owner took all four recommended answers (see [Owner decisions](#owner-decisions)). Only S0, the measurement, may start. Nothing after it is built before the owner answers a second page with S0's numbers. Reviewed by Neon, see
-  [Review changes](#review-changes).
+- **State:** STOPPED 2026-12-23 by the owner after S0, see
+  [S0's result](#s0s-result). Before that the owner had taken all four
+  recommended answers on 2026-12-22 (see [Owner decisions](#owner-decisions)).
+  Reviewed by Neon, see [Review changes](#review-changes).
 - **Base:** `origin/main` `0c94bb2b0` (2026-12-22).
 - **Scope:** the GPUI app and the backend. Not the Electron app.
 - **Depends on:** plan 274 S4 and S5 (the screen readers on macOS and
@@ -409,6 +405,43 @@ the work wherever they are measured.
 
 On the Mac, S0 tries the fast level first, then the accurate level on
 only the changed rows.
+
+## S0's result
+
+Measured on 2026-12-23 on a hosted Mac (macOS 15.8.3, virtual M1) and a hosted
+Windows machine (Server 2025), with invented keys on drawn screens, not real
+ones. The rules were changed with the author's own screens only, frozen, and then
+scored once on 80 screens that Neon had made and the author had never seen.
+
+| On the unseen screens             | Pass    | Stop        | Mac, fast level            | Windows                    |
+| --------------------------------- | ------- | ----------- | -------------------------- | -------------------------- |
+| Whole secret covered              | 95 %    | under 90 %  | **137 of 176, 78 %: stop** | **67 of 176, 38 %: stop**  |
+| Harmless pages with a wrong cover | 1 in 20 | over 1 in 5 | 5 of 20: stop              | 4 of 20: in between        |
+| Full editor page, 95 % within     | 120 ms  | 250 ms      | 261 ms, unsettled (hosted) | 212 ms, unsettled (hosted) |
+
+**Why each reader failed**
+
+- **Windows** leaves whole lines out. For 74 of the 176 secrets it returned no
+  text at all where the secret stands, so better rules can't fix it.
+- **Mac, fast level** sees every secret, but misspells random strings and puts
+  false spaces in them. Some misses were also gaps in our rules.
+- **Mac, accurate level** hid 79 of 176 (45 %), found no words at all on 10 of the
+  80 screens, and took seconds a page.
+- **Videorc's own Linux reader** (PP-OCRv5), with the same rules on the same
+  pictures, hid 161 of 176 (Mac's pictures) and 158 of 176 (Windows'): about 90 %.
+  Too slow: about 0.7 s for a full page, against 0.12 s.
+- **Only well-known key shapes** would not pass either: 92 of 113 on the Mac, 37
+  of 113 on Windows.
+
+**Not measured:** real screens; a real Mac or PC (speed, and Apple's accurate level,
+whose empty pages may come from the virtual graphics); Windows 11.
+
+**If this comes back:** Paste guard, which hides the screen before a paste lands,
+never has to read it; it would be a plan of its own.
+
+The tool, the test screens and the full record are on the branch
+`feat/282-s0-reader-bench` (#3343, closed, not merged). Neon's screens are used up:
+changed rules need new unseen ones.
 
 ## Tests that can fail
 

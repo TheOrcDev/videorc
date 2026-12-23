@@ -8284,14 +8284,16 @@ mod windows {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::ffi::CStr;
     use std::ptr::NonNull;
     use std::slice;
+    use std::sync::OnceLock;
 
     use block2::RcBlock;
     use dispatch2::DispatchQueue;
     use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::ProtocolObject;
-    use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+    use objc2::runtime::{AnyClass, ProtocolObject};
+    use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send, sel};
     use objc2_core_foundation::{CFDictionary, CFNumber, CFType, CGRect};
     use objc2_core_graphics::{
         CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode,
@@ -8308,8 +8310,8 @@ mod macos {
     use objc2_screen_capture_kit::{
         SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
         SCStreamDelegate, SCStreamFrameInfo, SCStreamFrameInfoContentRect,
-        SCStreamFrameInfoScaleFactor, SCStreamFrameInfoScreenRect, SCStreamFrameInfoStatus,
-        SCStreamOutput, SCStreamOutputType, SCWindow,
+        SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+        SCWindow,
     };
 
     use super::*;
@@ -8616,6 +8618,101 @@ mod macos {
                     show_on_a_screen_that_stands_still(between),
                     "a picture of the hidden span is on air after the show"
                 );
+            }
+        }
+    }
+
+    /// The capture on a macOS older than the one the tests run on.
+    #[cfg(test)]
+    mod older_macos_tests {
+        use objc2::runtime::Bool;
+
+        use super::*;
+
+        // The setters `configure_stream` finds on macOS 13.0's
+        // `SCStreamConfiguration`, read from that system's own
+        // ScreenCaptureKit. Any other message to it fails, as it does there.
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[thread_kind = AnyThread]
+            struct Macos13Configuration;
+
+            #[allow(non_snake_case)]
+            impl Macos13Configuration {
+                #[unsafe(method(setWidth:))]
+                fn setWidth(&self, _width: usize) {}
+                #[unsafe(method(setHeight:))]
+                fn setHeight(&self, _height: usize) {}
+                #[unsafe(method(setPixelFormat:))]
+                fn setPixelFormat(&self, _format: u32) {}
+                #[unsafe(method(setMinimumFrameInterval:))]
+                fn setMinimumFrameInterval(&self, _interval: CMTime) {}
+                #[unsafe(method(setQueueDepth:))]
+                fn setQueueDepth(&self, _depth: isize) {}
+                #[unsafe(method(setShowsCursor:))]
+                fn setShowsCursor(&self, _shows: Bool) {}
+                #[unsafe(method(setScalesToFit:))]
+                fn setScalesToFit(&self, _scales: Bool) {}
+                #[unsafe(method(setCapturesAudio:))]
+                fn setCapturesAudio(&self, _captures: Bool) {}
+            }
+        );
+
+        fn window_request() -> PreviewScreenCaptureRequest {
+            PreviewScreenCaptureRequest {
+                native_width: 1920,
+                native_height: 1080,
+                requested_width: 1280,
+                requested_height: 720,
+                requested_fps: 30,
+                include_cursor: true,
+                exclude_current_process_windows: false,
+                queue_depth: 3,
+                preserves_aspect_ratio: false,
+                scales_to_fit: true,
+            }
+        }
+
+        /// 0.39.12 and before called `setPreservesAspectRatio` (macOS 14) and
+        /// `setCaptureMicrophone` (macOS 15) on every system.
+        #[test]
+        fn a_capture_is_configured_with_only_what_macos_13_has() {
+            let older: Retained<Macos13Configuration> =
+                unsafe { msg_send![Macos13Configuration::class(), new] };
+            // SAFETY: both are plain NSObject subclasses, and only messages the
+            // class above answers may reach it, which is what this checks.
+            let older = unsafe { &*Retained::as_ptr(&older).cast::<SCStreamConfiguration>() };
+            configure_stream(older, &window_request());
+        }
+
+        #[test]
+        fn a_capture_still_gets_every_setting_this_macos_has() {
+            let configuration = unsafe { SCStreamConfiguration::new() };
+            configure_stream(&configuration, &window_request());
+            unsafe {
+                assert_eq!((configuration.width(), configuration.height()), (1280, 720));
+                assert!(configuration.scalesToFit());
+                if objc2::available!(macos = 14.0) {
+                    assert!(!configuration.preservesAspectRatio());
+                }
+                if objc2::available!(macos = 15.0) {
+                    assert!(!configuration.captureMicrophone());
+                }
+            }
+        }
+
+        #[test]
+        fn a_frame_info_key_this_macos_lacks_is_no_key() {
+            assert!(frame_info_key(c"SCStreamFrameInfoOfNoMacosAtAll").is_none());
+            let known = frame_info_key(c"SCStreamFrameInfoStatus").expect("since macOS 12.3");
+            assert_eq!(known.0, unsafe { SCStreamFrameInfoStatus });
+        }
+
+        #[test]
+        fn one_process_is_listed_only_where_macos_can() {
+            assert!(!lists_one_process(Macos13Configuration::class()));
+            if objc2::available!(macos = 14.4) {
+                assert!(lists_one_process(SCShareableContent::class()));
             }
         }
     }
@@ -9139,6 +9236,16 @@ mod macos {
         load_shareable_content_once_within(query, SCREEN_CAPTUREKIT_DISCOVERY_TIMEOUT)
     }
 
+    /// Whether this macOS can list the content of one process (14.4+). It is
+    /// a class method: `responds_to` would ask the class's instances.
+    fn lists_one_process(shareable_content: &AnyClass) -> bool {
+        shareable_content
+            .class_method(sel!(
+                getCurrentProcessShareableContentWithCompletionHandler:
+            ))
+            .is_some()
+    }
+
     /// One discovery call, answered within `timeout` or reported as the
     /// discovery timeout. A swap in place (plan 210 S3) uses a short one:
     /// its fallback loads content on its own thread with the full budget.
@@ -9149,6 +9256,15 @@ mod macos {
         enum ShareableContentResult {
             Content(ShareableContentTransfer),
             Error(String),
+        }
+
+        // macOS 14.4+. Without it there is no second list to fall back to.
+        if matches!(query, ShareableContentQuery::CurrentProcessContent)
+            && !lists_one_process(SCShareableContent::class())
+        {
+            return Err(NativeScreenStartup::Failed(
+                "This macOS lists no content for one process.".to_string(),
+            ));
         }
 
         let (tx, rx) = std_mpsc::channel();
@@ -9221,9 +9337,13 @@ mod macos {
             stream_config.setQueueDepth(capture_request.queue_depth as isize);
             stream_config.setShowsCursor(capture_request.include_cursor);
             stream_config.setScalesToFit(capture_request.scales_to_fit);
-            stream_config.setPreservesAspectRatio(capture_request.preserves_aspect_ratio);
             stream_config.setCapturesAudio(false);
-            stream_config.setCaptureMicrophone(false);
+            // macOS 14+. A setter this macOS lacks ends the whole backend.
+            if stream_config.respondsToSelector(sel!(setPreservesAspectRatio:)) {
+                stream_config.setPreservesAspectRatio(capture_request.preserves_aspect_ratio);
+            }
+            // `setCaptureMicrophone` (macOS 15+) is deliberately not called:
+            // off is its default.
         }
     }
 
@@ -9939,12 +10059,38 @@ mod macos {
     }
 
     /// The screen rectangle this frame was captured from
-    /// (`SCStreamFrameInfoScreenRect`, macOS 14+), for plan 210 S3's swap
-    /// attribution.
+    /// (`SCStreamFrameInfoScreenRect`), for plan 210 S3's swap attribution.
+    /// `None` on macOS 13.0, which has no such key.
     fn sample_buffer_screen_rect(sample_buffer: &CMSampleBuffer) -> Option<ScreenRect> {
-        // SAFETY: as in `sample_buffer_frame_status_raw`.
-        let key = unsafe { SCStreamFrameInfoScreenRect };
+        static KEY: OnceLock<Option<FrameInfoKey>> = OnceLock::new();
+        let key = KEY
+            .get_or_init(|| frame_info_key(c"SCStreamFrameInfoScreenRect"))
+            .as_ref()?
+            .0;
         with_frame_info(sample_buffer, key, frame_info_rect)
+    }
+
+    struct FrameInfoKey(&'static SCStreamFrameInfo);
+
+    // SAFETY: a framework's constant string: never changed and never freed.
+    unsafe impl Send for FrameInfoKey {}
+    unsafe impl Sync for FrameInfoKey {}
+
+    /// One of ScreenCaptureKit's frame info keys, looked up at run time. Naming
+    /// a key this macOS lacks (`SCStreamFrameInfoScreenRect` is macOS 13.1+)
+    /// would link it, and the backend would not start at all there.
+    fn frame_info_key(name: &CStr) -> Option<FrameInfoKey> {
+        // SAFETY: a lookup in the loaded images by a NUL-terminated name.
+        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        // SAFETY: the symbol is a framework constant `NSString *`, which lives
+        // as long as the process.
+        let key = unsafe {
+            symbol
+                .cast::<*const SCStreamFrameInfo>()
+                .as_ref()?
+                .as_ref()?
+        };
+        Some(FrameInfoKey(key))
     }
 
     /// Where the screen or window sits in this frame: ScreenCaptureKit's

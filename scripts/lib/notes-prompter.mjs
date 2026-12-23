@@ -1,5 +1,6 @@
-// The pure parts of `smoke:notes-prompter` (plan 281 S1): what one window of
-// Notes playing its text must have done, from two of the app's own readings.
+// The pure parts of `smoke:notes-prompter` and of `perf:gpui --phases prompter`
+// (plan 281 S1): what one window of Notes playing its text must have done, from
+// two of the app's own readings.
 
 /** The most redraws a second. */
 export const MAX_REDRAWS = 60
@@ -36,4 +37,37 @@ export function placeFailures({ text, before, after, what }) {
   return after.place <= before.place && row.length < 120 && !row.includes('\n')
     ? []
     : [`${what}: the reading line went from ${before.place} to ${after.place}`]
+}
+
+/**
+ * Whether a window of the bench measured what it says: a Notes that paused by
+ * itself, or stood still for a part of it, costs less, and that is no pass.
+ */
+export function playWindowFailures({ before, after, seconds, wanted }) {
+  const failures = [before, after]
+    .filter((reading) => reading.state !== wanted)
+    .map((reading) => `Notes is ${reading.state}, not ${wanted}`)
+  const draws = after.draws - before.draws
+  const moved = before.remainingPx - after.remainingPx
+  if (wanted === 'playing') {
+    if (!(moved > 0)) failures.push('the text did not move')
+    if (!(draws > 0)) failures.push('playing drew nothing')
+    failures.push(...paceFailures({ before, after, seconds }))
+  } else {
+    if (moved !== 0) failures.push(`the text moved ${moved} px while ${wanted}`)
+    if (draws !== 0) failures.push(`it redrew ${draws} times while ${wanted}`)
+  }
+  return failures
+}
+
+/** What playing costs over paused, in points of one core: the means' difference. */
+export function playCost(windows) {
+  const mean = (values) => values.reduce((sum, value) => sum + value, 0) / values.length
+  const cpu = (wanted) =>
+    mean(windows.filter((w) => w.wanted === wanted).map((w) => w.cpu.totalPct))
+  const playing = windows.filter((w) => w.wanted === 'playing')
+  return {
+    costPct: +(cpu('playing') - cpu('paused')).toFixed(2),
+    textRedrawsPerSecond: +mean(playing.map((w) => w.textRedraws / w.textSeconds)).toFixed(1)
+  }
 }
