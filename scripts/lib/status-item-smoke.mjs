@@ -91,7 +91,7 @@ export function realSourceProblem(scenes, studio) {
   if (studio?.testPattern !== true) return 'the test pattern is off'
   const sources = scenes?.working?.sources
   if (!sources || typeof sources !== 'object') return 'the picked sources are unknown'
-  for (const key of ['screenId', 'screenName', 'windowId', 'windowName', 'app']) {
+  for (const key of ['screenId', 'screenName', 'screenUuid', 'windowId', 'windowName', 'app']) {
     if (sources[key]) return `${key} is picked: ${JSON.stringify(sources[key])}`
   }
   for (const key of ['cameraId', 'microphoneId']) {

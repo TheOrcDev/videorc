@@ -60,6 +60,7 @@ test('anything real, or unknown, stops the smoke', () => {
   for (const [sources, reason] of [
     [{ screenId: 'screen:screencapturekit:1' }, /screenId/],
     [{ screenName: 'Built-in Display' }, /screenName/],
+    [{ screenUuid: 'UUID-A' }, /screenUuid/],
     [{ windowId: 'window:screencapturekit:9' }, /windowId/],
     [{ app: { bundleId: 'com.example' } }, /app/],
     [{ cameraId: 'camera:avfoundation-native:30' }, /cameraId/],
