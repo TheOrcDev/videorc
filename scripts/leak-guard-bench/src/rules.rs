@@ -6,7 +6,8 @@
 //! 3. **Random**: a long string of mixed upper case, lower case and digits.
 //!
 //! A reader's mistakes are forgiven by folding look-alikes (`0`/`O`,
-//! `1`/`l`/`I`) before a shape is looked for.
+//! `1`/`l`/`I`, `5`/`s`) before a shape is looked for, by closing gaps that
+//! are too narrow for a space, and by taking a lost `_` or a `=` read as `-`.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -58,12 +59,56 @@ fn letter(word: &Word) -> f64 {
     word.rect.w / word.text.chars().count().max(1) as f64
 }
 
+/// The letters' width in a line; single letters are too narrow or too wide.
+fn letters(words: &[Word]) -> f64 {
+    let sum = |least: usize| {
+        words
+            .iter()
+            .map(|w| (w.rect.w, w.text.chars().count()))
+            .filter(|(_, n)| *n >= least)
+            .fold((0.0, 0), |(w, n), (more_w, more_n)| {
+                (w + more_w, n + more_n)
+            })
+    };
+    let (w, n) = match sum(3) {
+        (_, 0) => sum(1),
+        some => some,
+    };
+    w / n.max(1) as f64
+}
+
+fn gap(before: &Word, after: &Word) -> f64 {
+    after.rect.x - (before.rect.x + before.rect.w)
+}
+
+/// How narrow a gap must be, in letters, to be no space at all. A reader puts
+/// gaps after narrow letters (`f`, `j`) of a long string; the page itself
+/// tells how wide its real spaces are, in this font and with this reader.
+fn no_space(lines: &[&Vec<Word>]) -> f64 {
+    let mut gaps: Vec<f64> = lines
+        .iter()
+        .flat_map(|line| {
+            let letter = letters(line);
+            line.windows(2).map(move |w| gap(&w[0], &w[1]) / letter)
+        })
+        .filter(|gap| (0.0..GAP_LETTERS).contains(gap))
+        .collect();
+    gaps.sort_by(f64::total_cmp);
+    let space = if gaps.len() < 5 {
+        1.2
+    } else {
+        gaps[gaps.len() * 8 / 10]
+    };
+    space * 0.6
+}
+
 fn rows(lines: &[Vec<Word>]) -> Vec<Row> {
     let mut lines: Vec<&Vec<Word>> = lines.iter().filter(|line| !line.is_empty()).collect();
     let middle = |line: &[Word]| {
         line.iter().map(|w| w.rect.y + w.rect.h / 2.0).sum::<f64>() / line.len() as f64
     };
     let height = |line: &[Word]| line.iter().map(|w| w.rect.h).fold(0.0, f64::max);
+    let no_space = no_space(&lines);
     lines.sort_by(|a, b| middle(a).total_cmp(&middle(b)));
     let mut groups: Vec<(f64, f64, Vec<Word>)> = Vec::new();
     for line in lines {
@@ -80,12 +125,15 @@ fn rows(lines: &[Vec<Word>]) -> Vec<Row> {
         .map(|(_, _, mut words)| {
             words.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
             let (mut text, mut at) = (String::new(), Vec::new());
+            let wide = letters(&words);
             for (index, word) in words.iter().enumerate() {
                 if index > 0 {
                     let before = &words[index - 1];
-                    let gap = word.rect.x - (before.rect.x + before.rect.w);
-                    let spaces = if gap > GAP_LETTERS * letter(before).max(letter(word)) {
+                    let gap = gap(before, word);
+                    let spaces = if gap > GAP_LETTERS * wide {
                         3
+                    } else if gap < no_space * wide {
+                        0
                     } else {
                         1
                     };
@@ -116,7 +164,7 @@ fn rows(lines: &[Vec<Word>]) -> Vec<Row> {
 }
 
 impl Row {
-    /// The box around chars `from..to`, half a letter larger on each side
+    /// The box around chars `from..to`, most of a letter larger on each side
     /// and a whole one where it starts or ends inside a word (its letters
     /// are placed by counting, which is only exact in a monospace font).
     fn rect(&self, from: usize, to: usize) -> Option<Rect> {
@@ -126,8 +174,8 @@ impl Row {
         let (a, b) = (&self.words[first], &self.words[last]);
         let (la, lb) = (letter(a), letter(b));
         let inside_end = end + 1 < b.text.chars().count();
-        let left = a.rect.x + start as f64 * la - if start > 0 { la } else { la / 2.0 };
-        let right = b.rect.x + (end + 1) as f64 * lb + if inside_end { lb } else { lb / 2.0 };
+        let left = a.rect.x + start as f64 * la - if start > 0 { la } else { la * 0.8 };
+        let right = b.rect.x + (end + 1) as f64 * lb + if inside_end { lb } else { lb * 0.8 };
         let (mut top, mut bottom) = (f64::MAX, 0.0_f64);
         for word in &self.words[first..=last] {
             top = top.min(word.rect.y);
@@ -152,6 +200,7 @@ fn fold(c: char) -> char {
     match c {
         '0' | 'O' | 'o' => 'o',
         '1' | 'I' | 'l' | '|' | 'i' | 'L' | '!' => 'l',
+        '5' => 's',
         '—' | '–' | '−' => '-',
         c => c.to_ascii_lowercase(),
     }
@@ -165,35 +214,52 @@ fn of(pattern: &str) -> Regex {
 static SHAPES: LazyLock<Regex> = LazyLock::new(|| {
     of(concat!(
         r"(?:^|[^a-z0-9])(?P<s>",
-        r"s ?k ?[-_ ] ?(?:proj|ant|svcacct|or|llve|test)[-_ ]?[a-z0-9]{4}",
+        r"s ?k ?[-_ ] ?(?:pro ?j|ant|svcacct|or|llve|test) ?[-_ ]? ?[a-z0-9]{4}",
         r"|s ?k-[a-z0-9]{16}",
         r"|rk[-_ ]{1,2}(?:llve|test)[-_ ]?[a-z0-9]{4}",
         r"|whsec[-_ ][a-z0-9+/]{8}",
         r"|gh[pousr][-_ ][a-z0-9]{8}|glthub[-_ ]pat[-_ ][a-z0-9]{6}|glpat-[a-z0-9]{6}",
         r"|(?:akla|asla)[a-z0-9]{10}",
-        r"|alza[a-z0-9_-]{16}",
+        r"|alza ?[a-z0-9_-]{4}",
         r"|xox[abprs][- ][a-z0-9-]{8}|xapp-[a-z0-9-]{8}",
-        r"|npm_[a-z0-9]{16}|hf_[a-z0-9]{16}|dop_vl_[a-z0-9]{16}|sg\.[a-z0-9_-]{16}",
+        r"|np(?:m|rn)[_ ][a-z0-9]{12}|hf[_ ][a-z0-9]{16}|dop_vl_[a-z0-9]{16}|sg\.[a-z0-9_-]{16}",
         r"|eyj[a-z0-9_-]{12}",
         r"|[mno][a-z0-9_-]{22,27}\.[a-z0-9_-]{6}\.[a-z0-9_-]{26,}",
-        r")"
+        r")",
+        // So much its own that nothing need stand before it.
+        r"|(?P<t>[xy]?oxb-[a-z0-9]{8})"
     ))
 });
-static URL_PASSWORD: LazyLock<Regex> =
-    LazyLock::new(|| of(r"(?i)[a-z+]{2,}: ?//[^\s:/@]*:(?P<v>[^\s@/]{3,}) ?@"));
+static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    of(concat!(
+        r"(?i)[a-z0-9+]{2,}['\x22]?[:.]?['\x22]? ?// ?[^\s:/@]*?['\x22]?[:.;] ?['\x22]?",
+        r"(?P<v>[^\s@/]{2,}(?: [^\s@/]{1,12}){0,3}) ?@"
+    ))
+});
+/// The same when the `@` was read as a letter: `//app: aziv7A74 1 idiQdb.host`.
+static URL_NO_AT: LazyLock<Regex> = LazyLock::new(|| {
+    of(r"// ?[A-Za-z0-9_-]+: ?(?P<v>[A-Za-z0-9!_-]{8,}(?: [1Il|!] ?[A-Za-z0-9]+)?)")
+});
+/// The rest of a password after its `!`, which was read as a letter by itself.
+static MARK: LazyLock<Regex> = LazyLock::new(|| of(r"^ [1Il|!] [A-Za-z0-9]+"));
 static BLOCK_START: LazyLock<Regex> = LazyLock::new(|| of(r"begln [a-z ]*prlvate key"));
 static BLOCK_END: LazyLock<Regex> = LazyLock::new(|| of(r"end [a-z ]*prlvate key"));
 
 /// A telling name right before its value.
-static NAME: LazyLock<Regex> = LazyLock::new(|| {
-    of(concat!(
-        r"(?i)(?:",
-        r"[a-z0-9_]*(?:secret|token|password|passwd|passphrase|passcode|credentials?|api[-_ ]?key|apikey|private[-_ ]?key|access[-_ ]?key|secret[-_ ]?key|auth[-_ ]?key|encryption[-_ ]?key|signing[-_ ]?key)",
+static NAME: LazyLock<Regex> = LazyLock::new(|| named(r" ?(?:=>|:=|[=:]) ?|(?-i:-) ?| {3}"));
+/// The same when the mark between them was lost.
+static NAME_ONLY: LazyLock<Regex> = LazyLock::new(|| named(" "));
+
+fn named(between: &str) -> Regex {
+    let name = concat!(
+        r"[a-z0-9_]*(?:secret|token|pass[a-z0-9]{2,5}d|passwd|passphrase|passcode|credentials?|api[-_ ]?key|apikey|private[-_ ]?key|access[-_ ]?key|secret[-_ ]?key|auth[-_ ]?key|encryption[-_ ]?key|signing[-_ ]?key)",
         r"|[a-z0-9_]*[_-]pass|\bpass|\bpwd|[a-z0-9]+_pwd",
-        r"|(?-i:[A-Z][A-Z0-9_]*_KEY)",
-        r")(?P<q>['\x22\x60\]]{0,2})(?P<sep> ?(?:=>|:=|[=:]) ?| {3})(?P<open>['\x22\x60(]{0,2})"
+        r"|(?-i:[A-Z][A-Z0-9_]*[_ ]KEY)",
+    );
+    of(&format!(
+        r"(?i)(?:{name})(?P<q>['\x22\x60\]]{{0,2}})(?P<sep>{between})(?P<open>(?:['\x22\x60(] ?){{0,2}})"
     ))
-});
+}
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| of(r"(?i)\b(?:bearer|basic)\s+(?P<v>[a-z0-9_\-.+/=]{12,})"));
 
@@ -205,12 +271,13 @@ static NOT_A_VALUE: LazyLock<Regex> = LazyLock::new(|| {
         r"|await|new|this|self|async|function|return|typeof|process|env|import|config|settings|props|args|params|req|res|ctx|state|todo)(?:[^a-z0-9_-]|$)",
         r"|(?-i:use[A-Z][a-z])",
         r"|your[-_ ]|your(?:key|password|secret|token|api)|my[-_](?:key|password|secret|token|api)|(?:example|sample|placeholder|redacted)(?:[^a-z0-9]|$)|change[-_ ]?me|(?:insert|enter)[-_ ]|xxx",
+        r"|[a-z]+[-_]key[-_]here",
         r"|\*|•|●|\.\.\.|…|<|\$|\{|\[|%|&|@|#\{|\()"
     ))
 });
 /// A property, a call or a path: `row.id`, `getToken(`, `crate::x`.
 static CODE: LazyLock<Regex> = LazyLock::new(|| {
-    of(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+[,;)]*$|^[A-Za-z_$][\w$.]*\(|::|\)\)|\?\.")
+    of(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+[,;)]*$|^[A-Za-z_$][\w$.]*[({]|::|\)\)|\?\.")
 });
 
 /// How often the kind of letter changes, per letter. About 0.6 in a random
@@ -243,8 +310,21 @@ fn mixed(text: &str) -> usize {
     kinds.iter().filter(|kind| text.chars().any(*kind)).count()
 }
 
+/// A line about hashes, however its letters were read.
+static HASHES: LazyLock<Regex> =
+    LazyLock::new(|| of(r"(?i)integr[il1]ty|[s5]ha-?(?:[s5]12|2[s5]6|384|1)\b|checksum"));
+/// Another setting: `PORT=3000`, its `=` read as `-` or not.
+static SETTING: LazyLock<Regex> = LazyLock::new(|| of(r"^[A-Z][A-Z0-9_]{2,}[-=:]"));
+
 fn token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "_-+/=.~|—–".contains(c)
+}
+
+/// A hash or an id, whatever letters the reader took its digits for.
+fn hex(body: &str) -> bool {
+    let letters = body.chars().filter(|c| *c != '-').count();
+    let fits = |c: &char| c.is_ascii_digit() || "abcdefABCDEFSOoIlgGZz".contains(*c);
+    body.chars().filter(|c| *c != '-').filter(fits).count() * 100 >= letters * 95
 }
 
 fn random(word: &str) -> bool {
@@ -253,6 +333,7 @@ fn random(word: &str) -> bool {
     len >= 20
         && body.chars().all(|c| token_char(c) && c != '.')
         && !body.contains("//")
+        && !hex(body)
         && mixed(body) == 3
         && match body.chars().filter(char::is_ascii_digit).count() {
             0 | 1 => false,
@@ -268,18 +349,33 @@ fn random(word: &str) -> bool {
 fn run_end(text: &[char], from: usize) -> usize {
     let mut end = from;
     loop {
-        while end < text.len() && token_char(text[end]) {
+        // A letter read as a mark (`&`, `(`) in the middle of a long string.
+        let odd = |at: usize| {
+            "&()[]{}*<>^#".contains(text[at])
+                && text.len() > at + 5
+                && text[at + 1..at + 6].iter().all(|c| token_char(*c))
+        };
+        while end < text.len() && (token_char(text[end]) || (end > from && odd(end))) {
             end += 1;
         }
         if end + 1 >= text.len() || text[end] != ' ' || text[end + 1] == ' ' {
             return end;
         }
-        let next: String = text[end + 1..].iter().take_while(|c| **c != ' ').collect();
-        let more = next.chars().count() >= 4
-            && next.chars().all(token_char)
-            && mixed(&next) >= 2
-            && restless(&next) >= 0.3;
-        if !more {
+        let word = |from: usize| -> String {
+            let rest = text[from.min(text.len())..].iter();
+            rest.take_while(|c| **c != ' ').collect()
+        };
+        let more = |next: &str| {
+            next.chars().count() >= 4
+                && next.chars().all(token_char)
+                && mixed(next) >= 2
+                && restless(next) >= 0.3
+        };
+        // A narrow letter often stands alone between two such gaps.
+        let next = word(end + 1);
+        let len = next.chars().count();
+        let lone = len <= 2 && next.chars().all(token_char) && more(&word(end + 2 + len));
+        if !more(&next) && !lone {
             return end;
         }
         end += 1;
@@ -293,7 +389,9 @@ fn value_end(text: &[char], from: usize, open: Option<char>) -> usize {
         .find(|at| text[*at..].starts_with(&[' ', ' ', ' ']))
         .unwrap_or(text.len());
     if let Some(quote) = open
-        && let Some(close) = text[from..column].iter().position(|c| *c == quote)
+        && let Some(close) = text[from..column]
+            .iter()
+            .position(|c| *c == quote || (quote != '`' && "'\"".contains(*c)))
     {
         return from + close;
     }
@@ -304,7 +402,10 @@ fn value_end(text: &[char], from: usize, open: Option<char>) -> usize {
     // From the last letter on, so that a mark inside a password (`a!b`) does
     // not end it, but a space before more of the same does not either.
     let more = run_end(text, end.saturating_sub(1).max(from));
-    more.max(end).min(column)
+    let more = more.max(end).min(column);
+    let rest: String = text[more..column].iter().collect();
+    let mark = MARK.find(&rest).map_or("", |mark| mark.as_str());
+    more + mark.chars().count()
 }
 
 fn value_is_secret(value: &str, sep: &str, quoted: bool) -> bool {
@@ -326,6 +427,16 @@ fn value_is_secret(value: &str, sep: &str, quoted: bool) -> bool {
     {
         return len >= 8;
     }
+    if sep == " " && !quoted {
+        // The mark between them was lost: only what can hardly be a word.
+        return len >= 16
+            && mixed(first) >= 2
+            && first.chars().filter(char::is_ascii_digit).count() >= 2
+            && first.chars().all(token_char)
+            && restless(first) >= 0.25
+            && !first.contains(['/', '.'])
+            && !hex(first);
+    }
     if sep.trim().is_empty() {
         // Only a gap: a table, or two things that happen to stand in a row.
         return mixed(first) >= 2
@@ -333,12 +444,17 @@ fn value_is_secret(value: &str, sep: &str, quoted: bool) -> bool {
             && !first.contains("://");
     }
     if quoted {
-        return !value
-            .trim_matches(['\'', '"', '`', ',', ';', ' '])
-            .contains(' ');
+        let value = value.trim_matches(['\'', '"', '`', ',', ';', ' ']);
+        // Words between quotes are a sentence, unless a mark was read as one.
+        return match value.find(' ') {
+            None => true,
+            Some(at) => MARK.is_match(&value[at..]) && mixed(first) >= 2,
+        };
     }
     // Unquoted after a colon, a plain word is most likely a type or prose.
-    sep.contains('=') || mixed(first) >= 2 || first.chars().any(|c| !c.is_ascii_alphanumeric())
+    sep.contains(['=', '-'])
+        || mixed(first) >= 2
+        || first.chars().any(|c| !c.is_ascii_alphanumeric())
 }
 
 struct Found {
@@ -357,6 +473,15 @@ pub fn covers(lines: &[Vec<Word>]) -> Vec<Cover> {
     for (index, row) in rows.iter().enumerate() {
         let text: Vec<char> = row.text.chars().collect();
         let folded: String = text.iter().map(|c| fold(*c)).collect();
+        // A name's own look-alikes: `client5ecret`.
+        let named: String = text
+            .iter()
+            .map(|c| match c {
+                '5' => 'S',
+                '0' => 'O',
+                c => *c,
+            })
+            .collect();
         // Folded text has a char for each char; the patterns' offsets are
         // bytes, so count.
         let place = |hay: &str, byte: usize| hay[..byte].chars().count();
@@ -386,17 +511,32 @@ pub fn covers(lines: &[Vec<Word>]) -> Vec<Cover> {
             block = !ends && (starts || body);
         }
         for hit in SHAPES.captures_iter(&folded) {
-            let shape = hit.name("s").expect("s");
+            let shape = hit.name("s").or(hit.name("t")).expect("s or t");
             let from = place(&folded, shape.start());
-            add(
-                from,
-                run_end(&text, place(&folded, shape.end())),
-                Rule::Shape,
-            );
+            let to = run_end(&text, place(&folded, shape.end()));
+            // `npm somecommand`: with a space for the `_` it must look random.
+            let value: String = text[from..to].iter().collect();
+            let lost = value.split_once(' ').map_or("", |(_, rest)| rest);
+            // `alza` also starts words; a key is longer.
+            let short = shape.as_str().starts_with("alza") && to - from < 20;
+            if !short && (lost.is_empty() || mixed(lost) >= 2) {
+                add(from, to, Rule::Shape);
+            }
         }
         for hit in URL_PASSWORD.captures_iter(&row.text) {
             let value = hit.name("v").expect("v");
             if !NOT_A_VALUE.is_match(value.as_str()) {
+                add(
+                    place(&row.text, value.start()),
+                    place(&row.text, value.end()),
+                    Rule::Shape,
+                );
+            }
+        }
+        for hit in URL_NO_AT.captures_iter(&row.text) {
+            let value = hit.name("v").expect("v");
+            let digits = value.as_str().chars().filter(char::is_ascii_digit).count();
+            if mixed(value.as_str()) >= 2 && (1..value.len() / 2).contains(&digits) {
                 add(
                     place(&row.text, value.start()),
                     place(&row.text, value.end()),
@@ -411,15 +551,31 @@ pub fn covers(lines: &[Vec<Word>]) -> Vec<Cover> {
                 add(from, run_end(&text, from), Rule::Name);
             }
         }
-        for hit in NAME.captures_iter(&row.text) {
+        for hit in NAME
+            .captures_iter(&named)
+            .chain(NAME_ONLY.captures_iter(&named))
+        {
+            // A `-` is a misread `=` only after a name in capitals: `API_KEY-x`.
+            let name = &row.text[..];
+            let start = place(&named, hit.get(0).expect("all").start());
+            let end = place(&named, hit.name("sep").expect("sep").start());
+            let shouted = name
+                .chars()
+                .skip(start)
+                .take(end - start)
+                .all(|c| !c.is_ascii_lowercase());
+            if hit["sep"].starts_with('-') && !shouted {
+                continue;
+            }
             let open = hit
                 .name("open")
                 .expect("open")
                 .as_str()
+                .trim_end()
                 .chars()
                 .last()
                 .filter(|c| *c != '(');
-            let from = place(&row.text, hit.get(0).expect("all").end());
+            let from = place(&named, hit.get(0).expect("all").end());
             let to = value_end(&text, from, open);
             let value: String = text[from..to].iter().collect();
             if value_is_secret(&value, &hit["sep"], open.is_some()) {
@@ -433,6 +589,9 @@ pub fn covers(lines: &[Vec<Word>]) -> Vec<Cover> {
             .split([' ', '=', ':', '\'', '"', '`', '(', ')', ',', ';', '@'])
         {
             let len = word.chars().count();
+            if HASHES.is_match(&row.text) {
+                break;
+            }
             let near: String = text[at.saturating_sub(12)..at]
                 .iter()
                 .collect::<String>()
@@ -549,6 +708,7 @@ fn wrapped(rows: &[Row], found: &mut Vec<Found>) {
         let known = found
             .iter()
             .any(|f| f.row == row + 1 && f.from <= start && f.to > start);
+        let named = named || SETTING.is_match(&word);
         if near_edge && alone && more && !named && same_kind && !known {
             found.push(Found {
                 cell: false,
@@ -609,6 +769,62 @@ mod tests {
         assert_eq!(hidden(&[&format!("SLACK_B0T {slack}")]), [slack]);
         let split = ["AI", "zaH3y7Kd2mQp9Rt5Wx8Bn ywzRb8BodGgJrln4"].concat();
         assert_eq!(hidden(&[&format!("// old one: {split}")]), [split]);
+    }
+
+    /// Words in one line, each with the gap before it in letters.
+    fn spaced(words: &[(&str, f64)]) -> Vec<Vec<Word>> {
+        let mut x = 0.0;
+        let line = words.iter().map(|(text, gap)| {
+            let w = text.chars().count() as f64 * 10.0;
+            let rect = Rect {
+                x: x + gap * 10.0,
+                y: 0.0,
+                w,
+                h: 20.0,
+            };
+            x = rect.x + w;
+            Word {
+                text: text.to_string(),
+                rect,
+            }
+        });
+        vec![line.collect()]
+    }
+
+    #[test]
+    fn a_gap_too_narrow_for_a_space_is_none() {
+        let line = [
+            ("GITHUB", 0.0),
+            ("TOKEN=ghp", 1.2),
+            ("wSpYjnoSf", 1.2),
+            ("QRRfj", 0.3),
+            ("lFKm2KpHaCK", 0.4),
+            ("next", 1.2),
+        ];
+        let found: Vec<String> = covers(&spaced(&line)).into_iter().map(|c| c.text).collect();
+        assert_eq!(found, ["ghp wSpYjnoSfQRRfjlFKm2KpHaCK"]);
+    }
+
+    #[test]
+    fn what_a_reader_loses_does_not_save_a_secret() {
+        for (line, value) in [
+            ("SESSION SECRET-724c5gfbe42", "724c5gfbe42"),
+            ("DB PASSWORD=nlpxb0672 1 Isc", "nlpxb0672 1 Isc"),
+            ("'password\": 'ommvrE983 1 med\"", "ommvrE983 1 med"),
+            ("'client5ecret WEwbMP5J90XtrtwfabMN", "WEwbMP5J90XtrtwfabMN"),
+            ("SMTP PASS= ' rotouxbv\"", "rotouxbv"),
+            (
+                "secret key    HlohBFOuLgJzsLSMWKtoj+ym61",
+                "HlohBFOuLgJzsLSMWKtoj+ym61",
+            ),
+            ("url 'postgres'.//admin.'ulqqh47 1 yaz@db", "ulqqh47 1 yaz"),
+            (
+                "X=postgres.' //app: azivxA745 1 idiQdb.x",
+                "azivxA745 1 idiQdb",
+            ),
+        ] {
+            assert_eq!(hidden(&[line]), [value], "{line}");
+        }
     }
 
     #[test]
@@ -735,6 +951,11 @@ mod tests {
             "KEYBOARD_LAYOUT=us-international",
             "password: row.password,",
             "pub struct WindowsD3d11MediaRoleHandle {",
+            "curl http://localhost: 3e00/me",
+            "const at = 1; // left: Placement",
+            "the password you typed on 2026-12-23 is wrong",
+            "npm install electron-builder-squirrel-windows",
+            "checksum = \"e40758ed24c9b2eeb76c35fb0aebc66c6S\"",
         ] {
             assert_eq!(hidden(&[line]), Vec::<String>::new(), "{line}");
         }
