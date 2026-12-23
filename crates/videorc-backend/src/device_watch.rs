@@ -59,7 +59,7 @@ pub(crate) fn topology_generation() -> u64 {
     TOPOLOGY_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn note_topology_change() {
     TOPOLOGY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
@@ -204,6 +204,7 @@ pub async fn run(mut changes: watch::Receiver<u64>, state: crate::state::AppStat
             crate::preview_screen::follow_windows_display_size(&state, &displays, &devices.devices)
                 .await;
             displays = devices.devices.clone();
+            crate::preview_screen::restore_returned_windows_screen(&state, &displays).await;
         }
     }
 }
@@ -259,6 +260,14 @@ mod windows_events {
         },
         /// The follow-up timer fired.
         FollowUp,
+    }
+
+    /// Whether a screen's place may have changed.
+    pub fn changes_displays(message: &Message<'_>) -> bool {
+        matches!(
+            message,
+            Message::DisplayChanged | Message::Interface { class: MONITOR, .. }
+        )
     }
 
     #[derive(Debug, Default, PartialEq)]
@@ -543,6 +552,11 @@ mod win32 {
             _ => None,
         };
         if let Some(watched) = watched {
+            // Before the debounced listing: a running capture asks for its
+            // monitor again before its next picture.
+            if super::windows_events::changes_displays(&watched) {
+                super::note_topology_change();
+            }
             let timestamp = chrono::Utc::now().to_rfc3339();
             let reaction = CONTEXT.with_borrow_mut(|context| {
                 context.as_mut().map(|context| {
@@ -1174,6 +1188,9 @@ mod tests {
             class: MONITOR,
             name: r"\\?\DISPLAY#DEL4321#5&1a2b&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
         };
+        assert!(windows_events::changes_displays(&Message::DisplayChanged));
+        assert!(windows_events::changes_displays(&monitor));
+        assert!(!windows_events::changes_displays(&Message::FollowUp));
         assert_eq!(watch.react(monitor, "t"), rescan);
         // An interface class this never asked for changes nothing.
         let other = Message::Interface {

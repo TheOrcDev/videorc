@@ -378,14 +378,20 @@ fn a_saved_scene_on_windows_finds_its_monitor_or_none() {
         ..device(RIGHT, DeviceKind::Screen)
     };
     let missing = json!({"screenId": LEFT, "screenName": "Display 1"});
-    assert_eq!(scene_display(&missing, &[right.clone()]), None);
+    assert_eq!(scene_display(&missing, std::slice::from_ref(&right)), None);
     let visual = json!({"layout": default_layout(), "sources": missing, "background": null});
-    assert_eq!(with_scene_display(&visual, &[right.clone()]), visual);
+    assert_eq!(
+        with_scene_display(&visual, std::slice::from_ref(&right)),
+        visual
+    );
 
     // Saved by position: rewritten only when one monitor was ever here.
     let old = json!({"screenId": "screen:dxgi:00000000000003f1:0", "screenName": "Display 1"});
-    assert_eq!(scene_display(&old, &[right.clone()]), None);
-    assert_eq!(scene_display_refresh(&old, &[right.clone()]), None);
+    assert_eq!(scene_display(&old, std::slice::from_ref(&right)), None);
+    assert_eq!(
+        scene_display_refresh(&old, std::slice::from_ref(&right)),
+        None
+    );
     let only = Device {
         only_known_display: Some(true),
         name: "Acme 27".into(),

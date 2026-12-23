@@ -372,6 +372,7 @@ mod windows_d3d11_session;
 mod windows_d3d11_stage_timing;
 #[allow(dead_code)]
 mod windows_d3d11_test_pattern;
+mod windows_displays;
 #[cfg(target_os = "windows")]
 mod windows_graphics_capture;
 #[cfg(target_os = "windows")]

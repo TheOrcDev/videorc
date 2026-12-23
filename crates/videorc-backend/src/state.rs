@@ -352,11 +352,10 @@ impl Drop for WindowsD3d11MediaRoleHandle {
 #[cfg(target_os = "windows")]
 pub(crate) fn acquire_windows_d3d11_media(
     coordinator: &WindowsD3d11MediaCoordinatorSlot,
-    screen_id: &str,
+    selection: WindowsDxgiOutputSelection,
     role: WindowsD3d11MediaRole,
     pool_config: WindowsD3d11TexturePoolConfig,
 ) -> Result<WindowsD3d11MediaRoleHandle, WindowsD3d11Error> {
-    let selection = WindowsDxgiOutputSelection::parse(screen_id)?;
     let mut owner = coordinator
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

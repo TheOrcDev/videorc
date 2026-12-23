@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use crate::windows_d3d11_device::{WindowsD3d11MediaRole, WindowsDxgiOutputSelection};
+use crate::windows_d3d11_device::WindowsD3d11MediaRole;
+use crate::windows_displays::WindowsScreenId;
 
 pub(crate) const WINDOWS_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_D3D11_MEDIA";
 pub(crate) const WINDOWS_REQUIRE_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA";
@@ -764,11 +765,11 @@ pub(crate) fn select_windows_d3d11_session(
             "no DXGI monitor was selected",
         );
     };
-    if let Err(error) = WindowsDxgiOutputSelection::parse(&screen_id) {
+    if WindowsScreenId::parse(&screen_id).is_none() {
         return fallback_or_required(
             mode,
             "windows-d3d11-media-screen-id-invalid",
-            error.to_string(),
+            "the selected screen does not name a Windows monitor",
         );
     }
     if !request.screen_available {
@@ -1170,7 +1171,7 @@ mod runtime {
         build_windows_d3d11_scene_plan,
     };
     use crate::windows_d3d11_device::{
-        WindowsD3d11BgraTextureDescriptor, WindowsD3d11ComposedTextureKind,
+        DxgiAdapterLuid, WindowsD3d11BgraTextureDescriptor, WindowsD3d11ComposedTextureKind,
         WindowsD3d11CompositionConsumers, WindowsD3d11CompositionSource, WindowsD3d11Error,
         WindowsD3d11ErrorCode, WindowsD3d11MediaClient, WindowsD3d11MediaRole,
         WindowsD3d11Nv12TextureDescriptor, WindowsD3d11TextureFormat,
@@ -2073,6 +2074,9 @@ mod runtime {
                 plan.auxiliary.is_some(),
                 plan.primary.fps,
             );
+            // Once for the whole session, so every role and the capture agree.
+            let selection = WindowsDxgiOutputSelection::resolve(&plan.screen_id)
+                .map_err(|error| error.to_string())?;
             let mut attempt = 0;
             // #3113: a device that cannot allocate the deeper Record pool
             // starts at the depth #1042 shipped instead of leaving the path.
@@ -2082,7 +2086,7 @@ mod runtime {
                 let mut roles = Vec::with_capacity(plan.roles.len());
                 let mut failure = None;
                 for role in &plan.roles {
-                    match acquire_windows_d3d11_media(coordinator, &plan.screen_id, *role, pool) {
+                    match acquire_windows_d3d11_media(coordinator, selection, *role, pool) {
                         Ok(handle) => roles.push(handle),
                         Err(error) => {
                             failure = Some((*role, error));
@@ -2114,8 +2118,6 @@ mod runtime {
                 .ok_or_else(|| "D3D11 session plan acquired no roles".to_string())?
                 .client();
             let status = client.status().map_err(|error| error.to_string())?;
-            let selection = WindowsDxgiOutputSelection::parse(&plan.screen_id)
-                .map_err(|error| error.to_string())?;
             if status.generation == 0
                 || status.adapter_luid != selection.adapter_luid
                 || status.output_index != selection.output_index
@@ -2144,8 +2146,8 @@ mod runtime {
                 }
                 compositor.claim_native_source_output(&live_sources.session_id, status.generation)
             });
-            let capture_plan = WindowsD3d11CapturePlan::resolve(
-                &plan.screen_id,
+            let capture_plan = WindowsD3d11CapturePlan::for_selection(
+                selection,
                 true,
                 status.adapter_luid,
                 status.generation,
@@ -3592,6 +3594,7 @@ mod runtime {
             };
             let scene = match build_scene_plan(
                 &plan,
+                client.adapter_luid(),
                 tick.output_sequence,
                 live_sources.generation,
                 camera_frame
@@ -4110,12 +4113,14 @@ mod runtime {
     /// the user's scene, camera or overlays.
     pub(super) fn benchmark_scene_plan(
         plan: &WindowsD3d11SessionPlan,
+        adapter_luid: DxgiAdapterLuid,
         sequence: u64,
         generation: u64,
         capture_dimensions: (u32, u32),
     ) -> Result<crate::windows_d3d11_compositor::WindowsD3d11ScenePlan, String> {
         build_scene_plan(
             plan,
+            adapter_luid,
             sequence,
             generation,
             None,
@@ -4131,6 +4136,7 @@ mod runtime {
     #[allow(clippy::too_many_arguments)]
     fn build_scene_plan(
         plan: &WindowsD3d11SessionPlan,
+        adapter_luid: DxgiAdapterLuid,
         sequence: u64,
         generation: u64,
         camera_dimensions: Option<(u32, u32)>,
@@ -4141,8 +4147,6 @@ mod runtime {
         committed: Option<&WindowsLiveSnapshot>,
         capture_dimensions: Option<(u32, u32)>,
     ) -> Result<crate::windows_d3d11_compositor::WindowsD3d11ScenePlan, String> {
-        let selection = WindowsDxgiOutputSelection::parse(&plan.screen_id)
-            .map_err(|error| error.to_string())?;
         let dimensions = WindowsD3d11OutputDimensions::new(plan.primary.width, plan.primary.height)
             .map_err(|error| error.to_string())?;
         let mut encoded_outputs = vec![WindowsD3d11EncodedOutputPlan {
@@ -4465,7 +4469,7 @@ mod runtime {
             });
         }
         build_windows_d3d11_scene_plan(WindowsD3d11ScenePlanRequest {
-            adapter_luid: selection.adapter_luid,
+            adapter_luid,
             generation,
             sequence,
             orientation: if dimensions.width >= dimensions.height {
@@ -4573,6 +4577,7 @@ mod runtime {
         let map = |current: &WindowsLiveSnapshot, camera| {
             build_scene_plan(
                 &plan,
+                crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
                 9,
                 4,
                 camera,
@@ -4768,6 +4773,7 @@ mod runtime {
         let map = |current: &WindowsLiveSnapshot| {
             build_scene_plan(
                 &plan,
+                crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
                 9,
                 4,
                 None,
@@ -5144,6 +5150,7 @@ mod runtime {
         // The scene plan keeps the stack: z sorts captions, Buddy, card.
         let scene = build_scene_plan(
             &plan,
+            crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
             1,
             1,
             None,
@@ -5370,6 +5377,7 @@ mod runtime {
             let banners = current_banner_frames(plan, input, &set, now).unwrap();
             build_scene_plan(
                 plan,
+                crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
                 1,
                 1,
                 None,
@@ -5583,6 +5591,7 @@ mod runtime {
 
         let scene = build_scene_plan(
             &plan,
+            crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
             1,
             1,
             None,

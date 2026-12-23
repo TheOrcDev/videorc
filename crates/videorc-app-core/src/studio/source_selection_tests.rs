@@ -701,7 +701,7 @@ fn reordered_and_identical_windows_monitors_keep_the_chosen_one() {
 fn an_old_windows_screen_is_translated_once_or_asked_for_again() {
     let mut only = device(RIGHT, "Acme 27", DeviceKind::Screen);
     only.only_known_display = Some(true);
-    let next = reconcile(picked(OLD_FIRST, "Display 1"), &[only.clone()]);
+    let next = reconcile(picked(OLD_FIRST, "Display 1"), std::slice::from_ref(&only));
     assert_eq!(next["screenId"], json!(RIGHT));
     assert_eq!(next["screenName"], json!("Acme 27"));
     assert_eq!(next.get("wantedScreenId"), None);

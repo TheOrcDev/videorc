@@ -42,12 +42,10 @@ use crate::protocol::{
     PreviewScreenFrameStatusStats, PreviewScreenSourceKind, PreviewScreenStartParams,
     PreviewScreenState, PreviewScreenStatus, SourceSelection, VideoSettings,
 };
-#[cfg(target_os = "windows")]
-use crate::screen_capture::parse_windows_dxgi_source_id;
 use crate::screen_capture::{
     ScreenCaptureCallbackCadence, is_windows_gdigrab_desktop_screen_id,
-    parse_screencapturekit_display_id, parse_screencapturekit_window_id,
-    parse_windows_dxgi_output_index,
+    is_windows_monitor_screen_id, parse_screencapturekit_display_id,
+    parse_screencapturekit_window_id,
 };
 use crate::screen_privacy::{
     ScreenFrameAdmission, ScreenFrameTime, ScreenPrivacyCursor, ScreenPrivacyGate,
@@ -281,7 +279,12 @@ pub struct PreviewScreenRuntime {
     startup_phase: Option<(u64, ScreenStartupPhase)>,
     /// Trips the current start's share-dialog wait (plan 0010); taken by the
     /// next transition ticket.
+    /// Trips the current start's share-dialog wait (plan 0010); taken by the
+    /// next transition ticket.
     consent_cancel: Option<Arc<AtomicBool>>,
+    /// What the last admitted start asked for. A Windows monitor that comes
+    /// back is started with it again while the slot still wants that source.
+    last_start: Option<PreviewScreenStartKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2271,6 +2274,7 @@ pub fn initial_preview_screen_state() -> PreviewScreenRuntime {
         poll_task: None,
         startup_phase: None,
         consent_cancel: None,
+        last_start: None,
     }
 }
 
@@ -3748,7 +3752,7 @@ fn windows_display_follow(
     after: &[crate::protocol::Device],
     in_session: bool,
 ) -> WindowsDisplayFollow {
-    if source.source_kind != PreviewScreenSourceKind::Screen || source.display_id.is_none() {
+    if !is_windows_monitor_screen_id(&source.source_id) {
         return WindowsDisplayFollow::Unchanged;
     }
     // A display that left the list (or lists no size) is the capture's own
@@ -3859,6 +3863,71 @@ async fn restart_followed_windows_display(
         let _ = complete_force_restart_preview_screen(state, attempt).await;
     }
     false
+}
+
+/// The start to run again when `devices` lists the Windows monitor the slot
+/// still wants and no capture of it runs. A stopped slot wants no source.
+#[cfg(any(target_os = "windows", test))]
+fn returned_windows_screen_start(
+    slot: &PreviewScreenRuntime,
+    devices: &[crate::protocol::Device],
+) -> Option<PreviewScreenStartParams> {
+    if slot.starting.is_some()
+        || !matches!(
+            slot.status.state,
+            PreviewScreenState::Failed | PreviewScreenState::SourceMissing
+        )
+    {
+        return None;
+    }
+    let start = slot.last_start.as_ref()?;
+    let screen_id = &start.source_key.id;
+    if slot.source_key.as_ref() != Some(&start.source_key)
+        || !is_windows_monitor_screen_id(screen_id)
+        || !devices.iter().any(|device| {
+            device.kind == crate::protocol::DeviceKind::Screen
+                && device.status == crate::protocol::DeviceStatus::Available
+                && device.id == *screen_id
+        })
+    {
+        return None;
+    }
+    Some(PreviewScreenStartParams {
+        sources: SourceSelection {
+            screen_id: Some(screen_id.clone()),
+            window_id: None,
+            camera_id: None,
+            microphone_id: None,
+            test_pattern: false,
+        },
+        video: start.video.clone(),
+        protected_overlay_window_ids: start.protected_overlay_window_ids.clone(),
+        ffmpeg_path: Some(start.ffmpeg_path.clone()),
+    })
+}
+
+/// The chosen monitor is back: its capture starts again, in a recording or
+/// stream too, where no app action would.
+#[cfg(target_os = "windows")]
+pub(crate) async fn restore_returned_windows_screen(
+    state: &AppState,
+    devices: &[crate::protocol::Device],
+) {
+    let params = {
+        let slot = state.preview_screen.lock().await;
+        returned_windows_screen_start(&slot, devices)
+    };
+    let Some(params) = params else {
+        return;
+    };
+    tracing::info!(
+        source_id = params.sources.screen_id.as_deref(),
+        "[device-watch] the chosen Windows monitor is back; starting its capture again"
+    );
+    let restart_state = state.clone();
+    state.spawn_process_task(async move {
+        let _ = start_preview_screen(restart_state, params).await;
+    });
 }
 
 /// Admits the resize on the FIFO like any screen transition, so no start,
@@ -6026,18 +6095,12 @@ fn selected_screen_source(params: &PreviewScreenStartParams) -> Option<SelectedS
                 window_id: None,
             });
         }
-        if let Some(output_index) = parse_windows_dxgi_output_index(&screen_id) {
-            return Some(SelectedScreenSource {
-                source_id: screen_id,
-                source_kind: PreviewScreenSourceKind::Screen,
-                callback_cadence: ScreenCaptureCallbackCadence::DamageDriven,
-                display_id: Some(output_index),
-                window_id: None,
-            });
-        }
-        // Linux portal monitor (Plan 0006). PipeWire only delivers buffers on
-        // damage, so its cadence cannot prove a capture-rate collapse.
-        if is_windows_gdigrab_desktop_screen_id(&screen_id)
+        // Windows: a monitor, looked up by its ID each time a capture opens,
+        // so there is no number to keep. Linux portal monitor (Plan 0006):
+        // PipeWire only delivers buffers on damage. Neither one's cadence can
+        // prove a capture-rate collapse.
+        if is_windows_monitor_screen_id(&screen_id)
+            || is_windows_gdigrab_desktop_screen_id(&screen_id)
             || parse_portal_source_id(&screen_id).is_some()
         {
             return Some(SelectedScreenSource {
@@ -6063,13 +6126,14 @@ fn source_key_for_source(source: &SelectedScreenSource) -> SourceKey {
 #[cfg(any(target_os = "windows", test))]
 fn windows_screen_preview_backend(
     config: &NativeScreenPreviewConfig,
+    ddagrab_output: Option<u32>,
 ) -> Result<crate::capture_input::WindowsScreenCaptureBackend, String> {
     if config.source_kind != PreviewScreenSourceKind::Screen {
         return Err(
             "Windows FFmpeg screen preview does not support window sources yet.".to_string(),
         );
     }
-    if let Some(output_index) = config.display_id {
+    if let Some(output_index) = ddagrab_output {
         return Ok(crate::capture_input::WindowsScreenCaptureBackend::Ddagrab { output_index });
     }
     if is_windows_gdigrab_desktop_screen_id(&config.source_id) {
@@ -6359,6 +6423,7 @@ async fn begin_screen_start(
     slot.status = status.clone();
     slot.run_id = None;
     slot.source_key = Some(start_key.source_key.clone());
+    slot.last_start = Some(start_key.clone());
     slot.starting = Some(start_key);
     slot.starting_layout_intent_id = layout_intent_id;
     drop(registry);
@@ -7600,6 +7665,12 @@ mod windows {
     use super::*;
     use crate::capture_input::WindowsScreenCaptureBackend;
     use crate::process_job::spawn_owned_std;
+    use crate::windows_displays::{CaptureHold, ScreenWatch, WindowsScreenId};
+
+    /// The captured monitor was unplugged. Nothing else is captured, and the
+    /// device watch starts it again when it is back.
+    const SCREEN_NOT_CONNECTED_MESSAGE: &str =
+        "Your screen isn't connected. Reconnect it, or choose another.";
 
     pub fn run_native_screen_preview(
         config: NativeScreenPreviewConfig,
@@ -7609,13 +7680,14 @@ mod windows {
     ) {
         // The streamer's cue for the captured display, kept out of every
         // capture, for as long as this display is captured (WGC or FFmpeg).
-        let _capture_outline = parse_windows_dxgi_source_id(&config.source_id)
-            .and_then(crate::windows_capture_outline::CaptureOutline::show_for_source);
+        let screen = WindowsScreenId::parse(&config.source_id);
+        let _capture_outline =
+            screen.and_then(crate::windows_capture_outline::CaptureOutline::show_for_source);
         let mut graphics_capture_fallback_reason = None;
         if crate::windows_graphics_capture::enabled()
-            && parse_windows_dxgi_source_id(&config.source_id).is_some()
+            && let Some(screen) = screen
         {
-            match run_graphics_capture_preview(&config, &shared, &stop_rx, &startup_tx) {
+            match run_graphics_capture_preview(screen, &config, &shared, &stop_rx, &startup_tx) {
                 Ok(()) => return,
                 Err(error) => {
                     tracing::warn!(
@@ -7628,23 +7700,32 @@ mod windows {
             }
         }
 
-        if let Some(source) = parse_windows_dxgi_source_id(&config.source_id)
-            && let Err(error) =
-                crate::screen_capture::verify_windows_dxgi_output_for_ddagrab(source)
+        let ddagrab_display = match screen
+            .map(crate::windows_displays::ddagrab_display)
+            .transpose()
         {
-            tracing::warn!(
-                source_id = %config.source_id,
-                ?error,
-                wgc_error = ?graphics_capture_fallback_reason,
-                "Refusing Windows FFmpeg ddagrab fallback because the chosen DXGI output is missing or on a non-default adapter"
-            );
-            let _ = startup_tx.send(NativeScreenStartup::SourceMissing(
-                crate::recording::CHOSEN_SCREEN_NOT_FOUND_MESSAGE.to_string(),
-            ));
-            return;
-        }
+            Ok(display) => display,
+            Err(error) => {
+                tracing::warn!(
+                    source_id = %config.source_id,
+                    ?error,
+                    wgc_error = ?graphics_capture_fallback_reason,
+                    "Refusing Windows FFmpeg ddagrab fallback because the chosen monitor is missing or on a non-default adapter"
+                );
+                let _ = startup_tx.send(NativeScreenStartup::SourceMissing(
+                    crate::recording::CHOSEN_SCREEN_NOT_FOUND_MESSAGE.to_string(),
+                ));
+                return;
+            }
+        };
+        let ddagrab_output = ddagrab_display.as_ref().map(|display| display.output_index);
+        // FFmpeg opened a number. Whose it is gets asked again before the
+        // first picture, and after every display change.
+        let mut watch = screen
+            .zip(ddagrab_display)
+            .map(|(screen, display)| ScreenWatch::new(screen, display));
 
-        let backend = match windows_screen_preview_backend(&config) {
+        let backend = match windows_screen_preview_backend(&config, ddagrab_output) {
             Ok(backend) => backend,
             Err(message) => {
                 let _ = startup_tx.send(NativeScreenStartup::SourceMissing(message));
@@ -7702,6 +7783,35 @@ mod windows {
             let read_started_at = Instant::now();
             match stdout.read_exact(&mut buffer) {
                 Ok(()) => {
+                    match watch
+                        .as_mut()
+                        .map_or(CaptureHold::Publish, ScreenWatch::hold)
+                    {
+                        CaptureHold::Publish => {}
+                        CaptureHold::Wait => continue,
+                        CaptureHold::Stop(error) => {
+                            tracing::warn!(
+                                source_id = %config.source_id,
+                                %error,
+                                "Windows FFmpeg screen preview stopped: its output is not the chosen monitor's"
+                            );
+                            if startup_sent {
+                                set_capture_error(
+                                    &shared,
+                                    SCREEN_NOT_CONNECTED_MESSAGE.to_string(),
+                                );
+                            } else {
+                                let _ = startup_tx.send(NativeScreenStartup::SourceMissing(
+                                    crate::recording::CHOSEN_SCREEN_NOT_FOUND_MESSAGE.to_string(),
+                                ));
+                            }
+                            let _ = child
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .kill();
+                            break;
+                        }
+                    }
                     buffer = publish_bgra_frame(&shared, width, height, buffer, read_started_at);
                     if !startup_sent {
                         let _ = startup_tx.send(NativeScreenStartup::Live {
@@ -7747,20 +7857,15 @@ mod windows {
     }
 
     fn run_graphics_capture_preview(
+        screen: WindowsScreenId,
         config: &NativeScreenPreviewConfig,
         shared: &Arc<StdMutex<PreviewScreenShared>>,
         stop_rx: &std_mpsc::Receiver<NativeScreenCommand>,
         startup_tx: &std_mpsc::Sender<NativeScreenStartup>,
     ) -> Result<(), String> {
-        let source = parse_windows_dxgi_source_id(&config.source_id).ok_or_else(|| {
-            format!(
-                "Windows Graphics Capture does not recognize source {}",
-                config.source_id
-            )
-        })?;
         let fps = config.video.fps.clamp(1, 120);
         let mut capture = crate::windows_graphics_capture::WindowsGraphicsCapture::start(
-            source,
+            screen,
             fps,
             config.include_cursor,
         )
@@ -7792,10 +7897,12 @@ mod windows {
                         error = %error,
                         "Windows Graphics Capture stopped after becoming live"
                     );
-                    set_capture_error(
-                        shared,
-                        format!("Windows Graphics Capture stopped after becoming live: {error}"),
-                    );
+                    let message = if error.is::<crate::windows_graphics_capture::ScreenGone>() {
+                        SCREEN_NOT_CONNECTED_MESSAGE.to_string()
+                    } else {
+                        format!("Windows Graphics Capture stopped after becoming live: {error}")
+                    };
+                    set_capture_error(shared, message);
                     return Ok(());
                 }
             };
@@ -15214,7 +15321,8 @@ mod tests {
             ScreenCaptureCallbackCadence::DamageDriven
         );
         assert_eq!(selected.source_id, "screen:dxgi:00000000000003f1:2");
-        assert_eq!(selected.display_id, Some(2));
+        // No number to capture by: the monitor is looked up at each open.
+        assert_eq!(selected.display_id, None);
         assert_eq!(
             source_key_for_source(&selected),
             SourceKey::screen(selected.source_id.clone())
@@ -15245,7 +15353,7 @@ mod tests {
         let config = NativeScreenPreviewConfig {
             source_id: "screen:dxgi:00000000000003f1:2".to_string(),
             source_kind: PreviewScreenSourceKind::Screen,
-            display_id: Some(2),
+            display_id: None,
             window_id: None,
             ffmpeg_path: "C:\\ffmpeg\\bin\\ffmpeg.exe".to_string(),
             video: test_video(),
@@ -15254,7 +15362,9 @@ mod tests {
             protected_overlay_window_ids: Vec::new(),
             consent_cancel: Arc::new(AtomicBool::new(false)),
         };
-        let backend = windows_screen_preview_backend(&config).unwrap();
+        // The number comes only from a look-up of the monitor.
+        assert!(windows_screen_preview_backend(&config, None).is_err());
+        let backend = windows_screen_preview_backend(&config, Some(2)).unwrap();
         let (width, height) = windows_screen_preview_output_dimensions(&config);
         let args = windows_screen_preview_ffmpeg_args(&backend, width, height, 30, true);
 
@@ -15291,7 +15401,7 @@ mod tests {
             protected_overlay_window_ids: Vec::new(),
             consent_cancel: Arc::new(AtomicBool::new(false)),
         };
-        let backend = windows_screen_preview_backend(&config).unwrap();
+        let backend = windows_screen_preview_backend(&config, None).unwrap();
         let args = windows_screen_preview_ffmpeg_args(&backend, 1280, 720, 30, false);
 
         assert_eq!(
@@ -15301,6 +15411,55 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-f", "gdigrab"]));
         assert!(args.windows(2).any(|pair| pair == ["-i", "desktop"]));
         assert!(args.windows(2).any(|pair| pair == ["-draw_mouse", "0"]));
+    }
+
+    #[test]
+    fn a_returned_windows_monitor_starts_again_and_another_one_never_does() {
+        const CHOSEN: &str = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+        const OTHER: &str = "screen:dxgi:monitor:ffeeddccbbaa99887766554433221100";
+        let listed = |id: &str| crate::protocol::Device {
+            app: None,
+            window_title: None,
+            display_uuid: None,
+            builtin: None,
+            only_known_display: None,
+            id: id.to_string(),
+            name: "Acme 27".to_string(),
+            kind: crate::protocol::DeviceKind::Screen,
+            status: crate::protocol::DeviceStatus::Available,
+            detail: None,
+            width: Some(1920),
+            height: Some(1080),
+        };
+        let mut slot = initial_preview_screen_state();
+        slot.source_key = Some(SourceKey::screen(CHOSEN));
+        slot.last_start = Some(PreviewScreenStartKey {
+            source_key: SourceKey::screen(CHOSEN),
+            ffmpeg_path: "ffmpeg".to_string(),
+            video: test_video(),
+            target_fps: 30,
+            protected_overlay_window_ids: vec![7],
+        });
+        let again = |slot: &PreviewScreenRuntime, ids: &[&str]| {
+            let devices: Vec<_> = ids.iter().map(|id| listed(id)).collect();
+            returned_windows_screen_start(slot, &devices)
+        };
+        for state in [
+            PreviewScreenState::Failed,
+            PreviewScreenState::SourceMissing,
+        ] {
+            slot.status.state = state;
+            // Unplugged: the monitor still here is no replacement.
+            assert!(again(&slot, &[OTHER]).is_none());
+            let params = again(&slot, &[OTHER, CHOSEN]).expect("the monitor is back");
+            assert_eq!(params.sources.screen_id.as_deref(), Some(CHOSEN));
+            assert_eq!(params.protected_overlay_window_ids, [7]);
+        }
+        slot.status.state = PreviewScreenState::Live;
+        assert!(again(&slot, &[CHOSEN]).is_none(), "a running capture stays");
+        slot.status.state = PreviewScreenState::SourceMissing;
+        slot.source_key = None;
+        assert!(again(&slot, &[CHOSEN]).is_none(), "a stopped one stays off");
     }
 
     #[test]
