@@ -744,6 +744,28 @@ test('Linux publisher gate verifies by build-time artifactSha256 without invokin
       seedFake(archiveKey, bytes, contentType, meta)
       await assert.rejects(gate, /archive check failed on fake:origin .*: different/, what)
     }
+
+    rmSync(join(targetDir, archiveKey))
+    await assert.rejects(gate, /archive check failed on fake:origin .*: missing/)
+
+    // A manifest that names a file in public release space is refused even when
+    // that file holds the very bytes the manifest declares.
+    const manifestKey = `${prefix}/${SYMBOLS_MANIFEST_FILENAME}`
+    const publicKey = `releases/linux-beta/0.39.12-beta.1/${archiveName}`
+    seedFake(publicKey, archiveBytes, 'application/gzip')
+    const toRoot = '../'.repeat(prefix.split('/').length)
+    for (const name of [
+      `${toRoot}${publicKey}`,
+      publicKey,
+      'Videorc-0.39.12-linux-x64.AppImage',
+      undefined
+    ]) {
+      seedFake(manifestKey, JSON.stringify({ ...manifest, archive: name }), 'application/json')
+      await assert.rejects(gate, /unexpected linux symbols archive filename/, String(name))
+    }
+
+    rmSync(join(targetDir, manifestKey))
+    await assert.rejects(gate, /stored symbols manifest missing/)
   } finally {
     rmSync(targetDir, { recursive: true, force: true })
   }

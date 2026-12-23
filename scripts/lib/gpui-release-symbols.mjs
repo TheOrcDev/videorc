@@ -1111,6 +1111,9 @@ export async function assertStoredSymbolsForPublish({
         `refusing to publish ${platform} ${releaseId}: stored symbols on ${target.name} do not match final binaries${macBetaHint}:\n- ${verdict.problems.join('\n- ')}`
       )
     }
+    // The name comes from storage: one that is not a symbols archive (a path into
+    // public release space, an installer) never becomes a key.
+    assertSymbolsArchiveFilename(platform, manifest.archive)
     const archiveKey = `${prefix}/${manifest.archive}`
     const inspection = await inspect({
       artifact: {
