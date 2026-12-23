@@ -150,7 +150,10 @@ impl DestinationsPanel {
         let live = crate::app::accounts::videorc_page(LIVE_URL, cx);
         let mut phone_group = SettingsGroup::new().row(
             SettingsRow::new("watchdog-phone", PHONE)
-                .description(view.phone_description.replace(LIVE_URL, &live))
+                .description(crate::app::accounts::videorc_words(
+                    &view.phone_description,
+                    cx,
+                ))
                 .child(
                     Switch::new("watchdog-phone-push")
                         .accessibility_label(PHONE)
