@@ -45,6 +45,7 @@ pub mod platform_glyph;
 pub mod popover;
 pub mod power_slider;
 pub mod progress;
+pub mod prompter;
 pub mod qr_code;
 pub mod scroll_area;
 pub mod section_label;

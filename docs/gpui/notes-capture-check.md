@@ -103,3 +103,32 @@ No API moves a window between Spaces, and two cases need eyes:
 6. **Cost while minimized.** Record at 60 fps with Notes minimized from before
    Record, and compare the backend's CPU with Notes closed: the capture asks
    the window server once per frame then, and must not slow down.
+
+## Notes playing its text (plan 281), on a Mac
+
+The same rules: test sources and a test script only, never the streamer's
+notes, and no camera or microphone.
+
+1. **It works at all.** `VIDEORC_APP=gpui pnpm smoke:notes-prompter`
+   (`VIDEORC_NOTES_PROMPTER_SCALE=2` on a Retina screen). It opens no real
+   device and records a test pattern. Every line must say PASS; a SKIP names
+   its reason.
+2. **What it costs.** With a release build:
+   `pnpm perf:gpui -- --binary <target>/release/Videorc --phases prompter --runs 3 --rec-s 30`.
+   The `prompter` line gives paused, playing and the points between them. The
+   limit is 3 points on an M4. Report the three numbers and the text redraws a
+   second.
+3. **It stays out of the recording.** Run `smoke:notes-capture` as above, then
+   once by hand on the same screen: press Play in Notes during the recording,
+   let it count in and run for ten seconds, press Space twice, and step through
+   the file. No frame shows Notes.
+4. **It feels right.** Read a page out loud at 150 words a minute with another
+   app in front. The text must glide without a jerk at S, L and XL, stop at once
+   on Space, and go on without a jump. A drag on the trackpad moves it, and it
+   plays on a second later. Wake the Mac from sleep: it waits, paused.
+5. **Keys and voices.** `+` and `=` both make it faster, `D` doesn't change the
+   theme while it plays, a clicker's Page Up and Page Down move by paragraph.
+   With VoiceOver on, the page is named and its paragraphs read in order; Tab
+   reaches each control and Space presses it.
+6. **The display stays awake** while it plays, with nothing recording:
+   `pmset -g assertions` lists Videorc's reason, and no longer after a pause.
