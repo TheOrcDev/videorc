@@ -24880,6 +24880,15 @@ mod tests {
         }
     }
 
+    /// [`say_until_not`] with all the time a slow machine needs to read: for
+    /// what a name does. `a_warm_read_alone_is_in_budget` is for how fast.
+    #[cfg(target_os = "linux")]
+    async fn say_unhurried(state: &AppState, text: &str, not: &[&str]) -> String {
+        crate::say_point_ocr::TEST_BUDGET
+            .scope(Duration::from_secs(20), say_until_not(state, text, not))
+            .await
+    }
+
     /// Plan 274 S5 on Linux, from what is said to the mark: the model from
     /// the store, the capture's frame, the read, the match.
     #[cfg(target_os = "linux")]
@@ -24891,7 +24900,7 @@ mod tests {
         // The first phrase may come while the model still loads.
         let error = "the mismatched types error";
         assert_eq!(
-            say_until_not(&state, error, &["TooSlow", "Failed"]).await,
+            say_unhurried(&state, error, &["TooSlow", "Failed"]).await,
             "Marked"
         );
         let point = state.compositor.lock().await.point.clone();
@@ -24900,13 +24909,13 @@ mod tests {
         // What is not on the screen marks nothing.
         point.clear();
         assert_eq!(
-            say_until_not(&state, "the frobnicate button", &[]).await,
+            say_unhurried(&state, "the frobnicate button", &[]).await,
             "NotFound"
         );
         // A model that was removed is not read with (`models.remove`).
         state.models.remove(crate::say_point_ocr::MODEL).await;
         crate::say_point_ocr::warm(&state);
-        assert_eq!(say_until_not(&state, error, &["Marked"]).await, "Failed");
+        assert_eq!(say_unhurried(&state, error, &["Marked"]).await, "Failed");
         set_names(&state, false).await;
         let _ = std::fs::remove_dir_all(data);
     }
@@ -24927,7 +24936,11 @@ mod tests {
         let (state, data) = a_picture_to_name_on_linux("point-full", full).await;
         set_names(&state, true).await;
         // The model is loaded and warm before the phrase that counts.
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert_eq!(
+            say_unhurried(&state, "the save button", &["TooSlow", "Failed"]).await,
+            "NotFound"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let mut events = state.events.subscribe();
         let started = Instant::now();
         assert_eq!(
@@ -24972,7 +24985,7 @@ mod tests {
         let before = held();
         set_names(&state, true).await;
         assert_eq!(
-            say_until_not(&state, error, &["TooSlow", "Failed"]).await,
+            say_unhurried(&state, error, &["TooSlow", "Failed"]).await,
             "Marked"
         );
         let on = settled().await;
