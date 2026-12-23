@@ -1052,6 +1052,7 @@ window.contentView = view
 window.isFloatingPanel = true
 window.hidesOnDeactivate = false
 window.level = ${level}
+${freeze ? '// With a shadow, macOS sends a captured window again and again, unchanged.\nwindow.hasShadow = false' : ''}
 window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 let targetScreen = NSScreen.screens.first { screen in
   let convertedTopY = screen.frame.maxY - yValue

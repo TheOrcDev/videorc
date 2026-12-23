@@ -23,8 +23,9 @@ It shares one still test window. No display is captured and nothing is recorded.
 
 - **cost**: the CPU time of the app, the backend and WindowServer over 12
   seconds each, in the Studio and on another page, with the outline off and then
-  on. Nothing moves, so on and off must be the same within the noise. It also
-  reads back that the outline's window is not shareable (`none`).
+  on. Nothing moves, so on and off must be the same within the noise. The test
+  window has no shadow: with one, macOS sends it again and again, unchanged. It
+  also reads back that the outline's window is not shareable (`none`).
 - **look**: pictures of Videorc's own window with the popover open (off, during
   10 seconds, turned on, dark and light) and of the outline over the test
   window, each window captured alone by its number. It also checks that a look

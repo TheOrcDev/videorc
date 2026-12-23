@@ -160,6 +160,9 @@ test("the picture lies under the outline's real level", () => {
   // Everyone else's picture is as it was.
   assert.match(nativeStimulusSwift(), /window\.level = \.screenSaver\n/)
   assert.match(nativeStimulusSwift(), /green: 0\.17, blue: 0\.84/)
+  // The window whose cost is measured has to be still for macOS too.
+  assert.match(nativeStimulusSwift(true), /window\.hasShadow = false\n/)
+  assert.doesNotMatch(nativeStimulusSwift(), /hasShadow/)
 })
 
 /** An sRGB colour as a Display P3 screen's own values. */
