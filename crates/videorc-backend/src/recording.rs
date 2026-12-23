@@ -17433,15 +17433,21 @@ async fn resolve_primary_screen_video_input(
         #[cfg(all(target_os = "macos", not(test)))]
         {
             if let Some(camera_target) = mac_camera_target {
-                if let Ok(binding) = resolve_avfoundation_video_binding(
+                match resolve_avfoundation_video_binding(
                     ffmpeg_path,
                     Some(AvFoundationScreenTarget::ExplicitIndex(index)),
                     Some(camera_target.as_target()),
                 )
                 .await
                 {
-                    let camera_index = binding.camera_index;
-                    return Ok((VideoInput::MacScreen { index }, camera_index, Some(binding)));
+                    Ok(binding) => {
+                        let camera_index = binding.camera_index;
+                        return Ok((VideoInput::MacScreen { index }, camera_index, Some(binding)));
+                    }
+                    Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
+                        bail!(CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE)
+                    }
+                    Err(_) => {}
                 }
             }
             let binding = ResolvedAvFoundationVideoBinding {
@@ -47361,6 +47367,192 @@ mod tests {
         .expect_err("unplugged chosen camera in camera-only must refuse")
         .to_string();
         assert_eq!(error, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+    }
+
+    /// W98 review test: drives the REAL `resolve_avfoundation_video_binding`,
+    /// `refresh_macos_legacy_video_binding_before_args`, and
+    /// `verify_macos_legacy_video_binding_before_spawn` start hooks with an
+    /// injected topology + fake FFmpeg device list that changes after lookup.
+    /// Fails if either the startup refresh or pre-spawn verification is removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_and_pre_spawn_start_hooks_refuse_and_clear_changed_devices() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("videorc-w98-start-hooks-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let devices_file = temp_dir.join("ffmpeg-devices.txt");
+        let script = temp_dir.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat \"{}\" >&2\nexit 1\n",
+                devices_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_ffmpeg = script.to_string_lossy().into_owned();
+
+        // Initial device list: cameras 0 (Cam A) and 1 (Cam B), screens 2 and 3.
+        std::fs::write(
+            &devices_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] Cam A\n\
+             [AVFoundation indev @ 0x1] [1] Cam B\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [3] Capture screen 1\n",
+        )
+        .unwrap();
+
+        let _topology_guard =
+            crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
+                active_display_ids: Some(vec![111, 222]),
+                video_device_uids: Some(vec!["uid-cam-a".into(), "uid-cam-b".into()]),
+                topology_generation: 40,
+            });
+
+        // Part A: Screen + Camera through the real resolve, refresh, and pre-spawn hooks.
+        let mut params = base_params(true, false);
+        params.layout.layout_preset = LayoutPreset::SideBySide;
+        params.sources.screen_id = Some("screen:screencapturekit:222".to_string());
+        params.sources.window_id = None;
+        params.sources.camera_id = Some("camera:avfoundation:1".to_string());
+        params.sources.test_pattern = false;
+
+        let resolved = resolve_capture_inputs(&fake_ffmpeg, &params).await.unwrap();
+        assert_eq!(resolved.capture.video, VideoInput::MacScreen { index: 3 });
+        assert_eq!(resolved.capture.camera_index, Some(1));
+        assert!(resolved.macos_video_binding.is_some());
+
+        let mut capture = resolved.capture;
+        let mut binding = resolved.macos_video_binding;
+        verify_macos_legacy_video_binding_before_spawn(binding.as_ref()).unwrap();
+
+        // Unplug Cam B after lookup: index 1 is now `Capture screen 0` and
+        // display 222 moved from index 3 to index 2.
+        std::fs::write(
+            &devices_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] Cam A\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 1\n",
+        )
+        .unwrap();
+        let _topology_guard =
+            crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
+                active_display_ids: Some(vec![111, 222]),
+                video_device_uids: Some(vec!["uid-cam-a".into()]),
+                topology_generation: 41,
+            });
+
+        // Real pre-spawn check must refuse the stale binding before refresh.
+        let stale_err = verify_macos_legacy_video_binding_before_spawn(binding.as_ref())
+            .expect_err("stale binding must refuse before spawn")
+            .to_string();
+        assert_eq!(stale_err, CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE);
+
+        // Real startup refresh must re-probe both sources together: screen
+        // moves 3 -> 2, and camera_index is cleared to None (never left at 1,
+        // which is now Capture screen 0).
+        refresh_macos_legacy_video_binding_before_args(
+            &fake_ffmpeg,
+            &params,
+            &mut capture,
+            &mut binding,
+        )
+        .await
+        .unwrap();
+        assert_eq!(capture.video, VideoInput::MacScreen { index: 2 });
+        assert_eq!(capture.camera_index, None);
+        verify_macos_legacy_video_binding_before_spawn(binding.as_ref()).unwrap();
+
+        // A second change after refresh (even before topology_generation ticks)
+        // must be refused by the real pre-spawn check.
+        let _topology_guard =
+            crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
+                active_display_ids: Some(vec![111, 222]),
+                video_device_uids: Some(vec![]),
+                topology_generation: 41,
+            });
+        let post_refresh_err = verify_macos_legacy_video_binding_before_spawn(binding.as_ref())
+            .expect_err("camera removal after refresh must refuse before spawn")
+            .to_string();
+        assert_eq!(post_refresh_err, CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE);
+
+        // Part B: Camera-only through the real refresh and pre-spawn hooks.
+        std::fs::write(
+            &devices_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] Cam A\n\
+             [AVFoundation indev @ 0x1] [1] Cam B\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 0\n",
+        )
+        .unwrap();
+        let _topology_guard =
+            crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
+                active_display_ids: Some(vec![111]),
+                video_device_uids: Some(vec!["uid-cam-a".into(), "uid-cam-b".into()]),
+                topology_generation: 50,
+            });
+        let cam_binding = resolve_avfoundation_video_binding(
+            &fake_ffmpeg,
+            None,
+            Some(AvFoundationCameraTarget::ExplicitIndex(1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cam_binding.camera_index, Some(1));
+        verify_macos_legacy_video_binding_before_spawn(Some(&cam_binding)).unwrap();
+
+        let mut cam_params = base_params(true, false);
+        cam_params.layout.layout_preset = LayoutPreset::CameraOnly;
+        cam_params.sources.screen_id = None;
+        cam_params.sources.window_id = None;
+        cam_params.sources.camera_id = Some("camera:avfoundation:1".to_string());
+        cam_params.sources.test_pattern = false;
+
+        let mut cam_capture = CaptureInputs {
+            video: VideoInput::MacCamera { index: 1 },
+            camera_index: None,
+            microphone: None,
+        };
+        let mut cam_binding_opt = Some(cam_binding);
+
+        // Unplug Cam B: index 1 is now `Capture screen 0`.
+        std::fs::write(
+            &devices_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] Cam A\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n",
+        )
+        .unwrap();
+        let _topology_guard =
+            crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
+                active_display_ids: Some(vec![111]),
+                video_device_uids: Some(vec!["uid-cam-a".into()]),
+                topology_generation: 51,
+            });
+
+        let cam_prespawn_err =
+            verify_macos_legacy_video_binding_before_spawn(cam_binding_opt.as_ref())
+                .expect_err("camera-only pre-spawn must refuse when camera list shifted")
+                .to_string();
+        assert_eq!(cam_prespawn_err, CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE);
+
+        let cam_refresh_err = refresh_macos_legacy_video_binding_before_args(
+            &fake_ffmpeg,
+            &cam_params,
+            &mut cam_capture,
+            &mut cam_binding_opt,
+        )
+        .await
+        .expect_err("camera-only refresh must refuse when old index became Capture screen 0")
+        .to_string();
+        assert_eq!(cam_refresh_err, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

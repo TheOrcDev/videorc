@@ -889,7 +889,39 @@ pub(crate) fn current_macos_video_device_uids() -> Option<Vec<String>> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_MACOS_TOPOLOGY_OVERRIDE: std::cell::RefCell<Option<AvFoundationTopologySnapshot>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestMacosTopologyGuard;
+
+#[cfg(test)]
+impl Drop for TestMacosTopologyGuard {
+    fn drop(&mut self) {
+        TEST_MACOS_TOPOLOGY_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_macos_avfoundation_topology(
+    snapshot: AvFoundationTopologySnapshot,
+) -> TestMacosTopologyGuard {
+    TEST_MACOS_TOPOLOGY_OVERRIDE.with(|slot| {
+        *slot.borrow_mut() = Some(snapshot);
+    });
+    TestMacosTopologyGuard
+}
+
 pub(crate) fn current_macos_avfoundation_topology() -> AvFoundationTopologySnapshot {
+    #[cfg(test)]
+    if let Some(snapshot) = TEST_MACOS_TOPOLOGY_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return snapshot;
+    }
     AvFoundationTopologySnapshot {
         active_display_ids: current_macos_active_display_ids(),
         video_device_uids: current_macos_video_device_uids(),
