@@ -1011,7 +1011,7 @@ pub(crate) async fn switch_session_video_source(
             bail!("The session stopped before source publication.");
         }
         let mut scene = state.scene.lock().await;
-        let camera = state.preview_camera.lock().await;
+        let camera = state.cameras.lock_main().await;
         let screen = state.preview_screen.lock().await;
         let mut compositor = state.compositor.lock().await;
         let camera_identity = crate::preview_camera::source_identity_locked(&camera);
@@ -1421,7 +1421,7 @@ async fn apply_simulcast_leg_scene(
     let intent_id = requested_intent_id.unwrap_or(intents.latest_intent_id);
     let _commit = state.scene_commit.lock().await;
     {
-        let camera = state.preview_camera.lock().await;
+        let camera = state.cameras.lock_main().await;
         let screen = state.preview_screen.lock().await;
         let _admission = state.lock_layout_source_admission();
         let mut coordinator = state
@@ -1530,7 +1530,7 @@ async fn begin_layout_intent_owned(
             intents.latest_intent_id
         );
     }
-    let camera = state.preview_camera.lock().await;
+    let camera = state.cameras.lock_main().await;
     let screen = state.preview_screen.lock().await;
     let _source_admission = state.lock_layout_source_admission();
     {
@@ -2455,7 +2455,7 @@ pub(crate) async fn reconcile_source_iso_capture_demand(state: &AppState) {
     let (needs, camera_identity, screen_identity) = {
         // Same preview -> compositor order as source publication. Never carry
         // these guards into the generation-CAS stop helpers below.
-        let camera = state.preview_camera.lock().await;
+        let camera = state.cameras.lock_main().await;
         let screen = state.preview_screen.lock().await;
         let compositor = state.compositor.lock().await;
         let mut needs = compositor
@@ -4001,7 +4001,7 @@ mod tests {
             )
             .await;
             let identity =
-                crate::preview_camera::source_identity_locked(&*state.preview_camera.lock().await)
+                crate::preview_camera::source_identity_locked(&*state.cameras.lock_main().await)
                     .unwrap();
             if case == "new-generation" {
                 crate::preview_camera::test_install_live_camera_for_layout(
@@ -4037,7 +4037,7 @@ mod tests {
             )
             .await;
             let remaining =
-                crate::preview_camera::source_identity_locked(&*state.preview_camera.lock().await);
+                crate::preview_camera::source_identity_locked(&*state.cameras.lock_main().await);
             match case {
                 "stopped" => assert!(remaining.is_none()),
                 "new-generation" => assert_eq!(remaining.unwrap().0.id, "camera:C"),
@@ -5331,7 +5331,7 @@ mod tests {
     #[tokio::test]
     async fn transaction_liveness_rejects_old_devices_when_new_ids_are_requested() {
         let state = test_state();
-        state.preview_camera.lock().await.status =
+        state.cameras.lock_main().await.status =
             live_camera_status("camera:old", Some(0), 1, Some(1));
         state.preview_screen.lock().await.status =
             live_screen_status("screen:screencapturekit:old", Some(0), 1, Some(1));

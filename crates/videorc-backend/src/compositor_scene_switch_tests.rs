@@ -2296,7 +2296,7 @@ async fn windows_source_binding_rejects_failed_cached_source_but_accepts_static_
         &video(),
     )
     .await;
-    let mut camera = state.preview_camera.lock().await;
+    let mut camera = state.cameras.lock_main().await;
     assert!(crate::preview_camera::available_frame_source_locked(&camera).is_some());
     camera.status.state = crate::protocol::PreviewCameraState::Failed;
     assert!(crate::preview_camera::available_frame_source_locked(&camera).is_none());
