@@ -779,8 +779,9 @@ pub fn after_sources_not_ready(
 ///   sent the empty scene (issue #3322: only the background in the Preview).
 ///
 /// The backend's own scene for a layout adds each layer exactly when this
-/// expects one (`build_scene_from_capture_config`). A test pattern layer
-/// stands for any screen: a preview smoke commits it in place of the pick.
+/// expects one (`build_scene_from_capture_config`). A selected test pattern
+/// needs a layer too, and its layer stands for any screen: a preview smoke
+/// commits it in place of the pick.
 pub fn scene_misses_selected_sources(
     scene: Option<&Scene>,
     sources: &SourceSelection,
@@ -805,14 +806,19 @@ pub fn scene_misses_selected_sources(
         .sources
         .iter()
         .partition(|source| source.kind == SceneSourceKind::Camera);
-    let stale = |layers: &[&SceneSource], selected: Option<&str>, shown: bool| {
-        (shown && selected.is_some() && layers.is_empty())
+    let stale = |layers: &[&SceneSource], selected: Option<&str>, expected: bool| {
+        (expected && layers.is_empty())
             || layers.iter().any(|layer| {
                 layer.kind != SceneSourceKind::TestPattern && layer.device_id.as_deref() != selected
             })
     };
-    stale(&cameras, sources.camera_id.as_deref(), shows_camera)
-        || stale(&screens, screen, shows_screen)
+    let camera = sources.camera_id.as_deref();
+    stale(&cameras, camera, shows_camera && camera.is_some())
+        || stale(
+            &screens,
+            screen,
+            shows_screen && (screen.is_some() || sources.test_pattern),
+        )
 }
 
 /// `startBufferOnlySession`'s request: the Record session's params with no

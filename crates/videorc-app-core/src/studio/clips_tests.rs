@@ -836,6 +836,11 @@ fn a_start_sees_a_committed_scene_that_left_out_its_screen() {
     // Camera only shows no screen, whatever is selected.
     let camera_only = camera_check_layout(LayoutPreset::CameraOnly);
     assert!(!misses(&[("camera", None)], &no_camera, &camera_only));
+    // A selected test pattern needs its layer; nothing selected needs none.
+    assert!(!misses(&[], &off, &screen_camera));
+    off.test_pattern = true;
+    assert!(misses(&[], &off, &screen_camera));
+    assert!(!misses(&[("test-pattern", None)], &off, &screen_camera));
     // A preview smoke's test pattern stands in for the pick.
     assert!(!misses(
         &[("test-pattern", None)],
