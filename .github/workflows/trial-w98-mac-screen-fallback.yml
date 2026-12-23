@@ -9,7 +9,8 @@
 #   Line 2: G7abz's `960x540` (exact 16:9 fitting inside the 1024x768 hosted
 #           screen without AppKit width clamping) as a runner-only patch,
 #           reverted immediately after.
-# Uploads JSON summaries only (no video, no screenshots).
+# Prints `SWITCHES_BREAKDOWN` (total wrong-layout frames + per-scene counts)
+# into stdout and uploads JSON summaries only (no video, no screenshots).
 name: Trial W98 Mac Smart Scenes Comparison
 on:
   push:
@@ -63,6 +64,7 @@ jobs:
       - name: Line 1 - Stock smoke:smart-scenes (1280x720, up to 3 tries on startup timeout)
         timeout-minutes: 20
         run: |
+          set +e
           set -uo pipefail
           export VIDEORC_SMOKE_FFMPEG_PATH="$(command -v ffmpeg)"
           OUT_ROOT="$RUNNER_TEMP/pr3392-summaries/line1-stock-1280x720"
@@ -77,10 +79,13 @@ jobs:
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
-              has_switches="$(node -e "
+              node -e "
                 const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
                 const sw = s.steps && s.steps.switches;
-                if (!sw) { console.log('no'); process.exit(0); }
+                if (!sw) {
+                  console.log('SWITCHES_BREAKDOWN ' + JSON.stringify({ reachedSwitches: false, error: s.error || null }));
+                  process.exit(2);
+                }
                 const rows = Array.isArray(sw.rows) ? sw.rows : [];
                 const byScene = {};
                 for (const r of rows) {
@@ -91,16 +96,17 @@ jobs:
                   byScene[key].wrongLayoutFrames += (r.wrongLayoutFrames || 0);
                   byScene[key].blackFrames += (r.blackFrames || 0);
                 }
-                console.error('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                console.log('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                  reachedSwitches: true,
                   detail: sw.detail,
                   wrongLayoutFramesTotal: sw.stats && sw.stats.pixels ? sw.stats.pixels.wrongLayoutFramesTotal : null,
                   byScene,
                   affectedRows: rows.filter((r) => (r.wrongLayoutFrames || 0) > 0).map((r) => ({ index: r.index, from: r.from, to: r.to, wrongLayoutFrames: r.wrongLayoutFrames }))
                 }));
-                console.log('yes');
-              " "$dir/smart-scenes-summary.json")"
-              echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
-              if [[ "$has_switches" == "yes" ]]; then
+              " "$dir/smart-scenes-summary.json"
+              parse_rc=$?
+              echo "Attempt $attempt exit=$last_rc reached_switches=$( [[ $parse_rc -eq 0 ]] && echo yes || echo no )"
+              if [[ $parse_rc -eq 0 ]]; then
                 reached_switches=1
                 break
               fi
@@ -114,7 +120,7 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 20
         run: |
-          set -uo pipefail
+          set -euo pipefail
           export VIDEORC_SMOKE_FFMPEG_PATH="$(command -v ffmpeg)"
           OUT_ROOT="$RUNNER_TEMP/pr3392-summaries/line2-960x540"
           mkdir -p "$OUT_ROOT"
@@ -130,6 +136,7 @@ jobs:
             fs.writeFileSync(p, s);
           "
           git diff -- scripts/smoke-smart-scenes-app.mjs
+          set +e
           reached_switches=0
           last_rc=1
           for attempt in 1 2 3; do
@@ -140,10 +147,13 @@ jobs:
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
-              has_switches="$(node -e "
+              node -e "
                 const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
                 const sw = s.steps && s.steps.switches;
-                if (!sw) { console.log('no'); process.exit(0); }
+                if (!sw) {
+                  console.log('SWITCHES_BREAKDOWN ' + JSON.stringify({ reachedSwitches: false, error: s.error || null }));
+                  process.exit(2);
+                }
                 const rows = Array.isArray(sw.rows) ? sw.rows : [];
                 const byScene = {};
                 for (const r of rows) {
@@ -154,16 +164,17 @@ jobs:
                   byScene[key].wrongLayoutFrames += (r.wrongLayoutFrames || 0);
                   byScene[key].blackFrames += (r.blackFrames || 0);
                 }
-                console.error('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                console.log('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                  reachedSwitches: true,
                   detail: sw.detail,
                   wrongLayoutFramesTotal: sw.stats && sw.stats.pixels ? sw.stats.pixels.wrongLayoutFramesTotal : null,
                   byScene,
                   affectedRows: rows.filter((r) => (r.wrongLayoutFrames || 0) > 0).map((r) => ({ index: r.index, from: r.from, to: r.to, wrongLayoutFrames: r.wrongLayoutFrames }))
                 }));
-                console.log('yes');
-              " "$dir/smart-scenes-summary.json")"
-              echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
-              if [[ "$has_switches" == "yes" ]]; then
+              " "$dir/smart-scenes-summary.json"
+              parse_rc=$?
+              echo "Attempt $attempt exit=$last_rc reached_switches=$( [[ $parse_rc -eq 0 ]] && echo yes || echo no )"
+              if [[ $parse_rc -eq 0 ]]; then
                 reached_switches=1
                 break
               fi
@@ -230,6 +241,7 @@ jobs:
       - name: Line 1 - Stock smoke:smart-scenes (1280x720, up to 3 tries on startup timeout)
         timeout-minutes: 20
         run: |
+          set +e
           set -uo pipefail
           export VIDEORC_SMOKE_FFMPEG_PATH="$(command -v ffmpeg)"
           OUT_ROOT="$RUNNER_TEMP/control-summaries/line1-stock-1280x720"
@@ -244,10 +256,13 @@ jobs:
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
-              has_switches="$(node -e "
+              node -e "
                 const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
                 const sw = s.steps && s.steps.switches;
-                if (!sw) { console.log('no'); process.exit(0); }
+                if (!sw) {
+                  console.log('SWITCHES_BREAKDOWN ' + JSON.stringify({ reachedSwitches: false, error: s.error || null }));
+                  process.exit(2);
+                }
                 const rows = Array.isArray(sw.rows) ? sw.rows : [];
                 const byScene = {};
                 for (const r of rows) {
@@ -258,16 +273,17 @@ jobs:
                   byScene[key].wrongLayoutFrames += (r.wrongLayoutFrames || 0);
                   byScene[key].blackFrames += (r.blackFrames || 0);
                 }
-                console.error('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                console.log('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                  reachedSwitches: true,
                   detail: sw.detail,
                   wrongLayoutFramesTotal: sw.stats && sw.stats.pixels ? sw.stats.pixels.wrongLayoutFramesTotal : null,
                   byScene,
                   affectedRows: rows.filter((r) => (r.wrongLayoutFrames || 0) > 0).map((r) => ({ index: r.index, from: r.from, to: r.to, wrongLayoutFrames: r.wrongLayoutFrames }))
                 }));
-                console.log('yes');
-              " "$dir/smart-scenes-summary.json")"
-              echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
-              if [[ "$has_switches" == "yes" ]]; then
+              " "$dir/smart-scenes-summary.json"
+              parse_rc=$?
+              echo "Attempt $attempt exit=$last_rc reached_switches=$( [[ $parse_rc -eq 0 ]] && echo yes || echo no )"
+              if [[ $parse_rc -eq 0 ]]; then
                 reached_switches=1
                 break
               fi
@@ -281,7 +297,7 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 20
         run: |
-          set -uo pipefail
+          set -euo pipefail
           export VIDEORC_SMOKE_FFMPEG_PATH="$(command -v ffmpeg)"
           OUT_ROOT="$RUNNER_TEMP/control-summaries/line2-960x540"
           mkdir -p "$OUT_ROOT"
@@ -297,6 +313,7 @@ jobs:
             fs.writeFileSync(p, s);
           "
           git diff -- scripts/smoke-smart-scenes-app.mjs
+          set +e
           reached_switches=0
           last_rc=1
           for attempt in 1 2 3; do
@@ -307,10 +324,13 @@ jobs:
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
-              has_switches="$(node -e "
+              node -e "
                 const s = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
                 const sw = s.steps && s.steps.switches;
-                if (!sw) { console.log('no'); process.exit(0); }
+                if (!sw) {
+                  console.log('SWITCHES_BREAKDOWN ' + JSON.stringify({ reachedSwitches: false, error: s.error || null }));
+                  process.exit(2);
+                }
                 const rows = Array.isArray(sw.rows) ? sw.rows : [];
                 const byScene = {};
                 for (const r of rows) {
@@ -321,16 +341,17 @@ jobs:
                   byScene[key].wrongLayoutFrames += (r.wrongLayoutFrames || 0);
                   byScene[key].blackFrames += (r.blackFrames || 0);
                 }
-                console.error('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                console.log('SWITCHES_BREAKDOWN ' + JSON.stringify({
+                  reachedSwitches: true,
                   detail: sw.detail,
                   wrongLayoutFramesTotal: sw.stats && sw.stats.pixels ? sw.stats.pixels.wrongLayoutFramesTotal : null,
                   byScene,
                   affectedRows: rows.filter((r) => (r.wrongLayoutFrames || 0) > 0).map((r) => ({ index: r.index, from: r.from, to: r.to, wrongLayoutFrames: r.wrongLayoutFrames }))
                 }));
-                console.log('yes');
-              " "$dir/smart-scenes-summary.json")"
-              echo "Attempt $attempt exit=$last_rc reached_switches=$has_switches"
-              if [[ "$has_switches" == "yes" ]]; then
+              " "$dir/smart-scenes-summary.json"
+              parse_rc=$?
+              echo "Attempt $attempt exit=$last_rc reached_switches=$( [[ $parse_rc -eq 0 ]] && echo yes || echo no )"
+              if [[ $parse_rc -eq 0 ]]; then
                 reached_switches=1
                 break
               fi
