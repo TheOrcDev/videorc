@@ -12,7 +12,9 @@ const { launchDevApp } = await lib('lib/app-launcher.mjs'),
   { connectBackend, request } = await lib('smoke-recording-session.mjs'),
   { startFakeCaptionService } = await lib('lib/fake-caption-service.mjs')
 // On the owner's Mac only under the device guard. A hosted Mac has no camera, microphone or screen of anybody.
-const HOSTED = process.env.GITHUB_ACTIONS === 'true',
+const HOSTED =
+    process.env.GITHUB_ACTIONS === 'true' ||
+    (process.platform === 'win32' && process.env.CLEAN_VM === 'win11'),
   PATTERN = process.env.SOURCE === 'pattern'
 if (
   !HOSTED &&
@@ -57,7 +59,7 @@ const session = 'clips-only-session',
 writeFileSync(secrets, JSON.stringify({ 'account:videorc:session': session }))
 chmodSync(secrets, 0o600)
 const pcm = join(d, 'speech.f32le')
-execFileSync('ffmpeg', [
+execFileSync(process.env.FFMPEG ?? 'ffmpeg', [
   '-v',
   'error',
   '-nostdin',
