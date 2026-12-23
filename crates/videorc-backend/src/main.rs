@@ -1058,6 +1058,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     }
     // Plan 094 (S7): remote service flags at startup and every 30 minutes;
     // fails open to compiled defaults.
+    tokio::spawn(web_host::tell_app(state.clone()));
     tokio::spawn(service_flags::run_service_flags_refresher(state.clone()));
     // Anonymous usage stats: one event per session start and stop, off the
     // recording path; on unless Settings → General → Privacy turned it off.
@@ -6944,6 +6945,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "scheduledStreams.candidates"
         | "time.localOffsets"
         | "account.get"
+        | "webHost.get"
         | "entitlements.get"
         | "cloud.clips.status"
         | "cloud.clips.jobs"
@@ -12668,6 +12670,7 @@ async fn handle_text_message_with_role(
             let session = state.account_session.lock().await;
             ServerResponse::ok(command.id, account::current_account(session.as_ref()))
         }
+        "webHost.get" => ServerResponse::ok(command.id, web_host::status()),
         "account.auth.begin_intent" => {
             // The browser page and the code exchange use the same host.
             web_host::choose().await;

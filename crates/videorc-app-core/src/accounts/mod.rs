@@ -58,7 +58,7 @@ pub use crate::livestream::accounts::{
     AccountStatus as ProviderStatus, PlatformAccount as ProviderAccount,
 };
 
-use videorc_protocol::web_hosts::known_web_origin;
+use videorc_protocol::web_hosts::{known_web_origin, page_on};
 
 use crate::client::{BackendEvent, RpcError};
 use crate::desktop::deep_link::{AccountLink, AccountLinkSink, LinkRejection};
@@ -75,6 +75,9 @@ pub mod methods {
     pub const SIGN_OUT: &str = "account.sign_out";
     /// Reads the account again from the web (admin).
     pub const REFRESH: &str = "account.refresh";
+    /// The web host the backend uses now (renderer), and its change.
+    pub const WEB_HOST_GET: &str = "webHost.get";
+    pub const WEB_HOST_EVENT: &str = "webHost.changed";
     /// The account changed, and why.
     pub const CHANGED_EVENT: &str = "account.changed";
     /// The completion's answer when a newer sign-in or a sign-out won.
@@ -82,8 +85,9 @@ pub mod methods {
 }
 
 /// The events the account follows: add them to the client's filter.
-pub const EVENTS: [&str; 2] = [
+pub const EVENTS: [&str; 3] = [
     methods::CHANGED_EVENT,
+    methods::WEB_HOST_EVENT,
     crate::captions::methods::ENTITLEMENTS_EVENT,
 ];
 
@@ -331,9 +335,17 @@ pub struct AccountsState {
     /// the rest); none until `entitlements.get` answers, which every gate
     /// reads as locked.
     pub entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
+    /// The web host the backend reaches (W105); none until it says.
+    pub web_origin: Option<&'static str>,
 }
 
 impl AccountsState {
+    /// One of Videorc's pages, on the host the backend already knows it can
+    /// reach. Nothing is asked for a click.
+    pub fn page(&self, url: &str) -> String {
+        page_on(url, self.web_origin)
+    }
+
     /// The plan badge: "Basic", "Premium", "Max" or "Developer".
     pub fn tier_label(&self) -> &'static str {
         tier_label(self.tier, self.plan)
@@ -594,6 +606,16 @@ impl<B: AccountsBackend> Accounts<B> {
         });
     }
 
+    fn take_web_host(&self, value: &Value) {
+        let origin = value
+            .get("origin")
+            .and_then(Value::as_str)
+            .and_then(known_web_origin);
+        self.state.send_if_modified(|state| {
+            origin.is_some() && std::mem::replace(&mut state.web_origin, origin) != origin
+        });
+    }
+
     async fn read_entitlements(&self) {
         if let Ok(value) = self
             .backend
@@ -610,6 +632,9 @@ impl<B: AccountsBackend> Accounts<B> {
         if let Ok(value) = self.backend.request(methods::GET, json!({})).await {
             self.take_account(Account::from_value(&value));
         }
+        if let Ok(value) = self.backend.request(methods::WEB_HOST_GET, json!({})).await {
+            self.take_web_host(&value);
+        }
         self.read_entitlements().await;
     }
 
@@ -621,6 +646,10 @@ impl<B: AccountsBackend> Accounts<B> {
         };
         if event == crate::captions::methods::ENTITLEMENTS_EVENT {
             self.take_entitlements(payload);
+            return;
+        }
+        if event == methods::WEB_HOST_EVENT {
+            self.take_web_host(payload);
             return;
         }
         if event != methods::CHANGED_EVENT {
@@ -1125,6 +1154,25 @@ mod tests {
                 .await,
             Err(AccountsError::UnexpectedAuthorizeUrl)
         );
+    }
+
+    #[test]
+    fn pages_follow_the_host_the_backend_names() {
+        let accounts = accounts(Arc::new(Fake::default()));
+        let premium = "https://www.videorc.com/premium";
+        assert_eq!(accounts.now().page(premium), premium);
+        let tell = |origin: Value| {
+            accounts.on_event(&BackendEvent::Untyped {
+                event: methods::WEB_HOST_EVENT.to_string(),
+                payload: json!({ "origin": origin }),
+            });
+            accounts.now().page(premium)
+        };
+        let on_app = "https://www.videorc.app/premium";
+        assert_eq!(tell(json!("https://www.videorc.app")), on_app);
+        // An unknown host changes nothing.
+        assert_eq!(tell(json!("https://evil.test")), on_app);
+        assert_eq!(tell(json!("https://www.videorc.com")), premium);
     }
 
     #[tokio::test]

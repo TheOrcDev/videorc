@@ -746,7 +746,9 @@ impl Shell {
                 NoticeNavigate::Action(NoticeAction::Copy { text }) => {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
                 }
-                NoticeNavigate::Action(NoticeAction::OpenUrl { url }) => cx.open_url(url),
+                NoticeNavigate::Action(NoticeAction::OpenUrl { url }) => {
+                    super::accounts::open_videorc_page(url, cx)
+                }
                 NoticeNavigate::Action(NoticeAction::SignIn) => super::accounts::sign_in(cx),
                 // Clean cut's doors (`openCleanCut` with no Library origin):
                 // the page first, which drops any Library ask, then Clean

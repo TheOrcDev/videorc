@@ -29,6 +29,22 @@ pub fn known_web_origin(raw: &str) -> Option<&'static str> {
     WEB_ORIGINS.into_iter().find(|origin| *origin == raw)
 }
 
+/// A page of Videorc's own site as it should be opened now: on `origin`
+/// when that is the second host, else as it is. Any other address, and a
+/// name that only looks like ours, is left alone.
+pub fn page_on(url: &str, origin: Option<&str>) -> String {
+    if origin == Some(WEB_ORIGINS[1]) {
+        for first in [WEB_ORIGINS[0], "https://videorc.com"] {
+            if let Some(rest) = url.strip_prefix(first)
+                && (rest.is_empty() || rest.starts_with(['/', '?', '#']))
+            {
+                return format!("{}{rest}", WEB_ORIGINS[1]);
+            }
+        }
+    }
+    url.to_string()
+}
+
 /// The kind of an I/O fault, or of the one it wraps: a reset during the TLS
 /// handshake arrives inside a second `io::Error`, which `Error::source`
 /// steps over.
@@ -102,6 +118,37 @@ mod tests {
             "https://WWW.videorc.app",
         ] {
             assert_eq!(known_web_origin(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn only_videorcs_own_pages_move_and_only_to_the_second_host() {
+        let second = Some(WEB_ORIGINS[1]);
+        for (url, moved) in [
+            (
+                "https://www.videorc.com/premium",
+                "https://www.videorc.app/premium",
+            ),
+            (
+                "https://videorc.com/account#cloud-recordings",
+                "https://www.videorc.app/account#cloud-recordings",
+            ),
+            ("https://videorc.com", "https://www.videorc.app"),
+        ] {
+            assert_eq!(page_on(url, second), moved);
+            for origin in [None, Some(WEB_ORIGINS[0]), Some("https://evil.example")] {
+                assert_eq!(page_on(url, origin), url);
+            }
+        }
+        for url in [
+            "https://studio.youtube.com",
+            "https://videorc.com.evil.example/premium",
+            "https://videorc.com:8443/",
+            "https://videorc.com@evil.example/",
+            "http://videorc.com/premium",
+            "https://www.videorc.app/premium",
+        ] {
+            assert_eq!(page_on(url, second), url);
         }
     }
 

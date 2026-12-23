@@ -449,7 +449,7 @@ impl PointPanel {
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Xs)
                     .label(VIEW_PREMIUM)
-                    .on_click(|_, _, cx| cx.open_url(PREMIUM_URL))
+                    .on_click(|_, _, cx| crate::app::accounts::open_videorc_page(PREMIUM_URL, cx))
             }))
             .child(section(vec![
                 label(LOOK_LABEL).into_any_element(),

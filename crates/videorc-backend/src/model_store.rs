@@ -32,8 +32,11 @@ pub const MODELS_CHANGED_EVENT: &str = "models.changed";
 
 /// The models this build knows: what each is, and its exact bytes.
 const MANIFEST: &str = include_str!("../models/manifest.json");
-/// The storage's front: `<base>/<id>/<version>/<file>`.
-const PRODUCTION_BASE_URL: &str = "https://www.videorc.com/api/models";
+/// The storage's front: `<base>/<id>/<version>/<file>`, on the web host that
+/// can be reached. The manifest's hashes hold whichever serves the file.
+fn production_base_url() -> String {
+    format!("{}/api/models", crate::web_host::active_origin())
+}
 /// Dev-only: a local fake storage (`pnpm smoke:camera-vision -- --models`).
 /// Only a bare loopback origin, and never in a release build. It also adds
 /// [`smoke_model`] to the list.
@@ -188,7 +191,8 @@ struct Job {
 
 struct Inner {
     root: PathBuf,
-    base_url: String,
+    /// The dev-only override; none is [`production_base_url`].
+    base_url: Option<String>,
     models: Vec<ModelSpec>,
     /// `None` when it could not be built: a stand-in would not hold to HTTPS.
     client: Option<reqwest::Client>,
@@ -308,7 +312,7 @@ impl ModelStore {
             .ok();
         Self(Arc::new(Inner {
             root,
-            base_url: override_url.unwrap_or_else(|| PRODUCTION_BASE_URL.to_string()),
+            base_url: override_url,
             models,
             client,
             available,
@@ -609,7 +613,10 @@ impl Inner {
         }
         let url = format!(
             "{}/{}/{}/{}",
-            self.base_url, spec.id, spec.version, file.name
+            self.base_url.clone().unwrap_or_else(production_base_url),
+            spec.id,
+            spec.version,
+            file.name
         );
         let client = self
             .client

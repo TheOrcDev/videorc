@@ -431,7 +431,9 @@ fn lock_alert(unlock: &Unlock) -> Alert {
                 .label(label)
                 .on_click(move |_, _, cx| match &action {
                     UnlockAction::SignIn => crate::app::accounts::sign_in(cx),
-                    UnlockAction::ViewPremium { url } => cx.open_url(url),
+                    UnlockAction::ViewPremium { url } => {
+                        crate::app::accounts::open_videorc_page(url, cx)
+                    }
                 }),
         );
     }

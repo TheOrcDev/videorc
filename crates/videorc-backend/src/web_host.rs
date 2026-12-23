@@ -5,10 +5,11 @@
 //! Videorc does, do the account's requests move to the second. The choice
 //! lives in memory: the next launch starts from the first host again.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use chrono::Utc;
+use tokio::sync::watch;
 use videorc_protocol::web_hosts::{WEB_ORIGINS, is_unreachable};
 
 use crate::service_flags::{SERVICE_FLAGS_PATH, parse_service_flags};
@@ -17,12 +18,29 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const PROBE_MAX_BYTES: usize = 64 * 1024;
 
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// The app hears a change (it opens Videorc's pages on the same host).
+pub const CHANGED_EVENT: &str = "webHost.changed";
+
+static ACTIVE: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
 static FIRST_CHOICE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 /// The host a release build's requests go to now.
 pub fn active_origin() -> &'static str {
-    WEB_ORIGINS[ACTIVE.load(Ordering::Relaxed).min(WEB_ORIGINS.len() - 1)]
+    let index = *ACTIVE.borrow();
+    WEB_ORIGINS[index]
+}
+
+/// What the app reads and hears: `{ origin }`, one of the two.
+pub fn status() -> serde_json::Value {
+    serde_json::json!({ "origin": active_origin() })
+}
+
+/// Tells the app each time the host changes.
+pub async fn tell_app(state: crate::state::AppState) {
+    let mut active = ACTIVE.subscribe();
+    while active.changed().await.is_ok() {
+        state.emit_event(CHANGED_EVENT, status());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +112,7 @@ pub async fn choose() -> bool {
     let Some(index) = pick(&client, WEB_ORIGINS).await else {
         return false;
     };
-    let changed = ACTIVE.swap(index, Ordering::Relaxed) != index;
+    let changed = ACTIVE.send_if_modified(|active| std::mem::replace(active, index) != index);
     if changed {
         tracing::info!("[web-host] now using {}", WEB_ORIGINS[index]);
     }
@@ -118,6 +136,7 @@ mod tests {
     use axum::routing::get;
     use axum::{Json, Router};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A host answering `status`, and how often it was asked. It fails the
     /// test when a probe carries a credential.

@@ -303,7 +303,9 @@ impl SidekickPane {
                             .label(VIEW_PREMIUM)
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Xs)
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                            .on_click(move |_, _, cx| {
+                                crate::app::accounts::open_videorc_page(&url, cx)
+                            }),
                     );
                 }
                 body.overflow_y_scroll()
