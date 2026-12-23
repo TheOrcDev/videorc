@@ -239,10 +239,21 @@ const take = async (name, how) => {
   info(`${name}, the 5 s around the stop: ${words(minus(sent(), b))}`)
   await alone(`${name}, after the recording`)
 }
+// On a small screen the control can sit below the window's edge: scroll a notch at a time, as smoke-first-run-gpui does.
+const press = async (sel) => {
+  for (let notch = 0; ; notch++)
+    try {
+      return await ui.click(sel)
+    } catch (e) {
+      if (!/outside the window|scroll it into view/.test(e.message) || notch >= 12) throw e
+      await ui.scroll(undefined, { dy: 200 })
+      await wait(400)
+    }
+}
 const captions = async (on) => {
   await ui.openTab('captions', { waitFor: { id: 'captions-enabled' } })
   if ((await ui.isChecked({ id: 'captions-enabled' })) !== on)
-    await ui.click({ id: 'captions-enabled' })
+    await press({ id: 'captions-enabled' })
   await until(
     async () => (await ui.isChecked({ id: 'captions-enabled' })) === on,
     5000,
@@ -307,7 +318,7 @@ try {
   await captions(false)
   await ui.openTab('studio')
   if (!(await rpc('point.get')).enabled)
-    await ui.click({ gpui: { label: 'Point', role: 'button' } })
+    await press({ gpui: { label: 'Point', role: 'button' } })
   await until(async () => (await rpc('point.get')).enabled, 8000, 'Point to be on')
   await alone('Point on')
   const q = await point('with only Clips')
