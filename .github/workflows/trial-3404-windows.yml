@@ -38,7 +38,7 @@ jobs:
       - name: Only Clips, the whole app
         shell: bash
         run: |
-          K="$(cygpath -u "$RUNNER_TEMP")/kit"; cp scripts/check-3404/{clipsonly.mjs,run.sh} "$K/scripts/check-3404/"; cd "$K"
+          K="$(cygpath -u "$RUNNER_TEMP")/kit"; cp scripts/check-3404/{clipsonly.mjs,run.sh} "$K/scripts/check-3404/"; cp Cargo.toml "$K/"; mkdir -p "$K/crates"; cd "$K"
           sha256sum target/debug/*.exe
           ./node.exe scripts/gpui-windows-debug-shaders.mjs restore --binary target/debug/Videorc.exe --from target/debug/gpui-debug-shaders
           export FFMPEG="$(cygpath -m "$K/ffmpeg/bin/ffmpeg.exe")"
