@@ -204,6 +204,11 @@ pub async fn sync(state: &AppState, input: Sync) -> Result<Status> {
         }
         publish_caption_boundary(state, &status, "room-source-changed");
     }
+    if changed && point_holds_listen(state).await {
+        // The room owns the microphone now, and its speech never marks: Point
+        // lets go of the listening and says why.
+        sync_listen_for_point(state).await;
+    }
     let (wanted, captions, language, resume) = {
         let c = state.captions.lock().await;
         let wanted = c.desired_enabled || c.listen_wanted;

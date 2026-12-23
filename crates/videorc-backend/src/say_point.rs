@@ -10,10 +10,11 @@
 //!   mind", "clear that") in a transcript part, each with the byte offset of
 //!   the word that points. It is a fixed list, never a model: it never
 //!   guesses, and a bare "okay" never clears (creators say it mid-sentence).
-//! - The pointer history ([`PointerHistory`]) keeps 4 s of where the pointer
+//! - The pointer history ([`PointerHistory`]) keeps 10 s of where the pointer
 //!   was, sampled at 30 Hz by the render loop while Point is on. A phrase is
 //!   placed where the pointer was when its pointing word was spoken, not
-//!   where it drifted to by the time the text arrived (0.3 to 1 s later).
+//!   where it drifted to by the time the text arrived (0.3 to 1 s later on
+//!   the fast stream, 1 to 6 s in the 3 s pieces that stand in for it).
 //! - The mark ([`PointMark`]) eases in over 150 ms, holds (3 s by default)
 //!   and fades over 300 ms; with Reduce Motion it appears and disappears.
 //!   There is never more than one: a second mark replaces the first.
@@ -25,7 +26,7 @@
 //! takeover on air, a performance check or a scene with no screen removes
 //! it in the same tick.
 //!
-//! Privacy: pointer samples stay in this process for 4 s and are dropped
+//! Privacy: pointer samples stay in this process for 10 s and are dropped
 //! when Point turns off; transcript text is matched and dropped, never
 //! stored or logged here.
 
@@ -53,13 +54,14 @@ pub const MIN_HOLD: Duration = Duration::from_secs(1);
 pub const MAX_HOLD: Duration = Duration::from_secs(10);
 
 /// How far back the pointer history reaches. A phrase whose pointing word is
-/// older than this is dropped: it is too late to mean anything.
-pub const HISTORY_SPAN: Duration = Duration::from_secs(4);
+/// older than this is dropped: it is too late to mean anything. Long enough
+/// for a word at the start of a 3 s piece whose answer took a while.
+pub const HISTORY_SPAN: Duration = Duration::from_secs(10);
 /// The history's sampling interval (30 Hz).
 pub const SAMPLE_EVERY: Duration = Duration::from_millis(33);
 /// A sample this close to the spoken moment answers it.
 pub const MATCH_WINDOW: Duration = Duration::from_millis(100);
-const HISTORY_CAPACITY: usize = 128;
+const HISTORY_CAPACITY: usize = 320;
 
 pub const NO_SCREEN_REASON: &str = "Point needs a screen or window in the scene.";
 pub const HIDDEN_REASON: &str = "Point is off while the screen is hidden.";
@@ -1175,6 +1177,11 @@ impl PointControl {
     }
 
     #[cfg(test)]
+    pub fn push_pointer_for_test(&self, at: Instant, point: SourcePoint) {
+        self.lock().history.push(at, point);
+    }
+
+    #[cfg(test)]
     pub fn history_len(&self) -> usize {
         self.lock().history.sample_count()
     }
@@ -1552,22 +1559,22 @@ mod tests {
         let start = Instant::now();
         let mut history = PointerHistory::default();
         let mut at = start;
-        while at < start + Duration::from_secs(10) {
+        while at < start + Duration::from_secs(20) {
             history.push(at, pt(0.5, 0.5));
             at += Duration::from_millis(33);
         }
         let now = at;
         assert_eq!(
-            history.at(now - Duration::from_millis(4_100), now),
+            history.at(now - Duration::from_millis(10_100), now),
             PointerAt::TooLate
         );
         assert!(matches!(
-            history.at(now - Duration::from_millis(3_900), now),
+            history.at(now - Duration::from_millis(9_900), now),
             PointerAt::Found(_)
         ));
-        // Never more than 4 s of samples.
+        // Never more than 10 s of samples.
         assert!(
-            history.sample_count() <= 4_000 / 33 + 2,
+            history.sample_count() <= 10_000 / 33 + 2,
             "{}",
             history.sample_count()
         );

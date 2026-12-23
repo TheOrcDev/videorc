@@ -333,12 +333,26 @@ const NAMES_WORK: &str = " Naming things works.";
 /// Saying it is Premium while it goes through Sidekick's listening (D5).
 pub const PREMIUM_LINE: &str = "Saying \u{201c}look at this\u{201d} is part of Videorc Premium. The Point here key works without it.";
 pub const VIEW_PREMIUM: &str = "View Premium";
-pub const LISTENING_LINE: &str = "Listening while you record or go live.";
+/// The fast stream, which counts as live captions do. With captions on too it
+/// is the same stream, counted once.
+pub const LISTENING_LINE: &str = "Listening. This uses your captions minutes.";
+pub const STARTING_LINE: &str = "Getting ready to listen\u{2026}";
+/// The fast stream isn't there right now: Point listens in pieces.
+pub const MARKS_LATER_LINE: &str = "Listening. Marks come a few seconds later for now.";
+pub const MINUTES_USED_LINE: &str =
+    "Listening. This month's captions minutes are used up, so marks come a few seconds later.";
 
 /// What saying it can do now, in words; `None` while it just works quietly.
 pub fn hearing_line(hearing: &PointHearing) -> Option<String> {
     if hearing.on {
-        return Some(LISTENING_LINE.to_string());
+        let line = match hearing.reason_code.as_deref() {
+            None => LISTENING_LINE,
+            Some("starting") => STARTING_LINE,
+            Some("captions-minutes-used") => MINUTES_USED_LINE,
+            // A later backend's reason still never reads as plain listening.
+            Some(_) => MARKS_LATER_LINE,
+        };
+        return Some(line.to_string());
     }
     let line = match hearing.reason_code.as_deref() {
         None => return None,
@@ -351,6 +365,16 @@ pub fn hearing_line(hearing: &PointHearing) -> Option<String> {
         }
         Some("no-capture") => "Point listens once you record or go live.",
         Some("no-microphone") => "Choose a microphone so Point can hear you.",
+        Some("talk-show") => "Point can't hear you during a talk show.",
+        Some("listen-monthly-quota-exhausted") => {
+            "Point can't hear you for now: this month's listening minutes are used up. The Point here key still works."
+        }
+        Some("service-unavailable") => {
+            "Point can't hear you right now: Videorc AI is unavailable. The Point here key still works."
+        }
+        Some(code) if code.starts_with("audio-path") => {
+            "Point can't hear your microphone. Choose it again in Sources."
+        }
         Some(_) => {
             return Some(hearing.message.clone().unwrap_or_else(|| {
                 "Saying it isn't available right now. The Point here key still works.".to_string()
@@ -653,6 +677,39 @@ mod tests {
         assert_eq!(labels, ["2 s", "3 s", "5 s"]);
     }
 
+    /// W97: Point said "Listening" while nothing it heard could mark. Now
+    /// each way of listening has its own words, and off never reads as on.
+    #[test]
+    fn listening_says_which_way_and_never_more_than_is_true() {
+        let line = |hearing: Value| status_lines(Some(&ready(hearing)), false).join(" ");
+        assert_eq!(line(json!({ "on": true })), LISTENING_LINE);
+        assert!(LISTENING_LINE.contains("captions minutes"));
+        assert_eq!(
+            line(json!({ "on": true, "reasonCode": "starting" })),
+            STARTING_LINE
+        );
+        for code in ["marks-later", "something-new"] {
+            assert_eq!(
+                line(json!({ "on": true, "reasonCode": code })),
+                MARKS_LATER_LINE
+            );
+        }
+        let used = line(json!({ "on": true, "reasonCode": "captions-minutes-used" }));
+        assert!(used.contains("used up") && used.contains("later"));
+        for code in [
+            "no-capture",
+            "talk-show",
+            "listen-monthly-quota-exhausted",
+            "service-unavailable",
+            "audio-path-disconnected",
+        ] {
+            let off =
+                line(json!({ "on": false, "reasonCode": code, "message": "Sidekick can't." }));
+            assert!(!off.starts_with("Listening"), "{code}: {off}");
+            assert!(!off.contains("Sidekick"), "{code}: {off}");
+        }
+    }
+
     #[test]
     fn the_honest_lines() {
         // Premium: the Premium sentence, and the key still works.
@@ -749,6 +806,9 @@ mod tests {
             PREMIUM_LINE.to_string(),
             WAYLAND_LINE.to_string(),
             LISTENING_LINE.to_string(),
+            STARTING_LINE.to_string(),
+            MARKS_LATER_LINE.to_string(),
+            MINUTES_USED_LINE.to_string(),
             NAMES_LATER_LINE.to_string(),
             not_found_line("Save"),
             OUT_OF_TIME_LINE.to_string(),
@@ -765,6 +825,10 @@ mod tests {
             "signed-out",
             "no-capture",
             "no-microphone",
+            "talk-show",
+            "listen-monthly-quota-exhausted",
+            "service-unavailable",
+            "audio-path-stalled",
             "other",
         ] {
             every.extend(hearing_line(&PointHearing {

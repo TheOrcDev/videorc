@@ -3,7 +3,8 @@
 // An isolated profile, a debug build, the local transcription fake and local
 // FFmpeg sinks. It opens no real screen, camera, microphone or account and
 // goes live nowhere. The voice is a short spoken file played into the debug
-// microphone: it crosses the real audio bus and the listen-only stream, the
+// microphone: it crosses the real audio bus and the fast stream (with only
+// Point on: no captions, no Sidekick), the
 // fake service finds the speech in the sound it receives, and answers with
 // the words 0.8 s after they ended, once the pointer has already moved away.
 // So a mark in the right place proves the whole path and the pointer history.
@@ -17,6 +18,9 @@
 //   4 "never mind"        the ring goes at once
 //   5 Hide screen         the ring goes at once, no word or key brings one
 //                         while hidden, and Show doesn't put it back
+// Pass "pieces" (every platform) refuses the fast stream, as the service does
+// with its switch off or the month's minutes used up: "look at this" must
+// still mark, later, where the pointer was, and Point must say it is later.
 // Pass "window" (macOS) shares a fixture window with a Save and a Deploy
 // button and an error line:
 //   "the deploy button"     a ring around Deploy, not Save
@@ -170,6 +174,7 @@ try {
 
   await turnPointOn()
   report.passes.pattern = await patternPass()
+  report.passes.pieces = await piecesPass()
   failed = Object.values(report.passes).some((pass) => !pass.ok)
 } catch (error) {
   failed = true
@@ -284,6 +289,16 @@ function heard(on, what) {
   )
 }
 
+/** Plain "on": Point says why when its marks come late. */
+function heardOnTheStream() {
+  return waitFor(
+    () => ask('point.get'),
+    ({ hearing: { on, reasonCode } }) => on && !reasonCode,
+    'Point to listen on the fast stream',
+    20_000
+  )
+}
+
 // ------------------------------------------------------- pass: test pattern
 
 async function patternPass() {
@@ -297,7 +312,7 @@ async function patternPass() {
   const expected = []
   const checks = {}
 
-  await heard(true, 'Point to listen')
+  await heardOnTheStream()
   await sleep(1000) // A second of picture with no mark, in every file.
 
   await ask('point.set', { holdMs: HOLD_MS })
@@ -338,7 +353,7 @@ async function patternPass() {
   checks.bytesSentWithoutConsent = fake.state.audioBytes - sentBefore
   assert.equal(checks.bytesSentWithoutConsent, 0, 'sound left the computer without consent')
   await command('studio-ai-consent', { consent: true })
-  await heard(true, 'Point to listen again')
+  await heardOnTheStream()
 
   log('4 "never mind"')
   await ask('point.set', { holdMs: LONG_HOLD_MS })
@@ -364,6 +379,8 @@ async function patternPass() {
   await sleep(700)
 
   const files = await stopSession(session)
+  checks.piecesSent = fake.state.chunkRequests
+  assert.equal(checks.piecesSent, 0, 'sound went up in pieces beside the stream')
   const outputs = {}
   for (const [name, file] of Object.entries(files)) {
     outputs[name] = await judgeFile(name, file, expected, {
@@ -382,6 +399,64 @@ async function patternPass() {
   outputs.recording.failures.push(...quality.verdict.failures)
   outputs.recording.ok &&= quality.verdict.pass
   return { ok: Object.values(outputs).every((output) => output.ok), checks, outputs }
+}
+
+// ------------------------------------------ pass: no stream, only 3 s pieces
+
+async function piecesPass() {
+  const directory = join(outputRoot, 'pieces')
+  mkdirSync(directory, { recursive: true })
+  const { realtimeConnections } = fake.state
+  fake.state.realtimeAvailable = false
+  fake.state.realtimeFailureCode = 'captions-realtime-disabled'
+  const session = await startSession({
+    directory,
+    sources: { testPattern: true, microphoneId: MICROPHONE_ID }
+  })
+  const { hearing: said } = await waitFor(
+    () => ask('point.get'),
+    ({ hearing: { reasonCode } }) => reasonCode === 'marks-later',
+    'Point to say its marks come later',
+    20_000
+  )
+  assert.equal(said.on, true, 'Point must keep listening in pieces')
+  await sleep(1000)
+  await ask('point.set', { holdMs: HOLD_MS })
+  log('6 "look at this" with the fast stream refused')
+  const spot = { x: 0.25, y: 0.75 }
+  // The service gives no times, so the place comes from the voice's own.
+  fake.state.chunkFinals.push({ text: 'Okay, so look at this', segments: [] })
+  await pointer(spot)
+  await sleep(250)
+  const spoken = inject(session.sessionId)
+  const saidAt = Date.now()
+  await sleep(POINTER_LEAVES_AFTER_SECONDS * 1000)
+  await pointer(AWAY)
+  await marking(true, '"look at this" to mark from a piece')
+  const checks = { markAfterMs: Date.now() - saidAt }
+  await spoken
+  await marking(false, 'the ring to fade')
+  await sleep(500)
+  const files = await stopSession(session)
+  assert.equal(
+    fake.state.realtimeConnections,
+    realtimeConnections,
+    'a stream opened though the service refused it'
+  )
+  const expected = [
+    {
+      name: 'look at this, from a piece',
+      look: 'circle',
+      kind: 'circle',
+      ...spot,
+      minSeconds: HOLD_MS / 1000 - 0.1,
+      maxSeconds: HOLD_MS / 1000 + 0.7
+    }
+  ]
+  const outputs = {
+    recording: await judgeFile('recording', files.recording, expected, { directory, minMarks: 1 })
+  }
+  return { ok: outputs.recording.ok, checks, outputs }
 }
 
 /**
