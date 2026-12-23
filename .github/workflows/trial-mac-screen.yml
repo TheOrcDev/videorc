@@ -1,0 +1,35 @@
+# Trial (plan 283), never merged: may a hosted Mac record its own screen?
+name: Trial Mac screen
+on:
+  push:
+    branches: [trial/283-mac-runner-screen]
+permissions:
+  contents: read
+jobs:
+  screen:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: ScreenCaptureKit
+        run: |
+          sw_vers
+          swiftc -O scripts/trial/screen.swift -o "$RUNNER_TEMP/screen"
+          "$RUNNER_TEMP/screen" > "$RUNNER_TEMP/screen.log" 2>&1 &
+          sleep 12
+          cat "$RUNNER_TEMP/screen.log"
+      - name: FFmpeg's own grab, and the encoder
+        if: always()
+        run: |
+          command -v ffmpeg || brew install --quiet ffmpeg
+          ffmpeg -hide_banner -f avfoundation -list_devices true -i "" 2>&1 | grep -i "screen" || true
+          ("$RUNNER_TEMP/screen" > /dev/null 2>&1 &)
+          sleep 5
+          perl -e 'alarm 40; exec @ARGV' ffmpeg -hide_banner -v warning -f avfoundation -framerate 30 -i "Capture screen 0:none" -t 3 -c:v h264_videotoolbox -allow_sw 1 -b:v 8M -y "$RUNNER_TEMP/grab.mp4" || echo "grab failed"
+          ffprobe -v error -count_frames -show_entries stream=width,height,nb_read_frames -of csv "$RUNNER_TEMP/grab.mp4" || true
+          ffmpeg -v error -i "$RUNNER_TEMP/grab.mp4" -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG" -frames:v 1 -f null - 2>&1 | tail -2 || true
+          ffmpeg -hide_banner -i "$RUNNER_TEMP/grab.mp4" -vf "colorkey=0xff00ff:0.2:0,alphaextract,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -frames:v 1 -f null - 2>/dev/null | tail -1 || true
