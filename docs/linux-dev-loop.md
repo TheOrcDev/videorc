@@ -22,12 +22,17 @@ session. Corepack installs the repository's pinned pnpm 11.
 corepack enable
 corepack install
 pnpm install
-pnpm ffmpeg:fetch:linux   # pinned LGPL FFmpeg -> vendor/ffmpeg/linux-x64
+pnpm ffmpeg:fetch:linux   # trimmed LGPL FFmpeg source build -> vendor/ffmpeg/linux-x64
 ```
 
-The fetch step verifies the SHA-256, executes the binary, and fails closed
-unless the build is LGPL-only with VAAPI and OpenH264 and without x264, x265,
-or fdk-aac. Dev mode wires the vendored `ffmpeg`/`ffprobe` in automatically
+Building trimmed Linux FFmpeg needs `gcc`, `g++`, `make`, `pkg-config`,
+`libva-dev`, `libdrm-dev`, `libpulse-dev`, `meson`, and `ninja-build` (`nasm`
+is used when installed, or built from the pinned source tarball in
+`vendor/ffmpeg/trimmed-pin.json`). The script verifies every tarball SHA-256,
+reuses the staged bundle when the recipe SHA-256 matches, executes the binary,
+and fails closed unless the build is LGPL-only with VAAPI, OpenH264, `dav1d`,
+and every allowlisted component and zero unbundled `DT_NEEDED` libraries. Dev
+mode wires the vendored `ffmpeg`/`ffprobe` in automatically
 (`resolvePackagedFfmpegBinDir` in `apps/desktop/src/main/index.ts`).
 
 ### Device access

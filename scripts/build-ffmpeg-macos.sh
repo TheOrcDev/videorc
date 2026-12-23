@@ -141,6 +141,7 @@ if ! "${INSTALL_DIR}/bin/ffmpeg" -hide_banner -protocols 2>/dev/null | grep -qw 
   echo "Refusing to stage FFmpeg build: tls protocol is missing." >&2
   exit 1
 fi
+node "${REPO_ROOT}/scripts/lib/ffmpeg-trimmed-flags.mjs" --platform macos --verify-binary "${INSTALL_DIR}/bin/ffmpeg"
 # Fail closed on the 0.38.4 class: both tools must start on MACOS_TARGET.
 node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${INSTALL_DIR}/bin/ffmpeg" "${INSTALL_DIR}/bin/ffprobe"
 for tool in ffmpeg ffprobe; do

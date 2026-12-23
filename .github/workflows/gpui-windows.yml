@@ -61,7 +61,7 @@ jobs:
           path: |
             vendor/ffmpeg/_src
             vendor/ffmpeg/windows-x64
-          key: windows-ffmpeg-trimmed-${{ hashFiles('vendor/ffmpeg/trimmed-pin.json', 'vendor/ffmpeg/windows-capture-pin.json', 'scripts/lib/ffmpeg-trimmed-flags.mjs', 'scripts/build-ffmpeg-windows.sh', 'scripts/build-ffmpeg-capture-windows.sh') }}
+          key: windows-ffmpeg-trimmed-${{ hashFiles('vendor/ffmpeg/trimmed-pin.json', 'vendor/ffmpeg/windows-capture-pin.json', 'scripts/lib/ffmpeg-trimmed-flags.mjs', 'scripts/build-ffmpeg-windows.sh', 'scripts/build-ffmpeg-windows.mjs', 'scripts/build-ffmpeg-capture-windows.sh') }}
 
       - name: Set up Rust
         shell: pwsh
@@ -103,6 +103,9 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-cmake
 
       - name: Fetch pinned FFmpeg and build the capture worker
         id: ffmpeg

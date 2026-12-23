@@ -4,11 +4,12 @@
 # scripts/build-ffmpeg-capture-windows.sh).
 #
 # Uses Windows Schannel for TLS/rtmps (no OpenSSL needed), MediaFoundation for
-# h264_mf/hevc_mf, DirectShow/gdigrab for capture, and statically linked zlib +
-# Cisco OpenH264 (BSD-2-Clause), linked with `-static` so ffmpeg.exe and
-# ffprobe.exe import ONLY Windows system DLLs (W199 PE import gate).
-# Preserves any existing `bin/ffmpeg-capture.exe` and `capture/` inside
-# `vendor/ffmpeg/windows-x64`.
+# h264_mf/hevc_mf, Direct3D 11 (`ddagrab` + D3D11VA), Intel oneVPL (`libvpl` for
+# `h264_qsv`), DirectShow/gdigrab for capture, and statically linked zlib +
+# Cisco OpenH264 (BSD-2-Clause) + VideoLAN dav1d (BSD-2-Clause), linked with
+# `-static` so ffmpeg.exe and ffprobe.exe import ONLY Windows system DLLs
+# (W199 PE import gate). Preserves any existing `bin/ffmpeg-capture.exe` and
+# `capture/` inside `vendor/ffmpeg/windows-x64`.
 set -euo pipefail
 
 [[ "${MSYSTEM:-}" == UCRT64 ]] || { echo 'Use MSYS2 UCRT64 to build trimmed Windows FFmpeg.' >&2; exit 1; }
@@ -39,6 +40,14 @@ OPENH264_VERSION="$(pin_field openh264.version)"
 OPENH264_URL="$(pin_field openh264.url)"
 OPENH264_SHA="$(pin_field openh264.sha256)"
 
+DAV1D_VERSION="$(pin_field dav1d.version)"
+DAV1D_URL="$(pin_field dav1d.url)"
+DAV1D_SHA="$(pin_field dav1d.sha256)"
+
+LIBVPL_VERSION="$(pin_field libvpl.version)"
+LIBVPL_URL="$(pin_field libvpl.url)"
+LIBVPL_SHA="$(pin_field libvpl.sha256)"
+
 ZLIB_VERSION="$(pin_field zlib.version)"
 ZLIB_URL="$(pin_field zlib.url)"
 ZLIB_SHA="$(pin_field zlib.sha256)"
@@ -55,8 +64,15 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { parsePe, runtimeProblems } from './scripts/lib/windows-pe-imports.mjs'
 import { probeWindowsFfmpegCapabilities } from './scripts/lib/windows-ffmpeg-capabilities.mjs'
+import { verifyTrimmedRuntimeCapabilities } from './scripts/lib/ffmpeg-trimmed-flags.mjs'
 
 const [ffmpegExe, ffprobeExe] = process.argv.slice(2)
+const run = (flag) =>
+  execFileSync(ffmpegExe, ['-hide_banner', flag], {
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
 const cap = probeWindowsFfmpegCapabilities(ffmpegExe, { execFileSync })
 if (!cap.ok) {
   throw new Error(`Windows FFmpeg capability gate failed: missing ${cap.missing.join(', ')}`)
@@ -65,6 +81,19 @@ const version = execFileSync(ffmpegExe, ['-version'], { encoding: 'utf8' })
 if (/--enable-(?:gpl|nonfree)/.test(version)) {
   throw new Error('Refusing GPL/nonfree Windows FFmpeg build')
 }
+if (version.includes('--disable-x86asm')) {
+  throw new Error('Refusing Windows FFmpeg built with --disable-x86asm')
+}
+verifyTrimmedRuntimeCapabilities({
+  platform: 'windows',
+  encodersOutput: run('-encoders'),
+  decodersOutput: run('-decoders'),
+  filtersOutput: run('-filters'),
+  muxersOutput: run('-muxers'),
+  demuxersOutput: run('-demuxers'),
+  bitstreamFiltersOutput: run('-bsfs'),
+  protocolsOutput: run('-protocols')
+})
 execFileSync(
   ffmpegExe,
   [
@@ -77,7 +106,7 @@ execFileSync(
   { stdio: ['ignore', 'ignore', 'pipe'] }
 )
 execFileSync(ffprobeExe, ['-version'], { stdio: ['ignore', 'ignore', 'pipe'] })
-const forbiddenMinGW = /^(?:libgcc_s|libstdc\+\+|libwinpthread|zlib1|libopenh264)/i
+const forbiddenMinGW = /^(?:libgcc_s|libstdc\+\+|libwinpthread|zlib1|libopenh264|libdav1d|libvpl)/i
 for (const bin of [ffmpegExe, ffprobeExe]) {
   const parsed = parsePe(readFileSync(bin))
   const probs = runtimeProblems(bin, parsed, { forbidVcRuntime: true, forbidUcrtApiSets: false })
@@ -94,6 +123,13 @@ if [[ "${FORCE}" != "1" ]] && verify_staged_bundle >/dev/null 2>&1; then
   echo "Pinned trimmed Windows FFmpeg already verified at ${OUT_DIR}/bin/ffmpeg.exe"
   exit 0
 fi
+
+for tool in nasm meson ninja cmake pkgconf; do
+  if ! command -v "${tool}" >/dev/null 2>&1; then
+    echo "build-ffmpeg-windows: missing MSYS2 UCRT64 tool '${tool}' (install mingw-w64-ucrt-x86_64-{gcc,pkgconf,nasm,meson,ninja,cmake})." >&2
+    exit 1
+  fi
+done
 
 download_pinned() {
   local url="$1"
@@ -118,10 +154,14 @@ download_pinned() {
 
 FFMPEG_TAR="${SRC_DIR}/ffmpeg-${FFMPEG_VERSION}.tar.xz"
 OPENH264_TAR="${SRC_DIR}/openh264-${OPENH264_VERSION}.tar.gz"
+DAV1D_TAR="${SRC_DIR}/dav1d-${DAV1D_VERSION}.tar.xz"
+LIBVPL_TAR="${SRC_DIR}/libvpl-${LIBVPL_VERSION}.tar.gz"
 ZLIB_TAR="${SRC_DIR}/zlib-${ZLIB_VERSION}.tar.gz"
 
 download_pinned "${FFMPEG_URL}" "${FFMPEG_SHA}" "${FFMPEG_TAR}"
 download_pinned "${OPENH264_URL}" "${OPENH264_SHA}" "${OPENH264_TAR}"
+download_pinned "${DAV1D_URL}" "${DAV1D_SHA}" "${DAV1D_TAR}"
+download_pinned "${LIBVPL_URL}" "${LIBVPL_SHA}" "${LIBVPL_TAR}"
 download_pinned "${ZLIB_URL}" "${ZLIB_SHA}" "${ZLIB_TAR}"
 
 rm -rf "${BUILD_ROOT}"
@@ -175,7 +215,68 @@ Cflags: -I\${includedir}
 PC
 )
 
-# 3. Trimmed static LGPL FFmpeg 8.1.2
+# 3. Static dav1d (BSD-2-Clause, software AV1 decoder with NASM SIMD)
+echo "[build-ffmpeg-windows] building static dav1d ${DAV1D_VERSION}"
+tar -xJf "${DAV1D_TAR}" -C "${BUILD_ROOT}"
+(
+  cd "${BUILD_ROOT}/dav1d-${DAV1D_VERSION}"
+  CFLAGS="-O2 -ffunction-sections -fdata-sections -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00" \
+    meson setup build \
+      --default-library=static \
+      --buildtype=release \
+      --prefix="${DEPS_WIN}" \
+      --libdir=lib \
+      -Denable_tools=false \
+      -Denable_tests=false \
+      -Denable_examples=false \
+      -Denable_docs=false \
+      -Denable_asm=true >/dev/null
+  ninja -C build -j"${JOBS}" >/dev/null
+  ninja -C build install >/dev/null
+  cat > "${DEPS_PREFIX}/lib/pkgconfig/dav1d.pc" <<PC
+prefix=${DEPS_WIN}
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: libdav1d
+Description: AV1 decoding library
+Version: ${DAV1D_VERSION}
+Libs: -L\${libdir} -ldav1d
+Cflags: -I\${includedir}
+PC
+)
+
+# 4. Static Intel oneVPL dispatcher (MIT, for h264_qsv)
+echo "[build-ffmpeg-windows] building static libvpl ${LIBVPL_VERSION}"
+tar -xzf "${LIBVPL_TAR}" -C "${BUILD_ROOT}"
+(
+  cd "${BUILD_ROOT}/libvpl-${LIBVPL_VERSION}"
+  cmake -S . -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DBUILD_TESTS=OFF \
+    -DBUILD_EXAMPLES=OFF \
+    -DINSTALL_EXAMPLES=OFF \
+    -DCMAKE_INSTALL_PREFIX="${DEPS_WIN}" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_C_FLAGS="-O2 -ffunction-sections -fdata-sections -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00" \
+    -DCMAKE_CXX_FLAGS="-O2 -ffunction-sections -fdata-sections -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00" >/dev/null
+  ninja -C build -j"${JOBS}" >/dev/null
+  ninja -C build install >/dev/null
+  cat > "${DEPS_PREFIX}/lib/pkgconfig/vpl.pc" <<PC
+prefix=${DEPS_WIN}
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: Intel(R) Video Processing Library
+Description: Accelerated video decode, encode, and frame processing capabilities on Intel(R) GPUs
+Version: ${LIBVPL_VERSION}
+Libs: -L\${libdir} -lvpl -lstdc++ -lole32 -lgdi32 -luuid -ladvapi32
+Cflags: -I\${includedir} -I\${includedir}/vpl
+PC
+)
+
+# 5. Trimmed static LGPL FFmpeg 8.1.2
 echo "[build-ffmpeg-windows] configuring and building trimmed LGPL FFmpeg ${FFMPEG_VERSION}"
 tar -xJf "${FFMPEG_TAR}" -C "${BUILD_ROOT}"
 FFMPEG_SRC="${BUILD_ROOT}/ffmpeg-${FFMPEG_VERSION}"
@@ -215,6 +316,8 @@ cp "${FFMPEG_SRC}/COPYING.LGPLv2.1" "${OUT_DIR}/licenses/COPYING.LGPLv2.1"
 cp "${FFMPEG_SRC}/COPYING.LGPLv3" "${OUT_DIR}/licenses/COPYING.LGPLv3"
 cp "${FFMPEG_SRC}/LICENSE.md" "${OUT_DIR}/licenses/LICENSE-FFmpeg.md"
 cp "${BUILD_ROOT}/openh264-${OPENH264_VERSION}/LICENSE" "${OUT_DIR}/licenses/LICENSE-OpenH264-BSD-2-Clause.txt"
+cp "${BUILD_ROOT}/dav1d-${DAV1D_VERSION}/COPYING" "${OUT_DIR}/licenses/LICENSE-dav1d-BSD-2-Clause.txt"
+cp "${BUILD_ROOT}/libvpl-${LIBVPL_VERSION}/LICENSE" "${OUT_DIR}/licenses/LICENSE-libvpl-MIT.txt"
 cp "${BUILD_ROOT}/zlib-${ZLIB_VERSION}/LICENSE" "${OUT_DIR}/licenses/LICENSE-zlib.txt"
 
 cat > "${OUT_DIR}/NOTICE.txt" <<NOTICE
@@ -223,6 +326,8 @@ source without --enable-gpl and without --enable-nonfree (LGPL v2.1+).
 
 Statically linked third-party libraries:
 - OpenH264 ${OPENH264_VERSION} (BSD-2-Clause): licenses/LICENSE-OpenH264-BSD-2-Clause.txt
+- dav1d ${DAV1D_VERSION} (BSD-2-Clause): licenses/LICENSE-dav1d-BSD-2-Clause.txt
+- Intel libvpl ${LIBVPL_VERSION} (MIT): licenses/LICENSE-libvpl-MIT.txt
 - zlib ${ZLIB_VERSION} (zlib): licenses/LICENSE-zlib.txt
 NOTICE
 
@@ -232,6 +337,8 @@ Videorc trimmed recipe SHA-256: ${RECIPE_SHA}
 
 FFmpeg ${FFMPEG_VERSION}: ${FFMPEG_URL} (SHA-256 ${FFMPEG_SHA})
 OpenH264 ${OPENH264_VERSION}: ${OPENH264_URL} (SHA-256 ${OPENH264_SHA})
+dav1d ${DAV1D_VERSION}: ${DAV1D_URL} (SHA-256 ${DAV1D_SHA})
+libvpl ${LIBVPL_VERSION}: ${LIBVPL_URL} (SHA-256 ${LIBVPL_SHA})
 zlib ${ZLIB_VERSION}: ${ZLIB_URL} (SHA-256 ${ZLIB_SHA})
 
 Build script: scripts/build-ffmpeg-windows.sh
