@@ -16,13 +16,19 @@ const FLASH_TIMEOUT_MS = 1500
 /**
  * Launches one fixture app and resolves once it printed its ready line.
  * @param {{key:string,name:string,executablePath:string,bundleId?:string,color?:string}} app
- * @param {{x:number,y:number,width?:number,height?:number,onLine?:(line:string)=>void}} placement
+ * @param {{x:number,y:number,width?:number,height?:number,args?:string[],onLine?:(line:string)=>void}} placement
  */
-export function launchFixtureApp(app, { x, y, width = 1280, height = 720, onLine } = {}) {
+export function launchFixtureApp(
+  app,
+  { x, y, width = 1280, height = 720, args = [], onLine } = {}
+) {
   return new Promise((resolveLaunch, rejectLaunch) => {
     const child = spawn(
       app.executablePath,
-      ['--width', String(width), '--height', String(height), '--x', String(x), '--y', String(y)],
+      [
+        ...['--width', String(width), '--height', String(height)],
+        ...['--x', String(x), '--y', String(y), ...args]
+      ],
       { stdio: ['ignore', 'pipe', 'pipe'] }
     )
     const fixture = {

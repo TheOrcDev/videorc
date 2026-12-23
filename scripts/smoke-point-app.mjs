@@ -39,24 +39,29 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
+import { buildFixtureApps } from './fixtures/build-fixture-apps.mjs'
 import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import { probeVideoSize, saveFramePng } from './lib/camera-background-leak.mjs'
 import { startFakeCaptionService } from './lib/fake-caption-service.mjs'
+import { launchFixtureApp, stopFixtureApp } from './lib/fixture-app-process.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { waitForOwnedTcpListener } from './lib/live-control-recycle-smoke.mjs'
 import {
+  POINT_PANEL,
   createSpeechOnset,
   judgeMarks,
   marksFromFrames,
   readMark
 } from './lib/point-smoke-gate.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
+import { takeSiblingPaths } from './lib/separate-source-take-gates.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
+import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
@@ -175,6 +180,7 @@ try {
   await turnPointOn()
   report.passes.pattern = await patternPass()
   report.passes.pieces = await piecesPass()
+  report.passes.window = await windowPass()
   failed = Object.values(report.passes).some((pass) => !pass.ok)
 } catch (error) {
   failed = true
@@ -196,6 +202,8 @@ if (failed) {
   console.error('smoke:point FAILED')
   process.exit(1)
 }
+const skipped = Object.entries(report.passes).filter(([, pass]) => pass.skipped)
+for (const [name, pass] of skipped) console.log(`SKIP smoke:point ${name}: ${pass.skipped}`)
 console.log('smoke:point PASS')
 
 // ---------------------------------------------------------------- the app
@@ -459,6 +467,161 @@ async function piecesPass() {
   return { ok: outputs.recording.ok, checks, outputs }
 }
 
+// ---------------------------------------- pass: a shared window with names
+
+/** The panel sits whole in the vertical picture, over its middle band. */
+const inVertical = (place) => {
+  const band = (VERTICAL_VIDEO.width * 9) / 16 / VERTICAL_VIDEO.height
+  const y = (value) => 0.5 + (value - 0.5) * band
+  return {
+    ...place,
+    ...(typeof place.y === 'number' ? { y: y(place.y) } : {}),
+    ...(place.size ? { size: { w: place.size.w, h: place.size.h * band } } : {})
+  }
+}
+
+async function windowPass() {
+  if (process.platform !== 'darwin') return { ok: true, skipped: 'the test window is a macOS app' }
+  const directory = join(outputRoot, 'window')
+  mkdirSync(directory, { recursive: true })
+  const { apps } = buildFixtureApps({ outputDir: join(outputRoot, 'fixture-apps') })
+  const panel = await launchFixtureApp(apps.alpha, { x: 60, y: 60, args: ['--panel', 'point'] })
+  try {
+    const { devices } = await ask('devices.list', { ffmpegPath })
+    const shared = devices.find(({ id }) => id === panel.windowId)
+    if (shared?.status !== 'available') {
+      const ungranted = devices.some(
+        ({ kind, status }) => /^(screen|window)$/.test(kind) && status === 'permission-required'
+      )
+      if (ungranted) return { ok: true, skipped: 'the dev app has no Screen Recording grant' }
+      throw new Error(`the test window is not offered: ${JSON.stringify(shared ?? null)}`)
+    }
+    const named = await namesInWindow(directory, panel.windowId)
+    const screenFile = await screenFileHasNoMark(directory, panel.windowId)
+    const outputs = { ...named, ...screenFile }
+    return { ok: Object.values(outputs).every((output) => output.ok), outputs }
+  } finally {
+    await stopFixtureApp(panel)
+  }
+}
+
+async function namesInWindow(directory, windowId) {
+  const { save, deploy, error } = POINT_PANEL
+  fake.state.realtimeAvailable = true
+  const session = await startSession({
+    directory,
+    sources: { windowId, microphoneId: MICROPHONE_ID }
+  })
+  const { sessionId } = session
+  await heardOnTheStream()
+  await sleep(1500)
+  await ask('point.set', { holdMs: HOLD_MS })
+  const wholeMark = { minSeconds: HOLD_MS / 1000 - 0.1, maxSeconds: HOLD_MS / 1000 + 0.7 }
+  const expected = []
+  const spoken = async (name, text, at, mark) => {
+    log(`7 ${name}`)
+    await say(sessionId, text, { at })
+    await marking(true, `${name} to mark`)
+    expected.push({ name, ...mark })
+    await marking(false, 'the mark to fade')
+    await sleep(500)
+  }
+
+  // The pointer is on Save, so only the name can put the ring on Deploy.
+  await spoken('"the deploy button"', 'Okay, so the deploy button', save, {
+    look: 'circle',
+    kind: 'box',
+    x: deploy.x,
+    y: deploy.y,
+    ...wholeMark
+  })
+
+  log('8 a button that is not there')
+  const before = events.length
+  await say(sessionId, 'Okay, so the frobnicate button', { at: save })
+  const missing = await waitFor(
+    () => events.slice(before).find(({ event }) => event === 'point.notFound'),
+    Boolean,
+    'the private "Didn\'t find"'
+  )
+  assert.match(missing.payload.words, /frobnicate/i)
+  assert.equal((await ask('point.get')).marking, false, 'a name that is not there marked')
+  await sleep(500)
+
+  await spoken('"highlight the error"', 'Okay, so highlight the error', save, {
+    look: 'highlight',
+    ...error,
+    ...wholeMark
+  })
+  await spoken('"zoom in on this"', 'Okay, so zoom in on this', deploy, {
+    look: 'zoom',
+    zoom: 2,
+    x: null,
+    y: null,
+    minSeconds: HOLD_MS / 1000 - 0.6,
+    maxSeconds: HOLD_MS / 1000 + 1.2
+  })
+
+  await ask('point.set', { holdMs: LONG_HOLD_MS })
+  expected.push(await hideMidMark(sessionId, { x: 0.5, y: 0.5 }))
+  await sleep(700)
+
+  const outputs = {}
+  for (const [name, file] of Object.entries(await stopSession(session))) {
+    const places = name === 'stream-vertical' ? expected.map(inVertical) : expected
+    outputs[name] = await judgeFile(name, file, places, {
+      directory,
+      deployWidth: deploy.width,
+      tail: name === 'clip',
+      minMarks: name === 'clip' ? 2 : places.length
+    })
+  }
+  return outputs
+}
+
+/** Decision D6: the separate Screen file stays clean of what Point draws. */
+async function screenFileHasNoMark(directory, windowId) {
+  log('9 the Screen file')
+  const session = await startSession({
+    directory,
+    sources: { windowId, cameraId: FIXTURE_CAMERA_ID, microphoneId: MICROPHONE_ID },
+    layoutPreset: 'screen-camera',
+    separateFiles: true
+  })
+  await waitFor(
+    () => ask('point.get'),
+    (status) => status.available,
+    'the Point here key to work',
+    20_000
+  )
+  await sleep(1500)
+  await ask('point.set', { holdMs: HOLD_MS })
+  const spot = { x: 0.3, y: 0.5 }
+  await pointer(spot)
+  await sleep(150)
+  await ask('point.mark')
+  await marking(true, 'the key to mark')
+  await marking(false, 'the ring to fade')
+  await sleep(500)
+  const { recording } = await stopSession(session)
+  const { screen } = takeSiblingPaths(recording)
+  // The app exports the finished video first and the separate files after it.
+  await waitFor(() => existsSync(screen), Boolean, 'the Screen file', 60_000)
+  await sleep(1000)
+  const ring = {
+    name: 'Point here',
+    look: 'circle',
+    kind: 'circle',
+    ...spot,
+    minSeconds: HOLD_MS / 1000 - 0.1,
+    maxSeconds: HOLD_MS / 1000 + 0.7
+  }
+  return {
+    combined: await judgeFile('combined', recording, [ring], { directory }),
+    'screen-file': await judgeFile('screen-file', screen, [], { directory })
+  }
+}
+
 /**
  * A long mark, then Hide screen: it goes at once, neither the key nor a
  * phrase brings one while hidden, and Show doesn't put it back.
@@ -497,9 +660,14 @@ async function hideMidMark(sessionId, spot) {
 
 // ---------------------------------------------------------------- sessions
 
-async function startSession({ directory, sources, separateFiles = false }) {
+async function startSession({
+  directory,
+  sources,
+  layoutPreset = 'screen-only',
+  separateFiles = false
+}) {
   const layout = {
-    layoutPreset: 'screen-only',
+    layoutPreset,
     cameraTransformMode: 'preset',
     cameraTransform: null,
     cameraCorner: 'bottom-right',
@@ -616,9 +784,9 @@ async function stopSession({ started, sinks }) {
 
 // ----------------------------------------------------------- finished files
 
-async function judgeFile(name, file, expected, { directory, ...options }) {
+async function judgeFile(name, file, expected, { directory, deployWidth, ...options }) {
   const highlights = expected.filter(({ look }) => look === 'highlight')
-  const readings = await readFrames(file, (frame) => readMark(frame, { highlights }))
+  const readings = await readFrames(file, (frame) => readMark(frame, { highlights, deployWidth }))
   const judged = judgeMarks(marksFromFrames(readings, { fps: FPS }), expected, options)
   const evidence = []
   for (const [index, mark] of judged.marks.entries()) {

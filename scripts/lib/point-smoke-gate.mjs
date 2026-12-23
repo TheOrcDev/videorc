@@ -24,10 +24,23 @@ export const POINT_GATE = Object.freeze({
   minRingPixels: 0.35,
   /** The dim outside a Highlight, as light kept, and how far off it may be. */
   dimTolerance: 0.1,
+  /** How far the measured zoom may be from the one asked for. */
+  zoomTolerance: 0.15,
   /** A gap this short inside one mark is a decode or scan miss, not its end. */
   maxGapSeconds: 0.1,
   /** Shorter than this is still a mark: nothing is ignored for being brief. */
   easeSeconds: 0.45
+})
+
+/**
+ * The panel `fixtures/fixture-window.swift --panel point` draws, as middles
+ * and sizes in shares of the window. The error's size is its text with the
+ * space Point leaves around a named thing.
+ */
+export const POINT_PANEL = Object.freeze({
+  save: Object.freeze({ x: 0.26, y: 0.34 }),
+  deploy: Object.freeze({ x: 0.7, y: 0.34, width: 0.16 }),
+  error: Object.freeze({ x: 0.5, y: 0.7, size: Object.freeze({ w: 0.4, h: 0.085 }) })
 })
 
 const scaleFor = (width, height) => Math.min(4, Math.max(0.25, Math.min(width, height) / 1080))
@@ -245,17 +258,42 @@ export function isHighlight(sides, gate = POINT_GATE) {
   return kept.length >= 2 && kept.every((light) => Math.abs(light - DIM_KEEPS) <= gate.dimTolerance)
 }
 
+/** The Deploy button's green, the panel's only one; dimmed, it is not. */
+export function isDeployGreen(r, g, b) {
+  return g >= 110 && g - r >= 60 && g - b >= 30
+}
+
+/**
+ * How many times bigger the Deploy button is than `width` (a share of the
+ * canvas), or null when it can't be seen.
+ */
+export function deployZoom({ width, height, rgb }, share) {
+  const xs = []
+  for (let y = 0, at = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1, at += 3) {
+      if (isDeployGreen(rgb[at], rgb[at + 1], rgb[at + 2])) xs.push(x)
+    }
+  }
+  if (xs.length < width * height * 0.0005) return null
+  xs.sort((a, b) => a - b)
+  const at = (place) => xs[Math.min(xs.length - 1, Math.floor(xs.length * place))]
+  return (at(0.996) - at(0.004) + 1) / width / share
+}
+
 /**
  * What one picture shows: `ring`, a `highlight` at one of the spots a
- * Highlight is expected at, or nothing.
+ * Highlight is expected at, a `zoom` (with `deployWidth`, the button's share
+ * of the canvas unzoomed), or nothing.
  */
-export function readMark(frame, { highlights = [], gate = POINT_GATE } = {}) {
+export function readMark(frame, { highlights = [], deployWidth, gate = POINT_GATE } = {}) {
   const ring = findRing(frame, gate)
   if (ring) return { look: 'circle', ...ring }
   for (const spot of highlights) {
     if (isHighlight(dimAround(frame, spot), gate))
       return { look: 'highlight', x: spot.x, y: spot.y }
   }
+  const zoom = deployWidth ? deployZoom(frame, deployWidth) : null
+  if (zoom !== null && zoom >= 1.25) return { look: 'zoom', x: 0.5, y: 0.5, zoom }
   return null
 }
 
@@ -291,6 +329,7 @@ export function marksFromFrames(readings, { fps, gate = POINT_GATE }) {
     ...(seen[0].box
       ? { box: { w: median(seen.map((o) => o.box.w)), h: median(seen.map((o) => o.box.h)) } }
       : {}),
+    ...(seen[0].zoom ? { zoom: median(seen.map((one) => one.zoom)) } : {}),
     frames: seen.length,
     startsAt: firstFrame / fps,
     seconds: (lastFrame - firstFrame + 1) / fps,
@@ -305,7 +344,7 @@ const describe = (mark) =>
 /**
  * The marks in a file against the ones asked for, in order. Each expected
  * mark has `name`, `look`, `x`, `y` (null: not checked), `minSeconds` and
- * `maxSeconds`. A Clips save keeps the end of a session, so `tail: true`
+ * `maxSeconds`, and a zoom its `zoom`. A Clips save keeps the end of a session, so `tail: true`
  * takes the last marks of the list and lets the first of them be cut short.
  * Anything on the picture nobody asked for fails.
  */
@@ -341,6 +380,8 @@ export function judgeMarks(
           `${want.name}: ${axis} is ${mark[axis].toFixed(3)}, ${(off * 100).toFixed(1)} % of the canvas from ${want[axis].toFixed(3)}`
         )
     }
+    if (want.zoom && Math.abs((mark.zoom ?? 1) - want.zoom) > gate.zoomTolerance)
+      failures.push(`${want.name}: ${(mark.zoom ?? 1).toFixed(2)} times the size, not ${want.zoom}`)
     const mayBeShort = mark.cut || (tail && index === 0)
     if (!mayBeShort && mark.seconds < want.minSeconds)
       failures.push(

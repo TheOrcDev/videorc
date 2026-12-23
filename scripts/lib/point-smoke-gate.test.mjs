@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  POINT_PANEL,
   RING_ACCENT,
   createSpeechOnset,
+  deployZoom,
   dimAround,
   findRing,
   highlightSize,
@@ -202,4 +204,31 @@ test('the speech onset is the stream time of the first loud 20 ms after arming',
   onset.push(sound(0.3, 0.3))
   assert.equal(onset.startedAt, 1.5)
   assert.ok(Math.abs(onset.secondsReceived - 2.1) < 1e-9)
+})
+
+/** The panel's Deploy button, `times` its size around its own middle. */
+const deployAt =
+  (times, keeps = 1) =>
+  (x, y) => {
+    const { x: cx, y: cy, width } = POINT_PANEL.deploy
+    const [w, h] = [width * times * WIDTH, 0.12 * times * HEIGHT]
+    const inside = Math.abs(x - cx * WIDTH) <= w / 2 && Math.abs(y - cy * HEIGHT) <= h / 2
+    return (inside ? [31, 157, 85] : [236, 238, 242]).map((channel) => channel * keeps)
+  }
+
+test('the zoom is read from the size of the Deploy button', () => {
+  const options = { deployWidth: POINT_PANEL.deploy.width }
+  assert.equal(readMark(picture(deployAt(1)), options), null)
+  const seen = readMark(picture(deployAt(2)), options)
+  assert.equal(seen.look, 'zoom')
+  assert.ok(Math.abs(seen.zoom - 2) < 0.03, String(seen.zoom))
+  // Dimmed by a Highlight the button can't be measured, and no zoom is read.
+  assert.equal(deployZoom(picture(deployAt(1, 0.6)), POINT_PANEL.deploy.width), null)
+  const marks = marksFromFrames(frames([10, null], [60, seen], [10, null]), { fps: 30 })
+  const zoomed = { ...want('zoom', null, null), look: 'zoom', kind: undefined, minSeconds: 1.5 }
+  assert.deepEqual(judgeMarks(marks, [{ ...zoomed, zoom: 2 }]).failures, [])
+  assert.match(
+    judgeMarks(marks, [{ ...zoomed, zoom: 1.5 }]).failures.join(),
+    /1\.99 times the size, not 1\.5/
+  )
 })
