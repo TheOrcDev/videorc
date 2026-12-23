@@ -41,7 +41,7 @@ pub fn status_line(model: &Model, lit: bool) -> &'static str {
     } else if model.status().hold.is_some() {
         "Hidden until you stop: this quality can't leave the outline out."
     } else if !model.has_screen() {
-        "Add a screen or window to the scene to use it."
+        "Show a screen or window in the scene to use it."
     } else if model.status().enabled && model.status().spots.is_empty() {
         "Your camera isn't covering the screen right now."
     } else if model.wanted() {
@@ -59,7 +59,7 @@ mod tests {
     #[test]
     fn the_line_says_what_is_true_now() {
         let mut model = Model::new(true);
-        assert!(status_line(&model, false).starts_with("Add a screen"));
+        assert!(status_line(&model, false).starts_with("Show a screen"));
         model.set_capture(CaptureView {
             live: true,
             source_id: Some("screen:1".into()),
@@ -68,7 +68,7 @@ mod tests {
         // Screen is off in the scene, and its capture still runs.
         for on in [true, false] {
             model.set_on(on);
-            assert!(status_line(&model, false).starts_with("Add a screen"));
+            assert!(status_line(&model, false).starts_with("Show a screen"));
         }
         model.set_on(true);
         model.set_scene_shows_screen(true);

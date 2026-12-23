@@ -37,7 +37,8 @@ pub fn from_stored(value: Option<&str>) -> bool {
 }
 
 /// Whether the scene a capture config describes shows a screen or a window: its
-/// layout draws one, and one is picked.
+/// layout draws one, one is picked, and it is neither off nor hidden in the
+/// scene. A leftover `testPattern` doesn't count: a picked screen wins over it.
 pub fn scene_shows_screen(config: &serde_json::Value) -> bool {
     let picked = |key: &str| {
         config["sources"][key]
@@ -45,6 +46,8 @@ pub fn scene_shows_screen(config: &serde_json::Value) -> bool {
             .is_some_and(|id| !id.trim().is_empty())
     };
     crate::scenes::v2::layout_shows_screen(&config["layout"])
+        && config["layout"]["sourceVisibility"]["capture"] != false
+        && config["sources"]["captureOff"] != true
         && (picked("screenId") || picked("windowId"))
 }
 
@@ -83,6 +86,32 @@ mod tests {
         assert!(!shows("screen-camera", json!({ "screenId": null })));
         // The Camera only scene keeps the picked screen, and doesn't draw it.
         assert!(!shows("camera-only", json!({ "screenId": "screen:1" })));
+        // Off during a session, before the picked screen is cleared.
+        assert!(!shows(
+            "screen-camera",
+            json!({ "screenId": "screen:1", "captureOff": true })
+        ));
+        // The backend draws the picked screen, whatever this flag still says.
+        assert!(shows(
+            "screen-camera",
+            json!({ "screenId": "screen:1", "testPattern": true })
+        ));
+    }
+
+    #[test]
+    fn a_screen_hidden_in_the_scene_is_not_shown() {
+        let shows = |visibility: serde_json::Value| {
+            scene_shows_screen(&json!({
+                "layout": {
+                    "layoutPreset": "screen-camera",
+                    "sourceVisibility": visibility,
+                },
+                "sources": { "screenId": "screen:1" },
+            }))
+        };
+        assert!(!shows(json!({ "camera": true, "capture": false })));
+        assert!(shows(json!({ "camera": false, "capture": true })));
+        assert!(shows(json!(null)));
     }
 
     #[test]

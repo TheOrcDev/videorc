@@ -695,7 +695,7 @@ async function look(tools) {
   const offered = (can) =>
     until(`the looks to be ${can ? 'offered' : 'greyed out'}`, async () => {
       const now = await state()
-      return now.canLook === can && now.line.startsWith('Add a screen') !== can
+      return now.canLook === can && now.line.startsWith('Show a screen') !== can
     })
   await offered(true)
   await command('select-layout-preset', { preset: 'camera-only' })
