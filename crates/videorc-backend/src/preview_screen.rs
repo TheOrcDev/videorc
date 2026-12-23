@@ -36,7 +36,7 @@ use crate::frame_store::{
 use crate::linux_portal_capture::parse_portal_source_id;
 use crate::preview_bmp::{LatestPreviewBmpPoll, PreviewBmpCursor, encode_latest_bgra_bmp};
 use crate::protected_windows::{
-    Answer, CaptureFilterGate, FrameVerdict, HoldNotice, ProtectedWindows,
+    Answer, CaptureFilterGate, FILTER_SETTLE, FrameVerdict, HoldNotice, ProtectedWindows,
 };
 use crate::protocol::{
     PreviewScreenFrameStatusStats, PreviewScreenSourceKind, PreviewScreenStartParams,
@@ -993,6 +993,10 @@ type ScreenRect = (f64, f64, f64, f64);
 /// clock. Armed before the stream updates, cleared by the first frame
 /// attributed to the next target. Two targets at the same place are told
 /// apart by the completion alone.
+///
+/// It never holds back a frame captured once the stream had settled on the
+/// next target ([`swap_has_settled`]): a window that moves to exactly where
+/// the previous one was is that window, not a straggler.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SwapAttribution {
     next_generation: u64,
@@ -1021,6 +1025,27 @@ fn arm_capture_generation(guard: &mut PreviewScreenShared, attribution: SwapAttr
         ..attribution
     });
     guard.generation_began_early = false;
+    guard.swap_confirmed_at = None;
+}
+
+/// The stream took the next target: both updates completed. Returns when.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn confirm_capture_generation(guard: &mut PreviewScreenShared, generation: u64) -> Instant {
+    begin_capture_generation(guard, generation);
+    let confirmed_at = Instant::now();
+    guard.swap_confirmed_at = Some(confirmed_at);
+    confirmed_at
+}
+
+/// Whether a frame captured at `captured_at` can only be the next target's:
+/// the stream had taken it by then, with [`FILTER_SETTLE`] to spare. The
+/// capture time decides, not the arrival, so a frame of the previous target
+/// stays a straggler however late it is handed over. Counting frames alone
+/// never ends for a window that stands still: it sends hardly any.
+fn swap_has_settled(guard: &PreviewScreenShared, captured_at: Instant) -> bool {
+    guard
+        .swap_confirmed_at
+        .is_some_and(|confirmed_at| captured_at > confirmed_at + FILTER_SETTLE)
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -1039,11 +1064,13 @@ fn disarm_capture_generation(guard: &mut PreviewScreenShared) {
 /// depth-one store (the compositor would then hold the previous window under
 /// the new scene), so it is discarded. Without a rectangle, or with both targets at the same
 /// place, the completion's stamp decides: after it such a frame is the next
-/// target's. The attribution expires a few frames into the new generation.
+/// target's. The attribution expires a few frames into the new generation, and
+/// holds back no frame captured once the swap had settled.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn frame_capture_generation(
     guard: &mut PreviewScreenShared,
     screen_rect: Option<ScreenRect>,
+    captured_at: Instant,
 ) -> Option<u64> {
     let Some(attribution) = guard.swap_attribution else {
         return Some(guard.capture_generation);
@@ -1062,11 +1089,12 @@ fn frame_capture_generation(
         .unwrap_or((false, false));
     let began = guard.capture_generation == attribution.next_generation;
     if previous && !next {
-        return if began {
-            None
-        } else {
-            Some(attribution.previous_generation)
-        };
+        if !began {
+            return Some(attribution.previous_generation);
+        }
+        if !swap_has_settled(guard, captured_at) {
+            return None;
+        }
     }
     if next && !previous && !began {
         guard.generation_began_early = true;
@@ -1251,6 +1279,9 @@ pub struct PreviewScreenShared {
     /// While a swap is in flight: how to tell the two targets' frames
     /// apart (see [`SwapAttribution`]).
     swap_attribution: Option<SwapAttribution>,
+    /// When the stream took the target of the last armed swap
+    /// ([`swap_has_settled`]).
+    swap_confirmed_at: Option<Instant>,
     /// Diagnostic: the next target's first frame came before the stream
     /// update's completion and began its generation itself.
     generation_began_early: bool,
@@ -9388,8 +9419,7 @@ mod macos {
             let mut guard = shared
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            begin_capture_generation(&mut guard, request.generation);
-            let stamped_at = Instant::now();
+            let stamped_at = confirm_capture_generation(&mut guard, request.generation);
             guard.protected.change_done(
                 captured_display(&config),
                 selected.filtered_ids(),
@@ -9763,7 +9793,8 @@ mod macos {
         // is in flight the frame's screen rectangle says which target it
         // came from; a straggler of the previous target after the next
         // one began is discarded, never published over its first frame.
-        let Some(generation) = frame_capture_generation(&mut guard, screen_rect) else {
+        let Some(generation) = frame_capture_generation(&mut guard, screen_rect, captured_at)
+        else {
             note_discarded_swap_frame(&mut guard);
             return;
         };
@@ -11251,6 +11282,105 @@ mod tests {
         let mut shared = in_flight(7, Some(beta), Some(alpha));
         disarm_capture_generation(&mut shared);
         assert_eq!(frame_capture_generation(&mut shared, None), Some(7));
+    }
+
+    /// A frame captured now, for the tests where the time doesn't matter.
+    fn frame_capture_generation(
+        shared: &mut PreviewScreenShared,
+        screen_rect: Option<ScreenRect>,
+    ) -> Option<u64> {
+        super::frame_capture_generation(shared, screen_rect, Instant::now())
+    }
+
+    /// A swap from a window at `previous` to one at `next`, before its
+    /// completion.
+    fn swap_in_flight(next: ScreenRect, previous: ScreenRect) -> PreviewScreenShared {
+        let mut shared = PreviewScreenShared {
+            capture_generation: 1,
+            ..Default::default()
+        };
+        arm_capture_generation(
+            &mut shared,
+            SwapAttribution {
+                next_generation: 2,
+                next_rect: Some(next),
+                previous_generation: 1,
+                previous_rect: Some(previous),
+                frames_left: 0,
+            },
+        );
+        shared
+    }
+
+    /// Releases since 0.39.5, on a Mac: share window A, switch to B, then
+    /// move B to exactly where A was. A window that stands still sends hardly
+    /// any frames, so the attribution never counted down, took each frame of
+    /// B there for a late one of A, and froze every output.
+    #[test]
+    fn a_window_that_lands_where_the_previous_one_was_is_never_held_back() {
+        let alpha = (40.0, 40.0, 1280.0, 720.0);
+        let beta = (200.0, 230.0, 1280.0, 720.0);
+        // B's first frame came before the completion, after it, or not yet.
+        for first in ["early", "after", "none"] {
+            let mut shared = swap_in_flight(beta, alpha);
+            if first == "early" {
+                assert_eq!(frame_capture_generation(&mut shared, Some(beta)), Some(2));
+            }
+            let confirmed_at = confirm_capture_generation(&mut shared, 2);
+            if first == "after" {
+                assert_eq!(frame_capture_generation(&mut shared, Some(beta)), Some(2));
+            }
+            // B stands still for a second, then lands on A's place.
+            for ms in 1_000..1_040 {
+                let captured_at = confirmed_at + Duration::from_millis(ms);
+                assert_eq!(
+                    super::frame_capture_generation(&mut shared, Some(alpha), captured_at),
+                    Some(2),
+                    "first frame {first}, {ms} ms after the switch"
+                );
+            }
+        }
+    }
+
+    /// The protection the rule is there for: a frame of the previous window
+    /// is known by when it was captured, however late it is handed over.
+    #[test]
+    fn a_late_frame_of_the_previous_window_is_still_discarded() {
+        let alpha = (40.0, 40.0, 1280.0, 720.0);
+        let beta = (200.0, 230.0, 1280.0, 720.0);
+        let at = super::frame_capture_generation;
+        let mut shared = swap_in_flight(beta, alpha);
+        let before = Instant::now();
+        // No completion yet: B's own frame began it, so nothing has settled.
+        assert_eq!(at(&mut shared, Some(beta), before), Some(2));
+        let much_later = before + Duration::from_secs(60);
+        assert_eq!(at(&mut shared, Some(alpha), much_later), None);
+
+        let confirmed_at = confirm_capture_generation(&mut shared, 2);
+        let settled_at = confirmed_at + FILTER_SETTLE;
+        assert_eq!(at(&mut shared, Some(alpha), before), None);
+        assert_eq!(at(&mut shared, Some(alpha), settled_at), None);
+        // B is at A's place and on air. A's late frame stays out even now.
+        let landed_at = settled_at + Duration::from_millis(1);
+        assert_eq!(at(&mut shared, Some(alpha), landed_at), Some(2));
+        assert_eq!(at(&mut shared, Some(alpha), before), None);
+        assert_eq!(at(&mut shared, Some(alpha), settled_at), None);
+
+        // The next switch starts over: the last one's completion says
+        // nothing about it.
+        arm_capture_generation(
+            &mut shared,
+            SwapAttribution {
+                next_generation: 3,
+                next_rect: Some(beta),
+                previous_generation: 2,
+                previous_rect: Some(alpha),
+                frames_left: 0,
+            },
+        );
+        assert_eq!(at(&mut shared, Some(alpha), much_later), Some(2));
+        assert_eq!(at(&mut shared, Some(beta), much_later), Some(3));
+        assert_eq!(at(&mut shared, Some(alpha), much_later), None);
     }
 
     #[test]
