@@ -971,8 +971,8 @@ impl Writer {
             },
             |evidence| evidence.scene_revision,
         );
-        let held_before_ms = frame.metadata.held_before_ms();
-        slot.set_held_before_ms(held_before_ms);
+        let held_total_ms = frame.metadata.held_total_ms();
+        slot.set_held_total_ms(held_total_ms);
         slot.publish_with_scene(frame.sequence, captured_at_micros, scene_revision);
         self.last_frame = Some(FramePublication {
             id: frame.sequence,
@@ -2165,8 +2165,8 @@ mod tests {
                 width,
                 height,
                 CompositorPixelFormat::yuv420p_cpu_buffer(),
-                // The picture before frame 2 was held.
-                CompositorFrameExportHandle::default().with_held_before_ms(if sequence == 2 {
+                // Held for 967 ms between the two.
+                CompositorFrameExportHandle::default().with_held_total_ms(if sequence == 2 {
                     967
                 } else {
                     0
@@ -2217,7 +2217,7 @@ mod tests {
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.source_sequence, 1);
             assert_eq!(leased.scene_revision, Some(5000));
-            assert_eq!(leased.held_before_ms, 0);
+            assert_eq!(leased.held_total_ms, 0);
             // Y=U=V=128 is mid grey in video range: 1.1644*112 = 130.4.
             assert_eq!(&leased.pixels()[..4], &[130, 130, 130, 255]);
         }
@@ -2234,7 +2234,7 @@ mod tests {
             assert_eq!(leased.scene_revision, None);
             // Known without the evidence: that lookup fails while the
             // compositor's lock is busy.
-            assert_eq!(leased.held_before_ms, 967);
+            assert_eq!(leased.held_total_ms, 967);
             // Y=U=V=16: black luma, chroma at -112 each: G = 0.2132*112 +
             // 0.5329*112 = 83.6 (the float reference rounds to 84).
             assert_eq!(&leased.pixels()[..4], &[0, 84, 0, 255]);
@@ -2287,7 +2287,7 @@ mod tests {
             16,
             8,
             CompositorPixelFormat::yuv420p_cpu_buffer(),
-            CompositorFrameExportHandle::default().with_held_before_ms(967),
+            CompositorFrameExportHandle::default().with_held_total_ms(967),
             Instant::now(),
             vec![128; i420_len(16, 8)],
         );
@@ -2332,7 +2332,7 @@ mod tests {
         let old_lease = old_reader.lease_latest().unwrap();
         assert_eq!(old_lease.source_sequence, 42);
         assert_eq!(old_lease.scene_revision, Some(5000));
-        assert_eq!(old_lease.held_before_ms, 967);
+        assert_eq!(old_lease.held_total_ms, 967);
         let captured_at = old_lease.captured_at_micros;
 
         service.set_target_size(8, 4);
@@ -2341,7 +2341,7 @@ mod tests {
         let lease = reader.lease_latest().unwrap();
         assert_eq!(lease.source_sequence, 42);
         assert_eq!(lease.scene_revision, Some(5000));
-        assert_eq!(lease.held_before_ms, 967);
+        assert_eq!(lease.held_total_ms, 967);
         assert_eq!(lease.captured_at_micros, captured_at);
         assert_eq!(&lease.pixels()[..4], &[130, 130, 130, 255]);
         assert_eq!(&old_lease.pixels()[..4], &[130, 130, 130, 255]);
@@ -2357,7 +2357,7 @@ mod tests {
         let lease = reader.lease_latest().unwrap();
         assert_eq!(lease.source_sequence, 42);
         assert_eq!(lease.scene_revision, Some(5000));
-        assert_eq!(lease.held_before_ms, 967);
+        assert_eq!(lease.held_total_ms, 967);
         assert_eq!(lease.captured_at_micros, captured_at);
     }
 

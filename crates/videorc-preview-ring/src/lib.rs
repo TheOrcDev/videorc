@@ -220,9 +220,9 @@ const SLOT_SCENE_REVISION: usize = 32;
 /// Optional D3D11 source evidence in reserved slot bytes. Older writers
 /// leave it zero (unknown); older readers ignore it.
 const SLOT_SOURCE_LIVE: usize = 40;
-/// How long the picture before this one was held on purpose, in ms. Also in
+/// How long the writer's run had held pictures on purpose, in ms. Also in
 /// reserved slot bytes: an older writer leaves it zero.
-const SLOT_HELD_BEFORE_MS: usize = 44;
+const SLOT_HELD_TOTAL_MS: usize = 44;
 const SLOT_STATE_FREE: u32 = 0;
 const SLOT_STATE_WRITING: u32 = 1;
 const SLOT_STATE_READY: u32 = 2;
@@ -300,7 +300,7 @@ impl<R: Region> Layout<R> {
                 .store(0, Ordering::Relaxed);
             self.slot_u32(slot, SLOT_SOURCE_LIVE)
                 .store(0, Ordering::Relaxed);
-            self.slot_u32(slot, SLOT_HELD_BEFORE_MS)
+            self.slot_u32(slot, SLOT_HELD_TOTAL_MS)
                 .store(0, Ordering::Relaxed);
         }
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -473,7 +473,7 @@ impl RingWriter {
                 writer: self,
                 slot,
                 frame_id: frame_id_value,
-                held_before_ms: 0,
+                held_total_ms: 0,
             });
         }
         self.layout
@@ -502,7 +502,7 @@ pub struct SlotWrite<'a> {
     writer: &'a mut RingWriter,
     slot: u32,
     frame_id: u64,
-    held_before_ms: u32,
+    held_total_ms: u32,
 }
 
 impl SlotWrite<'_> {
@@ -523,10 +523,12 @@ impl SlotWrite<'_> {
         }
     }
 
-    /// How long the picture before this one was held on purpose: no part of
-    /// the reader's own gap between the two.
-    pub fn set_held_before_ms(&mut self, held_before_ms: u32) {
-        self.held_before_ms = held_before_ms;
+    /// How long the writer's run had held pictures on purpose, in all, when
+    /// this one was drawn. What it grew by since the last picture a reader
+    /// showed is no part of that reader's own gap. A total, because a reader
+    /// may skip any frame.
+    pub fn set_held_total_ms(&mut self, held_total_ms: u32) {
+        self.held_total_ms = held_total_ms;
     }
 
     /// Publishes the slot as the latest frame and wakes the reader.
@@ -562,8 +564,8 @@ impl SlotWrite<'_> {
             Ordering::Relaxed,
         );
         layout
-            .slot_u32(self.slot, SLOT_HELD_BEFORE_MS)
-            .store(self.held_before_ms, Ordering::Relaxed);
+            .slot_u32(self.slot, SLOT_HELD_TOTAL_MS)
+            .store(self.held_total_ms, Ordering::Relaxed);
         layout
             .slot_u64(self.slot, SLOT_SCENE_REVISION)
             .store(scene_revision.unwrap_or(0), Ordering::Relaxed);
@@ -786,9 +788,9 @@ impl RingReader {
                     captured_at_micros,
                     scene_revision,
                     source_live,
-                    held_before_ms: self
+                    held_total_ms: self
                         .layout
-                        .slot_u32(slot, SLOT_HELD_BEFORE_MS)
+                        .slot_u32(slot, SLOT_HELD_TOTAL_MS)
                         .load(Ordering::Relaxed),
                 });
             }
@@ -899,8 +901,8 @@ pub struct LeasedFrame<'a> {
     pub scene_revision: Option<u64>,
     /// Source evidence for this D3D11 frame, absent for compositor frames.
     pub source_live: Option<bool>,
-    /// See [`SlotWrite::set_held_before_ms`].
-    pub held_before_ms: u32,
+    /// See [`SlotWrite::set_held_total_ms`].
+    pub held_total_ms: u32,
 }
 
 impl LeasedFrame<'_> {
@@ -1038,12 +1040,12 @@ mod tests {
             let reader = RingReader::open(writer.handle()).unwrap();
             let mut slot = writer.begin().unwrap();
             slot.pixels_mut().fill(0x22);
-            slot.set_held_before_ms(967);
+            slot.set_held_total_ms(967);
             slot.publish_with_evidence(901, 10, Some(1_795_900_000_123), Some(true));
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.scene_revision, Some(1_795_900_000_123));
             assert_eq!(leased.source_live, Some(true));
-            assert_eq!(leased.held_before_ms, 967);
+            assert_eq!(leased.held_total_ms, 967);
             drop(leased);
             // The next frame in the same slot set, with no revision known,
             // reads None rather than the previous frame's.
@@ -1053,7 +1055,7 @@ mod tests {
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.scene_revision, None);
             assert_eq!(leased.source_live, None);
-            assert_eq!(leased.held_before_ms, 0);
+            assert_eq!(leased.held_total_ms, 0);
         }
 
         #[test]

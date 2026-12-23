@@ -156,11 +156,11 @@ pub struct CompositorFrameExportHandle {
     /// (the benchmark's, or a dev/smoke scene). The packaged backstop
     /// refuses it to the Preview.
     test_pattern_scene: bool,
-    /// How long the picture before this one was held on purpose
-    /// ([`unchanged_tick::UnchangedTicks::held_time`]). It travels with the
+    /// How long its run had held pictures on purpose when this one was drawn
+    /// ([`unchanged_tick::UnchangedTicks::held_total`]). It travels with the
     /// picture: looked up in the evidence, a busy compositor lock lost it, and
     /// the Preview took the held second for a slow frame.
-    held_before_ms: u32,
+    held_total_ms: u32,
     #[cfg(target_os = "macos")]
     pub(crate) metal_target: Option<Arc<crate::metal_compositor::MetalCompositorTargetPixelBuffer>>,
     d3d11_texture: Option<WindowsD3d11TextureLeaseTicket>,
@@ -179,13 +179,13 @@ impl CompositorFrameExportHandle {
         self
     }
 
-    pub(crate) fn with_held_before_ms(mut self, held_before_ms: u32) -> Self {
-        self.held_before_ms = held_before_ms;
+    pub(crate) fn with_held_total_ms(mut self, held_total_ms: u32) -> Self {
+        self.held_total_ms = held_total_ms;
         self
     }
 
-    pub(crate) fn held_before_ms(&self) -> u32 {
-        self.held_before_ms
+    pub(crate) fn held_total_ms(&self) -> u32 {
+        self.held_total_ms
     }
 
     pub(crate) fn is_benchmark(&self) -> bool {
@@ -210,7 +210,7 @@ impl CompositorFrameExportHandle {
             d3d11_texture: None,
             benchmark: false,
             test_pattern_scene: false,
-            held_before_ms: 0,
+            held_total_ms: 0,
         }
     }
 
@@ -223,7 +223,7 @@ impl CompositorFrameExportHandle {
             d3d11_texture: Some(ticket),
             benchmark: false,
             test_pattern_scene: false,
-            held_before_ms: 0,
+            held_total_ms: 0,
         }
     }
 
@@ -1432,9 +1432,9 @@ pub struct CompositorFrameEvidence {
     /// When this picture's source was last known to look like this: what the
     /// Preview's delay is measured from (see [`content_current_at`]).
     pub content_current_at: Instant,
-    /// How long the picture before this one was held on purpose
-    /// ([`unchanged_tick::UnchangedTicks::held_time`]).
-    pub held_before_ms: u32,
+    /// How long its run had held pictures on purpose when this one was drawn
+    /// ([`unchanged_tick::UnchangedTicks::held_total`]).
+    pub held_total_ms: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -13201,7 +13201,7 @@ fn publish_compositor_frame(
             timings,
         };
     }
-    let held_before_ms = live_sources.unchanged.held_time().as_millis() as u32;
+    let held_total_ms = live_sources.unchanged.held_total().as_millis() as u32;
     // PH-01: set by the split stream leg below when what it draws this tick
     // is the program's picture, on the primary's canvas; otherwise why not.
     #[cfg(target_os = "macos")]
@@ -13407,7 +13407,7 @@ fn publish_compositor_frame(
                         render_cache.benchmark,
                         scene_shows_test_pattern_source(snapshot.as_ref()),
                     )
-                    .with_held_before_ms(held_before_ms),
+                    .with_held_total_ms(held_total_ms),
                 captured_at,
                 bytes,
             );
@@ -13933,7 +13933,7 @@ fn publish_compositor_frame(
         has_image_source,
         published_at,
         content_current_at: current_at,
-        held_before_ms,
+        held_total_ms,
     };
     // Whether a lease hands this picture out: it needs the evidence, and the
     // committed scene.
@@ -15445,7 +15445,7 @@ fn try_update_compositor_frame_progress(
         metal_target_iosurface_id: compositor.status.metal_target_iosurface_id,
         metal_target_width: compositor.status.metal_target_width,
         metal_target_height: compositor.status.metal_target_height,
-        held_before_ms: None,
+        held_total_ms: None,
         updated_at: compositor.status.updated_at.clone(),
     })
 }
@@ -25351,18 +25351,18 @@ mod tests {
             .len()
     }
 
-    /// The picture itself says how long the one before it was held, and says it
-    /// once.
+    /// The picture itself says how long its run has held pictures. The next one
+    /// says it again: the app may never see the first.
     #[tokio::test]
-    async fn a_picture_carries_the_time_the_one_before_it_was_held() {
+    async fn every_picture_carries_the_time_its_run_has_held() {
         let state = test_state();
         let mut live_sources = CompositorLiveSources::default();
         live_sources
             .unchanged
-            .set_held_time_for_test(Duration::from_millis(967));
+            .set_held_total_for_test(Duration::from_millis(967));
         let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
         let store = compositor_frame_store(&state).await;
-        for (sequence, held_before_ms) in [(1, 967), (2, 0)] {
+        for sequence in [1, 2] {
             publish_native_preview_tick_without_gpu(
                 &state,
                 sequence,
@@ -25372,7 +25372,7 @@ mod tests {
             .await;
             let picture = store.lock().unwrap().latest().expect("a picture");
             assert_eq!(picture.sequence, sequence);
-            assert_eq!(picture.metadata.held_before_ms(), held_before_ms);
+            assert_eq!(picture.metadata.held_total_ms(), 967);
         }
     }
 
@@ -25425,7 +25425,7 @@ mod tests {
         };
         tick(1).await;
         let first = taken(1).await.expect("the old window's picture");
-        assert_eq!(first.held_before_ms, 0);
+        assert_eq!(first.held_total_ms, 0);
 
         // The next window is picked, and its capture has not delivered yet.
         commit(NEW, 2).await;
@@ -25447,18 +25447,18 @@ mod tests {
             last_tick_at = evidence.published_at;
         }
 
-        // It delivers: the first picture carries the wait, the next doesn't.
+        // It delivers: the first picture carries the wait, the next adds none.
         deliver(NEW, 2).await;
         tick(7).await;
         let new = taken(2).await.expect("the new window's picture");
         assert!(waited >= Duration::from_millis(100));
         // The compositor may time a tick a little before its picture is out.
-        let apart = u128::from(new.held_before_ms).abs_diff(waited.as_millis());
-        assert!(apart <= 5, "{} ms, not {waited:?}", new.held_before_ms);
+        let apart = u128::from(new.held_total_ms).abs_diff(waited.as_millis());
+        assert!(apart <= 5, "{} ms, not {waited:?}", new.held_total_ms);
         commit(NEW, 3).await;
         tick(8).await;
         let next = taken(3).await.expect("one more picture");
-        assert_eq!(next.held_before_ms, 0);
+        assert_eq!(next.held_total_ms, new.held_total_ms);
     }
 
     // C5 (Linux idle): the no-GPU native preview publishes metadata frames
@@ -27049,7 +27049,7 @@ mod tests {
                     has_image_source: false,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 });
             compositor.run_id = Some("run".to_string());
         }
@@ -27178,7 +27178,7 @@ mod tests {
                     has_image_source: true,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 });
 
             let stale_updated = set_latest_frame_evidence_if_current_run(
@@ -27195,7 +27195,7 @@ mod tests {
                     has_image_source: true,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 },
             );
 
@@ -27222,7 +27222,7 @@ mod tests {
                     has_image_source: true,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 },
             );
 
@@ -27253,7 +27253,7 @@ mod tests {
             has_image_source: image,
             published_at: Instant::now(),
             content_current_at: Instant::now(),
-            held_before_ms: 0,
+            held_total_ms: 0,
         };
         let params = |camera_required: bool| CompositorStartupBarrierParams {
             width: 1920,
@@ -27362,7 +27362,7 @@ mod tests {
                 // late the host runs them. On a running clock this is now.
                 published_at: tokio::time::Instant::now().into_std(),
                 content_current_at: tokio::time::Instant::now().into_std(),
-                held_before_ms: 0,
+                held_total_ms: 0,
             });
     }
 
@@ -27915,7 +27915,7 @@ mod tests {
                 has_image_source: false,
                 published_at: now - Duration::from_millis(age_ms),
                 content_current_at: now - Duration::from_millis(age_ms),
-                held_before_ms: 0,
+                held_total_ms: 0,
             };
 
         // Preview-sized frames followed by one capture-sized frame: the
@@ -28002,7 +28002,7 @@ mod tests {
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
                     content_current_at: now - Duration::from_millis(offset_ms),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 },
             )
             .await;
@@ -28056,7 +28056,7 @@ mod tests {
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
                     content_current_at: now - Duration::from_millis(offset_ms),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 },
             )
             .await;

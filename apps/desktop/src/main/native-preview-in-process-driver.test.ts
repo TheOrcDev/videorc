@@ -454,7 +454,7 @@ describe('native preview in-process driver', () => {
     const held = await driver.presentCompositorHandoff({
       ...request,
       handoff: { ...request.handoff, frameId: 5 },
-      heldBeforeMs: 7_999,
+      heldTotalMs: 7_999,
       targetFps: 60
     })
     expect(held?.presentFps).toBeCloseTo(60.1, 1)

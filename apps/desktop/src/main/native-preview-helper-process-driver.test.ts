@@ -346,7 +346,7 @@ describe('native-preview-helper-process-driver', () => {
     const present = async (
       frameId: number,
       presentedAtMs: number,
-      frame: { heldBeforeMs?: number; targetFps?: number; frameAgeMs?: number } = {}
+      frame: { heldTotalMs?: number; targetFps?: number; frameAgeMs?: number } = {}
     ) => {
       const promise = driver.presentCompositorHandoff({
         handoff: { iosurfaceId: frameId, width: 16, height: 16, frameId },
@@ -392,7 +392,7 @@ describe('native-preview-helper-process-driver', () => {
     await expect(present(5, 250)).resolves.toMatchObject({ presentFps: 25 })
 
     // Held on purpose for eight seconds at 60 fps, and a little early.
-    const held = await present(6, 8_250, { heldBeforeMs: 7_999, targetFps: 60 })
+    const held = await present(6, 8_250, { heldTotalMs: 7_999, targetFps: 60 })
     expect(held?.presentFps).toBeCloseTo(60.1, 1)
 
     // A closed window's last capture, shown again, leaves with the next window.
