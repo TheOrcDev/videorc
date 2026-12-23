@@ -479,9 +479,14 @@ pub struct Telemetry {
     /// When the presenter last committed a frame (S2.3b: the placement
     /// authority decays without presents, as Electron's does).
     pub last_commit_at: Option<Instant>,
-    /// When each picture was shown, and how long the compositor held the one
-    /// before it on purpose, ms.
-    commits: VecDeque<(Instant, f64)>,
+    /// Every present, a picture shown again too.
+    commits: VecDeque<Instant>,
+    /// The gaps this presenter answers for, ms: from the first time a picture
+    /// was shown to the first time the next one was, less the time the
+    /// compositor held the first on purpose. A still screen gets one picture a
+    /// second, and Health read that second as "Slow frames". The time comes with
+    /// each picture, so a presenter that stalls still shows it.
+    own_gaps: VecDeque<f64>,
     /// The picture on screen, and when it was first shown.
     picture_shown: Option<(u64, Instant)>,
     /// The pictures of the last [`PRESENT_RATE_WINDOW`].
@@ -675,23 +680,16 @@ impl Telemetry {
     /// `picture` was shown at `at`, and the one before it was held for
     /// `held_before_ms` on purpose.
     pub(crate) fn note_picture(&mut self, at: Instant, picture: u64, held_before_ms: u32) {
-        let held_ms = match self.picture_shown {
-            // The same picture again, after a resize say.
-            Some((shown, _)) if shown == picture => 0.0,
-            // What showing the last one again already covered is spent.
+        match self.picture_shown {
+            // The same picture again, after a resize say: no gap ends here.
+            Some((shown, _)) if shown == picture => {}
             Some((_, since)) => {
-                let last = self.last_commit_at.unwrap_or(since);
-                let spent = last.saturating_duration_since(since).as_secs_f64() * 1000.0;
                 self.picture_shown = Some((picture, at));
                 self.rate_picture(at, since, held_before_ms);
-                (f64::from(held_before_ms) - spent).max(0.0)
             }
-            None => {
-                self.picture_shown = Some((picture, at));
-                0.0
-            }
-        };
-        self.note_shown(at, held_ms);
+            None => self.picture_shown = Some((picture, at)),
+        }
+        self.note_shown(at);
     }
 
     /// A new picture, nothing held.
@@ -713,10 +711,15 @@ impl Telemetry {
     fn rate_picture(&mut self, at: Instant, since: Instant, held_before_ms: u32) {
         let gap_ms = at.saturating_duration_since(since).as_secs_f64() * 1000.0;
         let held_ms = f64::from(held_before_ms).min(gap_ms);
+        let own_ms = gap_ms - held_ms;
+        if self.own_gaps.len() >= COMMIT_WINDOW {
+            self.own_gaps.pop_front();
+        }
+        self.own_gaps.push_back(own_ms);
         self.rated.push_back(RatedPicture {
             at,
             held_ms,
-            own_ms: gap_ms - held_ms,
+            own_ms,
         });
         while self
             .rated
@@ -727,12 +730,12 @@ impl Telemetry {
         }
     }
 
-    fn note_shown(&mut self, at: Instant, held_ms: f64) {
+    fn note_shown(&mut self, at: Instant) {
         self.last_commit_at = Some(at);
         if self.commits.len() >= COMMIT_WINDOW {
             self.commits.pop_front();
         }
-        self.commits.push_back((at, held_ms));
+        self.commits.push_back(at);
         if let Some(measurement) = self.measurement.as_mut() {
             measurement.commits.push(at);
         }
@@ -745,6 +748,7 @@ impl Telemetry {
     /// (#3113).
     pub(crate) fn restart_commit_window(&mut self) {
         self.commits.clear();
+        self.own_gaps.clear();
         self.rated.clear();
         self.picture_shown = None;
     }
@@ -897,21 +901,7 @@ impl Telemetry {
         self.commits
             .iter()
             .zip(self.commits.iter().skip(1))
-            .map(|((a, _), (b, _))| b.duration_since(*a).as_secs_f64() * 1000.0)
-            .collect()
-    }
-
-    /// The gaps this presenter answers for: between two pictures, less the
-    /// time the compositor held the first on purpose. A still screen gets one
-    /// picture a second, and Health read that second as "Slow frames". The time
-    /// comes with each picture, so a presenter that stalls still shows it.
-    fn own_gaps_ms(&self) -> Vec<f64> {
-        self.commits
-            .iter()
-            .zip(self.commits.iter().skip(1))
-            .map(|((a, _), (b, held))| {
-                (b.duration_since(*a).as_secs_f64() * 1000.0 - held).max(0.0)
-            })
+            .map(|(a, b)| b.duration_since(*a).as_secs_f64() * 1000.0)
             .collect()
     }
 
@@ -932,7 +922,7 @@ impl Telemetry {
 
     /// Frames per second over the last commits.
     pub fn present_fps(&self) -> Option<f64> {
-        let ((first, _), (last, _)) = (self.commits.front()?, self.commits.back()?);
+        let (first, last) = (self.commits.front()?, self.commits.back()?);
         let span = last.duration_since(*first).as_secs_f64();
         (span > 0.0 && self.commits.len() > 1).then(|| (self.commits.len() - 1) as f64 / span)
     }
@@ -993,7 +983,7 @@ impl Telemetry {
 
     /// `preview.surface.present`'s params from the telemetry.
     pub fn present_params(&self) -> PreviewSurfacePresentParams {
-        let gaps = self.own_gaps_ms();
+        let gaps: Vec<f64> = self.own_gaps.iter().copied().collect();
         let interval = Series::of(&gaps);
         let latency = self.input_to_present();
         let whole = |value: Option<f64>| value.map(|ms| ms.round().max(0.0) as u64);
@@ -3975,9 +3965,33 @@ mod tests {
             }
             at += Duration::from_millis(703 + 150);
         }
-        let stalls = t.own_gaps_ms();
+        let stalls = t.own_gaps;
         let slow = stalls.iter().filter(|gap| **gap > 50.0).count();
         assert_eq!(slow, 3, "{stalls:?}");
+    }
+
+    /// A Preview opened on a still screen and resized 800 ms into a held second:
+    /// the same picture is shown again, and that wait was no slow frame. The same
+    /// steps are in `native-preview-present-metrics.test.ts`.
+    #[test]
+    fn a_held_picture_shown_again_is_no_slow_frame() {
+        for pictures in 1..=30 {
+            let mut t = Telemetry::default();
+            let mut at = Instant::now();
+            t.note_picture(at, 0, 0);
+            for picture in 1..=pictures {
+                t.note_picture(at + Duration::from_millis(800), picture - 1, 967);
+                let resized = t.present_params().interval_p95_ms;
+                assert!(
+                    resized.is_none_or(|p95| p95 <= 50.0),
+                    "{pictures}: {resized:?}"
+                );
+                at += Duration::from_millis(1_000);
+                t.note_picture(at, picture, 967);
+                let next = t.present_params().interval_p95_ms.unwrap();
+                assert!(next <= 50.0, "{pictures}: {next}");
+            }
+        }
     }
 
     /// A window closed for 15 s and then a still one: Health said "App busy" for

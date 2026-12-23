@@ -261,7 +261,7 @@ describe('native preview present metrics', () => {
     expect(numbers.presentFps).toBeGreaterThanOrEqual(27)
   })
 
-  it('spends a hold on the presents of the held picture first', () => {
+  it('still reports a late picture after a held one was shown again', () => {
     let nowMs = 1_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
     metrics.record({ frameId: 1 })
@@ -269,9 +269,26 @@ describe('native preview present metrics', () => {
       nowMs += 33
       metrics.record({ frameId: 1 })
     }
-    // 297 ms of the 967 are spent: the next picture came 150 ms late.
+    // 1150 ms for a picture held for 967: the next one came 150 ms late.
     nowMs += 703 + 150
     expect(metrics.record({ frameId: 2, heldBeforeMs: 967 }).intervalP99Ms).toBe(183)
+  })
+
+  // The same steps are in `a_held_picture_shown_again_is_no_slow_frame` of the
+  // native feed (`crates/videorc-preview/src/feed.rs`).
+  it('calls a held picture shown again no slow frame', () => {
+    let nowMs = 1_000
+    const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
+    metrics.record({ frameId: 0 })
+    for (let picture = 1; picture <= 30; picture += 1) {
+      // A resize, 800 ms into the held second.
+      nowMs += 800
+      const resized = metrics.record({ frameId: picture - 1, heldBeforeMs: 967 })
+      expect(resized.intervalP95Ms ?? 0).toBeLessThanOrEqual(50)
+      nowMs += 200
+      const next = metrics.record({ frameId: picture, heldBeforeMs: 967 })
+      expect(next.intervalP95Ms).toBeLessThanOrEqual(50)
+    }
   })
 
   it('takes the hold off for presents that name no frame', () => {
