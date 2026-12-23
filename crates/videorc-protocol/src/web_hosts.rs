@@ -45,6 +45,17 @@ pub fn page_on(url: &str, origin: Option<&str>) -> String {
     url.to_string()
 }
 
+/// The app's own words that name the site ("open videorc.com/live/continue"),
+/// naming the one its links and codes open now ([`page_on`]). Only for text
+/// the app itself writes, never for a guest link or a chat message.
+pub fn words_on(text: &str, origin: Option<&str>) -> String {
+    if origin == Some(WEB_ORIGINS[1]) {
+        text.replace("videorc.com", "videorc.app")
+    } else {
+        text.to_string()
+    }
+}
+
 /// The kind of an I/O fault, or of the one it wraps: a reset during the TLS
 /// handshake arrives inside a second `io::Error`, which `Error::source`
 /// steps over.
@@ -150,6 +161,21 @@ mod tests {
         ] {
             assert_eq!(page_on(url, second), url);
         }
+    }
+
+    #[test]
+    fn words_and_links_name_the_same_site() {
+        let words = "On your phone, open videorc.com/live/continue.";
+        for origin in [None, Some(WEB_ORIGINS[0]), Some("https://evil.example")] {
+            assert_eq!(words_on(words, origin), words);
+        }
+        let second = Some(WEB_ORIGINS[1]);
+        assert_eq!(
+            words_on(words, second),
+            "On your phone, open videorc.app/live/continue."
+        );
+        let link = "https://www.videorc.com/live";
+        assert_eq!(words_on(link, second), page_on(link, second));
     }
 
     #[test]
