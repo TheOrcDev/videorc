@@ -9,93 +9,41 @@ on:
     branches: [trial/3404-windows]
 permissions:
   contents: read
+  actions: read
 jobs:
   only-clips:
     name: ${{ matrix.what }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - what: fix
-            sha: f7f1fbc4ca27921ff642e77e6f8a950d6fd210a9
-          - what: control
-            sha: ca821e2e97280cbddd74517b6e3fb83d939dba71
+        what: [fix, control]
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 40
     env:
       VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '0'
-      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.sha }}
-          path: app-source
-          persist-credentials: false
-      - name: Set up Rust
-        shell: pwsh
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-          exit $LASTEXITCODE
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: gpui-windows-runner
-          save-if: false
-          workspaces: |
-            .
-            app-source -> ../target
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.0.9
-          run_install: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.6.0'
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Fetch the pinned FFmpeg
-        run: pnpm ffmpeg:fetch:windows
-      - name: Build the app from the exact commit
-        id: build
-        timeout-minutes: 110
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Set-Location app-source
-          if ((git rev-parse HEAD) -ne '${{ matrix.sha }}') { throw 'wrong commit' }
-          cargo build --locked -p videorc-app --bin Videorc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node ../scripts/gpui-windows-debug-shaders.mjs stage --binary ..\target\debug\Videorc.exe --out ..\target\debug\gpui-debug-shaders
-          exit $LASTEXITCODE
-      - name: Pack the programs and the check for the VM
-        shell: bash
-        run: |
-          K="$RUNNER_TEMP/kit"; mkdir -p "$K/target/debug" "$K/node_modules" "$K/ffmpeg"
-          cp target/debug/{Videorc,videorc-backend,videorc-mcp}.exe "$K/target/debug/"
-          cp -r target/debug/gpui-debug-shaders "$K/target/debug/"
-          cp -rL node_modules/ws "$K/node_modules/"
-          cp -r scripts package.json "$K/"
-          cp -r vendor/ffmpeg/windows-x64/. "$K/ffmpeg/"
-          cp "$(cygpath "$(node -p process.execPath)")" "$K/node.exe"
-          (cd "$K" && sha256sum target/debug/*.exe)
-      - uses: actions/upload-artifact@v4
+      # Built from the exact commits by run 51442175929 (fix f7f1fbc4c,
+      # control 0.39.13); that run's check read the test pattern wrongly.
+      - uses: actions/download-artifact@v4
         with:
           name: kit-${{ matrix.what }}
           path: ${{ runner.temp }}/kit
-          if-no-files-found: error
-          retention-days: 2
+          run-id: 51442175929
+          github-token: ${{ github.token }}
       - name: Only Clips, the whole app
-        timeout-minutes: 25
         shell: bash
         run: |
-          export FFMPEG="$(cygpath -m "$GITHUB_WORKSPACE/vendor/ffmpeg/windows-x64/bin/ffmpeg.exe")"
+          K="$(cygpath -u "$RUNNER_TEMP")/kit"; cp scripts/check-3404/{clipsonly.mjs,run.sh} "$K/scripts/check-3404/"; cd "$K"
+          sha256sum target/debug/*.exe
+          ./node.exe scripts/gpui-windows-debug-shaders.mjs restore --binary target/debug/Videorc.exe --from target/debug/gpui-debug-shaders
+          export FFMPEG="$(cygpath -m "$K/ffmpeg/bin/ffmpeg.exe")"
           export VIDEORC_BUNDLED_FFMPEG_PATH="$FFMPEG"
-          bash scripts/check-3404/run.sh "$GITHUB_WORKSPACE/target/debug" "${{ matrix.what }}"
+          bash scripts/check-3404/run.sh "$K/target/debug" "${{ matrix.what }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

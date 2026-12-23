@@ -190,10 +190,11 @@ const safe = async () => {
   if (typeof v === 'string') v = JSON.parse(v)
   const x = v?.sources
   if (!x) throw new Error('STOP: the app names no sources, nothing recorded')
-  const pic = [x.windowId, x.screenId].filter(Boolean)
+  const pic = [x.windowId, x.screenId].filter(Boolean),
+    pattern = PATTERN && (await c('studio-state')).testPattern === true
   if (
     x.microphoneId !== MIC ||
-    (PATTERN ? pic.length || x.testPattern !== true : !pic.length || pic.some((i) => i !== W)) ||
+    (PATTERN ? pic.length || !pattern : !pic.length || pic.some((i) => i !== W)) ||
     (x.cameraId && x.cameraOff !== true) ||
     v.streamEnabled ||
     x.systemAudioId
@@ -328,6 +329,7 @@ try {
   await wait(800)
   const l = sent()
   await start()
+  if (PATTERN) await early('enable-synthetic-source', { settleMs: 500 })
   await clips()
   await alone('Captions and Point left on, the app opened again')
   const x = minus(sent(), l)
