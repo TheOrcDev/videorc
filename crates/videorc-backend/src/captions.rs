@@ -14146,7 +14146,7 @@ mod tests {
         let folder = crate::test_temp_dir::TestTempDir::new("clips-alone");
         // A capture whose microphone works, so only the kind of session decides.
         let capture = |id: &str, clips_only: bool| {
-            let fifo = folder.path().join(format!("{id}.f32le"));
+            let fifo = folder.join(format!("{id}.f32le"));
             crate::audio::create_native_audio_fifo(&fifo).unwrap();
             let reader = fifo.clone();
             std::thread::spawn(move || {
