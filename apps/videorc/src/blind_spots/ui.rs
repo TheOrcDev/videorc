@@ -51,7 +51,7 @@ impl Panel {
                 .child(words)
         };
         let controller = self.controller.read(cx);
-        let can_show = controller.model().capture().live;
+        let can_look = controller.model().can_look();
         let now = copy::status_line(controller.model(), controller.is_lit());
         let on = controller.model().is_on();
         let switch = self.controller.clone();
@@ -63,7 +63,7 @@ impl Panel {
                 .variant(ButtonVariant::Secondary)
                 .size(ButtonSize::Xs)
                 .label(words)
-                .disabled(on || !can_show)
+                .disabled(!can_look)
                 .on_click(move |_, _, cx| {
                     controller.update(cx, |controller, cx| controller.look(time, cx));
                 })

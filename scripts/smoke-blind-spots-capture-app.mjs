@@ -690,6 +690,18 @@ async function look(tools) {
   await set({ look3: true })
   await lights(3000)
   await dark()
+  // A capture runs on under a scene that shows no screen: the looks are off
+  // there, and the line says why (#3377's check on Windows found them on).
+  const offered = (can) =>
+    until(`the looks to be ${can ? 'offered' : 'greyed out'}`, async () => {
+      const now = await state()
+      return now.canLook === can && now.line.startsWith('Add a screen') !== can
+    })
+  await offered(true)
+  await command('select-layout-preset', { preset: 'camera-only' })
+  await offered(false)
+  await command('select-layout-preset', { preset: 'screen-camera' })
+  await offered(true)
   return { way: 'look', pass: failures.length === 0, failures }
 }
 

@@ -36,6 +36,18 @@ pub fn from_stored(value: Option<&str>) -> bool {
     value == Some("on")
 }
 
+/// Whether the scene a capture config describes shows a screen or a window: its
+/// layout draws one, and one is picked.
+pub fn scene_shows_screen(config: &serde_json::Value) -> bool {
+    let picked = |key: &str| {
+        config["sources"][key]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+    };
+    crate::scenes::v2::layout_shows_screen(&config["layout"])
+        && (picked("screenId") || picked("windowId"))
+}
+
 /// A backend answer or event as the status, if it is one.
 pub fn parse_status(value: &serde_json::Value) -> Option<BlindSpotsStatus> {
     serde_json::from_value(value.clone()).ok()
@@ -54,6 +66,23 @@ mod tests {
         for on in [false, true] {
             assert_eq!(from_stored(Some(stored(on))), on);
         }
+    }
+
+    #[test]
+    fn a_scene_shows_a_screen_when_its_layout_draws_the_picked_one() {
+        let shows = |preset: &str, sources: serde_json::Value| {
+            scene_shows_screen(&json!({
+                "layout": { "layoutPreset": preset },
+                "sources": sources,
+            }))
+        };
+        assert!(shows("screen-camera", json!({ "screenId": "screen:1" })));
+        assert!(shows("screen-camera", json!({ "windowId": "window:7" })));
+        // Screen set to Off in Sources.
+        assert!(!shows("screen-camera", json!({ "cameraId": "camera:1" })));
+        assert!(!shows("screen-camera", json!({ "screenId": null })));
+        // The Camera only scene keeps the picked screen, and doesn't draw it.
+        assert!(!shows("camera-only", json!({ "screenId": "screen:1" })));
     }
 
     #[test]

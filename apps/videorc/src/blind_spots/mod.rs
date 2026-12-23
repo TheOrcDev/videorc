@@ -32,7 +32,7 @@ use tokio::sync::broadcast::error::RecvError;
 use videorc_app_core::blind_spots::model::{LOOK_LONG, LOOK_SHORT, WindowView};
 use videorc_app_core::blind_spots::{
     BlindSpot, BlindSpotsStatus, CHANGED_EVENT, CaptureView, Model, UI_LOCAL_KEY, drawn_on,
-    from_stored, parse_status, stored,
+    from_stored, parse_status, scene_shows_screen, stored,
 };
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::desktop::capture_protection::WindowRole;
@@ -255,6 +255,7 @@ impl Core {
                 "sourceId": self.model.capture().source_id,
                 "leftOut": self.model.capture().left_out,
             },
+            "canLook": self.model.can_look(),
             "cleared": self.cleared,
             "status": self.model.status(),
             "line": videorc_app_core::blind_spots::copy::status_line(&self.model, self.lit),
@@ -311,6 +312,7 @@ impl Controller {
         match news {
             News::Capture(capture) => self.core.model.set_capture(capture),
             News::Status(status) => self.core.model.set_status(status),
+            News::SceneShowsScreen(shows) => self.core.model.set_scene_shows_screen(shows),
             News::Look => self.core.model.look(LOOK_SHORT, Instant::now()),
         }
         self.sync(cx);
@@ -372,6 +374,8 @@ pub fn palette_state() -> Option<bool> {
 enum News {
     Capture(CaptureView),
     Status(BlindSpotsStatus),
+    /// Whether the scene on stream shows a screen or a window.
+    SceneShowsScreen(bool),
     Look,
 }
 
@@ -427,6 +431,7 @@ pub fn install(
     let (news, mut heard) = tokio::sync::mpsc::unbounded_channel();
     let _ = LOOKS.set(news.clone());
     runtime.spawn(answer_holds(studio.clone(), clear));
+    runtime.spawn(follow_scene(studio.clone(), news.clone()));
     runtime.spawn(follow_backend(studio, wanted, news));
     let controller = controller.downgrade();
     cx.spawn(async move |cx| {
@@ -455,6 +460,24 @@ async fn answer_holds(
             && let Err(error) = studio.blind_spots_cleared(hold).await
         {
             eprintln!("[videorc-app] Blind spots: {error}");
+        }
+    }
+}
+
+/// Says whether the scene on stream shows a screen, each time that changes.
+async fn follow_scene(studio: Arc<AppStudio>, news: NewsSender) {
+    let mut snapshots = studio.watch();
+    let mut last = None;
+    loop {
+        let shows = scene_shows_screen(&snapshots.borrow_and_update().settings.capture_doc);
+        if last != Some(shows) {
+            last = Some(shows);
+            if news.send(News::SceneShowsScreen(shows)).is_err() {
+                break;
+            }
+        }
+        if snapshots.changed().await.is_err() {
+            break;
         }
     }
 }

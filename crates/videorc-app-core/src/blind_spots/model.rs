@@ -95,6 +95,9 @@ struct Look {
 pub struct Model {
     on: bool,
     capture: CaptureView,
+    /// The scene on stream shows a screen or a window. A capture can outlive
+    /// that: it runs on after Screen is set to Off, or under Camera only.
+    scene_shows_screen: bool,
     window: WindowView,
     status: BlindSpotsStatus,
     look: Option<Look>,
@@ -146,6 +149,22 @@ impl Model {
 
     pub fn set_capture(&mut self, capture: CaptureView) {
         self.capture = capture;
+    }
+
+    pub fn set_scene_shows_screen(&mut self, shows: bool) {
+        self.scene_shows_screen = shows;
+    }
+
+    /// Viewers see a screen, so a camera can cover part of it. Only what the
+    /// control offers and says asks this; when the outline lights is
+    /// [`Self::plan`]'s, from the capture and the backend's spots alone.
+    pub fn has_screen(&self) -> bool {
+        self.capture.live && self.scene_shows_screen
+    }
+
+    /// A look would show something the switch doesn't already.
+    pub fn can_look(&self) -> bool {
+        self.has_screen() && !self.on
     }
 
     pub fn set_window(&mut self, window: WindowView) {
@@ -327,6 +346,21 @@ mod tests {
             model.set_on(false);
             assert_eq!(model.plan(lit), Plan::default());
         }
+    }
+
+    #[test]
+    fn a_look_is_offered_only_while_viewers_see_a_screen() {
+        let mut model = Model::new(false);
+        assert!(!model.can_look(), "nothing is known yet");
+        model.set_capture(capture(&[]));
+        assert!(!model.can_look(), "it runs on, but no scene shows it");
+        model.set_scene_shows_screen(true);
+        assert!(model.can_look());
+        model.set_on(true);
+        assert!(!model.can_look(), "it is on anyway");
+        model.set_on(false);
+        model.set_capture(CaptureView::of(None));
+        assert!(!model.can_look(), "no capture");
     }
 
     #[test]

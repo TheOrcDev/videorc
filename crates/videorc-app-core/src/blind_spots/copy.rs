@@ -40,7 +40,7 @@ pub fn status_line(model: &Model, lit: bool) -> &'static str {
         "Showing on your screen now."
     } else if model.status().hold.is_some() {
         "Hidden until you stop: this quality can't leave the outline out."
-    } else if !model.capture().live {
+    } else if !model.has_screen() {
         "Add a screen or window to the scene to use it."
     } else if model.status().enabled && model.status().spots.is_empty() {
         "Your camera isn't covering the screen right now."
@@ -65,6 +65,13 @@ mod tests {
             source_id: Some("screen:1".into()),
             ..CaptureView::default()
         });
+        // Screen is off in the scene, and its capture still runs.
+        for on in [true, false] {
+            model.set_on(on);
+            assert!(status_line(&model, false).starts_with("Add a screen"));
+        }
+        model.set_on(true);
+        model.set_scene_shows_screen(true);
         model.set_status(BlindSpotsStatus {
             enabled: true,
             ..BlindSpotsStatus::default()
