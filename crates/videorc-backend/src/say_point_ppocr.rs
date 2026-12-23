@@ -246,8 +246,13 @@ pub(crate) fn line(scores: &[f32], characters: &[String], region: &FracRect) -> 
         .map(|word| {
             let left = across(middle(&word[0]) - half);
             let right = across(middle(&word[word.len() - 1]) + half);
+            let byte_len: usize = word.iter().map(|&(text, ..)| text.len()).sum();
+            let mut text = String::with_capacity(byte_len);
+            for &(piece, ..) in word {
+                text.push_str(piece);
+            }
             OcrWord {
-                text: word.iter().map(|&(text, ..)| text).collect(),
+                text,
                 rect: FracRect {
                     x: left,
                     w: right - left,
