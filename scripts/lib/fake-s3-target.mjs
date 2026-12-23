@@ -109,8 +109,9 @@ export function createFakeS3Target(root) {
     'content-length': String(meta.size),
     'content-type': meta.contentType,
     etag: meta.etag,
-    'x-amz-checksum-sha256': meta.checksumSha256,
-    'x-amz-meta-videorc-sha256': meta.sha256,
+    // Absent on objects another uploader stored (the Linux candidate).
+    ...(meta.checksumSha256 ? { 'x-amz-checksum-sha256': meta.checksumSha256 } : {}),
+    ...(meta.sha256 ? { 'x-amz-meta-videorc-sha256': meta.sha256 } : {}),
     ...(meta.contentDisposition ? { 'content-disposition': meta.contentDisposition } : {})
   })
 
