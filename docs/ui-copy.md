@@ -117,11 +117,24 @@ setting's in `settings_page/mod.rs`.
   it but offers no End livestream. While the local session rests ("Ready",
   or "Failed" until the next status), the room's "On air" or "Recording"
   takes its word.
-- Then "Open Videorc" and "Quit Videorc".
+- Then the quick actions, always in this order (plan 265, D10): "Hide
+  screen" (or "Show screen" while it is hidden), "Mute microphone" with a
+  tick while muted (never "Unmute microphone": the tick says it), "Save clip"
+  and "Switch scene" with the scenes in the Studio's order.
+- Then the doors: "Open Videorc", "Open Notes", "Open Stream Manager" (the
+  comments' window; never "Open Comments") and "Show last recording". Then
+  "Quit Videorc".
+- An entry with nothing it could be about is left out: no microphone chosen,
+  Clips off, one scene, no recording yet. One that is there but can't run now
+  is dimmed, with its reason on the line under it, in the app's own words:
+  Hide screen's refusal, "Saving MP4…", "The local recording file is
+  missing." While Videorc reconnects, the first line is the reason for all
+  of them.
 - Its name for a screen reader: "Videorc, Ready", "Videorc, Recording",
   "Videorc, On air". No clock.
-- The setting reads "Show Videorc in the menu bar" · "Start and stop
-  recording from the menu bar, even when Videorc's window is closed." It
+- The setting reads "Show Videorc in the menu bar" · "Record, hide your
+  screen, mute your microphone and more from the menu bar, even when
+  Videorc's window is closed." It
   shows on macOS only until the Windows ("notification area") and Linux
   ("system tray") items land; each platform's word comes from a platform
   helper, never a literal.
