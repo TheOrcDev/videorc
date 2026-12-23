@@ -1,0 +1,27 @@
+# Trial (plan 283), never merged: does a running screen capture go on after a
+# new filter? A hosted Mac's own screen, a few minutes, nothing uploaded.
+name: Trial Mac filter update
+on:
+  push:
+    branches: [trial/283-filter-update]
+permissions:
+  contents: read
+jobs:
+  filter:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: swiftc -O scripts/trial/filter.swift -o "$RUNNER_TEMP/filter"
+      - name: At rest
+        run: '"$RUNNER_TEMP/filter"'
+      - name: On a busy Mac
+        run: |
+          for i in 1 2 3; do yes > /dev/null & done
+          "$RUNNER_TEMP/filter"
+          kill $(jobs -p)
