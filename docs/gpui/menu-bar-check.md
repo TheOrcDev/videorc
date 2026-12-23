@@ -1,8 +1,8 @@
 # The Mac menu bar item: the check on a Mac
 
 For the quick actions of plan 265 D10 and D11 (PR #3332). Everything runs in
-the smoke's own temporary profile, on its test picture and its synthetic
-microphone. Never use the owner's camera, microphone, screen, Notes or
+the smoke's own temporary profile, on its test picture, its test camera and its
+synthetic microphone. Never use the owner's camera, microphone, screen, Notes or
 Library, never go live, and never run it while the owner records or streams.
 
 ## 1. The smoke

@@ -45,6 +45,7 @@ import { launchDevApp } from './lib/app-launcher.mjs'
 import { enableTestPattern } from './lib/gpui-preview-probe.mjs'
 import { readGpuiStatusBar } from './lib/gpui-status-bar.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
+import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -266,7 +267,10 @@ try {
       VIDEORC_PREMIUM_FEATURES: 'basic',
       VIDEORC_FIXTURE_CAMERA: join(repo, 'scripts', 'fixtures', 'camera-background'),
       // The dev app has no microphone grant; never a real microphone in a smoke.
-      VIDEORC_SMOKE_DISABLE_NATIVE_MICROPHONE: '1'
+      VIDEORC_SMOKE_DISABLE_NATIVE_MICROPHONE: '1',
+      // Lists the synthetic microphone S9 picks: one that is not listed is
+      // dropped at the next Record.
+      VIDEORC_CAPTION_CONTRACT_TEST: '1'
     },
     timeoutMs: 180_000,
     requiredMarkers: ['preview-motion-ready', 'backend-ready'],
@@ -390,9 +394,12 @@ try {
     assert.equal(row.command, command, `"${title}" must run ${command} through our own target`)
   }
   // Every enabled entry has our target and selector (a nil target would read null here).
-  for (const row of entries(item).filter((e) => e.enabled)) {
+  // A row that opens a list runs nothing itself; the rows in its list do.
+  const clickable = entries(item).flatMap((e) => (e.entries ? entries(e) : [e]))
+  for (const row of clickable.filter((e) => e.enabled)) {
     assert.ok(row.command, `the enabled entry "${row.title}" has no command of ours`)
   }
+  assert.ok(entry(item, 'Switch scene')?.entries?.length > 1, '"Switch scene" must list the scenes')
   assert.equal(item.entries.at(-1)?.title, 'Quit Videorc', '"Quit Videorc" is the last entry')
   const words = (await readGpuiStatusBar(ui, smokeCommand)).words
   item = await waitItem(
@@ -575,15 +582,17 @@ try {
   )
 
   // ── S9: the quick actions and the doors (W62), the main window still
-  // closed. Fixture sources only: the synthetic microphone's id, the test
-  // pattern and copies of the profile's own scene. "Show last recording" is
-  // read, never clicked: it would open Finder. ──
+  // closed. Fixture sources only: the synthetic microphone, the fixture
+  // camera (the copied scene shows one, and a switch to it is refused while
+  // Camera is off), the test pattern and copies of the profile's own scene.
+  // "Show last recording" is read, never clicked: it would open Finder. ──
   const row = (title) => (i) => entry(i, title)
   const activate = (title, phase) =>
     smokeCommand('status-item-activate', { title, ...(phase ? { phase } : {}) })
-  await smokeCommand('studio-capture-configure', {
-    config: { sources: { microphoneId: 'microphone:coreaudio:4294967295' } }
+  await smokeCommand('select-microphone-device', {
+    microphoneId: 'microphone:coreaudio:4294967295'
   })
+  await smokeCommand('select-camera-device', { cameraId: FIXTURE_CAMERA_ID })
   const seeded = (await smokeCommand('studio-scenes-state')).library?.[0]
   assert.ok(seeded, 'the fresh profile must hold a scene to copy')
   await smokeCommand('studio-scene-insert', {
