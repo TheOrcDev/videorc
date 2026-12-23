@@ -156,11 +156,11 @@ pub struct CompositorFrameExportHandle {
     /// (the benchmark's, or a dev/smoke scene). The packaged backstop
     /// refuses it to the Preview.
     test_pattern_scene: bool,
-    /// How long the picture before this one was held on purpose
-    /// ([`unchanged_tick::UnchangedTicks::held_time`]). It travels with the
+    /// How long the backend had held pictures on purpose when this one was drawn
+    /// ([`unchanged_tick::HeldTotal`]). It travels with the
     /// picture: looked up in the evidence, a busy compositor lock lost it, and
     /// the Preview took the held second for a slow frame.
-    held_before_ms: u32,
+    held_total_ms: u32,
     #[cfg(target_os = "macos")]
     pub(crate) metal_target: Option<Arc<crate::metal_compositor::MetalCompositorTargetPixelBuffer>>,
     d3d11_texture: Option<WindowsD3d11TextureLeaseTicket>,
@@ -179,13 +179,13 @@ impl CompositorFrameExportHandle {
         self
     }
 
-    pub(crate) fn with_held_before_ms(mut self, held_before_ms: u32) -> Self {
-        self.held_before_ms = held_before_ms;
+    pub(crate) fn with_held_total_ms(mut self, held_total_ms: u32) -> Self {
+        self.held_total_ms = held_total_ms;
         self
     }
 
-    pub(crate) fn held_before_ms(&self) -> u32 {
-        self.held_before_ms
+    pub(crate) fn held_total_ms(&self) -> u32 {
+        self.held_total_ms
     }
 
     pub(crate) fn is_benchmark(&self) -> bool {
@@ -210,7 +210,7 @@ impl CompositorFrameExportHandle {
             d3d11_texture: None,
             benchmark: false,
             test_pattern_scene: false,
-            held_before_ms: 0,
+            held_total_ms: 0,
         }
     }
 
@@ -223,7 +223,7 @@ impl CompositorFrameExportHandle {
             d3d11_texture: Some(ticket),
             benchmark: false,
             test_pattern_scene: false,
-            held_before_ms: 0,
+            held_total_ms: 0,
         }
     }
 
@@ -485,6 +485,8 @@ impl Drop for NativeSourceOutputLease {
 #[derive(Debug)]
 pub struct CompositorRuntime {
     pub status: CompositorStatus,
+    /// Outlives each run.
+    held_total: unchanged_tick::HeldTotal,
     scene: Option<CompositorSceneSnapshot>,
     /// The vertical leg's scene in a dual-orientation session. Composed by the
     /// auxiliary output when it is simulcast-bound; independent of (and never
@@ -550,6 +552,10 @@ pub struct CompositorRuntime {
     /// once for a picture waiter; the Metal path changes nothing. Lives for
     /// the runtime, like the waiters, so a stale render cache shares it.
     pixel_demand: Arc<AtomicU32>,
+    /// Plan 272: the Preview's CPU ring asks for pixels to show. Composes like
+    /// `pixel_demand`, but has no cadence of its own, so an unchanged picture
+    /// may hold on Windows (`compositor_unchanged_tick.rs`).
+    display_demand: crate::preview_cpu_ring::DisplayDemand,
     /// Plan 157: Screen/Camera ISO stores while a separate-source capture runs.
     source_iso_frame_stores: Option<CompositorSourceIsoFrameStores>,
     preview_frame_lease_capacity: Arc<tokio::sync::Semaphore>,
@@ -1428,9 +1434,9 @@ pub struct CompositorFrameEvidence {
     /// When this picture's source was last known to look like this: what the
     /// Preview's delay is measured from (see [`content_current_at`]).
     pub content_current_at: Instant,
-    /// How long the picture before this one was held on purpose
-    /// ([`unchanged_tick::UnchangedTicks::held_time`]).
-    pub held_before_ms: u32,
+    /// How long the backend had held pictures on purpose when this one was drawn
+    /// ([`unchanged_tick::HeldTotal`]).
+    pub held_total_ms: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1681,6 +1687,8 @@ struct CompositorRenderCache {
     program_picture_waiters: ProgramPictureWaiters,
     /// Plan 214 A2: see `CompositorRuntime::pixel_demand`.
     pixel_demand: Arc<AtomicU32>,
+    /// Plan 272: see `CompositorRuntime::display_demand`.
+    display_demand: crate::preview_cpu_ring::DisplayDemand,
     source_iso_frame_stores: Option<CompositorSourceIsoFrameStores>,
     snapshot: Option<CompositorSceneSnapshot>,
     simulcast_snapshot: Option<CompositorSceneSnapshot>,
@@ -1808,6 +1816,7 @@ impl CompositorRenderCache {
             program_frame_store: compositor.program_frame_store.clone(),
             program_picture_waiters: compositor.program_picture_waiters.clone(),
             pixel_demand: compositor.pixel_demand.clone(),
+            display_demand: compositor.display_demand.clone(),
             source_iso_frame_stores: compositor.source_iso_frame_stores.clone(),
             snapshot: snapshot.cloned(),
             simulcast_snapshot: compositor.simulcast_scene.clone(),
@@ -5282,6 +5291,7 @@ impl Drop for CompositorWorkerActivityGuard {
 
 pub fn initial_compositor_state() -> CompositorRuntime {
     CompositorRuntime {
+        held_total: unchanged_tick::HeldTotal::default(),
         status: stopped_status(Some("Compositor is not running.".to_string())),
         scene: None,
         simulcast_scene: None,
@@ -5305,6 +5315,7 @@ pub fn initial_compositor_state() -> CompositorRuntime {
         program_frame_store: Arc::new(StdMutex::new(FrameStore::new(2))),
         program_picture_waiters: Arc::default(),
         pixel_demand: Arc::default(),
+        display_demand: Default::default(),
         source_iso_frame_stores: None,
         preview_frame_lease_capacity: Arc::new(tokio::sync::Semaphore::new(1)),
         frame_evidence: VecDeque::new(),
@@ -6802,6 +6813,12 @@ pub(crate) struct ProgramPicture {
 pub(crate) async fn pixel_demand(state: &AppState) -> crate::virtual_camera::PixelDemand {
     let compositor = state.compositor.lock().await;
     crate::virtual_camera::PixelDemand::from_counter(compositor.pixel_demand.clone())
+}
+
+/// Plan 272: the runtime's display demand, for the Preview's CPU ring. Lives
+/// for the runtime, like the pixel demand.
+pub(crate) async fn display_demand(state: &AppState) -> crate::preview_cpu_ring::DisplayDemand {
+    state.compositor.lock().await.display_demand.clone()
 }
 
 /// The newest program frame's sequence, without reading its pixels.
@@ -8671,7 +8688,8 @@ async fn run_synthetic_compositor_loop(
     let mut capture_health = CaptureHealthMonitor::new();
     let mut live_sources = CompositorLiveSources::refresh(&state).await;
     // Plan 261 S2: this run may hold an unchanged picture.
-    live_sources.unchanged = unchanged_tick::UnchangedTicks::for_run();
+    let held_total = state.compositor.lock().await.held_total.clone();
+    live_sources.unchanged = unchanged_tick::UnchangedTicks::for_run(held_total);
     if let Some(initial_camera_adoption) = live_sources.initial_camera_adoption()
         && acknowledge_compositor_camera_source_change_if_current(
             &state,
@@ -9046,7 +9064,12 @@ async fn run_synthetic_compositor_loop(
                 let surface_sequence = if published.primary_published { frames_rendered } else {
                     latest_surface_status.as_ref().map_or(0, |status| status.frames_rendered)
                 };
-                let surface_status = match try_update_preview_surface_frames(&state, surface_sequence) {
+                let surface_status = match try_update_preview_surface_frames(
+                    &state,
+                    surface_sequence,
+                    published.held_unchanged,
+                    published.live_source,
+                ) {
                     Ok(Some(status)) => {
                         preview_surface_active = status.transport.is_surface();
                         latest_surface_status = Some(status.clone());
@@ -9637,6 +9660,8 @@ struct CompositorPublishResult {
     /// Plan 261 S2: the tick held the last published picture (its inputs
     /// did not change): nothing composed, nothing published.
     held_unchanged: bool,
+    /// The scene draws a live camera, screen or window.
+    live_source: bool,
     fallback_frame_age_ms: u64,
     fingerprint: SourceFrameFingerprint,
     compositor_backend: CompositorBackend,
@@ -12497,6 +12522,8 @@ struct UnchangedTickInputs<'a> {
     program: Option<LegOverlayDraws<'a>>,
     program_leg_planned: bool,
     presenting: bool,
+    display_opens: u32,
+    screen_privacy: (bool, u64),
 }
 
 fn unchanged_tick_key(inputs: UnchangedTickInputs<'_>) -> unchanged_tick::UnchangedTickKey {
@@ -12552,6 +12579,8 @@ fn unchanged_tick_key(inputs: UnchangedTickInputs<'_>) -> unchanged_tick::Unchan
         banners,
         program_leg_planned: inputs.program_leg_planned,
         presenting: inputs.presenting,
+        display_opens: inputs.display_opens,
+        screen_privacy: inputs.screen_privacy,
     }
 }
 
@@ -13098,11 +13127,16 @@ fn publish_compositor_frame(
         .is_some_and(|draws| draws.buddy.is_some());
     #[cfg(not(target_os = "macos"))]
     let program_buddy = false;
+    let live_source =
+        scene_needs_live_camera_frame(snapshot.as_ref(), active_image_source.as_ref())
+            || scene_needs_live_screen_frame(snapshot.as_ref(), active_image_source.as_ref());
     let hold_key = live_sources
         .unchanged
         .enabled
         .then(|| {
+            let display = render_cache.display_demand.view();
             unchanged_tick::tick_key(
+                unchanged_tick::HoldPlatform::CURRENT,
                 unchanged_tick::HoldEligibility {
                     native_preview_only: frame_consumer == CompositorFrameConsumer::NativePreview
                         && stream_output.is_none()
@@ -13115,6 +13149,8 @@ fn publish_compositor_frame(
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .is_empty(),
+                    display_demanded: display.demanded,
+                    live_source,
                 },
                 unchanged_tick::TickMotion {
                     live_background: render_cache.live_background.is_some(),
@@ -13135,6 +13171,7 @@ fn publish_compositor_frame(
                     let program = program_draws.as_ref().map(ProgramLegDraws::draws);
                     #[cfg(not(target_os = "macos"))]
                     let program: Option<LegOverlayDraws<'_>> = None;
+                    let privacy = state.screen_privacy.view();
                     unchanged_tick_key(UnchangedTickInputs {
                         canvas: (width, height),
                         snapshot: snapshot.as_ref(),
@@ -13146,15 +13183,18 @@ fn publish_compositor_frame(
                         program,
                         program_leg_planned,
                         presenting: program_leg.presenting,
+                        display_opens: display.opens,
+                        screen_privacy: (privacy.hidden, privacy.span),
                     })
                 },
             )
         })
         .flatten();
-    if let Some(echo) = live_sources.unchanged.hold(hold_key.as_ref(), published_at) {
+    if let Some(echo) = live_sources.unchanged.hold(hold_key.as_ref(), hold_now) {
         return CompositorPublishResult {
             primary_published: false,
             held_unchanged: true,
+            live_source,
             fallback_frame_age_ms: current_at.elapsed().as_millis() as u64,
             fingerprint,
             compositor_backend: echo.compositor_backend,
@@ -13165,7 +13205,7 @@ fn publish_compositor_frame(
             timings,
         };
     }
-    let held_before_ms = live_sources.unchanged.held_time().as_millis() as u32;
+    let held_total_ms = live_sources.unchanged.held_total().as_millis() as u32;
     // PH-01: set by the split stream leg below when what it draws this tick
     // is the program's picture, on the primary's canvas; otherwise why not.
     #[cfg(target_os = "macos")]
@@ -13181,7 +13221,8 @@ fn publish_compositor_frame(
     // Agents waiting for this metadata-only preview to compose pixels once.
     let mut picture_waiters = Vec::new();
     // Plan 214 A2: Videorc Camera (or another holder) needs pixels from the
-    // metadata-only preview every tick while an app holds the camera.
+    // metadata-only preview every tick while an app holds the camera, and
+    // the Preview's CPU ring needs them on every tick published (plan 272).
     let mut pixel_demanded = false;
     {
         let inputs = CompositorRenderInputs {
@@ -13256,7 +13297,8 @@ fn publish_compositor_frame(
                             .lock()
                             .unwrap_or_else(|p| p.into_inner()),
                     );
-                    pixel_demanded = render_cache.pixel_demand.load(Ordering::Acquire) > 0;
+                    pixel_demanded = render_cache.pixel_demand.load(Ordering::Acquire) > 0
+                        || render_cache.display_demand.view().demanded;
                     let _ = reason;
                 } else if cfg!(target_os = "macos") {
                     compositor_fallback_reason = Some(reason.to_string());
@@ -13369,7 +13411,7 @@ fn publish_compositor_frame(
                         render_cache.benchmark,
                         scene_shows_test_pattern_source(snapshot.as_ref()),
                     )
-                    .with_held_before_ms(held_before_ms),
+                    .with_held_total_ms(held_total_ms),
                 captured_at,
                 bytes,
             );
@@ -13895,7 +13937,7 @@ fn publish_compositor_frame(
         has_image_source,
         published_at,
         content_current_at: current_at,
-        held_before_ms,
+        held_total_ms,
     };
     // Whether a lease hands this picture out: it needs the evidence, and the
     // committed scene.
@@ -14004,7 +14046,7 @@ fn publish_compositor_frame(
     if primary_published && !retain_previous_native_frame {
         live_sources.unchanged.published(
             hold_key,
-            published_at,
+            hold_now,
             unchanged_tick::PublishedEcho {
                 compositor_backend,
                 compositor_fallback_reason: compositor_fallback_reason.clone(),
@@ -14019,6 +14061,7 @@ fn publish_compositor_frame(
     CompositorPublishResult {
         primary_published,
         held_unchanged: false,
+        live_source,
         fallback_frame_age_ms,
         fingerprint,
         compositor_backend,
@@ -15297,6 +15340,8 @@ fn render_unavailable_source_rect(
 fn try_update_preview_surface_frames(
     state: &AppState,
     frames_rendered: u64,
+    held_unchanged: bool,
+    live_source: bool,
 ) -> Result<Option<PreviewSurfaceStatus>, ()> {
     let Ok(mut surface) = state.preview_surface.try_lock() else {
         return Err(());
@@ -15311,6 +15356,11 @@ fn try_update_preview_surface_frames(
     // `max` is a no-op for them.
     surface.status.frames_rendered = surface.status.frames_rendered.max(frames_rendered);
     surface.status.updated_at = Utc::now().to_rfc3339();
+    // Not with a live source: macOS holds single ticks between its frames, and
+    // its presenter's gaps (a stalled app, a hung source) must reach Health.
+    if held_unchanged && !live_source {
+        surface.unchanged_picture_held_at = Some(Instant::now());
+    }
     Ok(Some(surface.status.clone()))
 }
 
@@ -15399,7 +15449,7 @@ fn try_update_compositor_frame_progress(
         metal_target_iosurface_id: compositor.status.metal_target_iosurface_id,
         metal_target_width: compositor.status.metal_target_width,
         metal_target_height: compositor.status.metal_target_height,
-        held_before_ms: None,
+        held_total_ms: None,
         updated_at: compositor.status.updated_at.clone(),
     })
 }
@@ -19061,6 +19111,7 @@ mod tests {
                 program_frame_store: Arc::new(StdMutex::new(FrameStore::new(2))),
                 program_picture_waiters: Arc::default(),
                 pixel_demand: Arc::default(),
+                display_demand: Default::default(),
                 source_iso_frame_stores: Some(stores.clone()),
                 snapshot: Some(snapshot),
                 simulcast_snapshot: None,
@@ -25304,18 +25355,18 @@ mod tests {
             .len()
     }
 
-    /// The picture itself says how long the one before it was held, and says it
-    /// once.
+    /// The picture itself says how long pictures were held so far. The next one
+    /// says it again: the app may never see the first.
     #[tokio::test]
-    async fn a_picture_carries_the_time_the_one_before_it_was_held() {
+    async fn every_picture_carries_the_time_held_so_far() {
         let state = test_state();
         let mut live_sources = CompositorLiveSources::default();
         live_sources
             .unchanged
-            .set_held_time_for_test(Duration::from_millis(967));
+            .set_held_total_for_test(Duration::from_millis(967));
         let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
         let store = compositor_frame_store(&state).await;
-        for (sequence, held_before_ms) in [(1, 967), (2, 0)] {
+        for sequence in [1, 2] {
             publish_native_preview_tick_without_gpu(
                 &state,
                 sequence,
@@ -25325,7 +25376,7 @@ mod tests {
             .await;
             let picture = store.lock().unwrap().latest().expect("a picture");
             assert_eq!(picture.sequence, sequence);
-            assert_eq!(picture.metadata.held_before_ms(), held_before_ms);
+            assert_eq!(picture.metadata.held_total_ms(), 967);
         }
     }
 
@@ -25378,7 +25429,7 @@ mod tests {
         };
         tick(1).await;
         let first = taken(1).await.expect("the old window's picture");
-        assert_eq!(first.held_before_ms, 0);
+        assert_eq!(first.held_total_ms, 0);
 
         // The next window is picked, and its capture has not delivered yet.
         commit(NEW, 2).await;
@@ -25400,16 +25451,18 @@ mod tests {
             last_tick_at = evidence.published_at;
         }
 
-        // It delivers: the first picture carries the wait, the next doesn't.
+        // It delivers: the first picture carries the wait, the next adds none.
         deliver(NEW, 2).await;
         tick(7).await;
         let new = taken(2).await.expect("the new window's picture");
         assert!(waited >= Duration::from_millis(100));
-        assert_eq!(u128::from(new.held_before_ms), waited.as_millis());
+        // The compositor may time a tick a little before its picture is out.
+        let apart = u128::from(new.held_total_ms).abs_diff(waited.as_millis());
+        assert!(apart <= 5, "{} ms, not {waited:?}", new.held_total_ms);
         commit(NEW, 3).await;
         tick(8).await;
         let next = taken(3).await.expect("one more picture");
-        assert_eq!(next.held_before_ms, 0);
+        assert_eq!(next.held_total_ms, new.held_total_ms);
     }
 
     // C5 (Linux idle): the no-GPU native preview publishes metadata frames
@@ -25483,6 +25536,164 @@ mod tests {
             0,
             "released: metadata frames again"
         );
+    }
+
+    /// Plan 272: only a picture with no live source keeps the presenter's gaps
+    /// out of Health. A held tick beside a live one (macOS) says nothing.
+    #[tokio::test]
+    async fn only_a_held_static_picture_marks_the_surface_held() {
+        let state = test_state();
+        state.preview_surface.lock().await.status.state = PreviewSurfaceState::Live;
+        for (held_unchanged, live_source, marked) in [
+            (false, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            state.preview_surface.lock().await.unchanged_picture_held_at = None;
+            let status = try_update_preview_surface_frames(&state, 1, held_unchanged, live_source);
+            assert!(matches!(status, Ok(Some(_))), "the surface is live");
+            assert_eq!(
+                state
+                    .preview_surface
+                    .lock()
+                    .await
+                    .unchanged_picture_held_at
+                    .is_some(),
+                marked,
+                "held {held_unchanged}, live source {live_source}"
+            );
+        }
+    }
+
+    /// Plan 272: the GPUI Preview's ring reads this run. A static picture is
+    /// composed once, held, and composed again the tick anything it is drawn
+    /// from, or anyone reading it, changes.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn unchanged_preview_holds_for_the_windows_ring_until_an_input_changes() {
+        struct Ticks {
+            state: AppState,
+            live_sources: CompositorLiveSources,
+            render_cache: CompositorRenderCache,
+            sequence: u64,
+            now: Instant,
+        }
+        impl Ticks {
+            /// One tick, `after_ms` past the last; whether it held.
+            fn held(&mut self, after_ms: u64) -> bool {
+                self.sequence += 1;
+                self.now += Duration::from_millis(after_ms);
+                let result = publish_compositor_frame(
+                    &self.state,
+                    "unchanged-preview-test",
+                    self.sequence,
+                    16,
+                    8,
+                    &mut self.live_sources,
+                    &mut self.render_cache,
+                    None,
+                    CompositorFrameConsumer::NativePreview,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    ChatOverlayLegs::OFF,
+                    LiveBackgroundLeg::pinned_at(&mut None, self.now),
+                    ProgramLeg::off(&mut ProgramLegState::default()),
+                );
+                assert_ne!(
+                    result.held_unchanged, result.primary_published,
+                    "tick {} either holds or publishes",
+                    self.sequence
+                );
+                assert_eq!(result.compositor_backend, CompositorBackend::Cpu);
+                result.held_unchanged
+            }
+
+            /// The tick after a change publishes it, and the next one holds.
+            async fn publishes_once(&mut self, change: &str) {
+                assert!(!self.held(33), "{change} must publish at once");
+                let store = compositor_frame_store(&self.state).await;
+                let latest = store.lock().unwrap().latest().expect("published");
+                assert_eq!(latest.sequence, self.sequence, "{change}");
+                assert_eq!(latest.bytes.len(), raw_yuv420p_len(16, 8), "{change}");
+                assert!(self.held(33), "{change} is a change once");
+            }
+
+            async fn scene(&self, edit: impl FnOnce(&mut CompositorSceneSnapshot)) {
+                let mut compositor = self.state.compositor.lock().await;
+                edit(compositor.scene.as_mut().expect("scene"));
+            }
+        }
+
+        let state = test_state();
+        let mut empty = test_scene_snapshot(LayoutPreset::ScreenOnly, None, None);
+        empty
+            .scene
+            .as_mut()
+            .expect("scene")
+            .sources
+            .retain(|source| source.kind != SceneSourceKind::TestPattern);
+        state.compositor.lock().await.scene = Some(empty);
+        let mut ticks = Ticks {
+            render_cache: CompositorRenderCache::refresh_initial(&state).await,
+            live_sources: CompositorLiveSources {
+                unchanged: unchanged_tick::UnchangedTicks::enabled_for_test(),
+                ..CompositorLiveSources::default()
+            },
+            state: state.clone(),
+            sequence: 0,
+            now: Instant::now(),
+        };
+
+        // Nobody reads the ring (Electron's proof surface): never held.
+        assert!(!ticks.held(33));
+        assert!(!ticks.held(33));
+
+        let demand = display_demand(&state).await;
+        let ring = demand.hold();
+        ticks.publishes_once("the ring's first tick").await;
+        // The heartbeat, a second after the last publish.
+        assert!(ticks.held(900));
+        ticks.now += Duration::from_millis(100);
+        ticks.publishes_once("the heartbeat").await;
+
+        // Closed and opened again between two ticks.
+        drop(ring);
+        let _ring = demand.hold();
+        ticks.publishes_once("a new ring").await;
+
+        ticks.scene(|snapshot| snapshot.revision += 1).await;
+        ticks.publishes_once("a scene commit").await;
+
+        state.screen_privacy.hide(
+            crate::protocol::ScreenPrivacyReason::You,
+            "2026-12-21T00:00:00Z".to_string(),
+        );
+        ticks.publishes_once("Hide screen").await;
+        state.screen_privacy.show();
+        ticks.publishes_once("Show screen").await;
+
+        // Videorc Camera reads every frame beside the ring.
+        let camera = pixel_demand(&state).await.hold();
+        assert!(!ticks.held(33));
+        assert!(!ticks.held(33));
+        drop(camera);
+        ticks.publishes_once("the camera's release").await;
+
+        // A screen in the scene, even one with no frame yet: never held.
+        let live = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        ticks.scene(|snapshot| snapshot.scene = live.scene).await;
+        assert!(!ticks.held(33));
+        assert!(!ticks.held(33));
     }
 
     #[tokio::test]
@@ -26842,7 +27053,7 @@ mod tests {
                     has_image_source: false,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 });
             compositor.run_id = Some("run".to_string());
         }
@@ -26971,7 +27182,7 @@ mod tests {
                     has_image_source: true,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 });
 
             let stale_updated = set_latest_frame_evidence_if_current_run(
@@ -26988,7 +27199,7 @@ mod tests {
                     has_image_source: true,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 },
             );
 
@@ -27015,7 +27226,7 @@ mod tests {
                     has_image_source: true,
                     published_at: Instant::now(),
                     content_current_at: Instant::now(),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 },
             );
 
@@ -27046,7 +27257,7 @@ mod tests {
             has_image_source: image,
             published_at: Instant::now(),
             content_current_at: Instant::now(),
-            held_before_ms: 0,
+            held_total_ms: 0,
         };
         let params = |camera_required: bool| CompositorStartupBarrierParams {
             width: 1920,
@@ -27155,7 +27366,7 @@ mod tests {
                 // late the host runs them. On a running clock this is now.
                 published_at: tokio::time::Instant::now().into_std(),
                 content_current_at: tokio::time::Instant::now().into_std(),
-                held_before_ms: 0,
+                held_total_ms: 0,
             });
     }
 
@@ -27708,7 +27919,7 @@ mod tests {
                 has_image_source: false,
                 published_at: now - Duration::from_millis(age_ms),
                 content_current_at: now - Duration::from_millis(age_ms),
-                held_before_ms: 0,
+                held_total_ms: 0,
             };
 
         // Preview-sized frames followed by one capture-sized frame: the
@@ -27795,7 +28006,7 @@ mod tests {
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
                     content_current_at: now - Duration::from_millis(offset_ms),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 },
             )
             .await;
@@ -27849,7 +28060,7 @@ mod tests {
                     has_image_source: false,
                     published_at: now - Duration::from_millis(offset_ms),
                     content_current_at: now - Duration::from_millis(offset_ms),
-                    held_before_ms: 0,
+                    held_total_ms: 0,
                 },
             )
             .await;

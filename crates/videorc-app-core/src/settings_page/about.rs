@@ -74,7 +74,7 @@ pub enum UpdateControl {
 pub fn update_row(platform: &str) -> (&'static str, UpdateControl) {
     let _ = platform;
     (
-        "This build doesn't update itself. Download new versions from videorc.com.",
+        "This build doesn't update itself. Download new versions from videorc.app.",
         UpdateControl::Link {
             label: "Open downloads page",
             page: "download",
@@ -84,7 +84,7 @@ pub fn update_row(platform: &str) -> (&'static str, UpdateControl) {
 
 /// `ABOUT_LINKS`: the title, its quiet context, and which page.
 pub const ABOUT_LINKS: [(&str, &str, &str); 4] = [
-    ("Website", "videorc.com", "home"),
+    ("Website", "videorc.app", "home"),
     ("Privacy policy", "", "privacy"),
     ("Terms of service", "", "terms"),
     ("Source code and licenses", "AGPL-3.0", "source"),
@@ -97,6 +97,7 @@ pub const SOURCE_CODE_URL: &str = "https://github.com/TheOrcDev/videorc";
 pub fn web_link(origin: &str, page: &str) -> String {
     match page {
         "source" => SOURCE_CODE_URL.to_string(),
+        "latest-release" => format!("{SOURCE_CODE_URL}/releases/latest"),
         "home" => origin.to_string(),
         "changelog-api" => format!("{origin}/api/changelog"),
         other => format!("{origin}/{other}"),

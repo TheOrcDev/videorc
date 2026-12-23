@@ -79,7 +79,7 @@ pub fn camera_extension_failure(code: i64) -> (&'static str, &'static str) {
         ),
         8 => (
             "codeSignatureInvalid",
-            "Videorc Camera's signature is invalid. Reinstall Videorc from videorc.com.",
+            "Videorc Camera's signature is invalid. Reinstall Videorc from videorc.app.",
         ),
         9 => (
             "validationFailed",

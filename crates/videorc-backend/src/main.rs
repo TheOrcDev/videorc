@@ -340,6 +340,7 @@ mod virtual_camera_macos;
 mod virtual_camera_service;
 mod warm_microphone;
 mod watchdog;
+mod web_host;
 #[cfg(target_os = "windows")]
 mod windows_capture_outline;
 #[allow(dead_code)]
@@ -1036,6 +1037,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     {
         let entitlement_state = state.clone();
         tokio::spawn(async move {
+            web_host::ready().await;
             refresh_account_entitlements(&entitlement_state).await;
             let history_state = entitlement_state.clone();
             tokio::spawn(async move {
@@ -1048,6 +1050,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     {
         let discovery_state = state.clone();
         tokio::spawn(async move {
+            web_host::ready().await;
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
             loop {
                 tick.tick().await;
@@ -1057,6 +1060,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     }
     // Plan 094 (S7): remote service flags at startup and every 30 minutes;
     // fails open to compiled defaults.
+    tokio::spawn(web_host::tell_app(state.clone()));
     tokio::spawn(service_flags::run_service_flags_refresher(state.clone()));
     // Anonymous usage stats: one event per session start and stop, off the
     // recording path; on unless Settings → General → Privacy turned it off.
@@ -6943,6 +6947,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "scheduledStreams.candidates"
         | "time.localOffsets"
         | "account.get"
+        | "webHost.get"
         | "entitlements.get"
         | "cloud.clips.status"
         | "cloud.clips.jobs"
@@ -12667,12 +12672,20 @@ async fn handle_text_message_with_role(
             let session = state.account_session.lock().await;
             ServerResponse::ok(command.id, account::current_account(session.as_ref()))
         }
+        "webHost.get" => ServerResponse::ok(command.id, web_host::status()),
         "account.auth.begin_intent" => {
+            // The browser page and the code exchange use the same host.
+            web_host::confirm().await;
+            let web_origin =
+                (!cfg!(debug_assertions)).then(|| web_host::active_origin().to_string());
             let _account_transition = state.account_auth_transition.lock().await;
             match account::advance_sign_in_intent_generation() {
                 Ok(intent_generation) => ServerResponse::ok(
                     command.id,
-                    protocol::AccountAuthIntent { intent_generation },
+                    protocol::AccountAuthIntent {
+                        intent_generation,
+                        web_origin,
+                    },
                 ),
                 Err(error) => ServerResponse::error(
                     command.id,
@@ -12794,6 +12807,7 @@ async fn handle_text_message_with_role(
             }
         }
         "account.windows_pilot_update_token" => {
+            web_host::ready().await;
             // Main's updater asks for a short-lived token that reads only the
             // Windows pilot feed. The account session never leaves the backend;
             // `null` means signed out, pilot closed, or the web was unreachable

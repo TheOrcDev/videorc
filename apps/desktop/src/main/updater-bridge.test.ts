@@ -176,9 +176,12 @@ describe('a feed on this computer', () => {
     ]) {
       expect(rust, address).toContain(address)
     }
-    // And the feed addresses themselves.
+    // And the feeds themselves. The GPUI app reads them on videorc.app first
+    // and keeps videorc.com as its backup; the paths are the same.
+    const onApp = (url: string): string => url.replace('www.videorc.com', 'www.videorc.app')
     expect(rust).toContain(`"${GPUI_PRIMARY_UPDATE_FEED_URL}"`)
-    expect(rust).toContain(`"${GPUI_MIRROR_UPDATE_FEED_URL}"`)
+    expect(rust).toContain(`"${onApp(GPUI_PRIMARY_UPDATE_FEED_URL)}"`)
+    expect(rust).toContain(`"${onApp(GPUI_MIRROR_UPDATE_FEED_URL)}"`)
   })
 })
 

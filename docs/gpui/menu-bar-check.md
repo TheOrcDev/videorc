@@ -1,9 +1,12 @@
 # The Mac menu bar item: the check on a Mac
 
 For the quick actions of plan 265 D10 and D11 (PR #3332). Everything runs in
-the smoke's own temporary profile, on its test picture and its synthetic
-microphone. Never use the owner's camera, microphone, screen, Notes or
-Library, never go live, and never run it while the owner records or streams.
+the smoke's own temporary profile, whose scenes all show the test picture, and
+on its synthetic microphone. Never use the owner's camera, microphone, screen,
+Notes or Library, never go live, and never run it while the owner records or
+streams. The smoke stops by itself, also during a hold, as soon as a scene or a
+picked source is anything but a test one: pick nothing in Sources and add no new
+scene.
 
 ## 1. The smoke
 
@@ -35,7 +38,9 @@ Open the main window once with Open Videorc.
 1. **The menu.** Words and order, top to bottom: Ready · Start recording |
    Hide screen · Mute microphone · Switch scene | Open Videorc · Open Notes ·
    Open Stream Manager · Show last recording | Quit Videorc. Turn Clips on in
-   Output: Save clip comes between Mute microphone and Switch scene.
+   Output: Save clip comes between Mute microphone and Switch scene. Do step 3
+   before you record: the smoke's engine opens no microphone, so a recording
+   takes Mute microphone out of this menu.
 2. **Only its window comes forward.** Put another app in front of Videorc's
    main window, click in that app, then pick Open Notes. Notes comes up in
    front with the keyboard in it, and the main window stays behind the other
@@ -54,8 +59,8 @@ Open the main window once with Open Videorc.
 6. **Scenes.** Hover Switch scene: the scenes in the Studio's order, a tick on
    the current one. Pick another. Leave the list open for ten seconds while a
    recording runs: the clock ticks and the list stays open.
-7. **Many scenes.** Add scenes in the Studio until the list is taller than the
-   screen: it scrolls.
+7. **Many scenes.** Duplicate a scene in the Studio (never Add scene, which
+   takes a real screen) until the list is taller than the screen: it scrolls.
 8. **Save clip.** With Clips on for 30 seconds, pick it: the same message as
    the Stream Manager's Clip gives. Turn Clips off again.
 9. **Show last recording.** Record a few seconds, stop, and open the menu at

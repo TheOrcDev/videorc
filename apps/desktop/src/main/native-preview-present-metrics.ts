@@ -1,7 +1,10 @@
 export interface NativePreviewPresentMetricInput {
   frameId?: number
-  /** How long the picture before this one was held on purpose. */
-  heldBeforeMs?: number
+  /**
+   * How long the compositor had held pictures on purpose, in all. A picture
+   * that says nothing leaves the total known so far.
+   */
+  heldTotalMs?: number
   /** The rate the compositor draws at. */
   targetFps?: number
   frameAgeMs?: number
@@ -29,13 +32,16 @@ const PRESENT_RATE_WINDOW_MS = 8_000
 const LOWEST_TARGET_FPS = 30
 
 /**
- * The gaps a presenter answers for: between two presents, less the time the
- * compositor held the first picture on purpose. A still screen gets one picture
+ * The gaps a presenter answers for: from the first time a picture was shown to
+ * the first time the next one was, less the time the compositor held the first
+ * on purpose. A still screen gets one picture
  * a second, and Health read that second as "Slow frames". The time comes with
  * each picture, so a presenter that stalls still shows it.
  */
 export class NativePreviewOwnGaps {
-  private last: { presentedAtMs: number; frameId?: number; shownAtMs: number } | undefined
+  private last:
+    | { presentedAtMs: number; frameId?: number; shownAtMs: number; heldTotalMs?: number }
+    | undefined
   /**
    * Each picture of the last seconds, for the rate: from the first time the one
    * before it was shown to the first time this one was. The same picture shown
@@ -44,9 +50,9 @@ export class NativePreviewOwnGaps {
   private rated: { atMs: number; ownMs: number; heldMs: number }[] = []
   private targetFps = 0
 
-  /** The gap this present ends, or undefined for the first one. */
+  /** The gap this present ends: none for the first one, or a picture shown again. */
   record(
-    input: Pick<NativePreviewPresentMetricInput, 'frameId' | 'heldBeforeMs' | 'targetFps'>,
+    input: Pick<NativePreviewPresentMetricInput, 'frameId' | 'heldTotalMs' | 'targetFps'>,
     nowMs: number
   ): number | undefined {
     const last = this.last
@@ -54,35 +60,37 @@ export class NativePreviewOwnGaps {
     const again =
       last !== undefined && input.frameId !== undefined && last.frameId === input.frameId
     this.targetFps = input.targetFps ?? this.targetFps
+    const lastHeldTotalMs = last?.heldTotalMs
+    const heldTotalMs = input.heldTotalMs ?? lastHeldTotalMs
     this.last = {
       presentedAtMs: nowMs,
       frameId: input.frameId,
       // Never later than `presentedAtMs`, or the hold would grow by the difference.
-      shownAtMs: again && !clockWentBack ? last.shownAtMs : nowMs
+      shownAtMs: again && !clockWentBack ? last.shownAtMs : nowMs,
+      heldTotalMs
     }
     if (clockWentBack) {
       this.rated = []
     }
-    if (!last || clockWentBack) {
+    if (!last || clockWentBack || again) {
       return undefined
     }
-    const gapMs = nowMs - last.presentedAtMs
-    if (again) {
-      return gapMs
-    }
-    const heldBeforeMs = input.heldBeforeMs ?? 0
-    this.ratePicture(nowMs, nowMs - last.shownAtMs, heldBeforeMs)
-    // What showing the last picture again already covered is spent.
-    const spentMs = last.presentedAtMs - last.shownAtMs
-    return gapMs - Math.min(gapMs, Math.max(0, heldBeforeMs - spentMs))
-  }
-
-  private ratePicture(atMs: number, gapMs: number, heldBeforeMs: number): void {
-    const heldMs = Math.min(gapMs, heldBeforeMs)
-    this.rated.push({ atMs, ownMs: gapMs - heldMs, heldMs })
-    while (atMs - this.rated[0].atMs >= PRESENT_RATE_WINDOW_MS) {
+    const gapMs = nowMs - last.shownAtMs
+    // What came on top since the last picture shown, whatever was skipped in
+    // between. A lower total is a new backend's, all of it held since then.
+    const heldSinceMs =
+      heldTotalMs === undefined || lastHeldTotalMs === undefined
+        ? 0
+        : heldTotalMs >= lastHeldTotalMs
+          ? heldTotalMs - lastHeldTotalMs
+          : heldTotalMs
+    const heldMs = Math.min(gapMs, heldSinceMs)
+    const ownMs = gapMs - heldMs
+    this.rated.push({ atMs: nowMs, ownMs, heldMs })
+    while (nowMs - this.rated[0].atMs >= PRESENT_RATE_WINDOW_MS) {
       this.rated.shift()
     }
+    return ownMs
   }
 
   /**

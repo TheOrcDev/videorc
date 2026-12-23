@@ -16,8 +16,10 @@
 //!   as frames without pixels; routes (a) and (b) serve that session.
 //! - **Pixels on demand.** The metadata-only preview (no GPU compositor)
 //!   composes nothing while nobody reads; an open ring holds the
-//!   compositor's `PixelDemand` (plan 214's counter) so every tick composes,
-//!   exactly as Videorc Camera does, and releases it on close.
+//!   compositor's [`DisplayDemand`] so every tick it publishes has pixels,
+//!   and releases it on close. The ring only shows frames, so unlike Videorc
+//!   Camera's `PixelDemand` it lets the compositor hold an unchanged picture
+//!   (plan 272); this thread's own checks then find nothing new to write.
 //! - **Off the compositor's tick.** The tick only notifies; this module's
 //!   thread re-picks the store, writes the newest frame into a free slot and
 //!   publishes it, latest wins. A slow reader or a slow conversion costs the
@@ -52,11 +54,52 @@ use crate::compositor::{CompositorFrameStore, CompositorPixelFormat};
 use crate::preview_cpu_readback::{CpuPreviewReadback, ReadbackDemand, ReadbackFrame};
 use crate::protocol::{ClientCommand, ServerResponse};
 use crate::state::AppState;
-use crate::virtual_camera::{PixelDemand, PixelDemandGuard};
 
 /// How long the writer sleeps without a tick before looking again (a
 /// compositor can stop without sending another tick).
 const IDLE_WAIT: Duration = Duration::from_millis(250);
+
+/// Plan 272: the Preview's CPU ring asks the compositor for pixels to show.
+///
+/// One word, so a reader sees both halves of one moment: the low 32 bits
+/// count the open rings, the high 32 bits every open there ever was.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DisplayDemand(Arc<AtomicU64>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DisplayDemandView {
+    pub demanded: bool,
+    /// Changes with every open, so a close and an open between two ticks
+    /// still read as a new reader.
+    pub opens: u32,
+}
+
+const ONE_OPEN: u64 = 1 << 32;
+
+impl DisplayDemand {
+    pub(crate) fn hold(&self) -> DisplayDemandGuard {
+        self.0.fetch_add(ONE_OPEN + 1, Ordering::AcqRel);
+        DisplayDemandGuard(self.0.clone())
+    }
+
+    pub(crate) fn view(&self) -> DisplayDemandView {
+        let packed = self.0.load(Ordering::Acquire);
+        DisplayDemandView {
+            demanded: packed as u32 > 0,
+            opens: (packed >> 32) as u32,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DisplayDemandGuard(Arc<AtomicU64>);
+
+impl Drop for DisplayDemandGuard {
+    fn drop(&mut self) {
+        let previous = self.0.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous as u32 > 0, "display demand underflow");
+    }
+}
 
 /// Which store the writer reads each tick (the virtual camera's picker).
 pub type StorePicker = Box<dyn FnMut() -> Option<CompositorFrameStore> + Send>;
@@ -125,14 +168,14 @@ impl Shared {
     }
 }
 
-/// The running writer: its thread, stopped and joined on drop; the pixel
+/// The running writer: its thread, stopped and joined on drop; the display
 /// demand it holds goes with it.
 struct Output {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    /// The compositor's pixel demand (the preview's ring); none for a ring
+    /// The compositor's display demand (the preview's ring); none for a ring
     /// whose frames come from elsewhere (the playback's, `playback_cpu_ring`).
-    _demand: Option<PixelDemandGuard>,
+    _demand: Option<DisplayDemandGuard>,
     /// The Preview's ring asks a Windows D3D11 session for its frames.
     _readback: Option<ReadbackDemand>,
     /// The writer's wake, held strongly here only (the read-back holds it
@@ -191,7 +234,7 @@ impl PreviewCpuRingService {
     }
 
     /// Opens the ring for `owner` (a socket's tag): the writer thread starts
-    /// and holds pixel demand. A second open by the same owner answers the
+    /// and holds display demand. A second open by the same owner answers the
     /// current status; another owner's is refused.
     ///
     /// With `readback`, the ring also asks a Windows D3D11 session for its
@@ -200,14 +243,14 @@ impl PreviewCpuRingService {
     pub(crate) fn open(
         self: &Arc<Self>,
         owner: u64,
-        pixel_demand: PixelDemand,
+        display_demand: DisplayDemand,
         picker: StorePicker,
         scene_of: SceneOfFrame,
         readback: Option<Arc<CpuPreviewReadback>>,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
         self.open_with(
             owner,
-            Some(pixel_demand),
+            Some(display_demand),
             picker,
             Some(scene_of),
             readback,
@@ -229,7 +272,7 @@ impl PreviewCpuRingService {
     fn open_with(
         self: &Arc<Self>,
         owner: u64,
-        pixel_demand: Option<PixelDemand>,
+        display_demand: Option<DisplayDemand>,
         picker: StorePicker,
         scene_of: Option<SceneOfFrame>,
         readback: Option<Arc<CpuPreviewReadback>>,
@@ -263,7 +306,7 @@ impl PreviewCpuRingService {
             viewport_scaling,
             ..Shared::default()
         });
-        let demand = pixel_demand.map(|demand| demand.hold());
+        let demand = display_demand.map(|demand| demand.hold());
         // The read-back's publish wakes this writer; the Output holds the
         // only strong reference, so a closed ring is never woken.
         let wake_shared = Arc::downgrade(&shared);
@@ -420,7 +463,7 @@ pub async fn open(
     state: &AppState,
     owner: u64,
 ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
-    let pixel_demand = crate::compositor::pixel_demand(state).await;
+    let display_demand = crate::compositor::display_demand(state).await;
     let compositor = state.compositor.clone();
     let picker: StorePicker = Box::new(move || {
         compositor.try_lock().ok().map(|compositor| {
@@ -436,7 +479,7 @@ pub async fn open(
     });
     state.preview_cpu_ring.open(
         owner,
-        pixel_demand,
+        display_demand,
         picker,
         scene_of,
         Some(crate::preview_cpu_readback::readback().clone()),
@@ -928,8 +971,8 @@ impl Writer {
             },
             |evidence| evidence.scene_revision,
         );
-        let held_before_ms = frame.metadata.held_before_ms();
-        slot.set_held_before_ms(held_before_ms);
+        let held_total_ms = frame.metadata.held_total_ms();
+        slot.set_held_total_ms(held_total_ms);
         slot.publish_with_scene(frame.sequence, captured_at_micros, scene_revision);
         self.last_frame = Some(FramePublication {
             id: frame.sequence,
@@ -2079,6 +2122,36 @@ mod tests {
     }
 
     #[test]
+    fn display_demand_counts_readers_and_never_repeats_an_open() {
+        let demand = DisplayDemand::default();
+        assert_eq!(
+            demand.view(),
+            DisplayDemandView {
+                demanded: false,
+                opens: 0
+            }
+        );
+        // Overlapping guards, dropped in either order.
+        for first_out in [0, 1] {
+            let before = demand.view().opens;
+            let mut guards = vec![demand.hold(), demand.hold()];
+            assert_eq!(demand.view().opens, before + 2);
+            drop(guards.remove(first_out));
+            assert!(demand.view().demanded, "one reader is left");
+            drop(guards);
+            assert!(!demand.view().demanded);
+            assert_eq!(demand.view().opens, before + 2, "a close is no open");
+        }
+        // Closed and opened again: demanded both times, told apart.
+        let guard = demand.hold();
+        let earlier = demand.view();
+        drop(guard);
+        let _guard = demand.hold();
+        assert!(earlier.demanded && demand.view().demanded);
+        assert_ne!(earlier.opens, demand.view().opens);
+    }
+
+    #[test]
     fn the_writer_publishes_the_stores_cpu_frames_and_retires_on_close() {
         let _one_ring = RING_TESTS
             .lock()
@@ -2092,8 +2165,8 @@ mod tests {
                 width,
                 height,
                 CompositorPixelFormat::yuv420p_cpu_buffer(),
-                // The picture before frame 2 was held.
-                CompositorFrameExportHandle::default().with_held_before_ms(if sequence == 2 {
+                // Held for 967 ms between the two.
+                CompositorFrameExportHandle::default().with_held_total_ms(if sequence == 2 {
                     967
                 } else {
                     0
@@ -2104,7 +2177,7 @@ mod tests {
         };
         publish(1, 128);
         let service = Arc::new(PreviewCpuRingService::default());
-        let demand = PixelDemand::new();
+        let demand = DisplayDemand::default();
         let picker_store = store.clone();
         let (status, owner) = service
             .open(
@@ -2117,7 +2190,7 @@ mod tests {
             )
             .unwrap();
         assert!(status.open);
-        assert!(demand.demanded(), "an open ring demands pixels");
+        assert!(demand.view().demanded, "an open ring demands pixels");
         // The thread's first tick runs at once; the ring appears with the
         // frame's size.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2144,7 +2217,7 @@ mod tests {
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.source_sequence, 1);
             assert_eq!(leased.scene_revision, Some(5000));
-            assert_eq!(leased.held_before_ms, 0);
+            assert_eq!(leased.held_total_ms, Some(0));
             // Y=U=V=128 is mid grey in video range: 1.1644*112 = 130.4.
             assert_eq!(&leased.pixels()[..4], &[130, 130, 130, 255]);
         }
@@ -2161,7 +2234,7 @@ mod tests {
             assert_eq!(leased.scene_revision, None);
             // Known without the evidence: that lookup fails while the
             // compositor's lock is busy.
-            assert_eq!(leased.held_before_ms, 967);
+            assert_eq!(leased.held_total_ms, Some(967));
             // Y=U=V=16: black luma, chroma at -112 each: G = 0.2132*112 +
             // 0.5329*112 = 83.6 (the float reference rounds to 84).
             assert_eq!(&leased.pixels()[..4], &[0, 84, 0, 255]);
@@ -2180,12 +2253,11 @@ mod tests {
         assert_eq!(status.rings_created, 1);
         assert_eq!(status.last_source_sequence, Some(2));
         // Another owner is refused; the same owner gets the status.
-        let other = Arc::new(PixelDemand::new());
         assert!(
             service
                 .open(
                     8,
-                    (*other).clone(),
+                    DisplayDemand::default(),
                     Box::new(|| None),
                     Box::new(|_| None),
                     None
@@ -2194,7 +2266,10 @@ mod tests {
         );
         drop(owner);
         assert!(!service.is_open());
-        assert!(!demand.demanded(), "the close released the pixel demand");
+        assert!(
+            !demand.view().demanded,
+            "the close released the display demand"
+        );
         assert!(matches!(
             reader.wait_newer(2, Duration::from_secs(5)),
             videorc_preview_ring::Wait::Retired
@@ -2212,7 +2287,7 @@ mod tests {
             16,
             8,
             CompositorPixelFormat::yuv420p_cpu_buffer(),
-            CompositorFrameExportHandle::default().with_held_before_ms(967),
+            CompositorFrameExportHandle::default().with_held_total_ms(967),
             Instant::now(),
             vec![128; i420_len(16, 8)],
         );
@@ -2222,7 +2297,7 @@ mod tests {
         let (_, _owner) = service
             .open_with(
                 11,
-                Some(PixelDemand::new()),
+                Some(DisplayDemand::default()),
                 Box::new(move || Some(store.clone())),
                 Some(Box::new(move |_| scene_revision.take())),
                 None,
@@ -2257,7 +2332,7 @@ mod tests {
         let old_lease = old_reader.lease_latest().unwrap();
         assert_eq!(old_lease.source_sequence, 42);
         assert_eq!(old_lease.scene_revision, Some(5000));
-        assert_eq!(old_lease.held_before_ms, 967);
+        assert_eq!(old_lease.held_total_ms, Some(967));
         let captured_at = old_lease.captured_at_micros;
 
         service.set_target_size(8, 4);
@@ -2266,7 +2341,7 @@ mod tests {
         let lease = reader.lease_latest().unwrap();
         assert_eq!(lease.source_sequence, 42);
         assert_eq!(lease.scene_revision, Some(5000));
-        assert_eq!(lease.held_before_ms, 967);
+        assert_eq!(lease.held_total_ms, Some(967));
         assert_eq!(lease.captured_at_micros, captured_at);
         assert_eq!(&lease.pixels()[..4], &[130, 130, 130, 255]);
         assert_eq!(&old_lease.pixels()[..4], &[130, 130, 130, 255]);
@@ -2282,7 +2357,7 @@ mod tests {
         let lease = reader.lease_latest().unwrap();
         assert_eq!(lease.source_sequence, 42);
         assert_eq!(lease.scene_revision, Some(5000));
-        assert_eq!(lease.held_before_ms, 967);
+        assert_eq!(lease.held_total_ms, Some(967));
         assert_eq!(lease.captured_at_micros, captured_at);
     }
 
@@ -2311,7 +2386,7 @@ mod tests {
         let (_, owner) = service
             .open(
                 9,
-                PixelDemand::new(),
+                DisplayDemand::default(),
                 Box::new(move || Some(picker_store.clone())),
                 Box::new(|_| None),
                 Some(readback.clone()),
@@ -2368,6 +2443,7 @@ mod tests {
             assert_eq!(leased.source_sequence, 40);
             assert_eq!(leased.scene_revision, Some(77));
             assert_eq!(leased.source_live, Some(false));
+            assert_eq!(leased.held_total_ms, None, "not a compositor's picture");
             assert_eq!(&leased.pixels()[..4], &[200, 100, 0, 255]);
         }
 

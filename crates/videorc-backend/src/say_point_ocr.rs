@@ -1555,62 +1555,24 @@ mod platform {
             );
         }
 
-        /// How long the two networks alone take for about one read's worth of
-        /// work, always the same: blank pictures, four threads, none of the
-        /// reader's own steps. A read took 0.84 to 0.99 of it on one to 32
-        /// threads (119 to 358 ms), so it says how fast the machine is.
-        fn bare_networks(folder: &Path) -> std::time::Duration {
-            const AT_ONCE: usize = 4;
-            const LINES_EACH: usize = 4;
-            let runtime = crate::ml_runtime::runtime().expect("the runtime");
-            let session = |file: &str, threads: usize| {
-                let session = runtime.file_session(&folder.join(file), threads);
-                session.expect("a session")
-            };
-            let blank = |width: usize, height: usize| Input {
-                data: vec![0.0; 3 * width * height],
-                width,
-                height,
-            };
-            let mut detector = session("det.onnx", AT_ONCE);
-            let mut recognisers = [(); AT_ONCE].map(|()| session("rec.onnx", 1));
-            let (screen, line) = (&blank(1280, 736), &blank(640, ppocr::LINE_HEIGHT));
-            let mut once = || {
-                let started = Instant::now();
-                run(&mut detector, screen).expect("the detector");
-                std::thread::scope(|scope| {
-                    for recogniser in &mut recognisers {
-                        scope.spawn(move || {
-                            for _ in 0..LINES_EACH {
-                                run(recogniser, line).expect("a line");
-                            }
-                        });
-                    }
-                });
-                started.elapsed()
-            };
-            // The first run is the slow one.
-            once();
-            once().min(once())
-        }
-
-        /// What a read may take on a machine that needs `bare` for
-        /// [`bare_networks`]: the budget creators get, and more only where
-        /// the networks alone nearly fill it, as on a slow hosted runner
-        /// (970 ms where others take 630 to 710). Never more than half as
-        /// much again, so a slower runtime can't hide behind its own time.
-        fn limit_here(bare: std::time::Duration) -> std::time::Duration {
+        /// What a read may take on a machine that needed `warm` for the
+        /// warm-up: the budget creators get, and more only on a slow hosted
+        /// runner. The warm-up took 2.7 to 2.9 times the read on six of them:
+        /// 1.76 to 1.96 s where the read took 640 to 710 ms, and 2.74 s where
+        /// it took 980. A slower reader has a slower warm-up too, so the limit
+        /// never grows by more than half.
+        fn limit_here(warm: std::time::Duration) -> std::time::Duration {
             let budget = super::super::READ_BUDGET;
-            bare.mul_f64(1.15).clamp(budget, budget.mul_f64(1.5))
+            warm.mul_f64(0.42).clamp(budget, budget.mul_f64(1.5))
         }
 
         #[test]
         fn only_a_slow_machine_gets_more_time() {
             let ms = std::time::Duration::from_millis;
-            assert_eq!(limit_here(ms(150)), ms(800));
-            assert_eq!(limit_here(ms(690)), ms(800));
-            assert_eq!(limit_here(ms(1000)), ms(1150));
-            assert_eq!(limit_here(ms(5000)), ms(1200));
+            assert_eq!(limit_here(ms(460)), ms(800));
+            assert_eq!(limit_here(ms(1900)), ms(800));
+            assert_eq!(limit_here(ms(2500)), ms(1050));
+            assert_eq!(limit_here(ms(9000)), ms(1200));
         }
 
         /// The first read after the warm-up is within the budget, as on
@@ -1634,12 +1596,10 @@ mod platform {
                     started.elapsed()
                 })
                 .collect();
-            // After the reads: the first one is the first name said.
-            let bare = bare_networks(&folder);
-            let limit = limit_here(bare);
+            let limit = limit_here(warm);
             println!(
-                "Linux warmed in {warm:?}, then read the 1080p shot in {took:?}; the networks \
-                 alone: {bare:?}, so the limit is {limit:?}"
+                "Linux warmed in {warm:?}, then read the 1080p shot in {took:?}; the limit here \
+                 is {limit:?}"
             );
             assert!(took[0] < limit, "took {took:?}, limit {limit:?}");
         }

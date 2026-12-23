@@ -42,6 +42,9 @@ pub enum UpdateStatus {
     Error {
         message: String,
     },
+    /// Neither of Videorc's web hosts could be reached, so this version may
+    /// be old without the app knowing (W105).
+    Unreachable,
     /// Linux only: a newer Linux release is published on videorc.com. Linux
     /// never downloads it; Settings links to the downloads page.
     DownloadAvailable {
@@ -61,6 +64,7 @@ pub enum UpdaterEvent {
     Progress { percent: f64 },
     Downloaded { version: String },
     Error { message: String },
+    Unreachable,
     DownloadAvailable { version: String },
     Unsupported { reason: Option<UnsupportedReason> },
 }
@@ -87,6 +91,7 @@ pub fn update_status_from_event(event: UpdaterEvent) -> UpdateStatus {
         },
         UpdaterEvent::Downloaded { version } => UpdateStatus::Downloaded { version },
         UpdaterEvent::Error { message } => UpdateStatus::Error { message },
+        UpdaterEvent::Unreachable => UpdateStatus::Unreachable,
         UpdaterEvent::DownloadAvailable { version } => UpdateStatus::DownloadAvailable { version },
         UpdaterEvent::Unsupported { reason } => UpdateStatus::Unsupported { reason },
     }
@@ -127,6 +132,7 @@ pub fn should_background_recheck(status: &UpdateStatus) -> bool {
         UpdateStatus::Idle
         | UpdateStatus::NotAvailable { .. }
         | UpdateStatus::Error { .. }
+        | UpdateStatus::Unreachable
         | UpdateStatus::Available { .. }
         | UpdateStatus::DownloadAvailable { .. } => true,
         UpdateStatus::Checking
@@ -269,6 +275,7 @@ mod tests {
         assert!(should_background_recheck(&UpdateStatus::Idle));
         assert!(should_background_recheck(&not_available("1.0.0")));
         assert!(should_background_recheck(&error("offline")));
+        assert!(should_background_recheck(&UpdateStatus::Unreachable));
         // `Available` with no download in flight means the background
         // download failed: a re-check retries it.
         assert!(should_background_recheck(&available("1.2.3")));

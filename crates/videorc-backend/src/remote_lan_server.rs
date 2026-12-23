@@ -360,10 +360,11 @@ pub fn disable(state: &AppState) -> anyhow::Result<RemoteLanStatus> {
             .lock()
             .map_err(|_| anyhow::anyhow!("Phone remote state unavailable."))?;
         runtime.persisted.enabled = false;
+        // Fail closed under the `runtime` lock so a concurrent `publish_notes`
+        // cannot observe `enabled == true` and leave text in memory after clear.
+        // Lock order is strictly `runtime` -> `notes_tx` everywhere.
+        state.remote_lan.clear_notes();
     }
-    // Fail closed: clear Notes and cut phones before touching the secret store
-    // so a locked keyring cannot leave private Notes visible on screen.
-    state.remote_lan.clear_notes();
     stop(state);
     persist(state)?;
     Ok(publish_status(state))
@@ -465,10 +466,14 @@ pub fn set_notes_enabled(
             .map_err(|_| anyhow::anyhow!("Phone remote state unavailable."))?;
         let changed = runtime.persisted.notes_enabled != params.enabled;
         runtime.persisted.notes_enabled = params.enabled;
+        if !params.enabled {
+            // Clear under the `runtime` lock so a concurrent `publish_notes`
+            // cannot observe `notes_enabled == true` and store text after clear.
+            state.remote_lan.clear_notes();
+        }
         changed
     };
     if !params.enabled {
-        state.remote_lan.clear_notes();
         if changed {
             persist(state)?;
         }
@@ -508,16 +513,15 @@ pub fn set_device_notes(
 }
 
 /// Store the latest Notes snapshot for authorized paired phones. If Notes
-/// sharing is off, keeps the snapshot empty (defense in depth). Never logs
-/// note text and never emits on the global event bus.
+/// sharing is off, keeps the snapshot empty (defense in depth). Holds the
+/// `runtime` lock across the publish so a concurrent turn-off / disable can
+/// never clear before this write lands and leave note text in memory. Never
+/// logs note text and never emits on the global event bus.
 pub fn publish_notes(state: &AppState, params: PublishNotesParams) {
-    let enabled = state
-        .remote_lan
-        .runtime
-        .lock()
-        .map(|runtime| runtime.persisted.enabled && runtime.persisted.notes_enabled)
-        .unwrap_or(false);
-    if !enabled {
+    let Ok(runtime) = state.remote_lan.runtime.lock() else {
+        return;
+    };
+    if !(runtime.persisted.enabled && runtime.persisted.notes_enabled) {
         if !state.remote_lan.notes_tx.borrow().text.is_empty() {
             state.remote_lan.clear_notes();
         }
@@ -1680,6 +1684,76 @@ mod tests {
                 .lock()
                 .unwrap()
                 .revoke_device(&phone.device_id);
+        }
+    }
+
+    #[test]
+    fn turning_notes_off_during_concurrent_publishes_never_leaves_text_in_memory() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let state = test_state();
+        for round in 0..200 {
+            {
+                let mut runtime = state.remote_lan.runtime.lock().unwrap();
+                runtime.persisted.enabled = true;
+                runtime.persisted.notes_enabled = true;
+            }
+            let stop_publishing = Arc::new(AtomicBool::new(false));
+            let pub_state = state.clone();
+            let pub_stop = stop_publishing.clone();
+            let publisher = std::thread::spawn(move || {
+                let mut tick = 0u32;
+                while !pub_stop.load(Ordering::Relaxed) {
+                    tick = tick.wrapping_add(1);
+                    if tick.is_multiple_of(3) {
+                        publish_notes(
+                            &pub_state,
+                            PublishNotesParams {
+                                text: None,
+                                font_scale: None,
+                                prompter: Some(crate::remote_lan::LanNotesPrompter {
+                                    state: "playing".into(),
+                                    place_chars: tick as usize,
+                                    progress: 500,
+                                    words_per_minute: 150,
+                                    count: None,
+                                }),
+                            },
+                        );
+                    } else {
+                        publish_notes(
+                            &pub_state,
+                            PublishNotesParams {
+                                text: Some(format!("CONCURRENT_SECRET_{round}_{tick}")),
+                                font_scale: Some("lg".into()),
+                                prompter: None,
+                            },
+                        );
+                    }
+                }
+            });
+
+            // Let the publisher run a few iterations, then turn Notes or Phone
+            // remote off while publishes are actively racing.
+            std::thread::yield_now();
+            if round % 2 == 0 {
+                set_notes_enabled(&state, SetNotesEnabledParams { enabled: false }).unwrap();
+            } else {
+                disable(&state).unwrap();
+            }
+            assert!(
+                state.remote_lan.notes_tx.borrow().text.is_empty(),
+                "round {round}: Notes text stayed in backend memory right after turn-off"
+            );
+            // Keep publisher racing briefly after turn-off too: nothing may land.
+            std::thread::yield_now();
+            stop_publishing.store(true, Ordering::Relaxed);
+            publisher.join().unwrap();
+            assert!(
+                state.remote_lan.notes_tx.borrow().text.is_empty(),
+                "round {round}: a racing publish_notes left text in backend memory after turn-off"
+            );
         }
     }
 }
