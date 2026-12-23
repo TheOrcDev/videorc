@@ -612,7 +612,7 @@ pub(crate) mod windows_device {
     };
     use crate::camera_capture::{
         MediaFoundationCameraEntry, WindowsDshowCameraIdentity, WindowsMfMatchError,
-        select_windows_mf_camera_index,
+        select_windows_mf_camera_index_with_owner, windows_in_run_legacy_owner_context,
     };
     use windows::Win32::Media::KernelStreaming::{
         IKsControl, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0,
@@ -768,14 +768,14 @@ pub(crate) mod windows_device {
             }
             unsafe { CoTaskMemFree(Some(activates.cast())) };
 
-            let matched_index = select_windows_mf_camera_index(identity, &entries).map_err(
-                |error| match error {
-                    WindowsMfMatchError::NotConnected(reason)
-                    | WindowsMfMatchError::Ambiguous(reason) => {
-                        CameraLookupError::NotConnected(reason)
-                    }
-                },
-            )?;
+            let owner_ctx = windows_in_run_legacy_owner_context(&identity.friendly_name);
+            let matched_index = select_windows_mf_camera_index_with_owner(
+                identity, &entries, &owner_ctx,
+            )
+            .map_err(|error| match error {
+                WindowsMfMatchError::NotConnected(reason)
+                | WindowsMfMatchError::Ambiguous(reason) => CameraLookupError::NotConnected(reason),
+            })?;
             let matched = owned
                 .get_mut(matched_index)
                 .and_then(Option::take)
@@ -1532,7 +1532,7 @@ mod tests {
         // Low-light setting saved under the legacy id follows twin 1 via its
         // alternate_id without leaking onto twin 2, and turning twin 1 off
         // clears the legacy alias too.
-        let database = Database::open_in_memory().unwrap();
+        let database = Database::open_in_memory_for_tests();
         let legacy = crate::camera_capture::windows_dshow_camera_device_id("USB Camera");
         save_compensation_with_alias(&database, &legacy, Some(&devices[0].id), true).unwrap();
         assert!(stored_compensation_with_alias(&database, &devices[0].id, Some(&legacy)).unwrap());

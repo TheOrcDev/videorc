@@ -794,4 +794,67 @@ fn plugging_or_unplugging_a_twin_keeps_the_same_camera_and_reopened_windows_stay
     );
     assert_eq!(next_win["windowId"], json!("window:screencapturekit:20"));
     assert!(next_win.get("screenId").is_none());
+
+    // 5. During a show, plugging in a twin shifts the listed id from LEG to T1
+    //    (with alternate_id = LEG). scene_source_gaps must still see no gap so
+    //    scene cards stay enabled and switching scenes keeps sending LEG.
+    let show_visual = json!({
+        "layout": { "layoutPreset": "camera-only", "arrangementMode": "preset" },
+        "sources": { "cameraId": LEG, "cameraName": "USB Camera" }
+    });
+    assert_eq!(
+        crate::scenes::model::scene_source_gaps(&show_visual, &after_plug),
+        vec![]
+    );
+
+    // 6. Linux by-path alternate_id checks base camera name when a saved name
+    //    is present: a scene saved with "USB Camera (1) · USB 1-2.1" in port A
+    //    matches "USB Camera" alone in port A, never a different camera
+    //    ("Logitech StreamCam") now sitting in port A.
+    let by_path_a =
+        "camera:linux-v4l2:2f6465762f76346c2f62792d706174682f7063692d7573622d303a322e31";
+    let streamcam_in_a = vec![with_alt(
+        "camera:linux-v4l2:2f6465762f76346c2f62792d69642f73747265616d63616d",
+        "Logitech StreamCam",
+        Some(by_path_a),
+    )];
+    let usb_cam_in_a = vec![with_alt(
+        "camera:linux-v4l2:2f6465762f76346c2f62792d69642f7573622d63616d",
+        "USB Camera",
+        Some(by_path_a),
+    )];
+    let saved_port_a_visual = json!({
+        "layout": { "layoutPreset": "camera-only", "arrangementMode": "preset" },
+        "sources": {
+            "cameraId": by_path_a,
+            "cameraName": "USB Camera (1) · USB 1-2.1"
+        }
+    });
+    assert!(
+        crate::scenes::model::find_remembered_source(
+            Some(by_path_a),
+            Some("USB Camera (1) · USB 1-2.1"),
+            &streamcam_in_a.iter().collect::<Vec<_>>(),
+            None,
+        )
+        .is_none()
+    );
+    assert_eq!(
+        crate::scenes::model::scene_source_gaps(&saved_port_a_visual, &streamcam_in_a).len(),
+        1
+    );
+    assert_eq!(
+        crate::scenes::model::find_remembered_source(
+            Some(by_path_a),
+            Some("USB Camera (1) · USB 1-2.1"),
+            &usb_cam_in_a.iter().collect::<Vec<_>>(),
+            None,
+        )
+        .map(|d| d.name.as_str()),
+        Some("USB Camera")
+    );
+    assert_eq!(
+        crate::scenes::model::scene_source_gaps(&saved_port_a_visual, &usb_cam_in_a),
+        vec![]
+    );
 }

@@ -655,11 +655,14 @@ pub fn find_remembered_source<'a>(
     }
     // Plan 279 M1: match a camera's alternate id (`~<hash>` / `by-path` when
     // alone, or the legacy id it previously owned in this run when a twin
-    // plugged in) only when unique across candidates.
+    // plugged in) only when unique across candidates. Because a Linux `by-path`
+    // id names a USB port rather than a camera, require matching base camera
+    // names when a saved name is present so a different camera in the same port
+    // is not silently substituted.
     if let Some(id) = source_id.filter(|id| !id.is_empty()) {
         let by_alt: Vec<&&&Device> = candidates
             .iter()
-            .filter(|device| device.alternate_id.as_deref() == Some(id))
+            .filter(|device| camera_alternate_id_matches(device, id, source_name))
             .collect();
         if by_alt.len() == 1 {
             return Some(**by_alt[0]);
@@ -705,6 +708,57 @@ pub fn find_remembered_source<'a>(
 fn is_windows_twin_camera_id(id: &str) -> bool {
     id.strip_prefix("camera:windows-dshow:")
         .is_some_and(|rest| rest.contains('~'))
+}
+
+fn is_linux_by_path_camera_id(id: &str) -> bool {
+    let Some(hex) = id.strip_prefix("camera:linux-v4l2:") else {
+        return false;
+    };
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let Ok(text) = std::str::from_utf8(pair) else {
+            return false;
+        };
+        let Ok(byte) = u8::from_str_radix(text, 16) else {
+            return false;
+        };
+        bytes.push(byte);
+    }
+    String::from_utf8(bytes).is_ok_and(|path| path.contains("/by-path/"))
+}
+
+/// Strips twin label suffixes (`" · USB ..."` and `" (N)"`) so a saved Linux
+/// `by-path` camera name can be compared against the camera currently sitting
+/// in that USB port.
+fn camera_base_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    let without_port = trimmed
+        .split_once(" · USB ")
+        .map_or(trimmed, |(base, _)| base.trim_end());
+    if let Some(before_close) = without_port.strip_suffix(')')
+        && let Some((base, num)) = before_close.rsplit_once(" (")
+        && !num.is_empty()
+        && num.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return base.trim_end();
+    }
+    without_port
+}
+
+fn camera_alternate_id_matches(device: &Device, wanted_id: &str, saved_name: Option<&str>) -> bool {
+    if device.alternate_id.as_deref() != Some(wanted_id) {
+        return false;
+    }
+    if device.kind == DeviceKind::Camera
+        && is_linux_by_path_camera_id(wanted_id)
+        && let Some(saved) = saved_name.map(str::trim).filter(|name| !name.is_empty())
+    {
+        return camera_base_name(&device.name) == camera_base_name(saved);
+    }
+    true
 }
 
 fn source_str<'a>(sources: &'a Value, key: &str) -> Option<&'a str> {
@@ -850,8 +904,41 @@ pub fn scene_source_gaps(visual: &Value, devices: &[Device]) -> Vec<SourceGap> {
             }
         };
     let camera_id = source_str(&sources, "cameraId");
+    let camera_name = source_str(&sources, "cameraName");
     if needs_camera {
-        check(&mut gaps, camera_id, GapSource::Camera, false);
+        match camera_id {
+            None => gaps.push(SourceGap {
+                source: GapSource::Camera,
+                state: GapState::Off,
+            }),
+            Some(id) => {
+                let exact = devices.iter().any(|device| {
+                    device.id == id
+                        && device.kind == DeviceKind::Camera
+                        && device.status == DeviceStatus::Available
+                });
+                // Plan 279 M1: while a show runs, the active/saved camera id
+                // stays fixed even if a twin plugs in and shifts the camera's
+                // listed id to its twin/by-path id; accept a unique matching
+                // alternate_id so scenes stay usable and keep the running id.
+                let unique_alt = !exact
+                    && devices
+                        .iter()
+                        .filter(|device| {
+                            device.kind == DeviceKind::Camera
+                                && device.status == DeviceStatus::Available
+                                && camera_alternate_id_matches(device, id, camera_name)
+                        })
+                        .count()
+                        == 1;
+                if !exact && !unique_alt {
+                    gaps.push(SourceGap {
+                        source: GapSource::Camera,
+                        state: GapState::Unavailable,
+                    });
+                }
+            }
+        }
     }
     let window_id = source_str(&sources, "windowId");
     let base_id = window_id.or_else(|| source_str(&sources, "screenId"));

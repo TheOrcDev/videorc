@@ -1223,17 +1223,13 @@ fn resolve_windows_camera_in_inventory(
     camera_id: &str,
     fallback_name: &str,
 ) -> Result<String, String> {
-    let owner_hash = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id)
+    let owner_ctx = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id)
         .filter(|identity| identity.instance_hash.is_none())
-        .and_then(|identity| {
-            crate::camera_capture::windows_in_run_legacy_owner_hash(&identity.friendly_name)
-        });
-    resolve_windows_camera_in_inventory_with_owner(
-        inventory,
-        camera_id,
-        fallback_name,
-        owner_hash.as_deref(),
-    )
+        .map(|identity| {
+            crate::camera_capture::windows_in_run_legacy_owner_context(&identity.friendly_name)
+        })
+        .unwrap_or_default();
+    resolve_windows_camera_in_inventory_with_owner(inventory, camera_id, fallback_name, &owner_ctx)
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -1241,31 +1237,49 @@ fn resolve_windows_camera_in_inventory_with_owner(
     inventory: &str,
     camera_id: &str,
     fallback_name: &str,
-    legacy_owner_hash: Option<&str>,
+    owner_ctx: &crate::camera_capture::WindowsLegacyOwnerContext,
 ) -> Result<String, String> {
-    if let Some(mut identity) =
-        crate::camera_capture::parse_windows_dshow_camera_identity(camera_id)
-    {
-        match crate::audio_capture_adapter::resolve_dshow_video_identity(inventory, &identity) {
-            Ok(target) => Ok(target),
-            Err(error) => {
-                // Plan 279 M1 (Blocker 1c): if this camera was listed alone
-                // under its legacy id earlier in this run and a twin plugged
-                // in mid-show, resolve the remembered physical camera rather
-                // than dropping the on-air camera. Never guesses when both
-                // twins were present from launch (`legacy_owner_hash == None`).
-                if identity.instance_hash.is_none()
-                    && let Some(owner_hash) = legacy_owner_hash
-                {
-                    identity.instance_hash = Some(owner_hash.to_string());
-                    return crate::audio_capture_adapter::resolve_dshow_video_identity(
-                        inventory, &identity,
-                    )
-                    .map_err(|err| err.to_string());
-                }
-                Err(error.to_string())
+    if let Some(identity) = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id) {
+        // Plan 279 M1 (Blocker 1c & 5): for a legacy id with a remembered
+        // in-run owner, resolve the owner FIRST so unplugging the owner while
+        // its twin remains never silently opens the twin.
+        if identity.instance_hash.is_none()
+            && let Some(owner_hash) = owner_ctx.owner_hash.as_deref()
+        {
+            let owner_identity = crate::camera_capture::WindowsDshowCameraIdentity {
+                friendly_name: identity.friendly_name.clone(),
+                instance_hash: Some(owner_hash.to_string()),
+            };
+            if let Ok(target) = crate::audio_capture_adapter::resolve_dshow_video_identity(
+                inventory,
+                &owner_identity,
+            ) {
+                return Ok(target);
             }
+            // Owner is gone. Fall back to name lookup ONLY if the unique match
+            // is NOT a camera already known as another twin in this run (so
+            // replugging the same camera into another USB port still works,
+            // while a remaining twin is refused).
+            let target =
+                crate::audio_capture_adapter::resolve_dshow_video_identity(inventory, &identity)
+                    .map_err(|error| error.to_string())?;
+            if let Some(target_hash) =
+                crate::camera_capture::windows_pnp_device_instance_path(&target)
+                    .map(|inst| crate::camera_capture::windows_pnp_instance_hash(&inst))
+                && owner_ctx
+                    .known_other_twin_hashes
+                    .iter()
+                    .any(|known| known == &target_hash)
+            {
+                return Err(format!(
+                    "`{}` isn't connected on its saved USB port. Plug it back into the port it used, or choose another camera in Sources.",
+                    identity.friendly_name
+                ));
+            }
+            return Ok(target);
         }
+        crate::audio_capture_adapter::resolve_dshow_video_identity(inventory, &identity)
+            .map_err(|error| error.to_string())
     } else {
         crate::audio_capture_adapter::resolve_dshow_video_name(inventory, fallback_name)
             .map_err(|error| error.to_string())
@@ -5041,8 +5055,12 @@ fn selected_camera_source(camera_id: &str) -> Option<SelectedCameraSource> {
                 .map(|device_name| SelectedCameraSource::WindowsDshow { device_name })
         })
         .or_else(|| {
-            crate::linux_v4l2_camera::parse_linux_v4l2_camera_id(camera_id)
-                .map(|device_path| SelectedCameraSource::LinuxV4l2 { device_path })
+            crate::linux_v4l2_camera::parse_linux_v4l2_camera_id(camera_id).map(|device_path| {
+                #[cfg(target_os = "linux")]
+                let device_path =
+                    crate::linux_v4l2_camera::resolve_linux_v4l2_running_path(&device_path);
+                SelectedCameraSource::LinuxV4l2 { device_path }
+            })
         })
         // Plan 214 A5: a saved id naming Videorc Camera resolves to nothing
         // (no silent substitute, plan 213 E): the camera never captures itself.
@@ -11688,6 +11706,7 @@ mod tests {
         let (_, shared) = install_restartable_camera(&state, 7, &layout, &video).await;
         let mut event = crate::device_watch::CameraConnectionEvent {
             unique_id: "other".to_string(),
+            alternate_unique_id: None,
             name: "iPhone".to_string(),
             connected: false,
             timestamp: Utc::now().to_rfc3339(),
@@ -11755,6 +11774,7 @@ mod tests {
         let mut event = crate::device_watch::CameraConnectionEvent {
             // The same model in another USB port: another device instance.
             unique_id: r"\\?\USB#VID_046D&PID_0825&MI_00#6&2D1C4F5&0&0001#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL".to_string(),
+            alternate_unique_id: None,
             name: "Camera".to_string(),
             connected: false,
             timestamp: Utc::now().to_rfc3339(),
@@ -11793,6 +11813,7 @@ mod tests {
         install_restartable_camera(&state, 7, &test_layout(false), &test_video()).await;
         let event = crate::device_watch::CameraConnectionEvent {
             unique_id: "test".to_string(),
+            alternate_unique_id: None,
             name: "iPhone".to_string(),
             connected: false,
             timestamp: Utc::now().to_rfc3339(),
@@ -14800,35 +14821,77 @@ Error opening input file video=HP HD Camera."#;
     fn windows_inventory_resolution_keeps_mid_show_legacy_owner_and_refuses_unknown_twins() {
         let moniker_1 = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&2800b706&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
         let moniker_2 = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&3a11c902&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
-        let inventory = format!(
+        let moniker_other_port = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&9999aaaa&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        let both_inventory = format!(
             "[dshow @ 0x1] \"USB Camera\" (video)\n\
              [dshow @ 0x1]   Alternative name \"{moniker_1}\"\n\
              [dshow @ 0x1] \"USB Camera\" (video)\n\
              [dshow @ 0x1]   Alternative name \"{moniker_2}\"\n"
         );
+        let only_twin_2_inventory = format!(
+            "[dshow @ 0x1] \"USB Camera\" (video)\n\
+             [dshow @ 0x1]   Alternative name \"{moniker_2}\"\n"
+        );
+        let unknown_port_inventory = format!(
+            "[dshow @ 0x1] \"USB Camera\" (video)\n\
+             [dshow @ 0x1]   Alternative name \"{moniker_other_port}\"\n"
+        );
         let legacy_id = crate::camera_capture::windows_dshow_camera_device_id("USB Camera");
         let owner_hash = crate::camera_capture::windows_pnp_instance_hash(
             &crate::camera_capture::windows_pnp_device_instance_path(moniker_1).unwrap(),
         );
+        let twin_2_hash = crate::camera_capture::windows_pnp_instance_hash(
+            &crate::camera_capture::windows_pnp_device_instance_path(moniker_2).unwrap(),
+        );
+        let owner_ctx = crate::camera_capture::WindowsLegacyOwnerContext {
+            owner_hash: Some(owner_hash),
+            known_other_twin_hashes: vec![twin_2_hash],
+        };
 
-        // Fresh launch with both twins (`legacy_owner_hash == None`): refuses instead of guessing.
+        // 0. Fresh launch with both twins (no owner): refuses instead of guessing.
         let refused = resolve_windows_camera_in_inventory_with_owner(
-            &inventory,
+            &both_inventory,
             &legacy_id,
             "USB Camera",
-            None,
+            &crate::camera_capture::WindowsLegacyOwnerContext::default(),
         )
         .expect_err("ambiguous legacy id must be refused when no camera owned it alone");
         assert!(refused.contains("USB Camera"), "{refused}");
 
-        // Mid-show twin plug (`legacy_owner_hash == Some(owner_hash)`): resolves camera 1.
+        // 1. Mid-show twin plug (both present, owner known): resolves owner first.
         let resolved = resolve_windows_camera_in_inventory_with_owner(
-            &inventory,
+            &both_inventory,
             &legacy_id,
             "USB Camera",
-            Some(&owner_hash),
+            &owner_ctx,
         )
         .expect("camera that owned the legacy id alone earlier in this run must still resolve");
         assert_eq!(resolved, moniker_1);
+
+        // 2. Owner unplugged while known twin 2 remains alone: REFUSES (never
+        // silently opens twin 2 even though the name is now unique).
+        let refused_twin = resolve_windows_camera_in_inventory_with_owner(
+            &only_twin_2_inventory,
+            &legacy_id,
+            "USB Camera",
+            &owner_ctx,
+        )
+        .expect_err("known twin must never be opened when the legacy owner is unplugged");
+        assert!(
+            refused_twin.contains("plug it back into the port it used")
+                || refused_twin.contains("Plug it back into the port it used"),
+            "{refused_twin}"
+        );
+
+        // 3. Owner unplugged and an UNKNOWN instance appears alone (e.g. same
+        // camera replugged into another USB port): name lookup is allowed.
+        let replugged = resolve_windows_camera_in_inventory_with_owner(
+            &unknown_port_inventory,
+            &legacy_id,
+            "USB Camera",
+            &owner_ctx,
+        )
+        .expect("unknown instance of the same camera in another port should open");
+        assert_eq!(replugged, moniker_other_port);
     }
 }
