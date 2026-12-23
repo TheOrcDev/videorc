@@ -65,8 +65,8 @@ use crate::editor_chrome::{ChromeQuad, editor_chrome_quads};
 use crate::frame_store::{FrameHandle, FrameStore};
 use crate::preview_camera::{
     PreviewCameraFrameInfo, PreviewCameraFrameSource, PreviewCameraPixelFormat,
-    preview_camera_frame_source, preview_camera_recovery_evidence, preview_camera_restart_snapshot,
-    preview_camera_restart_snapshot_is_frameless_zombie, try_preview_camera_frame_source,
+    camera_frame_source_showing, preview_camera_recovery_evidence, preview_camera_restart_snapshot,
+    preview_camera_restart_snapshot_is_frameless_zombie, try_camera_frame_source_showing,
 };
 use crate::preview_screen::{
     ConfirmedScreenFrame, PreviewScreenFrameInfo, PreviewScreenFrameSource,
@@ -1545,6 +1545,13 @@ struct CompositorLiveSources {
     #[cfg(target_os = "linux")]
     linux_gl: LinuxGlCompositorSlot,
     camera: Option<PreviewCameraFrameSource>,
+    /// The camera the scene's main camera box names (plan 279 M2b): `camera`
+    /// is read from that camera's pool entry. `None` reads the main camera.
+    scene_camera: Option<String>,
+    /// Further cameras the scenes name, each read like `camera`. Empty while
+    /// scenes show one camera: a camera that is only ready is never read, so
+    /// it costs no upload.
+    other_cameras: Vec<OtherLiveCamera>,
     screen: Option<PreviewScreenFrameSource>,
     last_camera_frame: Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)>,
     /// Plan 210 S3: the screen frame on air. It survives a source change
@@ -1576,6 +1583,62 @@ struct CompositorLiveSources {
     /// Plan 261 S2: the last published picture's inputs, to hold it while
     /// they do not change.
     unchanged: unchanged_tick::UnchangedTicks,
+}
+
+#[derive(Debug, Clone)]
+struct OtherLiveCamera {
+    source: PreviewCameraFrameSource,
+    last_frame: Option<FrameHandle<PreviewCameraPixelFormat>>,
+}
+
+/// One camera's frame for this tick, and which camera it is.
+#[derive(Debug, Clone)]
+struct LiveCameraFrame {
+    key: SourceKey,
+    identity: u64,
+    frame: FrameHandle<PreviewCameraPixelFormat>,
+}
+
+/// How a leg's camera sources find their frames (plan 279 M2b): the leg's own
+/// `camera_frame` belongs to `main`, every other camera is looked up by the
+/// device the source names. A source never draws a camera it does not name.
+#[derive(Debug, Clone, Copy, Default)]
+struct CameraBinding<'a> {
+    /// The camera `camera_frame` is from. `None` (tests) draws that frame for
+    /// every camera source.
+    main: Option<(&'a SourceKey, u64)>,
+    others: &'a [LiveCameraFrame],
+}
+
+impl<'a> CameraBinding<'a> {
+    fn frame_for(
+        self,
+        source: &SceneSource,
+        main_frame: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    ) -> Option<(&'a FrameHandle<PreviewCameraPixelFormat>, u64)> {
+        if let Some(other) = self
+            .others
+            .iter()
+            .find(|other| source_matches_key(source, Some(&other.key)))
+        {
+            return Some((&other.frame, other.identity));
+        }
+        match self.main {
+            Some((key, _)) if !source_matches_key(source, Some(key)) => None,
+            Some((_, identity)) => main_frame.map(|frame| (frame, identity)),
+            None => main_frame.map(|frame| (frame, 0)),
+        }
+    }
+}
+
+/// One capture of one camera. Two cameras can be at the same generation
+/// number, so the number alone would mix their chroma-key histories.
+fn camera_capture_identity(source: &PreviewCameraFrameSource) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    source.source_key().map(|key| &key.id).hash(&mut hasher);
+    source.generation().hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1889,7 +1952,7 @@ impl CompositorLiveSources {
 
     async fn refresh_sources(mut self, state: &AppState) -> Self {
         let (camera, screen) = tokio::join!(
-            preview_camera_frame_source(state),
+            camera_frame_source_showing(state, self.scene_camera.as_deref()),
             preview_screen_frame_source(state)
         );
         if !same_camera_source(self.camera.as_ref(), camera.as_ref()) {
@@ -1933,7 +1996,8 @@ impl CompositorLiveSources {
         &mut self,
         state: &AppState,
     ) -> Option<CompositorCameraSourceChange> {
-        let Ok(camera) = try_preview_camera_frame_source(state) else {
+        let Ok(camera) = try_camera_frame_source_showing(state, self.scene_camera.as_deref())
+        else {
             // The runtime is held by someone else this tick. Most holders
             // only read it (status, cadence evidence, diagnostics); dropping
             // the camera for their tick put one black camera frame into the
@@ -2020,6 +2084,7 @@ impl CompositorLiveSources {
     /// contended authority is retried next frame, never waited on and never
     /// allowed to prove that retained camera pixels are still eligible.
     fn adopt_for_scene(&mut self, state: &AppState, cache: &CompositorRenderCache) {
+        self.bind_scene_cameras(state, cache);
         let revisions = (
             cache.snapshot.as_ref().map(|s| s.revision),
             cache.simulcast_snapshot.as_ref().map(|s| s.revision),
@@ -2079,6 +2144,51 @@ impl CompositorLiveSources {
         }
         refreshed.adopted_scene_revisions = Some(revisions);
         *self = refreshed;
+    }
+
+    /// Which cameras this tick's scenes name (plan 279 M2b): the main one is
+    /// the program's first camera source, else the vertical scene's.
+    fn bind_scene_cameras(&mut self, state: &AppState, cache: &CompositorRenderCache) {
+        let mut named = scene_camera_ids(cache.snapshot.as_ref())
+            .chain(scene_camera_ids(cache.simulcast_snapshot.as_ref()));
+        let main = named.next();
+        if self.scene_camera.as_deref() != main {
+            self.scene_camera = main.map(ToString::to_string);
+            // Read the camera the scene names now in this same tick.
+            self.camera_binding_verified = false;
+            self.adopted_scene_revisions = None;
+        }
+        let mut others: Vec<OtherLiveCamera> = Vec::new();
+        for camera_id in named {
+            let bound = |source: &PreviewCameraFrameSource| {
+                source.source_key().is_some_and(|key| key.id == camera_id)
+            };
+            if Some(camera_id) == main || others.iter().any(|other| bound(&other.source)) {
+                continue;
+            }
+            let held = self
+                .other_cameras
+                .iter()
+                .find(|other| bound(&other.source))
+                .cloned();
+            let source = match try_camera_frame_source_showing(state, Some(camera_id)) {
+                Ok(source) => source.filter(bound),
+                Err(()) => held
+                    .as_ref()
+                    .map(|held| held.source.clone())
+                    .filter(PreviewCameraFrameSource::publication_unchanged),
+            };
+            let Some(source) = source else { continue };
+            let held_frame = held
+                .filter(|held| held.source.generation() == source.generation())
+                .and_then(|held| held.last_frame);
+            let last_frame = match source.try_latest_frame_result() {
+                Ok(Some((frame, _))) => Some(frame),
+                Ok(None) | Err(()) => held_frame,
+            };
+            others.push(OtherLiveCamera { source, last_frame });
+        }
+        self.other_cameras = others;
     }
 
     /// Whether this tick drew without the newest frame of either source, held
@@ -2306,6 +2416,59 @@ fn should_blocking_refresh_live_source<P, M>(
             || (consecutive_try_lock_misses >= COMPOSITOR_LIVE_SOURCE_CONTENDED_RECOVERY_MISSES
                 && age >= COMPOSITOR_LIVE_SOURCE_CONTENDED_RECOVERY_AFTER)
     })
+}
+
+/// The device of every visible camera source, in the scene's order.
+fn scene_camera_ids(snapshot: Option<&CompositorSceneSnapshot>) -> impl Iterator<Item = &str> {
+    snapshot
+        .and_then(|snapshot| snapshot.scene.as_ref())
+        .into_iter()
+        .flat_map(visible_camera_ids)
+}
+
+fn visible_camera_ids(scene: &Scene) -> impl Iterator<Item = &str> {
+    scene
+        .sources
+        .iter()
+        .filter(|source| source.visible && source.kind == SceneSourceKind::Camera)
+        .filter_map(|source| source.device_id.as_deref())
+}
+
+/// The camera in the scene's main camera box: its first camera source.
+pub(crate) fn scene_camera_id(scene: &Scene) -> Option<String> {
+    visible_camera_ids(scene).next().map(ToString::to_string)
+}
+
+/// The cameras the program and the vertical scene show now, or the Camera
+/// file of a take records.
+pub(crate) async fn shown_camera_ids(state: &AppState) -> Vec<String> {
+    let compositor = state.compositor.lock().await;
+    let mut shown: Vec<String> = Vec::new();
+    for camera_id in scene_camera_ids(compositor.scene.as_ref())
+        .chain(scene_camera_ids(compositor.simulcast_scene.as_ref()))
+    {
+        if !shown.iter().any(|known| known == camera_id) {
+            shown.push(camera_id.to_string());
+        }
+    }
+    // A Camera file keeps recording a camera the scene hides (plan 157).
+    if compositor.source_iso_capture_needs().camera
+        && let Some(hidden) = compositor
+            .scene
+            .as_ref()
+            .and_then(|snapshot| snapshot.scene.as_ref())
+            .and_then(|scene| {
+                scene
+                    .sources
+                    .iter()
+                    .find(|source| source.kind == SceneSourceKind::Camera)
+            })
+            .and_then(|source| source.device_id.clone())
+        && !shown.contains(&hidden)
+    {
+        shown.push(hidden);
+    }
+    shown
 }
 
 fn scene_needs_live_camera_frame(
@@ -3350,6 +3513,7 @@ fn source_iso_render_inputs<'a>(
     snapshot: Option<&'a CompositorSceneSnapshot>,
     image_source: Option<&'a CompositorImageSource>,
     camera_frame: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    cameras: CameraBinding<'a>,
     screen_frame: Option<&'a FrameHandle<PreviewScreenPixelFormat>>,
 ) -> CompositorRenderInputs<'a> {
     CompositorRenderInputs {
@@ -3360,6 +3524,7 @@ fn source_iso_render_inputs<'a>(
         active_image_source: image_source,
         background_image_source: None,
         camera_frame,
+        cameras,
         screen_frame,
         caption_overlay: None,
         highlight_overlay: None,
@@ -4928,6 +5093,7 @@ mod editor_draft_tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: None,
             highlight_overlay: None,
@@ -9988,16 +10154,6 @@ enum GpuCompositor {}
 /// W282: which camera capture this tick's camera frames come from, so a
 /// keyed camera's matte history never carries over to another camera (a
 /// switch, a reconnect, a recovery: each starts a new capture generation).
-#[cfg(target_os = "macos")]
-fn note_gpu_camera_identity(gpu: Option<&mut GpuCompositor>, identity: Option<u64>) {
-    if let Some(gpu) = gpu {
-        gpu.note_camera_identity(identity);
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn note_gpu_camera_identity(_gpu: Option<&mut GpuCompositor>, _identity: Option<u64>) {}
-
 /// Plan 190: the primary leg's live background renderer. Owned by the run
 /// beside its GPU compositor, made the first tick a live background shows,
 /// and holding nothing while none does.
@@ -11372,9 +11528,10 @@ fn try_gpu_compose_with_chrome(
         let source_crop = scene_crop_from_transform(&transform);
         match source.kind {
             SceneSourceKind::Camera => {
-                if let Some(frame) = inputs
-                    .camera_frame
-                    .filter(|frame| !source_frame_is_too_stale(frame.captured_at))
+                if let Some((frame, identity)) = inputs
+                    .cameras
+                    .frame_for(source, inputs.camera_frame)
+                    .filter(|(frame, _)| !source_frame_is_too_stale(frame.captured_at))
                 {
                     let (dest, crop) = gpu_source_placement(
                         frame.width,
@@ -11396,7 +11553,8 @@ fn try_gpu_compose_with_chrome(
                         content_key: Some(crate::metal_compositor::GpuSourceContentKey {
                             namespace: CAMERA_CAPTURE_STORAGE_CONTENT_NAMESPACE,
                             revision: frame.storage_identity(),
-                            variant: 0,
+                            // The keyed camera's history is this capture's.
+                            variant: identity,
                         }),
                         iosurface: frame.source_iosurface.as_ref(),
                         pixel_buffer: frame.source_pixel_buffer.as_ref(),
@@ -12608,10 +12766,10 @@ fn publish_compositor_frame(
     mut gpu: Option<&mut GpuCompositor>,
     frame_consumer: CompositorFrameConsumer,
     stream_output: Option<CompositorAuxiliaryOutput>,
-    mut stream_gpu: Option<&mut GpuCompositor>,
+    stream_gpu: Option<&mut GpuCompositor>,
     source_iso_output: Option<CompositorSourceIsoOutput>,
-    mut iso_screen_gpu: Option<&mut GpuCompositor>,
-    mut iso_camera_gpu: Option<&mut GpuCompositor>,
+    iso_screen_gpu: Option<&mut GpuCompositor>,
+    iso_camera_gpu: Option<&mut GpuCompositor>,
     caption_overlay_on_primary: bool,
     caption_overlay_on_aux: bool,
     highlight_overlay_on_primary: bool,
@@ -12631,15 +12789,6 @@ fn publish_compositor_frame(
     render_cache.refresh_nonblocking(state);
     live_sources.observe_privacy(state.screen_privacy.view());
     live_sources.adopt_for_scene(state, render_cache);
-    let camera_identity = live_sources
-        .camera
-        .as_ref()
-        .map(PreviewCameraFrameSource::generation);
-    note_gpu_camera_identity(gpu.as_deref_mut(), camera_identity);
-    note_gpu_camera_identity(stream_gpu.as_deref_mut(), camera_identity);
-    note_gpu_camera_identity(iso_screen_gpu.as_deref_mut(), camera_identity);
-    note_gpu_camera_identity(iso_camera_gpu.as_deref_mut(), camera_identity);
-    note_gpu_camera_identity(program_leg.state.gpu.as_mut(), camera_identity);
     let frame_store = render_cache.frame_store.clone();
     let stream_frame_store = render_cache.stream_frame_store.clone();
     let snapshot = snapshot_with_transition(
@@ -12785,6 +12934,24 @@ fn publish_compositor_frame(
         .camera
         .as_ref()
         .and_then(PreviewCameraFrameSource::source_key);
+    let other_camera_frames: Vec<LiveCameraFrame> = live_sources
+        .other_cameras
+        .iter()
+        .filter_map(|other| {
+            Some(LiveCameraFrame {
+                key: other.source.source_key()?.clone(),
+                identity: camera_capture_identity(&other.source),
+                frame: other.last_frame.clone()?,
+            })
+        })
+        .collect();
+    let camera_binding = CameraBinding {
+        main: live_sources
+            .camera
+            .as_ref()
+            .and_then(|source| Some((source.source_key()?, camera_capture_identity(source)))),
+        others: &other_camera_frames,
+    };
     let screen_key = live_sources
         .screen
         .as_ref()
@@ -13247,6 +13414,7 @@ fn publish_compositor_frame(
             active_image_source: active_image_source.as_ref(),
             background_image_source: background_image_source.as_ref(),
             camera_frame: primary_camera_frame,
+            cameras: camera_binding,
             screen_frame: primary_screen_frame,
             caption_overlay: primary_draws.caption,
             highlight_overlay: primary_draws.highlight,
@@ -13564,6 +13732,7 @@ fn publish_compositor_frame(
                 leg_snapshot,
                 image_source,
                 leg_camera_frame,
+                camera_binding,
                 leg_screen_frame,
             );
             #[cfg(test)]
@@ -13695,6 +13864,7 @@ fn publish_compositor_frame(
                 .as_ref()
                 .filter(|_| scene_accepts_source(aux_snapshot, camera_key))
                 .map(|(frame, _)| frame),
+            cameras: camera_binding,
             screen_frame: if stream_output.composes_simulcast_scene {
                 simulcast_screen_frame
             } else {
@@ -13866,6 +14036,7 @@ fn publish_compositor_frame(
                     active_image_source: active_image_source.as_ref(),
                     background_image_source: background_image_source.as_ref(),
                     camera_frame: primary_camera_frame,
+                    cameras: camera_binding,
                     screen_frame: primary_screen_frame,
                     caption_overlay: program.caption,
                     highlight_overlay: program.highlight,
@@ -14272,6 +14443,7 @@ struct CompositorRenderInputs<'a> {
     active_image_source: Option<&'a CompositorImageSource>,
     background_image_source: Option<&'a CompositorImageSource>,
     camera_frame: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    cameras: CameraBinding<'a>,
     screen_frame: Option<&'a FrameHandle<PreviewScreenPixelFormat>>,
     /// Burn-in caption bar composited topmost into THIS render (stream leg,
     /// or the primary render for stream-only sessions). None = no captions.
@@ -14703,7 +14875,11 @@ fn linux_scene_layers(
             ),
             SceneSourceKind::Camera => (
                 &mut camera_device,
-                linux_frame_texture(4, inputs.camera_frame?, true)?,
+                linux_frame_texture(
+                    4,
+                    inputs.cameras.frame_for(source, inputs.camera_frame)?.0,
+                    true,
+                )?,
             ),
             SceneSourceKind::TestPattern => return None,
         };
@@ -15114,6 +15290,7 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
         active_image_source,
         background_image_source,
         camera_frame,
+        cameras,
         screen_frame,
         caption_overlay: _,
         highlight_overlay: _,
@@ -15220,7 +15397,9 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
                     )
                 })
             }
-            SceneSourceKind::Camera => camera_frame
+            SceneSourceKind::Camera => cameras
+                .frame_for(source, camera_frame)
+                .map(|(frame, _)| frame)
                 .filter(|frame| !source_frame_is_too_stale(frame.captured_at))
                 .is_some_and(|frame| {
                     blit_rgba_to_yuv420p(
@@ -18721,6 +18900,7 @@ mod tests {
 
     use super::*;
     use crate::captions::OverlayPlacement;
+    use crate::preview_camera::preview_camera_frame_source;
     use crate::protocol::{
         SceneConfigParams, SourceSelection, StreamScreenStatus, VideoPreset, VideoSettings,
     };
@@ -19751,7 +19931,15 @@ mod tests {
         );
         for role in [SourceIsoRole::Screen, SourceIsoRole::Camera] {
             let iso = source_iso_snapshot(Some(&snapshot), role).expect("iso snapshot");
-            let inputs = source_iso_render_inputs(7, (1920, 1080), Some(&iso), None, None, None);
+            let inputs = source_iso_render_inputs(
+                7,
+                (1920, 1080),
+                Some(&iso),
+                None,
+                None,
+                CameraBinding::default(),
+                None,
+            );
             assert!(
                 inputs.banners.is_empty(),
                 "{role:?} carries no banner and no mark"
@@ -21339,6 +21527,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: Some(&overlay),
                 highlight_overlay: None,
@@ -21416,6 +21605,7 @@ mod tests {
             height,
             snapshot: Some(&snapshot),
             camera_frame: Some(&camera),
+            cameras: CameraBinding::default(),
             active_image_source: None,
             background_image_source: None,
             screen_frame: None,
@@ -22575,6 +22765,7 @@ mod tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: Some(screen_frame),
             caption_overlay: None,
             highlight_overlay: None,
@@ -23799,6 +23990,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -23823,6 +24015,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -23920,6 +24113,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -24057,6 +24251,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: Some(&camera_frame),
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen_frame),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -24165,6 +24360,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: Some(&background_image_source),
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen_frame),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -24418,6 +24614,7 @@ mod tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: None,
             highlight_overlay: None,
@@ -26104,6 +26301,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -26163,6 +26361,7 @@ mod tests {
                 active_image_source: Some(&active_image_source),
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -30670,6 +30869,7 @@ mod tests {
                 active_image_source: Some(&active_image_source),
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -30755,6 +30955,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: caption,
                 highlight_overlay: None,
@@ -30855,6 +31056,7 @@ mod tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: None,
             highlight_overlay: None,
@@ -31241,6 +31443,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: highlight,
@@ -31443,6 +31646,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: highlight,
@@ -31572,6 +31776,7 @@ mod tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: None,
             highlight_overlay: None,
@@ -31715,6 +31920,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: Some(&overlay),
                 highlight_overlay: None,
@@ -31740,6 +31946,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -31781,6 +31988,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: Some(&overlay),
                 highlight_overlay: None,
@@ -31813,6 +32021,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -31912,6 +32121,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: Some(&background_image_source),
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen_frame),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -32019,6 +32229,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: Some(&camera_frame),
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen_frame),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -32134,6 +32345,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: Some(&camera_frame),
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen_frame),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -32461,6 +32673,7 @@ mod tests {
                     active_image_source: None,
                     background_image_source: Some(&background_image_source),
                     camera_frame: Some(&camera_frame),
+                    cameras: CameraBinding::default(),
                     screen_frame: None,
                     caption_overlay: None,
                     highlight_overlay: None,
@@ -32575,6 +32788,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: Some(&camera_frame),
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -33539,6 +33753,7 @@ mod buddy_sprite_tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: caption,
             highlight_overlay: highlight,
@@ -34257,6 +34472,7 @@ mod banner_tests {
             active_image_source,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: caption,
             highlight_overlay: highlight,
@@ -36815,6 +37031,7 @@ mod live_background_metal_tests {
             active_image_source: None,
             background_image_source: Some(poster),
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: Some(screen),
             caption_overlay: None,
             highlight_overlay: None,
@@ -37693,6 +37910,7 @@ mod live_background_metal_tests {
             active_image_source: None,
             background_image_source: Some(&poster),
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: Some(&screen),
             caption_overlay: None,
             highlight_overlay: None,

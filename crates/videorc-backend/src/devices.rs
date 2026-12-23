@@ -41,6 +41,9 @@ pub async fn list_devices(ffmpeg_path: &str) -> DeviceList {
     if let Some(device) = crate::camera_fixture::fixture_camera_device() {
         list.devices.push(device);
     }
+    // Plan 279 M2b: the numbered ones, while `VIDEORC_FIXTURE_CAMERAS` is set.
+    list.devices
+        .extend(crate::camera_fixture::numbered_fixture_devices());
     // W180: the synthetic microphone (and its alternate) the debug caption and
     // source-switch smokes record from, so the GPUI picker keeps a saved one.
     list.devices.extend(synthetic_microphone_devices(

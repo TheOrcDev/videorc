@@ -2765,7 +2765,12 @@ async fn commit_scene_with_layout_at_time_with_policy(
     // Plan 258 S3: the camera's background is per camera (D3), so a commit
     // that carries it reaches the live camera's stage now, before the
     // compositor draws the new scene.
-    crate::preview_camera::apply_camera_background(state, &layout).await;
+    crate::preview_camera::apply_camera_background(
+        state,
+        crate::compositor::scene_camera_id(scene).as_deref(),
+        &layout,
+    )
+    .await;
 
     {
         let mut guard = state.scene.lock().await;

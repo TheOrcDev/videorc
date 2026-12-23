@@ -5813,7 +5813,12 @@ async fn start_session_with_timeline(
         .then(|| crate::compositor::blind_spots::hold_for_display_grab(&state));
     // Plan 258 S3: the session's layout carries the camera's background; the
     // live camera's stage takes it before the session reads a frame.
-    crate::preview_camera::apply_camera_background(&state, &params.layout).await;
+    crate::preview_camera::apply_camera_background(
+        &state,
+        params.sources.camera_id.as_deref(),
+        &params.layout,
+    )
+    .await;
     if legacy_graph_lacks_ffmpeg_devices(use_encoder_bridge, ffmpeg_devices_resolved) {
         // The bridge decision says "legacy" only for a request ruled out
         // above, so this does not run today. It keeps a later change to
