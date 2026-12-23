@@ -894,3 +894,48 @@ keep 25, because release reuse takes main's results. Pull requests could run
 5 (a workflow input, as `rust` is), cutting about 20 min off a code PR's
 wait. A rare race would then more often show up on main after the merge than
 on the PR. Not built: it changes how hard a PR stress-tests.
+
+### 2026-12-22 follow-up: Windows Rust gate speed-up
+
+Hosted `Windows release Rust gates` grew from 54.5 min (PR #1406) / 55–65 min
+(Dec 11–14) to 60–77 min on Dec 22, and batch 4 (job `158007225217`) hit the
+80 min timeout during `Post Cache cargo build` after every test passed. Log
+comparison between Dec 11 (`149924780896`), Dec 22 main (`157986831691`), and
+batch 4 (`158007225217`) found four causes and three safe cuts:
+
+1. **Broken cache cleanup on `Swatinem/rust-cache@v2.8.2` + `save-if` on
+   non-main dispatch branches (~8 min warm + ~1 min cold dispatch):** `v2.8.2`
+   predates Cargo V2 build-dir layout support (PR #371 in `v2.9.2`) and the
+   timestamp-pruning fix (PR #377 in `v2.9.3`), so even on a `full match: true`
+   hit it wiped 35 build-script/proc-macro crates and forced Clippy (126
+   checked) and Point (135 compiled) to rebuild external deps from scratch
+   (while `Windows installer` and `Windows startup incident` on `@v2` =
+   `v2.9.3` recompiled 0 external crates). Meanwhile, `save-if: github.event_name
+   != 'pull_request'` saved ~600 MB branch-scoped caches on `workflow_dispatch`
+   gate branches, adding to the 10 GB repo cache pressure and costing ~1 min at
+   job end. Fixed by upgrading to `Swatinem/rust-cache` `v2.9.3`, bumping
+   `shared-key: windows-gates-v3`, and restricting `save-if` to
+   `refs/heads/main` (other workflows still write branch-scoped caches / pin
+   `v2.8.2` and can follow separately).
+2. **Double compile of `videorc-backend` (~3.1–3.8 min every run):**
+   `crates/videorc-backend/tests/content_length_wire.rs` was the sole file
+   under `tests/`, so `cargo test -p videorc-backend` compiled the entire
+   non-test `videorc-backend.exe` binary right after the Point step already
+   compiled the `--bin videorc-backend` test harness. Moving that test into
+   `youtube::tests` and sharing `--bin videorc-backend` in `Preview bounds`
+   eliminates the second compile without dropping the wire test.
+3. **Deterministic slow modules repeated in `Test (3 stability passes)`
+   (~4.2–5.8 min every run):** `Test (3 stability passes)` grew from 14–15 min
+   to 21–25 min primarily from `compositor::edge_snow_oracle` (7 synthetic-frame
+   chroma-key math tests added/expanded in PRs #3126, #3129, #3145 taking
+   120–150 s/pass at `opt-level = 0`), plus `echo_guard`, `overlay_raster`, and
+   `preview_bmp` (68 deterministic, timing-independent tests total). Pass 1
+   still runs 100% of the suite; passes 2 and 3 skip only those four validated
+   modules and keep all 554 `Source and audio ownership` tests running under
+   full-suite CPU contention (job `144891228585` on 2026-12-04 caught a
+   `session_audio` failure only in full-suite pass 3 after passing all 25
+   ownership passes).
+
+Once hosted runs confirm steady lower times (merge PR #3344 first so the cold
+first `v3` run has 100 min headroom), lower `timeout-minutes` back to measured
+p95 + headroom.
