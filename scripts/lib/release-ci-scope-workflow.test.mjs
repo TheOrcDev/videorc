@@ -194,13 +194,29 @@ describe('release CI path-filter wiring', () => {
     assert.match(rust, /\$passed -ne \$expected/)
     assert.match(rust, /foreach \(\$pass in 1\.\.25\)/)
     // S6: the CI-only profile macOS and Linux CI use, and one cache key that
-    // main saves and pull requests restore.
+    // only refs/heads/main saves while PRs and gate branches restore it.
     assert.match(rust, /name: CI-only fast backend build profile/)
     assert.match(rust, /\[profile\.dev\.package\.videorc-backend\]\n\s+opt-level = 0/)
     assert.match(rust, /RUST_MIN_STACK=8388608/)
+    assert.match(rust, /Swatinem\/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0/)
     assert.match(rust, /shared-key: windows-gates-v\d+\n/)
     assert.doesNotMatch(rust, /shared-key: \$\{\{ github\.event_name/)
-    assert.match(rust, /save-if: \$\{\{ github\.event_name != 'pull_request' \}\}/)
+    assert.match(
+      rust,
+      /save-if: \$\{\{ github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request' \}\}/
+    )
+    // Preview bounds shares the --bin videorc-backend test binary compiled by Point.
+    assert.match(
+      rust,
+      /cargo test -p videorc-backend --bin videorc-backend preview_surface::tests::superseded_bounds_reply_and_event_never_publish_captured_old_status/
+    )
+    // Test (3 stability passes) runs the full suite on pass 1 and skips only
+    // four validated deterministic slow modules on passes 2-3, keeping all
+    // ownership and session_audio tests under full-suite CPU contention.
+    assert.doesNotMatch(rust, /windows-ownership-filters/)
+    assert.match(rust, /Write-Host "Windows Rust test pass 1\/3 \(full suite\)"/)
+    assert.match(rust, /cargo test -p videorc-backend -- @skipArgs/)
+    assert.match(rust, /Pure-CPU pass 2\/3 skip prefix selects no test/)
     // S3: never build cargo-audit from source again.
     assert.doesNotMatch(gates, /cargo install cargo-audit/)
     assert.match(rust, /taiki-e\/install-action@[0-9a-f]{40}/)
