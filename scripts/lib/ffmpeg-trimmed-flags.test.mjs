@@ -95,6 +95,7 @@ describe('trimmedFfmpegConfigureFlags (plan 280 B5)', () => {
         'ametadata',
         'anoisesrc',
         'noise',
+        'bandpass',
         'xstack'
       ]) {
         assert.ok(filters.includes(required), `${platform}: missing filter ${required}`)
@@ -428,51 +429,93 @@ describe('trimmedFfmpegConfigureFlags (plan 280 B5)', () => {
     // Filters explicitly tested as ABSENT in production backend assertions
     // (recording.rs asserts CAPTURE_AUDIO_FILTER does not contain them).
     const explicitlyForbiddenInBackend = new Set(['dynaudnorm', 'alimiter'])
+    // Placeholder strings in unit tests that are not real filter expressions.
+    const ignoredTestFilterPlaceholders = new Set(['graph'])
 
     const missingFormats = []
     const missingEncoders = []
     const missingBsfs = []
     const missingFilters = []
+    let matchedFormatCalls = 0
+    let matchedEncoderCalls = 0
+
+    const checkFormat = (raw, rel) => {
+      matchedFormatCalls += 1
+      const mapped = formatAliases.get(raw) ?? raw
+      if (!allMuxers.has(mapped) && !allDemuxers.has(mapped) && !allIndevs.has(mapped)) {
+        missingFormats.push(`${rel}: -f ${raw}`)
+      }
+    }
+    const checkEncoder = (enc, rel) => {
+      matchedEncoderCalls += 1
+      if (!ignoredTestOnlyEncoders.has(enc) && !allEncoders.has(enc)) {
+        missingEncoders.push(`${rel}: -c ${enc}`)
+      }
+    }
 
     for (const file of files) {
       const content = await readFile(file, 'utf8')
       const rel = file.slice(repoRoot.length + 1)
 
-      for (const m of content.matchAll(/"-f"\s*,\s*"([a-z0-9_]+)"/g)) {
-        const raw = m[1]
-        const mapped = formatAliases.get(raw) ?? raw
-        if (!allMuxers.has(mapped) && !allDemuxers.has(mapped) && !allIndevs.has(mapped)) {
-          missingFormats.push(`${rel}: -f ${raw}`)
-        }
+      for (const m of content.matchAll(
+        /"-f"(?:\.to_string\(\)|\.into\(\))?\s*,\s*(?:OsString::from\()?"([a-z0-9_]+)"/g
+      )) {
+        checkFormat(m[1], rel)
+      }
+      for (const m of content.matchAll(/\.arg\("-f"\)\s*\.arg\("([a-z0-9_]+)"\)/g)) {
+        checkFormat(m[1], rel)
       }
 
-      for (const m of content.matchAll(/"-c:[va]"\s*,\s*"([a-z0-9_]+)"/g)) {
-        const enc = m[1]
-        if (!ignoredTestOnlyEncoders.has(enc) && !allEncoders.has(enc)) {
-          missingEncoders.push(`${rel}: -c ${enc}`)
-        }
+      for (const m of content.matchAll(
+        /"-c:[va]"(?:\.to_string\(\)|\.into\(\))?\s*,\s*(?:OsString::from\()?"([a-z0-9_]+)"/g
+      )) {
+        checkEncoder(m[1], rel)
+      }
+      for (const m of content.matchAll(/\.arg\("-c:[va]"\)\s*\.arg\("([a-z0-9_]+)"\)/g)) {
+        checkEncoder(m[1], rel)
       }
 
       for (const m of content.matchAll(/codec:\s*"([a-z0-9_]+)"/g)) {
         const enc = m[1]
-        if (
-          enc.startsWith('h264_') ||
-          enc.startsWith('hevc_') ||
-          enc === 'libopenh264'
-        ) {
-          if (!allEncoders.has(enc)) {
-            missingEncoders.push(`${rel}: codec ${enc}`)
-          }
+        if (enc.startsWith('h264_') || enc.startsWith('hevc_') || enc === 'libopenh264') {
+          checkEncoder(enc, rel)
         }
       }
 
-      for (const m of content.matchAll(/"-bsf(?::[va])?"\s*,\s*"([a-z0-9_]+)/g)) {
+      for (const m of content.matchAll(
+        /"-bsf(?::[va])?"(?:\.to_string\(\)|\.into\(\))?\s*,\s*(?:OsString::from\()?"([a-z0-9_]+)/g
+      )) {
         const bsf = m[1]
         if (!allBsfs.has(bsf)) {
           missingBsfs.push(`${rel}: -bsf ${bsf}`)
         }
       }
 
+      // Direct literal -vf / -af / -filter_complex arguments: parse EVERY
+      // filter name (with or without `=`), even if outside knownFfmpegFilters.
+      const literalFilterRegexes = [
+        /"-(?:vf|af|filter_complex)"(?:\.to_string\(\)|\.into\(\))?\s*,\s*(?:OsString::from\()?"([^"]+)"/g,
+        /\.arg\("-(?:vf|af|filter_complex)"\)\s*\.arg\("([^"]+)"\)/g
+      ]
+      for (const re of literalFilterRegexes) {
+        for (const m of content.matchAll(re)) {
+          for (const segment of m[1].split(/[;,]/)) {
+            const stripped = segment.replace(/\[[^\]]*\]/g, '').trim()
+            if (!stripped) continue
+            const fname = stripped.split(/[=:\s]/)[0]
+            if (
+              /^[a-z][a-z0-9_]+$/.test(fname) &&
+              !ignoredTestFilterPlaceholders.has(fname) &&
+              !allFilters.has(fname)
+            ) {
+              missingFilters.push(`${rel}: literal filter ${fname}`)
+            }
+          }
+        }
+      }
+
+      // Dynamically assembled filter expressions (format!(...), concat!(...),
+      // push_str(...)): check both `name=` and bare `,name` / `]name` filters.
       const lines = content.split('\n')
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]
@@ -488,9 +531,32 @@ describe('trimmedFfmpegConfigureFlags (plan 280 B5)', () => {
             missingFilters.push(`${rel}:${i + 1}: ${cand}`)
           }
         }
+        // Bare no-argument filters inside quoted filter chains (e.g. `",hwupload"`, `"]vflip["`).
+        for (const qm of line.matchAll(/"([^"]+)"/g)) {
+          const lit = qm[1]
+          if (!/[,;\]]/.test(lit)) continue
+          for (const m of lit.matchAll(/(?:^|[,;\]])([a-z][a-z0-9_]{3,})(?=$|[,;\[])/g)) {
+            const cand = m[1]
+            if (
+              knownFfmpegFilters.has(cand) &&
+              !explicitlyForbiddenInBackend.has(cand) &&
+              !allFilters.has(cand)
+            ) {
+              missingFilters.push(`${rel}:${i + 1}: ${cand}`)
+            }
+          }
+        }
       }
     }
 
+    assert.ok(
+      matchedFormatCalls >= 60,
+      `expected scanner to inspect >= 60 backend -f calls, saw ${matchedFormatCalls}`
+    )
+    assert.ok(
+      matchedEncoderCalls >= 30,
+      `expected scanner to inspect >= 30 backend encoder calls, saw ${matchedEncoderCalls}`
+    )
     assert.deepEqual(missingFormats, [], `Backend uses -f formats missing from allowlist: ${missingFormats.join(', ')}`)
     assert.deepEqual(missingEncoders, [], `Backend uses encoders missing from allowlist: ${missingEncoders.join(', ')}`)
     assert.deepEqual(missingBsfs, [], `Backend uses bsfs missing from allowlist: ${missingBsfs.join(', ')}`)

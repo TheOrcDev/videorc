@@ -260,6 +260,7 @@ export const COMMON_FILTERS = Object.freeze([
     'pan',
     'highpass',
     'lowpass',
+    'bandpass',
     'acompressor',
     'showinfo',
     'select',
