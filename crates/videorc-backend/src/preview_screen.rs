@@ -1011,6 +1011,21 @@ struct SwapAttribution {
 
 const SWAP_ATTRIBUTION_FRAMES: u8 = 12;
 
+/// What says that the newest picture is the running target's, and not a late
+/// one of the target before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PictureProof {
+    /// It was captured after the stream took the target, or the stream never
+    /// had another.
+    #[default]
+    Certain,
+    /// It is at this target's place, where the one before was not when last
+    /// asked.
+    Place,
+    /// Nothing, or no picture came yet.
+    Missing,
+}
+
 fn screen_rects_match(left: ScreenRect, right: ScreenRect) -> bool {
     (left.0 - right.0).abs() < 0.5
         && (left.1 - right.1).abs() < 0.5
@@ -1026,6 +1041,85 @@ fn arm_capture_generation(guard: &mut PreviewScreenShared, attribution: SwapAttr
     });
     guard.generation_began_early = false;
     guard.swap_confirmed_at = None;
+    guard.swap_next_rect = attribution.next_rect;
+    guard.picture_proof = PictureProof::Missing;
+}
+
+/// How a swap that begins now tells the two targets' frames apart.
+/// `place_now` is where the previous target is at this moment. `place_then` is
+/// where it was when the stream switched to it: only a stand-in, because it
+/// may have moved since, even to the next target's place.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn begin_swap(
+    guard: &mut PreviewScreenShared,
+    next_generation: u64,
+    next_rect: Option<ScreenRect>,
+    place_now: Option<ScreenRect>,
+    place_then: Option<ScreenRect>,
+) {
+    let previous_generation = guard.capture_generation;
+    arm_capture_generation(
+        guard,
+        SwapAttribution {
+            next_generation,
+            next_rect,
+            previous_generation,
+            previous_rect: place_now.or(place_then),
+            frames_left: 0,
+        },
+    );
+}
+
+/// Where the previous target is once the stream took the next one. When it
+/// moved onto the next one's place during the swap, no place tells their
+/// frames apart, and a picture that began the next generation early may be
+/// the previous target's.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn note_previous_target_place(guard: &mut PreviewScreenShared, place: Option<ScreenRect>) {
+    let same_place = place
+        .zip(guard.swap_next_rect)
+        .is_some_and(|(place, next)| screen_rects_match(place, next));
+    if same_place {
+        if guard.picture_proof == PictureProof::Place {
+            guard.picture_proof = PictureProof::Missing;
+        }
+        if let Some(attribution) = guard.swap_attribution.as_mut() {
+            attribution.previous_rect = place;
+        }
+    }
+}
+
+/// How long a picture nothing could tell from the previous target's may stay
+/// up. A window that moves sends its next one well before; waiting longer
+/// brings nothing, because a still window sends no second picture (0 of 118
+/// switches, macOS 26.5.1).
+const SWAP_PROOF_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Whether the stream had already taken the next target when a picture was
+/// captured. No margin here, unlike [`swap_has_settled`]: a still window's
+/// only picture comes 0 to 35 ms after the confirmation, and doubting it would
+/// start the capture again on every switch between two windows at one place.
+/// No picture of the previous window was ever captured after the confirmation
+/// (0 of 198 switches).
+fn captured_after_swap(guard: &PreviewScreenShared, captured_at: Instant) -> bool {
+    guard
+        .swap_confirmed_at
+        .is_some_and(|confirmed_at| captured_at > confirmed_at)
+}
+
+/// Whether the picture on air may be the previous target's and no later one
+/// came to replace it: the next window stands still, or sends nothing at all
+/// (minimized). True once per swap; the capture then starts afresh, and a new
+/// stream has only ever shown its own target.
+fn take_unproven_picture(guard: &mut PreviewScreenShared, now: Instant) -> bool {
+    let due = guard.picture_proof == PictureProof::Missing
+        && guard
+            .swap_confirmed_at
+            .is_some_and(|confirmed_at| now >= confirmed_at + SWAP_PROOF_TIMEOUT);
+    if due {
+        guard.picture_proof = PictureProof::Certain;
+    }
+    due
 }
 
 /// The stream took the next target: both updates completed. Returns when.
@@ -1072,7 +1166,11 @@ fn frame_capture_generation(
     screen_rect: Option<ScreenRect>,
     captured_at: Instant,
 ) -> Option<u64> {
+    let proven_by_time = captured_after_swap(guard, captured_at);
     let Some(attribution) = guard.swap_attribution else {
+        if proven_by_time {
+            guard.picture_proof = PictureProof::Certain;
+        }
         return Some(guard.capture_generation);
     };
     let (next, previous) = screen_rect
@@ -1109,6 +1207,13 @@ fn frame_capture_generation(
         // on air until the completion decides.
         return None;
     }
+    guard.picture_proof = if proven_by_time {
+        PictureProof::Certain
+    } else if next && !previous {
+        PictureProof::Place
+    } else {
+        PictureProof::Missing
+    };
     let generation = guard.capture_generation;
     if generation == attribution.next_generation {
         match guard.swap_attribution.as_mut() {
@@ -1282,6 +1387,10 @@ pub struct PreviewScreenShared {
     /// When the stream took the target of the last armed swap
     /// ([`swap_has_settled`]).
     swap_confirmed_at: Option<Instant>,
+    /// Where that swap's next target is. It outlives the attribution.
+    swap_next_rect: Option<ScreenRect>,
+    /// Whether the newest picture is that target's ([`take_unproven_picture`]).
+    picture_proof: PictureProof,
     /// Diagnostic: the next target's first frame came before the stream
     /// update's completion and began its generation itself.
     generation_began_early: bool,
@@ -6649,6 +6758,58 @@ fn fail_stopped_screen_stream(shared: &Arc<StdMutex<PreviewScreenShared>>, messa
         .last_error = Some(message);
 }
 
+/// Start the capture `snapshot` describes again. `None` when the app is
+/// closing, or when the source changed since: whatever replaced it owns the
+/// screen now.
+async fn restart_running_screen(
+    state: &AppState,
+    snapshot: &PreviewScreenRestartSnapshot,
+    reason: &'static str,
+) -> Option<PreviewScreenForceRestartResult> {
+    let attempt = {
+        let _session_start_source_transition_fence = state
+            .session_start_source_transition_fence
+            .clone()
+            .lock_owned()
+            .await;
+        if state.process_shutdown_requested() {
+            return None;
+        }
+        let transition = acquire_preview_screen_transition(state).await;
+        let prepared = begin_forced_screen_restart(state, snapshot, None).await;
+        let attempt =
+            prepared.map(|prepared| queue_forced_preview_screen_restart(state, prepared, reason));
+        drop(transition);
+        attempt
+    }?;
+    Some(complete_force_restart_preview_screen(state, attempt).await)
+}
+
+/// The picture on air may be the previous target's ([`take_unproven_picture`]):
+/// start the capture afresh. The last picture holds until the new stream's
+/// first one; a window that can't be captured is then said to be missing.
+async fn restart_unproven_screen(state: &AppState, run_id: &str) {
+    let snapshot = {
+        let slot = state.preview_screen.lock().await;
+        if slot.run_id.as_deref() != Some(run_id) {
+            return;
+        }
+        screen_restart_snapshot_from_slot(&slot)
+    };
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    tracing::info!(
+        "[capture-generation] reason=swap-unproven source_id={} detail=\"no picture after the switch proved to be the new source's\"",
+        snapshot.config.source.source_id
+    );
+    let state = state.clone();
+    // As in `handle_screen_stream_stop`: the restart retires the poll task.
+    state.clone().spawn_process_task(async move {
+        restart_running_screen(&state, &snapshot, "swap-unproven").await;
+    });
+}
+
 /// The system stopped a running screen stream. Say so, then start the same
 /// source again unless the person stopped it or it keeps stopping.
 async fn handle_screen_stream_stop(
@@ -6705,29 +6866,10 @@ async fn handle_screen_stream_stop(
     // The restart retires this poll task with the generation it belongs to,
     // so the restart itself must be process-owned.
     state.clone().spawn_process_task(async move {
-        let attempt = {
-            let _session_start_source_transition_fence = state
-                .session_start_source_transition_fence
-                .clone()
-                .lock_owned()
-                .await;
-            if state.process_shutdown_requested() {
-                return;
-            }
-            let transition = acquire_preview_screen_transition(&state).await;
-            let prepared = begin_forced_screen_restart(&state, &snapshot, None).await;
-            let attempt = prepared.map(|prepared| {
-                queue_forced_preview_screen_restart(&state, prepared, "stream-stopped")
-            });
-            drop(transition);
-            attempt
-        };
-        let Some(attempt) = attempt else {
-            // The source changed between the stop and the restart; whatever
-            // replaced it owns the screen now.
+        let Some(result) = restart_running_screen(&state, &snapshot, "stream-stopped").await else {
             return;
         };
-        match complete_force_restart_preview_screen(&state, attempt).await {
+        match result {
             PreviewScreenForceRestartResult::Restarted { status, .. }
                 if status.state != PreviewScreenState::Failed =>
             {
@@ -6776,6 +6918,15 @@ async fn poll_screen_metrics(
         say_protected_window_hold(&state, &shared);
         if let Some(stop) = stream_stop {
             handle_screen_stream_stop(&state, &run_id, &shared, stop).await;
+        }
+        let unproven = take_unproven_picture(
+            &mut shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Instant::now(),
+        );
+        if unproven {
+            restart_unproven_screen(&state, &run_id).await;
         }
         let snapshot = screen_shared_snapshot(&shared);
 
@@ -8754,6 +8905,19 @@ mod macos {
             .filter(|_| matches!(config.source_kind, PreviewScreenSourceKind::Screen))
     }
 
+    /// Where the window or display of `config` is at this moment, asked of the
+    /// window server.
+    fn target_place(config: &NativeScreenPreviewConfig) -> Option<ScreenRect> {
+        match config.source_kind {
+            PreviewScreenSourceKind::Screen => config
+                .display_id
+                .map(|display_id| screen_rect_of(&CGDisplayBounds(display_id))),
+            PreviewScreenSourceKind::Window => config
+                .window_id
+                .and_then(crate::screen_capture::macos::window_place),
+        }
+    }
+
     /// The protected windows as the app last said, whatever list the request
     /// carried: it may be older.
     fn wanted_protected_ids(shared: &Arc<StdMutex<PreviewScreenShared>>) -> Vec<u32> {
@@ -9372,6 +9536,9 @@ mod macos {
                 Err(error_description(error))
             });
         });
+        // Where the previous target is now, not where it was when it was
+        // switched to: it may have moved to the next one's place since.
+        let previous_place = target_place(&session.config);
         // Armed even when the next target's place is unknown: until the
         // completion, a frame no rectangle proves to be the previous
         // target's is never published as its frame.
@@ -9379,19 +9546,15 @@ mod macos {
             let mut guard = shared
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous_generation = guard.capture_generation;
             guard
                 .protected
                 .change_begins(captured_display(&config), selected.filtered_ids());
-            arm_capture_generation(
+            begin_swap(
                 &mut guard,
-                SwapAttribution {
-                    next_generation: request.generation,
-                    next_rect: selected.screen_rect,
-                    previous_generation,
-                    previous_rect: session.screen_rect,
-                    frames_left: 0,
-                },
+                request.generation,
+                selected.screen_rect,
+                previous_place,
+                session.screen_rect,
             );
         }
         let update_started_at = Instant::now();
@@ -9428,6 +9591,15 @@ mod macos {
             guard.matched_protected_window_ids = selected.matched_protected_window_ids.clone();
             stamped_at
         };
+        // Asked after the stamp, so the question can't cost the next target its
+        // first picture.
+        let previous_place = target_place(&session.config);
+        note_previous_target_place(
+            &mut shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            previous_place,
+        );
         session.screen_rect = selected.screen_rect;
         let selected_fps = f64::from(capture_request.requested_fps);
         let message = session_message(&config.source_kind, &capture_request, selected_fps);
@@ -11450,6 +11622,143 @@ mod tests {
         assert_eq!(at(&mut shared, Some(beta), confirmed_at + second), Some(3));
     }
 
+    /// Share A, switch to B, move B, then switch to a window that sits where B
+    /// is now (or back to A, with B on A's place). B's picture at that place
+    /// began the next window's generation and was shown as its first.
+    #[test]
+    fn a_previous_window_that_moved_never_passes_for_the_next_one() {
+        let at = super::frame_capture_generation;
+        let switched_to_at = (200.0, 230.0, 1280.0, 720.0);
+        let elsewhere = Some(switched_to_at);
+        let gamma = (40.0, 40.0, 1280.0, 720.0);
+        let on_b = || PreviewScreenShared {
+            capture_generation: 2,
+            ..Default::default()
+        };
+
+        // B moved there before the switch: only the completion tells.
+        let mut shared = on_b();
+        begin_swap(
+            &mut shared,
+            3,
+            Some(gamma),
+            Some(gamma),
+            Some(switched_to_at),
+        );
+        assert_eq!(at(&mut shared, Some(gamma), Instant::now()), None);
+        assert_eq!(shared.capture_generation, 2);
+        let confirmed_at = confirm_capture_generation(&mut shared, 3);
+        note_previous_target_place(&mut shared, Some(gamma));
+
+        // The picture that comes now may be either's. If it is the last one,
+        // the capture starts afresh, once.
+        assert_eq!(at(&mut shared, Some(gamma), confirmed_at), Some(3));
+        let due_at = confirmed_at + SWAP_PROOF_TIMEOUT;
+        assert!(!take_unproven_picture(
+            &mut shared,
+            due_at - Duration::from_millis(1)
+        ));
+        assert!(take_unproven_picture(&mut shared, due_at));
+        assert!(!take_unproven_picture(&mut shared, due_at));
+
+        // One captured after the completion is the next window's, and a still
+        // window sends no other: no restart.
+        let mut shared = on_b();
+        begin_swap(&mut shared, 3, Some(gamma), Some(gamma), elsewhere);
+        let confirmed_at = confirm_capture_generation(&mut shared, 3);
+        note_previous_target_place(&mut shared, Some(gamma));
+        let first = confirmed_at + Duration::from_millis(1);
+        assert_eq!(at(&mut shared, Some(gamma), first), Some(3));
+        let due_at = confirmed_at + SWAP_PROOF_TIMEOUT;
+        assert!(!take_unproven_picture(&mut shared, due_at));
+        // Also when that picture was quicker than the look at B's place.
+        note_previous_target_place(&mut shared, Some(gamma));
+        assert!(!take_unproven_picture(&mut shared, due_at));
+
+        // B moves there during the switch, and its picture begins the next
+        // generation early. Its place after the switch gives it away.
+        let mut shared = on_b();
+        begin_swap(&mut shared, 3, Some(gamma), elsewhere, elsewhere);
+        assert_eq!(at(&mut shared, Some(gamma), Instant::now()), Some(3));
+        let confirmed_at = confirm_capture_generation(&mut shared, 3);
+        note_previous_target_place(&mut shared, Some(gamma));
+        let due_at = confirmed_at + SWAP_PROOF_TIMEOUT;
+        assert!(take_unproven_picture(&mut shared, due_at));
+
+        // The same with so many pictures of B that the rule ran out before the
+        // completion.
+        let mut shared = on_b();
+        begin_swap(&mut shared, 3, Some(gamma), elsewhere, elsewhere);
+        for _ in 0..=SWAP_ATTRIBUTION_FRAMES {
+            assert_eq!(at(&mut shared, Some(gamma), Instant::now()), Some(3));
+        }
+        assert!(shared.swap_attribution.is_none());
+        let confirmed_at = confirm_capture_generation(&mut shared, 3);
+        note_previous_target_place(&mut shared, Some(gamma));
+        let due_at = confirmed_at + SWAP_PROOF_TIMEOUT;
+        assert!(take_unproven_picture(&mut shared, due_at));
+
+        // The next window sends nothing at all (minimized). Without a picture
+        // the switch gives up by itself, but Hide screen's still can stand in
+        // for one.
+        for place in [gamma, switched_to_at] {
+            let mut shared = on_b();
+            begin_swap(&mut shared, 3, Some(gamma), Some(place), elsewhere);
+            let confirmed_at = confirm_capture_generation(&mut shared, 3);
+            note_previous_target_place(&mut shared, Some(place));
+            let due_at = confirmed_at + SWAP_PROOF_TIMEOUT;
+            assert!(take_unproven_picture(&mut shared, due_at), "{place:?}");
+        }
+
+        // B's place can't be asked any more (it closed): where it was serves.
+        let mut shared = on_b();
+        begin_swap(&mut shared, 3, Some(gamma), None, elsewhere);
+        assert_eq!(at(&mut shared, elsewhere, Instant::now()), Some(2));
+    }
+
+    /// Starting the capture again is for a doubtful picture only.
+    #[test]
+    fn a_picture_known_to_be_the_next_windows_never_restarts_the_capture() {
+        let at = super::frame_capture_generation;
+        let alpha = (40.0, 40.0, 1280.0, 720.0);
+        let beta = (200.0, 230.0, 1280.0, 720.0);
+        let much_later = Instant::now() + Duration::from_secs(60);
+
+        // A capture that never changed its target.
+        let mut shared = PreviewScreenShared::default();
+        assert!(at(&mut shared, Some(alpha), Instant::now()).is_some());
+        assert!(!take_unproven_picture(&mut shared, much_later));
+
+        // Two windows at different places, one picture each, then stillness:
+        // before the completion or after it, the place is proof enough.
+        for early in [true, false] {
+            let mut shared = swap_in_flight(beta, alpha);
+            if early {
+                assert_eq!(at(&mut shared, Some(beta), Instant::now()), Some(2));
+            }
+            let confirmed_at = confirm_capture_generation(&mut shared, 2);
+            note_previous_target_place(&mut shared, Some(alpha));
+            if !early {
+                assert_eq!(at(&mut shared, Some(beta), confirmed_at), Some(2));
+            }
+            // A late picture of A is dropped and casts no doubt.
+            assert_eq!(at(&mut shared, Some(alpha), confirmed_at), None);
+            assert!(!take_unproven_picture(&mut shared, much_later));
+            // Nor do many quick pictures of B, past the end of the rule.
+            for _ in 0..=SWAP_ATTRIBUTION_FRAMES {
+                assert_eq!(at(&mut shared, Some(beta), confirmed_at), Some(2));
+            }
+            assert!(shared.swap_attribution.is_none());
+            assert!(!take_unproven_picture(&mut shared, much_later));
+        }
+
+        // A switch that failed leaves no doubt behind.
+        let mut shared = swap_in_flight(alpha, alpha);
+        disarm_capture_generation(&mut shared);
+        assert_eq!(at(&mut shared, Some(alpha), Instant::now()), Some(1));
+        assert!(!take_unproven_picture(&mut shared, much_later));
+    }
+
     #[test]
     fn a_swap_in_place_needs_another_screencapturekit_target_on_the_same_canvas() {
         let video = VideoSettings {
@@ -12862,6 +13171,46 @@ mod tests {
         );
         drop(slot);
         stop_current_screen_for_restart(&state).await;
+    }
+
+    /// The running capture's own poll starts it again. Not on a Mac, where the
+    /// restart would open a real screen.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn an_unproven_picture_starts_the_capture_again() {
+        for unproven in [false, true] {
+            let state = test_state();
+            let video = test_video();
+            let (_, shared) = install_restartable_screen(&state, 5, &video).await;
+            {
+                let mut guard = shared.lock().unwrap();
+                guard.swap_confirmed_at = Instant::now().checked_sub(SWAP_PROOF_TIMEOUT);
+                assert!(guard.swap_confirmed_at.is_some());
+                if unproven {
+                    guard.picture_proof = PictureProof::Missing;
+                }
+            }
+            let run_id = {
+                let mut slot = state.preview_screen.lock().await;
+                slot.run_id.get_or_insert_with(|| "run".to_string()).clone()
+            };
+            let poll = tokio::spawn(poll_screen_metrics(
+                state.clone(),
+                run_id,
+                shared,
+                video.fps,
+            ));
+            let wait = Duration::from_secs(if unproven { 20 } else { 1 });
+            let restarted = tokio::time::timeout(wait, async {
+                while state.preview_screen.lock().await.start_generation == 5 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok();
+            poll.abort();
+            assert_eq!(restarted, unproven);
+        }
     }
 
     #[tokio::test]
