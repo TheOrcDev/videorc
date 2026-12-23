@@ -125,9 +125,7 @@ function sizeOf(file, ffprobe) {
 const swift = async (source) =>
   JSON.parse((await wait('swift', ['-e', source], { timeout: 60000 })).stdout)
 
-/** The windows on every screen, front to back: numbers and frames, no picture. */
-const windowsOnScreen = () =>
-  swift(`
+const WINDOWS_ON_SCREEN = `
 import CoreGraphics
 import Foundation
 let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -138,7 +136,21 @@ let windows: [[String: Any]] = list.map { info in
     "width": bounds["Width"] ?? 0, "height": bounds["Height"] ?? 0]
 }
 print(String(data: try! JSONSerialization.data(withJSONObject: windows), encoding: .utf8)!)
-`)
+`
+
+let windowLister = null
+/** Compiled once: `swift -e` can take longer than a three second look. */
+async function buildWindowLister(directory) {
+  const source = join(directory, 'windows-on-screen.swift')
+  const program = join(directory, 'windows-on-screen')
+  writeFileSync(source, WINDOWS_ON_SCREEN)
+  await wait('swiftc', ['-O', source, '-o', program], { timeout: 180000 })
+  rmSync(source)
+  windowLister = program
+}
+
+/** The windows on every screen, front to back: numbers and frames, no picture. */
+const windowsOnScreen = async () => JSON.parse((await wait(windowLister, [])).stdout)
 
 /** The test window of `window`: like any app's, and it holds still. */
 const TEST_WINDOW = { x: 160, y: 160, width: 1280, height: 720 }
@@ -617,6 +629,7 @@ async function main() {
       ? 'nothing is recorded: a test window is shared'
       : `${dry ? 'nothing is recorded' : `at most ${ways.length} clips of about six seconds, deleted once read`}: ${agreed} is ${screenId}, ${display.width}x${display.height}`
   )
+  await buildWindowLister(outputDirectory)
   const results = []
   for (const way of ways) {
     const result = await pass({
