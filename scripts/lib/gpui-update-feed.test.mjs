@@ -76,13 +76,13 @@ test('the oldest macOS is written as its kernel, which is what the updaters comp
   for (const [macos, kernel] of [
     ['12.0', '21.0.0'],
     ['13.0', '22.0.0'],
-    ['15.6.1', '24.0.0'],
+    ['15', '24.0.0'],
     ['26.0', '25.0.0']
   ]) {
     assert.equal(macosKernelVersion(macos), kernel, macos)
   }
-  for (const bad of ['', '10.15', '19.0', 'macOS 13', undefined]) {
-    assert.throws(() => macosKernelVersion(bad), /not a macOS version/, String(bad))
+  for (const bad of ['', '10.15', '13.1', '15.6.1', '19.0', 'macOS 13', undefined]) {
+    assert.throws(() => macosKernelVersion(bad), /not a whole macOS version/, String(bad))
   }
 })
 

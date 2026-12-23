@@ -95,13 +95,15 @@ export function archSuffixFromLipo(archs) {
 /**
  * A macOS version as the feed's `minimumSystemVersion` has it: its kernel's.
  * electron-updater compares that field with `os.release()`, which on macOS 13 is
- * 22, so a plain `13.0` would hold nobody back. Apple went from 15 to 26.
+ * 22, so a plain `13.0` would hold nobody back. Apple went from 15 to 26. A point
+ * release is refused, not rounded: kernels count those differently (13.1 is 22.2),
+ * and rounding down would offer the update to a Mac that cannot open it.
  */
 export function macosKernelVersion(macos) {
-  const major = Number(/^(\d+)(?:\.\d+){0,2}$/.exec(macos)?.[1])
+  const major = Number(/^(\d+)(?:\.0){0,2}$/.exec(macos)?.[1])
   if (major >= 11 && major <= 15) return `${major + 9}.0.0`
   if (major >= 26) return `${major - 1}.0.0`
-  throw new Error(`${JSON.stringify(macos)} is not a macOS version`)
+  throw new Error(`${JSON.stringify(macos)} is not a whole macOS version (13.0)`)
 }
 
 /**
