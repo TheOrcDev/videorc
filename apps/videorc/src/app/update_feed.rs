@@ -191,6 +191,7 @@ mod http {
     use videorc_app_core::updater::rules::flow::{FeedSource, Transport};
     use videorc_app_core::updater::rules::mirror::UpdateFailure;
     use videorc_app_core::updater::rules::second_feed::FeedBases;
+    use videorc_protocol::web_hosts::is_unreachable;
 
     /// The feed file is small; anything bigger is not it.
     const FEED_MAX_BYTES: usize = 256 * 1024;
@@ -207,6 +208,26 @@ mod http {
             return None;
         }
         Some(folder.join(name))
+    }
+
+    /// A request that failed: the web host asked could not be reached, or
+    /// anything else on the road (its storage, a certificate).
+    fn request_failure(asked: &str, error: &reqwest::Error) -> UpdateFailure {
+        let host = |url: &reqwest::Url| {
+            (
+                url.host_str().map(str::to_string),
+                url.port_or_known_default(),
+            )
+        };
+        let same_host = reqwest::Url::parse(asked)
+            .ok()
+            .zip(error.url())
+            .is_some_and(|(asked, failed)| host(&asked) == host(failed));
+        if same_host && is_unreachable(error.is_connect(), error.is_timeout(), error) {
+            UpdateFailure::Unreachable
+        } else {
+            UpdateFailure::Transport
+        }
     }
 
     /// Returns the HTTPS target URL to follow WITHOUT `Authorization` when a
@@ -315,7 +336,10 @@ mod http {
             if let Some(header) = authorization {
                 request = request.header(reqwest::header::AUTHORIZATION, header);
             }
-            let response = request.send().await.map_err(|_| UpdateFailure::Transport)?;
+            let response = request
+                .send()
+                .await
+                .map_err(|error| request_failure(url, &error))?;
             if authorization.is_some() && response.status().is_redirection() {
                 let raw_location = response
                     .headers()
@@ -668,6 +692,28 @@ mod http {
         }
 
         #[test]
+        fn a_host_nobody_answers_on_is_unreachable() {
+            let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+            let port = {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+                listener.local_addr().expect("its address").port()
+            };
+            let bases = FeedBases::local(&format!("http://127.0.0.1:{port}/")).expect("loopback");
+            let mut transport =
+                HttpTransport::new(runtime.handle().clone(), bases, std::env::temp_dir(), None)
+                    .expect("the update client");
+            assert_eq!(
+                transport.fetch_feed(
+                    FeedSource::Public(
+                        videorc_app_core::updater::rules::mirror::FeedRoute::Primary
+                    ),
+                    "latest.yml"
+                ),
+                Err(UpdateFailure::Unreachable)
+            );
+        }
+
+        #[test]
         fn pilot_redirects_only_follow_https_locations_without_bearer() {
             assert_eq!(
                 pilot_redirect_target(302, Some("https://r2.example.com/presigned.exe")),
@@ -694,7 +740,7 @@ mod linux {
 
     use tokio::runtime::Handle;
     use videorc_app_core::updater::feed::{
-        Fetch, LinuxNotice, SharedLog, background_checks, own_thread,
+        Fetch, FetchFailure, LinuxNotice, SharedLog, background_checks, own_thread,
     };
     use videorc_app_core::updater::rules::launch::{
         LaunchFacts, LaunchPlan, UpdaterHost, launch_plan,
@@ -704,6 +750,7 @@ mod linux {
     };
     use videorc_app_core::updater::rules::windows_pilot::DISABLE_AUTO_UPDATE_ENV;
     use videorc_app_core::updater::{UpdateStatus, Updater};
+    use videorc_protocol::web_hosts::{UPDATE_ORIGINS, is_unreachable};
 
     /// The changelog's answer is small; anything bigger is not it.
     const CHANGELOG_MAX_BYTES: usize = 1024 * 1024;
@@ -740,29 +787,66 @@ mod linux {
         updater
     }
 
-    /// One GET on the app's runtime, from the check's own thread.
+    /// The check's GET on the app's runtime, from the check's own thread. A
+    /// first host that cannot be reached is asked on the second (W105).
     fn fetch(runtime: Handle) -> Fetch {
         Arc::new(move |url: &str| {
-            let url = url.to_string();
-            runtime.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_millis(LINUX_UPDATE_NOTICE_TIMEOUT_MS))
-                    .build()
-                    .ok()?;
-                let mut response = client.get(&url).send().await.ok()?;
-                if !response.status().is_success() {
-                    return None;
+            let second = url
+                .strip_prefix(UPDATE_ORIGINS[0])
+                .filter(|rest| rest.starts_with('/'))
+                .map(|rest| format!("{}{rest}", UPDATE_ORIGINS[1]));
+            runtime.block_on(async {
+                match (get(url).await, second) {
+                    (Err(FetchFailure::Unreachable), Some(second)) => get(&second).await,
+                    (answer, _) => answer,
                 }
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response.chunk().await.ok()? {
-                    if bytes.len() + chunk.len() > CHANGELOG_MAX_BYTES {
-                        return None;
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                String::from_utf8(bytes).ok()
             })
         })
+    }
+
+    async fn get(url: &str) -> Result<String, FetchFailure> {
+        let other = |_| FetchFailure::Other;
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_millis(LINUX_UPDATE_NOTICE_TIMEOUT_MS))
+            .build()
+            .map_err(other)?;
+        let mut response = client.get(url).send().await.map_err(|error| {
+            if is_unreachable(error.is_connect(), error.is_timeout(), &error) {
+                FetchFailure::Unreachable
+            } else {
+                FetchFailure::Other
+            }
+        })?;
+        if !response.status().is_success() {
+            return Err(FetchFailure::Other);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(other)? {
+            if bytes.len() + chunk.len() > CHANGELOG_MAX_BYTES {
+                return Err(FetchFailure::Other);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        String::from_utf8(bytes).map_err(|_| FetchFailure::Other)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_host_nobody_answers_on_is_unreachable() {
+            let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+            let port = {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+                listener.local_addr().expect("its address").port()
+            };
+            assert_eq!(
+                fetch(runtime.handle().clone())(&format!("http://127.0.0.1:{port}/api/changelog")),
+                Err(FetchFailure::Unreachable)
+            );
+        }
     }
 }
 

@@ -95,6 +95,9 @@ fn note(log: &Mutex<UpdaterLog>, status: &UpdateStatus) {
             ));
         }
         UpdateStatus::Error { message } => log.error(message),
+        UpdateStatus::Unreachable => {
+            log.error("neither videorc.com nor videorc.app could be reached");
+        }
         UpdateStatus::DownloadAvailable { version } => {
             log.info(&format!("a newer Linux release is published: {version}"));
         }
@@ -233,9 +236,18 @@ impl<T: Transport + Send + 'static> UpdaterDriver for FeedDriver<T> {
     }
 }
 
-/// A GET that answers the body, or `None` for anything else (offline, a
-/// timeout, a status that isn't 2xx): the Linux notice says nothing then.
-pub type Fetch = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Why a [`Fetch`] has no body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchFailure {
+    /// No web host could be reached: the streamer is told.
+    Unreachable,
+    /// Anything else (a timeout, a status that isn't 2xx): the Linux notice
+    /// says nothing then.
+    Other,
+}
+
+/// A GET that answers the body.
+pub type Fetch = Arc<dyn Fn(&str) -> Result<String, FetchFailure> + Send + Sync>;
 
 /// Linux's notice: a check asks the public changelog.
 pub struct LinuxNotice {
@@ -272,11 +284,16 @@ impl UpdaterDriver for LinuxNotice {
         let fetch = self.fetch.clone();
         let log = self.log.clone();
         (self.spawn)(Box::new(move || {
-            let check = match fetch(&url) {
-                Some(body) => evaluate_linux_changelog_text(&body, &running),
-                None => LinuxVersionCheck::Unknown,
+            let status = match fetch(&url) {
+                Ok(body) => linux_update_notice_status(
+                    &evaluate_linux_changelog_text(&body, &running),
+                    &running,
+                ),
+                Err(FetchFailure::Unreachable) => UpdateStatus::Unreachable,
+                Err(FetchFailure::Other) => {
+                    linux_update_notice_status(&LinuxVersionCheck::Unknown, &running)
+                }
             };
-            let status = linux_update_notice_status(&check, &running);
             note(&log, &status);
             reporter.status(status);
             reporter.check_ended();
@@ -335,6 +352,7 @@ mod tests {
         match source {
             FeedSource::Public(FeedRoute::Primary) => "primary",
             FeedSource::Public(FeedRoute::Mirror) => "mirror",
+            FeedSource::Public(FeedRoute::SecondHost) => "second-host",
             FeedSource::Pilot(_) => "pilot",
         }
     }
@@ -371,6 +389,7 @@ mod tests {
             let answer = match source {
                 FeedSource::Public(FeedRoute::Primary) => self.primary.clone(),
                 FeedSource::Public(FeedRoute::Mirror) => self.mirror.clone(),
+                FeedSource::Public(FeedRoute::SecondHost) => None,
                 FeedSource::Pilot(_) => self.pilot.clone(),
             };
             answer.unwrap_or(Err(UpdateFailure::Other))
@@ -660,17 +679,31 @@ mod tests {
 
     fn linux(body: Option<&'static str>) -> Arc<Updater> {
         let fetch: Fetch = Arc::new(move |url: &str| {
-            assert!(url.starts_with("https://www.videorc.com/api/changelog?since="));
-            body.map(str::to_string)
+            assert!(url.starts_with("https://www.videorc.app/api/changelog?since="));
+            body.map(str::to_string).ok_or(FetchFailure::Other)
         });
         let driver = LinuxNotice::new(
-            "https://www.videorc.com/api/changelog".into(),
+            "https://www.videorc.app/api/changelog".into(),
             "0.40.0".into(),
             fetch,
             new_log(),
             inline(),
         );
         Updater::new(driver, UpdateStatus::Idle)
+    }
+
+    #[test]
+    fn linux_says_when_no_host_can_be_reached() {
+        let driver = LinuxNotice::new(
+            "https://www.videorc.app/api/changelog".into(),
+            "0.40.0".into(),
+            Arc::new(|_: &str| Err(FetchFailure::Unreachable)),
+            new_log(),
+            inline(),
+        );
+        let updater = Updater::new(driver, UpdateStatus::Idle);
+        updater.check();
+        assert_eq!(updater.status(), UpdateStatus::Unreachable);
     }
 
     #[test]

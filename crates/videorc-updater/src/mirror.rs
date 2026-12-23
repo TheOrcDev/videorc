@@ -9,13 +9,17 @@
 
 /// Electron's feed. The GPUI app reads a second feed of the same shape
 /// ([`crate::second_feed`], P5-D6); its mirror is under it in the same way.
-pub const PRIMARY_UPDATE_FEED_URL: &str = "https://www.videorc.com/api/updates/";
-pub const MIRROR_UPDATE_FEED_URL: &str = "https://www.videorc.com/api/updates/mirror/";
+pub const PRIMARY_UPDATE_FEED_URL: &str = "https://www.videorc.app/api/updates/";
+pub const MIRROR_UPDATE_FEED_URL: &str = "https://www.videorc.app/api/updates/mirror/";
+pub const SECOND_HOST_UPDATE_FEED_URL: &str = "https://www.videorc.com/api/updates/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedRoute {
     Primary,
+    /// The second storage origin, on the same web host.
     Mirror,
+    /// The same feed on Videorc's second web host (W105).
+    SecondHost,
 }
 
 /// The base a feed file is fetched from on a route.
@@ -23,6 +27,7 @@ pub fn feed_url(route: FeedRoute) -> &'static str {
     match route {
         FeedRoute::Primary => PRIMARY_UPDATE_FEED_URL,
         FeedRoute::Mirror => MIRROR_UPDATE_FEED_URL,
+        FeedRoute::SecondHost => SECOND_HOST_UPDATE_FEED_URL,
     }
 }
 
@@ -32,6 +37,10 @@ pub fn feed_url(route: FeedRoute) -> &'static str {
 /// The Rust updater makes the requests itself, so it knows which it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateFailure {
+    /// Videorc's web host itself could not be reached: its name does not
+    /// resolve, or no connection stood. A certificate the system does not
+    /// trust is [`Self::Transport`], never this.
+    Unreachable,
     /// The connection: a name that does not resolve, a refusal, a reset, a
     /// timeout, a certificate the system does not trust.
     Transport,
@@ -63,7 +72,7 @@ pub enum UpdateFailure {
 /// is a missing object, not a blocked path.
 pub fn is_update_transport_failure(failure: UpdateFailure) -> bool {
     match failure {
-        UpdateFailure::Transport => true,
+        UpdateFailure::Unreachable | UpdateFailure::Transport => true,
         UpdateFailure::Status(status) => status == 403 || (500..=599).contains(&status),
         UpdateFailure::MissingFeed
         | UpdateFailure::Feed
@@ -75,16 +84,21 @@ pub fn is_update_transport_failure(failure: UpdateFailure) -> bool {
     }
 }
 
-/// Whether a failed check or download is tried again on the mirror.
+/// Where a failed check or download is tried again, once.
 ///
-/// The pilot feed carries an operator bearer that must stay on the branded
-/// proxy, and a failure on the mirror has nowhere further to go.
-pub fn should_retry_update_on_mirror(
-    failure: UpdateFailure,
-    pilot: bool,
-    route: FeedRoute,
-) -> bool {
-    !pilot && route == FeedRoute::Primary && is_update_transport_failure(failure)
+/// A web host that cannot be reached cannot serve its own mirror route
+/// either, so the second host is asked. Any other failure of the road is the
+/// storage's, which the mirror answers. The pilot feed carries an operator
+/// bearer that must stay on the branded proxy, and a failure on a second
+/// route has nowhere further to go.
+pub fn retry_route(failure: UpdateFailure, pilot: bool, route: FeedRoute) -> Option<FeedRoute> {
+    if pilot || route != FeedRoute::Primary {
+        return None;
+    }
+    match failure {
+        UpdateFailure::Unreachable => Some(FeedRoute::SecondHost),
+        failure => is_update_transport_failure(failure).then_some(FeedRoute::Mirror),
+    }
 }
 
 #[cfg(test)]
@@ -139,37 +153,45 @@ mod tests {
         }
     }
 
-    // shouldRetryUpdateOnMirror
+    // retry_route
 
     #[test]
     fn retries_a_primary_transport_failure_exactly_once() {
-        assert!(should_retry_update_on_mirror(
-            UpdateFailure::Transport,
-            false,
-            FeedRoute::Primary
-        ));
-        assert!(!should_retry_update_on_mirror(
-            UpdateFailure::Transport,
-            false,
-            FeedRoute::Mirror
-        ));
+        let retry = |failure, route| retry_route(failure, false, route);
+        assert_eq!(
+            retry(UpdateFailure::Transport, FeedRoute::Primary),
+            Some(FeedRoute::Mirror)
+        );
+        assert_eq!(
+            retry(UpdateFailure::Status(503), FeedRoute::Primary),
+            Some(FeedRoute::Mirror)
+        );
+        assert_eq!(
+            retry(UpdateFailure::Unreachable, FeedRoute::Primary),
+            Some(FeedRoute::SecondHost)
+        );
+        for route in [FeedRoute::Mirror, FeedRoute::SecondHost] {
+            assert_eq!(retry(UpdateFailure::Transport, route), None);
+            assert_eq!(retry(UpdateFailure::Unreachable, route), None);
+        }
     }
 
     #[test]
     fn never_moves_the_pilot_bearer_off_the_branded_proxy() {
-        assert!(!should_retry_update_on_mirror(
-            UpdateFailure::Transport,
-            true,
-            FeedRoute::Primary
-        ));
+        for failure in [UpdateFailure::Transport, UpdateFailure::Unreachable] {
+            assert_eq!(retry_route(failure, true, FeedRoute::Primary), None);
+        }
     }
 
     #[test]
-    fn never_retries_an_integrity_failure() {
-        assert!(!should_retry_update_on_mirror(
+    fn never_retries_an_answer_that_was_wrong() {
+        for failure in [
             UpdateFailure::Integrity,
-            false,
-            FeedRoute::Primary
-        ));
+            UpdateFailure::Signature,
+            UpdateFailure::MissingFeed,
+            UpdateFailure::Status(401),
+        ] {
+            assert_eq!(retry_route(failure, false, FeedRoute::Primary), None);
+        }
     }
 }

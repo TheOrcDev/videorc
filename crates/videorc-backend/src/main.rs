@@ -340,6 +340,7 @@ mod virtual_camera_macos;
 mod virtual_camera_service;
 mod warm_microphone;
 mod watchdog;
+mod web_host;
 #[cfg(target_os = "windows")]
 mod windows_capture_outline;
 #[allow(dead_code)]
@@ -12668,11 +12669,18 @@ async fn handle_text_message_with_role(
             ServerResponse::ok(command.id, account::current_account(session.as_ref()))
         }
         "account.auth.begin_intent" => {
+            // The browser page and the code exchange use the same host.
+            web_host::choose().await;
+            let web_origin =
+                (!cfg!(debug_assertions)).then(|| web_host::active_origin().to_string());
             let _account_transition = state.account_auth_transition.lock().await;
             match account::advance_sign_in_intent_generation() {
                 Ok(intent_generation) => ServerResponse::ok(
                     command.id,
-                    protocol::AccountAuthIntent { intent_generation },
+                    protocol::AccountAuthIntent {
+                        intent_generation,
+                        web_origin,
+                    },
                 ),
                 Err(error) => ServerResponse::error(
                     command.id,

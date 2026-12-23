@@ -38,6 +38,8 @@ export const SCENARIOS = [
   state('ab-downloaded', status({ kind: 'downloaded', version: '0.99.0' })),
   // P1430: a failed check: the calm alert with Try again.
   state('ab-error', status({ kind: 'error', message: 'Could not reach the update server.' })),
+  // P1430: neither videorc.app nor videorc.com can be reached: Try again and the GitHub download.
+  state('ab-unreachable', status({ kind: 'unreachable' })),
   // P1431: a build that doesn't update itself: the row's external link.
   state('ab-unsupported', status({ kind: 'unsupported' })),
   // P1557: a Windows build with no update published for it: the account page link.

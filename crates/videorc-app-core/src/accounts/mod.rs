@@ -58,6 +58,8 @@ pub use crate::livestream::accounts::{
     AccountStatus as ProviderStatus, PlatformAccount as ProviderAccount,
 };
 
+use videorc_protocol::web_hosts::known_web_origin;
+
 use crate::client::{BackendEvent, RpcError};
 use crate::desktop::deep_link::{AccountLink, AccountLinkSink, LinkRejection};
 
@@ -137,7 +139,7 @@ pub fn authorize_url_allowed(raw: &str, allow_loopback: bool) -> bool {
     let Ok(url) = url::Url::parse(raw) else {
         return false;
     };
-    let production = url.origin().ascii_serialization() == WEB_ORIGIN;
+    let production = known_web_origin(&url.origin().ascii_serialization()).is_some();
     let loopback = allow_loopback
         && matches!(url.scheme(), "http" | "https")
         && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
@@ -662,6 +664,15 @@ impl<B: AccountsBackend> Accounts<B> {
             .and_then(Value::as_u64)
             .filter(|generation| *generation > 0)
             .ok_or(AccountsError::InvalidIntent)?;
+        // The backend says which of the two fixed hosts it can reach. Only a
+        // production page moves, and only to a host on the list.
+        let moved = intent
+            .get("webOrigin")
+            .and_then(Value::as_str)
+            .and_then(known_web_origin)
+            .filter(|_| authorize_url_allowed(authorize_url, false))
+            .map(|origin| format!("{origin}{DESKTOP_AUTHORIZE_PATH}"));
+        let authorize_url = moved.as_deref().unwrap_or(authorize_url);
         let state = random_token()?;
         let verifier = random_token()?;
         let page = with_sign_in_params(authorize_url, &state, &code_challenge(&verifier))
@@ -1004,6 +1015,7 @@ mod tests {
     struct Fake {
         calls: Mutex<Vec<(String, Value, bool)>>,
         complete: Mutex<Vec<Result<Value, RpcError>>>,
+        web_origin: Mutex<Option<Value>>,
     }
 
     impl Fake {
@@ -1013,7 +1025,10 @@ mod tests {
                 .unwrap()
                 .push((method.to_string(), params, admin));
             match method {
-                methods::BEGIN_INTENT => Ok(json!({ "intentGeneration": 7 })),
+                methods::BEGIN_INTENT => Ok(match self.web_origin.lock().unwrap().clone() {
+                    Some(origin) => json!({ "intentGeneration": 7, "webOrigin": origin }),
+                    None => json!({ "intentGeneration": 7 }),
+                }),
                 methods::COMPLETE_SIGN_IN => self
                     .complete
                     .lock()
@@ -1110,6 +1125,35 @@ mod tests {
                 .await,
             Err(AccountsError::UnexpectedAuthorizeUrl)
         );
+    }
+
+    #[tokio::test]
+    async fn sign_in_moves_only_to_the_second_fixed_host() {
+        for (answer, expected) in [
+            (json!("https://www.videorc.app"), "https://www.videorc.app/"),
+            (json!("https://www.videorc.com"), "https://www.videorc.com/"),
+            // Anything not on the list is ignored, never opened.
+            (json!("https://evil.test"), "https://www.videorc.com/"),
+            (json!("http://www.videorc.app"), "https://www.videorc.com/"),
+            (
+                json!("https://www.videorc.app.evil.test"),
+                "https://www.videorc.com/",
+            ),
+            (json!(7), "https://www.videorc.com/"),
+        ] {
+            let fake = Arc::new(Fake::default());
+            *fake.web_origin.lock().unwrap() = Some(answer.clone());
+            let accounts = accounts(fake);
+            let page = accounts
+                .begin_sign_in(&WebLinks::production().desktop_authorize(), false)
+                .await
+                .unwrap();
+            assert!(page.starts_with(expected), "{answer} opened {page}");
+            let slot = accounts.transaction();
+            let tx = slot.as_ref().unwrap();
+            assert_eq!(query(&page, "state"), tx.state);
+            assert_eq!(query(&page, "code_challenge"), code_challenge(&tx.verifier));
+        }
     }
 
     #[tokio::test]

@@ -1800,6 +1800,7 @@ impl Shell {
                         },
                         "downloaded" => UpdateStatus::Downloaded { version },
                         "error" => UpdateStatus::Error { message },
+                        "unreachable" => UpdateStatus::Unreachable,
                         // `reason`: why (the Windows feed's account page, or
                         // Linux's version check), else a build that doesn't
                         // update itself.
