@@ -1,0 +1,64 @@
+# Trial (plan 283), never merged: the Blind spots recording check on a hosted
+# Mac, whose screen belongs to nobody.
+name: Trial Mac Blind spots
+on:
+  push:
+    branches: [trial/283-mac-runner-screen]
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED: '1'
+      VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN: main
+      VIDEORC_SMOKE_SKIP_PREBUILD: '1'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fast build profile, as CI's sentinel
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n[profile.dev.package.videorc-backend]\nopt-level = 0\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: Build
+        timeout-minutes: 60
+        run: |
+          (command -v ffmpeg || brew install --quiet ffmpeg) & 
+          cargo build -p videorc-backend --bin videorc-backend
+          cargo build -p videorc-app
+          wait
+          pnpm install --frozen-lockfile
+      - name: Dry run
+        timeout-minutes: 12
+        run: VIDEORC_BLIND_SPOTS_CAPTURE_DRY=1 pnpm smoke:blind-spots-capture
+      - name: The recording check
+        timeout-minutes: 15
+        env:
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/blind-spots
+        run: pnpm smoke:blind-spots-capture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blind-spots-capture
+          # Numbers, and one picture of the test app's own window.
+          path: |
+            ${{ runner.temp }}/blind-spots/blind-spots-capture.json
+            ${{ runner.temp }}/blind-spots/refused.png
+          if-no-files-found: warn
+          retention-days: 7
