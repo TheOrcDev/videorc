@@ -58,7 +58,7 @@ pub use crate::livestream::accounts::{
     AccountStatus as ProviderStatus, PlatformAccount as ProviderAccount,
 };
 
-use videorc_protocol::web_hosts::{known_web_origin, page_on};
+use videorc_protocol::web_hosts::{known_web_origin, page_on, words_on};
 
 use crate::client::{BackendEvent, RpcError};
 use crate::desktop::deep_link::{AccountLink, AccountLinkSink, LinkRejection};
@@ -344,6 +344,12 @@ impl AccountsState {
     /// reach. Nothing is asked for a click.
     pub fn page(&self, url: &str) -> String {
         page_on(url, self.web_origin)
+    }
+
+    /// The app's own words that name the site, naming the one [`Self::page`]
+    /// opens.
+    pub fn words(&self, text: &str) -> String {
+        words_on(text, self.web_origin)
     }
 
     /// The plan badge: "Basic", "Premium", "Max" or "Developer".

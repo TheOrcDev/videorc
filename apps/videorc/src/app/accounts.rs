@@ -212,6 +212,15 @@ pub fn videorc_page(url: &str, cx: &App) -> String {
     }
 }
 
+/// The app's own words that name the site, naming the one its links open
+/// now ([`videorc_page`]).
+pub fn videorc_words(text: &str, cx: &App) -> String {
+    match cx.try_global::<Shared>() {
+        Some(shared) => shared.accounts.now().words(text),
+        None => text.to_string(),
+    }
+}
+
 /// Opens a Videorc page ([`videorc_page`]).
 pub fn open_videorc_page(url: &str, cx: &App) {
     crate::app::menus::open_url_or_capture(&videorc_page(url, cx), cx);

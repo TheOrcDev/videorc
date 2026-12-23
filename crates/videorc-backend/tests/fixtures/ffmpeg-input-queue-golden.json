@@ -375,7 +375,7 @@
       "-audio_buffer_size",
       "20",
       "-rtbufsize",
-      "65536",
+      "262144",
       "-i",
       "audio=lab-device",
       "-map",

@@ -3258,6 +3258,8 @@ impl<B: StudioBackend> Studio<B> {
                 return StartOutcome::Cancelled;
             }
         };
+        // Issue #3322: a backend that just restarted.
+        self.reload_stale_start_scene().await;
         let (params, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;

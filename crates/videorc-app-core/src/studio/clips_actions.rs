@@ -610,7 +610,7 @@ impl<B: StudioBackend> Studio<B> {
                         })
                     };
                     let params = match params {
-                        Ok(params) => Ok(self.ring_scene_with_its_camera(params).await),
+                        Ok(params) => Ok(self.ring_scene_with_its_sources(params).await),
                         Err(message) => Err(message),
                     };
                     match params {
@@ -734,21 +734,21 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// The ring's start sends the committed scene (`start_scene`). When
-    /// that copy leaves out the camera the start selects
-    /// ([`clips::scene_misses_selected_camera`]), the scene is reloaded from
+    /// that copy leaves out the screen or camera the start selects
+    /// ([`clips::scene_misses_selected_sources`]), the scene is reloaded from
     /// the capture config first and the start sends the new commit: a ring
-    /// started with the stale scene ran without the camera until the next
+    /// started with the stale scene ran without that source until the next
     /// scene commit, and the idle reloads that would bring it are refused
     /// while the ring runs. The reload follows the idle reload's rule
     /// ([`Self::ring_may_reload_scene`]): while a start, a session, the scene
     /// editor or the performance check holds the scene, the ring keeps it. A
     /// reload that fails, or that a key or switch overtook, keeps the scene
     /// it had.
-    async fn ring_scene_with_its_camera(
+    async fn ring_scene_with_its_sources(
         &self,
         mut params: StartSessionParams,
     ) -> StartSessionParams {
-        if !clips::scene_misses_selected_camera(
+        if !clips::scene_misses_selected_sources(
             params.scene.as_ref(),
             &params.sources,
             &params.layout,
@@ -757,12 +757,12 @@ impl<B: StudioBackend> Studio<B> {
         }
         if !self.ring_may_reload_scene() {
             self.config.logger.info(
-                "[clips] the committed scene leaves out the selected camera, but a start, a session, the scene editor or the performance check holds the scene; the ring keeps it",
+                "[clips] the committed scene leaves out the selected screen or camera, but a start, a session, the scene editor or the performance check holds the scene; the ring keeps it",
             );
             return params;
         }
         self.config.logger.info(
-            "[clips] the committed scene leaves out the selected camera; reloading it before the ring starts",
+            "[clips] the committed scene leaves out the selected screen or camera; reloading it before the ring starts",
         );
         match self.load_scene_from_capture_config().await {
             Ok(()) => {}
@@ -783,6 +783,39 @@ impl<B: StudioBackend> Studio<B> {
             )),
         }
         params
+    }
+
+    /// A Record or Go Live start's side of the same check: the start holds
+    /// the scene itself (the Preview commits none meanwhile), so it reloads a
+    /// stale copy here, before its request is built. The scene editor's own
+    /// arrangement is never replaced. A reload that fails keeps the copy.
+    pub(super) async fn reload_stale_start_scene(&self) {
+        let stale = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let view = inner.settings_view();
+            !inner.scene_edit_mode
+                && clips::scene_misses_selected_sources(
+                    inner.start_scene().ok().flatten().as_ref(),
+                    &view.capture.sources,
+                    &view.capture.layout,
+                )
+        };
+        if !stale {
+            return;
+        }
+        self.config.logger.info(
+            "[session-start] the committed scene leaves out the selected screen or camera; reloading it before the start",
+        );
+        match self.load_scene_from_capture_config().await {
+            Ok(()) => {}
+            // A session (the Clips ring this start replaces) holds the scene.
+            Err(error) if is_scene_reload_superseded(&error) => {}
+            Err(error) => self.config.logger.warn(format!(
+                "[session-start] the scene reload before the start failed: {} ({})",
+                error.message, error.code
+            )),
+        }
     }
 
     /// `shouldReloadSceneFromCaptureConfig` as the app's follower reads it
@@ -1280,7 +1313,7 @@ mod tests {
                 .all(|source| source.kind != SceneSourceKind::Camera)
         );
         params.scene = Some(stale);
-        assert!(clips::scene_misses_selected_camera(
+        assert!(clips::scene_misses_selected_sources(
             params.scene.as_ref(),
             &params.sources,
             &params.layout
@@ -1292,7 +1325,7 @@ mod tests {
             rpc: crate::studio::StartRpc::SessionStart,
             answer: tokio::sync::watch::channel(None).1,
         });
-        let kept = studio.ring_scene_with_its_camera(params.clone()).await;
+        let kept = studio.ring_scene_with_its_sources(params.clone()).await;
         assert_eq!(backend.loads(), 0, "no reload while a start is in flight");
         assert_eq!(
             kept.scene, params.scene,
@@ -1300,7 +1333,7 @@ mod tests {
         );
 
         *studio.in_flight.lock().unwrap() = None;
-        studio.ring_scene_with_its_camera(params).await;
+        studio.ring_scene_with_its_sources(params).await;
         assert_eq!(
             backend.loads(),
             1,

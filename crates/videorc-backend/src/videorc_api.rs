@@ -1863,6 +1863,15 @@ impl VideorcApiClient {
         })
     }
 
+    /// The client over a service a test runs itself.
+    #[cfg(test)]
+    pub(crate) fn at_for_test(base_url: String) -> Result<Self> {
+        Ok(Self {
+            base_url,
+            http: shared_http()?,
+        })
+    }
+
     pub(crate) async fn clips_bytes(
         &self,
         token: &str,
