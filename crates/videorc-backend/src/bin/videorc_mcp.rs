@@ -429,6 +429,11 @@ struct LoopbackResponse {
 enum PostError {
     Connect,
     Timeout,
+    /// The server sent 2xx response headers (so the action may already have
+    /// run) and the connection broke before the full body arrived. Mapped to
+    /// `NO_ANSWER` rather than "Couldn't reach Videorc" so an agent does not
+    /// repeat a side-effecting call.
+    TruncatedBody,
     Other(String),
 }
 
@@ -561,10 +566,26 @@ async fn post_loopback_with_max_body(
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or("")
                 .to_string();
+            // Non-2xx answers (`401`, `503`, `421`, …) map directly from their
+            // status code without reading the body, so a cut-off error body
+            // cannot mask `BAD_TOKEN` or `TURN_ON_AGENTS`.
+            if !(200..300).contains(&status) {
+                return Ok(LoopbackResponse {
+                    status,
+                    content_type,
+                    body: String::new(),
+                });
+            }
             let bytes = Limited::new(response.into_body(), max_body_bytes)
                 .collect()
                 .await
-                .map_err(|error| other(&error))?
+                .map_err(|error| {
+                    if error.is::<http_body_util::LengthLimitError>() {
+                        other(&error)
+                    } else {
+                        PostError::TruncatedBody
+                    }
+                })?
                 .to_bytes();
             Ok(LoopbackResponse {
                 status,
@@ -697,7 +718,7 @@ impl Bridge {
             .await
             .map_err(|error| match error {
                 PostError::Connect => "connect".to_string(),
-                PostError::Timeout => NO_ANSWER.to_string(),
+                PostError::Timeout | PostError::TruncatedBody => NO_ANSWER.to_string(),
                 PostError::Other(message) => message,
             })
     }
@@ -1371,7 +1392,6 @@ mod tests {
         for bad_raw in [
             &b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n"[..],
             &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello"[..],
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX\r\n0\r\n\r\n"[..],
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -1387,6 +1407,77 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, PostError::Other(_)), "{err:?}");
         }
+
+        // A 2xx response whose body is cut off (or malformed mid-body) after
+        // headers arrived maps to TruncatedBody -> NO_ANSWER, never "Couldn't
+        // reach Videorc", because the action may already have run.
+        for truncated_200 in [
+            &b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"jsonrpc\":"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX\r\n0\r\n\r\n"[..],
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 256];
+                let _ = socket.read(&mut req).await;
+                let _ = socket.write_all(truncated_200).await;
+                let _ = socket.shutdown().await;
+            });
+            let err = post_loopback(port, "tok", b"{}", Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert_eq!(err, PostError::TruncatedBody);
+        }
+
+        // End-to-end through Bridge::forward: a cut-off 200 body produces
+        // NO_ANSWER ("Videorc didn't answer in time."), and cut-off 401/503
+        // bodies still preserve BAD_TOKEN / TURN_ON_AGENTS.
+        let dir = std::env::temp_dir().join(format!("videorc-mcp-trunc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let discovery = dir.join("agents.json");
+        let call = json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": { "name": "notify", "arguments": { "message": "hi" } } });
+        for (raw_response, expected_text) in [
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"partial\":"[..],
+                NO_ANSWER,
+            ),
+            (
+                &b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\n\r\n"[..],
+                BAD_TOKEN,
+            ),
+            (
+                &b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n"[..],
+                TURN_ON_AGENTS,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 512];
+                let _ = socket.read(&mut req).await;
+                let _ = socket.write_all(raw_response).await;
+                let _ = socket.shutdown().await;
+            });
+            std::fs::write(
+                &discovery,
+                json!({ "protocol": 1, "pid": std::process::id(), "enabled": true, "port": port })
+                    .to_string(),
+            )
+            .unwrap();
+            let bridge = Arc::new(Bridge {
+                discovery: discovery.clone(),
+                token: Some("tok".to_string()),
+                heartbeat: tokio::sync::Mutex::new(true),
+                served_offline: std::sync::atomic::AtomicBool::new(false),
+                notify: std::sync::Mutex::new(None),
+            });
+            let answer = handle(bridge, call.clone()).await.unwrap();
+            assert_eq!(answer["result"]["isError"], true);
+            assert_eq!(answer["result"]["content"][0]["text"], expected_text);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
