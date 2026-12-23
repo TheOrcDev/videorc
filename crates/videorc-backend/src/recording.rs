@@ -43,8 +43,10 @@ use crate::compositor::{
     update_compositor_scene, wait_for_compositor_startup_frames,
 };
 use crate::devices::{
+    AvFoundationScreenResolveError, ResolvedAvFoundationScreen, current_macos_active_display_ids,
     find_avfoundation_camera_index, find_avfoundation_microphone_uid_for_native_name,
-    find_avfoundation_screen_index, find_avfoundation_screen_index_for_native_display_id,
+    find_avfoundation_screen_index, resolve_avfoundation_screen_for_native_display_id,
+    verify_resolved_avfoundation_screen_unchanged,
 };
 use crate::diagnostics::{
     RecordingStartupBarrierDiagnosticSnapshot, apply_active_scene_revision, apply_audio_stats,
@@ -124,7 +126,7 @@ use crate::scene_geometry::{
 };
 use crate::screen_capture::{
     is_windows_gdigrab_desktop_screen_id, parse_screencapturekit_display_id,
-    parse_screencapturekit_window_id, parse_windows_dxgi_output_index,
+    parse_screencapturekit_window_id, parse_windows_dxgi_source_id,
 };
 use crate::secrets;
 use crate::state::{AppState, PreviewFrame};
@@ -3877,6 +3879,39 @@ fn refuse_legacy_start_with_camera_effect(
     Ok(())
 }
 
+/// W98: plain user-facing message when a chosen screen cannot be found or
+/// matched for certain before starting a recording or livestream.
+pub const CHOSEN_SCREEN_NOT_FOUND_MESSAGE: &str =
+    "Videorc can't find the screen you chose. Pick it again in Sources.";
+
+/// W98: plain user-facing message when the macOS display or video device list
+/// changes while a legacy FFmpeg session is starting, so Videorc cannot confirm
+/// that FFmpeg would open the chosen display.
+pub const CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE: &str = "Your displays changed while Videorc was starting, so it couldn't confirm the screen you chose. Try again, or pick it again in Sources.";
+
+/// W98: plain user-facing message when a window source is selected on a profile
+/// that takes the legacy FFmpeg path (which can only capture whole screens).
+pub const WINDOW_CAPTURE_UNAVAILABLE_LEGACY: &str =
+    "Window capture can't run with this recording setting. Choose a screen, or choose 30 fps.";
+
+fn avfoundation_screen_resolve_error_message(
+    error: &AvFoundationScreenResolveError,
+) -> &'static str {
+    match error {
+        AvFoundationScreenResolveError::DisplayListChangedDuringProbe => {
+            CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE
+        }
+        AvFoundationScreenResolveError::InvalidScreenId
+        | AvFoundationScreenResolveError::ActiveDisplayListUnavailable
+        | AvFoundationScreenResolveError::DisplayNotFound { .. }
+        | AvFoundationScreenResolveError::AmbiguousDisplayList
+        | AvFoundationScreenResolveError::ProbeFailed(_)
+        | AvFoundationScreenResolveError::FfmpegScreenListMismatch => {
+            CHOSEN_SCREEN_NOT_FOUND_MESSAGE
+        }
+    }
+}
+
 /// Plan 255: what a session refused for the SRT Camera says.
 pub const SRT_CAMERA_UNAVAILABLE_LEGACY: &str =
     "The SRT Camera can't run with this recording setting. Choose another camera or 30 fps.";
@@ -5391,8 +5426,8 @@ async fn start_session_with_timeline(
     // compositor bridge will carry skips FFmpeg's device listing: a process
     // spawn of 130 ms at the median and over 0.5 s on one start in seven
     // (owner log, 117 starts), for indexes the bridge never reads.
-    let (mut capture, ffmpeg_devices_resolved) =
-        session_start_capture_inputs(&ffmpeg_path, &params).await;
+    let (mut capture, mut macos_screen_binding, ffmpeg_devices_resolved) =
+        session_start_capture_inputs(&ffmpeg_path, &params).await?;
     timeline.mark(RecordingStartPhase::DeviceResolve);
     let mut native_audio_source =
         prepare_native_audio_source(&state, &session_id, &mut capture, &params).await;
@@ -5682,7 +5717,7 @@ async fn start_session_with_timeline(
         // The bridge decision says "legacy" only for a request ruled out
         // above, so this does not run today. It keeps a later change to
         // either side from starting the legacy graph on the placeholder.
-        resolve_ffmpeg_devices(&mut capture, &ffmpeg_path, &params).await;
+        macos_screen_binding = resolve_ffmpeg_devices(&mut capture, &ffmpeg_path, &params).await?;
     }
     // FFmpeg's test pattern is a legacy input. The bridge composes the
     // native preview frames and refuses a missing source above, so on a
@@ -7279,6 +7314,15 @@ async fn start_session_with_timeline(
     // The ring's tee slave when it shares the file's encode: its failure
     // turns Clips off and leaves the take running.
     let mut replay_tee_slave = None;
+    if !use_encoder_bridge {
+        refresh_macos_legacy_screen_binding_before_args(
+            &ffmpeg_path,
+            &params,
+            &mut capture,
+            &mut macos_screen_binding,
+        )
+        .await?;
+    }
     let mut args = if use_encoder_bridge {
         let fifo_path = encoder_bridge_fifo
             .as_deref()
@@ -7405,6 +7449,11 @@ async fn start_session_with_timeline(
     // Plan 210 S7.5: decided for good here. A hide since the check at the top
     // refuses this start; one after it is refused itself.
     let display_read = claim_display_for_legacy_start(use_encoder_bridge, &state.screen_privacy)?;
+    // W98: final check right before spawning FFmpeg so a display or camera
+    // hotplug between args construction and spawn never opens another screen.
+    if !use_encoder_bridge {
+        verify_macos_legacy_screen_binding_before_spawn(macos_screen_binding.as_ref())?;
+    }
 
     publish_authorized_session_start(
         &state,
@@ -10694,9 +10743,11 @@ pub async fn create_preview_snapshot(
         simulcast: None,
         purpose: Default::default(),
     };
-    let mut capture = resolve_capture_inputs(&ffmpeg_path, &session_params).await;
+    let resolved = resolve_capture_inputs(&ffmpeg_path, &session_params).await?;
+    let mut capture = resolved.capture;
     capture.microphone = None;
     let args = preview_ffmpeg_args(&capture, &session_params, &output_path)?;
+    verify_macos_legacy_screen_binding_before_spawn(resolved.macos_screen_binding.as_ref())?;
     let output = run_preview_command(&ffmpeg_path, &args).await?;
 
     if !output.status.success() {
@@ -11193,7 +11244,31 @@ async fn start_idle_live_preview(
 
     let ffmpeg_path = resolve_ffmpeg_path(params.ffmpeg_path.clone());
     let session_params = live_preview_session_params(params.clone(), ffmpeg_path.clone());
-    let mut capture = resolve_capture_inputs(&ffmpeg_path, &session_params).await;
+    let resolved = match resolve_capture_inputs(&ffmpeg_path, &session_params).await {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let status = unavailable_live_preview_status(Some(error.to_string()));
+            let recording_active = state.recording.lock().await.is_some();
+            {
+                let mut guard = state.live_preview.lock().await;
+                if idle_preview_start_is_current(
+                    &guard,
+                    start_generation,
+                    &params,
+                    recording_active,
+                    state.capture_interruption.capture_admission_is_idle(),
+                    state.process_shutdown_requested(),
+                ) {
+                    guard.status = status.clone();
+                    guard.idle_process = None;
+                }
+            }
+            let current = live_preview_status(&state).await;
+            state.emit_event("preview.live.status", current.clone());
+            return Ok(current);
+        }
+    };
+    let mut capture = resolved.capture;
     capture.microphone = None;
     let args = live_preview_ffmpeg_args(&capture, &session_params)?;
 
@@ -11202,6 +11277,29 @@ async fn start_idle_live_preview(
     // a stale fallback child.
     if !idle_preview_start_is_current_for_state(&state, start_generation, &params).await {
         return Ok(live_preview_status(&state).await);
+    }
+    if let Err(error) =
+        verify_macos_legacy_screen_binding_before_spawn(resolved.macos_screen_binding.as_ref())
+    {
+        let status = unavailable_live_preview_status(Some(error.to_string()));
+        let recording_active = state.recording.lock().await.is_some();
+        {
+            let mut guard = state.live_preview.lock().await;
+            if idle_preview_start_is_current(
+                &guard,
+                start_generation,
+                &params,
+                recording_active,
+                state.capture_interruption.capture_admission_is_idle(),
+                state.process_shutdown_requested(),
+            ) {
+                guard.status = status.clone();
+                guard.idle_process = None;
+            }
+        }
+        let current = live_preview_status(&state).await;
+        state.emit_event("preview.live.status", current.clone());
+        return Ok(current);
     }
 
     let mut command = ffmpeg_command(&ffmpeg_path);
@@ -16695,17 +16793,24 @@ struct PreparedNativeAudioSource {
     fifo_path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedCaptureInputs {
+    capture: CaptureInputs,
+    macos_screen_binding: Option<ResolvedAvFoundationScreen>,
+}
+
 /// A session's capture inputs at start, and whether FFmpeg's device lookup
 /// ran for them. It runs only for a request the bridge is ruled out for:
 /// the bridge decision later either takes the bridge or refuses the start.
 async fn session_start_capture_inputs(
     ffmpeg_path: &str,
     params: &StartSessionParams,
-) -> (CaptureInputs, bool) {
+) -> Result<(CaptureInputs, Option<ResolvedAvFoundationScreen>, bool)> {
     if compositor_encoder_bridge_ruled_out(params) {
-        (resolve_capture_inputs(ffmpeg_path, params).await, true)
+        let resolved = resolve_capture_inputs(ffmpeg_path, params).await?;
+        Ok((resolved.capture, resolved.macos_screen_binding, true))
     } else {
-        (capture_inputs_without_ffmpeg_devices(params), false)
+        Ok((capture_inputs_without_ffmpeg_devices(params), None, false))
     }
 }
 
@@ -16736,13 +16841,99 @@ async fn resolve_ffmpeg_devices(
     capture: &mut CaptureInputs,
     ffmpeg_path: &str,
     params: &StartSessionParams,
-) {
-    let devices = resolve_capture_inputs(ffmpeg_path, params).await;
-    capture.video = devices.video;
-    capture.camera_index = devices.camera_index;
+) -> Result<Option<ResolvedAvFoundationScreen>> {
+    let resolved = resolve_capture_inputs(ffmpeg_path, params).await?;
+    capture.video = resolved.capture.video;
+    capture.camera_index = resolved.capture.camera_index;
+    Ok(resolved.macos_screen_binding)
 }
 
-async fn resolve_capture_inputs(ffmpeg_path: &str, params: &StartSessionParams) -> CaptureInputs {
+/// Re-verifies a macOS legacy screen binding right before building FFmpeg
+/// arguments (after microphone warm-up and blind-spots darkening). In the
+/// common case nothing changed and this costs one CoreGraphics query and one
+/// atomic load. If a display or video device changed meanwhile, re-resolves
+/// fresh by display ID so the FFmpeg command gets the updated index or refuses
+/// if the chosen display disappeared.
+async fn refresh_macos_legacy_screen_binding_before_args(
+    ffmpeg_path: &str,
+    params: &StartSessionParams,
+    capture: &mut CaptureInputs,
+    macos_screen_binding: &mut Option<ResolvedAvFoundationScreen>,
+) -> Result<()> {
+    let Some(existing) = macos_screen_binding.as_ref() else {
+        return Ok(());
+    };
+    let current_displays = current_macos_active_display_ids();
+    let current_generation = crate::device_watch::topology_generation();
+    if verify_resolved_avfoundation_screen_unchanged(
+        existing,
+        current_displays.as_deref(),
+        current_generation,
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    let Some(screen_id) = params.sources.screen_id.as_deref() else {
+        bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
+    };
+    tracing::warn!(
+        screen_id,
+        previous_index = existing.avfoundation_index,
+        previous_displays = ?existing.active_display_ids,
+        current_displays = ?current_displays,
+        "macOS display or capture topology changed during legacy session startup; re-resolving chosen display"
+    );
+    match resolve_avfoundation_screen_for_native_display_id(ffmpeg_path, screen_id).await {
+        Ok(fresh) => {
+            capture.video = VideoInput::MacScreen {
+                index: fresh.avfoundation_index,
+            };
+            *macos_screen_binding = Some(fresh);
+            Ok(())
+        }
+        Err(error) => {
+            tracing::warn!(
+                screen_id,
+                ?error,
+                "Refusing legacy FFmpeg start because the chosen macOS display could not be re-verified"
+            );
+            bail!(avfoundation_screen_resolve_error_message(&error))
+        }
+    }
+}
+
+/// Final zero-latency check immediately before spawning FFmpeg: if displays or
+/// video devices changed after the FFmpeg arguments were assembled, refuse
+/// rather than letting FFmpeg open a shifted index.
+fn verify_macos_legacy_screen_binding_before_spawn(
+    binding: Option<&ResolvedAvFoundationScreen>,
+) -> Result<()> {
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    let current_displays = current_macos_active_display_ids();
+    let current_generation = crate::device_watch::topology_generation();
+    if let Err(error) = verify_resolved_avfoundation_screen_unchanged(
+        binding,
+        current_displays.as_deref(),
+        current_generation,
+    ) {
+        tracing::warn!(
+            display_id = binding.display_id,
+            avfoundation_index = binding.avfoundation_index,
+            ?error,
+            "Refusing legacy FFmpeg spawn because macOS display or video device topology changed"
+        );
+        bail!(avfoundation_screen_resolve_error_message(&error));
+    }
+    Ok(())
+}
+
+async fn resolve_capture_inputs(
+    ffmpeg_path: &str,
+    params: &StartSessionParams,
+) -> Result<ResolvedCaptureInputs> {
     #[cfg(test)]
     if matches!(
         params
@@ -16752,11 +16943,14 @@ async fn resolve_capture_inputs(ffmpeg_path: &str, params: &StartSessionParams) 
             .or(params.sources.window_id.as_deref()),
         Some("screen:screencapturekit:4294967294" | "window:screencapturekit:4294967293")
     ) {
-        return CaptureInputs {
-            video: VideoInput::TestPattern,
-            camera_index: None,
-            microphone: resolve_microphone_input(params.sources.microphone_id.as_deref()),
-        };
+        return Ok(ResolvedCaptureInputs {
+            capture: CaptureInputs {
+                video: VideoInput::TestPattern,
+                camera_index: None,
+                microphone: resolve_microphone_input(params.sources.microphone_id.as_deref()),
+            },
+            macos_screen_binding: None,
+        });
     }
     let microphone = resolve_microphone_input(params.sources.microphone_id.as_deref());
 
@@ -16766,20 +16960,42 @@ async fn resolve_capture_inputs(ffmpeg_path: &str, params: &StartSessionParams) 
         let primary_camera =
             resolve_primary_camera_video_input(ffmpeg_path, params.sources.camera_id.as_deref())
                 .await;
-        return CaptureInputs {
-            video: primary_camera.unwrap_or(VideoInput::TestPattern),
-            camera_index: None,
-            microphone,
-        };
+        return Ok(ResolvedCaptureInputs {
+            capture: CaptureInputs {
+                video: primary_camera.unwrap_or(VideoInput::TestPattern),
+                camera_index: None,
+                microphone,
+            },
+            macos_screen_binding: None,
+        });
     }
 
-    let has_real_screen_source =
-        params.sources.screen_id.is_some() || params.sources.window_id.is_some();
-    let selected_screen = if params.sources.test_pattern && !has_real_screen_source {
-        None
+    // Window capture takes precedence over screen_id everywhere in Videorc,
+    // and FFmpeg's legacy screen inputs can only capture whole displays.
+    // Refuse instead of falling back to another screen (W98).
+    if params.sources.window_id.is_some() {
+        bail!(WINDOW_CAPTURE_UNAVAILABLE_LEGACY);
+    }
+
+    let (video, macos_screen_binding) = if let Some(screen_id) = params.sources.screen_id.as_deref()
+    {
+        // The user explicitly chose a screen: match that exact display or
+        // refuse to start. Never silently fall back to Capture screen 0 or
+        // a test pattern (W98).
+        resolve_primary_screen_video_input(ffmpeg_path, screen_id).await?
+    } else if params.sources.test_pattern {
+        (VideoInput::TestPattern, None)
+    } else if cfg!(target_os = "macos") {
+        // Honest default for a caller that never chose a screen or window.
+        let default_video = find_avfoundation_screen_index(ffmpeg_path)
+            .await
+            .map(|index| VideoInput::MacScreen { index })
+            .unwrap_or(VideoInput::TestPattern);
+        (default_video, None)
     } else {
-        resolve_primary_screen_video_input(ffmpeg_path, params.sources.screen_id.as_deref()).await
+        (VideoInput::TestPattern, None)
     };
+
     // The screen-only scenes intentionally skip the camera overlay so no
     // camera permission is requested.
     let camera_index = if matches!(
@@ -16790,22 +17006,15 @@ async fn resolve_capture_inputs(ffmpeg_path: &str, params: &StartSessionParams) 
     } else {
         resolve_camera_input(ffmpeg_path, params.sources.camera_id.as_deref()).await
     };
-    let detected_screen = if let Some(selected_screen) = selected_screen {
-        Some(selected_screen)
-    } else if cfg!(target_os = "macos") && (!params.sources.test_pattern || has_real_screen_source)
-    {
-        find_avfoundation_screen_index(ffmpeg_path)
-            .await
-            .map(|index| VideoInput::MacScreen { index })
-    } else {
-        None
-    };
 
-    CaptureInputs {
-        video: detected_screen.unwrap_or(VideoInput::TestPattern),
-        camera_index,
-        microphone,
-    }
+    Ok(ResolvedCaptureInputs {
+        capture: CaptureInputs {
+            video,
+            camera_index,
+            microphone,
+        },
+        macos_screen_binding,
+    })
 }
 
 fn legacy_camera_capture_notice(duplicate_sources: &[String]) -> Option<String> {
@@ -16957,32 +17166,70 @@ async fn resolve_camera_input(ffmpeg_path: &str, camera_id: Option<&str>) -> Opt
 
 async fn resolve_primary_screen_video_input(
     ffmpeg_path: &str,
-    screen_id: Option<&str>,
-) -> Option<VideoInput> {
-    let screen_id = screen_id?;
+    screen_id: &str,
+) -> Result<(VideoInput, Option<ResolvedAvFoundationScreen>)> {
     if let Some(index) = parse_avfoundation_id(screen_id) {
-        return Some(VideoInput::MacScreen { index });
+        return Ok((VideoInput::MacScreen { index }, None));
     }
 
-    if let Some(output_index) = parse_windows_dxgi_output_index(screen_id) {
-        return Some(VideoInput::WindowsScreen {
-            backend: WindowsScreenCaptureBackend::Ddagrab { output_index },
-        });
+    if let Some(source) = parse_windows_dxgi_source_id(screen_id) {
+        #[cfg(all(target_os = "windows", not(test)))]
+        {
+            if let Err(error) =
+                crate::screen_capture::verify_windows_dxgi_output_for_ddagrab(source)
+            {
+                tracing::warn!(
+                    screen_id,
+                    ?error,
+                    "Refusing Windows legacy ddagrab screen start because the chosen DXGI output is missing or on a non-default adapter"
+                );
+                bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
+            }
+        }
+        return Ok((
+            VideoInput::WindowsScreen {
+                backend: WindowsScreenCaptureBackend::Ddagrab {
+                    output_index: source.output_index,
+                },
+            },
+            None,
+        ));
     }
 
     if is_windows_gdigrab_desktop_screen_id(screen_id) {
-        return Some(VideoInput::WindowsScreen {
-            backend: WindowsScreenCaptureBackend::GdiGrabDesktop,
-        });
+        return Ok((
+            VideoInput::WindowsScreen {
+                backend: WindowsScreenCaptureBackend::GdiGrabDesktop,
+            },
+            None,
+        ));
     }
 
     if parse_screencapturekit_display_id(screen_id).is_some() {
-        return find_avfoundation_screen_index_for_native_display_id(ffmpeg_path, screen_id)
-            .await
-            .map(|index| VideoInput::MacScreen { index });
+        return match resolve_avfoundation_screen_for_native_display_id(ffmpeg_path, screen_id).await
+        {
+            Ok(resolved) => Ok((
+                VideoInput::MacScreen {
+                    index: resolved.avfoundation_index,
+                },
+                Some(resolved),
+            )),
+            Err(error) => {
+                tracing::warn!(
+                    screen_id,
+                    ?error,
+                    "Refusing legacy FFmpeg start because the chosen ScreenCaptureKit display could not be matched to an avfoundation Capture screen"
+                );
+                bail!(avfoundation_screen_resolve_error_message(&error))
+            }
+        };
     }
 
-    None
+    tracing::warn!(
+        screen_id,
+        "Refusing legacy FFmpeg start for unrecognized or unavailable screen source"
+    );
+    bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
 }
 
 /// Maximum time to wait for the microphone to warm up before starting the video pipeline.
@@ -19962,7 +20209,7 @@ fn windows_d3d11_screen_preflight_candidate(
             .sources
             .screen_id
             .as_deref()
-            .is_some_and(|screen_id| parse_windows_dxgi_output_index(screen_id).is_some())
+            .is_some_and(|screen_id| parse_windows_dxgi_source_id(screen_id).is_some())
         && windows_d3d11_display_camera_layout(&params.layout.layout_preset).is_some()
 }
 
@@ -46070,8 +46317,10 @@ mod tests {
         let params = base_params(true, false);
         assert!(!compositor_encoder_bridge_ruled_out(&params));
 
-        let (capture, ffmpeg_devices_resolved) =
-            session_start_capture_inputs("ffmpeg", &params).await;
+        let (capture, _binding, ffmpeg_devices_resolved) =
+            session_start_capture_inputs("ffmpeg", &params)
+                .await
+                .unwrap();
 
         assert!(!ffmpeg_devices_resolved);
         assert_eq!(capture.video, VideoInput::TestPattern);
@@ -46103,8 +46352,10 @@ mod tests {
                 !compositor_encoder_bridge_ruled_out(&legacy_params),
                 "Linux record-only 4K60 rides the compositor bridge"
             );
-            let (bridge_capture, bridge_devices_resolved) =
-                session_start_capture_inputs("ffmpeg", &legacy_params).await;
+            let (bridge_capture, _binding, bridge_devices_resolved) =
+                session_start_capture_inputs("ffmpeg", &legacy_params)
+                    .await
+                    .unwrap();
             assert!(!bridge_devices_resolved);
             assert_eq!(bridge_capture.video, VideoInput::TestPattern);
             assert!(bridge_capture.camera_index.is_none());
@@ -46112,8 +46363,10 @@ mod tests {
         }
         assert!(compositor_encoder_bridge_ruled_out(&legacy_params));
 
-        let (capture, ffmpeg_devices_resolved) =
-            session_start_capture_inputs("ffmpeg", &legacy_params).await;
+        let (capture, _binding, ffmpeg_devices_resolved) =
+            session_start_capture_inputs("ffmpeg", &legacy_params)
+                .await
+                .unwrap();
 
         assert!(ffmpeg_devices_resolved);
         assert_eq!(capture.video, VideoInput::MacScreen { index: 3 });
@@ -46141,7 +46394,9 @@ mod tests {
         };
         capture.microphone = Some(session_bus.clone());
 
-        resolve_ffmpeg_devices(&mut capture, "ffmpeg", &params).await;
+        resolve_ffmpeg_devices(&mut capture, "ffmpeg", &params)
+            .await
+            .unwrap();
 
         assert_eq!(capture.video, VideoInput::MacScreen { index: 3 });
         assert_eq!(capture.camera_index, Some(0));
@@ -46153,7 +46408,10 @@ mod tests {
         let mut params = base_params(true, false);
         params.layout.layout_preset = LayoutPreset::CameraOnly;
 
-        let capture = resolve_capture_inputs("ffmpeg", &params).await;
+        let capture = resolve_capture_inputs("ffmpeg", &params)
+            .await
+            .unwrap()
+            .capture;
 
         assert_eq!(capture.video, VideoInput::MacCamera { index: 0 });
         assert!(capture.camera_index.is_none());
@@ -46164,7 +46422,10 @@ mod tests {
         let mut params = base_params(true, false);
         params.layout.layout_preset = LayoutPreset::ScreenOnly;
 
-        let capture = resolve_capture_inputs("ffmpeg", &params).await;
+        let capture = resolve_capture_inputs("ffmpeg", &params)
+            .await
+            .unwrap()
+            .capture;
 
         assert!(capture.camera_index.is_none());
     }
@@ -46174,9 +46435,199 @@ mod tests {
         let mut params = base_params(true, false);
         params.sources.test_pattern = true;
 
-        let capture = resolve_capture_inputs("ffmpeg", &params).await;
+        let capture = resolve_capture_inputs("ffmpeg", &params)
+            .await
+            .unwrap()
+            .capture;
 
         assert_eq!(capture.video, VideoInput::MacScreen { index: 3 });
+    }
+
+    /// W98: when the user explicitly chose a screen and it cannot be found or
+    /// matched for certain, legacy capture must refuse with a plain message
+    /// instead of falling back to `Capture screen 0` or a test pattern.
+    #[tokio::test]
+    async fn missing_chosen_screen_refuses_legacy_capture_with_plain_message() {
+        for screen_id in [
+            "screen:screencapturekit:999999",
+            "screen:screencapturekit-missing",
+            "screen:portal:monitor",
+            "screen:unknown:1",
+        ] {
+            let mut params = base_params(true, false);
+            params.layout.layout_preset = LayoutPreset::ScreenOnly;
+            params.sources.screen_id = Some(screen_id.to_string());
+            params.sources.window_id = None;
+            params.sources.test_pattern = false;
+
+            let error = resolve_capture_inputs("nonexistent-ffmpeg-binary-w98", &params)
+                .await
+                .expect_err("a missing chosen screen must never fall back to another screen")
+                .to_string();
+            assert_eq!(
+                error, CHOSEN_SCREEN_NOT_FOUND_MESSAGE,
+                "screen_id={screen_id}"
+            );
+            assert!(!error.contains("screencapturekit"), "{error}");
+            assert!(!error.contains("avfoundation"), "{error}");
+        }
+    }
+
+    /// W98: when the user chose a window, the legacy FFmpeg path cannot capture
+    /// a single window and must refuse instead of silently falling back to the
+    /// user's whole first screen (`Capture screen 0`).
+    #[tokio::test]
+    async fn chosen_window_refuses_legacy_capture_instead_of_recording_first_screen() {
+        for screen_id in [None, Some("screen:avfoundation:3".to_string())] {
+            let mut params = base_params(true, false);
+            params.layout.layout_preset = LayoutPreset::ScreenOnly;
+            params.sources.screen_id = screen_id;
+            params.sources.window_id = Some("window:screencapturekit:42".to_string());
+            params.sources.test_pattern = false;
+
+            let error = resolve_capture_inputs("nonexistent-ffmpeg-binary-w98", &params)
+                .await
+                .expect_err("a chosen window must never fall back to a screen on legacy FFmpeg")
+                .to_string();
+            assert_eq!(error, WINDOW_CAPTURE_UNAVAILABLE_LEGACY);
+        }
+    }
+
+    /// W98: an explicit test pattern or a caller that never chose a screen or
+    /// window keeps its honest default without being refused as a missing screen.
+    #[tokio::test]
+    async fn no_chosen_screen_keeps_honest_default_and_explicit_test_pattern() {
+        let mut test_pattern = base_params(true, false);
+        test_pattern.layout.layout_preset = LayoutPreset::ScreenOnly;
+        test_pattern.sources.screen_id = None;
+        test_pattern.sources.window_id = None;
+        test_pattern.sources.test_pattern = true;
+        let resolved = resolve_capture_inputs("nonexistent-ffmpeg-binary-w98", &test_pattern)
+            .await
+            .unwrap();
+        assert_eq!(resolved.capture.video, VideoInput::TestPattern);
+
+        let mut unchosen = test_pattern;
+        unchosen.sources.test_pattern = false;
+        let resolved = resolve_capture_inputs("nonexistent-ffmpeg-binary-w98", &unchosen)
+            .await
+            .unwrap();
+        assert_eq!(resolved.capture.video, VideoInput::TestPattern);
+    }
+
+    /// W98: `session_start_capture_inputs` refuses immediately on a legacy
+    /// 4K60 request when the chosen screen is missing or a window was chosen.
+    #[tokio::test]
+    async fn session_start_capture_inputs_refuses_missing_screen_and_window_on_legacy_4k60() {
+        let mut params = base_params(true, false);
+        params.sources.camera_id = None;
+        params.sources.microphone_id = None;
+        params.layout.layout_preset = LayoutPreset::ScreenOnly;
+        params.output.video = VideoSettings {
+            preset: VideoPreset::Record4k60Experimental,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bitrate_kbps: 50_000,
+        };
+        if cfg!(target_os = "linux") {
+            params.output.stream_enabled = true;
+        }
+        assert!(compositor_encoder_bridge_ruled_out(&params));
+
+        params.sources.screen_id = Some("screen:screencapturekit:999999".to_string());
+        params.sources.window_id = None;
+        let error = session_start_capture_inputs("nonexistent-ffmpeg-binary-w98", &params)
+            .await
+            .expect_err("missing chosen screen must refuse legacy 4K60 start")
+            .to_string();
+        assert_eq!(error, CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
+
+        params.sources.screen_id = None;
+        params.sources.window_id = Some("window:screencapturekit:42".to_string());
+        let error = session_start_capture_inputs("nonexistent-ffmpeg-binary-w98", &params)
+            .await
+            .expect_err("chosen window must refuse legacy 4K60 start")
+            .to_string();
+        assert_eq!(error, WINDOW_CAPTURE_UNAVAILABLE_LEGACY);
+    }
+
+    /// W98: a 4K60 legacy `start_session` refuses immediately with the plain
+    /// message when the chosen screen is missing or a window was chosen,
+    /// leaving no running recording behind.
+    /// Same platform gate as `a_legacy_session_start_while_hidden_is_refused_through_the_start_path`:
+    /// Linux routes record-only 4K60 onto the compositor bridge, and Windows
+    /// refuses 4K60 at video-profile validation.
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[tokio::test]
+    async fn start_session_refuses_legacy_4k60_when_chosen_screen_is_missing_or_window() {
+        let state = test_state();
+        let output_dir = std::env::temp_dir().join(format!(
+            "videorc-w98-missing-screen-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let mut params = base_params(true, false);
+        params.sources.camera_id = None;
+        params.sources.microphone_id = None;
+        params.layout.layout_preset = LayoutPreset::ScreenOnly;
+        params.output.output_directory = Some(output_dir.to_string_lossy().into_owned());
+        params.output.ffmpeg_path = Some("nonexistent-ffmpeg-binary-w98".to_string());
+        params.output.video = VideoSettings {
+            preset: VideoPreset::Record4k60Experimental,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bitrate_kbps: 50_000,
+        };
+
+        // Case 1: missing ScreenCaptureKit display ID.
+        params.sources.screen_id = Some("screen:screencapturekit:999999".to_string());
+        params.sources.window_id = None;
+        let error = format!(
+            "{:#}",
+            start_session(state.clone(), params.clone())
+                .await
+                .expect_err("missing chosen screen must refuse 4K60 start")
+        );
+        assert!(error.contains(CHOSEN_SCREEN_NOT_FOUND_MESSAGE), "{error}");
+        assert!(state.recording.lock().await.is_none());
+
+        // Case 2: chosen window on legacy 4K60.
+        params.sources.screen_id = None;
+        params.sources.window_id = Some("window:screencapturekit:42".to_string());
+        let error = format!(
+            "{:#}",
+            start_session(state.clone(), params)
+                .await
+                .expect_err("chosen window must refuse legacy 4K60 start")
+        );
+        assert!(error.contains(WINDOW_CAPTURE_UNAVAILABLE_LEGACY), "{error}");
+        assert!(state.recording.lock().await.is_none());
+
+        let _ = std::fs::remove_dir_all(&output_dir);
+    }
+
+    #[test]
+    fn avfoundation_resolve_errors_map_to_plain_user_messages() {
+        assert_eq!(
+            avfoundation_screen_resolve_error_message(
+                &AvFoundationScreenResolveError::DisplayNotFound { display_id: 42 }
+            ),
+            CHOSEN_SCREEN_NOT_FOUND_MESSAGE
+        );
+        assert_eq!(
+            avfoundation_screen_resolve_error_message(
+                &AvFoundationScreenResolveError::FfmpegScreenListMismatch
+            ),
+            CHOSEN_SCREEN_NOT_FOUND_MESSAGE
+        );
+        assert_eq!(
+            avfoundation_screen_resolve_error_message(
+                &AvFoundationScreenResolveError::DisplayListChangedDuringProbe
+            ),
+            CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE
+        );
     }
 
     #[test]
@@ -46385,7 +46836,10 @@ mod tests {
         params.sources.microphone_id =
             Some("microphone:windows-dshow:4d6963726f70686f6e65204172726179".to_string());
 
-        let capture = resolve_capture_inputs("ffmpeg", &params).await;
+        let capture = resolve_capture_inputs("ffmpeg", &params)
+            .await
+            .unwrap()
+            .capture;
 
         assert_eq!(
             capture.video,
@@ -46614,7 +47068,10 @@ mod tests {
         params.sources.camera_id = Some("camera:windows-dshow:5553422043616d657261".to_string());
         params.sources.microphone_id = None;
 
-        let capture = resolve_capture_inputs("ffmpeg", &params).await;
+        let capture = resolve_capture_inputs("ffmpeg", &params)
+            .await
+            .unwrap()
+            .capture;
 
         assert_eq!(
             capture.video,

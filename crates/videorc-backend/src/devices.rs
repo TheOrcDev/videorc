@@ -16,7 +16,9 @@ use crate::protocol::{
     AudioMeterDeviceProbe, AudioMeterDeviceProbeResult, AudioMeterParams, AudioMeterProbeParams,
     AudioMeterResult, AudioMeterStatus, Device, DeviceKind, DeviceList, DeviceStatus,
 };
-use crate::screen_capture::{list_native_capture_sources, parse_screencapturekit_display_id};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::screen_capture::list_native_capture_sources;
+use crate::screen_capture::parse_screencapturekit_display_id;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvFoundationDevice {
@@ -781,53 +783,211 @@ fn system_audio_device_for(support: SystemAudioSupport) -> Device {
     }
 }
 
+/// Exact match from a macOS `CGDirectDisplayID` (`screen:screencapturekit:<id>`)
+/// to FFmpeg's `avfoundation` video device index (`-i <index>:none`).
+///
+/// FFmpeg's `libavdevice/avfoundation.m` calls `CGGetActiveDisplayList` and
+/// exposes `screens[k]` as `[num_video_devices + k] Capture screen k`. Keeping
+/// the `active_display_ids` snapshot and `topology_generation` lets the start
+/// path re-verify right before FFmpeg spawns that neither the display list nor
+/// the video device list shifted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAvFoundationScreen {
+    pub display_id: u32,
+    pub avfoundation_index: usize,
+    pub screen_ordinal: usize,
+    pub active_display_ids: Vec<u32>,
+    pub topology_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AvFoundationScreenResolveError {
+    InvalidScreenId,
+    ActiveDisplayListUnavailable,
+    DisplayNotFound { display_id: u32 },
+    DisplayListChangedDuringProbe,
+    AmbiguousDisplayList,
+    ProbeFailed(String),
+    FfmpegScreenListMismatch,
+}
+
+/// Parses FFmpeg's exact `"Capture screen <n>"` video device label from
+/// `libavdevice/avfoundation.m`. Rejects unrelated camera names that merely
+/// contain the substring `"capture screen"`.
+pub fn parse_avfoundation_capture_screen_number(name: &str) -> Option<usize> {
+    let number = name.trim().strip_prefix("Capture screen ")?;
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok()
+}
+
+pub(crate) fn current_macos_active_display_ids() -> Option<Vec<u32>> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::screen_capture::macos::active_display_ids()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Honest default for callers that never chose a screen on macOS: picks
+/// FFmpeg's `"Capture screen 0"` from an uncached probe. Never called when the
+/// user explicitly chose a screen or window.
 pub async fn find_avfoundation_screen_index(ffmpeg_path: &str) -> Option<usize> {
-    let devices = probe_avfoundation_devices(ffmpeg_path).await.ok()?;
-    avfoundation_screen_index_at_ordinal(&devices, 0)
-}
-
-pub async fn find_avfoundation_screen_index_for_native_display_id(
-    ffmpeg_path: &str,
-    screen_id: &str,
-) -> Option<usize> {
-    let native_capture_sources = list_native_capture_sources();
-    let av_devices = probe_avfoundation_devices(ffmpeg_path).await.ok()?;
-    find_avfoundation_screen_index_for_native_display(
-        &native_capture_sources.devices,
-        &av_devices,
-        screen_id,
-    )
-}
-
-pub fn find_avfoundation_screen_index_for_native_display(
-    native_capture_devices: &[Device],
-    av_devices: &[AvFoundationDevice],
-    screen_id: &str,
-) -> Option<usize> {
-    let display_id = parse_screencapturekit_display_id(screen_id)?;
-    let display_ordinal = native_capture_devices
-        .iter()
-        .filter(|device| {
-            device.kind == DeviceKind::Screen
-                && parse_screencapturekit_display_id(&device.id).is_some()
-        })
-        .position(|device| parse_screencapturekit_display_id(&device.id) == Some(display_id))?;
-
-    avfoundation_screen_index_at_ordinal(av_devices, display_ordinal)
-}
-
-fn avfoundation_screen_index_at_ordinal(
-    av_devices: &[AvFoundationDevice],
-    ordinal: usize,
-) -> Option<usize> {
-    av_devices
+    let devices = probe_avfoundation_devices_uncached(ffmpeg_path)
+        .await
+        .ok()?;
+    let matches: Vec<usize> = devices
         .iter()
         .filter(|device| {
             device.kind == AvFoundationDeviceKind::Video
-                && device.name.to_lowercase().contains("capture screen")
+                && parse_avfoundation_capture_screen_number(&device.name) == Some(0)
         })
-        .nth(ordinal)
         .map(|device| device.index)
+        .collect();
+    (matches.len() == 1).then(|| matches[0])
+}
+
+/// Resolves a chosen `screen:screencapturekit:<CGDirectDisplayID>` to FFmpeg's
+/// `avfoundation` video device index by matching the display ID directly
+/// against `CGGetActiveDisplayList` (the same CoreGraphics API FFmpeg's
+/// `avfoundation.m` uses) around an uncached `ffmpeg -list_devices` probe.
+///
+/// Retries once if a hotplug lands mid-probe; otherwise fails closed so
+/// Videorc never silently records a different display.
+pub async fn resolve_avfoundation_screen_for_native_display_id(
+    ffmpeg_path: &str,
+    screen_id: &str,
+) -> Result<ResolvedAvFoundationScreen, AvFoundationScreenResolveError> {
+    if parse_screencapturekit_display_id(screen_id).is_none() {
+        return Err(AvFoundationScreenResolveError::InvalidScreenId);
+    }
+    for attempt in 0..2 {
+        let generation_before = crate::device_watch::topology_generation();
+        let active_before = current_macos_active_display_ids()
+            .ok_or(AvFoundationScreenResolveError::ActiveDisplayListUnavailable)?;
+        let av_devices = probe_avfoundation_devices_uncached(ffmpeg_path)
+            .await
+            .map_err(AvFoundationScreenResolveError::ProbeFailed)?;
+        avfoundation_probe_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .store(ffmpeg_path, &av_devices, Instant::now());
+        let active_after = current_macos_active_display_ids()
+            .ok_or(AvFoundationScreenResolveError::ActiveDisplayListUnavailable)?;
+        let generation_after = crate::device_watch::topology_generation();
+
+        let result = if generation_before != generation_after {
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
+        } else {
+            resolve_avfoundation_screen_for_display_id(
+                &active_before,
+                &active_after,
+                &av_devices,
+                screen_id,
+                generation_after,
+            )
+        };
+        match result {
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) if attempt == 0 => {
+                continue;
+            }
+            other => return other,
+        }
+    }
+    Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
+}
+
+/// Pure identity matcher between `CGGetActiveDisplayList` snapshots taken
+/// before and after `ffmpeg -list_devices`, and FFmpeg's parsed video devices.
+pub fn resolve_avfoundation_screen_for_display_id(
+    active_displays_before: &[u32],
+    active_displays_after: &[u32],
+    av_devices: &[AvFoundationDevice],
+    screen_id: &str,
+    topology_generation: u64,
+) -> Result<ResolvedAvFoundationScreen, AvFoundationScreenResolveError> {
+    let display_id = parse_screencapturekit_display_id(screen_id)
+        .ok_or(AvFoundationScreenResolveError::InvalidScreenId)?;
+    if active_displays_before.is_empty() || active_displays_after.is_empty() {
+        return Err(AvFoundationScreenResolveError::ActiveDisplayListUnavailable);
+    }
+    if active_displays_before != active_displays_after {
+        return Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe);
+    }
+    for (idx, id) in active_displays_after.iter().enumerate() {
+        if active_displays_after[idx + 1..].contains(id) {
+            return Err(AvFoundationScreenResolveError::AmbiguousDisplayList);
+        }
+    }
+    let screen_ordinal = active_displays_after
+        .iter()
+        .position(|&id| id == display_id)
+        .ok_or(AvFoundationScreenResolveError::DisplayNotFound { display_id })?;
+
+    let mut capture_screens: Vec<(usize, usize)> = av_devices
+        .iter()
+        .filter(|device| device.kind == AvFoundationDeviceKind::Video)
+        .filter_map(|device| {
+            let screen_num = parse_avfoundation_capture_screen_number(&device.name)?;
+            Some((screen_num, device.index))
+        })
+        .collect();
+    if capture_screens.len() != active_displays_after.len() {
+        return Err(AvFoundationScreenResolveError::FfmpegScreenListMismatch);
+    }
+    capture_screens.sort_by_key(|(screen_num, _)| *screen_num);
+    let base_index = capture_screens[0].1;
+    for (expected_num, &(screen_num, device_index)) in capture_screens.iter().enumerate() {
+        if screen_num != expected_num || device_index != base_index + expected_num {
+            return Err(AvFoundationScreenResolveError::FfmpegScreenListMismatch);
+        }
+    }
+    // Every non-screen video device (cameras / muxed devices) must sit below
+    // `base_index` in FFmpeg's `avfoundation.m` numbering.
+    let non_screen_conflicts = av_devices.iter().any(|device| {
+        device.kind == AvFoundationDeviceKind::Video
+            && parse_avfoundation_capture_screen_number(&device.name).is_none()
+            && device.index >= base_index
+    });
+    if non_screen_conflicts {
+        return Err(AvFoundationScreenResolveError::FfmpegScreenListMismatch);
+    }
+
+    let avfoundation_index = capture_screens[screen_ordinal].1;
+    Ok(ResolvedAvFoundationScreen {
+        display_id,
+        avfoundation_index,
+        screen_ordinal,
+        active_display_ids: active_displays_after.to_vec(),
+        topology_generation,
+    })
+}
+
+/// Pure pre-spawn check: confirms that neither the active display list nor the
+/// macOS capture topology generation changed since `resolved` was bound.
+pub fn verify_resolved_avfoundation_screen_unchanged(
+    resolved: &ResolvedAvFoundationScreen,
+    current_active_displays: Option<&[u32]>,
+    current_topology_generation: u64,
+) -> Result<(), AvFoundationScreenResolveError> {
+    if current_topology_generation != resolved.topology_generation {
+        return Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe);
+    }
+    let current = current_active_displays
+        .ok_or(AvFoundationScreenResolveError::ActiveDisplayListUnavailable)?;
+    if current != resolved.active_display_ids.as_slice() {
+        return Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe);
+    }
+    if current.get(resolved.screen_ordinal) != Some(&resolved.display_id) {
+        return Err(AvFoundationScreenResolveError::DisplayNotFound {
+            display_id: resolved.display_id,
+        });
+    }
+    Ok(())
 }
 
 pub async fn find_avfoundation_camera_index(ffmpeg_path: &str, camera_name: &str) -> Option<usize> {
@@ -2214,58 +2374,303 @@ mod tests {
         );
     }
 
+    fn video_device(index: usize, name: &str) -> AvFoundationDevice {
+        AvFoundationDevice {
+            uid_hex: None,
+            index,
+            name: name.to_string(),
+            kind: AvFoundationDeviceKind::Video,
+        }
+    }
+
     #[test]
     fn native_second_display_maps_to_second_avfoundation_capture_screen() {
-        let native_capture_devices = vec![
-            Device {
-                app: None,
-                window_title: None,
-                display_uuid: None,
-                builtin: None,
-                id: "screen:screencapturekit:111".to_string(),
-                name: "Display 1".to_string(),
-                kind: DeviceKind::Screen,
-                status: DeviceStatus::Available,
-                detail: None,
-                width: None,
-                height: None,
-            },
-            Device {
-                app: None,
-                window_title: None,
-                display_uuid: None,
-                builtin: None,
-                id: "screen:screencapturekit:222".to_string(),
-                name: "Display 2".to_string(),
-                kind: DeviceKind::Screen,
-                status: DeviceStatus::Available,
-                detail: None,
-                width: None,
-                height: None,
-            },
-        ];
+        let active_displays = [111, 222];
         let av_devices = vec![
-            AvFoundationDevice {
-                uid_hex: None,
-                index: 3,
-                name: "Capture screen 0".to_string(),
-                kind: AvFoundationDeviceKind::Video,
-            },
-            AvFoundationDevice {
-                uid_hex: None,
-                index: 7,
-                name: "Capture screen 1".to_string(),
-                kind: AvFoundationDeviceKind::Video,
-            },
+            video_device(0, "FaceTime HD Camera"),
+            video_device(1, "Capture screen 0"),
+            video_device(2, "Capture screen 1"),
+        ];
+
+        let resolved = resolve_avfoundation_screen_for_display_id(
+            &active_displays,
+            &active_displays,
+            &av_devices,
+            "screen:screencapturekit:222",
+            7,
+        )
+        .unwrap();
+        assert_eq!(resolved.display_id, 222);
+        assert_eq!(resolved.avfoundation_index, 2);
+        assert_eq!(resolved.screen_ordinal, 1);
+        assert_eq!(resolved.active_display_ids, vec![111, 222]);
+        assert_eq!(resolved.topology_generation, 7);
+    }
+
+    /// W98: when the chosen display is missing (unplugged, asleep, or a
+    /// mirrored secondary display excluded by `CGGetActiveDisplayList`),
+    /// lookup fails closed and never falls back to `Capture screen 0`.
+    #[test]
+    fn missing_display_id_never_falls_back_to_first_capture_screen() {
+        let active_displays = [111, 222];
+        let av_devices = vec![
+            video_device(0, "FaceTime HD Camera"),
+            video_device(1, "Capture screen 0"),
+            video_device(2, "Capture screen 1"),
         ];
 
         assert_eq!(
-            find_avfoundation_screen_index_for_native_display(
-                &native_capture_devices,
+            resolve_avfoundation_screen_for_display_id(
+                &active_displays,
+                &active_displays,
                 &av_devices,
-                "screen:screencapturekit:222",
+                "screen:screencapturekit:999",
+                1,
             ),
-            Some(7)
+            Err(AvFoundationScreenResolveError::DisplayNotFound { display_id: 999 })
+        );
+        assert_eq!(
+            resolve_avfoundation_screen_for_display_id(
+                &[111],
+                &[111],
+                &[
+                    video_device(0, "FaceTime HD Camera"),
+                    video_device(1, "Capture screen 0"),
+                ],
+                "screen:screencapturekit:222",
+                1,
+            ),
+            Err(AvFoundationScreenResolveError::DisplayNotFound { display_id: 222 })
+        );
+    }
+
+    /// W98: plugging in a monitor or rearranging displays changes list order
+    /// (and plugging in a camera shifts `Capture screen` indices). Matching by
+    /// `CGDirectDisplayID` in `CGGetActiveDisplayList` follows the chosen
+    /// display across both shifts instead of recording by old list position.
+    #[test]
+    fn reordered_active_displays_follow_display_identity_not_position() {
+        let av_two_screens = vec![
+            video_device(0, "FaceTime HD Camera"),
+            video_device(1, "Capture screen 0"),
+            video_device(2, "Capture screen 1"),
+        ];
+        let initial = resolve_avfoundation_screen_for_display_id(
+            &[111, 222],
+            &[111, 222],
+            &av_two_screens,
+            "screen:screencapturekit:222",
+            1,
+        )
+        .unwrap();
+        assert_eq!(initial.avfoundation_index, 2);
+
+        // Order flipped after a display reconfiguration: display 222 is now
+        // slot 0 (`Capture screen 0`, index 1), not slot 1 (index 2).
+        let swapped = resolve_avfoundation_screen_for_display_id(
+            &[222, 111],
+            &[222, 111],
+            &av_two_screens,
+            "screen:screencapturekit:222",
+            2,
+        )
+        .unwrap();
+        assert_eq!(swapped.avfoundation_index, 1);
+        assert_eq!(swapped.screen_ordinal, 0);
+
+        // A third display plugged in at slot 0 AND a USB camera added before
+        // the screens shifts display 222 from index 2 to index 4.
+        let av_three_screens_two_cameras = vec![
+            video_device(0, "FaceTime HD Camera"),
+            video_device(1, "USB Camera"),
+            video_device(2, "Capture screen 0"),
+            video_device(3, "Capture screen 1"),
+            video_device(4, "Capture screen 2"),
+        ];
+        let shifted = resolve_avfoundation_screen_for_display_id(
+            &[333, 111, 222],
+            &[333, 111, 222],
+            &av_three_screens_two_cameras,
+            "screen:screencapturekit:222",
+            3,
+        )
+        .unwrap();
+        assert_eq!(shifted.avfoundation_index, 4);
+        assert_eq!(shifted.screen_ordinal, 2);
+    }
+
+    /// W98: two identical monitors (same model, name and resolution) carry
+    /// distinct `CGDirectDisplayID`s. Each resolves strictly to its own
+    /// `Capture screen` slot, tracks swaps, and refuses to fall back to its
+    /// identical twin when unplugged.
+    #[test]
+    fn two_equal_monitors_match_strictly_by_display_id() {
+        let twin_left = 4_128_830_u32;
+        let twin_right = 4_128_831_u32;
+        let av_two_twins = vec![
+            video_device(0, "FaceTime HD Camera"),
+            video_device(1, "Capture screen 0"),
+            video_device(2, "Capture screen 1"),
+        ];
+
+        let left = resolve_avfoundation_screen_for_display_id(
+            &[twin_left, twin_right],
+            &[twin_left, twin_right],
+            &av_two_twins,
+            &format!("screen:screencapturekit:{twin_left}"),
+            1,
+        )
+        .unwrap();
+        let right = resolve_avfoundation_screen_for_display_id(
+            &[twin_left, twin_right],
+            &[twin_left, twin_right],
+            &av_two_twins,
+            &format!("screen:screencapturekit:{twin_right}"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(left.avfoundation_index, 1);
+        assert_eq!(right.avfoundation_index, 2);
+
+        // Swapping the two identical monitors moves each ID to the other slot.
+        let left_swapped = resolve_avfoundation_screen_for_display_id(
+            &[twin_right, twin_left],
+            &[twin_right, twin_left],
+            &av_two_twins,
+            &format!("screen:screencapturekit:{twin_left}"),
+            2,
+        )
+        .unwrap();
+        let right_swapped = resolve_avfoundation_screen_for_display_id(
+            &[twin_right, twin_left],
+            &[twin_right, twin_left],
+            &av_two_twins,
+            &format!("screen:screencapturekit:{twin_right}"),
+            2,
+        )
+        .unwrap();
+        assert_eq!(left_swapped.avfoundation_index, 2);
+        assert_eq!(right_swapped.avfoundation_index, 1);
+
+        // Unplugging the right twin must refuse rather than recording the
+        // remaining identical left twin.
+        let av_one_twin = vec![
+            video_device(0, "FaceTime HD Camera"),
+            video_device(1, "Capture screen 0"),
+        ];
+        assert_eq!(
+            resolve_avfoundation_screen_for_display_id(
+                &[twin_left],
+                &[twin_left],
+                &av_one_twin,
+                &format!("screen:screencapturekit:{twin_right}"),
+                3,
+            ),
+            Err(AvFoundationScreenResolveError::DisplayNotFound {
+                display_id: twin_right
+            })
+        );
+    }
+
+    /// W98: any change to the display list during probing, disagreement with
+    /// FFmpeg's `Capture screen` listing, camera-name collision, or change
+    /// between lookup and FFmpeg spawn is refused instead of guessing.
+    #[test]
+    fn display_list_change_during_probe_or_before_spawn_is_refused() {
+        let av_two_screens = vec![
+            video_device(0, "FaceTime HD Camera"),
+            video_device(1, "Capture screen 0"),
+            video_device(2, "Capture screen 1"),
+        ];
+
+        // Active display list changed during the FFmpeg probe.
+        assert_eq!(
+            resolve_avfoundation_screen_for_display_id(
+                &[111, 222],
+                &[222, 111],
+                &av_two_screens,
+                "screen:screencapturekit:222",
+                1,
+            ),
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
+        );
+        // FFmpeg saw a different screen count than CoreGraphics.
+        assert_eq!(
+            resolve_avfoundation_screen_for_display_id(
+                &[111, 222],
+                &[111, 222],
+                &[
+                    video_device(0, "FaceTime HD Camera"),
+                    video_device(1, "Capture screen 0"),
+                ],
+                "screen:screencapturekit:111",
+                1,
+            ),
+            Err(AvFoundationScreenResolveError::FfmpegScreenListMismatch)
+        );
+        // A virtual camera whose name mimics `"Capture screen 0"` makes the
+        // screen list ambiguous and is refused.
+        assert_eq!(
+            resolve_avfoundation_screen_for_display_id(
+                &[111],
+                &[111],
+                &[
+                    video_device(0, "Capture screen 0"),
+                    video_device(1, "Capture screen 0"),
+                ],
+                "screen:screencapturekit:111",
+                1,
+            ),
+            Err(AvFoundationScreenResolveError::FfmpegScreenListMismatch)
+        );
+        // A camera merely containing `"capture screen"` is ignored rather than
+        // misparsed as a display.
+        assert_eq!(
+            parse_avfoundation_capture_screen_number("OBS Capture screen 0"),
+            None
+        );
+        assert_eq!(
+            parse_avfoundation_capture_screen_number("Capture screen 0"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_avfoundation_capture_screen_number("Capture screen 12"),
+            Some(12)
+        );
+        assert_eq!(
+            parse_avfoundation_capture_screen_number("Capture screen "),
+            None
+        );
+
+        // Pre-spawn verification catches both display reordering and camera
+        // hotplugs (via `topology_generation`) between lookup and FFmpeg spawn.
+        let resolved = resolve_avfoundation_screen_for_display_id(
+            &[111, 222],
+            &[111, 222],
+            &av_two_screens,
+            "screen:screencapturekit:222",
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_resolved_avfoundation_screen_unchanged(&resolved, Some(&[111, 222]), 5),
+            Ok(())
+        );
+        assert_eq!(
+            verify_resolved_avfoundation_screen_unchanged(&resolved, Some(&[222, 111]), 5),
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
+        );
+        assert_eq!(
+            verify_resolved_avfoundation_screen_unchanged(&resolved, Some(&[111]), 5),
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
+        );
+        assert_eq!(
+            verify_resolved_avfoundation_screen_unchanged(&resolved, Some(&[111, 222]), 6),
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
+        );
+        assert_eq!(
+            verify_resolved_avfoundation_screen_unchanged(&resolved, None, 5),
+            Err(AvFoundationScreenResolveError::ActiveDisplayListUnavailable)
         );
     }
 

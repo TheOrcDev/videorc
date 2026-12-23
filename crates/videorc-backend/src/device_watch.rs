@@ -49,6 +49,20 @@ pub(crate) fn recent_camera_connections() -> Vec<CameraConnectionEvent> {
 }
 
 static CAMERA_EVENT_READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Monotonic counter bumped immediately (before `DEBOUNCE`) whenever macOS
+/// reports a display reconfiguration or capture device arrival/removal. Legacy
+/// FFmpeg starts compare it across lookup and spawn so a shifted screen or
+/// camera index never silently opens another display.
+static TOPOLOGY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn topology_generation() -> u64 {
+    TOPOLOGY_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn note_topology_change() {
+    TOPOLOGY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Whether a connection edge is about the camera the preview runs. Windows
 /// edges name a device interface (`\\?\USB#VID_..#{class}\GLOBAL`) while the
@@ -826,6 +840,10 @@ mod macos {
         flags: CGDisplayChangeSummaryFlags,
         context: *mut c_void,
     ) {
+        // Bump immediately on both begin and settle edges (before the 500 ms
+        // debounce) so an in-flight legacy FFmpeg start notices a display
+        // change at once and never opens a shifted Capture screen index.
+        super::note_topology_change();
         // The begin callback precedes the new configuration; enumerate after it settles.
         if !flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
             // SAFETY: install owns this box until after callback removal in Drop.
@@ -863,6 +881,7 @@ mod macos {
                         });
                     }
                 }
+                super::note_topology_change();
                 changed(&changes);
             });
             // SAFETY: no object filter or queue; the block only signals a thread-safe channel.
@@ -1259,5 +1278,12 @@ mod tests {
         let mut receiver = task.await.unwrap();
         drop(sender);
         assert!(!next_change(&mut receiver).await);
+    }
+
+    #[test]
+    fn topology_generation_advances_on_change() {
+        let before = topology_generation();
+        note_topology_change();
+        assert!(topology_generation() > before);
     }
 }
