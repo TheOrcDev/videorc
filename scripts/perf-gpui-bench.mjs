@@ -3,6 +3,7 @@
 //
 //   pnpm perf:gpui -- --binary <target>/release/Videorc [--runs 3] [--out DIR]
 //                     [--idle-s 60] [--rec-s 60] [--phases launch,idle,record,live,ui,library]
+//                     (`--phases static` is asked for by name, never part of the default)
 //                     [--devguard <bin>] [--seed <sqlite>] [--budgets scripts/perf-gpui-budgets.json]
 //                     [--wait-min N]  (wait for another lane's Videorc to quit first)
 //                     [--camera fixture]  (dev backend beside the app: the fixture camera moves)
@@ -22,7 +23,12 @@
 //   redraws a second (`main-window-state.shellRenders`), memory
 //   (macOS footprint, Windows working set and private bytes, Linux PSS plus
 //   wakeups a second and CPU by thread), and the backend's pushed events a second
-//   and bytes a second on a listener of its own.
+//   and bytes a second on a listener of its own. On Windows the app picks the
+//   first display itself, so this window shows a live screen capture: read
+//   `sources`, recorded with every window, before calling a scene empty.
+// - static: the same with the capture and the camera hidden in the layout, so
+//   the scene draws nothing that moves (plan 272). A window that still drew one,
+//   or could not say, is an error and gives no number.
 // - idle-pattern: the same with the test pattern moving in the preview.
 // - record: CPU while recording the test pattern (Space, as a person does);
 //   stop → final file ready; the backend's own stop phases.
@@ -78,6 +84,7 @@ import {
   checkBudgets,
   summarizeAll,
   cpuBetween,
+  drawnSources,
   parsePsRows,
   parseTimelineMarks,
   parseTopMem,
@@ -105,7 +112,7 @@ const ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? bundledTool('ffmpeg'
 const ffprobePath = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? bundledTool('ffprobe')
 const ALL_PHASES = ['launch', 'idle', 'record', 'live', 'ui', 'library']
 /** Run only when named in --phases. */
-const NAMED_PHASES = ['prompter']
+const NAMED_PHASES = ['prompter', 'static']
 
 function parseArgs(argv) {
   const args = {
@@ -477,6 +484,11 @@ function eventCounter(ws) {
   }
 }
 
+/** What the scene draws, so a report never has to guess. */
+async function compositorSources(session) {
+  return drawnSources(await session.rpc('compositor.status').catch(() => null))
+}
+
 /** One measured window: CPU by role, redraws a second, events, memory, load. */
 async function measureWindow(session, seconds, { events, preview = false } = {}) {
   await session.command('main-window-focus').catch(() => undefined)
@@ -499,6 +511,7 @@ async function measureWindow(session, seconds, { events, preview = false } = {})
   const statesAfter = await session.command('main-window-state').catch(() => null)
   const renderSeconds = (performance.now() - renderStart) / 1000
   const eventStats = events?.stop(wall) ?? null
+  const sources = await compositorSources(session)
   const progress = previewStart
     ? labelPreviewBackstop(
         windowsPreviewProgress(previewStart, await previewSample(session)),
@@ -517,6 +530,7 @@ async function measureWindow(session, seconds, { events, preview = false } = {})
   return {
     ...measurement,
     ...(progress ? { preview: progress } : {}),
+    sources,
     seconds: round(measurement.seconds, 1),
     redrawsPerSecond: renders,
     windowVisible: statesAfter?.visible ?? null,
@@ -723,6 +737,31 @@ async function quietRun({ args, runDir, results }) {
       )
       r.previewRuntime = await session.command('inspect-native-preview-runtime').catch(() => null)
     }
+    if (args.phases.includes('static'))
+      await step('static', async () => {
+        await setClips(session, false)
+        const show = (sourceVisibility) =>
+          session.command('studio-scene-layout', { patch: { sourceVisibility } })
+        // A seeded profile may hide a source itself: put back what was there.
+        const before = (await session.rpc('compositor.status'))?.sceneLayout?.sourceVisibility
+        if (!before) throw new Error('the scene layout has no source visibility to put back')
+        let measured
+        try {
+          await show({ camera: false, capture: false })
+          await sleep(args.settleS * 1000)
+          measured = await measureWindow(session, args.idleS, { events, preview: true })
+        } finally {
+          await show(before)
+        }
+        if (measured.sources?.length !== 0)
+          throw new Error(
+            `the window was not proven static: sources ${JSON.stringify(measured.sources)}`
+          )
+        r.idleStatic = measured
+        log(
+          `static: CPU ${percent(r.idleStatic.cpu.totalPct)} % (${JSON.stringify(r.idleStatic.cpu.byRolePct)}), redraws ${r.idleStatic.redrawsPerSecond}/s, sources ${JSON.stringify(r.idleStatic.sources)}${previewSuffix(r.idleStatic)} (load ${r.idleStatic.load1.before})`
+        )
+      })
     let source = null
     if (['idle', 'record', 'live', 'prompter'].some((p) => args.phases.includes(p))) {
       source = await enableSource(session, args)
@@ -1348,7 +1387,11 @@ async function main() {
       }
       writeFileSync(join(args.out, 'raw.json'), JSON.stringify({ meta, results }, null, 2))
     }
-    if (['launch', 'idle', 'record', 'live', 'prompter'].some((p) => args.phases.includes(p))) {
+    if (
+      ['launch', 'idle', 'static', 'record', 'live', 'prompter'].some((p) =>
+        args.phases.includes(p)
+      )
+    ) {
       await attempt('quiet', quietRun)
     }
     if (args.phases.includes('ui')) await attempt('ui', uiRun)

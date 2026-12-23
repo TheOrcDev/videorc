@@ -246,6 +246,10 @@ export function summarizeAll(results) {
       pick(q, (r) => r.idle?.events?.kbPerSecond),
       2
     ),
+    idleStaticCpuPct: summarize(
+      pick(q, (r) => r.idleStatic?.cpu.totalPct),
+      2
+    ),
     idlePatternCpuPct: summarize(
       pick(q, (r) => r.idlePattern?.cpu.totalPct),
       2
@@ -404,4 +408,17 @@ export function stopSpawnedChild(child, signal) {
   if (!child?.pid || child.exitCode != null || child.signalCode != null) return false
   signal(child.pid, child, 'SIGTERM')
   return true
+}
+
+/**
+ * The live sources the scene draws, from `compositor.status` (kinds and rates,
+ * no ids). `sources` also lists a capture the layout hides, so `sceneSources`
+ * says which are visible. `null` when the status cannot say.
+ */
+export function drawnSources(status) {
+  if (!status?.sources || !status.sceneSources) return null
+  const visible = new Set(status.sceneSources.filter((s) => s.visible).map((s) => s.kind))
+  return status.sources
+    .filter(({ kind }) => visible.has(kind))
+    .map(({ kind, state, sourceFps }) => ({ kind, state, sourceFps: sourceFps ?? null }))
 }
