@@ -262,7 +262,7 @@ pub(super) struct UnchangedTicks {
     held: u64,
     /// The last tick that published or held: where a held tick's time starts.
     last_tick_at: Option<Instant>,
-    /// Time held since the last published picture ([`Self::take_held_time`]).
+    /// Time held since the last published picture ([`Self::held_time`]).
     held_time: Duration,
 }
 
@@ -341,8 +341,18 @@ impl UnchangedTicks {
     /// How long the picture before the one published now was held on purpose.
     /// The presenter takes it off its gap between the two: on a still screen
     /// that gap is a second by design, and says nothing about how it presents.
-    pub(super) fn take_held_time(&mut self) -> Duration {
-        std::mem::take(&mut self.held_time)
+    pub(super) fn held_time(&self) -> Duration {
+        self.held_time
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_held_time_for_test(&mut self, held_time: Duration) {
+        self.held_time = held_time;
+    }
+
+    /// The picture that carries [`Self::held_time`] is out.
+    pub(super) fn clear_held_time(&mut self) {
+        self.held_time = Duration::ZERO;
     }
 
     /// The tick composed but published nothing (a retained native frame, a
@@ -618,9 +628,7 @@ mod tests {
                         .is_some()
                 );
             }
-            let held = ticks.take_held_time().as_millis();
-            assert_eq!(ticks.take_held_time(), Duration::ZERO, "taken once");
-            held
+            ticks.held_time().as_millis()
         };
         // An empty scene, or a still screen whose capture keeps saying so.
         assert_eq!(held_ms(&|_| Duration::ZERO), 990);
@@ -634,6 +642,6 @@ mod tests {
         ticks.published(Some(key(1)), t0, echo());
         let late = t0 + Duration::from_millis(500);
         assert!(ticks.hold(Some(&key(1)), late, Duration::ZERO).is_some());
-        assert_eq!(ticks.take_held_time(), HELD_TICK_MAX);
+        assert_eq!(ticks.held_time(), HELD_TICK_MAX);
     }
 }
