@@ -3600,12 +3600,24 @@ impl<B: StudioBackend> Studio<B> {
     /// (`preview.screen.start` for the picked screen or window, with the
     /// list). The idle scene reload (`scene.load_from_capture_config`) draws
     /// the new scene but starts no capture, so without this the preview kept
-    /// showing the screen captured before the pick. Nothing is sent for Off,
-    /// or for a layout that draws no screen (the running capture is left
-    /// alone, as the renderer leaves it). An already running capture of the
-    /// same source is reused.
+    /// showing the screen captured before the pick. Off ends the capture.
+    /// Nothing is sent for a layout that draws no screen: the running capture
+    /// is left alone for the switch back (plan 231 D18). An already running
+    /// capture of the same source is reused.
     pub(super) async fn start_picked_screen_capture(&self) {
-        let _one_at_a_time = self.exclusion_lock.lock().await;
+        let _one_at_a_time = match self.exclusion_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                // A start is on its way, and a share dialog can hold it for
+                // as long as nobody answers: Off never waits for it. What
+                // that start leaves behind is settled below.
+                self.end_capture_when_off().await;
+                self.exclusion_lock.lock().await
+            }
+        };
+        if self.end_capture_when_off().await {
+            return;
+        }
         let request = {
             let inner = self.lock();
             let Connection::Connected { pid } = inner.connection else {
@@ -3618,6 +3630,27 @@ impl<B: StudioBackend> Studio<B> {
         };
         self.send_exclusion(request.0, request.1, "screen-pick")
             .await;
+    }
+
+    /// Ends the screen or window capture when Screen is Off and no recording
+    /// or stream runs (a session ends its own once its switch to Off is
+    /// confirmed). Answers whether that was so.
+    async fn end_capture_when_off(&self) -> bool {
+        if self.session_owns_transport() {
+            return false;
+        }
+        let off = {
+            let inner = self.lock();
+            matches!(inner.connection, Connection::Connected { .. })
+                && inner.capture.config["sources"]["captureOff"] == Value::Bool(true)
+        };
+        if off && let Err(error) = self.backend.preview_screen_stop().await {
+            self.config.logger.warn(format!(
+                "Studio: Screen is Off, but its capture did not end: {} ({})",
+                error.message, error.code
+            ));
+        }
+        off
     }
 
     async fn send_exclusion(
