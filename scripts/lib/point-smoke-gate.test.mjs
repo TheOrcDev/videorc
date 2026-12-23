@@ -106,6 +106,28 @@ test('a highlight dims all four sides, only where it is', () => {
   })
 })
 
+test('the test pattern moving through a mark changes nothing', () => {
+  // Its bars and its block lie across the box and behind the ring; the
+  // timecode cells along the top come close to the ring's yellow.
+  const cells = (x, y) => (y < 14 && x < WIDTH * 0.7 && x % 60 < 45 ? [252, 230, 114] : null)
+  const under = (x, y) =>
+    cells(x, y) ??
+    (y >= 330 && y < 400 ? [220, 92, 180] : null) ??
+    (x >= 640 && x < 740 ? [235, 235, 235] : null) ??
+    (x >= 180 && x < 380 && y >= 300 ? PATTERN_BLOCK : BASE)
+  const drawn = ringAt(0.25, 0.75)
+  const found = findRing(picture((x, y) => drawn(x, y) ?? under(x, y)))
+  assert.equal(found?.kind, 'circle')
+  assert.ok(Math.abs(found.x - 0.25) < 0.01 && Math.abs(found.y - 0.75) < 0.01)
+  assert.equal(findRing(picture(under)), null)
+
+  const spot = { x: 0.7, y: 0.6 }
+  const hole = highlightAt(spot.x, spot.y)
+  const lit = picture((x, y) => (hole(x, y) ? under(x, y).map((c) => c * 0.6) : under(x, y)))
+  assert.deepEqual(readMark(lit, { highlights: [spot] }), { look: 'highlight', ...spot })
+  assert.equal(readMark(picture(under), { highlights: [spot] }), null)
+})
+
 const ring = (x, y) => ({ look: 'circle', kind: 'circle', x, y })
 const frames = (...parts) => parts.flatMap(([count, reading]) => Array(count).fill(reading))
 

@@ -24,6 +24,8 @@ export const POINT_GATE = Object.freeze({
   minRingPixels: 0.35,
   /** The dim outside a Highlight, as light kept, and how far off it may be. */
   dimTolerance: 0.1,
+  /** Share of the box's edge that must show it: a bar may lie along one side. */
+  minDimSteps: 0.65,
   /** How far the measured zoom may be from the one asked for. */
   zoomTolerance: 0.15,
   /** A gap this short inside one mark is a decode or scan miss, not its end. */
@@ -57,9 +59,12 @@ export function highlightSize(width, height) {
   return { width: 360 * scale, height: 200 * scale, feather: Math.max(2, 18 * scale) }
 }
 
-/** The ring's yellow after H.264 and 4:2:0; not the test pattern's paler block. */
+/**
+ * The ring's yellow after H.264 and 4:2:0; not the test pattern's paler block,
+ * nor the timecode cells along its top, whatever a Highlight dims them to.
+ */
 export function isAccent(r, g, b) {
-  return r >= 185 && g >= 135 && g <= 226 && b <= 150 && r - b >= 80 && r - g >= 18 && g - b >= 45
+  return r >= 185 && g >= 135 && g <= 218 && b <= 150 && r - b >= 80 && r - g >= 28 && g - b >= 45
 }
 
 const median = (values) => {
@@ -194,68 +199,66 @@ export function findRing(frame, gate = POINT_GATE) {
   }
 }
 
-function medianLight(frame, { x0, y0, x1, y1 }) {
-  const { width, height, rgb } = frame
-  const left = Math.max(0, Math.ceil(x0))
-  const right = Math.min(width - 1, Math.floor(x1))
-  const top = Math.max(0, Math.ceil(y0))
-  const bottom = Math.min(height - 1, Math.floor(y1))
-  if (right - left < 4 || bottom - top < 4) return null
-  const values = []
-  const step = Math.max(1, Math.floor(Math.min(right - left, bottom - top) / 24))
-  for (let y = top; y <= bottom; y += step) {
-    for (let x = left; x <= right; x += step) {
-      const at = (y * width + x) * 3
-      values.push(0.2126 * rgb[at] + 0.7152 * rgb[at + 1] + 0.0722 * rgb[at + 2])
-    }
-  }
-  return median(values)
+const lightAt = ({ width, height, rgb }, x, y) => {
+  const [px, py] = [Math.round(x), Math.round(y)]
+  if (px < 0 || py < 0 || px >= width || py >= height) return null
+  const at = (py * width + px) * 3
+  return 0.2126 * rgb[at] + 0.7152 * rgb[at + 1] + 0.0722 * rgb[at + 2]
 }
+
+/** Points along each side of a Highlight box, away from its round corners. */
+const EDGE_SAMPLES = 32
 
 /**
- * How much of its light the picture keeps on each side of a Highlight box
- * whose middle should be at (`x`, `y`): about 1 with no Highlight there,
- * about 0.6 on all four sides with one. The strips hug the box, so a box
- * that is off by more than its soft edge reads wrong on one side. `size`
- * (shares of the canvas) is a named thing's box; the pointer's by default.
+ * How much of its light the picture keeps just outside a Highlight box whose
+ * middle should be at (`x`, `y`), against just inside: pairs of pixels across
+ * the box's edge, so what the picture itself shows is the same on both, also
+ * while the test pattern's bars and blocks cross the box. About 1 with no
+ * Highlight there and 0.6 with one. `size` (shares of the canvas) is a named
+ * thing's box; the pointer's by default. Answers the kept light per side
+ * (its middle pair) and `steps`, the share of all pairs that read as the dim.
  */
-export function dimAround(frame, { x, y, size }) {
+export function dimAround(frame, { x, y, size }, gate = POINT_GATE) {
   const { width, height } = frame
   const pointer = highlightSize(width, height)
-  const hole = size
-    ? { width: size.w * width, height: size.h * height, feather: pointer.feather }
-    : pointer
+  const [halfWidth, halfHeight] = size
+    ? [(size.w * width) / 2, (size.h * height) / 2]
+    : [pointer.width / 2, pointer.height / 2]
+  // Named boxes are only known to within the text's own size.
+  const reach = pointer.feather * (size ? 1.4 : 0.8) + 1
+  const inner = Math.min(reach, halfWidth * 0.5, halfHeight * 0.5)
   const [cx, cy] = [x * width, y * height]
-  const [halfWidth, halfHeight] = [hole.width / 2, hole.height / 2]
-  const inset = Math.min(hole.feather * 1.5, halfWidth * 0.4, halfHeight * 0.4)
-  const inside = medianLight(frame, {
-    x0: cx - halfWidth + inset,
-    y0: cy - halfHeight + inset,
-    x1: cx + halfWidth - inset,
-    y1: cy + halfHeight - inset
-  })
-  if (!inside) return null
-  const gap = hole.feather * 1.6
-  const depth = Math.max(60 * scaleFor(width, height), 12)
-  const strips = {
-    left: [-halfWidth - gap - depth, -halfHeight, -halfWidth - gap, halfHeight],
-    right: [halfWidth + gap, -halfHeight, halfWidth + gap + depth, halfHeight],
-    top: [-halfWidth, -halfHeight - gap - depth, halfWidth, -halfHeight - gap],
-    bottom: [-halfWidth, halfHeight + gap, halfWidth, halfHeight + gap + depth]
+  const across = {
+    left: (along) => [cx - halfWidth, cy + along * halfHeight, -1, 0],
+    right: (along) => [cx + halfWidth, cy + along * halfHeight, 1, 0],
+    top: (along) => [cx + along * halfWidth, cy - halfHeight, 0, -1],
+    bottom: (along) => [cx + along * halfWidth, cy + halfHeight, 0, 1]
   }
   const sides = {}
-  for (const [side, [x0, y0, x1, y1]] of Object.entries(strips)) {
-    const light = medianLight(frame, { x0: cx + x0, y0: cy + y0, x1: cx + x1, y1: cy + y1 })
-    // A side past the canvas edge has nothing to dim.
-    if (light !== null) sides[side] = light / inside
+  let pairs = 0
+  let dimmed = 0
+  for (const [side, edge] of Object.entries(across)) {
+    const kept = []
+    for (let step = 0; step < EDGE_SAMPLES; step += 1) {
+      const [ex, ey, dx, dy] = edge(-0.7 + (1.4 * step) / (EDGE_SAMPLES - 1))
+      const inside = lightAt(frame, ex - dx * inner, ey - dy * inner)
+      const outside = lightAt(frame, ex + dx * reach, ey + dy * reach)
+      // Past the canvas edge there is nothing to dim.
+      if (!inside || outside === null) continue
+      kept.push(outside / inside)
+    }
+    if (kept.length < EDGE_SAMPLES / 2) continue
+    sides[side] = median(kept)
+    pairs += kept.length
+    dimmed += kept.filter((light) => Math.abs(light - DIM_KEEPS) <= gate.dimTolerance).length
   }
-  return sides
+  return pairs === 0 ? null : { sides, steps: dimmed / pairs }
 }
 
-/** Whether every side `dimAround` measured is a full Highlight's dim. */
-export function isHighlight(sides, gate = POINT_GATE) {
-  const kept = Object.values(sides ?? {})
-  return kept.length >= 2 && kept.every((light) => Math.abs(light - DIM_KEEPS) <= gate.dimTolerance)
+/** Whether what `dimAround` measured is a full Highlight around the box. */
+export function isHighlight(measured, gate = POINT_GATE) {
+  if (!measured || Object.keys(measured.sides).length < 2) return false
+  return measured.steps >= gate.minDimSteps
 }
 
 /** The Deploy button's green, the panel's only one; dimmed, it is not. */
@@ -289,7 +292,7 @@ export function readMark(frame, { highlights = [], deployWidth, gate = POINT_GAT
   const ring = findRing(frame, gate)
   if (ring) return { look: 'circle', ...ring }
   for (const spot of highlights) {
-    if (isHighlight(dimAround(frame, spot), gate))
+    if (isHighlight(dimAround(frame, spot, gate), gate))
       return { look: 'highlight', x: spot.x, y: spot.y }
   }
   const zoom = deployWidth ? deployZoom(frame, deployWidth) : null
