@@ -8822,7 +8822,6 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                             // long the encoder holds that picture. Taking the
                             // time when its access unit came out put all sound
                             // that much ahead of the picture.
-                            let _ = video_epoch.set(picture_at);
                             pts_shift_100ns = Some(shift);
                             stall_track.pts_zero_at =
                                 windows_d3d11_pts_zero_at(encoder_started_at, shift);
@@ -8981,6 +8980,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
 
         if !first_output_written && output_frames > 0 {
             first_output_written = true;
+            let _ = video_epoch.set(Instant::now());
             signal_encoder_bridge_startup(&mut startup_ready_tx, Ok(()));
         }
         if !first_output_written
