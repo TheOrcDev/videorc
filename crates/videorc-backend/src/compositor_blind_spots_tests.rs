@@ -34,6 +34,7 @@ const SCREENS: [(u32, u32); 4] = [(1512, 982), (960, 540), (1720, 720), (540, 96
 const RED: [u8; 4] = [0, 0, 255, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
 const BLUE: [u8; 4] = [255, 0, 0, 255];
+const BLACK: [u8; 4] = [0, 0, 0, 255];
 
 fn canvas_of(preset: &LayoutPreset) -> (u32, u32) {
     if preset.is_vertical() {
@@ -226,14 +227,22 @@ impl Case {
         }
     }
 
-    /// The captured screen: blue, and red where a spot is claimed.
+    /// The captured screen: blue, and red where a spot is claimed. The bars
+    /// beside a resized window are black: no window is there to cover.
     fn painted(&self, spots: &[BlindSpot]) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.frame.0 as usize * self.frame.1 as usize * 4);
         for y in 0..self.frame.1 {
             for x in 0..self.frame.0 {
                 let at = self.desktop_of(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let place = self.place;
+                let on_it = (place.x..place.x + place.width).contains(&at.0)
+                    && (place.y..place.y + place.height).contains(&at.1);
                 let red = spots.iter().any(|spot| holds(spot, at));
-                bytes.extend_from_slice(if red { &RED } else { &BLUE });
+                bytes.extend_from_slice(match (on_it, red) {
+                    (_, true) => &RED,
+                    (true, false) => &BLUE,
+                    (false, false) => &BLACK,
+                });
             }
         }
         bytes
@@ -433,8 +442,10 @@ fn every_layout_covers_exactly_what_its_camera_draws_over() {
                 );
                 if !over {
                     assert!(spots.is_empty(), "{}: {spots:?}", case.name);
-                } else if fill || frame == (960, 540) {
-                    // Filled, the screen is under every corner of the canvas.
+                } else if fill || frame == case.canvas {
+                    // Filled, or of the canvas's own shape, the screen is under
+                    // every corner. Fitted into another shape it can miss the
+                    // camera: a wide screen is a strip across a tall picture.
                     assert_eq!(spots.len(), 1, "{}", case.name);
                 }
             }
@@ -718,7 +729,15 @@ fn round_trip(case: &Case) -> usize {
             assert!(visible, "{}: a covered corner viewers can't see", case.name);
             (x, y)
         };
-        let covered = spot.covered;
+        // A corner on the canvas's very edge maps back to it within a few
+        // trillionths of a pixel, on either side: ask just inside it.
+        let inside = 1e-6;
+        let covered = BlindSpotRect {
+            x: spot.covered.x + inside,
+            y: spot.covered.y + inside,
+            width: spot.covered.width - 2.0 * inside,
+            height: spot.covered.height - 2.0 * inside,
+        };
         let (left, top) = corner(covered.x, covered.y);
         let (right, bottom) = corner(covered.x + covered.width, covered.y + covered.height);
         near(left, expected.left, 1.0, &case.name);
