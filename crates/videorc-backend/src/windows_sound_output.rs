@@ -89,11 +89,7 @@ mod playback {
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     };
-    use windows::Win32::System::Threading::{
-        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
-        WaitForSingleObject,
-    };
-    use windows::core::w;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
     use super::*;
 
@@ -160,27 +156,6 @@ mod playback {
         fn drop(&mut self) {
             // SAFETY: balances the successful initialization above.
             unsafe { CoUninitialize() };
-        }
-    }
-
-    /// MMCSS "Audio" scheduling for the render thread, best effort.
-    struct MmcssTask(Option<HANDLE>);
-
-    impl MmcssTask {
-        fn join() -> Self {
-            let mut task_index = 0u32;
-            // SAFETY: a static task name and a valid out pointer.
-            let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task_index) };
-            Self(handle.ok())
-        }
-    }
-
-    impl Drop for MmcssTask {
-        fn drop(&mut self) {
-            if let Some(handle) = self.0.take() {
-                // SAFETY: reverts the registration made by `join` on this thread.
-                let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
-            }
         }
     }
 
@@ -310,7 +285,7 @@ mod playback {
                 return;
             }
         };
-        let _mmcss = MmcssTask::join();
+        let _mmcss = crate::windows_mmcss::MmcssTask::join();
         let mut scratch = Vec::new();
         let mut announced = false;
         while !stop.load(Ordering::SeqCst) {

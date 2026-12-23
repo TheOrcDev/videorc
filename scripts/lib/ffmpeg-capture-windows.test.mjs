@@ -275,3 +275,37 @@ test('the worker refuses a late or long DirectShow packet only where the backend
     /\} while \(--bracket_reads > 0 &&\n\+\s+videorc_filetime\(wall_after\) - videorc_filetime\(wall_before\) > 10000\);/
   )
 })
+
+test('the worker asks for 16 capture buffers and keeps 20 ms ones when a filter refuses', () => {
+  const patch = readFileSync(
+    new URL('../patches/dshow-capture-clock.patch', import.meta.url),
+    'utf8'
+  )
+  const adapter = readFileSync(
+    new URL('../../crates/videorc-backend/src/audio_capture_adapter.rs', import.meta.url),
+    'utf8'
+  )
+  const count = Number(
+    /"videorc_audio_buffers",.*OFFSET\(videorc_audio_buffers\), AV_OPT_TYPE_INT, \{\.i64=(\d+)\}/.exec(
+      patch
+    )?.[1]
+  )
+  assert.equal(count, 16)
+  // 0 and -1 leave the count to the filter; neither asks for zero buffers.
+  assert.match(
+    patch,
+    /if \(ctx->videorc_audio_clock && ctx->videorc_audio_buffers > 0\)\n\+\s+props\.cBuffers = ctx->videorc_audio_buffers;/
+  )
+  // A refused count is taken back and the size asked for again: the filter's
+  // default size can be 500 ms, which the backend drops as stale. The whole
+  // branch is matched, so only a request without a count can give up early.
+  assert.match(
+    patch,
+    /\+\s+if \(IAMBufferNegotiation_SuggestAllocatorProperties\(buffer_negotiation, &props\) != S_OK\) \{\n\+\s+if \(props\.cBuffers == -1\)\n\+\s+goto end;\n(?:\+\s+\/?\*.*\n)*\+\s+props\.cBuffers = -1;\n\+\s+if \(IAMBufferNegotiation_SuggestAllocatorProperties\(buffer_negotiation, &props\) != S_OK\)\n\+\s+goto end;\n\+\s+\}\n/
+  )
+  // FFmpeg drops from 62 % of -rtbufsize: every capture buffer must fit below
+  // that at 48 kHz float stereo.
+  const milliseconds = Number(/"-audio_buffer_size",\s+"(\d+)"/.exec(adapter)?.[1])
+  const rtbufsize = Number(/"-rtbufsize",\s+"(\d+)"/.exec(adapter)?.[1])
+  assert.ok((count * milliseconds * 48000 * 8) / 1000 < rtbufsize * 0.62)
+})
