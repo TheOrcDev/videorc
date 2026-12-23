@@ -363,30 +363,23 @@ fn section(
     };
     // The rule that decides, set before any built-in reader was timed: the
     // smallest piece around the changed rows that every run read safely.
-    let safe: Vec<_> = loads
+    let safe = load::safe_height(loads, mode);
+    let pieces: Vec<_> = loads
         .iter()
-        .filter_map(|l| load::smallest_piece(l, mode))
+        .flat_map(|l| &l.pieces)
+        .filter(|p| p.mode == mode)
         .collect();
-    if loads
-        .iter()
-        .any(|l| l.pieces.iter().any(|p| p.mode == mode))
-    {
-        let height = safe.iter().map(|p| p.height).max().unwrap_or(0);
-        let pieces = || {
-            loads
-                .iter()
-                .flat_map(|l| &l.pieces)
-                .filter(|p| p.mode == mode && p.height == height)
-        };
-        let nothing = pieces().map(|p| p.nothing.reads()).sum();
-        let p95 = pieces().map(|p| p.p95).fold(0.0, f64::max);
-        let (piece, word) = if safe.len() < loads.len() {
-            ("no piece is safe".to_string(), "**NO PASS**".to_string())
-        } else {
-            (
-                format!("{p95:.0} ms, read as {height} px"),
-                in_time(p95 <= 40.0, nothing, pieces().map(|p| p.reads).sum()),
-            )
+    if !pieces.is_empty() {
+        let (piece, word) = match safe {
+            None => ("no piece is safe".to_string(), "**NO PASS**".to_string()),
+            Some(height) => {
+                let of = pieces.iter().filter(|p| p.height == height);
+                let p95 = of.clone().map(|p| p.p95).fold(0.0, f64::max);
+                (
+                    format!("{p95:.0} ms, {height} px read"),
+                    in_time(p95 <= 40.0, 0, of.map(|p| p.reads).sum()),
+                )
+            }
         };
         let _ = writeln!(
             out,
@@ -417,21 +410,22 @@ fn section(
         let nothing: usize = of.iter().map(|r| r.nothing.reads()).sum();
         Some((cores, nothing, of.iter().map(|r| r.reads).sum()))
     };
+    let typing = safe.map(|height| format!("{}{height}", load::TYPING));
     for (label, what, pass, stop) in [
         (
             "Scrolling without a stop, cores busy",
-            load::SCROLLING,
+            Some(load::SCROLLING),
             1.0,
             "2",
         ),
         (
-            "Typing, cores busy (a budget, not in the stop rule)",
-            load::TYPING,
+            "Typing, in the smallest safe piece, cores busy (a budget, not in the stop rule)",
+            typing.as_deref(),
             0.1,
             "-",
         ),
     ] {
-        if let Some((cores, nothing, reads)) = runs(what) {
+        if let Some((cores, nothing, reads)) = what.and_then(runs) {
             let word = in_time(cores <= pass, nothing, reads);
             let _ = writeln!(out, "| {label} | {cores:.2} | {pass} | {stop} | {word} |");
         }

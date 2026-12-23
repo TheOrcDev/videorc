@@ -53,10 +53,11 @@ larger picture in overlapping parts, with every pixel.
 found nothing in a strip of three clear lines (and Apple's accurate level found
 nothing on a full page, once). So the same rows are also read with
 more of the screen around them: 66, 132, 264 and 528 px. The rule that decides was
-set before any of these numbers existed: the smallest piece in which no read came
-back empty and which gave at least 95 % of the letters found in the 528 px piece,
-in both runs. Its time is the one held against the 40 ms of the stop rule. No such
-piece is a NO PASS.
+set before any of these numbers existed: the smallest piece that is safe in every
+run. Safe means that no read came back empty, and that a read gave at least 95 % of
+the letters the best size gave in that run. If even 528 px came back empty once, no
+size is safe. The time of that piece is the one held against the 40 ms of the stop
+rule, and typing is judged in it too. No such piece is a NO PASS.
 
 Apple's accurate level gets fewer reads, and only the pages the stop rule asks
 about; it took seconds a page on the hosted Mac.

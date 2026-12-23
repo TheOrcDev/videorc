@@ -88,7 +88,7 @@ pub struct Piece {
 pub const FEW_1080: &str = "a few changed rows, 1080p";
 pub const PAGE_1080: &str = "a full editor page, 1080p";
 pub const PAGE_1440: &str = "a full editor page, 1440p";
-pub const TYPING: &str = "typing, 4 small reads a second";
+pub const TYPING: &str = "typing, 4 small reads a second, rows read: ";
 pub const SCROLLING: &str = "scrolling without a stop, at most 10 reads a second";
 
 const STRETCH: Duration = Duration::from_secs(10);
@@ -181,13 +181,14 @@ fn timed(
     }
 }
 
-/// Reads `next` at most `a_second` times a second for [`STRETCH`].
+/// Reads `next`, a picture and its number, at most `a_second` times a second for
+/// [`STRETCH`].
 fn stretch(
     mode: Mode,
     what: &str,
     a_second: f64,
     making: bool,
-    next: impl Fn(usize, Duration) -> Picture,
+    next: impl Fn(usize, Duration) -> (usize, Picture),
 ) -> Run {
     let before = usage::memory();
     let mut engine = Engine::new(mode);
@@ -198,11 +199,11 @@ fn stretch(
     let mut nothing = Nothing::default();
     while started.elapsed() < STRETCH {
         let own = usage::cpu();
-        let picture = next(reads, started.elapsed());
+        let (which, picture) = next(reads, started.elapsed());
         let early = (!making).then(|| Engine::ready(&picture));
         ours += usage::cpu() - own;
         let ready = early.unwrap_or_else(|| Engine::ready(&picture));
-        nothing.add(&engine.read(&ready), reads);
+        nothing.add(&engine.read(&ready), which);
         reads += 1;
         most = most.max(usage::memory());
         let due = Duration::from_secs_f64(reads as f64 / a_second);
@@ -270,8 +271,11 @@ pub fn all(shots: &Path, out: &Path) {
         load.warm.append(&mut of.warm);
     };
     for mode in Mode::HERE {
-        for what in ["reads", "pieces", "typing", "scrolling"] {
+        for what in ["reads", "pieces", "scrolling"] {
             child(mode.name(), what);
+        }
+        for height in PIECES {
+            child(mode.name(), &format!("typing-{height}"));
         }
     }
     child("-", "compare");
@@ -286,10 +290,14 @@ pub fn one(shots: &Path, out: &Path, mode: &str, what: &str) {
     match (what, mode) {
         ("reads", Some(mode)) => reads(&mut load, mode, open),
         ("pieces", Some(mode)) => pieces(&mut load, mode, &open("editor-1080")),
-        ("typing", Some(mode)) => {
+        (typing, Some(mode)) if typing.starts_with("typing-") => {
+            let height = &typing["typing-".len()..];
             let editor = open("editor-1080");
-            load.runs.push(stretch(mode, TYPING, 4.0, true, |i, _| {
-                editor.rows(20 + (i as u32 % DIFFERENT) * 78, FEW_ROWS)
+            let what = format!("{TYPING}{height}");
+            let height = height.parse().expect("the piece's rows");
+            load.runs.push(stretch(mode, &what, 4.0, true, |i, _| {
+                let index = i % DIFFERENT as usize;
+                (index, piece(&editor, index as u32, height).0)
             }));
         }
         ("scrolling", Some(mode)) => {
@@ -297,10 +305,8 @@ pub fn one(shots: &Path, out: &Path, mode: &str, what: &str) {
             let tall = open("scroll");
             load.runs
                 .push(stretch(mode, SCROLLING, 10.0, false, |_, at| {
-                    tall.rows(
-                        (at.as_secs_f64() * 1500.0) as u32 % (tall.height - 1080),
-                        1080,
-                    )
+                    let top = (at.as_secs_f64() * 1500.0) as u32 % (tall.height - 1080);
+                    (top as usize, tall.rows(top, 1080))
                 }));
         }
         ("compare", _) => {
@@ -376,6 +382,16 @@ fn reads(load: &mut Load, mode: Mode, open: impl Fn(&str) -> Picture) {
     }
 }
 
+/// One of the [`DIFFERENT`] places where rows changed, `height` pixels around
+/// it, and how far down in there the changed rows start.
+fn piece(page: &Picture, index: u32, height: u32) -> (Picture, u32) {
+    let rows = 20 + index * 78;
+    let top = rows
+        .saturating_sub((height - FEW_ROWS) / 2)
+        .min(page.height - height);
+    (page.rows(top, height), rows - top)
+}
+
 /// Reads the same changed rows with ever more of the screen around them: a
 /// reader may find nothing in a thin strip.
 fn pieces(load: &mut Load, mode: Mode, page: &Picture) {
@@ -385,12 +401,9 @@ fn pieces(load: &mut Load, mode: Mode, page: &Picture) {
     for height in PIECES {
         let (mut took, mut nothing, mut letters) = (Vec::new(), Nothing::default(), 0);
         for index in 0..DIFFERENT * rounds {
-            let rows = 20 + (index % DIFFERENT) * 78;
-            let top = rows
-                .saturating_sub((height - FEW_ROWS) / 2)
-                .min(page.height - height);
             let started = Instant::now();
-            let ready = Engine::ready(&page.rows(top, height));
+            let (picture, rows) = piece(page, index % DIFFERENT, height);
+            let ready = Engine::ready(&picture);
             let read = engine.read(&ready);
             let ms = started.elapsed().as_secs_f64() * 1e3;
             if nothing.add(&read, (index % DIFFERENT) as usize) {
@@ -398,7 +411,7 @@ fn pieces(load: &mut Load, mode: Mode, page: &Picture) {
                 continue;
             }
             took.push(ms);
-            letters += letters_in(&read, f64::from(height), f64::from(rows - top));
+            letters += letters_in(&read, f64::from(height), f64::from(rows));
         }
         took.sort_by(f64::total_cmp);
         load.pieces.push(Piece {
@@ -426,15 +439,33 @@ fn letters_in(read: &Result<Parts, String>, height: f64, rows: f64) -> usize {
         .sum()
 }
 
-/// The smallest piece in which the reader never came back with nothing and
-/// found at least 95 % of the letters it finds in half a screen, for each read
-/// that found any.
-pub fn smallest_piece<'a>(load: &'a Load, mode: &str) -> Option<&'a Piece> {
-    let of: Vec<&Piece> = load.pieces.iter().filter(|p| p.mode == mode).collect();
+/// The rows of the smallest piece that is safe in every one of these runs.
+pub fn safe_height(loads: &[Load], mode: &str) -> Option<u32> {
+    let safe = |height: &u32| loads.iter().all(|load| is_safe(load, mode, *height));
+    PIECES
+        .into_iter()
+        .find(|height| !loads.is_empty() && safe(height))
+}
+
+/// In a piece this high the reader never came back with nothing, and a read
+/// found at least 95 % of the letters that the best size found in this run.
+/// Half a screen is the yardstick: when even that came back with nothing once,
+/// no size is safe.
+fn is_safe(load: &Load, mode: &str, height: u32) -> bool {
+    let of = |height: u32| {
+        load.pieces
+            .iter()
+            .find(|p| p.mode == mode && p.height == height)
+            .filter(|p| p.nothing.reads() == 0 && p.letters > 0)
+    };
     let a_read = |p: &Piece| p.letters as f64 / (p.reads - p.nothing.reads()).max(1) as f64;
-    let most = a_read(of.last()?);
-    of.into_iter()
-        .find(|p| p.nothing.reads() == 0 && p.letters > 0 && a_read(p) >= most * 0.95)
+    let best = load
+        .pieces
+        .iter()
+        .filter(|p| p.mode == mode)
+        .map(a_read)
+        .fold(0.0, f64::max);
+    of(PIECES[PIECES.len() - 1]).is_some() && of(height).is_some_and(|p| a_read(p) >= best * 0.95)
 }
 
 #[cfg(test)]
@@ -486,36 +517,61 @@ mod tests {
         assert_eq!(letters_in(&Err(String::new()), 132.0, 33.0), 0);
     }
 
-    #[test]
-    fn a_piece_that_was_ever_empty_is_too_small() {
-        let piece = |height, empty, letters| Piece {
-            mode: "fast".into(),
-            height,
-            reads: 60,
-            nothing: Nothing {
-                empty,
-                ..Nothing::default()
-            },
-            letters,
-            typical: 1.0,
-            p95: 1.0,
-        };
-        let load = |pieces| Load {
+    /// A run whose pieces, from the smallest, had this many empty reads and
+    /// letters.
+    fn run(pieces: [(usize, usize); 4]) -> Load {
+        let pieces = PIECES
+            .into_iter()
+            .zip(pieces)
+            .map(|(height, (empty, letters))| Piece {
+                mode: "fast".into(),
+                height,
+                reads: 60,
+                nothing: Nothing {
+                    empty,
+                    ..Nothing::default()
+                },
+                letters,
+                typical: 1.0,
+                p95: 1.0,
+            })
+            .collect();
+        Load {
             pieces,
             ..Load::default()
-        };
-        let of = load(vec![
-            piece(66, 1, 1000),
-            piece(132, 0, 900),
-            piece(264, 0, 960),
-            piece(528, 0, 1000),
-        ]);
-        assert_eq!(smallest_piece(&of, "fast").map(|p| p.height), Some(264));
-        assert!(smallest_piece(&of, "shrunk").is_none());
-        // Half a screen that was empty half the time doesn't lower the bar.
-        let of = load(vec![piece(66, 0, 600), piece(528, 30, 500)]);
-        assert!(smallest_piece(&of, "fast").is_none());
-        let blank = load(vec![piece(66, 0, 0), piece(528, 0, 0)]);
-        assert!(smallest_piece(&blank, "fast").is_none());
+        }
+    }
+
+    #[test]
+    fn the_smallest_safe_piece_is_found() {
+        let of = [run([(1, 980), (0, 900), (0, 960), (0, 1000)])];
+        assert_eq!(safe_height(&of, "fast"), Some(264));
+        assert_eq!(safe_height(&of, "shrunk"), None);
+        assert_eq!(safe_height(&[], "fast"), None);
+    }
+
+    #[test]
+    fn a_piece_must_be_safe_in_every_run() {
+        // 66 px only in the first run, 132 px only in the second.
+        let first = || run([(0, 960), (0, 800), (0, 1000), (0, 1000)]);
+        let second = || run([(0, 100), (0, 1000), (0, 1000), (0, 1000)]);
+        assert_eq!(safe_height(&[first()], "fast"), Some(66));
+        assert_eq!(safe_height(&[second()], "fast"), Some(132));
+        assert_eq!(safe_height(&[first(), second()], "fast"), Some(264));
+        // One empty read at 132 px moves on to the next size, not to a no.
+        let once = run([(3, 900), (1, 990), (0, 1000), (0, 1000)]);
+        assert_eq!(safe_height(&[once, second()], "fast"), Some(264));
+        assert_eq!(safe_height(&[first(), Load::default()], "fast"), None);
+    }
+
+    #[test]
+    fn a_bad_yardstick_lets_nothing_through() {
+        for half_a_screen in [(60, 0), (0, 0), (1, 1000)] {
+            let of = [run([(0, 1), (0, 1), (0, 1), half_a_screen])];
+            assert_eq!(safe_height(&of, "fast"), None);
+        }
+        // Half a screen read worse than a smaller piece doesn't lower the bar.
+        let of = [run([(0, 600), (0, 1000), (0, 1000), (0, 600)])];
+        assert_eq!(safe_height(&of, "fast"), Some(132));
     }
 }
