@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   NativePreviewLatencies,
+  NativePreviewOwnGaps,
   NativePreviewPresentMetrics
 } from './native-preview-present-metrics'
 
@@ -141,14 +142,16 @@ describe('native preview present metrics', () => {
   })
 
   /** The numbers after pictures shown at these gaps, each after a hold. */
-  function report(count: number, shown: (index: number) => [gapMs: number, heldBeforeMs: number]) {
+  function report(count: number, shown: (index: number) => [gapMs: number, heldMs: number]) {
     let nowMs = 1_000
+    let heldTotalMs = 0
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
-    let last = metrics.record({ frameId: 0 })
+    let last = metrics.record({ frameId: 0, heldTotalMs })
     for (let index = 0; index < count; index += 1) {
-      const [gapMs, heldBeforeMs] = shown(index)
+      const [gapMs, heldMs] = shown(index)
       nowMs += gapMs
-      last = metrics.record({ frameId: index + 1, heldBeforeMs })
+      heldTotalMs += heldMs
+      last = metrics.record({ frameId: index + 1, heldTotalMs })
     }
     return last
   }
@@ -168,6 +171,7 @@ describe('native preview present metrics', () => {
     ['pauses of 150 ms with a moving source', () => [183, 0]],
     ['pauses of 150 ms with a held tick in between', () => [183, 33]],
     ['pauses of 150 ms right after a long hold', (index) => (index < 20 ? [1_000, 967] : [183, 0])],
+    ['an app that shows one in four pictures of a still screen', () => [4_000, 3_868]],
     ['a compositor that stalls', () => [1_000, 0]]
   ])('still reports %s', (_name, shown) => {
     const numbers = report(60, shown)
@@ -239,18 +243,20 @@ describe('native preview present metrics', () => {
   ])('rates $name', ({ targetFps, redrawn, runs, fps }) => {
     let nowMs = 1_000
     let frameId = 0
+    let heldTotalMs = 0
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
-    let last = metrics.record({ frameId, targetFps })
-    for (const [count, heldBeforeMs, ownMs] of runs) {
+    let last = metrics.record({ frameId, targetFps, heldTotalMs })
+    for (const [count, heldMs, ownMs] of runs) {
       for (let index = 0; index < count; index += 1) {
         const shownAtMs = nowMs
         if (redrawn) {
           nowMs += 10
-          metrics.record({ frameId, targetFps })
+          metrics.record({ frameId, targetFps, heldTotalMs })
         }
-        nowMs = shownAtMs + heldBeforeMs + ownMs
+        nowMs = shownAtMs + heldMs + ownMs
+        heldTotalMs += heldMs
         frameId += 1
-        last = metrics.record({ frameId, targetFps, heldBeforeMs })
+        last = metrics.record({ frameId, targetFps, heldTotalMs })
       }
     }
     expect(last.presentFps).toBeCloseTo(fps, 1)
@@ -261,35 +267,111 @@ describe('native preview present metrics', () => {
     expect(numbers.presentFps).toBeGreaterThanOrEqual(27)
   })
 
-  it('spends a hold on the presents of the held picture first', () => {
+  it('still reports a late picture after a held one was shown again', () => {
     let nowMs = 1_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
-    metrics.record({ frameId: 1 })
+    metrics.record({ frameId: 1, heldTotalMs: 0 })
     for (let index = 0; index < 9; index += 1) {
       nowMs += 33
-      metrics.record({ frameId: 1 })
+      metrics.record({ frameId: 1, heldTotalMs: 0 })
     }
-    // 297 ms of the 967 are spent: the next picture came 150 ms late.
+    // 1150 ms for a picture held for 967: the next one came 150 ms late.
     nowMs += 703 + 150
-    expect(metrics.record({ frameId: 2, heldBeforeMs: 967 }).intervalP99Ms).toBe(183)
+    expect(metrics.record({ frameId: 2, heldTotalMs: 967 }).intervalP99Ms).toBe(183)
   })
+
+  // The same steps are in `a_held_picture_shown_again_is_no_slow_frame` of the
+  // native feed (`crates/videorc-preview/src/feed.rs`).
+  it('calls a held picture shown again no slow frame', () => {
+    let nowMs = 1_000
+    const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
+    metrics.record({ frameId: 0, heldTotalMs: 0 })
+    for (let picture = 1; picture <= 30; picture += 1) {
+      // A resize, 800 ms into the held second.
+      nowMs += 800
+      const resized = metrics.record({ frameId: picture - 1, heldTotalMs: (picture - 1) * 967 })
+      expect(resized.intervalP95Ms ?? 0).toBeLessThanOrEqual(50)
+      nowMs += 200
+      const next = metrics.record({ frameId: picture, heldTotalMs: picture * 967 })
+      expect(next.intervalP95Ms).toBeLessThanOrEqual(50)
+    }
+  })
+
+  // The same steps are in `a_skipped_picture_takes_no_held_time_with_it` of the
+  // native feed (`crates/videorc-preview/src/feed.rs`).
+  it.each([2, 8, 30])(
+    'loses no held time with a skipped picture after %i still seconds',
+    (still) => {
+      let nowMs = 1_000
+      let heldTotalMs = 0
+      const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
+      metrics.record({ frameId: 0, heldTotalMs })
+      for (let frameId = 1; frameId <= still; frameId += 1) {
+        nowMs += 1_000
+        heldTotalMs += 967
+        metrics.record({ frameId, heldTotalMs })
+      }
+      // It moves after most of a second. Nobody shows that picture.
+      nowMs += 900
+      heldTotalMs += 867
+      let longestMs = 0
+      for (let frameId = still + 2; frameId < still + 200; frameId += 1) {
+        nowMs += 33
+        const shown = metrics.record({ frameId, heldTotalMs })
+        expect(shown.presentFps).toBeGreaterThanOrEqual(27)
+        longestMs = Math.max(longestMs, shown.intervalP99Ms ?? 0)
+      }
+      // One skipped picture is one late frame, no more.
+      expect(longestMs).toBe(66)
+    }
+  )
+
+  // As `a_new_backend_counts_its_held_time_from_nothing` of the native feed.
+  it("counts a new backend's held time from nothing", () => {
+    let nowMs = 1_000
+    const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
+    metrics.record({ frameId: 900, heldTotalMs: 60_000 })
+    nowMs += 500
+    expect(metrics.record({ frameId: 1, heldTotalMs: 467 }).intervalP99Ms).toBe(33)
+    nowMs += 1_000
+    expect(metrics.record({ frameId: 2, heldTotalMs: 467 + 967 }).intervalP99Ms).toBe(33)
+  })
+
+  // The same steps are in `a_picture_that_says_no_hold_hides_no_stall_after_it`
+  // of the native feed.
+  it.each([60_000, undefined])(
+    'hides no stall after a picture that says no hold (%s)',
+    (before) => {
+      let nowMs = 1_000
+      const gaps = new NativePreviewOwnGaps()
+      const show = (frameId: number, gapMs: number, heldTotalMs?: number) =>
+        gaps.record({ frameId, heldTotalMs }, (nowMs += gapMs))
+      show(1, 0, before)
+      expect(show(2, 33)).toBe(33)
+      expect(show(3, 33)).toBe(33)
+      expect(show(4, 5_000, 60_000)).toBe(5_000)
+      // Held again, and then a new backend.
+      expect(show(5, 1_000, 60_967)).toBe(33)
+      expect(show(6, 33, 0)).toBe(33)
+    }
+  )
 
   it('takes the hold off for presents that name no frame', () => {
     let nowMs = 1_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
-    metrics.record({})
+    metrics.record({ heldTotalMs: 0 })
     nowMs += 1_000
-    expect(metrics.record({ heldBeforeMs: 967 }).intervalP95Ms).toBe(33)
+    expect(metrics.record({ heldTotalMs: 967 }).intervalP95Ms).toBe(33)
   })
 
   it('never lets a clock that steps back hide a stall', () => {
     let nowMs = 10_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
-    metrics.record({ frameId: 1 })
+    metrics.record({ frameId: 1, heldTotalMs: 0 })
     nowMs -= 5_000
-    metrics.record({ frameId: 1 })
+    metrics.record({ frameId: 1, heldTotalMs: 0 })
     // Held for 33 ms on purpose, and 150 ms late.
     nowMs += 183
-    expect(metrics.record({ frameId: 2, heldBeforeMs: 33 }).intervalP95Ms).toBe(150)
+    expect(metrics.record({ frameId: 2, heldTotalMs: 33 }).intervalP95Ms).toBe(150)
   })
 })
