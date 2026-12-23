@@ -226,7 +226,9 @@ pub fn gate_alert(
                 .label(label)
                 .on_click(move |_, window, cx| match &action {
                     GateAction::SignIn => on_sign_in(window, cx),
-                    GateAction::ViewPremium(url) => cx.open_url(url),
+                    GateAction::ViewPremium(url) => {
+                        crate::app::accounts::open_videorc_page(url, cx)
+                    }
                     GateAction::AllowCloudAi => on_allow_cloud_ai(window, cx),
                 }),
         );

@@ -30,6 +30,7 @@ pub mod source_registry;
 pub mod source_status;
 pub mod streaming;
 pub mod ui_settings;
+pub mod web_hosts;
 
 use std::collections::BTreeMap;
 
@@ -63,6 +64,11 @@ pub struct AccountCompleteSignInParams {
 #[serde(rename_all = "camelCase")]
 pub struct AccountAuthIntent {
     pub intent_generation: u64,
+    /// The host the sign-in page opens on (W105), one of
+    /// [`web_hosts::WEB_ORIGINS`]. Absent in a development backend, which
+    /// has its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_origin: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

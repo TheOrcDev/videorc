@@ -1531,7 +1531,7 @@ impl OutputPanel {
                         .label("View Premium")
                         .variant(ButtonVariant::Outline)
                         .size(videorc_kit::button::ButtonSize::Xs)
-                        .on_click(move |_, _, cx| cx.open_url(url)),
+                        .on_click(move |_, _, cx| crate::app::accounts::open_videorc_page(url, cx)),
                 );
             }
             alerts.push(alert.into_any_element());

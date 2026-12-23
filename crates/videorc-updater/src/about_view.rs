@@ -60,8 +60,17 @@ pub enum UpdateRowView {
     Error {
         title: &'static str,
         description: &'static str,
+        /// Another way to get the newest version, beside Try again.
+        download: Option<UpdateRowControl>,
     },
 }
+
+/// Where the newest version is when neither web host can be reached. GitHub
+/// has the same installers, needs no sign-in, and shares no name with them.
+const LATEST_RELEASE: UpdateRowControl = UpdateRowControl::Link {
+    label: "Download from GitHub",
+    page: "latest-release",
+};
 
 const DOWNLOADS_PAGE: UpdateRowControl = UpdateRowControl::Link {
     label: "Open downloads page",
@@ -123,16 +132,22 @@ pub fn update_row_view(status: &UpdateStatus, capture_active: bool) -> UpdateRow
         UpdateStatus::Error { .. } => UpdateRowView::Error {
             title: "Couldn't check for updates",
             description: "Check your internet connection, then try again. If it keeps happening, export a support bundle below.",
+            download: None,
+        },
+        UpdateStatus::Unreachable => UpdateRowView::Error {
+            title: "Couldn't reach videorc.com or videorc.app",
+            description: "You may not have the newest version. Check your connection. If other websites open, your network may be blocking Videorc.",
+            download: Some(LATEST_RELEASE),
         },
         // Linux: the app never downloads it; the downloads page has it.
         UpdateStatus::DownloadAvailable { version } => row(
-            format!("Videorc {version} is available. Download it from videorc.com."),
+            format!("Videorc {version} is available. Download it from videorc.app."),
             Some(DOWNLOADS_PAGE),
         ),
         UpdateStatus::Unsupported {
             reason: Some(UnsupportedReason::LinuxVersionUnknown),
         } => row(
-            "This build doesn't update itself. Videorc tells you here when a new version is on videorc.com.",
+            "This build doesn't update itself. Videorc tells you here when a new version is on videorc.app.",
             Some(DOWNLOADS_PAGE),
         ),
         UpdateStatus::Unsupported {
@@ -155,7 +170,7 @@ pub fn update_row_view(status: &UpdateStatus, capture_active: bool) -> UpdateRow
             }),
         ),
         UpdateStatus::Unsupported { reason: None } => row(
-            "This build doesn't update itself. Download new versions from videorc.com.",
+            "This build doesn't update itself. Download new versions from videorc.app.",
             Some(DOWNLOADS_PAGE),
         ),
     }
@@ -183,6 +198,21 @@ mod tests {
         UpdateStatus::Downloaded {
             version: "1.2.0".to_string(),
         }
+    }
+
+    #[test]
+    fn says_when_no_host_can_be_reached_and_where_else_the_download_is() {
+        let UpdateRowView::Error {
+            title,
+            description,
+            download,
+        } = update_row_view(&UpdateStatus::Unreachable, false)
+        else {
+            panic!("an alert");
+        };
+        assert!(title.contains("videorc.com") && title.contains("videorc.app"));
+        assert!(description.contains("may not have the newest version"));
+        assert_eq!(download, Some(LATEST_RELEASE));
     }
 
     #[test]
@@ -293,6 +323,7 @@ mod tests {
             UpdateRowView::Error {
                 title: "Couldn't check for updates",
                 description: "Check your internet connection, then try again. If it keeps happening, export a support bundle below.",
+                download: None,
             }
         );
         let drawn = format!("{failed:?}");
@@ -337,7 +368,7 @@ mod tests {
                 false
             ),
             UpdateRowView::Row {
-                description: "Videorc 0.15.0-alpha.1 is available. Download it from videorc.com."
+                description: "Videorc 0.15.0-alpha.1 is available. Download it from videorc.app."
                     .to_string(),
                 control: Some(UpdateRowControl::Link {
                     label: "Open downloads page",
@@ -404,7 +435,7 @@ mod tests {
             update_row_view(&UpdateStatus::Unsupported { reason: None }, false),
             UpdateRowView::Row {
                 description:
-                    "This build doesn't update itself. Download new versions from videorc.com."
+                    "This build doesn't update itself. Download new versions from videorc.app."
                         .to_string(),
                 control: Some(DOWNLOADS_PAGE),
             }
@@ -419,7 +450,7 @@ mod tests {
                 &UpdateStatus::Unsupported { reason: None },
                 true
             )),
-            "This build doesn't update itself. Download new versions from videorc.com."
+            "This build doesn't update itself. Download new versions from videorc.app."
         );
     }
 }

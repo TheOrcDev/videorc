@@ -637,7 +637,6 @@ async fn run_sender(state: AppState, install_id: String, mut facts: mpsc::Receiv
     let Some(client) = http_client() else {
         return;
     };
-    let endpoint = format!("{}{EVENTS_PATH}", crate::videorc_api::api_base_url());
     let runtime = state.usage_stats.clone();
     let mut next_flush = Some(tokio::time::Instant::now() + STARTUP_FLUSH_DELAY);
     // Set while the web asked to wait: a new event joins the queue but does
@@ -660,6 +659,8 @@ async fn run_sender(state: AppState, install_id: String, mut facts: mpsc::Receiv
                 next_flush = runtime.sharing().then(|| soonest(backoff_until));
             }
             () = sleep_until_deadline(next_flush) => {
+                // Read each time: the host may have changed since launch.
+                let endpoint = format!("{}{EVENTS_PATH}", crate::videorc_api::api_base_url());
                 backoff_until = flush(&state, &client, &endpoint)
                     .await
                     .map(|after| tokio::time::Instant::now() + after);

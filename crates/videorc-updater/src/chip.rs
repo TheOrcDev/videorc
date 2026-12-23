@@ -60,11 +60,11 @@ pub fn update_chip(status: &UpdateStatus, capture_active: bool) -> Option<Update
             ChipAction::Settings,
             ChipTone::Neutral,
         )),
-        // Linux: a newer release is on videorc.com; Settings → About links
+        // Linux: a newer release is on videorc.app; Settings → About links
         // to it.
         UpdateStatus::DownloadAvailable { version } => Some(chip(
             "Update available".to_string(),
-            format!("Videorc {version} is available on videorc.com"),
+            format!("Videorc {version} is available on videorc.app"),
             ChipAction::Settings,
             ChipTone::Neutral,
         )),
@@ -166,7 +166,7 @@ mod tests {
             ),
             Some(chip(
                 "Update available".into(),
-                "Videorc 0.15.0-alpha.1 is available on videorc.com".into(),
+                "Videorc 0.15.0-alpha.1 is available on videorc.app".into(),
                 ChipAction::Settings,
                 ChipTone::Neutral
             ))

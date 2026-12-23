@@ -58,6 +58,8 @@ pub use crate::livestream::accounts::{
     AccountStatus as ProviderStatus, PlatformAccount as ProviderAccount,
 };
 
+use videorc_protocol::web_hosts::{known_web_origin, page_on};
+
 use crate::client::{BackendEvent, RpcError};
 use crate::desktop::deep_link::{AccountLink, AccountLinkSink, LinkRejection};
 
@@ -73,6 +75,9 @@ pub mod methods {
     pub const SIGN_OUT: &str = "account.sign_out";
     /// Reads the account again from the web (admin).
     pub const REFRESH: &str = "account.refresh";
+    /// The web host the backend uses now (renderer), and its change.
+    pub const WEB_HOST_GET: &str = "webHost.get";
+    pub const WEB_HOST_EVENT: &str = "webHost.changed";
     /// The account changed, and why.
     pub const CHANGED_EVENT: &str = "account.changed";
     /// The completion's answer when a newer sign-in or a sign-out won.
@@ -80,8 +85,9 @@ pub mod methods {
 }
 
 /// The events the account follows: add them to the client's filter.
-pub const EVENTS: [&str; 2] = [
+pub const EVENTS: [&str; 3] = [
     methods::CHANGED_EVENT,
+    methods::WEB_HOST_EVENT,
     crate::captions::methods::ENTITLEMENTS_EVENT,
 ];
 
@@ -137,7 +143,7 @@ pub fn authorize_url_allowed(raw: &str, allow_loopback: bool) -> bool {
     let Ok(url) = url::Url::parse(raw) else {
         return false;
     };
-    let production = url.origin().ascii_serialization() == WEB_ORIGIN;
+    let production = known_web_origin(&url.origin().ascii_serialization()).is_some();
     let loopback = allow_loopback
         && matches!(url.scheme(), "http" | "https")
         && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
@@ -329,9 +335,17 @@ pub struct AccountsState {
     /// the rest); none until `entitlements.get` answers, which every gate
     /// reads as locked.
     pub entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
+    /// The web host the backend reaches (W105); none until it says.
+    pub web_origin: Option<&'static str>,
 }
 
 impl AccountsState {
+    /// One of Videorc's pages, on the host the backend already knows it can
+    /// reach. Nothing is asked for a click.
+    pub fn page(&self, url: &str) -> String {
+        page_on(url, self.web_origin)
+    }
+
     /// The plan badge: "Basic", "Premium", "Max" or "Developer".
     pub fn tier_label(&self) -> &'static str {
         tier_label(self.tier, self.plan)
@@ -592,6 +606,16 @@ impl<B: AccountsBackend> Accounts<B> {
         });
     }
 
+    fn take_web_host(&self, value: &Value) {
+        let origin = value
+            .get("origin")
+            .and_then(Value::as_str)
+            .and_then(known_web_origin);
+        self.state.send_if_modified(|state| {
+            origin.is_some() && std::mem::replace(&mut state.web_origin, origin) != origin
+        });
+    }
+
     async fn read_entitlements(&self) {
         if let Ok(value) = self
             .backend
@@ -608,6 +632,9 @@ impl<B: AccountsBackend> Accounts<B> {
         if let Ok(value) = self.backend.request(methods::GET, json!({})).await {
             self.take_account(Account::from_value(&value));
         }
+        if let Ok(value) = self.backend.request(methods::WEB_HOST_GET, json!({})).await {
+            self.take_web_host(&value);
+        }
         self.read_entitlements().await;
     }
 
@@ -619,6 +646,10 @@ impl<B: AccountsBackend> Accounts<B> {
         };
         if event == crate::captions::methods::ENTITLEMENTS_EVENT {
             self.take_entitlements(payload);
+            return;
+        }
+        if event == methods::WEB_HOST_EVENT {
+            self.take_web_host(payload);
             return;
         }
         if event != methods::CHANGED_EVENT {
@@ -662,6 +693,15 @@ impl<B: AccountsBackend> Accounts<B> {
             .and_then(Value::as_u64)
             .filter(|generation| *generation > 0)
             .ok_or(AccountsError::InvalidIntent)?;
+        // The backend says which of the two fixed hosts it can reach. Only a
+        // production page moves, and only to a host on the list.
+        let moved = intent
+            .get("webOrigin")
+            .and_then(Value::as_str)
+            .and_then(known_web_origin)
+            .filter(|_| authorize_url_allowed(authorize_url, false))
+            .map(|origin| format!("{origin}{DESKTOP_AUTHORIZE_PATH}"));
+        let authorize_url = moved.as_deref().unwrap_or(authorize_url);
         let state = random_token()?;
         let verifier = random_token()?;
         let page = with_sign_in_params(authorize_url, &state, &code_challenge(&verifier))
@@ -1004,6 +1044,7 @@ mod tests {
     struct Fake {
         calls: Mutex<Vec<(String, Value, bool)>>,
         complete: Mutex<Vec<Result<Value, RpcError>>>,
+        web_origin: Mutex<Option<Value>>,
     }
 
     impl Fake {
@@ -1013,7 +1054,10 @@ mod tests {
                 .unwrap()
                 .push((method.to_string(), params, admin));
             match method {
-                methods::BEGIN_INTENT => Ok(json!({ "intentGeneration": 7 })),
+                methods::BEGIN_INTENT => Ok(match self.web_origin.lock().unwrap().clone() {
+                    Some(origin) => json!({ "intentGeneration": 7, "webOrigin": origin }),
+                    None => json!({ "intentGeneration": 7 }),
+                }),
                 methods::COMPLETE_SIGN_IN => self
                     .complete
                     .lock()
@@ -1110,6 +1154,54 @@ mod tests {
                 .await,
             Err(AccountsError::UnexpectedAuthorizeUrl)
         );
+    }
+
+    #[test]
+    fn pages_follow_the_host_the_backend_names() {
+        let accounts = accounts(Arc::new(Fake::default()));
+        let premium = "https://www.videorc.com/premium";
+        assert_eq!(accounts.now().page(premium), premium);
+        let tell = |origin: Value| {
+            accounts.on_event(&BackendEvent::Untyped {
+                event: methods::WEB_HOST_EVENT.to_string(),
+                payload: json!({ "origin": origin }),
+            });
+            accounts.now().page(premium)
+        };
+        let on_app = "https://www.videorc.app/premium";
+        assert_eq!(tell(json!("https://www.videorc.app")), on_app);
+        // An unknown host changes nothing.
+        assert_eq!(tell(json!("https://evil.test")), on_app);
+        assert_eq!(tell(json!("https://www.videorc.com")), premium);
+    }
+
+    #[tokio::test]
+    async fn sign_in_moves_only_to_the_second_fixed_host() {
+        for (answer, expected) in [
+            (json!("https://www.videorc.app"), "https://www.videorc.app/"),
+            (json!("https://www.videorc.com"), "https://www.videorc.com/"),
+            // Anything not on the list is ignored, never opened.
+            (json!("https://evil.test"), "https://www.videorc.com/"),
+            (json!("http://www.videorc.app"), "https://www.videorc.com/"),
+            (
+                json!("https://www.videorc.app.evil.test"),
+                "https://www.videorc.com/",
+            ),
+            (json!(7), "https://www.videorc.com/"),
+        ] {
+            let fake = Arc::new(Fake::default());
+            *fake.web_origin.lock().unwrap() = Some(answer.clone());
+            let accounts = accounts(fake);
+            let page = accounts
+                .begin_sign_in(&WebLinks::production().desktop_authorize(), false)
+                .await
+                .unwrap();
+            assert!(page.starts_with(expected), "{answer} opened {page}");
+            let slot = accounts.transaction();
+            let tx = slot.as_ref().unwrap();
+            assert_eq!(query(&page, "state"), tx.state);
+            assert_eq!(query(&page, "code_challenge"), code_challenge(&tx.verifier));
+        }
     }
 
     #[tokio::test]
