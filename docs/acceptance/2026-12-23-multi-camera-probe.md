@@ -24,4 +24,8 @@ these numbers check the probe, they say nothing about real cameras.
   (`VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1`). Until then there is no measured
   MJPEG rate table for M4, no real CPU cost per camera, and no answer on four
   cameras at once or Desk View beside its phone's main camera on the Mac.
+- Two real cameras on different ports of one controller, then on one hub: whether
+  they share bandwidth decides how M4 groups its budgets.
+- The USB speed on Windows: the probe names the port and leaves the speed empty.
+  M4's own reader brings it.
 - The fixture run on the Mac and on a Windows computer.
