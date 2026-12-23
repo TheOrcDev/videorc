@@ -16,8 +16,10 @@
 //!   as frames without pixels; routes (a) and (b) serve that session.
 //! - **Pixels on demand.** The metadata-only preview (no GPU compositor)
 //!   composes nothing while nobody reads; an open ring holds the
-//!   compositor's `PixelDemand` (plan 214's counter) so every tick composes,
-//!   exactly as Videorc Camera does, and releases it on close.
+//!   compositor's display demand, so a tick that publishes composes, and
+//!   releases it on close. A tick whose picture didn't change publishes
+//!   nothing (plan 280, `compositor_unchanged_tick.rs`): the ring keeps the
+//!   newest one.
 //! - **Off the compositor's tick.** The tick only notifies; this module's
 //!   thread re-picks the store, writes the newest frame into a free slot and
 //!   publishes it, latest wins. A slow reader or a slow conversion costs the
@@ -420,7 +422,7 @@ pub async fn open(
     state: &AppState,
     owner: u64,
 ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
-    let pixel_demand = crate::compositor::pixel_demand(state).await;
+    let pixel_demand = crate::compositor::display_demand(state).await;
     let compositor = state.compositor.clone();
     let picker: StorePicker = Box::new(move || {
         compositor.try_lock().ok().map(|compositor| {
