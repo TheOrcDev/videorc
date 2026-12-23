@@ -584,26 +584,33 @@ mod tests {
     }
 
     #[test]
-    fn a_mirror_that_moved_on_to_a_release_this_macos_cannot_open_is_not_taken() {
-        let next = format!("{}minimumSystemVersion: 22.0.0\n", feed("0.27.0"));
-        let mut flow = flow(Scripted {
-            primary_feed: Some(Ok(feed("0.26.0"))),
-            primary_download: Some(Err(UpdateFailure::Transport)),
-            mirror_feed: Some(Ok(next)),
-            mirror_download: Some(Ok(PACKAGE.to_vec())),
-            ..Scripted::default()
-        });
-        flow.kernel = Some(Version::parse("21.6.0").unwrap());
-        flow.check(&mut |_| {});
-        flow.download(&mut || None, &mut |_| Ok(()), &mut |_| {});
-        assert!(matches!(flow.status(), UpdateStatus::Error { .. }));
-        assert!(
-            !flow
-                .transport()
-                .asked
-                .iter()
-                .any(|asked| asked.starts_with("download Mirror"))
-        );
+    fn a_second_route_that_moved_on_to_a_release_this_macos_cannot_open_is_not_taken() {
+        for (first, second, on_mirror) in [
+            (UpdateFailure::Transport, "Mirror", true),
+            (UpdateFailure::Unreachable, "SecondHost", false),
+        ] {
+            let next = || {
+                let feed = feed("0.27.0");
+                Some(Ok(format!("{feed}minimumSystemVersion: 22.0.0\n")))
+            };
+            let mut flow = flow(Scripted {
+                primary_feed: Some(Ok(feed("0.26.0"))),
+                primary_download: Some(Err(first)),
+                mirror_feed: on_mirror.then(next).flatten(),
+                mirror_download: Some(Ok(PACKAGE.to_vec())),
+                second_feed: (!on_mirror).then(next).flatten(),
+                second_download: Some(Ok(PACKAGE.to_vec())),
+                ..Scripted::default()
+            });
+            flow.kernel = Some(Version::parse("21.6.0").unwrap());
+            flow.check(&mut |_| {});
+            flow.download(&mut || None, &mut |_| Ok(()), &mut |_| {});
+            assert!(!matches!(flow.status(), UpdateStatus::Downloaded { .. }));
+            let asked = &flow.transport().asked;
+            assert!(asked.contains(&format!("feed {second} latest-mac.yml")));
+            let downloads = asked.iter().filter(|asked| asked.starts_with("download"));
+            assert_eq!(downloads.count(), 1, "{asked:?}");
+        }
     }
 
     /// A signed-in Windows install, not in operator mode.
