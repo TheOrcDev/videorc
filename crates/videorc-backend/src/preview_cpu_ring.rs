@@ -61,11 +61,10 @@ const IDLE_WAIT: Duration = Duration::from_millis(250);
 /// Which store the writer reads each tick (the virtual camera's picker).
 pub type StorePicker = Box<dyn FnMut() -> Option<CompositorFrameStore> + Send>;
 
-/// The scene revision a program frame (by its sequence) was drawn from, and
-/// how long the one before it was held on purpose (ms), read from the
-/// compositor's frame evidence; `None` when it is not known (a
-/// playback ring, an evidence entry already dropped).
-pub type SceneOfFrame = Box<dyn FnMut(u64) -> Option<(Option<u64>, u32)> + Send>;
+/// The scene revision a program frame (by its sequence) was drawn from, read
+/// from the compositor's frame evidence; `None` when it is not known (a
+/// playback ring, an evidence entry already dropped, a busy compositor).
+pub type SceneOfFrame = Box<dyn FnMut(u64) -> Option<u64> + Send>;
 
 /// Counters the status reads; the thread writes them.
 #[derive(Debug, Default)]
@@ -433,7 +432,7 @@ pub async fn open(
         evidence_compositor
             .try_lock()
             .ok()
-            .and_then(|compositor| compositor.frame_facts(sequence))
+            .and_then(|compositor| compositor.scene_revision_of_frame(sequence))
     });
     state.preview_cpu_ring.open(
         owner,
@@ -545,7 +544,6 @@ struct FramePublication {
 struct FrameEvidence {
     captured_at_micros: u64,
     scene_revision: Option<u64>,
-    held_before_ms: u32,
 }
 
 fn captured_at_micros(captured_at: Instant) -> u64 {
@@ -728,7 +726,6 @@ impl Writer {
             .unwrap_or_else(|| FrameEvidence {
                 captured_at_micros: captured_at_micros(frame.captured_at),
                 scene_revision: frame.scene_revision,
-                held_before_ms: 0,
             });
         let Some(mut slot) = ring.begin() else {
             self.shared
@@ -923,15 +920,15 @@ impl Writer {
             return;
         }
         let convert_us = started.elapsed().as_micros() as u64;
-        let (scene_revision, held_before_ms) = previous_evidence.map_or_else(
+        let scene_revision = previous_evidence.map_or_else(
             || {
                 self.scene_of
                     .as_mut()
                     .and_then(|scene_of| scene_of(frame.sequence))
-                    .unwrap_or_default()
             },
-            |evidence| (evidence.scene_revision, evidence.held_before_ms),
+            |evidence| evidence.scene_revision,
         );
+        let held_before_ms = frame.metadata.held_before_ms();
         slot.set_held_before_ms(held_before_ms);
         slot.publish_with_scene(frame.sequence, captured_at_micros, scene_revision);
         self.last_frame = Some(FramePublication {
@@ -940,7 +937,6 @@ impl Writer {
             evidence: Some(FrameEvidence {
                 captured_at_micros,
                 scene_revision,
-                held_before_ms,
             }),
         });
         let counters = &self.shared.counters;
@@ -1514,6 +1510,7 @@ unsafe fn yuv420p_to_bgra_row_avx2(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compositor::CompositorFrameExportHandle;
     use crate::frame_store::FrameStore;
     use std::sync::Mutex as StdMutex;
 
@@ -2090,11 +2087,17 @@ mod tests {
         let (width, height) = (8_u32, 4_u32);
         let publish = |sequence: u64, fill: u8| {
             let bytes = vec![fill; i420_len(width, height)];
-            store.lock().unwrap().publish(
+            store.lock().unwrap().publish_with_metadata(
                 sequence,
                 width,
                 height,
                 CompositorPixelFormat::yuv420p_cpu_buffer(),
+                // The picture before frame 2 was held.
+                CompositorFrameExportHandle::default().with_held_before_ms(if sequence == 2 {
+                    967
+                } else {
+                    0
+                }),
                 Instant::now(),
                 bytes,
             );
@@ -2109,7 +2112,7 @@ mod tests {
                 demand.clone(),
                 Box::new(move || Some(picker_store.clone())),
                 // Frame 1 was drawn from scene 5000, frame 2 from none known.
-                Box::new(|sequence| (sequence == 1).then_some((Some(5000), 967))),
+                Box::new(|sequence| (sequence == 1).then_some(5000)),
                 None,
             )
             .unwrap();
@@ -2141,6 +2144,7 @@ mod tests {
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.source_sequence, 1);
             assert_eq!(leased.scene_revision, Some(5000));
+            assert_eq!(leased.held_before_ms, 0);
             // Y=U=V=128 is mid grey in video range: 1.1644*112 = 130.4.
             assert_eq!(&leased.pixels()[..4], &[130, 130, 130, 255]);
         }
@@ -2155,6 +2159,9 @@ mod tests {
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.source_sequence, 2);
             assert_eq!(leased.scene_revision, None);
+            // Known without the evidence: that lookup fails while the
+            // compositor's lock is busy.
+            assert_eq!(leased.held_before_ms, 967);
             // Y=U=V=16: black luma, chroma at -112 each: G = 0.2132*112 +
             // 0.5329*112 = 83.6 (the float reference rounds to 84).
             assert_eq!(&leased.pixels()[..4], &[0, 84, 0, 255]);
@@ -2200,23 +2207,24 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
-        store.lock().unwrap().publish(
+        store.lock().unwrap().publish_with_metadata(
             42,
             16,
             8,
             CompositorPixelFormat::yuv420p_cpu_buffer(),
+            CompositorFrameExportHandle::default().with_held_before_ms(967),
             Instant::now(),
             vec![128; i420_len(16, 8)],
         );
         let service = Arc::new(PreviewCpuRingService::default());
         service.set_target_size(12, 6);
-        let mut facts = Some((Some(5000), 967));
+        let mut scene_revision = Some(5000);
         let (_, _owner) = service
             .open_with(
                 11,
                 Some(PixelDemand::new()),
                 Box::new(move || Some(store.clone())),
-                Some(Box::new(move |_| facts.take())),
+                Some(Box::new(move |_| scene_revision.take())),
                 None,
                 true,
             )
