@@ -13,7 +13,7 @@ import type {
   NativePreviewRealSurfacePresentRequest
 } from '../shared/native-preview-host-driver'
 import { normalizePreviewSurfaceBounds } from '../shared/native-preview-bounds'
-import { NativePreviewOwnGaps } from './native-preview-present-metrics'
+import { NativePreviewLatencies, NativePreviewOwnGaps } from './native-preview-present-metrics'
 
 type HelperChildProcess = Pick<
   ChildProcessWithoutNullStreams,
@@ -130,7 +130,7 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
   private suppressedPresentFailureCount = 0
   private readonly ownGaps = new NativePreviewOwnGaps()
   private presentIntervalsMs: number[] = []
-  private inputToPresentLatenciesMs: number[] = []
+  private readonly inputToPresentLatencies = new NativePreviewLatencies()
   private helperRoundTripMs: number[] = []
   private placementRoundTripMs: number[] = []
   private percentileMetricsCache: { computedAtMs: number; fields: NativePresentMetrics } | null =
@@ -182,7 +182,7 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
   resetMetrics(): void {
     this.ownGaps.reset()
     this.presentIntervalsMs = []
-    this.inputToPresentLatenciesMs = []
+    this.inputToPresentLatencies.reset()
     this.helperRoundTripMs = []
     this.percentileMetricsCache = null
   }
@@ -295,10 +295,7 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
     }
     const inputToPresentLatencyMs = nativeInputToPresentLatencyMs(request, nowMs)
     if (inputToPresentLatencyMs !== undefined) {
-      this.inputToPresentLatenciesMs.push(inputToPresentLatencyMs)
-      if (this.inputToPresentLatenciesMs.length > NATIVE_PRESENT_SAMPLE_LIMIT) {
-        this.inputToPresentLatenciesMs.shift()
-      }
+      this.inputToPresentLatencies.record(nowMs, inputToPresentLatencyMs)
     }
     // Percentiles feed the 250ms-cadence reports; sorting four sample arrays
     // for every 60Hz present recomputed them far past their consumption rate.
@@ -311,9 +308,9 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
         : (this.percentileMetricsCache = {
             computedAtMs: nowMs,
             fields: {
-              inputToPresentLatencyP50Ms: percentile(this.inputToPresentLatenciesMs, 0.5),
-              inputToPresentLatencyP95Ms: percentile(this.inputToPresentLatenciesMs, 0.95),
-              inputToPresentLatencyP99Ms: percentile(this.inputToPresentLatenciesMs, 0.99),
+              inputToPresentLatencyP50Ms: this.inputToPresentLatencies.percentile(0.5),
+              inputToPresentLatencyP95Ms: this.inputToPresentLatencies.percentile(0.95),
+              inputToPresentLatencyP99Ms: this.inputToPresentLatencies.percentile(0.99),
               nativePreviewHelperRoundTripP95Ms: percentile(this.helperRoundTripMs, 0.95),
               nativePreviewPlacementRoundTripP95Ms: percentile(this.placementRoundTripMs, 0.95),
               nativePreviewPresentRoundTripP95Ms: percentile(this.helperRoundTripMs, 0.95),
