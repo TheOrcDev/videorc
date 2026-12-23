@@ -162,7 +162,7 @@ try {
   }
   sessionActive = true
   await hydrateRendererActiveSession(smoke)
-  await enableCaptionsMidSession(smoke)
+  await setCaptionsMidSession(smoke, true)
 
   // Captions were OFF at start. The renderer toggle starts transcription
   // mid-session; a separate API retry is tested below.
@@ -558,6 +558,7 @@ try {
     )
   )
   await proveStreamOnlyMidSession(smoke, target)
+  await proveOffAndOnKeepsEveryLine(smoke, target)
 
   console.log(formatCaptionsLiveArtifactSummary(streamArtifact))
   console.log(formatCaptionsLiveArtifactSummary(captionedArtifact))
@@ -565,7 +566,7 @@ try {
   console.log(
     `Captions live smoke PASS — pre-controls PCM proved mute and +${gainDb}dB ordering, the renderer ` +
       `published captions to RTMP, microphone loss continued with padded silence, the original ` +
-      `recording stayed clean, and finalization produced ` +
+      `recording stayed clean, captions turned off and on again kept every line, and finalization produced ` +
       `both SRT and a captioned copy (${streamProbe.video.width}x${streamProbe.video.height}, ` +
       `${streamProbe.format.durationSeconds.toFixed(2)}s stream). ` +
       `Evidence: ${outputDirectory}`
@@ -639,18 +640,18 @@ async function gpuiCaptionsPlatformReason(smoke) {
   }
 }
 
-async function enableCaptionsMidSession(smoke) {
+async function setCaptionsMidSession(smoke, on) {
   if (gpuiApp) {
     const ui = createUiDriver(smoke)
     await ui.openTab('captions', { waitFor: { id: 'captions-enabled' } })
-    if (!(await ui.isChecked({ id: 'captions-enabled' })))
+    if ((await ui.isChecked({ id: 'captions-enabled' })) !== on)
       await ui.click({ id: 'captions-enabled' })
     return
   }
   await smokeCommand(smoke, 'eval-js', {
     code: `
       if (!window.__videorcSmokeSetCaptionsEnabled) throw new Error('Caption toggle is unavailable.')
-      window.__videorcSmokeSetCaptionsEnabled(true)
+      window.__videorcSmokeSetCaptionsEnabled(${on})
       return true
     `
   })
@@ -686,7 +687,7 @@ async function proveStreamOnlyMidSession(smoke, target) {
       code: 'return await window.__videorcSmokeHydrateRecordingStatus()'
     })
   await sleep(baselineMs)
-  await enableCaptionsMidSession(smoke)
+  await setCaptionsMidSession(smoke, true)
   await waitForCaptionStatus(backend, (status) => status.transport === 'chunked')
   await request(backend, timeoutMs, 'audio.processing.update', {
     sessionId: started.sessionId,
@@ -708,6 +709,80 @@ async function proveStreamOnlyMidSession(smoke, target) {
     `Stream-only captions OFF → ON at 30 fps: ${formatCaptionsLiveArtifactSummary(artifact)}`
   )
   return artifact
+}
+
+/**
+ * Captions on, off and on again in one recording, on the fast stream: two
+ * caption tasks, whose streams name their first line alike. The subtitles must
+ * hold both lines, in order (up to 0.39.13 the second took the first's place).
+ */
+async function proveOffAndOnKeepsEveryLine(smoke, target) {
+  const lines = ['FIRST LINE BEFORE CAPTIONS WENT OFF', 'SECOND LINE AFTER CAPTIONS CAME BACK']
+  fake.state.realtimeAvailable = true
+  fake.state.realtimeFinals.push(...lines)
+  const streamsBefore = fake.state.realtimeConnections
+  await seedRendererCaptionsProfile(smoke)
+  await waitForCaptionStatus(backend, (status) => status.state === 'idle')
+  const { capabilityId: outputDirectoryCapability } = await smokeCommand(
+    smoke,
+    'authorize-smoke-resource',
+    { kind: 'output-directory', path: outputDirectory }
+  )
+  listener = spawnRtmpListener(target, join(outputDirectory, 'captions-off-and-on.flv'))
+  await sleep(listenerBindMs)
+  assertListenerRunning(listener)
+  const started = await request(
+    backend,
+    timeoutMs,
+    'session.start',
+    sessionParams({ target, outputDirectoryCapability })
+  )
+  if (started.state !== 'recording')
+    throw new Error(`Expected record+stream: ${JSON.stringify(started)}`)
+  sessionActive = true
+  await hydrateRendererActiveSession(smoke)
+  await request(backend, timeoutMs, 'audio.processing.update', {
+    sessionId: started.sessionId,
+    microphoneGainDb: gainDb,
+    microphoneMuted: false
+  })
+  for (const [index, line] of lines.entries()) {
+    if (index > 0) {
+      await setCaptionsMidSession(smoke, false)
+      await waitForCaptionStatus(backend, (status) => status.desiredEnabled === false)
+      await sleep(baselineMs)
+    }
+    await setCaptionsMidSession(smoke, true)
+    await waitForCaptionStatus(backend, (status) => status.desiredEnabled === true)
+    await injectPreControlsPcm(smoke, started.sessionId)
+    await waitFor(
+      () => observed.updates.some((update) => update.kind === 'final' && update.text === line),
+      Math.min(timeoutMs, 30_000),
+      `the caption "${line}"`
+    )
+  }
+  const streams = fake.state.realtimeConnections - streamsBefore
+  if (streams !== lines.length)
+    throw new Error(`Captions off and on opened ${streams} streams, not ${lines.length}.`)
+  const stopRequestedAt = Date.now()
+  const stopped = await request(backend, timeoutMs, 'session.stop', {})
+  sessionActive = false
+  await stopRtmpListener(listener)
+  const recordingPath = await resolveFinalRecordingPath({
+    started,
+    stopped,
+    recordingStatusEvents: observed.recordingStatuses,
+    healthEvents: observed.healthEvents,
+    stopRequestedAt,
+    timeoutMs
+  })
+  const srtPath = replaceExtension(recordingPath, '.srt')
+  await waitFor(() => existsSync(srtPath), timeoutMs, 'the subtitles after captions off and on')
+  const srt = readFileSync(srtPath, 'utf8')
+  const [first, second] = lines.map((line) => srt.indexOf(line))
+  if (first < 0 || second < first)
+    throw new Error(`Captions off and on lost a line in ${srtPath}: ${JSON.stringify(srt)}`)
+  console.log(`Captions ON, OFF, ON in one recording: both lines in ${srtPath}`)
 }
 
 async function seedRendererCaptionsProfile(smoke, recordEnabled = true) {
