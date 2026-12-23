@@ -4299,6 +4299,122 @@ mod tests {
             .expect("preview surface lifecycle available");
     }
 
+    async fn live_test_surface(state: &AppState) {
+        create_preview_surface(
+            state.clone(),
+            PreviewSurfaceCreateParams {
+                bounds: bounds(640.0, 360.0),
+                target_fps: 60,
+                source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+    }
+
+    /// What the app does by itself once a take ended: its Preview commits the
+    /// Studio's scene again.
+    async fn commit_the_studio_scene_again(state: &AppState) {
+        let sources = crate::protocol::SourceSelection {
+            screen_id: None,
+            window_id: None,
+            camera_id: None,
+            microphone_id: None,
+            test_pattern: true,
+        };
+        crate::live_layout::commit_idle_scene_with_layout(
+            state,
+            &crate::scene::default_scene(),
+            crate::protocol::default_layout_settings(),
+            None,
+            &sources,
+        )
+        .await
+        .expect("the idle scene commits");
+    }
+
+    /// The live surface's own run, producing frames for the Preview.
+    async fn wait_for_the_idle_preview(state: &AppState) {
+        let running = async {
+            loop {
+                let compositor = compositor_status(state).await;
+                let surface_run_id = state.preview_surface.lock().await.run_id.clone();
+                if surface_run_id.is_some()
+                    && surface_run_id == compositor.run_id
+                    && compositor.state == CompositorState::Live
+                    && compositor.frame_pipeline.consumer.as_deref() == Some("native-preview")
+                    && compositor.frames_rendered > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the idle Preview's compositor runs again");
+    }
+
+    fn assert_no_restore_warning(state: &AppState) {
+        let logs = state.recent_logs(50);
+        assert!(
+            !logs.iter().any(|log| log.level == "warn"
+                && (log.message.contains("was not restored on its reservation")
+                    || log.message.contains("no proven live compositor"))),
+            "a restore that only waits for the capture is no warning: {logs:?}"
+        );
+    }
+
+    /// W104: at the end of a Windows D3D11 take the monitor restores the
+    /// Preview while the take still holds its capture permit. With Clips off
+    /// no session follows, and nothing started the Preview's compositor again.
+    #[tokio::test]
+    async fn the_idle_preview_runs_again_once_a_d3d11_take_lets_go_of_the_capture() {
+        let state = test_state();
+        live_test_surface(&state).await;
+        let take = state.ffmpeg_work.begin_capture_when_available().await;
+        let suspension = suspend_preview_compositor_for_d3d11(&state, 61)
+            .await
+            .expect("live preview owns a suspendable compositor");
+
+        // The Windows monitor's order: restore, then the take is dropped.
+        suspension.restore().await;
+        assert!(
+            compositor_status(&state).await.run_id.is_none(),
+            "the take still owns the compositor"
+        );
+        drop(take);
+        commit_the_studio_scene_again(&state).await;
+
+        wait_for_the_idle_preview(&state).await;
+        assert_no_restore_warning(&state);
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
+    /// The Preview opened during a take has no suspension to restore.
+    #[tokio::test]
+    async fn a_preview_opened_during_a_take_runs_once_the_take_ends() {
+        let state = test_state();
+        let take = state.ffmpeg_work.begin_capture_when_available().await;
+        assert!(
+            suspend_preview_compositor_for_d3d11(&state, 62)
+                .await
+                .is_none()
+        );
+        live_test_surface(&state).await;
+        assert!(compositor_status(&state).await.run_id.is_none());
+        drop(take);
+        commit_the_studio_scene_again(&state).await;
+
+        wait_for_the_idle_preview(&state).await;
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
     #[tokio::test]
     async fn stale_d3d11_reservation_on_a_destroyed_surface_does_not_start_a_compositor() {
         // The fallback is for a LIVE surface only: a destroyed surface must
