@@ -21,10 +21,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Fast build profile, as CI's sentinel
+      - name: Line tables only; the backend optimised, as the repo has it
         run: |
           mkdir -p "$HOME/.cargo"
-          printf '[profile.dev]\ndebug = "line-tables-only"\n[profile.dev.package.videorc-backend]\nopt-level = 0\n' >> "$HOME/.cargo/config.toml"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust
