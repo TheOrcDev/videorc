@@ -523,6 +523,14 @@ impl PlaybackElement {
         Ok(())
     }
 
+    /// Wayland positions take effect on the parent window's next commit.
+    #[cfg(target_os = "linux")]
+    pub fn watch_wayland_parent_redraw(&self, tx: tokio::sync::mpsc::Sender<()>) {
+        if let Some(presenter) = &self.presenter {
+            presenter.watch_parent_redraw(tx);
+        }
+    }
+
     /// Windows: the mailbox of frames for the slot. The app sets its waker
     /// before [`Self::attach`] and paints [`gpui_image::Presenter::take_latest`]
     /// on each wake; a hidden or unplaced slot is never woken for.

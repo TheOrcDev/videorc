@@ -1340,6 +1340,7 @@ mod wayland {
                 self.state.slots = slots;
                 self.pool = Some(pool);
                 self.ring_ready = true;
+                self.sync_position_for_ring();
                 return Ok(());
             }
             let pool_len = i32::try_from(info.total_bytes).map_err(|_| {
@@ -1368,7 +1369,29 @@ mod wayland {
             self.state.slots.pins = Some(pins);
             self.pool = Some(pool);
             self.ring_ready = true;
+            self.sync_position_for_ring();
             Ok(())
+        }
+
+        /// After a ring attaches (possibly with a new aspect ratio), update
+        /// the subsurface position right away and ask the parent window to
+        /// commit it, so the first frame of a different-shaped recording
+        /// never flashes at the previous recording's offset.
+        fn sync_position_for_ring(&mut self) {
+            let Some(placement) = self.placement else {
+                return;
+            };
+            if !placement.rect.is_non_empty() {
+                return;
+            }
+            if self.mapping.can_present() {
+                self.apply_visible_placement(placement, false);
+            } else {
+                let rect = super::contain_for_frame(placement.rect, self.frame_size());
+                self.subsurface
+                    .set_position(rect.x.round() as i32, rect.y.round() as i32);
+                self.parent_redraw_pending = true;
+            }
         }
 
         fn clear_ring(&mut self, retain_picture: bool) {
