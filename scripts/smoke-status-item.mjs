@@ -26,7 +26,10 @@
 //
 // macOS only: Windows and Linux have no menu bar item yet, so the smoke SKIPs
 // there naming why. It never goes live and never opens a real camera or
-// microphone. Isolated temporary profile; only the app's own PIDs are reaped.
+// microphone, nor a real display: the profile's scenes all show the test
+// pattern before the app starts, and the smoke stops before any click or
+// Record while a scene or a picked source is anything else. Isolated temporary
+// profile; only the app's own PIDs are reaped.
 //
 //   pnpm smoke:status-item [-- --out <dir>] [-- --debug] [-- --hold]
 //
@@ -45,7 +48,13 @@ import { launchDevApp } from './lib/app-launcher.mjs'
 import { enableTestPattern } from './lib/gpui-preview-probe.mjs'
 import { readGpuiStatusBar } from './lib/gpui-status-bar.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
-import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
+import { ALLOW_REAL_DEVICES_ENV, realDevicesAllowed } from './lib/smoke-fixture-devices.mjs'
+import {
+  MENU_SCENES,
+  menuProblems,
+  realSourceProblem,
+  seedMenuProfile
+} from './lib/status-item-smoke.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -126,13 +135,29 @@ function waitForExit(child, timeoutMs) {
   })
 }
 
-/** `--hold`: the app stays as it is, for a person to look, until Enter. */
-const holdForEyes = async (what) => {
+/**
+ * `--hold`: the app stays as it is, for a person to look, until Enter. The run
+ * ends at once if `check` throws meanwhile (a real source was picked).
+ */
+const holdForEyes = async (what, check) => {
   if (!values.hold) return
   console.log(`\nHOLD ${what}. Leave it as you found it, then press Enter.`)
+  let holding = true
   process.stdin.resume()
-  await new Promise((done) => process.stdin.once('data', done))
-  process.stdin.pause()
+  const entered = new Promise((done) => process.stdin.once('data', done))
+  const watched = (async () => {
+    while (holding) {
+      await check()
+      await sleep(500)
+    }
+  })()
+  try {
+    await Promise.race([entered, watched])
+  } finally {
+    holding = false
+    process.stdin.pause()
+  }
+  await watched
 }
 
 const stateDir = mkdtempSync(join(tmpdir(), 'smoke-status-item-'))
@@ -252,6 +277,11 @@ process.on('SIGTERM', interrupt)
 process.on('SIGHUP', interrupt)
 
 try {
+  assert.ok(
+    !realDevicesAllowed(),
+    `this smoke uses test sources only; unset ${ALLOW_REAL_DEVICES_ENV} to run it`
+  )
+  await seedMenuProfile(profileDir)
   app = await launchDevApp({
     onSpawn: (pid) => {
       spawnedPid = pid
@@ -267,9 +297,9 @@ try {
       VIDEORC_PREMIUM_FEATURES: 'basic',
       VIDEORC_FIXTURE_CAMERA: join(repo, 'scripts', 'fixtures', 'camera-background'),
       // The dev app has no microphone grant; never a real microphone in a smoke.
+      // The engine opens none at all, so a Record also drops the one picked.
       VIDEORC_SMOKE_DISABLE_NATIVE_MICROPHONE: '1',
-      // Lists the synthetic microphone S9 picks: one that is not listed is
-      // dropped at the next Record.
+      // Lists the synthetic microphone S9 picks.
       VIDEORC_CAPTION_CONTRACT_TEST: '1'
     },
     timeoutMs: 180_000,
@@ -291,8 +321,20 @@ try {
   })
 
   const smokeConn = app.connections['preview-motion-ready']
-  const smokeCommand = (command, params = {}, timeoutMs = 30_000) =>
+  const send = (command, params = {}, timeoutMs = 30_000) =>
     requestSmokeCommand(smokeConn, command, params, { timeoutMs })
+  /** Throws while the app could capture something real. */
+  const testSourcesOnly = async (before) => {
+    const problem = realSourceProblem(await send('studio-scenes-state'), await send('studio-state'))
+    assert.equal(problem, null, `STOPPED before ${before}: ${problem}`)
+  }
+  // Every click in the menu and every Record goes through here.
+  const smokeCommand = async (command, params, timeoutMs) => {
+    if (command === 'status-item-activate' || command === 'studio-record') {
+      await testSourcesOnly(params?.title ? `"${params.title}"` : command)
+    }
+    return send(command, params, timeoutMs)
+  }
   const ui = createUiDriver(smokeConn, { app: 'gpui' })
 
   /** Polls `read` until `pred` holds; the timeout names the last answer. */
@@ -356,8 +398,8 @@ try {
     'the main window'
   )
 
-  // The dev app has no Screen Recording grant: the synthetic test pattern is
-  // the scene's source so Record can start (as probe:library-player does).
+  // The synthetic test pattern is the scene's source, so Record can start
+  // without a Screen Recording grant (as probe:library-player does).
   // The Clips buffer (which may start at launch) is off so every phase read
   // below is the recording's, never the buffer's. The switch is saved off
   // first: the launch's own arming reads it from the backend's first
@@ -367,6 +409,12 @@ try {
   })
   await smokeCommand('studio-replay-buffer', { armed: false })
   await enableTestPattern(smokeCommand)
+  await until(
+    () => testSourcesOnly('the first check').then(() => true),
+    (ready) => ready,
+    'the profile to hold test sources only',
+    10_000
+  )
   // Idle and staying so: a buffer start already sent ends only after it lands.
   await waitSteadyIdle('an idle session at launch')
 
@@ -383,24 +431,29 @@ try {
     true,
     'the idle picture must be the SF Symbol (macOS 12+); false means the words fallback ran'
   )
-  assert.equal(primary(item).command, 'record', '"Start recording" runs Record')
-  for (const [title, command] of [
-    ['Open Videorc', 'openVideorc'],
-    ['Quit Videorc', 'quit']
-  ]) {
-    const row = entry(item, title)
-    assert.ok(row, `the menu must have "${title}"; got ${JSON.stringify(item.entries)}`)
-    assert.equal(row.enabled, true, `"${title}" must be enabled`)
-    assert.equal(row.command, command, `"${title}" must run ${command} through our own target`)
+  // Every row, in order, runs its own command through our target and selector
+  // (a nil target would read null here); no microphone is picked, Clips is off
+  // and nothing is recorded yet, so their rows are left out.
+  const expectMenu = async (expected, label) => {
+    try {
+      return await waitItem((i) => menuProblems(i.entries, expected).length === 0, label, 10_000)
+    } catch (error) {
+      assert.deepEqual(menuProblems((await itemState()).entries, expected), [], label)
+      throw error
+    }
   }
-  // Every enabled entry has our target and selector (a nil target would read null here).
-  // A row that opens a list runs nothing itself; the rows in its list do.
-  const clickable = entries(item).flatMap((e) => (e.entries ? entries(e) : [e]))
-  for (const row of clickable.filter((e) => e.enabled)) {
-    assert.ok(row.command, `the enabled entry "${row.title}" has no command of ours`)
-  }
-  assert.ok(entry(item, 'Switch scene')?.entries?.length > 1, '"Switch scene" must list the scenes')
-  assert.equal(item.entries.at(-1)?.title, 'Quit Videorc', '"Quit Videorc" is the last entry')
+  item = await expectMenu(
+    [
+      ['Start recording', 'record'],
+      ['Hide screen', 'hideScreen'],
+      ['Switch scene', MENU_SCENES],
+      ['Open Videorc', 'openVideorc'],
+      ['Open Notes', 'openNotes'],
+      ['Open Stream Manager', 'openStreamManager'],
+      ['Quit Videorc', 'quit']
+    ],
+    'the rows of a fresh profile, each with its own command'
+  )
   const words = (await readGpuiStatusBar(ui, smokeCommand)).words
   item = await waitItem(
     (i) => statusLine(i)?.title === words,
@@ -535,6 +588,12 @@ try {
     assert.ok(idle(still), 'a menu opened on Stop recording must not start one')
     await new Promise((resolve) => setTimeout(resolve, 200))
   }
+  // The only recording so far has just ended: it is the last one, though the
+  // Studio's session still names it.
+  await waitItem(
+    (i) => entry(i, 'Show last recording')?.enabled === true,
+    '"Show last recording" for the recording that just ended'
+  )
   await smokeCommand('studio-record')
   await waitItem(
     (i) => reads(i, { icon: 'recording', title: 'Stop recording' }),
@@ -582,49 +641,27 @@ try {
   )
 
   // ── S9: the quick actions and the doors (W62), the main window still
-  // closed. Fixture sources only: the synthetic microphone, the fixture
-  // camera (the copied scene shows one, and a switch to it is refused while
-  // Camera is off), the test pattern and copies of the profile's own scene.
-  // "Show last recording" is read, never clicked: it would open Finder. ──
+  // closed. Test sources only: the synthetic microphone, and the profile's own
+  // scenes, which show the test pattern. "Show last recording" is read, never
+  // clicked: it would open Finder. ──
   const row = (title) => (i) => entry(i, title)
   const activate = (title, phase) =>
     smokeCommand('status-item-activate', { title, ...(phase ? { phase } : {}) })
   await smokeCommand('select-microphone-device', {
     microphoneId: 'microphone:coreaudio:4294967295'
   })
-  await smokeCommand('select-camera-device', { cameraId: FIXTURE_CAMERA_ID })
-  const seeded = (await smokeCommand('studio-scenes-state')).library?.[0]
-  assert.ok(seeded, 'the fresh profile must hold a scene to copy')
-  await smokeCommand('studio-scene-insert', {
-    scenes: ['Menu one', 'Menu two'].map((name, index) => ({
-      ...seeded,
-      id: `menu-scene-${index}`,
-      name
-    }))
-  })
-  item = await waitItem(
-    (i) =>
-      row('Mute microphone')(i) &&
-      row('Switch scene')(i) &&
-      row('Show last recording')(i)?.enabled === true,
-    'the quick actions, and the finished recording'
-  )
-  const order = entries(item).map((e) => e.title)
-  assert.deepEqual(
-    order.slice(1),
-    [
-      'Start recording',
-      'Hide screen',
-      'Mute microphone',
-      'Switch scene',
-      'Open Videorc',
-      'Open Notes',
-      'Open Stream Manager',
-      'Show last recording',
-      'Quit Videorc'
-    ],
-    'the menu, with Clips off (no "Save clip")'
-  )
+  const fullMenu = [
+    ['Start recording', 'record'],
+    ['Hide screen', 'hideScreen'],
+    ['Mute microphone', 'muteMicrophone'],
+    ['Switch scene', MENU_SCENES],
+    ['Open Videorc', 'openVideorc'],
+    ['Open Notes', 'openNotes'],
+    ['Open Stream Manager', 'openStreamManager'],
+    ['Show last recording', 'showLastRecording'],
+    ['Quit Videorc', 'quit']
+  ]
+  item = await expectMenu(fullMenu, 'the menu, with Clips off (no "Save clip")')
 
   // Mute, then unmute: the tick follows, from the menu and from elsewhere.
   assert.equal((await activate('Mute microphone')).command, 'muteMicrophone')
@@ -670,7 +707,8 @@ try {
     'the tick on the scene the menu chose'
   )
   const onStream = (await smokeCommand('studio-scenes-state')).onStreamId
-  assert.equal(onStream, 'menu-scene-1', 'the Studio must be on the scene the menu chose')
+  assert.equal(onStream, 'menu-scene-2', 'the Studio must be on the scene the menu chose')
+  await testSourcesOnly('going on after the scene switch')
   await mainHidden('the quick actions')
 
   // Each window comes to the front with the app, and only it: with the main
@@ -698,19 +736,24 @@ try {
 
     // The main window open: the window asked for comes over it. Whether the main
     // one stays behind another app is a check by hand: it was just raised here.
+    // Read by the windows' order: "Open Videorc" may leave the keyboard in the
+    // window that had it.
+    const order = (i, window) => i.app.order.indexOf(window?.number)
+    const mainOf = (i) => i?.app?.windows?.find((w) => w.visible && w.title.endsWith('Videorc'))
+    const inFrontOf = (i, front, behind) => {
+      const [at, below] = [order(i, front), order(i, behind)]
+      return at >= 0 && below >= 0 && at < below
+    }
     await activate('Open Videorc')
-    const before = await waitItem(
-      (i) => i?.app?.windows?.some((w) => w.key && !['Notes', 'Stream Manager'].includes(w.title)),
-      'the main window in front'
+    await waitItem(
+      (i) => i?.app?.active === true && inFrontOf(i, mainOf(i), windowNamed(i, name)),
+      `the main window in front of ${name}`
     )
-    const main = before.app.windows.find((w) => w.key)
     await activate(title)
-    const after = await waitItem((i) => inFront(i, name), `"${title}" over the main window`)
-    const order = after.app.order
-    const at = order.indexOf(windowNamed(after, name).number)
-    const mainAt = order.indexOf(main.number)
-    assert.ok(at >= 0 && mainAt >= 0, `${name} and the main window must both be on screen`)
-    assert.ok(at < mainAt, `${name} must be in front of the main window`)
+    await waitItem(
+      (i) => inFront(i, name) && inFrontOf(i, windowNamed(i, name), mainOf(i)),
+      `"${title}" to bring ${name} in front of the main window`
+    )
     await smokeCommand('os-integration-parity-seed', { closeMain: true })
     await until(
       () => smokeCommand('main-window-state'),
@@ -719,12 +762,15 @@ try {
     )
   }
   await smokeCommand('notes-window-close')
-  await holdForEyes('idle: the menu, a recording from it, the windows, the keyboard and VoiceOver')
+  await holdForEyes(
+    'idle: the menu, a recording from it, the windows, the keyboard and VoiceOver',
+    () => testSourcesOnly('going on: end of the hold')
+  )
   await waitStudio(idle, 'idle again before the next step')
   pass(
     'S9',
     'Quick actions and doors',
-    `${order.slice(1).join(' · ')}; tick, hide and show, scenes and both windows, with the main window closed throughout`
+    `${fullMenu.map(([title]) => title).join(' · ')}; tick, hide and show, scenes and both windows, with the main window closed throughout`
   )
 
   // ── S6: on air, "End livestream" asks and never ends it silently ──
@@ -749,7 +795,10 @@ try {
       `the status line "${statusLine(item).title}" must say On air`
     )
     assert.equal(item.accessibilityLabel, 'Videorc, On air')
-    await holdForEyes('on air (a seeded session, nothing is sent): the menu, without ending it')
+    await holdForEyes(
+      'on air (a seeded session, nothing is sent): the menu, without ending it',
+      () => testSourcesOnly('going on: end of the hold')
+    )
     const ended = await smokeCommand('status-item-activate', { title: 'End livestream' })
     assert.equal(ended.command, 'stop', `"End livestream" ran ${JSON.stringify(ended)}`)
     await until(
