@@ -21,6 +21,12 @@
   S6's sherpa-onnx), a model downloader (274 D7), a camera frame reader
   (275 S1, 276 C2, 277 B2) and on-device speech (274 S6). This plan owns
   them once.
+- **F5, on-device speech, was stopped by the owner on 2026-12-23. Don't
+  start it again without a new decision.** The two models measured on Linux
+  found 208 and 172 of 220 test phrases, and the better one (188 MB) was
+  trained on GigaSpeech, whose terms limit its recordings to non-commercial
+  research. [Plan 274 S6](274-say-it-see-it.md#slice-s6--on-device-hearing-stopped)
+  has the details. Speech stays on the gateway.
 - **State:** PLANNED 2026-12-20. Research and plan only; no product code.
   D1-D4 are TAKEN AS DEFAULTS 2026-12-20: the owner closed the decision
   page (Q404-Q407) without choosing, so each recommended answer stands
@@ -53,7 +59,7 @@ giving boxes, head turn and keypoints inside the process only. **F3a** one
 ONNX Runtime for Windows and Linux, shipped and signed with the app and
 loaded only from beside the backend; **F3b** a model store that downloads larger models on first use from our own
 release storage and checks each against a checksum built into the app.
-**F5** `local_stt`: on-device speech on the same microphone tap captions
+**F5** (stopped) `local_stt`: on-device speech on the same microphone tap captions
 use, giving partial words within a second, word times where the engine
 gives them, and phrase starts, so Say it see it, B-cam's
 auto cuts and later voice markers and offline captions share one engine.
@@ -68,7 +74,7 @@ auto cuts and later voice markers and offline captions share one engine.
 | F3a ONNX Runtime                    | 258 S10/S11 (selfie segmentation), 274 S5 (PP-OCRv5 on Linux), 275 R1 (hand landmarker off macOS), 276 C4, 277 B5, F4, F5                            |
 | F3b model store                     | 274 S5 (OCR models), 275 R1 (hand model), F5 (speech model)                                                                                          |
 | F4 `camera_face`, Windows and Linux | 276 C4 (replaces `Windows.Media.FaceAnalysis` and `tract-onnx` YuNet), 277 B5 (replaces BlazeFace)                                                   |
-| F5 `local_stt`                      | 274 S6 (replaces its own sherpa-onnx bundle and `say_point_listen.rs`), 277 B4 (phrase starts, not typing), later voice markers and offline captions |
+| F5 `local_stt` (stopped)            | 274 S6 (replaces its own sherpa-onnx bundle and `say_point_listen.rs`), 277 B4 (phrase starts, not typing), later voice markers and offline captions |
 
 Each of those plans says "depends on plan 278 Fn" in its slice; their
 threads update their own plans.
@@ -282,7 +288,10 @@ roll, pitch, keypoints5, landmarks: Option<…> }] }`, coordinates
 - **Budget**: p95 15 ms or less per detection at 320 px on Warchief's CPU
   and on a mid-range Windows laptop; at most 3 % of one core at 10 Hz.
 
-### F5: `local_stt`, on-device speech behind `captions.rs`
+### F5: `local_stt`, on-device speech behind `captions.rs` (stopped)
+
+> **Stopped by the owner on 2026-12-23** (see [Status](#status)). Kept as a
+> record of the design; none of it is on main.
 
 - **What its users need** (and nothing more): English, a short grammar of
   pointing phrases and names (plan 274), phrase starts that are not typing
@@ -365,7 +374,7 @@ estimated }`, times on the session timeline. A subscriber can ask for
 | F2/F4 `camera_face`          | F2, Vision, landmarks                                         | F4, YuNet, five keypoints                                             | F4, YuNet, five keypoints                   |
 | F3a ONNX Runtime             | None (D3)                                                     | Built from source, static CRT, signed by us, loaded by path           | Microsoft's release, glibc-checked, by path |
 | F3b model store and Settings | Yes (for any future large Core ML model)                      | Yes                                                                   | Yes                                         |
-| F5 `local_stt`               | macOS 26+: SpeechAnalyzer (12.0 floor kept); older: none (D4) | sherpa-onnx streaming Zipformer + Silero on F3a                       | Same                                        |
+| F5 `local_stt` (stopped)     | macOS 26+: SpeechAnalyzer (12.0 floor kept); older: none (D4) | sherpa-onnx streaming Zipformer + Silero on F3a                       | Same                                        |
 
 ## Owner decisions
 
@@ -397,8 +406,7 @@ Battle order:
    Windows and Linux; D1). Size S-M.
 6. F4 `camera_face` on Windows and Linux (F1 camera side, F3a; YuNet is
    bundled, so not F3b). Size S.
-7. F5 `local_stt` (F3a and F3b for Windows and Linux; D4). Size M-L,
-   starts with a two-day spike.
+7. F5 `local_stt`: **stopped by the owner, 2026-12-23**.
 8. F6 One build and one smoke per platform on main (all merged).
 
 ## Slice F1 — Frame reader, camera side
@@ -548,7 +556,12 @@ Windows box, as in F2, with `pnpm perf:gpui` within budget on Warchief; per
 AGENTS.md, Windows process tests run 25 times.
 **Out of scope:** Windows Studio Effects' own framing; NPU paths.
 
-## Slice F5 — `local_stt`
+## Slice F5 — `local_stt` (stopped)
+
+> **Stopped by the owner on 2026-12-23. Don't build it.** Its spike ran on
+> Linux: 208 of 220 phrases found with the 188 MB model, 172 with the 73 MB
+> one, and an unclear licence for the better one (GigaSpeech). See
+> [Plan 274 S6](274-say-it-see-it.md#slice-s6--on-device-hearing-stopped).
 
 **Goal:** on-device phrases and partial words within 1 s, with word times
 where the engine gives them, one engine for every feature that listens.
@@ -601,7 +614,7 @@ their own plans); languages other than English.
 box (the packaged app, so the package gates run); `pnpm smoke:camera-vision`
 (all steps that apply); `pnpm smoke:camera-background -- --effect all`
 (F1 beside the effect stage); `pnpm perf:gpui` with no subscriber and with
-a face and a speech subscriber.
+a face subscriber.
 **Done when:** all green or a named reason per box; then plans 274-277's
 dependent slices may start on it.
 

@@ -1,6 +1,6 @@
 # Plan 274: Say it, see it
 
-> **Executor instructions**: this is a plan. Nothing here is built yet. Work
+> **Executor instructions**: [Status](#status) says what is built. Work
 > the slices in [Slices](#slices) in order. Each slice names its **Prove it**
 > check. PRs are drafts until their batch is done; one PR per area
 > (`AGENTS.md` batching rules apply, and go into any brief handed to a
@@ -15,7 +15,13 @@
   idea: while live or recording, the creator says "the error at the bottom"
   or "look at this button", and a circle, highlight or zoom lands on that spot
   for viewers.
-- **State:** DECIDED 2026-12-20, no code. The owner answered all eight
+- **S6, on-device hearing, was stopped by the owner on 2026-12-23. Don't
+  start it again without a new decision.** Point keeps hearing through
+  Sidekick's cloud stream: Premium, signed in, as shipped in 0.39.12. The
+  measurements and the licence reason are in
+  [Slice S6](#slice-s6--on-device-hearing-stopped).
+- **State:** DECIDED 2026-12-20; S1 to S5 are built and on main. The owner
+  answered all eight
   questions on the plan's Live page, each with the recommended choice (see
   [Owner decisions](#owner-decisions)); the slices are written for them.
   None conflicts with plan 278 (checked against 278 `399c46127`, which
@@ -34,7 +40,7 @@
   - **278 F3a, one ONNX Runtime** (`ml_runtime.rs`) and **278 F3b, the
     model store** (`model_store.rs`, checksummed first-use downloads):
     S5's PP-OCRv5 on Linux.
-  - **278 F5, `local_stt`** (`local_stt/` behind `captions.rs`): S6.
+  - **278 F5, `local_stt`**, was for S6. Both are stopped.
   - S1 to S3 need nothing from 278.
 - **Route:** Orchestrator, then Implementation (recording-studio area for
   the compositor mark, app area for the controls), Claude Hub Opus. Review by
@@ -116,11 +122,11 @@ none of its own:
 | **F1, screen side** | `screen_frames.rs`: `read_latest_screen(max_side)`, one frame on demand, refused with `Hidden` while Hide screen is on; a macOS zero-copy `RetainedPixelBuffer` / `RetainedIoSurface`, the Windows `d3d11_frame_store` texture read on its device's own thread through a staging copy (or CPU bytes on the CPU bridge), Linux CPU BGRA | S4 (macOS) and S5 (Windows, Linux): the screen frame for OCR |
 | **F3a**             | One ONNX Runtime (`ml_runtime.rs`), built, signed and loaded by path on Windows, glibc-checked on Linux                                                                                                                                                                                                                                | S5: PP-OCRv5 on Linux, one runtime in the app                |
 | **F3b**             | The model store (`model_store.rs`): checksummed first-use downloads and its Settings list                                                                                                                                                                                                                                              | S5: the PP-OCRv5 detection and recognition models (D7)       |
-| **F5**              | `local_stt/`, the provider beside the gateway's in `captions.rs`: macOS 26 `SpeechAnalyzer`; on Windows and Linux a sherpa-onnx streaming Zipformer transducer on F3a, its model from F3b, words marked `timing: exact` or `timing: estimated`                                                                                         | S6: the pointing grammar subscribes to its `Words` events    |
+| **F5**              | `local_stt/`, on-device speech: stopped by the owner on 2026-12-23                                                                                                                                                                                                                                                                     | Nothing (it was for S6)                                      |
 | F2, F4              | `camera_face`                                                                                                                                                                                                                                                                                                                          | Not used: this feature reads the screen, not the camera      |
 
 If plan 278 is late, S1 to S3 still ship; S4 waits only for F1's screen
-side, S5 for F1's screen side, F3a and F3b, S6 for F5.
+side, S5 for F1's screen side, F3a and F3b.
 
 ## What the creator gets
 
@@ -155,11 +161,8 @@ side, S5 for F1's screen side, F3a and F3b, S6 for F5.
   Highlight, Zoom), Hold (2, 3, 5 s), Listen for (Pointing phrases only;
   Pointing and names), a "What you can say" list, and the honest line when
   it can't run. While a mark is up, a "Pointing" chip in the status bar.
-- **Free and offline later (S6):** on-device hearing (plan 278's
-  `local_stt`: macOS 26 Speech, a small model on Linux and Windows) removes the gateway and the
-  Premium gate from this feature (D5). On macOS 25 and older, which have no
-  on-device speech (plan 278 D4), voice stays on Sidekick's stream and
-  stays Premium; the Point here key is free everywhere from S1.
+- **Saying it is Premium and needs the cloud**; the Point here key is free
+  everywhere from S1. Free, offline hearing (S6) was stopped.
 
 ## How it works
 
@@ -315,8 +318,8 @@ middle`.
 ### 5. Privacy
 
 - **Nothing new leaves the computer in S1 to S7.** Hearing in S1 is the
-  existing Sidekick stream (Premium users already opted in); OCR, accessibility
-  and on-device hearing run locally. OCR text lives in memory for one match
+  existing Sidekick stream (Premium users already opted in); OCR and
+  accessibility run locally. OCR text lives in memory for one match
   and is dropped; it is never logged, stored, sent to Sidekick, or shown.
   The status line shows only the spoken words ("Didn't find 'Save'").
 - **Hide screen:** no reads and no marks while hidden; a mark on screen when
@@ -338,7 +341,7 @@ middle`.
 | Grammar                | Each transcript part             | Microseconds                                                                                                                                |
 | Mark draw              | Only while a mark is up          | One cached bitmap blit per leg; under 0.3 ms on CPU at 1080p; Linux GLES falls to the CPU path while it is up                               |
 | OCR                    | Once per name phrase             | macOS under 150 ms on a cropped area; Windows under 100 ms; Linux under 400 ms on a laptop CPU, at low priority, never on the render thread |
-| On-device hearing (S6) | While the feature is on          | Plan 278's `local_stt` budget, measured there on Warchief and a Mac while encoding 1080p60; this plan adds only the grammar                 |
+| On-device hearing (S6) | Stopped                          | None                                                                                                                                        |
 | Semantic model (S8)    | Once per phrase                  | Research: a 2B model is seconds per query and a multi-GB download                                                                           |
 
 `pnpm perf:gpui` with the feature on and no mark must match off (plan 261
@@ -349,14 +352,14 @@ of the pointer history.
 
 ## Platforms
 
-|                          | macOS                                                                          | Windows                                           | Linux X11                                 | Linux Wayland                        |
-| ------------------------ | ------------------------------------------------------------------------------ | ------------------------------------------------- | ----------------------------------------- | ------------------------------------ |
-| Point here key           | S1                                                                             | after 269 S6                                      | after 269 S6                              | no pointer: unavailable              |
-| "Look at this" (pointer) | S1                                                                             | after 269 S6 (S5 turns it on)                     | after 269 S6 (S5)                         | unavailable, honest line             |
-| Mark on every output     | S1 (Metal, CPU)                                                                | S5 (D3D11 layer)                                  | S1 (CPU)                                  | S1 (CPU)                             |
-| Names by OCR             | S4 (Vision, pixel buffer via 278 F1)                                           | S5 (Windows.Media.Ocr, D3D11 readback via 278 F1) | S5 (PP-OCRv5 on 278 F3a, models from F3b) | S5 (reads the PipeWire frame; works) |
-| On-device hearing        | S6 via 278 F5 (SpeechAnalyzer, macOS 26+; older macOS keeps Sidekick's stream) | S6 via 278 F5 (`local_stt`)                       | S6 via 278                                | S6 via 278                           |
-| Accessibility names      | S7 (AX, needs the Accessibility grant)                                         | S7 (UI Automation, no grant)                      | S7 (AT-SPI, X11 only)                     | no screen coordinates: none          |
+|                          | macOS                                  | Windows                                           | Linux X11                                 | Linux Wayland                        |
+| ------------------------ | -------------------------------------- | ------------------------------------------------- | ----------------------------------------- | ------------------------------------ |
+| Point here key           | S1                                     | after 269 S6                                      | after 269 S6                              | no pointer: unavailable              |
+| "Look at this" (pointer) | S1                                     | after 269 S6 (S5 turns it on)                     | after 269 S6 (S5)                         | unavailable, honest line             |
+| Mark on every output     | S1 (Metal, CPU)                        | S5 (D3D11 layer)                                  | S1 (CPU)                                  | S1 (CPU)                             |
+| Names by OCR             | S4 (Vision, pixel buffer via 278 F1)   | S5 (Windows.Media.Ocr, D3D11 readback via 278 F1) | S5 (PP-OCRv5 on 278 F3a, models from F3b) | S5 (reads the PipeWire frame; works) |
+| On-device hearing        | stopped (S6): Sidekick's cloud stream  | stopped                                           | stopped                                   | stopped                              |
+| Accessibility names      | S7 (AX, needs the Accessibility grant) | S7 (UI Automation, no grant)                      | S7 (AT-SPI, X11 only)                     | no screen coordinates: none          |
 
 ## Risks and unknowns
 
@@ -374,14 +377,7 @@ of the pointer history.
   spans 2 s, "this" could be off by a second. S1 estimates the word's time
   by its position in the utterance (characters over duration), and the
   pointer history's lookup prefers a still pointer near that time (a creator
-  saying "this" usually holds the pointer still). S6's on-device hearing
-  has real word times on macOS (`SpeechTranscriber` with `.audioTimeRange`).
-  On Linux and Windows plan 278 F5 uses a sherpa-onnx streaming Zipformer
-  transducer (not Moonshine, which sherpa-onnx runs only offline over
-  VAD-cut chunks), whose token timestamps give words marked `timing:
-exact` once F5's spike calibrates them within 150 ms; otherwise F5 marks
-  them `timing: estimated` and this plan keeps its position-in-utterance
-  estimate for those words.
+  saying "this" usually holds the pointer still).
 - **The screen changed between the words and the read** (scrolling). OCR
   reads the newest frame, up to about a second after the words. If S4's
   corpus shows misses from this, keep one downscaled frame every 500 ms for
@@ -396,9 +392,8 @@ exact` once F5's spike calibrates them within 150 ms; otherwise F5 marks
 - **Linux size:** one ONNX Runtime for the whole app (plan 278), and the
   OCR models (about 15 MB) download on first use through 278 F3b's checksummed
   downloader, so the package does not grow for creators who never name
-  things. Two copies of ONNX Runtime are ruled out: sherpa-onnx is built
-  against 278 F3a's runtime.
-- **Plan 278 timing:** S4 to S6 wait on 278's pieces. S1 to S3 do not, so
+  things.
+- **Plan 278 timing:** S4 and S5 wait on 278's pieces. S1 to S3 do not, so
   the first usable slices are not held up.
 - **macOS 27 Vision stall** on the first `.accurate` request: warm it in the
   background when the feature turns on; `.fast` first with a 300 ms timeout.
@@ -424,16 +419,16 @@ exact` once F5's spike calibrates them within 150 ms; otherwise F5 marks
 The owner answered all eight on the plan's Live page on 2026-12-20, each
 with the recommended choice.
 
-| #   | Question                     | Owner's answer                               | What it means for the slices                                                                                                                                                                                                           |
-| --- | ---------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1  | Name in the app              | **Point** (key: Point here)                  | The control, settings and ⌘K say "Point"; the key is "Point here"; the status chip "Pointing"; "Say it, see it" is only the What's new headline. Code keeps `say_point*`, RPCs `point.*`, glossary "Point mark" (S1, S2)               |
-| D2  | Wake word                    | **No wake word**                             | Pointing and look words fire as said, only while recording or live, feature off by default; "Sidekick, …" also works (S1)                                                                                                              |
-| D3  | Default look                 | **Circle**                                   | A plain pointing phrase draws the ring; Highlight and Zoom only when asked for by word or chosen in the popover (S1, S3)                                                                                                               |
-| D4  | Hearing in the first slices  | **Sidekick's stream now**, on-device in S6   | S1 to S5 hear through Sidekick's listen-only stream (`sync_listen_for_point`); S6 moves to plan 278 F5                                                                                                                                 |
-| D5  | Free or Premium              | **Premium while cloud, free once on-device** | The Point here key is free from S1. Voice is Premium (signed in) while it uses the gateway; S6 drops the gate wherever `local_stt` is ready. macOS 25 and older keep the gateway and the gate (plan 278 D4: no on-device speech there) |
-| D6  | Screen file                  | **Clean**                                    | The ISO legs never get the mark (as Focus zoom D10)                                                                                                                                                                                    |
-| D7  | Linux OCR models             | **Downloaded on first use**                  | Through plan 278 F3b's model store. Matches plan 278 D1 (tiny models in the app, large ones such as OCR downloaded); no conflict                                                                                                       |
-| D8  | Finding things with no words | **Research spike only**                      | S8 is a report; nothing ships from it without another owner decision                                                                                                                                                                   |
+| #   | Question                     | Owner's answer                               | What it means for the slices                                                                                                                                                                                             |
+| --- | ---------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| D1  | Name in the app              | **Point** (key: Point here)                  | The control, settings and ⌘K say "Point"; the key is "Point here"; the status chip "Pointing"; "Say it, see it" is only the What's new headline. Code keeps `say_point*`, RPCs `point.*`, glossary "Point mark" (S1, S2) |
+| D2  | Wake word                    | **No wake word**                             | Pointing and look words fire as said, only while recording or live, feature off by default; "Sidekick, …" also works (S1)                                                                                                |
+| D3  | Default look                 | **Circle**                                   | A plain pointing phrase draws the ring; Highlight and Zoom only when asked for by word or chosen in the popover (S1, S3)                                                                                                 |
+| D4  | Hearing in the first slices  | **Sidekick's stream now**, on-device in S6   | S1 to S5 hear through Sidekick's listen-only stream (`sync_listen_for_point`). **Changed 2026-12-23:** S6 is stopped, so that stream stays                                                                               |
+| D5  | Free or Premium              | **Premium while cloud, free once on-device** | The Point here key is free from S1. Voice is Premium (signed in). **Changed 2026-12-23:** on-device hearing is stopped (S6), so voice stays Premium on every platform                                                    |
+| D6  | Screen file                  | **Clean**                                    | The ISO legs never get the mark (as Focus zoom D10)                                                                                                                                                                      |
+| D7  | Linux OCR models             | **Downloaded on first use**                  | Through plan 278 F3b's model store. Matches plan 278 D1 (tiny models in the app, large ones such as OCR downloaded); no conflict                                                                                         |
+| D8  | Finding things with no words | **Research spike only**                      | S8 is a report; nothing ships from it without another owner decision                                                                                                                                                     |
 
 ## Slices
 
@@ -445,7 +440,7 @@ Battle order:
 4. S4 Name it: words on screen, macOS (S1, plan 278 F1 screen side)
 5. S5 Windows and Linux: pointer phrases, names, the D3D11 mark (S4, plan
    269 S6, plan 278 F1 screen side, F3a and F3b)
-6. S6 On-device hearing (S1, plan 278 F5)
+6. S6 On-device hearing: **stopped by the owner, 2026-12-23**
 7. S7 Accessibility names (S4) — later
 8. S8 Research spike: finding things with no words (S4) — research
 9. S9 One build and one smoke on main (S1 to S4 merged)
@@ -588,30 +583,28 @@ pinned by a test like `windows_html_banner_draws_its_latest_frame_on_each_leg`.
 for pointer phrases, Wayland for names only), or a stated reason it could
 not run.
 
-## Slice S6 — On-device hearing
+## Slice S6 — On-device hearing (stopped)
 
-**Goal:** the feature hears without the gateway: free and offline.
-**Depends on:** S1, plan 278 F5 (`local_stt`).
-**Touches:** `say_point.rs` (take transcript parts from `local_stt` as well
-as from the gateway stream, one grammar for both), `captions.rs`
-(`sync_listen_for_point` prefers `local_stt` when it is ready and opens no
-gateway lease then), the D5 gate (voice is free where `local_stt` is ready;
-macOS 25 and older keep the gateway and Premium). No engine, model, Swift glue or runtime
-here: `SpeechAnalyzer` on macOS 26+ and the Linux/Windows model, its
-download and its CPU budget are plan 278's. This plan states what it needs
-from 278: English pointing phrases, partial results under 1 s, and word
-times where the engine has them (macOS `audioTimeRange`; Windows and Linux
-F5's Zipformer, `timing: exact` or `timing: estimated`, see Risks).
-**Done when:** with 278 F5's `local_stt` faked in tests, the grammar fires on
-its `Words` events and uses their times when marked `timing: exact` and the
-position estimate when `timing: estimated`;
-a test asserts no gateway lease while `local_stt` is ready, and voice needs
-no Premium then while the gateway path still does.
-**Prove it:** the S1 smoke with a WAV fixture of the S1 phrases played into
-the fixture microphone instead of `test.point.utterance`, on a Mac and on
-Warchief; `pnpm perf:gpui` with listening on, within 278's budget.
-**Out of scope:** the engine and models (plan 278); moving captions to
-`local_stt` (278's call).
+**Stopped by the owner on 2026-12-23. Don't build it.** Point hears through
+Sidekick's cloud stream only, on every platform. There is no speech model, no
+fallback model and no download for one.
+
+What was measured on Linux that day, with 220 spoken test phrases and 254
+real meeting recordings:
+
+| Streaming Zipformer | Download | Phrases found | Words wrong in real speech |
+| ------------------- | -------: | ------------: | -------------------------: |
+| en-2023-06-21       |   188 MB |    208 of 220 |                       29 % |
+| en-2023-06-26       |    73 MB |    172 of 220 |                       45 % |
+
+- **Licence:** the 188 MB model is tagged Apache-2.0, but it was also trained
+  on GigaSpeech, whose terms limit its recordings to non-commercial research.
+  Whether we may offer it is unclear, also when each user downloads it from
+  its publisher. The 73 MB model's licence is fine, but it hears too little.
+- macOS 26's own speech recognition (`SpeechAnalyzer`) was not started or
+  measured.
+- The unfinished code is not on main. It is on two local branches on
+  Warchief, `feat/274-point-s6-engine` and `feat/274-point-s6-download`.
 
 ## Slice S7 — Accessibility names (later)
 

@@ -320,8 +320,8 @@ the frame and is part of the B3 gate.
   (`chunk_has_speech`, `captions.rs:6288`; `pcm_has_speech_energy`
   :6300): a key clack or a desk knock passes it. Where plan 278 F5 runs,
   B4 takes its phrase starts and ends (Silero VAD on Windows and Linux,
-  SpeechAnalyzer's speech detector on macOS 26+). Without F5 (macOS 25 or
-  F5 not shipped), B4 uses the RMS floor plus its own impulse filter: a
+  SpeechAnalyzer's speech detector on macOS 26+). The owner stopped F5 on
+  2026-12-23, so without it B4 uses the RMS floor plus its own impulse filter: a
   burst under 40 ms with a flat spectrum is not a phrase start. Both paths
   have explicit typing and desk-bump fixtures.
 - **Rules** (pure, in `b_cam_director.rs`): a cut opportunity is a phrase
@@ -438,8 +438,8 @@ Battle order:
 1. B1 B-cam by key, every platform (none)
 2. B2 Face-following B framing, macOS (B1, plan 278 F1's camera side and F2)
 3. B3 Sharp close-up capture (B1)
-4. B4 Auto cuts on emphasis, and the cut log (B1; plan 278 F5 when it
-   lands, a fallback until then)
+4. B4 Auto cuts on emphasis, and the cut log (B1; its own
+   fallback, as plan 278 F5 is stopped)
 5. B5 Face following on Windows and Linux (B2, plan 278 F3a and F4)
 6. B6 Spike: a 2.5D side view on macOS (B2; D8)
 7. B7 Watch list: true novel view (none; no code)

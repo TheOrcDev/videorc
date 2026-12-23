@@ -28,8 +28,9 @@
 - **Reading of the request:** "letters going down" is taken as what every
   teleprompter does: the script plays by itself, and the words move **up**
   past a fixed reading line while you read down the page.
-- **Needs plan 278's F5** (`local_stt`) for S7 only. Nothing else here waits
-  for another plan.
+- **Needs plan 278's F5** (`local_stt`) for S7 only. The owner stopped F5 on
+  2026-12-23, so S7 can't start without a new decision. Nothing else here
+  waits for another plan.
 
 ## What the creator gets
 
@@ -528,7 +529,7 @@ Battle order. Sizes are S, M or L.
 4. **S4** Scripts and cues (S1). **M**
 5. **S5** Waits when you stop talking (S1). **S**
 6. **S6** Only in Videorc: retakes, markers, scene cues (S2, S4). **M**
-7. **S7** Follows your words (S4, S5, plan 278 F5). **L**
+7. **S7** Follows your words (S4, S5, plan 278 F5, which is stopped). **L**
 8. **S8** Glass prompter: mirror and second display (S3). **L**
 9. **S9** One build and one smoke per platform on main. **S**
 
@@ -710,6 +711,9 @@ with one retake, the prompter smoke with a cue in a recording.
 people use scene cues).
 
 ## Slice S7: Follows your words
+
+> **On hold:** the owner stopped plan 278's F5 on 2026-12-23. S7 needs a new
+> decision before anyone starts it.
 
 **Goal:** the text goes where you are, on-device.
 **Depends on:** S4 (bracket cues aren't words), S5, and plan 278 F5 merged and
