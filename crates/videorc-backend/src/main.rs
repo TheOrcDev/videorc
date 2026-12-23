@@ -5621,6 +5621,9 @@ const CAMERA_BACKGROUND_STALL_SMOKE_METHOD: &str = "test.cameraBackground.segmen
 /// P396: ring the join chime as a guest's join request does, so the lab and
 /// the smokes can hear (read) it without a real room's guest poll.
 const JOIN_CHIME_SMOKE_RING_METHOD: &str = "test.joinChime.ring";
+/// Plan 279 M2b: make `cameras.status` say a camera is in a state, so the
+/// app's lines can be pictured without breaking a camera (debug builds only).
+const CAMERAS_FORCE_STATE_SMOKE_METHOD: &str = "test.cameras.forceState";
 const CAPTURE_RECOVERY_SMOKE_INJECT_METHOD: &str =
     "test.captureRecovery.injectCameraDeliveryDegradation";
 const CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD: &str =
@@ -6128,6 +6131,7 @@ fn websocket_event_is_coalescible(event: &str) -> bool {
             | "diagnostics.stats"
             | "preview.surface.status"
             | "preview.camera.status"
+            | "cameras.status.changed"
             | "preview.screen.status"
             | "preview.live.status"
             | "stream.health"
@@ -6626,6 +6630,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "compositor.scene.update"
         | "preview.camera.start"
         | "preview.camera.stop"
+        // Plan 279 M2b: admits the ready cameras' opens, never waits for them.
+        | "cameras.ready.set"
         | "preview.screen.start"
         | "preview.screen.stop"
         | "audio.meter.sample"
@@ -6722,6 +6728,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "camera.lowLight.set"
         // Plan 258 S3: the smoke's segmentation stall (debug builds only).
         | CAMERA_BACKGROUND_STALL_SMOKE_METHOD
+        | CAMERAS_FORCE_STATE_SMOKE_METHOD
         // P396: the join chime rung as a join request rings it (debug builds
         // only).
         | JOIN_CHIME_SMOKE_RING_METHOD => Some(DEFAULT_MUTATION_POLICY),
@@ -7021,6 +7028,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "point.get"
         | "preview.debug.sample"
         | "preview.camera.status"
+        | "cameras.status"
         | "preview.screen.status"
         | "audio.meter.probeNative"
         | "scene.get"
@@ -12387,6 +12395,28 @@ async fn handle_text_message_with_role(
             let played = join_chime::ring(state);
             ServerResponse::ok(command.id, serde_json::json!({ "played": played }))
         }
+        #[cfg(debug_assertions)]
+        CAMERAS_FORCE_STATE_SMOKE_METHOD => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Params {
+                camera_id: String,
+                #[serde(default)]
+                state: Option<videorc_protocol::cameras::PoolCameraState>,
+                #[serde(default)]
+                reason: Option<videorc_protocol::cameras::PoolCameraReason>,
+            }
+            match serde_json::from_value::<Params>(command.params) {
+                Ok(params) => {
+                    let forced = params.state.map(|camera| (camera, params.reason));
+                    let status = camera_pool::force_state(state, params.camera_id, forced).await;
+                    ServerResponse::ok(command.id, status)
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         CAMERA_BACKGROUND_STALL_SMOKE_METHOD => {
             let stalled = command
                 .params
@@ -16236,6 +16266,22 @@ async fn handle_text_message_with_role(
         "preview.camera.status" => {
             let status = preview_camera_status(state).await;
             ServerResponse::ok(command.id, status)
+        }
+        "cameras.ready.set" => {
+            match serde_json::from_value::<videorc_protocol::cameras::CamerasReadySetParams>(
+                command.params,
+            ) {
+                Ok(params) => match camera_pool::set_ready_cameras(state, params).await {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err((code, message)) => ServerResponse::error(command.id, code, message),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "cameras.status" => {
+            ServerResponse::ok(command.id, camera_pool::cameras_status(state).await)
         }
         "preview.screen.start" => {
             match serde_json::from_value::<protocol::PreviewScreenStartParams>(command.params) {
@@ -22440,6 +22486,7 @@ mod tests {
                     Some(CAMERA_BACKGROUND_STALL_SMOKE_METHOD)
                 }
                 "JOIN_CHIME_SMOKE_RING_METHOD" => Some(JOIN_CHIME_SMOKE_RING_METHOD),
+                "CAMERAS_FORCE_STATE_SMOKE_METHOD" => Some(CAMERAS_FORCE_STATE_SMOKE_METHOD),
                 "CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD" => {
                     Some(CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD)
                 }

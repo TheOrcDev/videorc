@@ -17,6 +17,12 @@
 //! in any artifact is a leak of the real room. The pattern and colours come
 //! from `fixture.json` in the directory (committed under
 //! `scripts/fixtures/camera-background/`), shared with the detector.
+//!
+//! Plan 279 M2b: `VIDEORC_FIXTURE_CAMERAS=1..4` (debug builds only, refused in
+//! packaged ones) adds that many numbered cameras beside it, each one plain
+//! colour with its number and a frame counter drawn as cells, so a smoke can
+//! tell which camera a picture shows and whether a frame was lost.
+//! `VIDEORC_FIXTURE_CAMERA_NAMES=Face,Overhead` names them.
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -154,13 +160,174 @@ pub fn active_fixture() -> Option<&'static (PathBuf, FixtureSpec)> {
 }
 
 pub fn is_fixture_unique_id(unique_id: &str) -> bool {
-    unique_id == FIXTURE_CAMERA_UNIQUE_ID
+    unique_id == FIXTURE_CAMERA_UNIQUE_ID || numbered_fixture(unique_id).is_some()
+}
+
+/// How many numbered fixture cameras to list.
+pub const FIXTURE_CAMERAS_ENV: &str = "VIDEORC_FIXTURE_CAMERAS";
+/// Their names, in order, separated by commas.
+pub const FIXTURE_CAMERA_NAMES_ENV: &str = "VIDEORC_FIXTURE_CAMERA_NAMES";
+pub const MAX_NUMBERED_FIXTURES: usize = 4;
+
+/// Camera N's colour (RGB). Far apart in luma or chroma, so a reader still
+/// tells them apart after a lossy encode.
+pub const NUMBERED_FIXTURE_COLOURS: [[u8; 3]; MAX_NUMBERED_FIXTURES] =
+    [[200, 32, 32], [32, 160, 48], [40, 64, 208], [216, 184, 32]];
+
+/// 1 to 4 for a numbered fixture's unique id.
+pub fn numbered_fixture(unique_id: &str) -> Option<usize> {
+    let number: usize = unique_id
+        .strip_prefix(FIXTURE_CAMERA_UNIQUE_ID)?
+        .strip_prefix('-')?
+        .parse()
+        .ok()?;
+    (1..=MAX_NUMBERED_FIXTURES)
+        .contains(&number)
+        .then_some(number)
+}
+
+/// Pure: how many numbered cameras a build lists for the variable.
+pub fn resolve_numbered_fixtures(dev_build: bool, value: Option<&str>) -> Result<usize, String> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(0);
+    };
+    if !dev_build {
+        return Err(format!(
+            "{FIXTURE_CAMERAS_ENV} is refused in packaged builds; only real cameras are listed."
+        ));
+    }
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|count| (1..=MAX_NUMBERED_FIXTURES).contains(count))
+        .ok_or_else(|| {
+            format!("{FIXTURE_CAMERAS_ENV} must be 1 to {MAX_NUMBERED_FIXTURES}, got {value}.")
+        })
+}
+
+/// The numbered fixtures this process lists, read once.
+fn listed_numbered_fixtures() -> usize {
+    static LISTED: OnceLock<usize> = OnceLock::new();
+    *LISTED.get_or_init(|| {
+        let value = std::env::var(FIXTURE_CAMERAS_ENV).ok();
+        resolve_numbered_fixtures(cfg!(debug_assertions), value.as_deref()).unwrap_or_else(
+            |error| {
+                tracing::warn!("{error}");
+                0
+            },
+        )
+    })
+}
+
+/// Whether a start may run this numbered fixture. Tests open them without
+/// the variable, through the whole start path.
+pub fn numbered_fixture_is_listed(number: usize) -> bool {
+    cfg!(test) || number <= listed_numbered_fixtures()
+}
+
+pub fn numbered_fixture_device_id(number: usize) -> String {
+    native_device_id(&format!("{FIXTURE_CAMERA_UNIQUE_ID}-{number}"))
+}
+
+fn numbered_fixture_name(number: usize, names: Option<&str>) -> String {
+    names
+        .and_then(|names| names.split(',').nth(number - 1))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(
+            || format!("Fixture camera {number} (dev)"),
+            ToString::to_string,
+        )
+}
+
+/// The rows `devices.list` adds for `VIDEORC_FIXTURE_CAMERAS`.
+pub fn numbered_fixture_devices() -> Vec<crate::protocol::Device> {
+    let names = std::env::var(FIXTURE_CAMERA_NAMES_ENV).ok();
+    (1..=listed_numbered_fixtures())
+        .map(|number| crate::protocol::Device {
+            alternate_id: None,
+            app: None,
+            window_title: None,
+            display_uuid: None,
+            builtin: None,
+            id: numbered_fixture_device_id(number),
+            name: numbered_fixture_name(number, names.as_deref()),
+            kind: crate::protocol::DeviceKind::Camera,
+            status: crate::protocol::DeviceStatus::Available,
+            detail: Some(format!(
+                "Dev-only fixture camera from {FIXTURE_CAMERAS_ENV} (plan 279 M2b)."
+            )),
+            width: None,
+            height: None,
+        })
+        .collect()
+}
+
+/// Cells in the numbered fixture's code: four for the number (one is white),
+/// then the frame count's low 16 bits, most significant first.
+pub const NUMBERED_FIXTURE_CELLS: u32 = 4 + 16;
+
+/// Draws a numbered fixture: its colour, and the code in a strip across the
+/// middle half of the frame, just under the centre.
+pub struct NumberedFixtureRenderer {
+    number: usize,
+    width: u32,
+    height: u32,
+    plain: Vec<u8>,
+}
+
+impl NumberedFixtureRenderer {
+    pub fn new(number: usize, width: u32, height: u32) -> Self {
+        let (width, height) = (width.max(2), height.max(2));
+        let [red, green, blue] = NUMBERED_FIXTURE_COLOURS[number - 1];
+        Self {
+            number,
+            width,
+            height,
+            plain: [blue, green, red, 255].repeat(width as usize * height as usize),
+        }
+    }
+
+    pub fn frame_len(&self) -> usize {
+        self.plain.len()
+    }
+
+    pub fn render_into(&self, frame: u64, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&self.plain);
+        let cell = (self.width / 2 / NUMBERED_FIXTURE_CELLS).max(1);
+        let left = self.width / 4;
+        let top = self.height * 60 / 100;
+        let bottom = (top + (self.height / 20).max(1)).min(self.height);
+        for index in 0..NUMBERED_FIXTURE_CELLS {
+            let white = if index < 4 {
+                index as usize + 1 == self.number
+            } else {
+                frame >> (NUMBERED_FIXTURE_CELLS - 1 - index) & 1 == 1
+            };
+            let level = if white { 235 } else { 16 };
+            let start = left + index * cell;
+            let end = (start + cell).min(self.width);
+            for row in top..bottom {
+                let base = (row * self.width) as usize;
+                for pixel in
+                    out[(base + start as usize) * 4..(base + end as usize) * 4].chunks_exact_mut(4)
+                {
+                    pixel.copy_from_slice(&[level, level, level, 255]);
+                }
+            }
+        }
+    }
 }
 
 /// `camera:avfoundation-native:<hex>`, the id every platform's
 /// `selected_camera_source` already parses.
 pub fn fixture_camera_device_id() -> String {
-    let hex: String = FIXTURE_CAMERA_UNIQUE_ID
+    native_device_id(FIXTURE_CAMERA_UNIQUE_ID)
+}
+
+fn native_device_id(unique_id: &str) -> String {
+    let hex: String = unique_id
         .bytes()
         .map(|byte| format!("{byte:02x}"))
         .collect();
@@ -327,6 +494,44 @@ pub fn person_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_fixtures_are_refused_in_packaged_builds() {
+        assert_eq!(resolve_numbered_fixtures(true, Some("3")), Ok(3));
+        assert_eq!(resolve_numbered_fixtures(true, None), Ok(0));
+        assert_eq!(resolve_numbered_fixtures(false, None), Ok(0));
+        assert!(resolve_numbered_fixtures(true, Some("5")).is_err());
+        assert!(resolve_numbered_fixtures(true, Some("0")).is_err());
+        assert!(resolve_numbered_fixtures(false, Some("2")).is_err());
+    }
+
+    #[test]
+    fn a_numbered_fixture_has_its_own_id_name_and_picture() {
+        assert_eq!(numbered_fixture("videorc-fixture-camera-3"), Some(3));
+        assert_eq!(numbered_fixture("videorc-fixture-camera-5"), None);
+        assert_eq!(numbered_fixture(FIXTURE_CAMERA_UNIQUE_ID), None);
+        assert_ne!(numbered_fixture_device_id(1), numbered_fixture_device_id(2));
+        assert_eq!(numbered_fixture_name(2, Some("Face, Overhead")), "Overhead");
+        assert_eq!(
+            numbered_fixture_name(3, Some("Face")),
+            "Fixture camera 3 (dev)"
+        );
+
+        let renderer = NumberedFixtureRenderer::new(2, 640, 360);
+        let mut frame = Vec::new();
+        renderer.render_into(5, &mut frame);
+        assert_eq!(frame.len(), renderer.frame_len());
+        let pixel = |x: usize, y: usize| &frame[(y * 640 + x) * 4..][..3];
+        assert_eq!(pixel(320, 100), [48, 160, 32]);
+        let cells: Vec<bool> = (0..20)
+            .map(|cell| pixel(160 + cell * 16 + 8, 225)[0] > 128)
+            .collect();
+        assert_eq!(cells[..4], [false, true, false, false]);
+        let count = cells[4..]
+            .iter()
+            .fold(0, |count, bit| count << 1 | u32::from(*bit));
+        assert_eq!(count, 5);
+    }
 
     const SPEC: &str = include_str!("../../../scripts/fixtures/camera-background/fixture.json");
 

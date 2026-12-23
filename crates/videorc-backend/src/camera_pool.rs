@@ -1,52 +1,317 @@
-//! Plan 279 M2a: the pool every local camera and the SRT Camera live in.
+//! Plan 279: the pool every local camera and the SRT Camera live in.
 //!
 //! A pool entry is one [`PreviewCameraSlot`]: a camera with its own status,
-//! recovery, effect stage, transition gate and frame store. The **main**
-//! entry is the camera the scenes show. In M2a it is the only one, so the
-//! pool is today's single slot under a new name; M2b adds the entries beside
-//! it, keyed by their `SourceKey`.
+//! recovery, effect stage, transition gate and frame store.
+//!
+//! - The **main** entry is the camera the scenes show. Every start, stop and
+//!   recovery the app asks for works on it, as when it was the only one.
+//! - The entries **beside** it are open and off air: the cameras of the ready
+//!   list (`cameras.ready.set`), and one that just left the scene.
 //!
 //! A start, a stop or a recovery finds its entry once and keeps it to the
-//! end, so work that began on one camera can never finish on another.
-use std::sync::{Arc, Mutex as StdMutex};
+//! end, so work that began on one camera can never finish on another. Which
+//! entry is the main one changes only under this module's lock, while the
+//! caller holds the entry it moves; nothing here waits for an entry while
+//! holding it.
+//!
+//! A camera can have two ids: plugging in its twin lists it under a new one
+//! while the old one stays its alternate (plan 279 M1). An entry keeps the id
+//! it was opened with, and every question about a camera takes either, so one
+//! device is never opened twice.
+//!
+//! The **keeper** is one task that runs while the ready list is in use. It
+//! opens what the list names, reopens what failed (never the camera on air,
+//! which capture recovery owns), closes what nobody needs, and publishes
+//! `cameras.status.changed`.
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, OwnedMutexGuard, TryLockError};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, TryLockError};
 
 use crate::preview_camera::{
-    PreviewCameraRuntime, PreviewCameraSlot, initial_preview_camera_state,
+    CameraEntryView, PreviewCameraRuntime, PreviewCameraSlot, PreviewCameraStartKey,
+    apply_ready_camera_background, camera_entry_view, close_ready_camera,
+    initial_preview_camera_state, start_ready_camera,
 };
-use crate::source_registry::SourceKey;
+use crate::protocol::{
+    LayoutSettings, PreviewCameraStartParams, PreviewCameraState, SourceSelection, VideoSettings,
+    default_layout_settings,
+};
+use crate::source_registry::{SourceConsumerReason, SourceKey};
+use crate::state::AppState;
+use videorc_protocol::cameras::{
+    CAMERAS_DUPLICATE_CODE, CAMERAS_TOO_MANY_CODE, CamerasReadySetParams, CamerasStatus,
+    MAX_READY_LOCAL_CAMERAS, PoolCameraMode, PoolCameraReason, PoolCameraState, PoolCameraStatus,
+    ReadyCamera,
+};
+
+const KEEPER_TICK: Duration = Duration::from_secs(1);
+/// A camera that left the scene may still be the one the scene commit in
+/// flight shows, so it is closed only after this long off air.
+const LEFT_SCENE_GRACE: Duration = Duration::from_secs(1);
+/// A camera whose newest frame is older than this has stopped delivering.
+const STALLED_AFTER: Duration = Duration::from_secs(2);
+/// A camera that never came back by itself is opened again after this long.
+const REOPEN_STALLED_AFTER: Duration = Duration::from_secs(10);
+const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// A start that ran this long is a good one: the backoff starts over.
+const SETTLED_AFTER: Duration = Duration::from_secs(10);
+/// Rates within this of the last published one are not a change.
+const FPS_HYSTERESIS: u32 = 1;
+
+#[derive(Debug)]
+struct BesideCamera {
+    slot: PreviewCameraSlot,
+    left_scene_at: Instant,
+    retry_at: Option<Instant>,
+    failures: u32,
+    /// A task is opening it; the entry itself does not say so yet.
+    opening: bool,
+}
+
+impl BesideCamera {
+    fn new(slot: PreviewCameraSlot) -> Self {
+        Self {
+            slot,
+            left_scene_at: Instant::now(),
+            retry_at: None,
+            failures: 0,
+            opening: false,
+        }
+    }
+}
+
+/// A camera's own background and mirror, as the last writer left them: the
+/// ready list, or a layout that showed the camera.
+#[derive(Debug, Clone, PartialEq)]
+struct CameraLook {
+    background: Option<crate::protocol::CameraBackground>,
+    mirror: bool,
+}
+
+#[derive(Debug)]
+struct PoolState {
+    main: PreviewCameraSlot,
+    /// The camera the main entry was last asked to run.
+    main_key: Option<SourceKey>,
+    beside: BTreeMap<SourceKey, BesideCamera>,
+    ready: Vec<SourceKey>,
+    looks: BTreeMap<String, CameraLook>,
+    /// What cameras are opened for: the last start of the main camera, or the
+    /// ready list's own value before there was one.
+    canvas: Option<(VideoSettings, String)>,
+    /// Asked for once per camera; empty until the device list answered.
+    names: BTreeMap<String, String>,
+    /// iPhones, by the device list's word.
+    iphones: BTreeSet<String>,
+    keeper_running: bool,
+    #[cfg(test)]
+    aliases: Vec<(String, String)>,
+    #[cfg(debug_assertions)]
+    forced: BTreeMap<String, (PoolCameraState, Option<PoolCameraReason>)>,
+}
+
+impl PoolState {
+    /// Whether two ids name one physical camera.
+    fn same_camera(&self, one: &str, other: &str) -> bool {
+        if one == other {
+            return true;
+        }
+        #[cfg(test)]
+        if self
+            .aliases
+            .iter()
+            .any(|(a, b)| (a == one && b == other) || (a == other && b == one))
+        {
+            return true;
+        }
+        crate::camera_capture::camera_alternate_id_for(one).as_deref() == Some(other)
+    }
+
+    fn is_ready(&self, key: &SourceKey) -> bool {
+        self.ready
+            .iter()
+            .any(|ready| self.same_camera(&ready.id, &key.id))
+    }
+
+    fn main_is(&self, key: &SourceKey) -> bool {
+        self.main_key
+            .as_ref()
+            .is_some_and(|main| self.same_camera(&main.id, &key.id))
+    }
+
+    /// The key a camera beside the main one is held under, by either id.
+    fn beside_key(&self, camera_id: &str) -> Option<&SourceKey> {
+        self.beside
+            .keys()
+            .find(|key| key.id == camera_id)
+            .or_else(|| {
+                self.beside
+                    .keys()
+                    .find(|key| self.same_camera(&key.id, camera_id))
+            })
+    }
+
+    fn beside(&self, camera_id: &str) -> Option<&BesideCamera> {
+        self.beside.get(self.beside_key(camera_id)?)
+    }
+
+    /// The id a camera's look is kept under, by either id: an effect must
+    /// never be lost to a new name.
+    fn look_id(&self, camera_id: &str) -> String {
+        self.looks
+            .keys()
+            .find(|known| self.same_camera(known, camera_id))
+            .cloned()
+            .unwrap_or_else(|| camera_id.to_string())
+    }
+
+    fn layout_for(&self, camera_id: &str) -> LayoutSettings {
+        let mut layout = default_layout_settings();
+        if let Some(look) = self.looks.get(&self.look_id(camera_id)) {
+            layout.camera_background = look.background.clone();
+            layout.camera_mirror = look.mirror;
+        }
+        layout
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CameraPool {
-    main: Arc<StdMutex<PreviewCameraSlot>>,
+    state: Arc<StdMutex<PoolState>>,
+    changed: Arc<Notify>,
+    published: Arc<StdMutex<CamerasStatus>>,
+    /// One keeper pass at a time: `cameras.ready.set` runs one itself.
+    pass: Arc<Mutex<()>>,
+}
+
+fn new_entry() -> PreviewCameraSlot {
+    Arc::new(Mutex::new(initial_preview_camera_state()))
 }
 
 impl Default for CameraPool {
     fn default() -> Self {
         Self {
-            main: Arc::new(StdMutex::new(Arc::new(Mutex::new(
-                initial_preview_camera_state(),
-            )))),
+            state: Arc::new(StdMutex::new(PoolState {
+                main: new_entry(),
+                main_key: None,
+                beside: BTreeMap::new(),
+                ready: Vec::new(),
+                looks: BTreeMap::new(),
+                canvas: None,
+                names: BTreeMap::new(),
+                iphones: BTreeSet::new(),
+                keeper_running: false,
+                #[cfg(test)]
+                aliases: Vec::new(),
+                #[cfg(debug_assertions)]
+                forced: BTreeMap::new(),
+            })),
+            changed: Arc::new(Notify::new()),
+            published: Arc::new(StdMutex::new(CamerasStatus::default())),
+            pass: Arc::new(Mutex::new(())),
         }
     }
 }
 
 impl CameraPool {
-    /// The entry of the camera the scenes show.
-    pub fn main(&self) -> PreviewCameraSlot {
-        Arc::clone(
-            &self
-                .main
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+    fn lock(&self) -> MutexGuard<'_, PoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The entry a start of `key` runs on. With a pool of one every camera
-    /// takes the main entry, the SRT Camera like any other.
-    pub fn entry_for_start(&self, _key: &SourceKey) -> PreviewCameraSlot {
-        self.main()
+    /// The entry of the camera the scenes show.
+    pub fn main(&self) -> PreviewCameraSlot {
+        Arc::clone(&self.lock().main)
+    }
+
+    pub fn is_main(&self, camera: &PreviewCameraSlot) -> bool {
+        Arc::ptr_eq(&self.lock().main, camera)
+    }
+
+    /// Every entry, the main one first.
+    pub fn entries(&self) -> Vec<PreviewCameraSlot> {
+        let pool = self.lock();
+        std::iter::once(&pool.main)
+            .chain(pool.beside.values().map(|beside| &beside.slot))
+            .map(Arc::clone)
+            .collect()
+    }
+
+    /// Whether `camera` is still the entry of `key`.
+    pub fn holds(&self, key: &SourceKey, camera: &PreviewCameraSlot) -> bool {
+        let pool = self.lock();
+        match pool.beside(&key.id) {
+            Some(beside) => Arc::ptr_eq(&beside.slot, camera),
+            None => pool.main_is(key) && Arc::ptr_eq(&pool.main, camera),
+        }
+    }
+
+    /// The entry of the camera a scene names: the one beside the main camera
+    /// when it is open there, else the main one.
+    pub fn entry_showing(&self, camera_id: Option<&str>) -> PreviewCameraSlot {
+        let pool = self.lock();
+        let beside = camera_id
+            .filter(|_| !pool.beside.is_empty())
+            .and_then(|camera_id| pool.beside(camera_id));
+        Arc::clone(beside.map_or(&pool.main, |beside| &beside.slot))
+    }
+
+    /// The entry a start of `key` runs on: its own when it is open, the main
+    /// one when nothing has to be kept there, or a new one, so a start never
+    /// takes the device from a camera in the ready list. Nothing moves until
+    /// [`Self::make_main`].
+    pub fn entry_for_start(&self, key: &SourceKey) -> PreviewCameraSlot {
+        let pool = self.lock();
+        if let Some(beside) = pool.beside(&key.id) {
+            return Arc::clone(&beside.slot);
+        }
+        match pool.main_key.as_ref() {
+            Some(main_key) if !pool.main_is(key) && pool.is_ready(main_key) => new_entry(),
+            _ => Arc::clone(&pool.main),
+        }
+    }
+
+    /// The admitted start of `key` on `camera`: it is the main camera now. The
+    /// one before it keeps running beside it; the keeper closes it if nobody
+    /// needs it. The caller holds `camera`.
+    pub(crate) fn make_main(
+        &self,
+        camera: &PreviewCameraSlot,
+        key: &PreviewCameraStartKey,
+        layout: &LayoutSettings,
+    ) {
+        let mut pool = self.lock();
+        pool.canvas = Some((key.video.clone(), key.ffmpeg_path.clone()));
+        note_look(&mut pool, &key.source_key.id, layout);
+        move_main(&mut pool, camera, &key.source_key);
+        drop(pool);
+        self.wake();
+    }
+
+    /// A camera in the ready list left the scene: its entry goes beside a new,
+    /// empty main one, which is returned. `None` when the list does not name
+    /// it. The caller holds `camera`.
+    pub fn set_main_aside_if_ready(&self, camera: &PreviewCameraSlot) -> Option<PreviewCameraSlot> {
+        let mut pool = self.lock();
+        let key = pool.main_key.clone()?;
+        if !pool.is_ready(&key) || !Arc::ptr_eq(&pool.main, camera) {
+            return None;
+        }
+        let empty = new_entry();
+        let aside = std::mem::replace(&mut pool.main, Arc::clone(&empty));
+        pool.beside.insert(key, BesideCamera::new(aside));
+        pool.main_key = None;
+        drop(pool);
+        self.wake();
+        Some(empty)
+    }
+
+    /// A layout that shows `camera_id` was committed with this look.
+    pub fn note_background(&self, camera_id: &str, layout: &LayoutSettings) {
+        note_look(&mut self.lock(), camera_id, layout);
     }
 
     /// The main entry, locked. If another entry became the main one while
@@ -55,7 +320,7 @@ impl CameraPool {
         loop {
             let entry = self.main();
             let guard = Arc::clone(&entry).lock_owned().await;
-            if Arc::ptr_eq(&entry, &self.main()) {
+            if self.is_main(&entry) {
                 return guard;
             }
         }
@@ -64,27 +329,1145 @@ impl CameraPool {
     pub fn try_lock_main(&self) -> Result<OwnedMutexGuard<PreviewCameraRuntime>, TryLockError> {
         self.main().try_lock_owned()
     }
+
+    /// Something about a camera changed: the keeper looks now, not at its next
+    /// tick.
+    pub fn wake(&self) {
+        self.changed.notify_one();
+    }
+}
+
+fn note_look(pool: &mut PoolState, camera_id: &str, layout: &LayoutSettings) {
+    let camera_id = pool.look_id(camera_id);
+    pool.looks.insert(
+        camera_id,
+        CameraLook {
+            background: layout.camera_background.clone(),
+            mirror: layout.camera_mirror,
+        },
+    );
+}
+
+fn move_main(pool: &mut PoolState, camera: &PreviewCameraSlot, key: &SourceKey) {
+    if !Arc::ptr_eq(&pool.main, camera) {
+        // By entry, not by key: a start under the camera's other id takes the
+        // entry it was held in with it.
+        pool.beside
+            .retain(|_, beside| !Arc::ptr_eq(&beside.slot, camera));
+        let previous = std::mem::replace(&mut pool.main, Arc::clone(camera));
+        if let Some(previous_key) = pool.main_key.take() {
+            pool.beside
+                .insert(previous_key, BesideCamera::new(previous));
+        }
+    }
+    pool.main_key = Some(key.clone());
+}
+
+/// `cameras.ready.set`: the whole list. A refusal is an error code and its
+/// words, and changes nothing.
+pub async fn set_ready_cameras(
+    state: &AppState,
+    params: CamerasReadySetParams,
+) -> Result<CamerasStatus, (&'static str, String)> {
+    validate_ready_list(&params.cameras)?;
+    let pool = &state.cameras;
+    {
+        let mut entries = pool.lock();
+        entries.ready = params
+            .cameras
+            .iter()
+            .map(|camera| SourceKey::camera(camera.camera_id.clone()))
+            .collect();
+        for camera in &params.cameras {
+            let look_id = entries.look_id(&camera.camera_id);
+            entries.looks.insert(
+                look_id,
+                CameraLook {
+                    background: camera.background.clone(),
+                    mirror: camera.mirror,
+                },
+            );
+        }
+        if entries.canvas.is_none() || entries.main_key.is_none() {
+            entries.canvas = Some((
+                params.video.clone(),
+                crate::ffmpeg::resolve_ffmpeg_path(params.ffmpeg_path.clone()),
+            ));
+        }
+    }
+    // The look of a camera on air is its layout's, which the app commits
+    // beside this; the cameras off air have no layout to carry it.
+    let looks: Vec<_> = {
+        let entries = pool.lock();
+        entries
+            .beside
+            .iter()
+            .map(|(key, beside)| (Arc::clone(&beside.slot), entries.layout_for(&key.id)))
+            .collect()
+    };
+    for (camera, layout) in looks {
+        apply_ready_camera_background(state, &camera, &layout).await;
+    }
+    start_keeper(state);
+    keep_once(state).await;
+    Ok(cameras_status(state).await)
+}
+
+fn validate_ready_list(cameras: &[ReadyCamera]) -> Result<(), (&'static str, String)> {
+    for (index, camera) in cameras.iter().enumerate() {
+        if cameras[..index].iter().any(|earlier| {
+            earlier.camera_id == camera.camera_id
+                || crate::camera_capture::camera_alternate_id_for(&earlier.camera_id).as_ref()
+                    == Some(&camera.camera_id)
+        }) {
+            return Err((
+                CAMERAS_DUPLICATE_CODE,
+                format!("The ready list names {} twice.", camera.camera_id),
+            ));
+        }
+    }
+    let local = cameras
+        .iter()
+        .filter(|camera| !crate::srt_camera::is_srt_camera_id(&camera.camera_id))
+        .count();
+    if local > MAX_READY_LOCAL_CAMERAS {
+        return Err((
+            CAMERAS_TOO_MANY_CODE,
+            format!("Videorc keeps up to {MAX_READY_LOCAL_CAMERAS} cameras ready."),
+        ));
+    }
+    Ok(())
+}
+
+fn start_keeper(state: &AppState) {
+    {
+        let mut pool = state.cameras.lock();
+        if pool.keeper_running {
+            return;
+        }
+        pool.keeper_running = true;
+    }
+    let state = state.clone();
+    let runtime = state.clone();
+    runtime.spawn_process_task(async move {
+        loop {
+            let _ = tokio::time::timeout(KEEPER_TICK, state.cameras.changed.notified()).await;
+            if state.process_shutdown_requested() {
+                break;
+            }
+            keep_once(&state).await;
+            let mut pool = state.cameras.lock();
+            if pool.ready.is_empty() && pool.beside.is_empty() {
+                // Back to one camera: nothing left to keep.
+                pool.keeper_running = false;
+                break;
+            }
+        }
+    });
+}
+
+/// One pass: open, reopen and close what the ready list and the scenes ask
+/// for, then publish what changed.
+async fn keep_once(state: &AppState) {
+    let _pass = state.cameras.pass.lock().await;
+    if state.process_shutdown_requested() {
+        return;
+    }
+    let shown = crate::compositor::shown_camera_ids(state).await;
+    follow_scene_camera(state, &shown).await;
+    open_and_close(state, &shown).await;
+    settle_consumers(state).await;
+    publish_if_changed(state, &shown).await;
+}
+
+/// A switch to another camera that came to nothing leaves the scene on a
+/// camera beside an empty main entry. The camera on air is the main one.
+async fn follow_scene_camera(state: &AppState, shown: &[String]) {
+    let pool = &state.cameras;
+    let Some((key, camera, main)) = ({
+        let entries = pool.lock();
+        shown.iter().find_map(|camera_id| {
+            let key = entries.beside_key(camera_id)?.clone();
+            let beside = entries.beside.get(&key)?;
+            Some((key, Arc::clone(&beside.slot), Arc::clone(&entries.main)))
+        })
+    }) else {
+        return;
+    };
+    let main_view = camera_entry_view(&main).await;
+    if main_view.busy || main_view.lent_to_talk_show || !camera_entry_view(&camera).await.active {
+        return;
+    }
+    let status = {
+        let slot = camera.lock().await;
+        let mut entries = pool.lock();
+        if !Arc::ptr_eq(&entries.main, &main) {
+            return;
+        }
+        move_main(&mut entries, &camera, &key);
+        slot.status.clone()
+    };
+    state.emit_event("preview.camera.status", status);
+}
+
+async fn open_and_close(state: &AppState, shown: &[String]) {
+    let pool = &state.cameras;
+    // A camera in the list with no entry yet gets one.
+    let entries: Vec<(SourceKey, PreviewCameraSlot, bool)> = {
+        let mut entries = pool.lock();
+        let missing: Vec<SourceKey> = entries
+            .ready
+            .iter()
+            .filter(|key| !entries.main_is(key) && entries.beside(&key.id).is_none())
+            .cloned()
+            .collect();
+        for key in missing {
+            entries.beside.insert(key, BesideCamera::new(new_entry()));
+        }
+        let mut all: Vec<_> = entries
+            .beside
+            .iter()
+            .map(|(key, beside)| (key.clone(), Arc::clone(&beside.slot), false))
+            .collect();
+        if let Some(main_key) = entries.main_key.clone()
+            && entries.is_ready(&main_key)
+        {
+            all.push((main_key, Arc::clone(&entries.main), true));
+        }
+        all
+    };
+    let main_is_lent = camera_entry_view(&pool.main()).await.lent_to_talk_show;
+    for (key, camera, is_main) in entries {
+        let view = camera_entry_view(&camera).await;
+        let on_air = {
+            let entries = pool.lock();
+            shown.iter().any(|id| entries.same_camera(id, &key.id))
+        };
+        if is_main {
+            // The app and capture recovery own the camera on air. One the
+            // list keeps while no scene shows it is the keeper's.
+            if !on_air && !view.busy && !main_is_lent {
+                open(state, &key, &camera);
+            }
+            continue;
+        }
+        let (ready, left_scene_at, canvas, is_iphone) = {
+            let entries = pool.lock();
+            let Some(beside) = entries.beside.get(&key) else {
+                continue;
+            };
+            (
+                entries.is_ready(&key),
+                beside.left_scene_at,
+                entries.canvas.clone(),
+                entries.iphones.contains(&key.id),
+            )
+        };
+        if !ready {
+            if on_air || left_scene_at.elapsed() < LEFT_SCENE_GRACE {
+                continue;
+            }
+            if view.busy {
+                close_ready_camera(state, &camera).await;
+            } else {
+                pool.lock().beside.remove(&key);
+            }
+            continue;
+        }
+        if view.active
+            && view.live_for.is_some_and(|live| live >= SETTLED_AFTER)
+            && let Some(beside) = pool.lock().beside.get_mut(&key)
+        {
+            beside.failures = 0;
+        }
+        let wrong_canvas = view.active && !on_air && view.canvas != canvas;
+        if (!view.busy && !view.unplugged)
+            || wrong_canvas
+            || needs_reopening(&key, is_iphone, &view)
+        {
+            open(state, &key, &camera);
+        }
+    }
+}
+
+/// An open camera that stopped delivering long enough ago to try again. An
+/// iPhone comes back by itself when it is unlocked, and the SRT Camera waits
+/// for its sender: neither is helped by a restart.
+fn needs_reopening(key: &SourceKey, is_iphone: bool, view: &CameraEntryView) -> bool {
+    if !view.active
+        || view.starting
+        || view.unplugged
+        || crate::srt_camera::is_srt_camera_id(&key.id)
+        || is_iphone
+    {
+        return false;
+    }
+    match view.frame_age {
+        Some(age) => age >= REOPEN_STALLED_AFTER,
+        None => view.status.no_video == Some(true),
+    }
+}
+
+/// Open or reopen a ready camera on its own task, no sooner than its backoff
+/// allows.
+fn open(state: &AppState, key: &SourceKey, camera: &PreviewCameraSlot) {
+    let pool = &state.cameras;
+    let params = {
+        let mut entries = pool.lock();
+        let Some((video, ffmpeg_path)) = entries.canvas.clone() else {
+            return;
+        };
+        let layout = entries.layout_for(&key.id);
+        if let Some(beside) = entries.beside.get_mut(key) {
+            let now = Instant::now();
+            if beside.opening || beside.retry_at.is_some_and(|retry_at| now < retry_at) {
+                return;
+            }
+            beside.retry_at = Some(now + reopen_backoff(beside.failures));
+            beside.failures = beside.failures.saturating_add(1);
+            beside.opening = true;
+        }
+        PreviewCameraStartParams {
+            sources: SourceSelection {
+                screen_id: None,
+                window_id: None,
+                camera_id: Some(key.id.clone()),
+                microphone_id: None,
+                test_pattern: false,
+            },
+            layout,
+            video,
+            ffmpeg_path: Some(ffmpeg_path),
+        }
+    };
+    let (state, key, camera) = (state.clone(), key.clone(), Arc::clone(camera));
+    let runtime = state.clone();
+    runtime.spawn_process_task(async move {
+        if let Err(error) = start_ready_camera(&state, &camera, params).await {
+            let mut slot = camera.lock().await;
+            if slot.status.state != PreviewCameraState::Live {
+                slot.status.state = PreviewCameraState::DeviceMissing;
+                slot.status.camera_id = Some(key.id.clone());
+                slot.status.message = Some(error);
+            }
+        }
+        if let Some(beside) = state.cameras.lock().beside.get_mut(&key) {
+            beside.opening = false;
+        }
+        state.cameras.wake();
+    });
+}
+
+fn reopen_backoff(failures: u32) -> Duration {
+    Duration::from_secs(1u64 << failures.min(5)).min(REOPEN_BACKOFF_MAX)
+}
+
+/// The registry's consumers follow the entries: a camera beside the main one
+/// has no Preview consumer, a camera off the list no Ready one.
+async fn settle_consumers(state: &AppState) {
+    let (main_key, beside, ready) = {
+        let entries = state.cameras.lock();
+        (
+            entries.main_key.clone(),
+            entries.beside.keys().cloned().collect::<Vec<_>>(),
+            entries
+                .main_key
+                .iter()
+                .chain(entries.beside.keys())
+                .filter(|key| entries.is_ready(key))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let main_active = camera_entry_view(&state.cameras.main()).await.active;
+    let mut registry = state.source_registry.lock().await;
+    for key in main_key.iter().filter(|_| main_active) {
+        registry.acquire(key.clone(), SourceConsumerReason::Preview);
+    }
+    for key in main_key.iter().chain(&beside) {
+        if ready.contains(key) {
+            registry.acquire(key.clone(), SourceConsumerReason::Ready);
+        } else {
+            registry.release(key, &SourceConsumerReason::Ready);
+        }
+    }
+    for key in &beside {
+        registry.release(key, &SourceConsumerReason::Preview);
+    }
+}
+
+/// `cameras.status`.
+pub async fn cameras_status(state: &AppState) -> CamerasStatus {
+    let shown = crate::compositor::shown_camera_ids(state).await;
+    publish_if_changed(state, &shown).await;
+    state
+        .cameras
+        .published
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+async fn publish_if_changed(state: &AppState, shown: &[String]) {
+    let cameras = read_cameras(state, shown).await;
+    let changed = {
+        let mut published = state
+            .cameras
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cameras = steady_rates(&published.cameras, cameras);
+        if published.cameras == cameras {
+            None
+        } else {
+            published.cameras = cameras;
+            published.revision += 1;
+            Some(published.clone())
+        }
+    };
+    if let Some(status) = changed {
+        state.emit_event("cameras.status.changed", status);
+    }
+}
+
+/// A rate that moved by a frame is the same rate: keep the published one.
+fn steady_rates(
+    published: &[PoolCameraStatus],
+    mut cameras: Vec<PoolCameraStatus>,
+) -> Vec<PoolCameraStatus> {
+    for camera in &mut cameras {
+        let Some(mode) = camera.mode.as_mut() else {
+            continue;
+        };
+        let before = published
+            .iter()
+            .find(|before| before.camera_id == camera.camera_id)
+            .and_then(|before| before.mode);
+        if let Some(before) = before
+            && before.fps.abs_diff(mode.fps) <= FPS_HYSTERESIS
+        {
+            mode.fps = before.fps;
+        }
+    }
+    cameras
+}
+
+async fn read_cameras(state: &AppState, shown: &[String]) -> Vec<PoolCameraStatus> {
+    let order = {
+        let entries = state.cameras.lock();
+        let mut order: Vec<(SourceKey, Option<PreviewCameraSlot>)> = entries
+            .ready
+            .iter()
+            .map(|key| {
+                let slot = if entries.main_is(key) {
+                    Some(Arc::clone(&entries.main))
+                } else {
+                    entries
+                        .beside(&key.id)
+                        .map(|beside| Arc::clone(&beside.slot))
+                };
+                (key.clone(), slot)
+            })
+            .collect();
+        if let Some(main_key) = entries.main_key.as_ref()
+            && !entries.is_ready(main_key)
+        {
+            order.push((main_key.clone(), Some(Arc::clone(&entries.main))));
+        }
+        order
+    };
+    let mut cameras = Vec::with_capacity(order.len());
+    for (key, slot) in order {
+        let view = match slot {
+            Some(slot) => Some(camera_entry_view(&slot).await),
+            None => None,
+        };
+        let entries = state.cameras.lock();
+        let is_iphone = entries.iphones.contains(&key.id);
+        let (camera_state, reason) = view
+            .as_ref()
+            .map_or((PoolCameraState::Closed, None), |view| {
+                camera_state(is_iphone, view)
+            });
+        let opening = entries
+            .beside(&key.id)
+            .is_some_and(|beside| beside.opening && beside.failures <= 1);
+        let (camera_state, reason) = if opening && camera_state != PoolCameraState::Running {
+            (PoolCameraState::Starting, None)
+        } else {
+            (camera_state, reason)
+        };
+        #[cfg(debug_assertions)]
+        let (camera_state, reason) = entries
+            .forced
+            .get(&key.id)
+            .cloned()
+            .unwrap_or((camera_state, reason));
+        cameras.push(PoolCameraStatus {
+            name: entries
+                .names
+                .get(&key.id)
+                .filter(|name| !name.is_empty())
+                .cloned(),
+            mode: view
+                .as_ref()
+                .filter(|_| camera_state == PoolCameraState::Running)
+                .and_then(running_mode),
+            full_mode: None,
+            state: camera_state,
+            reason,
+            main: entries.main_is(&key),
+            ready: entries.is_ready(&key),
+            on_stream: shown.iter().any(|id| entries.same_camera(id, &key.id)),
+            camera_id: key.id,
+        });
+    }
+    learn_names(state, &cameras);
+    cameras
+}
+
+/// Names come from the device list, once per camera, off this path: one list
+/// takes over a second on a Mac.
+fn learn_names(state: &AppState, cameras: &[PoolCameraStatus]) {
+    let unknown: Vec<String> = cameras
+        .iter()
+        .filter(|camera| camera.name.is_none())
+        .map(|camera| camera.camera_id.clone())
+        .collect();
+    let ffmpeg_path = {
+        let mut entries = state.cameras.lock();
+        if unknown.is_empty() || !entries.keeper_running {
+            return;
+        }
+        let Some((_, ffmpeg_path)) = entries.canvas.clone() else {
+            return;
+        };
+        // Asked for: an id the list does not know keeps its place without one.
+        let new: Vec<_> = unknown
+            .into_iter()
+            .filter(|id| !entries.names.contains_key(id))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        for id in new {
+            entries.names.insert(id, String::new());
+        }
+        ffmpeg_path
+    };
+    let state = state.clone();
+    let runtime = state.clone();
+    runtime.spawn_process_task(async move {
+        let list = crate::devices::list_devices_shared(&ffmpeg_path).await;
+        {
+            let mut entries = state.cameras.lock();
+            for device in list.devices {
+                // The words `list_native_cameras` gives a Continuity Camera.
+                if device
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with("iPhone camera"))
+                {
+                    entries.iphones.insert(device.id.clone());
+                }
+                // The list names a twin by its new id; the pool may know the
+                // other one.
+                for id in device.alternate_id.iter().chain([&device.id]) {
+                    if let Some(name) = entries.names.get_mut(id) {
+                        name.clone_from(&device.name);
+                    }
+                }
+            }
+        }
+        state.cameras.wake();
+    });
+}
+
+fn running_mode(view: &CameraEntryView) -> Option<PoolCameraMode> {
+    let status = &view.status;
+    Some(PoolCameraMode {
+        width: status.actual_width.or(status.width)?,
+        height: status.actual_height.or(status.height)?,
+        fps: status.source_fps.map_or(status.target_fps, |fps| {
+            fps.round().clamp(0.0, 1000.0) as u32
+        }),
+    })
+}
+
+/// Pure: a camera's state and reason from what its entry says.
+fn camera_state(
+    is_iphone: bool,
+    view: &CameraEntryView,
+) -> (PoolCameraState, Option<PoolCameraReason>) {
+    if view.lent_to_talk_show {
+        return (
+            PoolCameraState::Closed,
+            Some(PoolCameraReason::LentToTalkShow),
+        );
+    }
+    if view.unplugged {
+        return (PoolCameraState::Paused, Some(PoolCameraReason::Unplugged));
+    }
+    match view.status.state {
+        PreviewCameraState::Starting => (PoolCameraState::Starting, None),
+        PreviewCameraState::Live => match view.frame_age {
+            Some(age) if age < STALLED_AFTER => (PoolCameraState::Running, None),
+            None if view.status.no_video != Some(true) => (PoolCameraState::Starting, None),
+            _ => (
+                PoolCameraState::Paused,
+                Some(PoolCameraReason::Stalled {
+                    continuity: is_iphone,
+                }),
+            ),
+        },
+        PreviewCameraState::PermissionNeeded => {
+            (PoolCameraState::Failed, Some(PoolCameraReason::Permission))
+        }
+        PreviewCameraState::DeviceMissing => {
+            (PoolCameraState::Failed, Some(PoolCameraReason::Unplugged))
+        }
+        PreviewCameraState::Failed => (
+            PoolCameraState::Failed,
+            Some(failure_reason(view.status.message.as_deref())),
+        ),
+        PreviewCameraState::Disconnected => (PoolCameraState::Closed, None),
+    }
+}
+
+/// Pure: what a failed start says. Linux answers `EBUSY` and a DirectShow
+/// graph names the device in use; anything else keeps the system's words.
+fn failure_reason(message: Option<&str>) -> PoolCameraReason {
+    let lower = message.unwrap_or_default().to_ascii_lowercase();
+    if [
+        "device or resource busy",
+        "already in use",
+        "in use by another",
+    ]
+    .iter()
+    .any(|words| lower.contains(words))
+    {
+        return PoolCameraReason::InUse;
+    }
+    PoolCameraReason::Failed {
+        detail: message.map(ToString::to_string),
+    }
+}
+
+/// `test.cameras.forceState` (debug builds, smoke RPC only): what the status
+/// says about a camera, so the app's lines can be seen without breaking a real
+/// one. `None` lifts it. The camera itself keeps running, and a cut to it is
+/// refused as the state says.
+#[cfg(debug_assertions)]
+pub async fn force_state(
+    state: &AppState,
+    camera_id: String,
+    forced: Option<(PoolCameraState, Option<PoolCameraReason>)>,
+) -> CamerasStatus {
+    {
+        let mut entries = state.cameras.lock();
+        match forced {
+            Some(forced) => entries.forced.insert(camera_id, forced),
+            None => entries.forced.remove(&camera_id),
+        };
+    }
+    cameras_status(state).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera_fixture::numbered_fixture_device_id;
+    use crate::preview_camera::{
+        begin_preview_camera_stop, preview_camera_status, start_preview_camera,
+        test_camera_generation,
+    };
+    use crate::protocol::VideoPreset;
+
+    fn test_state() -> AppState {
+        let (events, _) = tokio::sync::broadcast::channel(256);
+        AppState::new(
+            "camera-pool-test-token".to_string(),
+            1234,
+            events,
+            crate::storage::Database::open_in_memory_for_tests(),
+        )
+    }
+
+    fn video() -> VideoSettings {
+        VideoSettings {
+            preset: VideoPreset::Custom,
+            width: 320,
+            height: 180,
+            fps: 30,
+            bitrate_kbps: 1000,
+        }
+    }
+
+    fn ready(numbers: &[usize]) -> CamerasReadySetParams {
+        CamerasReadySetParams {
+            cameras: numbers
+                .iter()
+                .map(|number| ReadyCamera {
+                    camera_id: numbered_fixture_device_id(*number),
+                    background: None,
+                    mirror: false,
+                })
+                .collect(),
+            video: video(),
+            ffmpeg_path: Some("ffmpeg".to_string()),
+        }
+    }
+
+    fn show(number: usize) -> PreviewCameraStartParams {
+        PreviewCameraStartParams {
+            sources: SourceSelection {
+                screen_id: None,
+                window_id: None,
+                camera_id: Some(numbered_fixture_device_id(number)),
+                microphone_id: None,
+                test_pattern: false,
+            },
+            layout: default_layout_settings(),
+            video: video(),
+            ffmpeg_path: Some("ffmpeg".to_string()),
+        }
+    }
+
+    fn key(number: usize) -> SourceKey {
+        SourceKey::camera(numbered_fixture_device_id(number))
+    }
+
+    fn entry(state: &AppState, number: usize) -> PreviewCameraSlot {
+        state
+            .cameras
+            .entry_showing(Some(&numbered_fixture_device_id(number)))
+    }
+
+    async fn wait_for(
+        state: &AppState,
+        what: &str,
+        done: impl Fn(&CamerasStatus) -> bool,
+    ) -> CamerasStatus {
+        for _ in 0..200 {
+            let status = cameras_status(state).await;
+            if done(&status) {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{what}: {:?}", cameras_status(state).await);
+    }
+
+    fn running(status: &CamerasStatus) -> usize {
+        status
+            .cameras
+            .iter()
+            .filter(|camera| camera.state == PoolCameraState::Running)
+            .count()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_ready_list_opens_every_camera_in_its_order() {
+        let state = test_state();
+        let status = set_ready_cameras(&state, ready(&[3, 1, 4, 2]))
+            .await
+            .unwrap();
+        assert_eq!(status.cameras.len(), 4);
+        let status = wait_for(&state, "four cameras running", |s| running(s) == 4).await;
+        assert_eq!(
+            status
+                .cameras
+                .iter()
+                .map(|camera| camera.camera_id.clone())
+                .collect::<Vec<_>>(),
+            [3, 1, 4, 2].map(numbered_fixture_device_id)
+        );
+        for camera in &status.cameras {
+            assert!(camera.ready && !camera.main && !camera.on_stream);
+            let mode = camera.mode.expect("a running camera names its mode");
+            assert_eq!((mode.width, mode.height), (320, 180));
+        }
+        // None of them is the app's preview camera.
+        assert_eq!(preview_camera_status(&state).await.camera_id, None);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn closing_one_camera_never_disturbs_the_one_on_air() {
+        // Rule 1: opening, failing or closing camera B never restarts, stalls
+        // or re-times camera A, and never calls off A's recovery.
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let on_air = entry(&state, 1);
+        assert!(state.cameras.is_main(&on_air));
+        let generation = test_camera_generation(&on_air).await;
+        let recovery = state.capture_recovery_camera_mutation_epoch();
+        let before = camera_entry_view(&on_air).await;
+
+        close_ready_camera(&state, &entry(&state, 2)).await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+
+        assert_eq!(test_camera_generation(&on_air).await, generation);
+        assert_eq!(state.capture_recovery_camera_mutation_epoch(), recovery);
+        let after = camera_entry_view(&on_air).await;
+        assert_eq!(after.status.state, PreviewCameraState::Live);
+        let frames = after.status.frames_captured - before.status.frames_captured;
+        assert!((20..=45).contains(&frames), "{frames} frames in a second");
+        // The one that closed is in the list, so it comes back.
+        wait_for(&state, "camera 2 back", |s| running(s) == 2).await;
+        assert_eq!(test_camera_generation(&on_air).await, generation);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_ready_camera_outlives_a_scene_without_it_and_an_iso_reconcile() {
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let camera = entry(&state, 1);
+        let generation = test_camera_generation(&camera).await;
+
+        // The scene shows no camera: the app stops its preview camera.
+        let stop = begin_preview_camera_stop(&state).await;
+        crate::preview_camera::finish_preview_camera_stop(stop).await;
+        assert_eq!(preview_camera_status(&state).await.camera_id, None);
+        crate::live_layout::reconcile_source_iso_capture_demand(&state).await;
+        tokio::time::sleep(LEFT_SCENE_GRACE * 2 + KEEPER_TICK).await;
+        assert!(Arc::ptr_eq(&camera, &entry(&state, 1)));
+        assert_eq!(test_camera_generation(&camera).await, generation);
+
+        // Back in a scene, it is the same running session.
+        let status = start_preview_camera(state.clone(), show(1)).await;
+        assert_eq!(status.state, PreviewCameraState::Live);
+        assert!(state.cameras.is_main(&camera));
+        assert_eq!(test_camera_generation(&camera).await, generation);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scene_that_names_another_ready_camera_restarts_neither() {
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let (first, second) = (entry(&state, 1), entry(&state, 2));
+        let generations = (
+            test_camera_generation(&first).await,
+            test_camera_generation(&second).await,
+        );
+        let started = Instant::now();
+        let status = start_preview_camera(state.clone(), show(2)).await;
+        assert_eq!(status.camera_id, Some(numbered_fixture_device_id(2)));
+        assert_eq!(status.state, PreviewCameraState::Live);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(state.cameras.is_main(&second));
+        assert_eq!(
+            generations,
+            (
+                test_camera_generation(&first).await,
+                test_camera_generation(&second).await
+            )
+        );
+        let status = wait_for(&state, "both still running", |s| running(s) == 2).await;
+        assert_eq!(
+            status
+                .cameras
+                .iter()
+                .map(|camera| camera.main)
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_camera_taken_off_the_list_is_closed_and_the_main_one_stays() {
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let generation = test_camera_generation(&entry(&state, 1)).await;
+        set_ready_cameras(&state, ready(&[])).await.unwrap();
+        for _ in 0..200 {
+            if state.cameras.entries().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(state.cameras.entries().len(), 1, "camera 2 is closed");
+        let status = cameras_status(&state).await;
+        assert_eq!(status.cameras.len(), 1);
+        assert!(status.cameras[0].main && !status.cameras[0].ready);
+        assert_eq!(test_camera_generation(&entry(&state, 1)).await, generation);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
 
     #[tokio::test]
-    async fn a_pool_of_one_gives_every_camera_the_main_entry() {
+    async fn a_start_never_takes_the_device_of_a_ready_camera() {
         let pool = CameraPool::default();
         let main = pool.main();
-        for key in [
-            SourceKey::camera("camera:avfoundation-native:616263"),
-            SourceKey::camera(crate::srt_camera::SRT_CAMERA_ID),
-        ] {
-            assert!(Arc::ptr_eq(&main, &pool.entry_for_start(&key)));
+        {
+            let mut entries = pool.lock();
+            entries.main_key = Some(key(1));
         }
-        // A clone of the app state shares the pool, not a copy of it.
-        assert!(Arc::ptr_eq(&main, &pool.clone().main()));
-        let held = pool.lock_main().await;
-        assert!(pool.try_lock_main().is_err());
+        // With a pool of one, another camera takes the main entry over.
+        assert!(Arc::ptr_eq(&main, &pool.entry_for_start(&key(2))));
+        assert!(Arc::ptr_eq(
+            &main,
+            &pool.entry_for_start(&SourceKey::camera(crate::srt_camera::SRT_CAMERA_ID))
+        ));
+        pool.lock().ready = vec![key(1)];
+        assert!(Arc::ptr_eq(&main, &pool.entry_for_start(&key(1))));
+        let other = pool.entry_for_start(&key(2));
+        assert!(!Arc::ptr_eq(&main, &other));
+        // Asking moves nothing.
+        assert!(pool.is_main(&main));
+
+        // The SRT Camera opens beside a local camera like any other.
+        let srt = SourceKey::camera(crate::srt_camera::SRT_CAMERA_ID);
+        let srt_entry = pool.entry_for_start(&srt);
+        move_main(&mut pool.lock(), &srt_entry, &srt);
+        assert!(pool.is_main(&srt_entry));
+        assert!(pool.holds(&srt, &srt_entry) && pool.holds(&key(1), &main));
+        assert_eq!(pool.entries().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_main_lock_follows_the_main_camera() {
+        let pool = CameraPool::default();
+        let first = pool.main();
+        let held = Arc::clone(&first).lock_owned().await;
+        let waiting = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.lock_main().await }
+        });
+        tokio::task::yield_now().await;
+        let second = new_entry();
+        {
+            let mut entries = pool.lock();
+            entries.main_key = Some(key(1));
+            move_main(&mut entries, &second, &key(2));
+        }
         drop(held);
-        assert!(pool.try_lock_main().is_ok());
+        let guard = waiting.await.unwrap();
+        assert!(
+            second.try_lock().is_err(),
+            "the waiter holds the camera that is the main one now"
+        );
+        assert!(first.try_lock().is_ok());
+        drop(guard);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_twin_plugged_in_never_reopens_the_camera_it_renames() {
+        // M1: the running camera is listed under a new id from now on, and the
+        // app may send either one.
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let (first, second) = (entry(&state, 1), entry(&state, 2));
+        let generations = [
+            test_camera_generation(&first).await,
+            test_camera_generation(&second).await,
+        ];
+        // Cameras 1 and 2 are now listed as 3 and 4.
+        state.cameras.lock().aliases = vec![
+            (numbered_fixture_device_id(1), numbered_fixture_device_id(3)),
+            (numbered_fixture_device_id(2), numbered_fixture_device_id(4)),
+        ];
+        let status = set_ready_cameras(&state, ready(&[3, 4])).await.unwrap();
+        tokio::time::sleep(LEFT_SCENE_GRACE + KEEPER_TICK).await;
+        assert_eq!(state.cameras.entries().len(), 2, "no second open");
+        assert!(state.cameras.is_main(&first));
+        assert!(Arc::ptr_eq(&second, &entry(&state, 4)));
+        assert_eq!(
+            generations,
+            [
+                test_camera_generation(&first).await,
+                test_camera_generation(&second).await
+            ]
+        );
+        // The status answers in the ids the app sent.
+        assert_eq!(
+            status
+                .cameras
+                .iter()
+                .map(|camera| (camera.camera_id.clone(), camera.main, camera.ready))
+                .collect::<Vec<_>>(),
+            [
+                (numbered_fixture_device_id(3), true, true),
+                (numbered_fixture_device_id(4), false, true)
+            ]
+        );
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test]
+    async fn a_camera_keeps_its_effect_and_its_entry_under_either_id() {
+        let pool = CameraPool::default();
+        pool.lock().aliases = vec![(key(1).id, key(3).id)];
+        let mut layout = default_layout_settings();
+        layout.camera_mirror = true;
+        pool.note_background(&key(1).id, &layout);
+        assert!(pool.lock().layout_for(&key(3).id).camera_mirror);
+        assert!(!pool.lock().layout_for(&key(2).id).camera_mirror, "a twin");
+
+        let main = pool.main();
+        {
+            let mut entries = pool.lock();
+            entries.main_key = Some(key(1));
+            entries.ready = vec![key(1)];
+        }
+        assert!(Arc::ptr_eq(&main, &pool.entry_for_start(&key(3))));
+        assert!(!Arc::ptr_eq(&main, &pool.entry_for_start(&key(2))));
+        // Beside another camera, a start under the new id takes its entry.
+        let other = pool.entry_for_start(&key(2));
+        move_main(&mut pool.lock(), &other, &key(2));
+        assert!(Arc::ptr_eq(&main, &pool.entry_for_start(&key(3))));
+        move_main(&mut pool.lock(), &main, &key(3));
+        assert_eq!(pool.entries().len(), 2);
+        assert!(pool.holds(&key(1), &main) && pool.holds(&key(2), &other));
+    }
+
+    #[test]
+    fn a_list_the_pool_cannot_hold_is_refused_whole() {
+        assert!(validate_ready_list(&ready(&[1, 2, 3, 4]).cameras).is_ok());
+        let mut with_srt = ready(&[1, 2, 3, 4]).cameras;
+        with_srt.push(ReadyCamera {
+            camera_id: crate::srt_camera::SRT_CAMERA_ID.to_string(),
+            background: None,
+            mirror: false,
+        });
+        assert!(
+            validate_ready_list(&with_srt).is_ok(),
+            "four and the SRT Camera"
+        );
+        with_srt.push(ReadyCamera {
+            camera_id: "camera:avfoundation-native:616263".to_string(),
+            background: None,
+            mirror: false,
+        });
+        assert_eq!(
+            validate_ready_list(&with_srt).unwrap_err().0,
+            CAMERAS_TOO_MANY_CODE
+        );
+        assert_eq!(
+            validate_ready_list(&ready(&[1, 1]).cameras).unwrap_err().0,
+            CAMERAS_DUPLICATE_CODE
+        );
+    }
+
+    fn view(state: PreviewCameraState, frame_age: Option<Duration>) -> CameraEntryView {
+        CameraEntryView {
+            status: crate::protocol::PreviewCameraStatus {
+                state,
+                ..crate::preview_camera::test_idle_status()
+            },
+            busy: true,
+            starting: false,
+            active: true,
+            canvas: None,
+            unplugged: false,
+            frame_age,
+            live_for: Some(Duration::from_secs(60)),
+            lent_to_talk_show: false,
+        }
+    }
+
+    #[test]
+    fn a_camera_says_what_it_is_doing() {
+        use PreviewCameraState as Entry;
+        let fresh = Some(Duration::from_millis(30));
+        let old = Some(Duration::from_secs(3));
+        let say = |view: &CameraEntryView| camera_state(false, view);
+        assert_eq!(
+            say(&view(Entry::Live, fresh)),
+            (PoolCameraState::Running, None)
+        );
+        assert_eq!(
+            say(&view(Entry::Live, None)),
+            (PoolCameraState::Starting, None)
+        );
+        assert_eq!(
+            camera_state(true, &view(Entry::Live, old)),
+            (
+                PoolCameraState::Paused,
+                Some(PoolCameraReason::Stalled { continuity: true })
+            )
+        );
+        let unplugged = CameraEntryView {
+            unplugged: true,
+            ..view(Entry::Disconnected, old)
+        };
+        assert_eq!(
+            say(&unplugged),
+            (PoolCameraState::Paused, Some(PoolCameraReason::Unplugged))
+        );
+        assert_eq!(
+            say(&view(Entry::PermissionNeeded, None)),
+            (PoolCameraState::Failed, Some(PoolCameraReason::Permission))
+        );
+        let mut busy = view(Entry::Failed, None);
+        busy.status.message = Some("/dev/video0: Device or resource busy".to_string());
+        assert_eq!(
+            say(&busy),
+            (PoolCameraState::Failed, Some(PoolCameraReason::InUse))
+        );
+        busy.status.message = Some("odd".to_string());
+        assert_eq!(
+            say(&busy).1,
+            Some(PoolCameraReason::Failed {
+                detail: Some("odd".to_string())
+            })
+        );
+    }
+
+    #[test]
+    fn only_a_camera_a_restart_can_help_is_reopened() {
+        let stalled = view(PreviewCameraState::Live, Some(REOPEN_STALLED_AFTER));
+        assert!(needs_reopening(&key(1), false, &stalled));
+        assert!(!needs_reopening(&key(1), true, &stalled), "an iPhone");
+        let srt = SourceKey::camera(crate::srt_camera::SRT_CAMERA_ID);
+        assert!(!needs_reopening(&srt, false, &stalled));
+        assert!(!needs_reopening(
+            &key(1),
+            false,
+            &view(PreviewCameraState::Live, Some(STALLED_AFTER))
+        ));
+        assert_eq!(reopen_backoff(0), Duration::from_secs(1));
+        assert_eq!(reopen_backoff(3), Duration::from_secs(8));
+        assert_eq!(reopen_backoff(40), REOPEN_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn a_rate_that_wobbles_is_not_a_change() {
+        let camera = |fps| PoolCameraStatus {
+            camera_id: "camera:a".to_string(),
+            name: None,
+            state: PoolCameraState::Running,
+            reason: None,
+            main: true,
+            ready: true,
+            on_stream: true,
+            mode: Some(PoolCameraMode {
+                width: 1920,
+                height: 1080,
+                fps,
+            }),
+            full_mode: None,
+        };
+        let rate = |before, now| {
+            steady_rates(&[camera(before)], vec![camera(now)])[0]
+                .mode
+                .unwrap()
+                .fps
+        };
+        assert_eq!(rate(30, 29), 30);
+        assert_eq!(rate(30, 31), 30);
+        assert_eq!(rate(30, 24), 24);
     }
 }

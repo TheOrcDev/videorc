@@ -1354,7 +1354,22 @@ mod runtime {
         fn snapshot(&self) -> Option<WindowsLiveSnapshot> {
             // Match the publication lock order and never wait on an async lock
             // from the CFR thread. A busy transaction leaves the last route live.
-            let camera = self.cameras.try_lock_main().ok()?;
+            // The confirmed camera may be open beside the main one (plan 279):
+            // its own entry is read, and the check below drops it if a cut
+            // lands in between.
+            let shown = self
+                .coordinator
+                .try_lock()
+                .ok()?
+                .running_snapshot(&self.session_id)
+                .ok()?
+                .confirmed
+                .camera_id;
+            let camera = self
+                .cameras
+                .entry_showing(shown.as_deref())
+                .try_lock_owned()
+                .ok()?;
             let capture = self.capture.try_lock().ok()?;
             let mut compositor = self.compositor.try_lock().ok()?;
             let coordinator = self.coordinator.try_lock().ok()?;
@@ -1434,7 +1449,11 @@ mod runtime {
             mut self,
             requested: crate::protocol::SourceSelection,
         ) -> Self {
-            let camera = self.cameras.lock_main().await;
+            let camera = self
+                .cameras
+                .entry_showing(requested.camera_id.as_deref())
+                .lock_owned()
+                .await;
             let capture = self.capture.lock().await;
             let mut compositor = self.compositor.lock().await;
             let startup = Self::snapshot_locked(&camera, &capture, &mut compositor, requested, 0);
