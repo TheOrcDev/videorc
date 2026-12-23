@@ -125,6 +125,9 @@ struct Script {
     resolver_calls: Vec<Value>,
     scene_load: Option<Value>,
     scene_loads: Vec<Value>,
+    /// Issue #3322: the bootstrap's `scene.get` answers a new backend's
+    /// default scene, which has no source.
+    scene_never_committed: bool,
     /// Plan 255: how `srtInput.get` answers, in order (none left: not
     /// connected).
     srt_answers: VecDeque<Result<Value, RpcError>>,
@@ -291,7 +294,16 @@ impl StudioBackend for Scripted {
 
     async fn scene(&self) -> Result<Scene, RpcError> {
         self.note("scene.get");
-        Ok(scene())
+        let empty = self.script.lock().unwrap().scene_never_committed;
+        Ok(if empty {
+            Scene {
+                sources: Vec::new(),
+                background: None,
+                ..scene()
+            }
+        } else {
+            scene()
+        })
     }
 
     async fn settings_get(
@@ -5338,6 +5350,96 @@ async fn the_ring_reloads_a_committed_scene_that_left_out_its_camera() {
         sent.background.is_some(),
         "and keeps the working background"
     );
+}
+
+/// A Studio with a screen, the camera off and a working background, whose
+/// backend was ended and came back: the bootstrap read the new backend's
+/// default scene (no source), and the event of the scene the Preview
+/// committed since is still queued behind the bootstrap's later reads.
+async fn restarted_studio_with_a_stale_scene() -> (Arc<Scripted>, Arc<Studio<Scripted>>) {
+    let mut config = capture_config_with_camera();
+    config["sources"] = json!({
+        "cameraOff": true,
+        "screenId": "screen:screencapturekit:1", "screenName": "screen:screencapturekit:1"
+    });
+    let (backend, studio, _) = clips_studio(config).await;
+    let background = json!({
+        "assetId": "live-silk-satin",
+        "managedAssetPath": "videorc-asset://background/live-silk-satin.webp",
+        "fit": "fill",
+        "scale": 100,
+        "offsetX": 0,
+        "offsetY": 0,
+        "blurPx": 0,
+        "dimPercent": 0,
+        "saturationPercent": 100,
+        "vignettePercent": 0,
+        "visibilityPercent": 20
+    });
+    let mut committed = serde_json::to_value(scene()).unwrap();
+    committed["sources"][0]["deviceId"] = json!("screen:screencapturekit:1");
+    committed["background"] = background.clone();
+    assert!(studio.set_working_background(Some(&background)).await);
+    settled(&studio).await;
+
+    studio
+        .handle_event(BackendEvent::ConnectionClosed {
+            reason: "the backend ended".to_string(),
+        })
+        .await;
+    backend.with(|script| {
+        script.scene_never_committed = true;
+        script.scene_load = Some(json!({"sceneRevision": 99, "scene": committed}));
+        script.scene_loads.clear();
+        script.started_with.clear();
+    });
+    studio.handle_event(ready()).await;
+    assert!(
+        studio
+            .snapshot()
+            .sources
+            .scene
+            .is_some_and(|scene| scene.sources.is_empty()),
+        "the Studio holds the new backend's default scene"
+    );
+    (backend, studio)
+}
+
+fn assert_starts_with_the_screen(started: &StartSessionParams) {
+    let sent = started.scene.as_ref().expect("the start carries the scene");
+    assert!(
+        sent.sources
+            .iter()
+            .any(|source| source.device_id.as_deref() == Some("screen:screencapturekit:1")),
+        "the start's scene holds the selected screen: {:?}",
+        sent.sources
+    );
+    assert!(sent.background.is_some(), "and the working background");
+}
+
+/// Issue #3322 (0.39.12 on a Windows PC): after a backend restart the Clips
+/// ring started with the new backend's default scene, so the Preview and the
+/// ring's minute showed the background without the screen until a scene
+/// switch or a Record.
+#[tokio::test]
+async fn after_a_backend_restart_the_ring_starts_with_the_screen() {
+    let (backend, studio) = restarted_studio_with_a_stale_scene().await;
+    studio.clips_due().await;
+    let script = backend.script.lock().unwrap();
+    assert_eq!(script.started_with.len(), 1, "the ring starts");
+    assert!(script.started_with[0].replay.is_some());
+    assert_starts_with_the_screen(&script.started_with[0]);
+}
+
+/// The same stale copy with Record pressed before the queued scene event.
+#[tokio::test]
+async fn after_a_backend_restart_a_record_starts_with_the_screen() {
+    let (backend, studio) = restarted_studio_with_a_stale_scene().await;
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let script = backend.script.lock().unwrap();
+    assert_eq!(script.started_with.len(), 1);
+    assert!(script.started_with[0].output.record_enabled);
+    assert_starts_with_the_screen(&script.started_with[0]);
 }
 
 /// L6's preview-check-invisible on c54b5bb6d: with no screen preview

@@ -129,6 +129,24 @@ impl Player {
             element.stop();
             return Err("Playback isn't available in this window.".into());
         }
+        #[cfg(target_os = "linux")]
+        {
+            let parent_window = window.window_handle();
+            let (redraw_parent, mut redraw_requests) = tokio::sync::mpsc::channel(1);
+            element.watch_wayland_parent_redraw(redraw_parent);
+            cx.spawn(async move |entity, cx| {
+                while redraw_requests.recv().await.is_some() {
+                    if entity.upgrade().is_none()
+                        || parent_window
+                            .update(cx, |_, window, _| window.refresh())
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let mut watch = element
             .view_watch()
             .ok_or("Playback isn't available in this window.")?;
