@@ -250,8 +250,8 @@ middle`.
     `crates/videorc-backend` today, and S4 adds none. The newer
     `RecognizeTextRequest` (macOS 15+) is Swift-only; it is considered only
     if S4's fixtures show `VNRecognizeTextRequest`'s known misses on dense
-    4K text, and then it uses plan 278's Swift glue (built for
-    `SpeechAnalyzer`), never a second bridge. Reported times: `.accurate` 0.65 to 1.3 s on a
+    4K text, and then it needs a Swift bridge of its own (plan 278 F5, which
+    would have brought one, is stopped). Reported times: `.accurate` 0.65 to 1.3 s on a
     dense 4K screenshot; `.fast` tens of milliseconds. Known macOS 27 issue:
     the first `.accurate` request in a process can stall 15 to 30 s while the
     model compiles, so warm it when the feature turns on and use `.fast`

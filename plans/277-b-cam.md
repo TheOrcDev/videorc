@@ -40,9 +40,9 @@
 - **Builds on** the camera pipeline (plan 258's effect stage, the per-camera
   setting), the compositor's snapshot choke point (plan 269's Focus zoom,
   `apply_focus_zoom_for_tick`), scene transitions, saved-scene keys and the
-  separate source recordings (plan 157). Face detection, the frame reader,
-  the ONNX runtime and on-device speech come from plan 278 (F1-F5); this
-  plan brings none of its own.
+  separate source recordings (plan 157). Face detection, the frame reader
+  and the ONNX runtime come from plan 278 (F1-F4; its F5, on-device speech, was
+  stopped on 2026-12-23); this plan brings none of its own.
 
 ## The answer in one paragraph
 
@@ -151,8 +151,8 @@ on every output at once, plus an honest path towards a real side view.
 | Focus zoom's visible area                                                                              | `VisibleArea::of(transform)` (`focus_zoom.rs:62-75`)                                                                                                                                                  | B1 composes B inside angle A's visible area, so nothing A crops away ever shows                                   |
 | Focus zoom's follow and ease                                                                           | `focus_zoom.rs`: `follow_axis` (:173, exponential follow with a still zone), `FocusZoomAnimator` (:270), `zoomed_transform` (:108)                                                                    | B2 follows the face box with the same pure functions                                                              |
 | System camera effects poller                                                                           | `camera_system_effect.rs` (macOS `AVCaptureDevice` flags every `MACOS_POLL_INTERVAL`; Windows extended camera controls every `WINDOWS_POLL_INTERVAL`)                                                 | B2 adds Center Stage (macOS) and Automatic framing (Windows) to it; no second poller                              |
-| Microphone-only caption tap                                                                            | `session_audio.rs:7133` hands the denoised microphone frame (before the system-audio mix) to `captions::offer_caption_frame` (`captions.rs:151`); speech check is RMS only (`chunk_has_speech` :6288) | B4 reads the same frame; plan 278 F5 adds real voice activity on it                                               |
-| Plan 278 (shared, not yet built)                                                                       | F1's camera side (frame reader), F2/F4 `camera_face`, F3a ONNX Runtime, F3b checksummed model store, F5 `local_stt` behind `captions.rs`                                                              | B2, B4 and B5 consume these instead of building their own                                                         |
+| Microphone-only caption tap                                                                            | `session_audio.rs:7133` hands the denoised microphone frame (before the system-audio mix) to `captions::offer_caption_frame` (`captions.rs:151`); speech check is RMS only (`chunk_has_speech` :6288) | B4 reads the same frame, with its own impulse filter (plan 278 F5's voice activity is stopped)                    |
+| Plan 278 (shared, not yet built)                                                                       | F1's camera side (frame reader), F2/F4 `camera_face`, F3a ONNX Runtime, F3b checksummed model store (F5 `local_stt` is stopped)                                                                       | B2 and B5 consume these instead of building their own                                                             |
 | Capture size cap                                                                                       | `camera_capture.rs:106-114` (camera long side capped at the canvas long side)                                                                                                                         | B3 raises it while B-cam is on                                                                                    |
 | Global shortcuts                                                                                       | `GPUI_ACTIONS` (`desktop/global_shortcuts.rs:54`), `apps/videorc/src/app/hotkeys.rs`                                                                                                                  | B1 adds `b-cam-toggle` the way Focus zoom did                                                                     |
 | Studio foot row: Ring light and Focus zoom                                                             | `apps/videorc/src/screens/studio/mod.rs:1069-1071`, `apps/videorc/src/focus_zoom.rs`                                                                                                                  | B1's control sits next to them                                                                                    |
@@ -541,20 +541,18 @@ frequency energy of the fixture pattern) above the B1 baseline.
 
 **Goal:** with "Cut on emphasis" on, Videorc cuts to B on emphasised phrase
 starts and back at a pause.
-**Depends on:** B1; plan 278 F5 for real voice activity when it lands
-(the fallback below until then).
+**Depends on:** B1. It uses its own fallback below: plan 278 F5's voice
+activity was stopped on 2026-12-23.
 **Touches:** `b_cam_director.rs` (new, pure rules), a level and phrase
 subscriber on the microphone-only caption tap (`session_audio.rs:7133` →
-`captions::offer_caption_frame`), F5's phrase events where present, the
-fallback impulse filter, the angle request (an `origin: key | auto`), the
-popover switch, the cut log written at Stop (`recording_finalization.rs`).
+`captions::offer_caption_frame`), the fallback impulse filter, the angle
+request (an `origin: key | auto`), the popover switch, the cut log written at
+Stop (`recording_finalization.rs`).
 **Done when:** rule tests on recorded speech envelopes (a calm talk, an
 excited talk, typing with no speech, desk knocks, game sound on system
-audio only, a long pause; each through F5's phrases and through the
-fallback) cut only at phrase
-starts, never within 3 s, never during silence stretches; a manual cut
-pauses Auto for 30 s; the cut log matches the cuts in the recording to
-one frame.
+audio only, a long pause) cut only at phrase starts, never within 3 s,
+never during silence stretches; a manual cut pauses Auto for 30 s; the cut
+log matches the cuts in the recording to one frame.
 **Prove it:** `pnpm smoke:b-cam -- --auto` with the debug synthetic
 microphone playing a committed speech fixture (a short licence-clean
 clip), recording 60 s: the cuts land at the fixture's known phrase starts,

@@ -100,13 +100,14 @@
   follow (macOS), B3 a sharp capture, B4 auto cuts on emphasis with a cut
   log, B5 face follow on Windows and Linux, B6 the side-view spike, B7 a
   watch list, B8 one build and smoke on main. Face detection, the frame
-  reader, the ONNX runtime and on-device speech come from plan 278 (Camera
-  vision foundation). D1-D10 taken as the recommended defaults (the
+  reader and the ONNX runtime come from plan 278 (Camera vision
+  foundation). D1-D10 taken as the recommended defaults (the
   owner closed the page without choosing).
 - 2026-12-20: [Plan 274](274-say-it-see-it.md), the owner's pick (W44,
   round 2 idea 3): **Say it, see it**. While recording or live, the creator
   says "look at this" or "the error at the bottom" and a ring, highlight or
-  zoom lands on that spot on every output. DECIDED 2026-12-20, no code.
+  zoom lands on that spot on every output. DECIDED 2026-12-20; S1 to S5
+  are built and on main.
   S1 (about a week, macOS): pointing phrases from Sidekick's listening mark where the
   pointer was when the word was said (a 4 s pointer history), plus a Point
   here key; drawn once at the compositor choke point, the Screen file clean.
@@ -120,7 +121,7 @@
   Runtime and F3b's model store for S5; S1-S3
   need none of them. Revised after Neon's reviews. The owner took
   all eight recommended answers (D1-D8): the control is called Point (key
-  Point here), no wake word, Circle, Sidekick's stream first, voice
+  Point here), no wake word, Circle, Sidekick's stream, voice
   Premium (the key is free), Screen file clean, Linux OCR models
   downloaded (matches plan 278 D1), and a research spike only for things
   with no words.
