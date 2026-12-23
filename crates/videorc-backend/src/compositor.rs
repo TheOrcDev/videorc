@@ -12752,6 +12752,23 @@ fn publish_compositor_frame(
         } else {
             (None, 0.0)
         };
+    {
+        let verified = live_sources.screen_binding_verified;
+        let sequence = screen_frame.as_ref().map(|frame| frame.sequence);
+        crate::freeze_trace::count(|counts| {
+            counts.ticks += 1;
+            counts.unverified += u32::from(!verified);
+            counts.not_named += u32::from(!scene_names_adopted_screen);
+            match sequence {
+                None => counts.no_frame += 1,
+                Some(sequence) if sequence != counts.drawn => {
+                    counts.drawn_new += 1;
+                    counts.drawn = sequence;
+                }
+                Some(_) => {}
+            }
+        });
+    }
     let mut timings = CompositorPublishTimings {
         source_fetch_ms: source_fetch_started_at.elapsed().as_secs_f64() * 1000.0,
         scene_snapshot_ms,

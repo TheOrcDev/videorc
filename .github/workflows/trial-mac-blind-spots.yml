@@ -1,0 +1,70 @@
+# Trial (plan 283), never merged: the Blind spots recording check on a hosted
+# Mac, whose screen belongs to nobody.
+name: Trial Mac freeze 0.39.13
+on:
+  push:
+    branches: [trial/283-freeze-released]
+permissions:
+  contents: read
+jobs:
+  capture:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED: '1'
+      VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN: main
+      VIDEORC_BLIND_SPOTS_CAPTURE_SLOW: '1'
+      VIDEORC_SMOKE_SKIP_PREBUILD: '1'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Line tables only; the backend optimised, as the repo has it
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: The test picture's program is good Swift
+        run: |
+          node -e "Promise.all(['screen-motion-stimulus', 'blind-spots-capture'].map((name) => import('./scripts/lib/' + name + '.mjs'))).then(([s, b]) => console.log(s.nativeStimulusSwift(false, { level: b.PICTURE_LEVEL, withoutMagenta: true, clock: b.PICTURE_CLOCK })))" > "$RUNNER_TEMP/stimulus.swift"
+          swiftc -typecheck "$RUNNER_TEMP/stimulus.swift"
+      - name: Build
+        timeout-minutes: 60
+        run: |
+          (command -v ffmpeg || brew install --quiet ffmpeg) & 
+          cargo build -p videorc-backend --bin videorc-backend
+          cargo build -p videorc-app
+          wait
+          pnpm install --frozen-lockfile
+      - name: The recording check
+        timeout-minutes: 28
+        env:
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/blind-spots
+        run: pnpm smoke:blind-spots-capture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: freeze-${{ matrix.os }}
+          # Numbers only.
+          path: |
+            ${{ runner.temp }}/blind-spots/blind-spots-capture.json
+            ${{ runner.temp }}/blind-spots/trace-*.txt
+          if-no-files-found: warn
+          retention-days: 7

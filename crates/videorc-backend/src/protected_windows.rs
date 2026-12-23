@@ -279,6 +279,18 @@ impl CaptureFilterGate {
         FrameVerdict::Publish
     }
 
+    /// Trial only.
+    pub fn trace(&self) -> String {
+        format!(
+            "wanted {:?} filtered {:?} displays {:?} untrusted for {:?} more",
+            self.wanted.ids(),
+            self.filtered,
+            self.displays,
+            self.unsafe_until
+                .map(|until| until.saturating_duration_since(Instant::now())),
+        )
+    }
+
     fn unfiltered(&self) -> Vec<u32> {
         let mut ids = self.wanted.ids();
         ids.retain(|id| !self.filtered.contains(id));
