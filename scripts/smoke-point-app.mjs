@@ -29,6 +29,8 @@
 //   "zoom in on this"       twice the size, and back
 //   Hide screen mid-mark    as above, with the screen really hidden
 // and, with the fixture camera, a Screen file with no mark in it (D6).
+// Pass "clips" (every platform) records nothing: with Point on and only the
+// Clips buffer running, spoken words must leave the computer in no way.
 //
 // Every finished file is decoded frame by frame, and its marks are compared
 // in order with the ones asked for (`lib/point-smoke-gate.mjs`): a mark too
@@ -181,6 +183,7 @@ try {
   report.passes.pattern = await patternPass()
   report.passes.pieces = await piecesPass()
   report.passes.window = await windowPass()
+  report.passes.clips = await clipsPass()
   failed = Object.values(report.passes).some((pass) => !pass.ok)
 } catch (error) {
   failed = true
@@ -657,6 +660,48 @@ async function hideMidMark(sessionId, spot) {
     minSeconds: 1.2,
     maxSeconds: seconds + 0.3
   }
+}
+
+// ------------------------------------------- pass: only Clips, no recording
+
+/** A recording or a livestream sends the voice; the Clips buffer never does. */
+async function clipsPass() {
+  fake.state.realtimeAvailable = true
+  await command('studio-capture-configure', {
+    config: {
+      sources: { testPattern: true, microphoneId: MICROPHONE_ID },
+      layout: { layoutPreset: 'screen-only' }
+    }
+  })
+  const { sessionId } = await waitFor(
+    () => ask('replay.status'),
+    (status) => status?.state === 'on' && status.replayOnly && status.sessionId,
+    'Clips to run with nothing recording',
+    60_000
+  )
+  assert.equal((await ask('point.get')).enabled, true, 'Point must be on')
+  log('10 speech while only Clips runs')
+  const sent = () => ({
+    streams: fake.state.realtimeConnections,
+    leases: fake.state.realtimeTokenRequests,
+    frames: fake.state.audioAppends,
+    pieces: fake.state.chunkRequests
+  })
+  // The recording before this pass may still be handing in its last sound.
+  await sleep(4000)
+  const before = sent()
+  for (let times = 0; times < 4; times += 1) await inject(sessionId)
+  await sleep(4000) // A piece is 3 s long.
+  const status = await ask('replay.status')
+  assert.ok(
+    status.replayOnly && status.sessionId === sessionId,
+    `Clips did not run through: ${JSON.stringify(status)}`
+  )
+  assert.deepEqual(sent(), before, 'the microphone went out while only Clips ran')
+  const { hearing: said } = await ask('point.get')
+  assert.equal(said.on, false, 'Point says it listens while only Clips runs')
+  assert.notEqual(said.reasonCode, 'consent-required', 'cloud AI must be allowed for this pass')
+  return { ok: true, checks: { spokenSeconds: (4 * SPEECH_FILE_MS) / 1000, hearing: said } }
 }
 
 // ---------------------------------------------------------------- sessions
