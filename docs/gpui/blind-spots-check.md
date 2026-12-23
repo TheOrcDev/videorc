@@ -5,33 +5,54 @@ the viewers' picture, until you turn it off or for 10 or 3 seconds, recording
 or not. Viewers must never see the outline. `pnpm smoke:blind-spots-capture`
 proves that on a Mac, and the list below covers what needs eyes.
 
-## The recording check (attended only)
+Until the agreed source is picked, no scene names a display
+(`VIDEORC_SMOKE_NO_DISPLAY`): a scene's card takes a picture of the display its
+scene names. Every scene is read back before the layout, the outline and
+Record, and the check stops when one shows anything else. It is a debug build on
+an isolated profile, with the fixture camera and no microphone.
 
-With `virtual` it records a **display made for the run**: 1920x1080, beside the
-real ones, without a window on it, and gone with the run
-(`scripts/fixtures/virtual-display.m`). Nobody's screen is recorded. The screens
-may flicker once as that display comes and goes. `main` or `screen:screencapturekit:<display id>` records a real screen
-instead: **that needs its owner's yes for that run and that screen, and a second
-run, or a retry of one clip, needs a new yes.**
+## On someone's Mac: a test window, no recording
 
-It lays a moving test picture over the screen first; the menu bar, the Dock and a
-16 px edge can still show. The app is a debug build on
-an isolated profile, with the fixture camera and no microphone. Each clip, its
-separate files and the profile are deleted as its pass ends, also when it fails.
+```sh
+VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED=1 \
+VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN=window \
+pnpm smoke:blind-spots-capture
+```
+
+It shares one still test window. No display is captured and nothing is recorded.
+
+- **cost**: the CPU time of the app, the backend and WindowServer over 12
+  seconds each, in the Studio and on another page, with the outline off and then
+  on. Nothing moves, so on and off must be the same within the noise. It also
+  reads back that the outline's window is not shareable (`none`).
+- **look**: pictures of Videorc's own window with the popover open (off, during
+  10 seconds, turned on, dark and light) and of the outline over the test
+  window, each window captured alone by its number. It also checks that a look
+  can't turn off what is on, that a look ends by itself, and that the outline
+  follows the camera from another page.
+
+## Recording a whole screen
+
+Only this shows that a recording of a display leaves the outline out. **A
+person's screen needs its owner's yes for that run and that screen; a second
+run, or a retry of one clip, needs a new yes.** A hosted Mac runner's screen
+belongs to nobody. A moving test picture is laid over the screen first; the menu
+bar, the Dock and a 16 px edge can still show. Each clip, its separate files and
+the profile are deleted as its pass ends, also when it fails.
 
 1. Check out the commit and run `pnpm install --frozen-lockfile`. Quit Videorc
    and OBS. Give the terminal Screen Recording access; without it the check
-   says SKIP and records nothing. The virtual display needs `cc` (Xcode's
-   command line tools).
+   says SKIP and records nothing.
 2. Dry run first: the command below with `VIDEORC_BLIND_SPOTS_CAPTURE_DRY=1`
    added. It records nothing. It brings the outline's window up, clear, and
    checks that it lies in front of the test picture. It must say `DRY good` for
    every pass, and its first line must name the agreed screen.
-3. Run it:
+3. Run it. `main` is the screen with the menu bar; for another one use
+   `screen:screencapturekit:<display id>`.
 
    ```sh
    VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED=1 \
-   VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN=virtual \
+   VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN=main \
    pnpm smoke:blind-spots-capture
    ```
 
@@ -47,6 +68,7 @@ PASS during: Screen file worst 0 …
 PASS look10: Screen file worst 0 …
 PASS look3: Screen file worst 0 …
 PASS grab: finished video worst 0 …
+PASS refused: … Turn off Blind spots, then record or go live again.
 ```
 
 - The test picture is at window level 100, just under the outline's own 101, and
@@ -68,17 +90,13 @@ PASS grab: finished video worst 0 …
   fps does). That grab can leave no window out, so the outline must go dark
   before it starts, stay dark, and come back after Stop. It makes one file, so
   the finished video is what the check reads.
+- **refused** is the same with an app that never says its outline is dark. Record
+  must be refused, in words that say what to do, and the outline comes back.
+- FFmpeg picks a screen by its place in a list. With more than one screen it
+  could record another, so **grab** and **refused** run only where there is one.
 
 Report the macOS version, every line and `blind-spots-capture.json`, which
 holds numbers only. Don't run it again if a line fails: report it.
-
-## What it costs
-
-The same command with `VIDEORC_BLIND_SPOTS_CAPTURE_COST=1` records nothing. It
-measures the CPU time of the app, the backend and WindowServer over 12 seconds
-each, in the Studio and on another page, with the outline off and then on. Nothing
-moves on the virtual display, so on and off must be the same within the noise. Report
-the four `COST` lines.
 
 ## By eye, with test sources
 

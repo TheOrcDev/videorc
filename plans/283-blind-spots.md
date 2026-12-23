@@ -94,7 +94,8 @@ that says "only while recording or live".
   follower in the backend (4 Hz, only while it is on) keeps the place right.
 - FFmpeg's own grab of the screen can leave no window out. A session that needs
   it (4K at 60 fps on a Mac) now waits for the app's word that the outline is
-  dark, and refuses to start without it.
+  dark, and refuses to start without it. The outline comes back by itself after
+  that recording. Turned off by hand, it stays off.
 
 The PRs: the maths and its event (B1); the Mac outline with the Studio control
 (B2a and B2b in one, stacked on #3329); the Windows outline (B3).

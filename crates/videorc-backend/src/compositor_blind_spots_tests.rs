@@ -889,7 +889,7 @@ fn clients_hear_changes_only_and_the_last_place_always() {
     let start = Instant::now();
     let ms = |ms| start + Duration::from_millis(ms);
     assert_eq!(said(&control, at(0.1), start), None, "off says nothing");
-    assert!(control.set(true).spots.is_empty());
+    assert!(control.set(true).0.spots.is_empty());
     assert!(said(&control, at(0.1), start).is_some());
     assert!(
         said(&control, at(0.1), ms(500)).is_none(),
@@ -906,8 +906,8 @@ fn clients_hear_changes_only_and_the_last_place_always() {
     assert!(said(&control, tick_of(&case, true), ms(651)).is_some());
     assert!(said(&control, at(0.3), ms(652)).is_some());
     // On while on keeps what it knows; off and on starts again.
-    assert_eq!(control.set(true).spots.len(), 1);
-    assert!(control.set(false).spots.is_empty());
+    assert_eq!(control.set(true).0.spots.len(), 1);
+    assert!(control.set(false).0.spots.is_empty());
     assert_eq!(said(&control, at(0.4), ms(900)), None);
     control.set(true);
     assert!(
@@ -958,16 +958,30 @@ async fn a_session_that_grabs_the_display_waits_until_the_outline_is_dark() {
     let grab = start.await.expect("joined").expect("it starts");
 
     // Asked again meanwhile, on or off and on, the answer names the hold.
-    assert_eq!(control.set(true).hold, Some(hold));
+    assert_eq!(control.set(true).0.hold, Some(hold));
     control.set(false);
-    let again = control.set(true);
+    let (again, _) = control.set(true);
     assert!(again.spots.is_empty() && again.hold == Some(hold));
     // A second one (a restart) that ends first must not end the first.
     drop(control.grab());
-    assert_eq!(control.set(true).hold, Some(hold));
+    assert_eq!(control.set(true).0.hold, Some(hold));
     drop(grab);
     let back = said(control, spots(), Instant::now()).expect("it comes back");
     assert!(back.hold.is_none() && back.spots.len() == 1);
+}
+
+/// Turned on in the very moment a session starts: either the session waits, or
+/// whoever turned it on heard of the hold before anything could light.
+#[test]
+fn whether_a_start_waits_is_decided_with_the_hold() {
+    let control = Arc::new(BlindSpotsControl::default());
+    let (first, wait_for) = control.grab();
+    assert_eq!(wait_for, None, "off, there is nothing to wait for");
+    let (status, _) = control.set(true);
+    assert!(status.hold.is_some() && status.spots.is_empty());
+    let (second, wait_for) = control.grab();
+    assert_eq!(wait_for, status.hold, "on, a start waits");
+    drop((first, second));
 }
 
 #[tokio::test(start_paused = true)]
@@ -981,7 +995,7 @@ async fn an_outline_that_stays_lit_refuses_the_start() {
     state.blind_spots.set(true);
     let refused = hold_for_display_grab(&state).await.expect_err("no answer");
     assert_eq!(refused.to_string(), NOT_CLEARED);
-    assert_eq!(state.blind_spots.set(true).hold, None, "the hold is over");
+    assert_eq!(state.blind_spots.set(true).0.hold, None, "the hold is over");
 
     // Switched off while it waits: the window is gone before that is said.
     let waiting = tokio::spawn({
@@ -1063,6 +1077,29 @@ async fn it_is_followed_while_no_compositor_runs() {
     assert!(resting(&state).await.is_none());
 }
 
+/// The follower read the scene before a compositor started: what that one said
+/// since stands.
+#[test]
+fn what_was_read_at_rest_never_follows_a_tick() {
+    let control = BlindSpotsControl::default();
+    let case = Case::new(LayoutPreset::ScreenCamera, (960, 540), |_| {});
+    let before = case.clone().at(0.1, 0.1, 0.4, 0.4);
+    let now = Instant::now();
+    let later = now + MOVING_EVERY;
+    let at_rest = |since, at| {
+        let mut said = None;
+        control.say_at_rest(since, tick_of(&before, false), at, |status| {
+            said = Some(status)
+        });
+        said
+    };
+    control.set(true);
+    let since = control.ticks();
+    assert!(said(&control, tick_of(&case, false), now).is_some());
+    assert_eq!(at_rest(since, later), None);
+    assert!(at_rest(control.ticks(), later).is_some(), "nothing since");
+}
+
 /// Each switch-on has one follower, and it ends with it.
 #[tokio::test(start_paused = true)]
 async fn switching_off_ends_the_follower() {
@@ -1072,6 +1109,8 @@ async fn switching_off_ends_the_follower() {
     set(&state, true);
     set(&state, true);
     assert_eq!(refs(), idle + 1, "one, however often it is asked");
+    let control = &state.blind_spots;
+    assert_eq!(control.set(true).1, None, "only the call that turns it on");
     set(&state, false);
     tokio::time::sleep(REST_EVERY * 2).await;
     assert_eq!(refs(), idle);

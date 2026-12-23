@@ -61,6 +61,9 @@ pub const READABLE_ENV: &str = "VIDEORC_BLIND_SPOTS_READABLE";
 /// Debug builds, its negative control: never named to the capture, and lit as
 /// if it were. The check must find it then, or it proves nothing.
 pub const NO_EXCLUSION_ENV: &str = "VIDEORC_BLIND_SPOTS_NO_EXCLUSION";
+/// Debug builds, the same check: the app never says that its outline is dark,
+/// so a session that has to wait for that word must refuse to start.
+pub const NO_ANSWER_ENV: &str = "VIDEORC_BLIND_SPOTS_NO_ANSWER";
 /// The launch env that lets a smoke run draw on the screen (attended only).
 pub const VISIBLE_ENV: &str = "VIDEORC_BLIND_SPOTS_VISIBLE";
 /// Debug builds: the control where no outline can be drawn, for checks of the
@@ -158,6 +161,8 @@ struct Core {
     invisible: bool,
     /// [`NO_EXCLUSION_ENV`].
     exclusion_withheld: bool,
+    /// [`NO_ANSWER_ENV`].
+    answer_withheld: bool,
     lit: bool,
     follow: bool,
     /// A session's hold this outline is dark for: the backend waits to hear.
@@ -173,6 +178,7 @@ impl Core {
             style: Style::Outline,
             invisible: false,
             exclusion_withheld: false,
+            answer_withheld: false,
             lit: false,
             follow: false,
             cleared: None,
@@ -186,7 +192,8 @@ impl Core {
     fn sync(&mut self, now: Instant) -> Option<u32> {
         let number = self.bring_in_line(now);
         // Only now is it dark: `lit` can't be true under a hold.
-        self.cleared = self.model.status().hold.filter(|_| !self.lit);
+        let dark = !self.lit && !self.answer_withheld;
+        self.cleared = self.model.status().hold.filter(|_| dark);
         number
     }
 
@@ -396,6 +403,7 @@ pub fn install(
         && set_in_env(videorc_app_core::smoke::fixture_devices::SMOKE_RUN_ENV)
         && !set_in_env(VISIBLE_ENV);
     core.exclusion_withheld = debug_switch(NO_EXCLUSION_ENV);
+    core.answer_withheld = debug_switch(NO_ANSWER_ENV);
     if debug_switch(MARKER_ENV) {
         core.style = Style::Marker(marker_rgb());
     }
@@ -830,6 +838,10 @@ mod tests {
         core.sync(now + SETTLE);
         assert!(!window.borrow().lit);
         assert_eq!(core.cleared, Some(7));
+        core.answer_withheld = true;
+        core.sync(now + SETTLE);
+        assert_eq!(core.cleared, None);
+        core.answer_withheld = false;
         core.model.set_status(spots);
         core.sync(now + SETTLE);
         assert!(window.borrow().lit, "back when the session is over");

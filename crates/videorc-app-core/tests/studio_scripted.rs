@@ -3691,6 +3691,29 @@ async fn the_main_display_is_named_when_the_device_list_first_has_one() {
     assert_eq!(backend.count("ui.settings.set"), writes + 1);
 }
 
+/// `VIDEORC_SMOKE_NO_DISPLAY`: a scene's card takes a picture of the display
+/// its scene names, so a check that must not look at one leaves them unnamed.
+#[tokio::test]
+async fn a_check_can_keep_the_main_display_out_of_every_scene() {
+    let backend = Scripted::new();
+    let studio = Arc::new(Studio::new(
+        backend.clone(),
+        StudioConfig {
+            name_main_display: false,
+            ..StudioConfig::default()
+        },
+    ));
+    studio.handle_event(ready()).await;
+    studio
+        .handle_event(BackendEvent::DevicesChanged(Box::new(devices(&[
+            "camera:1",
+            "screen:screencapturekit:2",
+        ]))))
+        .await;
+    let stored = stored_json(&backend, keys::SCENES).unwrap();
+    assert!(!stored.to_string().contains("screen:screencapturekit:2"));
+}
+
 #[tokio::test]
 async fn the_library_edits_write_the_whole_library_and_a_taken_name_is_said() {
     let backend = Scripted::new();

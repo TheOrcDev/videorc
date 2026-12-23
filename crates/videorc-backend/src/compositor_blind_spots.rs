@@ -57,7 +57,7 @@ const CLEAR_WAIT: Duration = Duration::from_secs(2);
 /// After that word: a few frames for the window server to draw the change.
 const CLEAR_SETTLE: Duration = Duration::from_millis(100);
 /// Why such a session did not start.
-const NOT_CLEARED: &str = "Blind spots is still on your screen, and this quality can't leave it out. Turn off Blind spots and try again.";
+const NOT_CLEARED: &str = "Blind spots is still on your screen, and viewers would see it at this quality. Turn off Blind spots, then record or go live again.";
 /// Two places closer than this, in desktop units, are the same place.
 const SAME_PLACE: f64 = 0.25;
 /// A covered part thinner than this, in desktop units, is no blind spot: it
@@ -315,6 +315,9 @@ struct Told {
     status: Option<BlindSpotsStatus>,
     at: Option<Instant>,
     grab: Grab,
+    /// Counts what the ticks said: [`follow_at_rest`] never speaks after one
+    /// with something it read before.
+    ticks: u64,
 }
 
 /// The [`DisplayGrab`]s, under the lock everything is said under: nothing
@@ -341,19 +344,23 @@ impl BlindSpotsControl {
     }
 
     /// On or off. Turning on forgets the last answer, so the next tick gives
-    /// a fresh one even when it is empty; on while on changes nothing.
-    pub fn set(&self, enabled: bool) -> BlindSpotsStatus {
+    /// a fresh one even when it is empty; on while on changes nothing. With
+    /// it, only for the call that turned it on: that switch-on's number.
+    pub fn set(&self, enabled: bool) -> (BlindSpotsStatus, Option<u64>) {
         let mut told = self.lock();
+        let mut turned_on = None;
         if self.enabled.swap(enabled, Ordering::Relaxed) != enabled {
-            self.switched.fetch_add(1, Ordering::SeqCst);
+            let number = self.switched.fetch_add(1, Ordering::SeqCst) + 1;
+            turned_on = enabled.then_some(number);
             told.status = None;
             told.at = None;
         }
-        told.status.clone().unwrap_or(BlindSpotsStatus {
+        let status = told.status.clone().unwrap_or(BlindSpotsStatus {
             enabled,
             hold: told.grab.hold(),
             ..BlindSpotsStatus::default()
-        })
+        });
+        (status, turned_on)
     }
 
     /// The canvas the program is drawn on, as the app's scene says it or a
@@ -372,14 +379,18 @@ impl BlindSpotsControl {
         }
     }
 
-    /// Says nothing is covered, for as long as the answer is held.
-    fn grab(self: &Arc<Self>) -> (DisplayGrab, u32) {
+    /// Says nothing is covered, for as long as the answer is held. The hold to
+    /// wait for, or none while Blind spots is off: read under the lock that
+    /// [`Self::set`] switches under, so whoever turns it on after this hears of
+    /// the hold first.
+    fn grab(self: &Arc<Self>) -> (DisplayGrab, Option<u32>) {
         let mut told = self.lock();
         if told.grab.held == 0 {
             told.grab.number = told.grab.number.wrapping_add(1).max(1);
         }
         told.grab.held += 1;
-        (DisplayGrab(Arc::clone(self)), told.grab.number)
+        let wait_for = self.enabled().then_some(told.grab.number);
+        (DisplayGrab(Arc::clone(self)), wait_for)
     }
 
     /// The app's answer to a hold: its outline is dark.
@@ -412,9 +423,31 @@ impl BlindSpotsControl {
     /// that began before a hold can't speak after it.
     fn say(&self, status: BlindSpotsStatus, now: Instant, tell: impl FnOnce(BlindSpotsStatus)) {
         let mut told = self.lock();
+        told.ticks = told.ticks.wrapping_add(1);
         if let Some(status) = self.next(&mut told, status, now) {
             tell(status);
         }
+    }
+
+    /// The same for what was read while no tick ran, unless one has spoken
+    /// `since`: it knows better.
+    fn say_at_rest(
+        &self,
+        since: u64,
+        status: BlindSpotsStatus,
+        now: Instant,
+        tell: impl FnOnce(BlindSpotsStatus),
+    ) {
+        let mut told = self.lock();
+        if told.ticks == since
+            && let Some(status) = self.next(&mut told, status, now)
+        {
+            tell(status);
+        }
+    }
+
+    fn ticks(&self) -> u64 {
+        self.lock().ticks
     }
 
     /// `status` when clients should hear it now.
@@ -495,14 +528,13 @@ impl Drop for SessionDraws {
 /// Windows keeps the outline out of GDI's grab too, and needs none.
 pub(crate) async fn hold_for_display_grab(state: &AppState) -> anyhow::Result<DisplayGrab> {
     let control = &state.blind_spots;
-    let was_on = control.enabled();
-    let (grab, hold) = control.grab();
+    let (grab, wait_for) = control.grab();
     control.say(BlindSpotsStatus::default(), Instant::now(), |status| {
         state.emit_event(CHANGED_EVENT, status);
     });
-    if !was_on {
+    let Some(hold) = wait_for else {
         return Ok(grab);
-    }
+    };
     let deadline = tokio::time::Instant::now() + CLEAR_WAIT;
     while !control.is_clear(hold) {
         if tokio::time::Instant::now() >= deadline {
@@ -575,13 +607,17 @@ pub(super) fn gliding(transition: Option<&SceneTransition>, now: Instant) -> boo
 /// has changed.
 pub(super) fn publish_for_tick(state: &AppState, tick: Tick<'_>) {
     state.blind_spots.canvas_is(tick.canvas);
-    let paused = tick.paused || state.screen_privacy.view().hidden;
-    let status = status_for_tick(&tick, paused, |source| {
-        crate::focus_zoom_pointer::source_place(&source.kind, source.device_id.as_deref()?)
-    });
+    let status = status_now(state, &tick);
     state.blind_spots.say(status, Instant::now(), |status| {
         state.emit_event(CHANGED_EVENT, status);
     });
+}
+
+fn status_now(state: &AppState, tick: &Tick<'_>) -> BlindSpotsStatus {
+    let paused = tick.paused || state.screen_privacy.view().hidden;
+    status_for_tick(tick, paused, |source| {
+        crate::focus_zoom_pointer::source_place(&source.kind, source.device_id.as_deref()?)
+    })
 }
 
 /// What a tick would draw now, read while none runs.
@@ -657,8 +693,14 @@ async fn resting(state: &AppState) -> Option<Resting> {
 /// for as long as Blind spots stays on since `switched`.
 async fn follow_at_rest(state: AppState, switched: u64) {
     while state.blind_spots.switched.load(Ordering::SeqCst) == switched {
+        let since = state.blind_spots.ticks();
         if let Some(resting) = resting(&state).await {
-            publish_for_tick(&state, resting.tick());
+            let status = status_now(&state, &resting.tick());
+            state
+                .blind_spots
+                .say_at_rest(since, status, Instant::now(), |status| {
+                    state.emit_event(CHANGED_EVENT, status);
+                });
         }
         tokio::time::sleep(REST_EVERY).await;
     }
@@ -733,10 +775,8 @@ impl super::CompositorRuntime {
 
 /// `blindSpots.set`.
 pub(crate) fn set(state: &AppState, enabled: bool) -> BlindSpotsStatus {
-    let before = state.blind_spots.switched.load(Ordering::SeqCst);
-    let status = state.blind_spots.set(enabled);
-    let switched = state.blind_spots.switched.load(Ordering::SeqCst);
-    if enabled && switched != before {
+    let (status, turned_on) = state.blind_spots.set(enabled);
+    if let Some(switched) = turned_on {
         tokio::spawn(follow_at_rest(state.clone(), switched));
     }
     status

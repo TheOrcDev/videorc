@@ -495,6 +495,12 @@ fn main() -> Result<()> {
             // first display: the D3D11 session draws the committed scene,
             // and a screenless one records black (#2786).
             allow_default_screen: device_defaults.allow_default_screen,
+            name_main_display: videorc_app_core::smoke::fixture_devices::names_main_display(
+                std::env::var(videorc_app_core::smoke::fixture_devices::NO_DISPLAY_ENV)
+                    .ok()
+                    .as_deref(),
+                cfg!(debug_assertions),
+            ),
             ..StudioConfig::default()
         },
     ));
