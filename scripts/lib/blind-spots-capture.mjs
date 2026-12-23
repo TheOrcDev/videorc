@@ -176,6 +176,16 @@ export function judgeBlindSpotsPass({
   return { pass: failures.length === 0, failures }
 }
 
+/**
+ * Whether two covered areas are the same corner of the desktop. Not to the
+ * pixel: the Preview draws on a smaller canvas than the one the backend works
+ * the place out on while the Preview rests, and each rounds to its own pixels.
+ */
+export function samePlace(a, b) {
+  const sides = (area) => [area.x, area.y, area.x + area.width, area.y + area.height]
+  return Boolean(a && b) && sides(a).every((side, at) => Math.abs(side - sides(b)[at]) <= 8)
+}
+
 /** Every screen or window a scene shows, other than the agreed one. */
 export function strangeSources(value, agreed) {
   const found = new Set()
