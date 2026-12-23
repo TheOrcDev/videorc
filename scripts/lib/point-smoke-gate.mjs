@@ -42,7 +42,7 @@ export const POINT_GATE = Object.freeze({
 export const POINT_PANEL = Object.freeze({
   save: Object.freeze({ x: 0.26, y: 0.34 }),
   deploy: Object.freeze({ x: 0.7, y: 0.34, width: 0.16 }),
-  error: Object.freeze({ x: 0.5, y: 0.7, size: Object.freeze({ w: 0.4, h: 0.085 }) })
+  error: Object.freeze({ x: 0.5, y: 0.7, size: Object.freeze({ w: 0.38, h: 0.066 }) })
 })
 
 const scaleFor = (width, height) => Math.min(4, Math.max(0.25, Math.min(width, height) / 1080))
