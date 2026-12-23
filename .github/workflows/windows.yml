@@ -290,7 +290,25 @@ jobs:
           node-version: '24.6.0'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Cache trimmed Windows FFmpeg
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            vendor/ffmpeg/_src
+            vendor/ffmpeg/windows-x64
+          key: windows-ffmpeg-trimmed-${{ hashFiles('vendor/ffmpeg/trimmed-pin.json', 'vendor/ffmpeg/windows-capture-pin.json', 'scripts/lib/ffmpeg-trimmed-flags.mjs', 'scripts/build-ffmpeg-windows.sh', 'scripts/build-ffmpeg-capture-windows.sh') }}
+      - name: Set up minimal Windows FFmpeg toolchain
+        id: incident-msys2
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make diffutils patch curl tar xz mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-nasm
       - id: ffmpeg-fetch
+        env:
+          VIDEORC_MSYS2_ROOT: ${{ steps.incident-msys2.outputs.msys2-location }}
         run: pnpm ffmpeg:fetch:windows
       - name: Compare OpenH264 frame skipping on identical finite inputs
         shell: pwsh

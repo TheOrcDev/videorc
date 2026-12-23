@@ -149,6 +149,10 @@ jobs:
             libxcursor-dev \
             libegl1-mesa-dev \
             libvulkan-dev \
+            libva-dev \
+            libdrm-dev \
+            libpulse-dev \
+            nasm \
             desktop-file-utils
 
       - name: Install clang 21 for libwebrtc
@@ -187,15 +191,17 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
-            vendor/ffmpeg/_build
+            vendor/ffmpeg/_src
             vendor/ffmpeg/linux-x64
-          key: linux-ffmpeg-${{ hashFiles('vendor/ffmpeg/linux-pin.json') }}
+          key: linux-ffmpeg-trimmed-${{ hashFiles('vendor/ffmpeg/trimmed-pin.json', 'scripts/lib/ffmpeg-trimmed-flags.mjs', 'scripts/lib/gen-linux-dlopen-shim.mjs', 'scripts/build-ffmpeg-linux.sh') }}
 
       - name: Test Linux FFmpeg policy
-        run: node --test scripts/lib/ffmpeg-linux-pin.test.mjs
+        run: node --test scripts/lib/ffmpeg-linux-pin.test.mjs scripts/lib/ffmpeg-trimmed-flags.test.mjs
 
       - name: Fetch and verify pinned Linux FFmpeg
-        run: node scripts/fetch-ffmpeg-linux.mjs
+        run: |
+          node scripts/fetch-ffmpeg-linux.mjs
+          rm -rf vendor/ffmpeg/_build
 
       - name: Reuse same-commit Linux CI rust gates when they already passed
         id: reuse
