@@ -3361,7 +3361,7 @@ export function sourceStandIn(
   }
 }
 
-export const WINDOWS_SCREEN_GONE = "Your screen isn't connected. Reconnect it, or choose another."
+export const WINDOWS_SCREEN_GONE = "Your screen isn't connected. Reconnect it or choose another."
 
 /**
  * Why a start waits when the chosen Windows screen is not there, or null.
@@ -3378,7 +3378,8 @@ export function missingWindowsScreenReason(
     : WINDOWS_SCREEN_GONE
 }
 
-export const PICK_SCREEN_AGAIN = "Choose your screen again. Videorc can't tell which one it was."
+export const PICK_SCREEN_AGAIN =
+  "Choose your screen again. Videorc can't tell which one you used before."
 
 export function sourceSelectionChangeEvents(
   previous: SourceSelection,

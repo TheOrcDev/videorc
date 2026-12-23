@@ -7670,7 +7670,7 @@ mod windows {
     /// The captured monitor was unplugged. Nothing else is captured, and the
     /// device watch starts it again when it is back.
     const SCREEN_NOT_CONNECTED_MESSAGE: &str =
-        "Your screen isn't connected. Reconnect it, or choose another.";
+        "Your screen isn't connected. Reconnect it or choose another.";
 
     pub fn run_native_screen_preview(
         config: NativeScreenPreviewConfig,

@@ -950,7 +950,7 @@ pub fn source_stand_in(
 
 /// `PICK_SCREEN_AGAIN`.
 pub const PICK_SCREEN_AGAIN: &str =
-    "Choose your screen again. Videorc can't tell which one it was.";
+    "Choose your screen again. Videorc can't tell which one you used before.";
 
 /// `standInLine`: "Studio Display isn't connected · using Built-in Display".
 pub fn stand_in_line(stand_in: &SourceStandIn) -> String {
@@ -1173,7 +1173,7 @@ pub fn scene_source_off_blocked_reason(screen: bool, camera: bool) -> Option<&'s
 
 /// `WINDOWS_SCREEN_GONE`.
 pub const WINDOWS_SCREEN_GONE: &str =
-    "Your screen isn't connected. Reconnect it, or choose another.";
+    "Your screen isn't connected. Reconnect it or choose another.";
 
 /// `missingWindowsScreenReason`: why a start waits when the chosen Windows
 /// screen is not there. Nothing stands in for it, so the take would have no

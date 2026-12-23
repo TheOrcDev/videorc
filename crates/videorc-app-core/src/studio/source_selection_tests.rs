@@ -653,7 +653,7 @@ fn an_unplugged_windows_monitor_is_missing_and_no_other_screen_stands_in() {
     // No take without the screen it should show.
     assert_eq!(
         missing_windows_screen_reason(&next, &left_only_name),
-        Some("Your screen isn't connected. Reconnect it, or choose another.")
+        Some("Your screen isn't connected. Reconnect it or choose another.")
     );
 
     // A scene switch during a recording changes nothing about that.
@@ -733,7 +733,7 @@ fn an_old_windows_screen_is_translated_once_or_asked_for_again() {
         let stand_in = source_stand_in(&next, SourceKind::Capture, &list).unwrap();
         assert_eq!(
             stand_in_line(&stand_in),
-            "Choose your screen again. Videorc can't tell which one it was."
+            "Choose your screen again. Videorc can't tell which one you used before."
         );
         assert_eq!(
             missing_windows_screen_reason(&next, &list),
