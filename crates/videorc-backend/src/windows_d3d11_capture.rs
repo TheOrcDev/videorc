@@ -1307,7 +1307,7 @@ mod runtime {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::windows_d3d11_device::WindowsD3d11Device;
-    use crate::windows_displays::{CaptureHold, ScreenLookupError, ScreenWatch};
+    use crate::windows_displays::{CaptureHold, OpenedBy, ScreenLookupError, ScreenWatch};
     use windows::Foundation::{IClosable, TypedEventHandler};
     use windows::Graphics::Capture::{
         Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -1475,7 +1475,7 @@ mod runtime {
                 )
             })?,
             monitor: output_descriptor.Monitor,
-            watch: ScreenWatch::new(selection.screen, display),
+            watch: ScreenWatch::new(selection.screen, display, OpenedBy::Monitor),
             rotation,
             width,
             height,

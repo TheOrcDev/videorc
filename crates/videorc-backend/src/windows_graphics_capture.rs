@@ -38,7 +38,9 @@ use windows::core::{IInspectable, Interface, factory};
 
 use crate::capture_resize::{PoolFrame, pool_frame_action};
 use crate::frame_store::RetainedD3D11Texture;
-use crate::windows_displays::{AttachedDisplay, CaptureHold, ScreenWatch, WindowsScreenId};
+use crate::windows_displays::{
+    AttachedDisplay, CaptureHold, OpenedBy, ScreenWatch, WindowsScreenId,
+};
 
 const CAPTURE_QUEUE_DEPTH: usize = 2;
 const CALLBACK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -469,7 +471,7 @@ impl WindowsGraphicsCapture {
 
         Ok(Self {
             adapter_luid,
-            watch: ScreenWatch::new(source, bound),
+            watch: ScreenWatch::new(source, bound, OpenedBy::Monitor),
             receiver,
             session,
             frame_pool,

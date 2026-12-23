@@ -7665,7 +7665,7 @@ mod windows {
     use super::*;
     use crate::capture_input::WindowsScreenCaptureBackend;
     use crate::process_job::spawn_owned_std;
-    use crate::windows_displays::{CaptureHold, ScreenWatch, WindowsScreenId};
+    use crate::windows_displays::{CaptureHold, OpenedBy, ScreenWatch, WindowsScreenId};
 
     /// The captured monitor was unplugged. Nothing else is captured, and the
     /// device watch starts it again when it is back.
@@ -7723,7 +7723,7 @@ mod windows {
         // first picture, and after every display change.
         let mut watch = screen
             .zip(ddagrab_display)
-            .map(|(screen, display)| ScreenWatch::new(screen, display));
+            .map(|(screen, display)| ScreenWatch::new(screen, display, OpenedBy::OutputNumber));
 
         let backend = match windows_screen_preview_backend(&config, ddagrab_output) {
             Ok(backend) => backend,
@@ -7842,6 +7842,13 @@ mod windows {
                             "Windows FFmpeg screen preview ended before the first frame: {error}{}",
                             stderr_suffix(&stderr)
                         )));
+                    } else if watch
+                        .as_mut()
+                        .is_some_and(|watch| watch.hold() != CaptureHold::Publish)
+                    {
+                        // `ddagrab` ends when the displays change. Said only
+                        // when the monitor is gone, so its return restarts it.
+                        set_capture_error(&shared, SCREEN_NOT_CONNECTED_MESSAGE.to_string());
                     }
                     break;
                 }

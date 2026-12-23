@@ -156,7 +156,7 @@ pub(crate) struct AttachedDisplay {
     pub(crate) adapter_luid: u64,
     pub(crate) output_index: u32,
     /// GDI's name for the output (`\\.\DISPLAY1`): a position, only good for
-    /// telling whether this open still holds the same output.
+    /// telling whether an adapter's output is this display's.
     pub(crate) gdi_name: String,
     /// The output's `HMONITOR`.
     pub(crate) monitor: isize,
@@ -167,12 +167,13 @@ pub(crate) struct AttachedDisplay {
 }
 
 impl AttachedDisplay {
-    fn same_output(&self, other: &Self) -> bool {
-        self.key == other.key
-            && self.adapter_luid == other.adapter_luid
-            && self.output_index == other.output_index
-            && self.gdi_name == other.gdi_name
-            && self.monitor == other.monitor
+    fn still_held_by(&self, opened_by: OpenedBy, now: &Self) -> bool {
+        self.key == now.key
+            && self.adapter_luid == now.adapter_luid
+            && match opened_by {
+                OpenedBy::Monitor => self.monitor == now.monitor,
+                OpenedBy::OutputNumber => self.output_index == now.output_index,
+            }
     }
 }
 
@@ -299,6 +300,16 @@ pub(crate) enum DdagrabOutputError {
     NonDefaultAdapter,
 }
 
+/// What a capture opened its output with, and so what a display change can
+/// hand to another monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenedBy {
+    /// The monitor's handle: another monitor joining or leaving is no matter.
+    Monitor,
+    /// FFmpeg's `ddagrab` number, which moves with every such change.
+    OutputNumber,
+}
+
 /// What a running capture does with the next picture after a display change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureHold {
@@ -316,11 +327,12 @@ pub(crate) const UNREADABLE_LIMIT: std::time::Duration = std::time::Duration::fr
 
 pub(crate) fn capture_hold(
     bound: &AttachedDisplay,
+    opened_by: OpenedBy,
     now: Result<&AttachedDisplay, ScreenLookupError>,
     unreadable_for: std::time::Duration,
 ) -> CaptureHold {
     match now {
-        Ok(display) if bound.same_output(display) => CaptureHold::Publish,
+        Ok(display) if bound.still_held_by(opened_by, display) => CaptureHold::Publish,
         // The monitor is here, on another output than the one held.
         Ok(_) => CaptureHold::Stop(ScreenLookupError::NotAttached),
         Err(ScreenLookupError::Unreadable) if unreadable_for < UNREADABLE_LIMIT => {
@@ -723,6 +735,7 @@ mod platform {
     pub(crate) struct ScreenWatch {
         id: WindowsScreenId,
         bound: AttachedDisplay,
+        opened_by: OpenedBy,
         /// `None` asks again before the next picture.
         settled: Option<Settled>,
         unreadable_since: Option<Instant>,
@@ -753,10 +766,15 @@ mod platform {
     impl ScreenWatch {
         /// `bound` is what the capture opened. The first question always asks
         /// Windows again, so a change while it opened is caught too.
-        pub(crate) fn new(id: WindowsScreenId, bound: AttachedDisplay) -> Self {
+        pub(crate) fn new(
+            id: WindowsScreenId,
+            bound: AttachedDisplay,
+            opened_by: OpenedBy,
+        ) -> Self {
             Self {
                 id,
                 bound,
+                opened_by,
                 settled: None,
                 unreadable_since: None,
             }
@@ -778,6 +796,7 @@ mod platform {
             };
             let hold = capture_hold(
                 &self.bound,
+                self.opened_by,
                 now.as_ref().map_err(|error| *error),
                 unreadable_for,
             );
@@ -805,8 +824,13 @@ mod platform {
                 };
                 let id = WindowsScreenId::parse(&key.screen_id()).expect("a listed ID parses");
                 let found = lookup(id).expect("a listed display is found");
-                assert!(display.same_output(&found));
-                assert_eq!(ScreenWatch::new(id, found).hold(), CaptureHold::Publish);
+                for opened_by in [OpenedBy::Monitor, OpenedBy::OutputNumber] {
+                    assert!(display.still_held_by(opened_by, &found));
+                    let mut watch = ScreenWatch::new(id, found.clone(), opened_by);
+                    assert_eq!(watch.hold(), CaptureHold::Publish);
+                    // Asked again with nothing changed.
+                    assert_eq!(watch.hold(), CaptureHold::Publish);
+                }
             }
             let absent = WindowsMonitorKey::new("no such monitor", None);
             assert_eq!(

@@ -253,23 +253,30 @@ fn an_unplug_during_a_recording_stops_the_picture_and_shows_no_other_monitor() {
     let id = saved(left());
     let before = attached(&[left(), right()]);
     let bound = before.find(id).unwrap().clone();
-    let hold = |now: &DisplaySnapshot| capture_hold(&bound, now.find(id), Duration::ZERO);
-
-    assert_eq!(hold(&before), CaptureHold::Publish);
+    let hold_by = |opened_by, now: &DisplaySnapshot| {
+        capture_hold(&bound, opened_by, now.find(id), Duration::ZERO)
+    };
+    let gone = CaptureHold::Stop(ScreenLookupError::NotAttached);
     // The other monitor now has output 0, `\\.\DISPLAY1` and even the handle.
     let after = attached(&[right()]);
     assert_eq!(after.displays[0].gdi_name, bound.gdi_name);
     assert_eq!(after.displays[0].monitor, bound.monitor);
-    assert_eq!(
-        hold(&after),
-        CaptureHold::Stop(ScreenLookupError::NotAttached)
-    );
     // Reordered: the chosen monitor is here, but this capture holds the
     // output that now shows the other one.
-    assert_eq!(
-        hold(&attached(&[right(), left()])),
-        CaptureHold::Stop(ScreenLookupError::NotAttached)
-    );
+    let reordered = attached(&[right(), left()]);
+    for opened_by in [OpenedBy::Monitor, OpenedBy::OutputNumber] {
+        assert_eq!(hold_by(opened_by, &before), CaptureHold::Publish);
+        assert_eq!(hold_by(opened_by, &after), gone);
+        assert_eq!(hold_by(opened_by, &reordered), gone);
+    }
+
+    // Another monitor joined in front of it. Its handle still names it; the
+    // number FFmpeg opened does not.
+    let mut joined = reordered;
+    joined.displays[1].monitor = bound.monitor;
+    joined.displays[0].monitor = 0x2000;
+    assert_eq!(hold_by(OpenedBy::Monitor, &joined), CaptureHold::Publish);
+    assert_eq!(hold_by(OpenedBy::OutputNumber, &joined), gone);
 }
 
 #[test]
@@ -277,11 +284,16 @@ fn a_display_change_under_way_holds_the_picture_for_a_moment_only() {
     let bound = attached(&[left()]).displays[0].clone();
     let unreadable = Err(ScreenLookupError::Unreadable);
     assert_eq!(
-        capture_hold(&bound, unreadable, Duration::from_millis(100)),
+        capture_hold(
+            &bound,
+            OpenedBy::Monitor,
+            unreadable,
+            Duration::from_millis(100)
+        ),
         CaptureHold::Wait
     );
     assert_eq!(
-        capture_hold(&bound, unreadable, UNREADABLE_LIMIT),
+        capture_hold(&bound, OpenedBy::Monitor, unreadable, UNREADABLE_LIMIT),
         CaptureHold::Stop(ScreenLookupError::Unreadable)
     );
 }
