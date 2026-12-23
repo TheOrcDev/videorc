@@ -1328,6 +1328,9 @@ mod wayland {
                 && self.first_sync.on_shown(seq)
             {
                 self.subsurface.set_desync();
+                // Apply any frame or occlusion probe cached while synchronized;
+                // a no-op when no cached state is waiting.
+                self.child.commit();
                 let _ = self.queue.flush();
             }
             if let Some(seq) = self.state.probe_answered.take() {
@@ -1489,12 +1492,14 @@ mod wayland {
 
         fn unmap_child(&mut self) {
             self.applied_placement = None;
-            self.child.attach(None, 0, 0);
-            self.viewport.set_destination(-1, -1);
-            self.child.commit();
+            // Leave synchronized mode before committing so the unmap applies
+            // immediately instead of being cached until a parent commit.
             self.subsurface.set_desync();
             self.first_sync.reset();
             self.state.first_shown = None;
+            self.child.attach(None, 0, 0);
+            self.viewport.set_destination(-1, -1);
+            self.child.commit();
             let _ = self.queue.flush();
             self.occlusion.reset();
         }
