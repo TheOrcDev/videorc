@@ -13,7 +13,7 @@
   and create PRs."
 - **State**: IN PROGRESS. The plan and its slices run together, on the owner's
   word. Every slice is a draft PR of its own; nothing merges without review.
-  What merged and what is open is as of 2026-12-22, after 0.39.11 went out.
+  What merged and what is open is as of 2026-12-23, with 0.39.11 out.
 - **Part A** (CPU, memory, speed): this file. **Part B** (size): Neon's
   section, below.
 - **Builds on** plan 261 (what the GPUI app costs) and plans 270 to 273
@@ -161,9 +161,9 @@ supports it.
   is rebased on top of it as the Linux part, with a repaint fix for the X11 and
   Wayland Preview. Both are open.
 - **Health**: a held picture made Health say "Slow frames". #3312's first answer
-  to that also hid real stalls on the Mac, so #3321 (open) replaces it: each
-  picture says how long the one before it was held on purpose. #3312 follows
-  #3321, without its own rule.
+  to that also hid real stalls on the Mac. #3321, merged after 0.39.11, is the
+  one that stays: each picture says how long the one before it was held on
+  purpose. #3312 drops its own rule when it takes in main.
 - **Risk**: medium. A layer that moves with no input changing would freeze.
   The list of those layers is macOS's, shipped since 0.38.4 Beta 5. Recording,
   streaming, Clips, Videorc Camera and an agent's look never hold.
@@ -274,8 +274,13 @@ slowness that isn't there.
   since the start with limits meant for now. In the same 21.5 minutes of a
   healthy recording, 626 false warnings became 0.
 - **A still screen read as delay**, and an old dropped picture as a new one
-  (#3319, open).
-- **"Slow frames" on a still Preview** (#3321, open, on top of #3319): see A1.
+  (#3319, merged after 0.39.11).
+- **"Slow frames" on a still Preview** (#3321, merged after 0.39.11): see A1. In
+  the check on the Mac, 60 s each of an empty scene, a still window and one that
+  starts to move gave no warning.
+- **"Slow display" after a window swap** (not merged): the swap's gaps stay in
+  the Preview's rate for minutes while the new window is still. A small fix
+  after #3321 lets them go after 8 seconds.
 
 ### Candidates, not measured on their own yet
 
@@ -313,7 +318,7 @@ installed. No Electron files and no fonts are left in the packages.
 | B1    | Better package compression: macOS ULMO, Windows with a 32 MiB dictionary                                                               |                   Measured: 33.5 / 4.3 / 0 MB | Very low | Merged (#3296), in 0.39.11. Mac 123.36 to 89.88 MB, Windows 140.37 to 136.05 MB                                                 |
 | B1b   | Linux AppImage on zstd                                                                                                                 |                           0 / 0 / 16 to 21 MB | Medium   | Later: see below                                                                                                                |
 | B2    | A size budget in CI                                                                                                                    |                                             0 | Very low | Merged (#3297), after 0.39.11                                                                                                   |
-| B3    | A release profile: symbols split out, kept privately and checked before publishing, and `opt-level = "s"` for the app's interface code | Linux 15 to 16 MB; Mac and Windows 5 to 16 MB | Low      | #3300, open, for the release after 0.39.11. No slowdown worth acting on, see below                                              |
+| B3    | A release profile: symbols split out, kept privately and checked before publishing, and `opt-level = "s"` for the app's interface code | Linux 15 to 16 MB; Mac and Windows 5 to 16 MB | Low      | Merged (#3300), after 0.39.11. No slowdown worth acting on, see below                                                           |
 | B4    | A `videorc-mcp` without TLS (5.99 to 1.90 MB on Linux), icons recompressed without loss                                                |                                1 to 2 MB each | Low      | Icons merged (#3301), in 0.39.11: 0.18 MB. `videorc-mcp` was left out of it and has no PR yet. The backgrounds stay as they are |
 | B5    | A trimmed FFmpeg shared by `ffmpeg` and `ffprobe`                                                                                      |                         16 to 20 / 65 / 85 MB | Medium   | Next size slice, not started. Needs the full recording, streaming, import and repair smokes on all three systems                |
 | B6    | Thin LTO and one codegen unit                                                                                                          |                      Estimated 3 / 4 / 2.4 MB | Medium   | Worth another look, see below                                                                                                   |
@@ -341,7 +346,7 @@ installed. No Electron files and no fonts are left in the packages.
   compiler memory at its peak, which the hosted runners have to manage. Not
   tried: together with B3's `opt-level = "s"`, on Windows, and reading a crash
   report from such a build. Neon has it
-  ready as a branch on top of #3300, to build and measure next.
+  ready as a branch on top of B3, to build and measure next.
 - **Limits**: `panic = "unwind"` stays (the app survives a worker's panic), and
   the hot crates stay at `opt-level = 3`. Symbols are kept beside the release so
   crash reports can still be read.
@@ -366,10 +371,11 @@ were made before B3 was measured on the Mac.
 ## Release split
 
 - **In 0.39.11**: A3 (#3302), B1 (#3296) and B4's icons (#3301). No CPU saving.
-- **On main, for the next release**: A2 and A4 (#3314), B2 (#3297) and the
-  false "App busy" (#3318).
-- **Open, for the next release**: B3 (#3300), then #3319, #3321 and A1 in this
-  order: #3312 for Windows, #3315 for Linux.
+- **On main, for the next release**: A2 and A4 (#3314), B2 (#3297), B3 (#3300)
+  and Health's false warnings (#3318, #3319, #3321).
+- **Open, for the next release**: the fix for "Slow display" after a window swap.
+- **Open, for a later release**: A1, first #3312 for Windows, then #3315 for
+  Linux.
 - **Not started**: A6, A5, B4's `videorc-mcp`, B5 and B6.
 - **Later**: 261 S9 (record start and stop) and 261 S1b (cached views).
 
@@ -379,4 +385,4 @@ were made before B3 was measured on the Mac.
   4.7 MB larger, not smaller. B6 is the version with one unit.
 - **Hiding a slow Preview for 10 seconds after a held picture** (#3312's first
   rule): a live source holds pictures nearly all the time, so real stalls went
-  unreported in 3 of 3 runs on the Mac. #3321 replaces it.
+  unreported in 3 of 3 runs on the Mac. #3321 took its place.
