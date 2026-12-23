@@ -13,7 +13,7 @@ import type {
   NativePreviewRealSurfacePresentRequest
 } from '../shared/native-preview-host-driver'
 import { normalizePreviewSurfaceBounds } from '../shared/native-preview-bounds'
-import { NativePreviewOwnGaps, presentFpsOverGaps } from './native-preview-present-metrics'
+import { NativePreviewOwnGaps } from './native-preview-present-metrics'
 
 type HelperChildProcess = Pick<
   ChildProcessWithoutNullStreams,
@@ -280,7 +280,11 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
   ): NativePresentMetrics {
     const nowMs = this.nowMs()
     const gapMs = this.ownGaps.record(
-      { frameId: request.handoff.frameId, heldBeforeMs: request.heldBeforeMs },
+      {
+        frameId: request.handoff.frameId,
+        heldBeforeMs: request.heldBeforeMs,
+        targetFps: request.targetFps
+      },
       nowMs
     )
     if (gapMs !== undefined) {
@@ -300,7 +304,9 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
     // for every 60Hz present recomputed them far past their consumption rate.
     const cache = this.percentileMetricsCache
     const percentileFields =
-      cache && nowMs - cache.computedAtMs < PERCENTILE_METRICS_CACHE_TTL_MS
+      cache &&
+      nowMs >= cache.computedAtMs &&
+      nowMs - cache.computedAtMs < PERCENTILE_METRICS_CACHE_TTL_MS
         ? cache.fields
         : (this.percentileMetricsCache = {
             computedAtMs: nowMs,
@@ -311,6 +317,7 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
               nativePreviewHelperRoundTripP95Ms: percentile(this.helperRoundTripMs, 0.95),
               nativePreviewPlacementRoundTripP95Ms: percentile(this.placementRoundTripMs, 0.95),
               nativePreviewPresentRoundTripP95Ms: percentile(this.helperRoundTripMs, 0.95),
+              presentFps: this.ownGaps.presentFps(),
               intervalP95Ms: percentile(this.presentIntervalsMs, 0.95),
               intervalP99Ms: percentile(this.presentIntervalsMs, 0.99)
             }
@@ -336,7 +343,8 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
       }
     }
     return {
-      presentFps: presentFpsOverGaps(this.presentIntervalsMs),
+      // The first gap has a rate at once, not only when the cache is next filled.
+      presentFps: percentileFields.presentFps ?? this.ownGaps.presentFps(),
       intervalP95Ms: percentileFields.intervalP95Ms,
       intervalP99Ms: percentileFields.intervalP99Ms,
       ...helperMetrics,

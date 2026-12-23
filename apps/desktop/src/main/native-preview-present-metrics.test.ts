@@ -106,6 +106,92 @@ describe('native preview present metrics', () => {
     expect(numbers.presentFps).toBeLessThan(27)
   })
 
+  // Four window swaps, each with a real gap, and then a still window.
+  const swaps = (index: number): [number, number] =>
+    index >= 240 ? [1_000, 967] : index % 60 === 59 ? [900, 0] : [33, 0]
+
+  it('lets the gaps of a window swap go after seconds, not after hundreds of pictures', () => {
+    expect(report(241, swaps).presentFps).toBeLessThan(27)
+    for (const still of [9, 25, 120, 900]) {
+      expect(report(240 + still, swaps).presentFps).toBeGreaterThanOrEqual(27)
+    }
+  })
+
+  type Run = [count: number, heldMs: number, ownMs: number]
+
+  // The same rows are in `the_rate_reads_the_same_in_both_apps` of the native
+  // feed (`crates/videorc-preview/src/feed.rs`): Health must read the same.
+  it.each<{ name: string; targetFps: number; redrawn?: boolean; runs: Run[]; fps: number }>([
+    {
+      name: 'a slow display while a resize shows each picture again',
+      targetFps: 30,
+      redrawn: true,
+      runs: [[4, 967, 48]],
+      fps: 20.83
+    },
+    { name: 'pictures a little early', targetFps: 60, runs: [[8, 983, 1]], fps: 60.96 },
+    {
+      name: 'early pictures and one hitch',
+      targetFps: 60,
+      runs: [
+        [4, 983, 0],
+        [2, 983, 17],
+        [1, 983, 300]
+      ],
+      fps: 58.19
+    },
+    {
+      name: 'half of the pictures late',
+      targetFps: 30,
+      runs: [
+        [4, 967, 33],
+        [4, 967, 183]
+      ],
+      fps: 5.85
+    },
+    {
+      name: 'a hitch just under eight seconds ago',
+      targetFps: 60,
+      runs: [
+        [1, 0, 900],
+        [480, 0, 16]
+      ],
+      fps: 56.06
+    },
+    {
+      name: 'a hitch more than eight seconds ago',
+      targetFps: 60,
+      runs: [
+        [1, 0, 900],
+        [520, 0, 16]
+      ],
+      fps: 62.5
+    }
+  ])('rates $name', ({ targetFps, redrawn, runs, fps }) => {
+    let nowMs = 1_000
+    let frameId = 0
+    const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
+    let last = metrics.record({ frameId, targetFps })
+    for (const [count, heldBeforeMs, ownMs] of runs) {
+      for (let index = 0; index < count; index += 1) {
+        const shownAtMs = nowMs
+        if (redrawn) {
+          nowMs += 10
+          metrics.record({ frameId, targetFps })
+        }
+        nowMs = shownAtMs + heldBeforeMs + ownMs
+        frameId += 1
+        last = metrics.record({ frameId, targetFps, heldBeforeMs })
+      }
+    }
+    expect(last.presentFps).toBeCloseTo(fps, 1)
+  })
+
+  it('calls one late picture on a still screen no slow display', () => {
+    const numbers = report(60, (index) => [index === 55 ? 1_150 : 1_000, 967])
+    expect(numbers.presentFps).toBeGreaterThanOrEqual(27)
+  })
+
   it('spends a hold on the presents of the held picture first', () => {
     let nowMs = 1_000
     const metrics = new NativePreviewPresentMetrics(() => nowMs, 0)
