@@ -3321,6 +3321,50 @@ impl MetalSceneCompositor {
             .count()
     }
 
+    /// Capture frames this compositor keeps from their captures' pools.
+    #[cfg(test)]
+    pub(crate) fn test_capture_imports(&self) -> usize {
+        self.cached_source_cvmetal_texture_count()
+    }
+
+    /// Draw one picture from a buffer as a capture hands it over (zero-copy),
+    /// which the compositor then keeps. False where it can't be imported.
+    #[cfg(test)]
+    pub(crate) fn test_draw_capture_buffer(&mut self) -> bool {
+        const SIDE: usize = 16;
+        let Some(pixel_buffer) = make_iosurface_bgra_pixel_buffer(SIDE, SIDE) else {
+            return false;
+        };
+        let bytes = vec![0; SIDE * SIDE * 4];
+        let source = GpuSource {
+            kind: GpuSourceKind::Screen,
+            bgra: &bytes,
+            content_key: Some(GpuSourceContentKey {
+                namespace: 4,
+                revision: u64::MAX,
+                variant: 0,
+            }),
+            iosurface: None,
+            pixel_buffer: Some(&pixel_buffer),
+            texture: None,
+            width: SIDE,
+            height: SIDE,
+            dest: [0.0, 0.0, 1.0, 1.0],
+            crop: [0.0; 4],
+            mirror: false,
+            mask: SourceMask::None,
+            blend: false,
+            chroma_key: None,
+            camera_look: None,
+            corners: None,
+            sampler: GpuSourceSampler::Scene,
+            opacity: 1.0,
+        };
+        self.compose_target_with_timings(SIDE, SIDE, [0.0, 0.0, 0.0, 1.0], &[source])
+            .is_some()
+            && self.test_capture_imports() == 1
+    }
+
     #[cfg(test)]
     fn retention_snapshot(&self) -> MetalRetentionSnapshot {
         self.retention_counters.snapshot()

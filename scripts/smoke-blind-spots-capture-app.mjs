@@ -687,6 +687,9 @@ async function look(tools) {
   return { way: 'look', pass: failures.length === 0, failures }
 }
 
+/** The control: a separate file that was given up keeps its last picture. */
+const WITHOUT_FIX = { VIDEORC_TRIAL_KEEP_GIVEN_UP: '1' }
+
 const dryLine = ({ way, pass }) =>
   `DRY ${pass ? 'good' : 'FAIL'} ${way}: the outline's window over the test picture; nothing was captured`
 
@@ -725,14 +728,14 @@ async function main() {
         { way: 'during', name: '4-spots-separate-on', alone }
       ]
     : [
-        { way: 'notes', name: '1-notes-as-released' },
-        { way: 'notes', name: '2-notes-separate-off', separate: false },
-        { way: 'during', name: '3-spots-separate-off', separate: false },
-        { way: 'notes', name: '4-notes-copied', env: { VIDEORC_ZEROCOPY_SOURCES: '0' } },
-        { way: 'notes', name: '5-notes-8-buffers', env: { VIDEORC_TRIAL_QUEUE_DEPTH: '8' } },
-        { way: 'notes', name: '6-notes-test-window-alone', alone: true },
-        { way: 'during', name: '7-spots-test-window-alone', separate: false, alone: true },
-        { way: 'notes', name: '8-notes-as-released' }
+        { way: 'notes', name: '1-notes-without-fix', env: WITHOUT_FIX },
+        { way: 'notes', name: '2-notes-with-fix' },
+        { way: 'during', name: '3-spots-with-fix' },
+        { way: 'during', name: '4-spots-without-fix', env: WITHOUT_FIX },
+        { way: 'notes', name: '5-notes-with-fix' },
+        { way: 'during', name: '6-spots-with-fix' },
+        { way: 'notes', name: '7-notes-with-fix' },
+        { way: 'notes', name: '8-notes-without-fix', env: WITHOUT_FIX }
       ]
   const display = testWindow ? null : await displayOf(agreed)
   const screenId = testWindow ? null : `screen:screencapturekit:${display.id}`

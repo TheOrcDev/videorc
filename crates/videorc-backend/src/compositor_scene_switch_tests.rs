@@ -1518,6 +1518,13 @@ async fn source_iso_artifact_fixture() {
         let [gpu, iso_screen_gpu, iso_camera_gpu] = gpus.as_mut_slice() else {
             unreachable!()
         };
+        #[cfg(target_os = "macos")]
+        for leg in [&mut *iso_screen_gpu, &mut *iso_camera_gpu]
+            .into_iter()
+            .flatten()
+        {
+            assert!(leg.test_draw_capture_buffer(), "a capture's own buffer");
+        }
         publish_compositor_frame(
             &state,
             "source-iso-test",
@@ -1566,6 +1573,14 @@ async fn source_iso_artifact_fixture() {
             90,
             "{mode}: a shed Camera leg stops rendering"
         );
+        #[cfg(target_os = "macos")]
+        for leg in [&*iso_screen_gpu, &*iso_camera_gpu].into_iter().flatten() {
+            assert_eq!(
+                leg.test_capture_imports(),
+                0,
+                "{mode}: a shed leg gives its capture frame back"
+            );
+        }
     }
 }
 

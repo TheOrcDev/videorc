@@ -1,9 +1,9 @@
 # Trial (plan 283), never merged: the Blind spots recording check on a hosted
 # Mac, whose screen belongs to nobody.
-name: Trial Mac freeze cause
+name: Trial Mac freeze fix
 on:
   push:
-    branches: [trial/283-freeze-cause]
+    branches: [trial/283-freeze-fix]
 permissions:
   contents: read
 jobs:
@@ -60,15 +60,6 @@ jobs:
         env:
           VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/blind-spots
         run: pnpm smoke:blind-spots-capture
-      - name: A plain program with 3 buffers that keeps some of them
-        if: always()
-        continue-on-error: true
-        timeout-minutes: 8
-        run: |
-          trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
-          swiftc -O scripts/trial/keep.swift -o "$RUNNER_TEMP/keep"
-          for i in 1 2; do yes > /dev/null & done
-          for kept in "0 0" "1 0" "2 0" "3 0" "1 1" "2 1"; do "$RUNNER_TEMP/keep" 3 $kept || true; done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

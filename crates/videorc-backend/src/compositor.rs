@@ -13514,8 +13514,33 @@ fn publish_compositor_frame(
         {
             // A leg whose file ended (shed under encoder pressure, its source
             // removed, or Stop) no longer renders: after a shed the GPU work
-            // goes back to the Combined recording (plan 200 D1).
+            // goes back to the Combined recording (plan 200 D1), and so do
+            // the capture frames it drew last. Kept until Stop, the screen's
+            // is one of the capture's three buffers for good, and macOS can
+            // then stop sending pictures when a window is left out of the
+            // capture (Notes, the ring light, Hide from stream).
             if leg_snapshot.is_none() || !membership.active[leg_index + 1] {
+                #[cfg(target_os = "macos")]
+                if let Some(gpu) = gpu {
+                    // Trial: says when a leg was given up, and lets a control
+                    // clip keep its last picture as the release does.
+                    use std::sync::atomic::{AtomicU8, Ordering};
+                    static TOLD: AtomicU8 = AtomicU8::new(0);
+                    let keeps = std::env::var_os("VIDEORC_TRIAL_KEEP_GIVEN_UP").is_some();
+                    let bit = 1u8 << leg_index;
+                    let first = TOLD.fetch_or(bit, Ordering::Relaxed) & bit == 0;
+                    let released = if keeps {
+                        0
+                    } else {
+                        gpu.release_capture_imports()
+                    };
+                    if first || released > 0 {
+                        crate::freeze_trace::line(&format!(
+                            "LEG {} is drawn no more, gave back {released}, keeps its last: {keeps}",
+                            if leg_index == 0 { "screen" } else { "camera" }
+                        ));
+                    }
+                }
                 continue;
             }
             let leg_camera_frame = camera_frame
