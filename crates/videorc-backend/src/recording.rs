@@ -43,10 +43,10 @@ use crate::compositor::{
     update_compositor_scene, wait_for_compositor_startup_frames,
 };
 use crate::devices::{
-    AvFoundationScreenResolveError, ResolvedAvFoundationScreen, current_macos_active_display_ids,
-    find_avfoundation_camera_index, find_avfoundation_microphone_uid_for_native_name,
-    find_avfoundation_screen_index, resolve_avfoundation_screen_for_native_display_id,
-    verify_resolved_avfoundation_screen_unchanged,
+    AvFoundationCameraTarget, AvFoundationScreenResolveError, AvFoundationScreenTarget,
+    AvFoundationTopologySnapshot, ResolvedAvFoundationVideoBinding,
+    current_macos_avfoundation_topology, find_avfoundation_microphone_uid_for_native_name,
+    resolve_avfoundation_video_binding, verify_resolved_avfoundation_video_binding_unchanged,
 };
 use crate::diagnostics::{
     RecordingStartupBarrierDiagnosticSnapshot, apply_active_scene_revision, apply_audio_stats,
@@ -3886,13 +3886,27 @@ pub const CHOSEN_SCREEN_NOT_FOUND_MESSAGE: &str =
 
 /// W98: plain user-facing message when the macOS display or video device list
 /// changes while a legacy FFmpeg session is starting, so Videorc cannot confirm
-/// that FFmpeg would open the chosen display.
-pub const CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE: &str = "Your displays changed while Videorc was starting, so it couldn't confirm the screen you chose. Try again, or pick it again in Sources.";
+/// that FFmpeg would open the chosen display or camera.
+pub const CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE: &str = "Your displays or cameras changed while Videorc was starting, so it couldn't confirm the screen you chose. Try again, or pick it again in Sources.";
+
+/// W98: plain user-facing message when a chosen camera disappears or cannot be
+/// matched safely on the legacy FFmpeg path.
+pub const CHOSEN_CAMERA_NOT_FOUND_MESSAGE: &str =
+    "Videorc can't find the camera you chose. Pick it again in Sources.";
+
+/// W98: plain user-facing message when macOS video devices change during a
+/// camera-only legacy FFmpeg start, so an old camera index could open a screen.
+pub const CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE: &str = "Your cameras changed while Videorc was starting, so it couldn't confirm the camera you chose. Try again, or pick it again in Sources.";
 
 /// W98: plain user-facing message when a window source is selected on a profile
 /// that takes the legacy FFmpeg path (which can only capture whole screens).
 pub const WINDOW_CAPTURE_UNAVAILABLE_LEGACY: &str =
     "Window capture can't run with this recording setting. Choose a screen, or choose 30 fps.";
+
+/// W98: plain user-facing message when a Linux portal screen source is selected
+/// on a profile that takes the legacy FFmpeg path.
+pub const PORTAL_SCREEN_UNAVAILABLE_LEGACY: &str =
+    "Screen capture can't run with this recording setting. Choose 30 fps.";
 
 fn avfoundation_screen_resolve_error_message(
     error: &AvFoundationScreenResolveError,
@@ -3908,6 +3922,24 @@ fn avfoundation_screen_resolve_error_message(
         | AvFoundationScreenResolveError::ProbeFailed(_)
         | AvFoundationScreenResolveError::FfmpegScreenListMismatch => {
             CHOSEN_SCREEN_NOT_FOUND_MESSAGE
+        }
+    }
+}
+
+fn avfoundation_camera_resolve_error_message(
+    error: &AvFoundationScreenResolveError,
+) -> &'static str {
+    match error {
+        AvFoundationScreenResolveError::DisplayListChangedDuringProbe => {
+            CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE
+        }
+        AvFoundationScreenResolveError::InvalidScreenId
+        | AvFoundationScreenResolveError::ActiveDisplayListUnavailable
+        | AvFoundationScreenResolveError::DisplayNotFound { .. }
+        | AvFoundationScreenResolveError::AmbiguousDisplayList
+        | AvFoundationScreenResolveError::ProbeFailed(_)
+        | AvFoundationScreenResolveError::FfmpegScreenListMismatch => {
+            CHOSEN_CAMERA_NOT_FOUND_MESSAGE
         }
     }
 }
@@ -5426,7 +5458,7 @@ async fn start_session_with_timeline(
     // compositor bridge will carry skips FFmpeg's device listing: a process
     // spawn of 130 ms at the median and over 0.5 s on one start in seven
     // (owner log, 117 starts), for indexes the bridge never reads.
-    let (mut capture, mut macos_screen_binding, ffmpeg_devices_resolved) =
+    let (mut capture, mut macos_video_binding, ffmpeg_devices_resolved) =
         session_start_capture_inputs(&ffmpeg_path, &params).await?;
     timeline.mark(RecordingStartPhase::DeviceResolve);
     let mut native_audio_source =
@@ -5717,7 +5749,7 @@ async fn start_session_with_timeline(
         // The bridge decision says "legacy" only for a request ruled out
         // above, so this does not run today. It keeps a later change to
         // either side from starting the legacy graph on the placeholder.
-        macos_screen_binding = resolve_ffmpeg_devices(&mut capture, &ffmpeg_path, &params).await?;
+        macos_video_binding = resolve_ffmpeg_devices(&mut capture, &ffmpeg_path, &params).await?;
     }
     // FFmpeg's test pattern is a legacy input. The bridge composes the
     // native preview frames and refuses a missing source above, so on a
@@ -7315,11 +7347,11 @@ async fn start_session_with_timeline(
     // turns Clips off and leaves the take running.
     let mut replay_tee_slave = None;
     if !use_encoder_bridge {
-        refresh_macos_legacy_screen_binding_before_args(
+        refresh_macos_legacy_video_binding_before_args(
             &ffmpeg_path,
             &params,
             &mut capture,
-            &mut macos_screen_binding,
+            &mut macos_video_binding,
         )
         .await?;
     }
@@ -7452,7 +7484,7 @@ async fn start_session_with_timeline(
     // W98: final check right before spawning FFmpeg so a display or camera
     // hotplug between args construction and spawn never opens another screen.
     if !use_encoder_bridge {
-        verify_macos_legacy_screen_binding_before_spawn(macos_screen_binding.as_ref())?;
+        verify_macos_legacy_video_binding_before_spawn(macos_video_binding.as_ref())?;
     }
 
     publish_authorized_session_start(
@@ -10747,7 +10779,7 @@ pub async fn create_preview_snapshot(
     let mut capture = resolved.capture;
     capture.microphone = None;
     let args = preview_ffmpeg_args(&capture, &session_params, &output_path)?;
-    verify_macos_legacy_screen_binding_before_spawn(resolved.macos_screen_binding.as_ref())?;
+    verify_macos_legacy_video_binding_before_spawn(resolved.macos_video_binding.as_ref())?;
     let output = run_preview_command(&ffmpeg_path, &args).await?;
 
     if !output.status.success() {
@@ -11279,7 +11311,7 @@ async fn start_idle_live_preview(
         return Ok(live_preview_status(&state).await);
     }
     if let Err(error) =
-        verify_macos_legacy_screen_binding_before_spawn(resolved.macos_screen_binding.as_ref())
+        verify_macos_legacy_video_binding_before_spawn(resolved.macos_video_binding.as_ref())
     {
         let status = unavailable_live_preview_status(Some(error.to_string()));
         let recording_active = state.recording.lock().await.is_some();
@@ -16796,7 +16828,7 @@ struct PreparedNativeAudioSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedCaptureInputs {
     capture: CaptureInputs,
-    macos_screen_binding: Option<ResolvedAvFoundationScreen>,
+    macos_video_binding: Option<ResolvedAvFoundationVideoBinding>,
 }
 
 /// A session's capture inputs at start, and whether FFmpeg's device lookup
@@ -16805,10 +16837,14 @@ struct ResolvedCaptureInputs {
 async fn session_start_capture_inputs(
     ffmpeg_path: &str,
     params: &StartSessionParams,
-) -> Result<(CaptureInputs, Option<ResolvedAvFoundationScreen>, bool)> {
+) -> Result<(
+    CaptureInputs,
+    Option<ResolvedAvFoundationVideoBinding>,
+    bool,
+)> {
     if compositor_encoder_bridge_ruled_out(params) {
         let resolved = resolve_capture_inputs(ffmpeg_path, params).await?;
-        Ok((resolved.capture, resolved.macos_screen_binding, true))
+        Ok((resolved.capture, resolved.macos_video_binding, true))
     } else {
         Ok((capture_inputs_without_ffmpeg_devices(params), None, false))
     }
@@ -16841,93 +16877,208 @@ async fn resolve_ffmpeg_devices(
     capture: &mut CaptureInputs,
     ffmpeg_path: &str,
     params: &StartSessionParams,
-) -> Result<Option<ResolvedAvFoundationScreen>> {
+) -> Result<Option<ResolvedAvFoundationVideoBinding>> {
     let resolved = resolve_capture_inputs(ffmpeg_path, params).await?;
     capture.video = resolved.capture.video;
     capture.camera_index = resolved.capture.camera_index;
-    Ok(resolved.macos_screen_binding)
+    Ok(resolved.macos_video_binding)
 }
 
-/// Re-verifies a macOS legacy screen binding right before building FFmpeg
-/// arguments (after microphone warm-up and blind-spots darkening). In the
-/// common case nothing changed and this costs one CoreGraphics query and one
-/// atomic load. If a display or video device changed meanwhile, re-resolves
-/// fresh by display ID so the FFmpeg command gets the updated index or refuses
-/// if the chosen display disappeared.
-async fn refresh_macos_legacy_screen_binding_before_args(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnedMacCameraTarget {
+    NativeName(String),
+    ExplicitIndex(usize),
+}
+
+impl OwnedMacCameraTarget {
+    fn as_target(&self) -> AvFoundationCameraTarget<'_> {
+        match self {
+            Self::NativeName(name) => AvFoundationCameraTarget::NativeName(name),
+            Self::ExplicitIndex(index) => AvFoundationCameraTarget::ExplicitIndex(*index),
+        }
+    }
+}
+
+fn requested_macos_camera_target(camera_id: Option<&str>) -> Option<OwnedMacCameraTarget> {
+    let camera_id = camera_id?;
+    if parse_windows_dshow_camera_id(camera_id).is_some() {
+        return None;
+    }
+    if let Some(index) = parse_avfoundation_id(camera_id) {
+        return Some(OwnedMacCameraTarget::ExplicitIndex(index));
+    }
+    native_camera_name_for_id(camera_id).map(OwnedMacCameraTarget::NativeName)
+}
+
+/// Pure core for refreshing a macOS `avfoundation` binding after a display or
+/// camera topology change during startup. Always updates BOTH screen and camera
+/// indices together from the same fresh probe (or refuses) so a stale camera
+/// index can never open `Capture screen 0`.
+fn apply_refreshed_avfoundation_video_binding(
+    layout_preset: &LayoutPreset,
+    capture: &mut CaptureInputs,
+    macos_video_binding: &mut Option<ResolvedAvFoundationVideoBinding>,
+    fresh: Result<ResolvedAvFoundationVideoBinding, AvFoundationScreenResolveError>,
+) -> Result<()> {
+    let camera_only = matches!(
+        layout_preset,
+        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
+    );
+    match fresh {
+        Ok(binding) => {
+            if camera_only {
+                let Some(cam_index) = binding.camera_index else {
+                    bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+                };
+                capture.video = VideoInput::MacCamera { index: cam_index };
+                capture.camera_index = None;
+                *macos_video_binding = Some(binding);
+                Ok(())
+            } else if matches!(capture.video, VideoInput::MacScreen { .. }) {
+                let Some(screen_index) = binding.screen_index else {
+                    bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
+                };
+                capture.video = VideoInput::MacScreen {
+                    index: screen_index,
+                };
+                // Unconditionally replace `camera_index` from the SAME fresh
+                // probe (shifted index or `None` if removed) so an old camera
+                // index can never end up opening `Capture screen 0`.
+                capture.camera_index = binding.camera_index;
+                *macos_video_binding = Some(binding);
+                Ok(())
+            } else {
+                // Screen Off + Camera On: never open a display; only refresh
+                // (or clear) the camera overlay index from the fresh probe.
+                capture.camera_index = binding.camera_index;
+                *macos_video_binding = binding.camera_index.map(|_| binding);
+                Ok(())
+            }
+        }
+        Err(error) => {
+            if camera_only {
+                bail!(avfoundation_camera_resolve_error_message(&error))
+            } else {
+                bail!(avfoundation_screen_resolve_error_message(&error))
+            }
+        }
+    }
+}
+
+/// Re-verifies a macOS legacy screen/camera binding right before building
+/// FFmpeg arguments (after microphone warm-up and blind-spots darkening).
+/// When nothing changed this is a fast local check. If displays or video/muxed
+/// capture devices changed meanwhile, re-resolves both screen and camera
+/// indices together from one fresh probe or refuses.
+async fn refresh_macos_legacy_video_binding_before_args(
     ffmpeg_path: &str,
     params: &StartSessionParams,
     capture: &mut CaptureInputs,
-    macos_screen_binding: &mut Option<ResolvedAvFoundationScreen>,
+    macos_video_binding: &mut Option<ResolvedAvFoundationVideoBinding>,
 ) -> Result<()> {
-    let Some(existing) = macos_screen_binding.as_ref() else {
+    let Some(existing) = macos_video_binding.as_ref() else {
         return Ok(());
     };
-    let current_displays = current_macos_active_display_ids();
-    let current_generation = crate::device_watch::topology_generation();
-    if verify_resolved_avfoundation_screen_unchanged(
-        existing,
-        current_displays.as_deref(),
-        current_generation,
-    )
-    .is_ok()
-    {
+    let current_topology = current_macos_avfoundation_topology();
+    if verify_resolved_avfoundation_video_binding_unchanged(existing, &current_topology).is_ok() {
         return Ok(());
     }
-    let Some(screen_id) = params.sources.screen_id.as_deref() else {
-        bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
-    };
-    tracing::warn!(
-        screen_id,
-        previous_index = existing.avfoundation_index,
-        previous_displays = ?existing.active_display_ids,
-        current_displays = ?current_displays,
-        "macOS display or capture topology changed during legacy session startup; re-resolving chosen display"
+    let camera_only = matches!(
+        params.layout.layout_preset,
+        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
     );
-    match resolve_avfoundation_screen_for_native_display_id(ffmpeg_path, screen_id).await {
-        Ok(fresh) => {
-            capture.video = VideoInput::MacScreen {
-                index: fresh.avfoundation_index,
-            };
-            *macos_screen_binding = Some(fresh);
-            Ok(())
+    let wants_camera = camera_only
+        || !matches!(
+            params.layout.layout_preset,
+            LayoutPreset::ScreenOnly | LayoutPreset::VerticalScreenOnly
+        );
+    let camera_target = if wants_camera {
+        requested_macos_camera_target(params.sources.camera_id.as_deref())
+    } else {
+        None
+    };
+
+    let screen_target = if camera_only {
+        if camera_target.is_none() {
+            bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
         }
-        Err(error) => {
-            tracing::warn!(
-                screen_id,
-                ?error,
-                "Refusing legacy FFmpeg start because the chosen macOS display could not be re-verified"
-            );
-            bail!(avfoundation_screen_resolve_error_message(&error))
+        None
+    } else if let Some(screen_id) = params.sources.screen_id.as_deref() {
+        if parse_screencapturekit_display_id(screen_id).is_some() {
+            Some(AvFoundationScreenTarget::NativeDisplayId(screen_id))
+        } else {
+            // Raw `screen:avfoundation:<n>` has no display ID to re-match
+            // after a topology shift; fail closed instead of opening a shifted
+            // screen index.
+            bail!(CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE);
         }
-    }
+    } else {
+        // Screen Off: never auto-pick a display during startup refresh.
+        None
+    };
+
+    tracing::warn!(
+        screen_id = ?params.sources.screen_id,
+        camera_id = ?params.sources.camera_id,
+        previous_screen_index = existing.screen_index,
+        previous_camera_index = existing.camera_index,
+        previous_topology = ?existing.topology,
+        current_topology = ?current_topology,
+        "macOS display or video device topology changed during legacy session startup; re-resolving bound sources together"
+    );
+    let fresh = resolve_avfoundation_video_binding(
+        ffmpeg_path,
+        screen_target,
+        camera_target.as_ref().map(OwnedMacCameraTarget::as_target),
+    )
+    .await;
+    apply_refreshed_avfoundation_video_binding(
+        &params.layout.layout_preset,
+        capture,
+        macos_video_binding,
+        fresh,
+    )
 }
 
-/// Final zero-latency check immediately before spawning FFmpeg: if displays or
-/// video devices changed after the FFmpeg arguments were assembled, refuse
-/// rather than letting FFmpeg open a shifted index.
-fn verify_macos_legacy_screen_binding_before_spawn(
-    binding: Option<&ResolvedAvFoundationScreen>,
+/// Pure pre-spawn topology check shared by `verify_macos_legacy_video_binding_before_spawn`
+/// and unit tests.
+fn verify_macos_legacy_video_binding_against_topology(
+    binding: Option<&ResolvedAvFoundationVideoBinding>,
+    current_topology: &AvFoundationTopologySnapshot,
 ) -> Result<()> {
     let Some(binding) = binding else {
         return Ok(());
     };
-    let current_displays = current_macos_active_display_ids();
-    let current_generation = crate::device_watch::topology_generation();
-    if let Err(error) = verify_resolved_avfoundation_screen_unchanged(
-        binding,
-        current_displays.as_deref(),
-        current_generation,
-    ) {
+    if let Err(error) =
+        verify_resolved_avfoundation_video_binding_unchanged(binding, current_topology)
+    {
         tracing::warn!(
-            display_id = binding.display_id,
-            avfoundation_index = binding.avfoundation_index,
+            screen_index = binding.screen_index,
+            camera_index = binding.camera_index,
             ?error,
             "Refusing legacy FFmpeg spawn because macOS display or video device topology changed"
         );
-        bail!(avfoundation_screen_resolve_error_message(&error));
+        if binding.screen_index.is_some() {
+            bail!(avfoundation_screen_resolve_error_message(&error));
+        } else {
+            bail!(avfoundation_camera_resolve_error_message(&error));
+        }
     }
     Ok(())
+}
+
+/// Final zero-latency check immediately before spawning FFmpeg: if displays or
+/// video/muxed capture devices changed after the FFmpeg arguments were
+/// assembled, refuse rather than letting FFmpeg open a shifted screen or
+/// camera index.
+fn verify_macos_legacy_video_binding_before_spawn(
+    binding: Option<&ResolvedAvFoundationVideoBinding>,
+) -> Result<()> {
+    if binding.is_none() {
+        return Ok(());
+    }
+    let current_topology = current_macos_avfoundation_topology();
+    verify_macos_legacy_video_binding_against_topology(binding, &current_topology)
 }
 
 async fn resolve_capture_inputs(
@@ -16949,24 +17100,30 @@ async fn resolve_capture_inputs(
                 camera_index: None,
                 microphone: resolve_microphone_input(params.sources.microphone_id.as_deref()),
             },
-            macos_screen_binding: None,
+            macos_video_binding: None,
         });
     }
     let microphone = resolve_microphone_input(params.sources.microphone_id.as_deref());
 
     // Camera-only makes the camera the primary input. No screen is enumerated or
     // captured, so macOS Screen Recording permission is never requested.
-    if matches!(params.layout.layout_preset, LayoutPreset::CameraOnly) {
-        let primary_camera =
-            resolve_primary_camera_video_input(ffmpeg_path, params.sources.camera_id.as_deref())
-                .await;
+    if matches!(
+        params.layout.layout_preset,
+        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
+    ) {
+        let (video, macos_video_binding) = resolve_primary_camera_video_input(
+            ffmpeg_path,
+            params.sources.camera_id.as_deref(),
+            params.sources.test_pattern,
+        )
+        .await?;
         return Ok(ResolvedCaptureInputs {
             capture: CaptureInputs {
-                video: primary_camera.unwrap_or(VideoInput::TestPattern),
+                video,
                 camera_index: None,
                 microphone,
             },
-            macos_screen_binding: None,
+            macos_video_binding,
         });
     }
 
@@ -16977,35 +17134,85 @@ async fn resolve_capture_inputs(
         bail!(WINDOW_CAPTURE_UNAVAILABLE_LEGACY);
     }
 
-    let (video, macos_screen_binding) = if let Some(screen_id) = params.sources.screen_id.as_deref()
-    {
-        // The user explicitly chose a screen: match that exact display or
-        // refuse to start. Never silently fall back to Capture screen 0 or
-        // a test pattern (W98).
-        resolve_primary_screen_video_input(ffmpeg_path, screen_id).await?
-    } else if params.sources.test_pattern {
-        (VideoInput::TestPattern, None)
-    } else if cfg!(target_os = "macos") {
-        // Honest default for a caller that never chose a screen or window.
-        let default_video = find_avfoundation_screen_index(ffmpeg_path)
-            .await
-            .map(|index| VideoInput::MacScreen { index })
-            .unwrap_or(VideoInput::TestPattern);
-        (default_video, None)
-    } else {
-        (VideoInput::TestPattern, None)
-    };
-
     // The screen-only scenes intentionally skip the camera overlay so no
     // camera permission is requested.
-    let camera_index = if matches!(
+    let wants_camera_overlay = !matches!(
         params.layout.layout_preset,
         LayoutPreset::ScreenOnly | LayoutPreset::VerticalScreenOnly
-    ) {
-        None
+    );
+    let mac_camera_target = if wants_camera_overlay {
+        requested_macos_camera_target(params.sources.camera_id.as_deref())
     } else {
-        resolve_camera_input(ffmpeg_path, params.sources.camera_id.as_deref()).await
+        None
     };
+
+    let (video, camera_index, macos_video_binding) =
+        if let Some(screen_id) = params.sources.screen_id.as_deref() {
+            // The user explicitly chose a screen: match that exact display (and
+            // any macOS camera overlay from the same probe) or refuse to start.
+            // Never silently fall back to Capture screen 0 or a test pattern (W98).
+            resolve_primary_screen_video_input(ffmpeg_path, screen_id, mac_camera_target.as_ref())
+                .await?
+        } else if params.sources.test_pattern {
+            (VideoInput::TestPattern, None, None)
+        } else if let Some(camera_target) = mac_camera_target.as_ref() {
+            // Screen Off + Camera On: never list or open a display; use a
+            // plain black canvas (never test bars) and resolve only the camera
+            // overlay (bound to topology so it cannot shift onto Capture screen 0).
+            match camera_target {
+                OwnedMacCameraTarget::ExplicitIndex(index) => {
+                    #[cfg(all(target_os = "macos", not(test)))]
+                    {
+                        match resolve_avfoundation_video_binding(
+                            ffmpeg_path,
+                            None,
+                            Some(AvFoundationCameraTarget::ExplicitIndex(*index)),
+                        )
+                        .await
+                        {
+                            Ok(binding) => {
+                                let camera_index = binding.camera_index;
+                                (
+                                    VideoInput::BlankCanvas,
+                                    camera_index,
+                                    camera_index.map(|_| binding),
+                                )
+                            }
+                            Err(_) => (VideoInput::BlankCanvas, None, None),
+                        }
+                    }
+                    #[cfg(any(not(target_os = "macos"), test))]
+                    {
+                        (VideoInput::BlankCanvas, Some(*index), None)
+                    }
+                }
+                OwnedMacCameraTarget::NativeName(name) => match resolve_avfoundation_video_binding(
+                    ffmpeg_path,
+                    None,
+                    Some(AvFoundationCameraTarget::NativeName(name)),
+                )
+                .await
+                {
+                    Ok(binding) => {
+                        let camera_index = binding.camera_index;
+                        (
+                            VideoInput::BlankCanvas,
+                            camera_index,
+                            camera_index.map(|_| binding),
+                        )
+                    }
+                    Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
+                        bail!(CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE)
+                    }
+                    Err(_) => (VideoInput::BlankCanvas, None, None),
+                },
+            }
+        } else {
+            // Screen Off and Camera Off: never list or open any display and
+            // never emit moving test bars — record a plain solid black canvas
+            // matching the 1080p compositor (W98).
+            (VideoInput::BlankCanvas, None, None)
+        };
 
     Ok(ResolvedCaptureInputs {
         capture: CaptureInputs {
@@ -17013,7 +17220,7 @@ async fn resolve_capture_inputs(
             camera_index,
             microphone,
         },
-        macos_screen_binding,
+        macos_video_binding,
     })
 }
 
@@ -17139,37 +17346,120 @@ fn test_pattern_fallback_warning(
 async fn resolve_primary_camera_video_input(
     ffmpeg_path: &str,
     camera_id: Option<&str>,
-) -> Option<VideoInput> {
-    let camera_id = camera_id?;
-    if let Some(index) = parse_avfoundation_id(camera_id) {
-        return Some(VideoInput::MacCamera { index });
-    }
+    test_pattern: bool,
+) -> Result<(VideoInput, Option<ResolvedAvFoundationVideoBinding>)> {
+    let Some(camera_id) = camera_id else {
+        let fallback = if test_pattern {
+            VideoInput::TestPattern
+        } else {
+            VideoInput::BlankCanvas
+        };
+        return Ok((fallback, None));
+    };
     if let Some(device_name) = parse_windows_dshow_camera_id(camera_id) {
-        return Some(VideoInput::WindowsCamera { device_name });
+        return Ok((VideoInput::WindowsCamera { device_name }, None));
     }
-
-    let camera_name = native_camera_name_for_id(camera_id)?;
-    find_avfoundation_camera_index(ffmpeg_path, &camera_name)
-        .await
-        .map(|index| VideoInput::MacCamera { index })
-}
-
-async fn resolve_camera_input(ffmpeg_path: &str, camera_id: Option<&str>) -> Option<usize> {
-    let camera_id = camera_id?;
     if let Some(index) = parse_avfoundation_id(camera_id) {
-        return Some(index);
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            match resolve_avfoundation_video_binding(
+                ffmpeg_path,
+                None,
+                Some(AvFoundationCameraTarget::ExplicitIndex(index)),
+            )
+            .await
+            {
+                Ok(binding) => {
+                    let Some(cam_index) = binding.camera_index else {
+                        bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+                    };
+                    return Ok((VideoInput::MacCamera { index: cam_index }, Some(binding)));
+                }
+                Err(error) => {
+                    bail!(avfoundation_camera_resolve_error_message(&error));
+                }
+            }
+        }
+        #[cfg(any(not(target_os = "macos"), test))]
+        {
+            return Ok((VideoInput::MacCamera { index }, None));
+        }
     }
 
-    let camera_name = native_camera_name_for_id(camera_id)?;
-    find_avfoundation_camera_index(ffmpeg_path, &camera_name).await
+    let Some(camera_name) = native_camera_name_for_id(camera_id) else {
+        return Ok((VideoInput::TestPattern, None));
+    };
+    match resolve_avfoundation_video_binding(
+        ffmpeg_path,
+        None,
+        Some(AvFoundationCameraTarget::NativeName(&camera_name)),
+    )
+    .await
+    {
+        Ok(binding) => {
+            if let Some(index) = binding.camera_index {
+                Ok((VideoInput::MacCamera { index }, Some(binding)))
+            } else {
+                Ok((VideoInput::TestPattern, None))
+            }
+        }
+        Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
+            bail!(CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE)
+        }
+        Err(AvFoundationScreenResolveError::FfmpegScreenListMismatch) => {
+            bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE)
+        }
+        Err(error) => {
+            tracing::warn!(
+                camera_id,
+                ?error,
+                "Camera-only avfoundation probe unavailable; falling back to test pattern"
+            );
+            Ok((VideoInput::TestPattern, None))
+        }
+    }
 }
 
 async fn resolve_primary_screen_video_input(
     ffmpeg_path: &str,
     screen_id: &str,
-) -> Result<(VideoInput, Option<ResolvedAvFoundationScreen>)> {
+    mac_camera_target: Option<&OwnedMacCameraTarget>,
+) -> Result<(
+    VideoInput,
+    Option<usize>,
+    Option<ResolvedAvFoundationVideoBinding>,
+)> {
     if let Some(index) = parse_avfoundation_id(screen_id) {
-        return Ok((VideoInput::MacScreen { index }, None));
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            if let Some(camera_target) = mac_camera_target {
+                if let Ok(binding) = resolve_avfoundation_video_binding(
+                    ffmpeg_path,
+                    Some(AvFoundationScreenTarget::ExplicitIndex(index)),
+                    Some(camera_target.as_target()),
+                )
+                .await
+                {
+                    let camera_index = binding.camera_index;
+                    return Ok((VideoInput::MacScreen { index }, camera_index, Some(binding)));
+                }
+            }
+            let binding = ResolvedAvFoundationVideoBinding {
+                screen: None,
+                screen_index: Some(index),
+                camera_index: None,
+                topology: current_macos_avfoundation_topology(),
+            };
+            return Ok((VideoInput::MacScreen { index }, None, Some(binding)));
+        }
+        #[cfg(any(not(target_os = "macos"), test))]
+        {
+            let camera_index = match mac_camera_target {
+                Some(OwnedMacCameraTarget::ExplicitIndex(cam_idx)) => Some(*cam_idx),
+                _ => None,
+            };
+            return Ok((VideoInput::MacScreen { index }, camera_index, None));
+        }
     }
 
     if let Some(source) = parse_windows_dxgi_source_id(screen_id) {
@@ -17193,6 +17483,7 @@ async fn resolve_primary_screen_video_input(
                 },
             },
             None,
+            None,
         ));
     }
 
@@ -17202,18 +17493,39 @@ async fn resolve_primary_screen_video_input(
                 backend: WindowsScreenCaptureBackend::GdiGrabDesktop,
             },
             None,
+            None,
         ));
     }
 
+    if screen_id.starts_with("screen:portal:") {
+        tracing::warn!(
+            screen_id,
+            "Refusing legacy FFmpeg start for Linux portal screen source"
+        );
+        bail!(PORTAL_SCREEN_UNAVAILABLE_LEGACY);
+    }
+
     if parse_screencapturekit_display_id(screen_id).is_some() {
-        return match resolve_avfoundation_screen_for_native_display_id(ffmpeg_path, screen_id).await
+        return match resolve_avfoundation_video_binding(
+            ffmpeg_path,
+            Some(AvFoundationScreenTarget::NativeDisplayId(screen_id)),
+            mac_camera_target.map(OwnedMacCameraTarget::as_target),
+        )
+        .await
         {
-            Ok(resolved) => Ok((
-                VideoInput::MacScreen {
-                    index: resolved.avfoundation_index,
-                },
-                Some(resolved),
-            )),
+            Ok(binding) => {
+                let Some(screen_index) = binding.screen_index else {
+                    bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
+                };
+                let camera_index = binding.camera_index;
+                Ok((
+                    VideoInput::MacScreen {
+                        index: screen_index,
+                    },
+                    camera_index,
+                    Some(binding),
+                ))
+            }
             Err(error) => {
                 tracing::warn!(
                     screen_id,
@@ -25814,6 +26126,29 @@ fn append_input_args(
                 });
             }
         }
+        VideoInput::BlankCanvas => {
+            args.extend([
+                "-re".to_string(),
+                "-f".to_string(),
+                "lavfi".to_string(),
+                "-i".to_string(),
+                format!(
+                    "color=c=black:s={}x{}:r={}",
+                    video.width, video.height, video.fps
+                ),
+            ]);
+            next_input_index += 1;
+
+            if include_audio
+                && append_microphone_input(args, capture.microphone.as_ref(), &mut next_input_index)
+            {
+                audio_inputs.push(AudioInput {
+                    input_index: next_input_index - 1,
+                    track: microphone_audio_track(),
+                    channels: microphone_channels(capture.microphone.as_ref()),
+                });
+            }
+        }
         VideoInput::TestPattern => {
             args.extend([
                 "-re".to_string(),
@@ -27238,6 +27573,7 @@ fn scene_source_input_index(
                 capture.video,
                 VideoInput::MacScreen { .. }
                     | VideoInput::WindowsScreen { .. }
+                    | VideoInput::BlankCanvas
                     | VideoInput::TestPattern
             )
             .then_some(0)
@@ -46448,11 +46784,17 @@ mod tests {
     /// instead of falling back to `Capture screen 0` or a test pattern.
     #[tokio::test]
     async fn missing_chosen_screen_refuses_legacy_capture_with_plain_message() {
-        for screen_id in [
-            "screen:screencapturekit:999999",
-            "screen:screencapturekit-missing",
-            "screen:portal:monitor",
-            "screen:unknown:1",
+        for (screen_id, expected) in [
+            (
+                "screen:screencapturekit:999999",
+                CHOSEN_SCREEN_NOT_FOUND_MESSAGE,
+            ),
+            (
+                "screen:screencapturekit-missing",
+                CHOSEN_SCREEN_NOT_FOUND_MESSAGE,
+            ),
+            ("screen:portal:monitor", PORTAL_SCREEN_UNAVAILABLE_LEGACY),
+            ("screen:unknown:1", CHOSEN_SCREEN_NOT_FOUND_MESSAGE),
         ] {
             let mut params = base_params(true, false);
             params.layout.layout_preset = LayoutPreset::ScreenOnly;
@@ -46464,10 +46806,7 @@ mod tests {
                 .await
                 .expect_err("a missing chosen screen must never fall back to another screen")
                 .to_string();
-            assert_eq!(
-                error, CHOSEN_SCREEN_NOT_FOUND_MESSAGE,
-                "screen_id={screen_id}"
-            );
+            assert_eq!(error, expected, "screen_id={screen_id}");
             assert!(!error.contains("screencapturekit"), "{error}");
             assert!(!error.contains("avfoundation"), "{error}");
         }
@@ -46493,26 +46832,136 @@ mod tests {
         }
     }
 
-    /// W98: an explicit test pattern or a caller that never chose a screen or
-    /// window keeps its honest default without being refused as a missing screen.
+    /// W98: with Screen Off and Camera Off (and `test_pattern: false`), 4K 60
+    /// legacy capture must NEVER list or open any display AND must record a
+    /// plain solid black canvas (matching 1080p with everything off) — never
+    /// moving test bars (`testsrc2`) or an 880 Hz test tone. Fails on old code,
+    /// which probed FFmpeg and opened `Capture screen 0` on macOS (or fell back
+    /// to `testsrc2` on other platforms).
     #[tokio::test]
     async fn no_chosen_screen_keeps_honest_default_and_explicit_test_pattern() {
-        let mut test_pattern = base_params(true, false);
-        test_pattern.layout.layout_preset = LayoutPreset::ScreenOnly;
-        test_pattern.sources.screen_id = None;
-        test_pattern.sources.window_id = None;
-        test_pattern.sources.test_pattern = true;
-        let resolved = resolve_capture_inputs("nonexistent-ffmpeg-binary-w98", &test_pattern)
-            .await
-            .unwrap();
-        assert_eq!(resolved.capture.video, VideoInput::TestPattern);
+        let temp_dir =
+            std::env::temp_dir().join(format!("videorc-w98-no-screen-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let marker = temp_dir.join("ffmpeg-probe-called");
 
-        let mut unchosen = test_pattern;
-        unchosen.sources.test_pattern = false;
-        let resolved = resolve_capture_inputs("nonexistent-ffmpeg-binary-w98", &unchosen)
-            .await
+        #[cfg(unix)]
+        let fake_ffmpeg = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = temp_dir.join("fake-ffmpeg.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ntouch \"{}\"\necho '[AVFoundation indev @ 0x1] AVFoundation video devices:' >&2\necho '[AVFoundation indev @ 0x1] [0] FaceTime HD Camera' >&2\necho '[AVFoundation indev @ 0x1] [1] Capture screen 0' >&2\nexit 1\n",
+                    marker.display()
+                ),
+            )
             .unwrap();
-        assert_eq!(resolved.capture.video, VideoInput::TestPattern);
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script.to_string_lossy().into_owned()
+        };
+        #[cfg(not(unix))]
+        let fake_ffmpeg = "nonexistent-ffmpeg-binary-w98".to_string();
+
+        for layout in [
+            LayoutPreset::ScreenOnly,
+            LayoutPreset::ScreenCamera,
+            LayoutPreset::CameraOnly,
+        ] {
+            let mut params = base_params(true, false);
+            params.layout.layout_preset = layout;
+            params.sources.screen_id = None;
+            params.sources.window_id = None;
+            params.sources.camera_id = None;
+            params.sources.test_pattern = false;
+            params.output.video = VideoSettings {
+                preset: VideoPreset::Record4k60Experimental,
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                bitrate_kbps: 50_000,
+            };
+
+            let resolved = resolve_capture_inputs(&fake_ffmpeg, &params).await.unwrap();
+            assert_eq!(resolved.capture.video, VideoInput::BlankCanvas);
+            assert_eq!(resolved.capture.camera_index, None);
+            assert_eq!(resolved.macos_video_binding, None);
+            assert!(
+                !marker.exists(),
+                "Screen Off + Camera Off must not probe or open any display"
+            );
+
+            // Verify the generated FFmpeg command renders plain solid black
+            // (matching 1080p with everything off), never test bars or 880 Hz tone.
+            let args = ffmpeg_args(
+                &resolved.capture,
+                &params,
+                Some(Path::new("/tmp/w98-blank.mkv")),
+                &[],
+                None,
+            )
+            .unwrap();
+            assert!(
+                args.iter()
+                    .any(|arg| arg == "color=c=black:s=3840x2160:r=60"),
+                "expected plain solid black canvas input, got: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|arg| arg.contains("testsrc2")),
+                "Screen Off + Camera Off must never record moving test bars: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|arg| arg.contains("sine=")),
+                "Screen Off + Camera Off must never inject an 880 Hz test tone: {args:?}"
+            );
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|w| w[0] == "-i" && w[1].ends_with(":none")),
+                "Screen Off + Camera Off must never open an avfoundation video/screen input: {args:?}"
+            );
+            // With microphone audio kept from `base_params`, audio is recorded
+            // alongside the plain black picture (audio-only `:1`, no display).
+            assert!(
+                args.windows(2).any(|w| w[0] == "-i" && w[1] == ":1"),
+                "expected microphone audio alongside plain black canvas: {args:?}"
+            );
+
+            let (session_capture, session_binding, _) =
+                session_start_capture_inputs(&fake_ffmpeg, &params)
+                    .await
+                    .unwrap();
+            if compositor_encoder_bridge_ruled_out(&params) {
+                assert_eq!(session_capture.video, VideoInput::BlankCanvas);
+            }
+            assert_eq!(session_capture.camera_index, None);
+            assert_eq!(session_binding, None);
+            assert!(
+                !marker.exists(),
+                "4K60 start with Screen Off + Camera Off must not probe or open any display"
+            );
+
+            params.sources.test_pattern = true;
+            let resolved_tp = resolve_capture_inputs(&fake_ffmpeg, &params).await.unwrap();
+            assert_eq!(resolved_tp.capture.video, VideoInput::TestPattern);
+            assert!(!marker.exists());
+            let tp_args = ffmpeg_args(
+                &resolved_tp.capture,
+                &params,
+                Some(Path::new("/tmp/w98-tp.mkv")),
+                &[],
+                None,
+            )
+            .unwrap();
+            assert!(
+                tp_args
+                    .iter()
+                    .any(|arg| arg == "testsrc2=size=3840x2160:rate=60"),
+                "explicit test_pattern must still emit testsrc2: {tp_args:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     /// W98: `session_start_capture_inputs` refuses immediately on a legacy
@@ -46628,6 +47077,290 @@ mod tests {
             ),
             CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE
         );
+        assert_eq!(
+            avfoundation_camera_resolve_error_message(
+                &AvFoundationScreenResolveError::DisplayListChangedDuringProbe
+            ),
+            CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE
+        );
+        assert_eq!(
+            avfoundation_camera_resolve_error_message(
+                &AvFoundationScreenResolveError::FfmpegScreenListMismatch
+            ),
+            CHOSEN_CAMERA_NOT_FOUND_MESSAGE
+        );
+    }
+
+    /// W98 review blocker 1: screen + camera startup refresh must update BOTH
+    /// the screen index and `capture.camera_index` from the same fresh probe,
+    /// so unplugging a camera during warm-up never leaves an old camera index
+    /// pointing at `Capture screen 0`.
+    #[test]
+    fn screen_plus_camera_refresh_updates_or_clears_camera_index_when_camera_removed() {
+        use crate::devices::{
+            AvFoundationDevice, AvFoundationDeviceKind,
+            resolve_avfoundation_video_binding_from_probe,
+        };
+
+        let video = |index: usize, name: &str| AvFoundationDevice {
+            uid_hex: None,
+            index,
+            name: name.to_string(),
+            kind: AvFoundationDeviceKind::Video,
+        };
+
+        // Initial state: cameras 0 (Cam A) and 1 (Cam B), screens 2 (display 111)
+        // and 3 (display 222). User chose display 222 + Cam B.
+        let initial_topology = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["uid-cam-a".into(), "uid-cam-b".into()]),
+            topology_generation: 10,
+        };
+        let initial_devices = vec![
+            video(0, "Cam A"),
+            video(1, "Cam B"),
+            video(2, "Capture screen 0"),
+            video(3, "Capture screen 1"),
+        ];
+        let initial_binding = resolve_avfoundation_video_binding_from_probe(
+            &initial_topology,
+            &initial_topology,
+            &initial_devices,
+            Some(AvFoundationScreenTarget::NativeDisplayId(
+                "screen:screencapturekit:222",
+            )),
+            Some(AvFoundationCameraTarget::NativeName("Cam B")),
+        )
+        .unwrap();
+        assert_eq!(initial_binding.screen_index, Some(3));
+        assert_eq!(initial_binding.camera_index, Some(1));
+
+        // Subcase 1a: chosen Cam B is unplugged during mic warm-up. Index 1 is
+        // now `Capture screen 0`! Refresh must update screen -> 2 and clear
+        // `capture.camera_index` to None (never leaving stale Some(1)).
+        let mut capture = CaptureInputs {
+            video: VideoInput::MacScreen { index: 3 },
+            camera_index: Some(1),
+            microphone: None,
+        };
+        let mut binding = Some(initial_binding.clone());
+        let after_cam_b_unplugged = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["uid-cam-a".into()]),
+            topology_generation: 11,
+        };
+        // Pre-spawn check against stale binding must refuse before refresh.
+        assert!(
+            verify_macos_legacy_video_binding_against_topology(
+                binding.as_ref(),
+                &after_cam_b_unplugged,
+            )
+            .is_err()
+        );
+        let devices_without_cam_b = vec![
+            video(0, "Cam A"),
+            video(1, "Capture screen 0"),
+            video(2, "Capture screen 1"),
+        ];
+        let fresh_without_cam_b = resolve_avfoundation_video_binding_from_probe(
+            &after_cam_b_unplugged,
+            &after_cam_b_unplugged,
+            &devices_without_cam_b,
+            Some(AvFoundationScreenTarget::NativeDisplayId(
+                "screen:screencapturekit:222",
+            )),
+            Some(AvFoundationCameraTarget::NativeName("Cam B")),
+        );
+        apply_refreshed_avfoundation_video_binding(
+            &LayoutPreset::SideBySide,
+            &mut capture,
+            &mut binding,
+            fresh_without_cam_b,
+        )
+        .unwrap();
+        assert_eq!(capture.video, VideoInput::MacScreen { index: 2 });
+        assert_eq!(
+            capture.camera_index, None,
+            "removed camera must clear camera_index instead of opening Capture screen 0 at index 1"
+        );
+        assert!(
+            verify_macos_legacy_video_binding_against_topology(
+                binding.as_ref(),
+                &after_cam_b_unplugged,
+            )
+            .is_ok()
+        );
+
+        // Subcase 1b: lower-numbered Cam A is unplugged during mic warm-up.
+        // Index 1 is now `Capture screen 0`, and Cam B moved to index 0!
+        // Refresh must update screen -> 2 AND camera_index -> Some(0).
+        let mut capture = CaptureInputs {
+            video: VideoInput::MacScreen { index: 3 },
+            camera_index: Some(1),
+            microphone: None,
+        };
+        let mut binding = Some(initial_binding);
+        let after_cam_a_unplugged = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["uid-cam-b".into()]),
+            topology_generation: 12,
+        };
+        let devices_without_cam_a = vec![
+            video(0, "Cam B"),
+            video(1, "Capture screen 0"),
+            video(2, "Capture screen 1"),
+        ];
+        let fresh_without_cam_a = resolve_avfoundation_video_binding_from_probe(
+            &after_cam_a_unplugged,
+            &after_cam_a_unplugged,
+            &devices_without_cam_a,
+            Some(AvFoundationScreenTarget::NativeDisplayId(
+                "screen:screencapturekit:222",
+            )),
+            Some(AvFoundationCameraTarget::NativeName("Cam B")),
+        );
+        apply_refreshed_avfoundation_video_binding(
+            &LayoutPreset::ScreenCamera,
+            &mut capture,
+            &mut binding,
+            fresh_without_cam_a,
+        )
+        .unwrap();
+        assert_eq!(capture.video, VideoInput::MacScreen { index: 2 });
+        assert_eq!(
+            capture.camera_index,
+            Some(0),
+            "shifted camera must move to its new index 0 instead of stale index 1 (Capture screen 0)"
+        );
+
+        // Subcase 1c: another camera disappears right before spawn (even with
+        // unchanged active displays and before the notification arrives).
+        let right_before_spawn = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec![]),
+            topology_generation: 12,
+        };
+        let error = verify_macos_legacy_video_binding_against_topology(
+            binding.as_ref(),
+            &right_before_spawn,
+        )
+        .expect_err("video device removal right before spawn must refuse")
+        .to_string();
+        assert_eq!(error, CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE);
+    }
+
+    /// W98 review blocker 2: camera-only legacy paths (4K60, snapshot, idle
+    /// preview) must bind their camera index to the topology snapshot so
+    /// unplugging a lower-numbered camera never opens `Capture screen 0` as
+    /// the whole picture.
+    #[test]
+    fn camera_only_refresh_and_pre_spawn_never_open_screen_when_camera_removed() {
+        use crate::devices::{
+            AvFoundationDevice, AvFoundationDeviceKind,
+            resolve_avfoundation_video_binding_from_probe,
+        };
+
+        let video = |index: usize, name: &str| AvFoundationDevice {
+            uid_hex: None,
+            index,
+            name: name.to_string(),
+            kind: AvFoundationDeviceKind::Video,
+        };
+
+        let initial_topology = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111]),
+            video_device_uids: Some(vec!["uid-cam-a".into(), "uid-cam-b".into()]),
+            topology_generation: 20,
+        };
+        let initial_devices = vec![
+            video(0, "Cam A"),
+            video(1, "Cam B"),
+            video(2, "Capture screen 0"),
+        ];
+        let initial_binding = resolve_avfoundation_video_binding_from_probe(
+            &initial_topology,
+            &initial_topology,
+            &initial_devices,
+            None,
+            Some(AvFoundationCameraTarget::NativeName("Cam B")),
+        )
+        .unwrap();
+        assert_eq!(initial_binding.screen_index, None);
+        assert_eq!(initial_binding.camera_index, Some(1));
+
+        // Subcase 2a: Cam A is unplugged between lookup and spawn (snapshot,
+        // idle preview, or pre-spawn check in 4K60). Index 1 is now
+        // `Capture screen 0` — pre-spawn verification MUST refuse!
+        let after_cam_a_unplugged = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111]),
+            video_device_uids: Some(vec!["uid-cam-b".into()]),
+            topology_generation: 21,
+        };
+        let error = verify_macos_legacy_video_binding_against_topology(
+            Some(&initial_binding),
+            &after_cam_a_unplugged,
+        )
+        .expect_err("camera-only pre-spawn must refuse when camera list changed")
+        .to_string();
+        assert_eq!(error, CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE);
+
+        // Subcase 2b: startup refresh in CameraOnly moves Cam B to index 0
+        // instead of leaving stale MacCamera { index: 1 } (Capture screen 0).
+        let mut capture = CaptureInputs {
+            video: VideoInput::MacCamera { index: 1 },
+            camera_index: None,
+            microphone: None,
+        };
+        let mut binding = Some(initial_binding.clone());
+        let devices_without_cam_a = vec![video(0, "Cam B"), video(1, "Capture screen 0")];
+        let fresh_without_cam_a = resolve_avfoundation_video_binding_from_probe(
+            &after_cam_a_unplugged,
+            &after_cam_a_unplugged,
+            &devices_without_cam_a,
+            None,
+            Some(AvFoundationCameraTarget::NativeName("Cam B")),
+        );
+        apply_refreshed_avfoundation_video_binding(
+            &LayoutPreset::CameraOnly,
+            &mut capture,
+            &mut binding,
+            fresh_without_cam_a,
+        )
+        .unwrap();
+        assert_eq!(capture.video, VideoInput::MacCamera { index: 0 });
+        assert_eq!(capture.camera_index, None);
+
+        // Subcase 2c: chosen Cam B itself is unplugged during startup. Refresh
+        // must refuse with CHOSEN_CAMERA_NOT_FOUND_MESSAGE instead of opening
+        // index 1 (`Capture screen 0`).
+        let mut capture = CaptureInputs {
+            video: VideoInput::MacCamera { index: 1 },
+            camera_index: None,
+            microphone: None,
+        };
+        let mut binding = Some(initial_binding);
+        let after_cam_b_unplugged = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111]),
+            video_device_uids: Some(vec!["uid-cam-a".into()]),
+            topology_generation: 22,
+        };
+        let devices_without_cam_b = vec![video(0, "Cam A"), video(1, "Capture screen 0")];
+        let fresh_without_cam_b = resolve_avfoundation_video_binding_from_probe(
+            &after_cam_b_unplugged,
+            &after_cam_b_unplugged,
+            &devices_without_cam_b,
+            None,
+            Some(AvFoundationCameraTarget::NativeName("Cam B")),
+        );
+        let error = apply_refreshed_avfoundation_video_binding(
+            &LayoutPreset::VerticalCameraOnly,
+            &mut capture,
+            &mut binding,
+            fresh_without_cam_b,
+        )
+        .expect_err("unplugged chosen camera in camera-only must refuse")
+        .to_string();
+        assert_eq!(error, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
     }
 
     #[test]

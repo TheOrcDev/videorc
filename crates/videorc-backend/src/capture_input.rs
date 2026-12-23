@@ -33,6 +33,10 @@ pub enum VideoInput {
     WindowsCamera {
         device_name: String,
     },
+    /// Plain solid black canvas (no screen picture, no test bars, no test tone)
+    /// when Screen (and Camera) are Off (`test_pattern: false`). Matches 1080p
+    /// compositor output with everything off.
+    BlankCanvas,
     TestPattern,
 }
 

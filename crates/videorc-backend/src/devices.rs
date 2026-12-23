@@ -783,6 +783,51 @@ fn system_audio_device_for(support: SystemAudioSupport) -> Device {
     }
 }
 
+/// Snapshot of the macOS AVFoundation video topology (active CoreGraphics
+/// displays, `AVMediaTypeVideo` + `AVMediaTypeMuxed` capture device UIDs, and
+/// immediate notification generation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvFoundationTopologySnapshot {
+    pub active_display_ids: Option<Vec<u32>>,
+    pub video_device_uids: Option<Vec<String>>,
+    pub topology_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvFoundationScreenTarget<'a> {
+    /// Chosen ScreenCaptureKit display ID (`screen:screencapturekit:<id>`).
+    NativeDisplayId(&'a str),
+    /// Explicit raw `screen:avfoundation:<index>` fallback row (constructed on
+    /// macOS production builds when ScreenCaptureKit enumeration is absent).
+    #[allow(dead_code)]
+    ExplicitIndex(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvFoundationCameraTarget<'a> {
+    /// Native AVFoundation camera matched by localized name inside the same probe.
+    NativeName(&'a str),
+    /// Explicit raw `camera:avfoundation:<index>` fallback row.
+    ExplicitIndex(usize),
+}
+
+/// Unified binding for every macOS FFmpeg `avfoundation` video device index
+/// (screen and/or camera) resolved from a single uncached `ffmpeg -list_devices`
+/// probe under one topology snapshot.
+///
+/// FFmpeg numbers cameras (`0 .. num_video_devices - 1`) ahead of screens
+/// (`num_video_devices ..`), so a camera removal shifts screen indices and can
+/// make a former camera index point at `Capture screen 0`. Binding screen and
+/// camera indices together ensures startup refresh and pre-spawn checks never
+/// open an unintended screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAvFoundationVideoBinding {
+    pub screen: Option<ResolvedAvFoundationScreen>,
+    pub screen_index: Option<usize>,
+    pub camera_index: Option<usize>,
+    pub topology: AvFoundationTopologySnapshot,
+}
+
 /// Exact match from a macOS `CGDirectDisplayID` (`screen:screencapturekit:<id>`)
 /// to FFmpeg's `avfoundation` video device index (`-i <index>:none`).
 ///
@@ -833,42 +878,50 @@ pub(crate) fn current_macos_active_display_ids() -> Option<Vec<u32>> {
     }
 }
 
-/// Honest default for callers that never chose a screen on macOS: picks
-/// FFmpeg's `"Capture screen 0"` from an uncached probe. Never called when the
-/// user explicitly chose a screen or window.
-pub async fn find_avfoundation_screen_index(ffmpeg_path: &str) -> Option<usize> {
-    let devices = probe_avfoundation_devices_uncached(ffmpeg_path)
-        .await
-        .ok()?;
-    let matches: Vec<usize> = devices
-        .iter()
-        .filter(|device| {
-            device.kind == AvFoundationDeviceKind::Video
-                && parse_avfoundation_capture_screen_number(&device.name) == Some(0)
-        })
-        .map(|device| device.index)
-        .collect();
-    (matches.len() == 1).then(|| matches[0])
+pub(crate) fn current_macos_video_device_uids() -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::camera_capture::avfoundation_video_device_uids()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
-/// Resolves a chosen `screen:screencapturekit:<CGDirectDisplayID>` to FFmpeg's
-/// `avfoundation` video device index by matching the display ID directly
-/// against `CGGetActiveDisplayList` (the same CoreGraphics API FFmpeg's
-/// `avfoundation.m` uses) around an uncached `ffmpeg -list_devices` probe.
+pub(crate) fn current_macos_avfoundation_topology() -> AvFoundationTopologySnapshot {
+    AvFoundationTopologySnapshot {
+        active_display_ids: current_macos_active_display_ids(),
+        video_device_uids: current_macos_video_device_uids(),
+        topology_generation: crate::device_watch::topology_generation(),
+    }
+}
+
+/// Resolves macOS `avfoundation` screen and/or camera video indices from one
+/// uncached `ffmpeg -list_devices` probe bracketed by CoreGraphics active
+/// displays, AVFoundation video+muxed device UIDs, and `topology_generation`.
 ///
 /// Retries once if a hotplug lands mid-probe; otherwise fails closed so
-/// Videorc never silently records a different display.
-pub async fn resolve_avfoundation_screen_for_native_display_id(
+/// Videorc never opens a shifted screen or lets a camera index open a screen.
+pub async fn resolve_avfoundation_video_binding(
     ffmpeg_path: &str,
-    screen_id: &str,
-) -> Result<ResolvedAvFoundationScreen, AvFoundationScreenResolveError> {
-    if parse_screencapturekit_display_id(screen_id).is_none() {
+    screen_target: Option<AvFoundationScreenTarget<'_>>,
+    camera_target: Option<AvFoundationCameraTarget<'_>>,
+) -> Result<ResolvedAvFoundationVideoBinding, AvFoundationScreenResolveError> {
+    if let Some(AvFoundationScreenTarget::NativeDisplayId(screen_id)) = screen_target
+        && parse_screencapturekit_display_id(screen_id).is_none()
+    {
         return Err(AvFoundationScreenResolveError::InvalidScreenId);
     }
     for attempt in 0..2 {
-        let generation_before = crate::device_watch::topology_generation();
-        let active_before = current_macos_active_display_ids()
-            .ok_or(AvFoundationScreenResolveError::ActiveDisplayListUnavailable)?;
+        let topology_before = current_macos_avfoundation_topology();
+        if matches!(
+            screen_target,
+            Some(AvFoundationScreenTarget::NativeDisplayId(_))
+        ) && topology_before.active_display_ids.is_none()
+        {
+            return Err(AvFoundationScreenResolveError::ActiveDisplayListUnavailable);
+        }
         let av_devices = probe_avfoundation_devices_uncached(ffmpeg_path)
             .await
             .map_err(AvFoundationScreenResolveError::ProbeFailed)?;
@@ -876,21 +929,15 @@ pub async fn resolve_avfoundation_screen_for_native_display_id(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .store(ffmpeg_path, &av_devices, Instant::now());
-        let active_after = current_macos_active_display_ids()
-            .ok_or(AvFoundationScreenResolveError::ActiveDisplayListUnavailable)?;
-        let generation_after = crate::device_watch::topology_generation();
+        let topology_after = current_macos_avfoundation_topology();
 
-        let result = if generation_before != generation_after {
-            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
-        } else {
-            resolve_avfoundation_screen_for_display_id(
-                &active_before,
-                &active_after,
-                &av_devices,
-                screen_id,
-                generation_after,
-            )
-        };
+        let result = resolve_avfoundation_video_binding_from_probe(
+            &topology_before,
+            &topology_after,
+            &av_devices,
+            screen_target,
+            camera_target,
+        );
         match result {
             Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) if attempt == 0 => {
                 continue;
@@ -899,6 +946,111 @@ pub async fn resolve_avfoundation_screen_for_native_display_id(
         }
     }
     Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
+}
+
+/// Pure unified resolver for macOS `avfoundation` screen and camera indices
+/// from one probe snapshot.
+pub fn resolve_avfoundation_video_binding_from_probe(
+    topology_before: &AvFoundationTopologySnapshot,
+    topology_after: &AvFoundationTopologySnapshot,
+    av_devices: &[AvFoundationDevice],
+    screen_target: Option<AvFoundationScreenTarget<'_>>,
+    camera_target: Option<AvFoundationCameraTarget<'_>>,
+) -> Result<ResolvedAvFoundationVideoBinding, AvFoundationScreenResolveError> {
+    if topology_before.topology_generation != topology_after.topology_generation
+        || topology_before.video_device_uids != topology_after.video_device_uids
+        || topology_before.active_display_ids != topology_after.active_display_ids
+    {
+        return Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe);
+    }
+
+    let first_capture_screen_index = av_devices
+        .iter()
+        .filter(|device| {
+            device.kind == AvFoundationDeviceKind::Video
+                && parse_avfoundation_capture_screen_number(&device.name).is_some()
+        })
+        .map(|device| device.index)
+        .min();
+
+    let (screen, screen_index) = match screen_target {
+        None => (None, None),
+        Some(AvFoundationScreenTarget::NativeDisplayId(screen_id)) => {
+            let active_before = topology_before
+                .active_display_ids
+                .as_deref()
+                .ok_or(AvFoundationScreenResolveError::ActiveDisplayListUnavailable)?;
+            let active_after = topology_after
+                .active_display_ids
+                .as_deref()
+                .ok_or(AvFoundationScreenResolveError::ActiveDisplayListUnavailable)?;
+            let resolved = resolve_avfoundation_screen_for_display_id(
+                active_before,
+                active_after,
+                av_devices,
+                screen_id,
+                topology_after.topology_generation,
+            )?;
+            let index = resolved.avfoundation_index;
+            (Some(resolved), Some(index))
+        }
+        Some(AvFoundationScreenTarget::ExplicitIndex(index)) => (None, Some(index)),
+    };
+
+    let camera_index = match camera_target {
+        None => None,
+        Some(AvFoundationCameraTarget::NativeName(camera_name)) => {
+            let candidate = find_avfoundation_camera_index_in_devices(av_devices, camera_name);
+            if let Some(cam_idx) = candidate
+                && first_capture_screen_index.is_some_and(|base| cam_idx >= base)
+            {
+                return Err(AvFoundationScreenResolveError::FfmpegScreenListMismatch);
+            }
+            candidate
+        }
+        Some(AvFoundationCameraTarget::ExplicitIndex(index)) => {
+            let valid = av_devices.iter().any(|device| {
+                device.kind == AvFoundationDeviceKind::Video
+                    && device.index == index
+                    && parse_avfoundation_capture_screen_number(&device.name).is_none()
+                    && !device.name.to_lowercase().contains("capture screen")
+                    && !crate::virtual_camera::is_videorc_camera_ffmpeg_name(&device.name)
+            }) && first_capture_screen_index.is_none_or(|base| index < base);
+            valid.then_some(index)
+        }
+    };
+
+    Ok(ResolvedAvFoundationVideoBinding {
+        screen,
+        screen_index,
+        camera_index,
+        topology: topology_after.clone(),
+    })
+}
+
+/// Pure pre-spawn check for a unified macOS `avfoundation` binding: confirms
+/// that neither displays, video+muxed capture devices, nor `topology_generation`
+/// changed since the probe that produced `binding`.
+pub fn verify_resolved_avfoundation_video_binding_unchanged(
+    binding: &ResolvedAvFoundationVideoBinding,
+    current_topology: &AvFoundationTopologySnapshot,
+) -> Result<(), AvFoundationScreenResolveError> {
+    if current_topology.topology_generation != binding.topology.topology_generation {
+        return Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe);
+    }
+    if current_topology.video_device_uids != binding.topology.video_device_uids {
+        return Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe);
+    }
+    if let Some(screen) = binding.screen.as_ref() {
+        verify_resolved_avfoundation_screen_unchanged(
+            screen,
+            current_topology.active_display_ids.as_deref(),
+            current_topology.topology_generation,
+        )?;
+    } else if current_topology.active_display_ids != binding.topology.active_display_ids {
+        return Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe);
+    }
+    Ok(())
 }
 
 /// Pure identity matcher between `CGGetActiveDisplayList` snapshots taken
@@ -990,23 +1142,27 @@ pub fn verify_resolved_avfoundation_screen_unchanged(
     Ok(())
 }
 
-pub async fn find_avfoundation_camera_index(ffmpeg_path: &str, camera_name: &str) -> Option<usize> {
+/// Matches a macOS camera name inside an already-probed `avfoundation` device
+/// list, excluding every `Capture screen` entry and Videorc's virtual camera.
+pub fn find_avfoundation_camera_index_in_devices(
+    av_devices: &[AvFoundationDevice],
+    camera_name: &str,
+) -> Option<usize> {
+    if crate::virtual_camera::is_videorc_camera_ffmpeg_name(camera_name) {
+        return None;
+    }
     let normalized_camera_name = normalize_device_name(camera_name);
-    let video_devices = probe_avfoundation_devices(ffmpeg_path)
-        .await
-        .ok()?
-        .into_iter()
+    let video_devices = av_devices
+        .iter()
         .filter(|device| {
             device.kind == AvFoundationDeviceKind::Video
+                && parse_avfoundation_capture_screen_number(&device.name).is_none()
                 && !device.name.to_lowercase().contains("capture screen")
                 // Plan 214 A5: a saved id naming Videorc Camera resolves to
                 // nothing; never a silent substitute.
                 && !crate::virtual_camera::is_videorc_camera_ffmpeg_name(&device.name)
         })
         .collect::<Vec<_>>();
-    if crate::virtual_camera::is_videorc_camera_ffmpeg_name(camera_name) {
-        return None;
-    }
 
     video_devices
         .iter()
@@ -1277,9 +1433,11 @@ pub async fn sample_native_audio_meters(
 }
 
 /// `ffmpeg -list_devices` costs 300-1500 ms per spawn and the recording start
-/// path used to run it up to three times per click. Device identity changes
-/// rarely; the cache is refreshed by every full `devices.list` enumeration and
-/// invalidated explicitly when the device list changes.
+/// path used to run it up to three times per click. Legacy screen and camera
+/// starts now use `probe_avfoundation_devices_uncached` so a hotplug cannot
+/// leave stale indices (W98); the cache remains populated and invalidated for
+/// any future cached reader.
+#[allow(dead_code)]
 const AVFOUNDATION_PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default)]
@@ -1288,6 +1446,7 @@ struct AvFoundationProbeCache {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct AvFoundationProbeCacheEntry {
     ffmpeg_path: String,
     probed_at: Instant,
@@ -1295,6 +1454,7 @@ struct AvFoundationProbeCacheEntry {
 }
 
 impl AvFoundationProbeCache {
+    #[allow(dead_code)]
     fn get(
         &self,
         ffmpeg_path: &str,
@@ -1340,9 +1500,9 @@ pub fn invalidate_avfoundation_probe_cache() {
         .invalidate();
 }
 
-/// Cached device probe for the recording start path: identity lookups (screen
-/// ordinal, camera name, microphone name) reuse the last enumeration within the
-/// TTL instead of paying a fresh FFmpeg spawn per lookup.
+/// Cached device probe kept for unit coverage and any non-capture-start
+/// caller; legacy screen/camera starts always probe uncached (W98).
+#[allow(dead_code)]
 pub async fn probe_avfoundation_devices(
     ffmpeg_path: &str,
 ) -> Result<Vec<AvFoundationDevice>, String> {
@@ -2671,6 +2831,77 @@ mod tests {
         assert_eq!(
             verify_resolved_avfoundation_screen_unchanged(&resolved, None, 5),
             Err(AvFoundationScreenResolveError::ActiveDisplayListUnavailable)
+        );
+    }
+
+    /// W98: unified video binding catches mid-probe camera UID shifts, rejects
+    /// an explicit fallback camera index that now points at `Capture screen`,
+    /// and catches a camera unplug before `topology_generation` ticks.
+    #[test]
+    fn unified_video_binding_guards_camera_index_against_becoming_capture_screen() {
+        let before = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["cam-a".into(), "cam-b".into()]),
+            topology_generation: 3,
+        };
+        let after_camera_removed = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["cam-a".into()]),
+            topology_generation: 3,
+        };
+        let devices = vec![
+            video_device(0, "Cam A"),
+            video_device(1, "Capture screen 0"),
+            video_device(2, "Capture screen 1"),
+        ];
+
+        // Camera UID list changed mid-probe (even before notification fired).
+        assert_eq!(
+            resolve_avfoundation_video_binding_from_probe(
+                &before,
+                &after_camera_removed,
+                &devices,
+                None,
+                Some(AvFoundationCameraTarget::NativeName("Cam A")),
+            ),
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
+        );
+
+        // Explicit fallback camera index 1 now points at `Capture screen 0`
+        // and must NOT be returned as a camera index.
+        let explicit_hit_screen = resolve_avfoundation_video_binding_from_probe(
+            &after_camera_removed,
+            &after_camera_removed,
+            &devices,
+            None,
+            Some(AvFoundationCameraTarget::ExplicitIndex(1)),
+        )
+        .unwrap();
+        assert_eq!(explicit_hit_screen.camera_index, None);
+
+        // Valid camera binding catches a synchronous `video_device_uids` change
+        // even before `topology_generation` increments.
+        let bound = resolve_avfoundation_video_binding_from_probe(
+            &before,
+            &before,
+            &[
+                video_device(0, "Cam A"),
+                video_device(1, "Cam B"),
+                video_device(2, "Capture screen 0"),
+                video_device(3, "Capture screen 1"),
+            ],
+            None,
+            Some(AvFoundationCameraTarget::NativeName("Cam B")),
+        )
+        .unwrap();
+        assert_eq!(bound.camera_index, Some(1));
+        assert_eq!(
+            verify_resolved_avfoundation_video_binding_unchanged(&bound, &before),
+            Ok(())
+        );
+        assert_eq!(
+            verify_resolved_avfoundation_video_binding_unchanged(&bound, &after_camera_removed),
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
         );
     }
 

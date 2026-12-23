@@ -50,9 +50,9 @@ pub(crate) fn recent_camera_connections() -> Vec<CameraConnectionEvent> {
 
 static CAMERA_EVENT_READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Monotonic counter bumped immediately (before `DEBOUNCE`) whenever macOS
-/// reports a display reconfiguration or capture device arrival/removal. Legacy
-/// FFmpeg starts compare it across lookup and spawn so a shifted screen or
-/// camera index never silently opens another display.
+/// reports a display reconfiguration or a video/muxed capture device arrival
+/// or removal. Legacy FFmpeg starts compare it across lookup and spawn so a
+/// shifted screen or camera index never silently opens another display.
 static TOPOLOGY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn topology_generation() -> u64 {
@@ -868,9 +868,15 @@ mod macos {
                 if let Some(object) = unsafe { notification.as_ref() }.object() {
                     let camera: &objc2_av_foundation::AVCaptureDevice =
                         unsafe { &*objc2::rc::Retained::as_ptr(&object).cast() };
-                    if unsafe {
-                        camera.hasMediaType(objc2_av_foundation::AVMediaTypeVideo.unwrap())
-                    } {
+                    let is_video = unsafe {
+                        objc2_av_foundation::AVMediaTypeVideo
+                            .is_some_and(|media_type| camera.hasMediaType(media_type))
+                    };
+                    let is_muxed = unsafe {
+                        objc2_av_foundation::AVMediaTypeMuxed
+                            .is_some_and(|media_type| camera.hasMediaType(media_type))
+                    };
+                    if is_video {
                         super::camera_changed(super::CameraConnectionEvent {
                             unique_id: unsafe { camera.uniqueID() }.to_string(),
                             name: unsafe { camera.localizedName() }.to_string(),
@@ -880,8 +886,15 @@ mod macos {
                             transport: unsafe { camera.transportType() },
                         });
                     }
+                    // Audio-only devices (AirPods, USB mics) never change
+                    // FFmpeg's avfoundation video/screen indices; bump only for
+                    // video and muxed capture devices.
+                    if is_video || is_muxed {
+                        super::note_topology_change();
+                    }
+                } else {
+                    super::note_topology_change();
                 }
-                super::note_topology_change();
                 changed(&changes);
             });
             // SAFETY: no object filter or queue; the block only signals a thread-safe channel.
