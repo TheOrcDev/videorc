@@ -11,6 +11,7 @@ import {
   captionOverlayTargetPlan,
   captionSessionFloor,
   captionStripLines,
+  captionsHaveATake,
   captionsBarRunning,
   captionsStatusIsActive,
   decideCaptionsRuntimeIntent,
@@ -138,6 +139,14 @@ describe('caption runtime helpers', () => {
   it('bounds caption dwell between two and six seconds', () => {
     expect(captionDwellMs('Hi')).toBe(2000)
     expect(captionDwellMs('x'.repeat(500))).toBe(6000)
+  })
+
+  it('counts a recording, a livestream or a room, never Clips alone', () => {
+    expect(captionsHaveATake({ state: 'recording' }, false)).toBe(true)
+    expect(captionsHaveATake({ state: 'streaming' }, false)).toBe(true)
+    expect(captionsHaveATake({ state: 'idle' }, false)).toBe(false)
+    expect(captionsHaveATake({ state: 'recording', replayOnly: true }, false)).toBe(false)
+    expect(captionsHaveATake({ state: 'recording', replayOnly: true }, true)).toBe(true)
   })
 
   it('serializes persisted idle enable into backend Ready intent', () => {

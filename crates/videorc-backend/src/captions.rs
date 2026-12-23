@@ -5240,20 +5240,18 @@ async fn start_captions_with_bearer_for_session(
         }
     };
     let language = normalize_caption_language(language);
-    let capture_elapsed_seconds = if let Some(recording) = expected_recording.as_ref() {
-        recording
-            .as_ref()
-            .map(crate::recording::ActiveRecording::capture_elapsed_seconds)
-    } else {
-        crate::recording::active_capture_elapsed_seconds(state).await
-    };
-    let capture_active =
-        capture_elapsed_seconds.is_some() || caption_contract_idle_session_enabled();
-    let (real_input_eligible, mark_target) = if let Some(recording) = expected_recording.as_ref() {
+    let CaptureFacts {
+        elapsed_seconds: capture_elapsed_seconds,
+        real_input_eligible,
+        mark_target,
+        clips_only,
+    } = if let Some(recording) = expected_recording.as_ref() {
         caption_capture_facts(recording.as_ref())
     } else {
         caption_capture_facts(state.recording.lock().await.as_ref())
     };
+    let capture_active = !clips_only
+        && (capture_elapsed_seconds.is_some() || caption_contract_idle_session_enabled());
 
     let room_owner = state.captions.lock().await.room_owner.clone();
     let room_available = room_owner.as_ref().is_some_and(|o| o.valid(state));
@@ -5378,9 +5376,20 @@ fn host_input_eligible(
     }
 }
 
-fn caption_capture_facts(
-    active: Option<&crate::recording::ActiveRecording>,
-) -> (bool, Option<crate::clip_marks::MarkTarget>) {
+/// What the running capture means for listening, read at one moment.
+struct CaptureFacts {
+    elapsed_seconds: Option<f64>,
+    real_input_eligible: bool,
+    mark_target: Option<crate::clip_marks::MarkTarget>,
+    /// Only Clips' own buffer runs. It keeps the last minute on this
+    /// computer and is no recording or livestream, so nothing (captions,
+    /// Point, Sidekick, voice markers) sends its microphone to a service.
+    /// Clips is on by default: up to 0.39.15 the microphone went out for as
+    /// long as Videorc was open.
+    clips_only: bool,
+}
+
+fn caption_capture_facts(active: Option<&crate::recording::ActiveRecording>) -> CaptureFacts {
     let eligible = active
         .and_then(|active| active.native_audio.as_ref())
         .is_some_and(|audio| audio.caption_start_eligible());
@@ -5388,7 +5397,12 @@ fn caption_capture_facts(
         session_id: active.session_id.clone(),
         records_to_file: active.output_path.is_some(),
     });
-    (eligible, mark_target)
+    CaptureFacts {
+        elapsed_seconds: active.map(crate::recording::ActiveRecording::capture_elapsed_seconds),
+        real_input_eligible: eligible,
+        mark_target,
+        clips_only: active.is_some_and(|active| active.replay_only),
+    }
 }
 
 struct TranscriptionTaskStart {
@@ -5511,11 +5525,14 @@ async fn start_listen_with_bearer_for_epoch(
             );
         }
     }
-    let capture_elapsed_seconds = crate::recording::active_capture_elapsed_seconds(state).await;
-    let capture_active =
-        capture_elapsed_seconds.is_some() || caption_contract_idle_session_enabled();
-    let (real_input_eligible, mark_target) =
-        caption_capture_facts(state.recording.lock().await.as_ref());
+    let CaptureFacts {
+        elapsed_seconds: capture_elapsed_seconds,
+        real_input_eligible,
+        mark_target,
+        clips_only,
+    } = caption_capture_facts(state.recording.lock().await.as_ref());
+    let capture_active = !clips_only
+        && (capture_elapsed_seconds.is_some() || caption_contract_idle_session_enabled());
 
     let room_owner = state.captions.lock().await.room_owner.clone();
     let room_available = room_owner.as_ref().is_some_and(|o| o.valid(state));
@@ -14118,6 +14135,68 @@ mod tests {
         *state.recording.lock().await = None;
     }
 
+    /// Clips' buffer runs whenever Videorc is open and nothing records. Up to
+    /// 0.39.15 it counted as a session here, so captions and Point sent the
+    /// microphone to the transcription service all day.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clips_alone_sends_no_microphone_to_a_service() {
+        let _caption_test_guard = caption_lifecycle_test_lock().lock().await;
+        let state = test_caption_app_state();
+        let folder = crate::test_temp_dir::TestTempDir::new("clips-alone");
+        // A capture whose microphone works, so only the kind of session decides.
+        let capture = |id: &str, clips_only: bool| {
+            let fifo = folder.join(format!("{id}.f32le"));
+            crate::audio::create_native_audio_fifo(&fifo).unwrap();
+            let reader = fifo.clone();
+            std::thread::spawn(move || {
+                let _ = std::io::copy(
+                    &mut std::fs::File::open(reader).unwrap(),
+                    &mut std::io::sink(),
+                );
+            });
+            let settings = crate::audio::AudioProcessingSettings::default();
+            let mut active = crate::recording::test_active_recording_stub(id);
+            active.replay_only = clips_only;
+            active.native_audio = Some(crate::session_audio::attach(
+                Some(crate::audio::test_native_audio_source(settings)),
+                fifo,
+                None,
+                settings,
+                crate::audio::NATIVE_AUDIO_SOURCE_STALL_TIMEOUT,
+            ));
+            active
+        };
+        let bearer = || Some("test-bearer".to_string());
+        let silent = async |when: &str| {
+            assert!(!TAP_ACTIVE.load(Ordering::Acquire), "{when}: sound is read");
+            assert!(state.captions.lock().await.task.is_none(), "{when}");
+        };
+
+        for round in ["at launch", "after a recording"] {
+            *state.recording.lock().await = Some(capture(&format!("clips {round}"), true));
+            // Point, Sidekick and voice markers ask here.
+            let listening = start_listen_with_bearer(&state, "point", bearer).await;
+            assert_eq!(listening.reason_code.as_deref(), Some("no-capture"));
+            silent(round).await;
+            let status = start_captions_with_bearer(&state, None, bearer).await;
+            assert_eq!(status.unwrap().state, CaptionsState::Ready, "{round}");
+            silent(round).await;
+
+            // Record or Go Live takes over: what was wanted starts at once.
+            let take = format!("take {round}");
+            *state.recording.lock().await = Some(capture(&take, false));
+            let listening = start_listen_with_bearer(&state, "point", bearer).await;
+            assert_eq!(listening, crate::cohost::CohostListening::starting());
+            assert!(TAP_ACTIVE.load(Ordering::Acquire));
+            let status = start_captions_with_bearer(&state, None, bearer).await;
+            assert_ne!(status.unwrap().state, CaptionsState::Ready, "{round}");
+            *state.recording.lock().await = None;
+            finish_captions_for_capture(&state, &take).await;
+            silent("the take ended").await;
+        }
+    }
+
     #[tokio::test]
     async fn listen_start_never_blocks_capture_or_raises_a_caption_block() {
         let _caption_test_guard = caption_lifecycle_test_lock().lock().await;
@@ -14533,7 +14612,7 @@ mod tests {
             let mut active = crate::recording::test_active_recording_stub(id);
             active.output_path = Some(std::path::PathBuf::from(format!("/tmp/{id}.mp4")));
             *state.recording.lock().await = Some(active);
-            let (_, target) = caption_capture_facts(state.recording.lock().await.as_ref());
+            let target = caption_capture_facts(state.recording.lock().await.as_ref()).mark_target;
             crate::clip_marks::register_caption_target(&state, target.as_ref());
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel();
@@ -15487,7 +15566,7 @@ mod tests {
                 active_a.output_path = Some(std::path::PathBuf::from("/tmp/drain-a.mp4"));
             }
             *state.recording.lock().await = Some(active_a);
-            let (_, target_a) = caption_capture_facts(state.recording.lock().await.as_ref());
+            let target_a = caption_capture_facts(state.recording.lock().await.as_ref()).mark_target;
             let mut session = test_caption_session(&state, true);
             session.mark_target = target_a;
             crate::clip_marks::register_caption_target(&state, session.mark_target.as_ref());
@@ -15905,19 +15984,21 @@ mod tests {
     #[tokio::test]
     async fn the_caption_task_carries_its_capture_to_every_final() {
         let mut active = crate::recording::test_active_recording_stub("marked-stream");
-        let (eligible, target) = caption_capture_facts(Some(&active));
-        assert!(!eligible);
+        let facts = caption_capture_facts(Some(&active));
+        assert!(!facts.real_input_eligible && !facts.clips_only);
         assert_eq!(
-            target,
+            facts.mark_target,
             Some(crate::clip_marks::MarkTarget {
                 session_id: "marked-stream".to_string(),
                 records_to_file: false,
             })
         );
         active.output_path = Some(std::path::PathBuf::from("/tmp/marked-stream.mp4"));
-        let (_, target) = caption_capture_facts(Some(&active));
+        let target = caption_capture_facts(Some(&active)).mark_target;
         assert!(target.is_some_and(|target| target.records_to_file));
-        assert_eq!(caption_capture_facts(None), (false, None));
+        let none = caption_capture_facts(None);
+        assert!(none.elapsed_seconds.is_none() && none.mark_target.is_none());
+        assert!(!none.real_input_eligible && !none.clips_only);
 
         let state = test_caption_app_state();
         {
