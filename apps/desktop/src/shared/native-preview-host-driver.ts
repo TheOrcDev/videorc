@@ -22,6 +22,8 @@ export interface NativePreviewRealSurfacePresentRequest {
   frameAgeMs?: number
   /** How long the picture before this one was held on purpose. */
   heldBeforeMs?: number
+  /** The rate the compositor draws at. */
+  targetFps?: number
   compositorUpdatedAt?: string
   /** Revision of the retained frame, independent of a later scene/status refresh. */
   frameSceneRevision?: number

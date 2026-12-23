@@ -9713,6 +9713,7 @@ async function tryPresentNativePreviewRealSurfaceCompositor(
             nativePreviewSurfaceFramePollingSuppressed || status.suppressFramePolling === true,
           frameAgeMs: status.frameAgeMs ?? undefined,
           heldBeforeMs,
+          targetFps: status.targetFps,
           compositorUpdatedAt: status.updatedAt,
           frameSceneRevision: status.frameSceneRevision ?? status.sceneRevision ?? undefined
         })

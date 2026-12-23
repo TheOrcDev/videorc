@@ -24,6 +24,8 @@ use crate::screens::{captions, notes, stream_manager};
 
 /// The commands this handler takes, sorted.
 pub const WINDOW_COMMANDS: &[&str] = &[
+    "blind-spots-set",
+    "blind-spots-state",
     "captions-window-close",
     "captions-window-open",
     "captions-window-set-bounds",
@@ -100,6 +102,9 @@ fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value
             "closed": crate::app::exit::ExitGuard::smoke_close_main(cx)
         })),
         // Plan 263 R2: the ring light, in the launch's presentation.
+        // Plan 283: the outline, in the launch's presentation.
+        "blind-spots-set" => crate::blind_spots::smoke_set(params, cx),
+        "blind-spots-state" => crate::blind_spots::smoke_state(cx),
         "ring-light-set" => crate::ring_light::smoke_set(params, cx),
         "ring-light-state" => crate::ring_light::smoke_state(cx),
         // The Captions reader (⇧⌘C), as Electron's smoke opens it.

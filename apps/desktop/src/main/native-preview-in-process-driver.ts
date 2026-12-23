@@ -255,6 +255,7 @@ export function createNativePreviewInProcessDriver(
         frameId: request.handoff.frameId,
         frameAgeMs: request.frameAgeMs,
         heldBeforeMs: request.heldBeforeMs,
+        targetFps: request.targetFps,
         compositorUpdatedAt: request.compositorUpdatedAt
       })
       const telemetryTimestampMs = telemetryNowMs()

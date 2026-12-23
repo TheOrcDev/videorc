@@ -150,6 +150,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "app-menu-activate",
     "app-menu-key",
     "apply-native-preview-host-commands",
+    "blind-spots-set",
+    "blind-spots-state",
     "camera-extension-request",
     "captions-state",
     "captions-window-close",

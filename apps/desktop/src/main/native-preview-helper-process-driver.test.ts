@@ -343,10 +343,15 @@ describe('native-preview-helper-process-driver', () => {
       nowMs: () => clockMs,
       spawnProcess: () => child as never
     })
-    const present = async (frameId: number, presentedAtMs: number) => {
+    const present = async (
+      frameId: number,
+      presentedAtMs: number,
+      frame: { heldBeforeMs?: number; targetFps?: number } = {}
+    ) => {
       const promise = driver.presentCompositorHandoff({
         handoff: { iosurfaceId: frameId, width: 16, height: 16, frameId },
-        suppressFramePolling: true
+        suppressFramePolling: true,
+        ...frame
       })
       clockMs = presentedAtMs
       child.respond({
@@ -380,6 +385,15 @@ describe('native-preview-helper-process-driver', () => {
       nativePreviewPresentRoundTripP95Ms: 260
     })
     expect(afterPlacement?.presentFps).toBeCloseTo((2 * 1000) / 290)
+
+    // The clock steps back: the numbers from before it are gone.
+    clockMs = 200
+    await present(4, 210)
+    await expect(present(5, 250)).resolves.toMatchObject({ presentFps: 25 })
+
+    // Held on purpose for eight seconds at 60 fps, and a little early.
+    const held = await present(6, 8_250, { heldBeforeMs: 7_999, targetFps: 60 })
+    expect(held?.presentFps).toBeCloseTo(60.1, 1)
   })
 
   it('reports other helper requests that remain pending when a frame activates', async () => {
