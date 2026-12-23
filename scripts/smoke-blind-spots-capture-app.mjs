@@ -54,7 +54,15 @@
 // captured: it only checks the test picture's place in the window list.
 
 import { execFile, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -296,11 +304,16 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
   const cameraDir = join(stateDir, 'camera')
   mkdirSync(cameraDir, { recursive: true })
   writeFileSync(join(cameraDir, 'fixture.json'), JSON.stringify(QUIET_CAMERA))
+  const trace = join(outputDirectory, `trace-${way}.txt`)
+  writeFileSync(trace, '')
+  process.env.VIDEORC_TRIAL_HEARTBEAT = trace
+  const say = (text) => appendFileSync(trace, `${Date.now()} CHECK ${text}\n`)
   const app = await launchDevApp({
     timeoutMs: 120000,
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
     env: {
       VIDEORC_APP: 'gpui',
+      VIDEORC_TRIAL_TRACE: trace,
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
       VIDEORC_SMOKE_STATE_DIR: stateDir,
       VIDEORC_SMOKE_OUTPUT_DIR: stateDir,
@@ -455,10 +468,17 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     const shown = { display, place, nearMs: Date.now() }
     light = watchLight(state)
     await sleep(BEFORE_MS)
+    say('asks for the outline')
     if (way === 'during') await set({ on: true })
     if (way.startsWith('look')) await set({ [way]: true })
     const lit = grab ? await state() : await lights(LIGHT_MS)
     const [windows] = await Promise.all([windowsOnScreen(), sleep(way === 'look3' ? 0 : AFTER_MS)])
+    if (way === 'during') {
+      await sleep(6000)
+      say('turns the outline off')
+      await set({ on: false })
+      await sleep(6000)
+    }
     const now = await state()
     const setup = grab
       ? [...coverFailures(windows, place), ...grabFailures(await commandLines(), screens)]
@@ -476,7 +496,8 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     // Turned on, it outlives the recording; a look ends by itself.
     if (way.startsWith('look')) {
       await until('the outline to go by itself', async () => !(await state()).lit, 12000)
-    } else await lights(10000)
+    } else if (way !== 'during') await lights(10000)
+    say('stopped')
     const finishedPath = await resolveFinalRecordingPath({
       started: recording.state?.status ?? {},
       stopped: stopping.state?.status ?? {},
@@ -509,6 +530,13 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     )
     const expected = expectedShare(last?.status?.spots, display, video)
     const around = uncoveredShare(last?.status?.spots, display, sizeOf(files.combined, ffprobe))
+    const times = [...new Set(finished.drawn)].filter((at) => at !== null).sort((a, b) => a - b)
+    console.log(
+      `PICTURES ${way} in the finished video, drawn at: ${times.map((at) => at - shown.nearMs).join(' ')}`
+    )
+    console.log(
+      `  lit: ${JSON.stringify(spans.map(({ from, to }) => [from - shown.nearMs, to - shown.nearMs]))}`
+    )
     const litFrames = {
       screen: picturesWithin(screen.drawn, spans),
       finished: picturesWithin(finished.drawn, spans)
@@ -537,6 +565,7 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     }
   } finally {
     clearTimeout(clipEnds)
+    if (!dry) console.log(`TRACE ${way}\n${readFileSync(trace, 'utf8')}`)
     await light?.()
     await app.stop().catch((error) => console.error(`stopping the app: ${error?.message}`))
     // The test picture goes last: it covers the screen until nothing captures.

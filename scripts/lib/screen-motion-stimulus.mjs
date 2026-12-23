@@ -929,6 +929,13 @@ final class StimulusView: NSView {
     timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
       guard let self = self else { return }
       self.frameNumber += 1
+      if self.frameNumber % 15 == 0,
+        let path = ProcessInfo.processInfo.environment["VIDEORC_TRIAL_HEARTBEAT"],
+        let file = FileHandle(forWritingAtPath: path) {
+        file.seekToEndOfFile()
+        file.write("\\(Int64(Date().timeIntervalSince1970 * 1000)) PICTURE drew \\(self.frameNumber)\\n".data(using: .utf8)!)
+        file.closeFile()
+      }
       self.needsDisplay = true
     }
     RunLoop.main.add(timer!, forMode: .common)

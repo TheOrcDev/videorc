@@ -114,6 +114,7 @@ mod fifo;
 mod focus_zoom;
 mod focus_zoom_pointer;
 mod frame_store;
+mod freeze_trace;
 #[cfg(any(target_os = "windows", test))]
 mod gpu_engine_usage;
 mod html_overlay;

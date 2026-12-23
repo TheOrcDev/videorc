@@ -8736,6 +8736,7 @@ mod macos {
                 let reason = ns_string_to_string(&error.localizedDescription())
                     .unwrap_or_else(|| "unknown error".to_string());
                 let code = error.code();
+                crate::freeze_trace::line(&format!("STREAM stopped {code} {reason}"));
                 tracing::warn!(code, reason = %reason, "ScreenCaptureKit stopped the screen stream");
                 let mut guard = self
                     .ivars()
@@ -8891,6 +8892,10 @@ mod macos {
         }
 
         config.protected_overlay_window_ids = wanted_protected_ids(&shared);
+        crate::freeze_trace::line(&format!(
+            "STREAM starts, wanted {:?}",
+            config.protected_overlay_window_ids
+        ));
         let content = load_shareable_content(&config.source_kind)?;
         let selected = select_content(&content, &config)?;
         let capture_request = select_preview_screen_capture_request(
@@ -9637,12 +9642,21 @@ mod macos {
         config: NativeScreenPreviewConfig,
     ) -> Result<u64, String> {
         let started_at = Instant::now();
+        crate::freeze_trace::line(&format!(
+            "FILTER begins, wanted {:?}",
+            config.protected_overlay_window_ids
+        ));
         let content = load_shareable_content_once_within(
             ShareableContentQuery::FullOnScreenContent,
             SCREEN_EXCLUSION_UPDATE_TIMEOUT,
         )
         .map_err(startup_failure_reason)?;
         let selected = select_content(&content, &config).map_err(startup_failure_reason)?;
+        crate::freeze_trace::line(&format!(
+            "FILTER list read after {} ms, matched {:?}",
+            started_at.elapsed().as_millis(),
+            selected.matched_protected_window_ids
+        ));
         let (filter_tx, filter_rx) = std_mpsc::channel::<Result<(), String>>();
         let filter_handler = RcBlock::new(move |error: *mut NSError| {
             let _ = filter_tx.send(if error.is_null() {
@@ -9663,11 +9677,16 @@ mod macos {
                 .stream
                 .updateContentFilter_completionHandler(&selected.filter, Some(&filter_handler));
         }
-        await_stream_update(
+        let taken = await_stream_update(
             &filter_rx,
             update_started_at + SCREEN_SWAP_UPDATE_TIMEOUT,
             "content filter",
-        )?;
+        );
+        crate::freeze_trace::line(&format!(
+            "FILTER answered after {} ms: {taken:?}",
+            update_started_at.elapsed().as_millis()
+        ));
+        taken?;
         {
             let mut guard = session
                 .shared
@@ -9777,6 +9796,11 @@ mod macos {
         // changed), so Hide screen's Show edge can tell a frame of the hidden
         // span from one of the screen shown again.
         let captured_at = sample_buffer_capture_instant(sample_buffer, callback_started_at);
+        crate::freeze_trace::count(|counts| match frame_status {
+            ScreenCaptureFrameStatus::Complete => counts.complete += 1,
+            ScreenCaptureFrameStatus::Idle => counts.idle += 1,
+            _ => counts.other += 1,
+        });
         if !record_screen_capture_callback_status(shared, callback_started_at, frame_status) {
             // Keep the latest complete frame published. ScreenCaptureKit uses
             // idle and transition statuses for static content; clearing or
@@ -9902,6 +9926,15 @@ mod macos {
             Instant::now(),
             protected_answer.as_ref(),
         ) {
+            let exposed = guard.protected.question().is_some();
+            crate::freeze_trace::count(|counts| {
+                if exposed {
+                    counts.held_exposed += 1;
+                } else {
+                    counts.held_settling += 1;
+                }
+            });
+            crate::freeze_trace::lateness(captured_at);
             let refresh = refresh.then(|| guard.filter_refresh.upgrade()).flatten();
             drop(guard);
             if let Some(commands) = refresh {
@@ -9916,8 +9949,10 @@ mod macos {
         let Some(generation) = frame_capture_generation(&mut guard, screen_rect, captured_at)
         else {
             note_discarded_swap_frame(&mut guard);
+            crate::freeze_trace::count(|counts| counts.no_generation += 1);
             return;
         };
+        crate::freeze_trace::lateness(captured_at);
         guard.newest_frame_lost = false;
         let now = Instant::now();
         guard.frames_captured = guard.frames_captured.saturating_add(1);
@@ -9931,6 +9966,10 @@ mod macos {
             guard.window_started_at = Some(now);
         }
         let sequence = guard.frames_captured;
+        crate::freeze_trace::count(|counts| {
+            counts.published += 1;
+            counts.sequence = sequence;
+        });
         // Plan 210 S7: the Hide screen gate, decided under the store's lock at
         // the publish itself. A held frame keeps exactly what a live publish
         // would have published (handles, and bytes unless the copy is

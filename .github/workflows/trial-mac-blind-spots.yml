@@ -1,15 +1,19 @@
 # Trial (plan 283), never merged: the Blind spots recording check on a hosted
 # Mac, whose screen belongs to nobody.
-name: Trial Mac Blind spots
+name: Trial Mac freeze
 on:
   push:
-    branches: [trial/283-mac-runner-screen]
+    branches: [trial/283-freeze]
 permissions:
   contents: read
 jobs:
   capture:
-    runs-on: macos-15
-    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
     env:
       VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED: '1'
       VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN: main
@@ -49,21 +53,18 @@ jobs:
           cargo build -p videorc-app
           wait
           pnpm install --frozen-lockfile
-      - name: Dry run
-        timeout-minutes: 20
-        run: VIDEORC_BLIND_SPOTS_CAPTURE_DRY=1 pnpm smoke:blind-spots-capture
       - name: The recording check
         timeout-minutes: 28
         env:
           VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/blind-spots
-        run: pnpm smoke:blind-spots-capture
+        run: VIDEORC_BLIND_SPOTS_CAPTURE_ONLY=during,look3 pnpm smoke:blind-spots-capture
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: blind-spots-capture
-          # Numbers, and one picture of the test app's own window.
+          name: freeze-${{ matrix.os }}
+          # Numbers only.
           path: |
             ${{ runner.temp }}/blind-spots/blind-spots-capture.json
-            ${{ runner.temp }}/blind-spots/refused.png
+            ${{ runner.temp }}/blind-spots/trace-*.txt
           if-no-files-found: warn
           retention-days: 7
