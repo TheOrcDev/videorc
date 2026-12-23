@@ -39,8 +39,9 @@
 // - ui: click → new page rendered for every sidebar page, the whole-window
 //   frame build per page, keystroke → rendered, scene switch → presented.
 // - prompter (only with --phases prompter): Notes playing a test script while
-//   the test pattern records (plan 281): CPU with Notes open and paused, then
-//   playing smoothly at 150 words a minute, the text at 32 px.
+//   the test pattern records (plan 281): CPU with Notes in front, the text at
+//   32 px, after a settle: paused, playing, playing, paused, so a CPU that
+//   still drifts is in both halves. Playing that draws nothing fails the run.
 // - library: a fresh launch with N recordings in the Library; click → rendered.
 //
 // Safety: a smoke launch (isolated profile under --out, fixture devices only,
@@ -68,6 +69,7 @@ import { SMOKE_FIXTURE_CAMERA_DIR, launchDevApp, signalProcessGroup } from './li
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { evaluateRecordingWallDuration } from './lib/recording-duration-gate.mjs'
+import { playCost, playWindowFailures } from './lib/notes-prompter.mjs'
 import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 import {
   checkWindowsApp,
@@ -113,6 +115,8 @@ const ffprobePath = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? bundledTool('ffpro
 const ALL_PHASES = ['launch', 'idle', 'record', 'live', 'ui', 'library']
 /** Run only when named in --phases. */
 const NAMED_PHASES = ['prompter', 'static']
+/** How long the app's CPU keeps moving after a launch and Record. */
+const PROMPTER_SETTLE_S = 30
 
 function parseArgs(argv) {
   const args = {
@@ -490,8 +494,12 @@ async function compositorSources(session) {
 }
 
 /** One measured window: CPU by role, redraws a second, events, memory, load. */
-async function measureWindow(session, seconds, { events, preview = false } = {}) {
-  await session.command('main-window-focus').catch(() => undefined)
+async function measureWindow(
+  session,
+  seconds,
+  { events, preview = false, front = 'main-window-focus', reading } = {}
+) {
+  await session.command(front).catch(() => undefined)
   await sleep(500)
   const previewStart = windows && preview ? await previewSample(session) : null
   const loadBefore = load1()
@@ -502,12 +510,17 @@ async function measureWindow(session, seconds, { events, preview = false } = {})
     if (linux) return linuxSnapshot([session.appPid, session.backendPid])
     return psSnapshot()
   }
+  // The phase's own reading spans the same time as the CPU's.
+  const readBefore = await reading?.()
+  const readAt = performance.now()
   const before = await snapshot()
   events?.start()
   const t0 = performance.now()
   await sleep(seconds * 1000)
   const after = await snapshot()
   const wall = (performance.now() - t0) / 1000
+  const readAfter = await reading?.()
+  const readSeconds = (performance.now() - readAt) / 1000
   const statesAfter = await session.command('main-window-state').catch(() => null)
   const renderSeconds = (performance.now() - renderStart) / 1000
   const eventStats = events?.stop(wall) ?? null
@@ -533,6 +546,7 @@ async function measureWindow(session, seconds, { events, preview = false } = {})
     sources,
     seconds: round(measurement.seconds, 1),
     redrawsPerSecond: renders,
+    ...(reading ? { reading: { before: readBefore, after: readAfter, seconds: readSeconds } } : {}),
     windowVisible: statesAfter?.visible ?? null,
     events: eventStats,
     load1: { before: loadBefore, after: load1() }
@@ -935,7 +949,11 @@ async function liveWindow({ session, args, events, source }) {
   return out
 }
 
-/** Notes paused, then playing, during one recording: the difference is what playing costs. */
+/**
+ * What playing costs over paused, during one recording. The app's CPU still
+ * falls or rises in its first half minute, so it settles first and the four
+ * windows run paused, playing, playing, paused.
+ */
 async function prompterPhase(session, args, events) {
   const play = (action) => session.command('notes-window-play', { action })
   const words =
@@ -947,23 +965,36 @@ async function prompterPhase(session, args, events) {
     fontScale: 'lg'
   })
   await session.command('studio-record', { timeoutMs: 20000 })
+  // Notes in front for every window: a covered Notes pauses by itself.
+  const measure = async (wanted) => {
+    log(`prompter: ${wanted} for ${args.recS} s`)
+    await session.command('notes-window-open')
+    await sleep(500)
+    if ((await play('state')).state !== wanted) await play('toggle')
+    const { reading, ...window } = await measureWindow(session, args.recS, {
+      events,
+      front: 'notes-window-open',
+      reading: () => play('state')
+    })
+    return {
+      ...window,
+      textRedraws: reading.after.draws - reading.before.draws,
+      textSeconds: reading.seconds,
+      failures: playWindowFailures({ ...reading, wanted })
+    }
+  }
   try {
     if ((await play('play')).asksFirst) await play('anyway')
-    await sleep(4000)
-    await play('toggle')
-    const paused = await measureWindow(session, args.recS, { events })
-    const from = await play('toggle')
-    const playing = await measureWindow(session, args.recS, { events })
-    const to = await play('state')
-    const out = {
-      paused,
-      playing,
-      costPct: round(playing.cpu.totalPct - paused.cpu.totalPct, 2),
-      textRedrawsPerSecond: round((to.draws - from.draws) / args.recS, 1)
-    }
+    await sleep(Math.max(PROMPTER_SETTLE_S, args.settleS) * 1000)
+    const windows = []
+    for (const wanted of ['paused', 'playing', 'playing', 'paused'])
+      windows.push({ wanted, ...(await measure(wanted)) })
+    const out = { windows, ...playCost(windows) }
     log(
-      `prompter: CPU ${paused.cpu.totalPct} % paused, ${playing.cpu.totalPct} % playing (${out.costPct} points), text redraws ${out.textRedrawsPerSecond}/s`
+      `prompter: CPU ${windows.map((w) => `${w.wanted} ${w.cpu.totalPct} %`).join(', ')}: playing costs ${out.costPct} points, text redraws ${out.textRedrawsPerSecond}/s`
     )
+    const failures = windows.flatMap((w, i) => w.failures.map((f) => `window ${i + 1}: ${f}`))
+    if (failures.length) throw new Error(`prompter: not a measurement: ${failures.join('; ')}`)
     return out
   } finally {
     await session.command('studio-stop', { timeoutMs: 30000 }).catch(() => undefined)
