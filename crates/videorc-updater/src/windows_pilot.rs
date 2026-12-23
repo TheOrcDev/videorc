@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-pub const WINDOWS_PILOT_UPDATE_URL: &str = "https://www.videorc.com/api/updates/windows-pilot/";
+pub const WINDOWS_PILOT_UPDATE_URL: &str = "https://www.videorc.app/api/updates/windows-pilot/";
 
 /// Set to `1` to pin every check to the pilot feed (operator mode).
 pub const WINDOWS_PILOT_UPDATE_ENV: &str = "VIDEORC_WINDOWS_PILOT_UPDATE";

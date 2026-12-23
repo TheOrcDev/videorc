@@ -308,6 +308,7 @@ async fn run(state: AppState, mut events: broadcast::Receiver<ServerEvent>) {
 }
 
 async fn try_send(state: &AppState, client: &reqwest::Client) {
+    crate::web_host::ready().await;
     // Token and fingerprint are one identity: read both under the account
     // transition lock (same order as stream_report_email::web_access) so a
     // sign-in between the two reads cannot pair one account's token with

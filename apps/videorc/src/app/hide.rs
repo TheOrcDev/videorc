@@ -23,10 +23,13 @@
 //! then on the capture itself holds any frame that could show it
 //! (`videorc-backend`'s `protected_windows`).
 //!
-//! Content protection (`sharingType = .none`) does not keep a window out of
-//! ScreenCaptureKit on macOS 15 and later (other apps' captures still see
-//! it); only Videorc's own filter leaves a window out of Videorc's own
-//! captures there (plan 263 R3).
+//! Whether content protection (`sharingType = .none`) keeps a window out of
+//! ScreenCaptureKit depends on the macOS. 26.5.1 seems to: on 2026-12-22 a
+//! protected Notes in front of the test picture was in no frame with
+//! Videorc's filter off, and with a readable sharing type it was. From macOS
+//! 15 on, others report that it doesn't (tauri#14200, electron#48258); not
+//! measured here. So Videorc never relies on it: its own filter is the
+//! promise for its own captures, and other apps' captures may see the window.
 //!
 //! The main window and Captions are part of the show. The windows that
 //! call [`HideFromStream::apply`] (Notes, the Stream Manager, the Preview)

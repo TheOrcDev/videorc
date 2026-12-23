@@ -42,7 +42,12 @@ impl DestinationsPanel {
                             Button::new("cloud-view-premium")
                                 .label(videorc_app_core::livestream::copy::VIEW_PREMIUM)
                                 .variant(ButtonVariant::Outline)
-                                .on_click(|_, _, cx| cx.open_url("https://videorc.com/premium")),
+                                .on_click(|_, _, cx| {
+                                    crate::app::accounts::open_videorc_page(
+                                        "https://videorc.com/premium",
+                                        cx,
+                                    )
+                                }),
                         ),
                 );
             }

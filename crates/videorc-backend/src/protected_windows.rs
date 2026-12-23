@@ -2,13 +2,13 @@
 //! (Notes always, the Stream Manager while Hide from stream is on, the ring
 //! light), held at the capture source and failing closed.
 //!
-//! On macOS 15 and later ScreenCaptureKit captures a window whatever its
-//! `sharingType` says, so the display filter's exclusion list is the whole
-//! promise. That list is built from the windows on screen when it is built,
-//! and it takes a while to change. In between, a protected window can be on
-//! the captured display and not yet in the filter: Notes just opened, or it
-//! was minimized or on another Space when the recording started and came
-//! back.
+//! Not every macOS keeps a window out of ScreenCaptureKit for its
+//! `sharingType` (what was measured is in the app's `app/hide.rs`), so the
+//! display filter's exclusion list is the whole promise. That list is built
+//! from the windows on screen when it is built, and it takes a while to
+//! change. In between, a protected window can be on the captured display and
+//! not yet in the filter: Notes just opened, or it was minimized or on another
+//! Space when the recording started and came back.
 //!
 //! So a display frame is published only when every protected window is in the
 //! filter that took it, or is not on the captured display. Any other frame is

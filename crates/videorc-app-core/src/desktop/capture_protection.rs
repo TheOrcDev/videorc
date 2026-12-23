@@ -442,8 +442,8 @@ mod tests {
 
     /// Plan 263 R3 and plan 283: the ring light and the blind spots outline
     /// are always in the filter on macOS, and never elsewhere; neither asks for
-    /// content protection (each panel sets `sharingType` itself, which helps
-    /// legacy capturers only).
+    /// content protection (each panel sets `sharingType` itself, for other
+    /// apps' captures).
     /// Notes' and the Stream Manager's rules are unchanged.
     #[test]
     fn the_overlay_panels_are_always_in_the_macos_filter_and_nowhere_else() {

@@ -67,7 +67,9 @@ PASS restored-negative: … (more than 0 frames show Notes)
   say so.
 - In all four, Notes keeps a readable sharing type, so macOS can't hide it by
   itself. On 2026-12-22 (macOS 26.5.1) the negative runs found no Notes while
-  it still had `sharingType = .none`, and that run proved nothing.
+  it still had `sharingType = .none`, although it was in front of the test
+  picture, so that run proved nothing. With a readable sharing type they found
+  it in 104 of 215 and 117 of 166 frames, and the filter kept it out of all.
 - `proves nothing` names what was wrong with the setup: the test picture missing
   or misplaced, Notes behind it, on another screen, not on screen, or not
   readable. `the screen was not captured` means the test picture didn't cover it.

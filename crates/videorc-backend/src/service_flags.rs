@@ -488,9 +488,11 @@ pub async fn refresh_service_flags(state: &AppState) -> YouTubeServiceFlags {
 
 /// Startup task: apply once now, then every 30 minutes.
 pub async fn run_service_flags_refresher(state: AppState) {
+    crate::web_host::ready().await;
     loop {
         refresh_service_flags(&state).await;
         tokio::time::sleep(SERVICE_FLAGS_REFRESH_INTERVAL).await;
+        crate::web_host::choose().await;
     }
 }
 

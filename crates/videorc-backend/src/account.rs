@@ -424,6 +424,9 @@ pub fn capture_account_refresh_identity(refresh_generation: u64) -> Result<Accou
 }
 
 pub async fn prepare_account_refresh(identity: AccountRefreshIdentity) -> PreparedAccountRefresh {
+    if identity.token.is_some() {
+        crate::web_host::ready().await;
+    }
     let outcome = match identity.token.as_deref() {
         None => PreparedAccountRefreshOutcome::NoStoredSession,
         Some(token) => match VideorcApiClient::new() {

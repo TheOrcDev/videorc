@@ -424,6 +424,16 @@ Repeat both checks on the mirror route, `https://www.videorc.com/api/updates/mir
 and confirm the final host differs from the primary's. Desktop builds from
 0.9.98 retry that route once when the primary fails in transport.
 
+Then check that both websites serve the same updates. The app updates from
+`www.videorc.app` and falls back to `www.videorc.com`, and every install up to
+0.39.13 asks only `www.videorc.com`, so both must keep serving the feed:
+
+```sh
+pnpm release:check:update-hosts
+```
+
+Right after a publish, wait a minute first: the redirects are cached for 60 s.
+
 The download page follows automatically: the upload also publishes the
 manifest to the STABLE key `releases/macos/latest/release.json`, which
 videorc-web's `VIDEORC_DOWNLOAD_MANIFEST_OBJECT_KEY` points at (one-time Vercel

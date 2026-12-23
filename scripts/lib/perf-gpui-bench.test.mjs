@@ -6,6 +6,7 @@ import {
   cargoBinaryLayout,
   checkBudgets,
   cpuBetween,
+  drawnSources,
   isCargoProfileBinary,
   parseCpuTime,
   parsePsRows,
@@ -17,6 +18,41 @@ import {
   summarize,
   summarizeAll
 } from './perf-gpui-bench.mjs'
+
+test('only the sources the scene draws are reported, by kind and rate', () => {
+  const screen = { kind: 'screen', state: 'live', sourceFps: 60, sourceId: 'display-1' }
+  const camera = { kind: 'camera', state: 'starting', sourceId: 'cam-1' }
+  const status = (screenVisible, cameraVisible) => ({
+    sources: [screen, camera],
+    sceneSources: [
+      { kind: 'screen', visible: screenVisible },
+      { kind: 'camera', visible: cameraVisible }
+    ]
+  })
+  assert.deepEqual(drawnSources(status(true, true)), [
+    { kind: 'screen', state: 'live', sourceFps: 60 },
+    { kind: 'camera', state: 'starting', sourceFps: null }
+  ])
+  // A hidden capture stays in the backend's own list, still running.
+  assert.deepEqual(drawnSources(status(false, true)), [
+    { kind: 'camera', state: 'starting', sourceFps: null }
+  ])
+  assert.deepEqual(drawnSources(status(false, false)), [])
+  // They move too, and are not in `sources`. A live background can be a still.
+  const pattern = (visible, rendering) => ({
+    sources: [],
+    sceneSources: [{ kind: 'test-pattern', visible }],
+    liveBackground: rendering && { rendering }
+  })
+  const kinds = (status) => drawnSources(status).map(({ kind }) => kind)
+  assert.deepEqual(kinds(pattern(true)), ['test-pattern'])
+  assert.deepEqual(kinds(pattern(false)), [])
+  assert.deepEqual(kinds(pattern(false, 'shader')), ['live-background'])
+  assert.deepEqual(kinds(pattern(false, 'still')), [])
+  // No answer is unknown, never "nothing drawn".
+  assert.equal(drawnSources(null), null)
+  assert.equal(drawnSources({ sources: [screen] }), null)
+})
 
 test('the Library seed uses the py launcher on Windows and python3 elsewhere', () => {
   assert.deepEqual(pythonCommand({ platform: 'win32', env: {} }), {
