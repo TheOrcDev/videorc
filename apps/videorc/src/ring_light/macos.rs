@@ -637,8 +637,8 @@ impl Panel {
                 | NSWindowCollectionBehavior::Stationary
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
-        // Helps legacy CoreGraphics capturers only; Videorc's own capture
-        // leaves the panel out by its window number (slice R3).
+        // For other apps' captures, where the macOS honours it (`app/hide.rs`);
+        // Videorc's own leaves the panel out by its window number (slice R3).
         window.setSharingType(NSWindowSharingType::None);
         // Never 0: a fully transparent window may drop out of
         // ScreenCaptureKit's on-screen list, and arming needs it listed.

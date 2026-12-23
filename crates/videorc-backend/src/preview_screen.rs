@@ -6271,8 +6271,8 @@ fn reuse_current_screen_source_locked(
     // 2026-08-19 — the same disease as the mid-recording camera restart).
     // The capture itself keeps Notes out meanwhile: a frame that could show a
     // protected window its filter doesn't hold is never published
-    // (`protected_windows`; content protection stopped being enough on macOS
-    // 15, where ScreenCaptureKit ignores it). The stored set updates so
+    // (`protected_windows`; not every macOS honours content protection in
+    // ScreenCaptureKit, so nothing relies on it). The stored set updates so
     // status stays truthful; on macOS the caller then hands the new set to
     // the running stream in place (plan 215 C2,
     // `apply_reused_screen_exclusion`: the Stream Manager's Hide from stream
