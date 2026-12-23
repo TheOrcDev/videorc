@@ -762,24 +762,24 @@ async function quietRun({ args, runDir, results }) {
         const { onStreamId: id, workingVisual: look } = await session.command('studio-scenes-state')
         if (!look) throw new Error('the scene has no look to put back')
         // Nothing drawn is nothing to hide. A profile that has picked no screen
-        // is there already, and refuses a change of a layout that needs one. A
-        // test pattern moves, but is no live source.
-        const hide = look.sources.testPattern || (await compositorSources(session))?.length !== 0
+        // is there already, and refuses a change of a layout that needs one.
+        const hide = (await compositorSources(session))?.length !== 0
         const putBack = async () => {
-          // The change above put the camera's own framing back to its preset,
-          // and only the whole look brings it back. The app refuses that for a
-          // look whose camera is off, as on a fresh profile.
-          if (look.layout.cameraTransformMode !== 'custom')
-            return show(look.layout.sourceVisibility)
-          const { applied, message } = await session.command('studio-scene-apply', {
-            id,
-            visual: look
-          })
-          if (!applied) throw new Error(`the look was not put back: ${message ?? 'no reason'}`)
+          // The change above put the camera's own framing back to its preset, and
+          // only the whole look brings it back. With the camera off nothing draws
+          // that framing, and the app refuses the look.
+          const framed = look.layout.cameraTransformMode === 'custom' && look.sources.cameraId
+          if (!framed) return show(look.layout.sourceVisibility)
+          const reply = await session
+            .command('studio-scene-apply', { id, visual: look })
+            .catch((error) => ({ message: error.message }))
+          if (reply.applied) return
+          await show(look.layout.sourceVisibility)
+          throw new Error(`the camera's framing was not put back: ${reply.message ?? 'no reason'}`)
         }
+        if (hide) await show({ camera: false, capture: false })
         let measured
         try {
-          if (hide) await show({ camera: false, capture: false })
           await sleep(args.settleS * 1000)
           measured = await measureWindow(session, args.idleS, { events, preview: true })
         } finally {
