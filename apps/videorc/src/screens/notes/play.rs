@@ -411,18 +411,10 @@ impl Notes {
         let (before, count) = (play.player.state(), play.player.count(now));
         let page = play.page_now(cx);
         let tick = play.player.tick(page.as_ref(), visible, now);
-        let moved = play.page.update(cx, |page, cx| {
-            let moved = match tick.page {
-                Move::None => Moved::default(),
-                Move::By(by) => page.advance(by, window),
-                Move::Line => page.step_rows(1, window),
-            };
-            // A step moves the text already painted; the window is drawn again
-            // only when that runs out, or for something else in it.
-            if moved.redraw && !page.slide(&moved, window) {
-                cx.notify();
-            }
-            moved
+        let moved = play.page.update(cx, |page, _| match tick.page {
+            Move::None => Moved::default(),
+            Move::By(by) => page.advance(by, window),
+            Move::Line => page.step_rows(1, window),
         });
         if moved.at_end {
             play.player.end();
@@ -434,6 +426,18 @@ impl Notes {
         // The count-in's number is this view's.
         if state != before || count.is_some() {
             cx.notify();
+        }
+        // A step moves the text already painted; the window is drawn again only
+        // when that runs out, or for something else in it. So this comes last:
+        // when anything above draws the window, that shows the step too.
+        if moved.redraw
+            && let Some(play) = &self.play
+        {
+            play.page.update(cx, |page, cx| {
+                if !page.slide(&moved, window) {
+                    cx.notify();
+                }
+            });
         }
         self.sync_phone_play(window, cx, state != before);
         let play = self.play.as_mut()?;
