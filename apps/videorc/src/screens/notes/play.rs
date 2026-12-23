@@ -3,11 +3,13 @@
 //!
 //! The rules are the core's (`notes::prompter`), the page is the kit's
 //! (`prompter`). This holds the timer between them: it sleeps until the next
-//! device pixel is due, asks the core how far the text moved, and redraws the
-//! page only when that changed the picture. Paused, there is no timer.
+//! device pixel is due, asks the core how far the text moved, and changes the
+//! picture only when it did. Paused, there is no timer.
 //!
-//! The window's header and the controls are cached views of their own: a step
-//! of the text renders the page, not them.
+//! A step moves the text the window already painted (`sliding`) and draws
+//! nothing again. The window is drawn about once a second, for the time left,
+//! and the header, the buttons and the status are cached views of their own so
+//! that draws only what changed.
 
 use std::time::{Duration, Instant};
 
@@ -109,7 +111,9 @@ pub struct Play {
     player: Player,
     words: f32,
     header: Entity<Header>,
+    progress: Entity<Progress>,
     controls: Entity<Controls>,
+    status: Entity<Status>,
     script: Entity<Script>,
     focus: FocusHandle,
     timer: Option<Task<()>>,
@@ -130,23 +134,28 @@ struct Press {
     moved: bool,
 }
 
-/// What the header and the controls show, compared so they redraw only when
-/// one of these changed.
+/// What the buttons show, compared so they redraw only when one of these
+/// changed.
 #[derive(Clone, PartialEq)]
 struct Shown {
     state: PlayState,
-    note: Option<&'static str>,
-    left: String,
-    /// In thousandths, so a step of the text is no change.
-    progress: u32,
     wpm: u32,
     scale: FontScale,
     motion: Motion,
+    wide: bool,
+}
+
+/// What the status bar says, compared the same way. The time left changes
+/// every second, which is why the buttons aren't in here.
+#[derive(Clone, PartialEq)]
+struct Told {
+    state: PlayState,
+    note: Option<&'static str>,
+    left: String,
     /// The word on recordings, and why.
     capture: &'static str,
     capture_why: Option<&'static str>,
     pinned: bool,
-    wide: bool,
 }
 
 /// The script as assistive technology reads it: its paragraphs in order, as
@@ -220,7 +229,7 @@ impl Play {
         let start = notes::prompter::start_from(&text, caret);
         let text = SharedString::from(text);
         let script = cx.new(|_| Script { text: text.clone() });
-        let page = cx.new(|_| PrompterState::new(text));
+        let page = cx.new(|_| PrompterState::new(text).slides_with(super::sliding::SLIDING));
         page.update(cx, |page, cx| {
             page.set_text_size(scale.px(), cx);
             page.set_place(start, window, cx);
@@ -235,7 +244,12 @@ impl Play {
             header: cx.new(|_| Header {
                 notes: notes.clone(),
             }),
-            controls: cx.new(|_| Controls { notes, shown: None }),
+            progress: cx.new(|_| Progress(0)),
+            controls: cx.new(|_| Controls {
+                notes: notes.clone(),
+                shown: None,
+            }),
+            status: cx.new(|_| Status { notes, told: None }),
             script,
             focus,
             timer: None,
@@ -265,8 +279,9 @@ impl Play {
     /// For the smokes and the performance bench.
     pub fn smoke_state(&self, window: &mut Window, cx: &mut App) -> serde_json::Value {
         let page = self.page_now(cx);
-        let (place, remaining, draws) = self.page.update(cx, |state, _| {
-            (state.place(window), state.remaining(window), state.draws())
+        let (place, remaining, draws, paints) = self.page.update(cx, |state, _| {
+            let (place, remaining) = (state.place(window), state.remaining(window));
+            (place, remaining, state.draws(), state.paints())
         });
         serde_json::json!({
             "state": match self.player.state() {
@@ -283,6 +298,8 @@ impl Play {
             "remainingPx": remaining,
             "secondsLeft": page.map(|page| self.player.time_left(remaining, &page).as_secs_f32()),
             "draws": draws,
+            // The rest of them moved what was painted.
+            "paints": paints,
             "timerRuns": self.timer.is_some(),
         })
     }
@@ -363,7 +380,7 @@ impl Notes {
                     let Some(again) = again else {
                         break;
                     };
-                    cx.background_executor().timer(again).await;
+                    cx.foreground_executor().timer(again).await;
                 }
             })
         });
@@ -383,7 +400,9 @@ impl Notes {
                 Move::By(by) => page.advance(by, window),
                 Move::Line => page.step_rows(1, window),
             };
-            if moved.redraw {
+            // A step moves the text already painted; the window is drawn again
+            // only when that runs out, or for something else in it.
+            if moved.redraw && !page.slide(&moved, window) {
                 cx.notify();
             }
             moved
@@ -424,24 +443,40 @@ impl Notes {
                 state.text().trim_end().len(),
             )
         });
-        let shown = Shown {
-            state: play.player.state(),
+        let state = play.player.state();
+        let progress = match state {
+            PlayState::Ended => 1_000,
+            _ => (place * 1_000 / length.max(1)) as u32,
+        };
+        let told = Told {
+            state,
             note: play.note,
             left: page.map_or_else(String::new, |page| {
                 notes::prompter::time_left_label(play.player.time_left(remaining, &page))
             }),
-            progress: match play.player.state() {
-                PlayState::Ended => 1_000,
-                _ => (place * 1_000 / length.max(1)) as u32,
-            },
-            wpm: play.player.wpm(),
-            scale,
-            motion: play.player.motion(),
             capture,
             capture_why,
             pinned,
+        };
+        let shown = Shown {
+            state,
+            wpm: play.player.wpm(),
+            scale,
+            motion: play.player.motion(),
             wide: f32::from(window.viewport_size().width) >= WIDE,
         };
+        play.progress.update(cx, |line, cx| {
+            if line.0 != progress {
+                line.0 = progress;
+                cx.notify();
+            }
+        });
+        play.status.update(cx, |status, cx| {
+            if status.told.as_ref() != Some(&told) {
+                status.told = Some(told);
+                cx.notify();
+            }
+        });
         play.controls.update(cx, |controls, cx| {
             if controls.shown.as_ref() != Some(&shown) {
                 controls.shown = Some(shown);
@@ -755,7 +790,6 @@ impl Notes {
         }
         let play = self.play.as_ref().expect("the play view is up");
         let rows = if wide { 1.0 } else { 2.0 };
-        let controls = PROGRESS + CONTROLS_ROW * rows + size::STATUS_BAR;
         let full = || StyleRefinement::default().w_full().flex_none();
         let count = play.player.count(Instant::now());
         if play.asks_first {
@@ -857,7 +891,13 @@ impl Notes {
                 (self.is_exposed() && !self.exposure_accepted)
                     .then(|| self.exposed_alert("notes-play-lost", hsla(t.border))),
             )
-            .child(play.controls.clone().cached(full().h(px(controls))))
+            .child(play.progress.clone().cached(full().h(px(PROGRESS))))
+            .child(
+                play.controls
+                    .clone()
+                    .cached(full().h(px(CONTROLS_ROW * rows))),
+            )
+            .child(play.status.clone().cached(full().h(px(size::STATUS_BAR))))
     }
 
     /// Where the system can't hide the window: said once, before the text
@@ -936,11 +976,19 @@ impl Notes {
     }
 }
 
-/// The controls under the page: the buttons, the progress line and the status
-/// bar.
+/// How far the text is, in thousandths, so a step of it is no change.
+struct Progress(u32);
+
+/// The buttons under the page.
 struct Controls {
     notes: WeakEntity<Notes>,
     shown: Option<Shown>,
+}
+
+/// The status bar.
+struct Status {
+    notes: WeakEntity<Notes>,
+    told: Option<Told>,
 }
 
 impl Controls {
@@ -1081,7 +1129,27 @@ impl Render for Controls {
                 row().child(sizes).child(div().flex_1()).child(motion),
             ]
         };
-        let state = shown.note.unwrap_or(shown.state.words());
+        div().size_full().flex().flex_col().children(rows)
+    }
+}
+
+impl Render for Progress {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::resolve(None, window, cx);
+        let done = gpui::relative(self.0 as f32 / 1_000.0);
+        div()
+            .size_full()
+            .bg(hsla(t.border))
+            .child(div().h_full().w(done).bg(hsla(t.muted_foreground)))
+    }
+}
+
+impl Render for Status {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let Some(told) = self.told.clone() else {
+            return div().size_full();
+        };
+        let state = told.note.unwrap_or(told.state.words());
         let mut status = StatusBar::new().leading(
             div()
                 .id("notes-play-state")
@@ -1089,22 +1157,22 @@ impl Render for Controls {
                 .aria_label(state)
                 .child(state),
         );
-        if !shown.left.is_empty() {
+        if !told.left.is_empty() {
             status = status.leading(
                 div()
                     .tabular_nums()
-                    .child(static_text_with_id("notes-time-left", shown.left.clone())),
+                    .child(static_text_with_id("notes-time-left", told.left)),
             );
         }
         status = status.leading(capture_line(
             "notes-play-hidden",
-            shown.capture,
-            shown.capture_why,
+            told.capture,
+            told.capture_why,
         ));
         status = status.child(
             PinWindowButton::new("notes-play-keep-on-top")
                 .status_bar()
-                .pinned(shown.pinned)
+                .pinned(told.pinned)
                 .on_pinned_change({
                     let notes = self.notes.clone();
                     move |next, _, window, cx| {
@@ -1116,21 +1184,7 @@ impl Render for Controls {
                     }
                 }),
         );
-        let done = gpui::relative(shown.progress as f32 / 1_000.0);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .h(px(PROGRESS))
-                    .bg(hsla(t.border))
-                    .child(div().h_full().w(done).bg(hsla(t.muted_foreground))),
-            )
-            .children(rows)
-            .child(status)
+        div().size_full().child(status)
     }
 }
 

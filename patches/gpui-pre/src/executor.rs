@@ -321,6 +321,15 @@ impl ForegroundExecutor {
         }
     }
 
+    /// Completes after the given duration, for a task on this thread that
+    /// waits often (Videorc, plan 281). [`BackgroundExecutor::timer`] is a
+    /// background task of its own around the same timer: it wakes three
+    /// worker threads for each wait, this wakes one.
+    #[track_caller]
+    pub fn timer(&self, duration: Duration) -> impl Future<Output = ()> + use<> {
+        self.inner.timer(duration)
+    }
+
     /// Creates a new ForegroundExecutor from the given PlatformDispatcher.
     pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
         #[cfg(any(test, feature = "test-support"))]
