@@ -5,10 +5,11 @@
 //! and zero RPCs. When on, edits are debounced (~120 ms) and teleprompter
 //! playback ticks are throttled (~250 ms) while state transitions and jumps
 //! publish immediately. Publishes run strictly in order through one latest-wins
-//! worker, and teleprompter ticks omit unchanged note text so playback sends
-//! only the current reading offset. Note text is never written to logs.
+//! worker, teleprompter ticks omit unchanged note text so playback sends only
+//! the current reading offset, and a failed publish retries briefly with full
+//! text so the phone never stays behind. Note text is never written to logs.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ use super::frame::NotesFrame;
 
 const EDIT_DEBOUNCE: Duration = Duration::from_millis(120);
 const PROMPTER_THROTTLE: Duration = Duration::from_millis(250);
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+const MAX_CONSECUTIVE_RETRIES: u32 = 3;
 
 /// Snapshot of the desktop teleprompter sent to the phone so it follows along.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +36,7 @@ pub struct PrompterUpdate {
     pub count: Option<u32>,
 }
 
+#[derive(Clone)]
 struct PublishJob {
     /// `Some` when text or font scale changed (or on initial/reconnect sync);
     /// `None` for position-only teleprompter ticks.
@@ -55,20 +59,31 @@ impl PublishJob {
     }
 }
 
+#[derive(Default)]
+struct PublishQueueState {
+    pending: Option<PublishJob>,
+    /// Latest full `(text, scale)` queued since enable/clear. Attached inside
+    /// `take()` after a publish failure so neither a delayed retry nor a
+    /// subsequent position-only tick can omit unsent text.
+    last_full: Option<(String, FontScale)>,
+    /// Set under this lock when a publish fails; consumed atomically in
+    /// `take()` so there is no gap between checking error state and pushing.
+    needs_full_resync: bool,
+    /// Bumped on `clear()` so an in-flight RPC that fails after Notes turns off
+    /// never requeues stale text.
+    generation: u64,
+}
+
 struct PublishQueue {
-    pending: StdMutex<Option<PublishJob>>,
+    state: StdMutex<PublishQueueState>,
     notify: tokio::sync::Notify,
-    /// Set when a backend publish RPC fails so the next publish resends the
-    /// full note text instead of a position-only delta.
-    needs_full_resync: AtomicBool,
 }
 
 impl PublishQueue {
     fn new() -> Self {
         Self {
-            pending: StdMutex::new(None),
+            state: StdMutex::new(PublishQueueState::default()),
             notify: tokio::sync::Notify::new(),
-            needs_full_resync: AtomicBool::new(false),
         }
     }
 
@@ -76,57 +91,106 @@ impl PublishQueue {
     /// full-text change if a position-only prompter tick arrives before the
     /// worker dispatches it.
     fn push(&self, job: PublishJob) {
-        let mut slot = self
-            .pending
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(full) = &job.full {
+            state.last_full = Some(full.clone());
+        }
         let merged_full = job
             .full
-            .or_else(|| slot.as_mut().and_then(|prev| prev.full.take()));
-        *slot = Some(PublishJob {
+            .or_else(|| state.pending.as_mut().and_then(|prev| prev.full.take()));
+        state.pending = Some(PublishJob {
             full: merged_full,
             prompter_wire: job.prompter_wire,
         });
-        drop(slot);
+        drop(state);
         self.notify.notify_one();
     }
 
-    fn record_error(&self, failed_full: Option<(String, FontScale)>) {
-        let mut slot = self
-            .pending
+    /// Record a failed publish RPC. If `clear()` ran while the RPC was in
+    /// flight, drops the failure. Otherwise ensures the next dispatched job
+    /// carries full text, requeues `failed_job` when nothing newer is waiting
+    /// and `retry_last` is true, and reports whether the worker should sleep
+    /// before its next attempt.
+    fn record_error(
+        &self,
+        job_generation: u64,
+        mut failed_job: PublishJob,
+        retry_last: bool,
+    ) -> bool {
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(pending) = slot.as_mut() {
-            if pending.full.is_some() {
-                return;
-            }
-            if let Some(full) = failed_full {
-                pending.full = Some(full);
-                return;
-            }
+        if state.generation != job_generation {
+            return false;
         }
-        self.needs_full_resync.store(true, Ordering::Release);
-    }
-
-    fn take_error(&self) -> bool {
-        self.needs_full_resync.swap(false, Ordering::AcqRel)
+        state.needs_full_resync = true;
+        if state.pending.is_none() && retry_last {
+            if failed_job.full.is_none() {
+                failed_job.full = state.last_full.clone();
+            }
+            state.pending = Some(failed_job);
+        }
+        state.pending.is_some()
     }
 
     fn clear(&self) {
-        let mut slot = self
-            .pending
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *slot = None;
-        self.needs_full_resync.store(false, Ordering::Release);
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = None;
+        state.last_full = None;
+        state.needs_full_resync = false;
+        drop(state);
+        self.notify.notify_one();
     }
 
-    fn take(&self) -> Option<PublishJob> {
-        let mut slot = self
-            .pending
+    fn take(&self) -> Option<(u64, PublishJob)> {
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        slot.take()
+        let mut job = state.pending.take()?;
+        if job.full.is_some() {
+            state.needs_full_resync = false;
+        } else if state.needs_full_resync {
+            job.full = state.last_full.clone();
+            state.needs_full_resync = false;
+        }
+        Some((state.generation, job))
+    }
+}
+
+async fn run_publish_worker<F, Fut>(queue: Arc<PublishQueue>, retry_delay: Duration, mut send: F)
+where
+    F: FnMut(serde_json::Value) -> Fut,
+    Fut: Future<Output = Result<(), ()>>,
+{
+    let mut consecutive_failures: u32 = 0;
+    loop {
+        let Some((generation, job)) = queue.take() else {
+            queue.notify.notified().await;
+            continue;
+        };
+        let retry_job = job.clone();
+        // Never log `payload` or `text`: Notes stay off disk logs.
+        if send(job.into_payload()).await.is_ok() {
+            consecutive_failures = 0;
+            continue;
+        }
+        consecutive_failures = consecutive_failures.saturating_add(1);
+        let retry_last = consecutive_failures <= MAX_CONSECUTIVE_RETRIES;
+        if queue.record_error(generation, retry_job, retry_last) {
+            tokio::select! {
+                _ = tokio::time::sleep(retry_delay) => {}
+                _ = queue.notify.notified() => {}
+            }
+        }
     }
 }
 
@@ -139,8 +203,8 @@ enum PublishSink {
     },
     #[cfg(test)]
     TestRecorder {
+        queue: Arc<PublishQueue>,
         recorded: Arc<StdMutex<Vec<serde_json::Value>>>,
-        needs_full_resync: Arc<AtomicBool>,
     },
 }
 
@@ -167,19 +231,7 @@ impl PublishSink {
         match self {
             Self::Backend { queue, .. } => queue.clear(),
             #[cfg(test)]
-            Self::TestRecorder {
-                needs_full_resync, ..
-            } => needs_full_resync.store(false, Ordering::Release),
-        }
-    }
-
-    fn take_error(&self) -> bool {
-        match self {
-            Self::Backend { queue, .. } => queue.take_error(),
-            #[cfg(test)]
-            Self::TestRecorder {
-                needs_full_resync, ..
-            } => needs_full_resync.swap(false, Ordering::AcqRel),
+            Self::TestRecorder { queue, .. } => queue.clear(),
         }
     }
 }
@@ -209,22 +261,17 @@ pub fn install(
     let worker_queue = queue.clone();
     let worker_client = studio.backend().clone();
     runtime.spawn(async move {
-        loop {
-            let Some(job) = worker_queue.take() else {
-                worker_queue.notify.notified().await;
-                continue;
-            };
-            let full_for_retry = job.full.clone();
-            let payload = job.into_payload();
-            // Never log `payload` or `text`: Notes stay off disk logs.
-            if worker_client
-                .request("remote.lan.notes.publish", payload)
-                .await
-                .is_err()
-            {
-                worker_queue.record_error(full_for_retry);
+        run_publish_worker(worker_queue, RETRY_DELAY, move |payload| {
+            let client = worker_client.clone();
+            async move {
+                client
+                    .request("remote.lan.notes.publish", payload)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| ())
             }
-        }
+        })
+        .await;
     });
 
     cx.set_global(PhoneNotes {
@@ -285,8 +332,8 @@ pub(super) fn install_test_recorder(cx: &mut App) -> Arc<StdMutex<Vec<serde_json
     let recorded = Arc::new(StdMutex::new(Vec::new()));
     cx.set_global(PhoneNotes {
         sink: PublishSink::TestRecorder {
+            queue: Arc::new(PublishQueue::new()),
             recorded: recorded.clone(),
-            needs_full_resync: Arc::new(AtomicBool::new(false)),
         },
         enabled: true,
         pending_edit: None,
@@ -479,10 +526,9 @@ fn send_now(
     if !state.enabled {
         return;
     }
-    let had_error = state.sink.take_error();
     let text_changed =
         state.last_queued_text.as_deref() != Some(text) || state.last_queued_scale != Some(scale);
-    let include_full = force_full || had_error || text_changed || prompter.is_none();
+    let include_full = force_full || text_changed || prompter.is_none();
     if text_changed {
         state.last_queued_text = Some(text.to_string());
         state.last_queued_scale = Some(scale);
@@ -495,11 +541,14 @@ fn send_now(
     match &state.sink {
         PublishSink::Backend { queue, .. } => queue.push(job),
         #[cfg(test)]
-        PublishSink::TestRecorder { recorded, .. } => {
-            recorded
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(job.into_payload());
+        PublishSink::TestRecorder { queue, recorded } => {
+            queue.push(job);
+            if let Some((_, taken)) = queue.take() {
+                recorded
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(taken.into_payload());
+            }
         }
     }
 }
@@ -552,6 +601,7 @@ fn build_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn utf16_offset_matches_javascript_indices_for_ascii_and_emoji() {
@@ -600,33 +650,152 @@ mod tests {
             full: None,
             prompter_wire: Some(json!({ "state": "playing", "placeChars": 12 })),
         });
-        let payload = queue.take().expect("coalesced job").into_payload();
+        let (_, job) = queue.take().expect("coalesced job");
+        let payload = job.into_payload();
         assert_eq!(payload["text"], "Updated script");
         assert_eq!(payload["fontScale"], "xl");
         assert_eq!(payload["prompter"]["placeChars"], 12);
     }
 
     #[test]
-    fn publish_queue_recovers_full_text_after_rpc_error() {
-        let queue = PublishQueue::new();
-        // Case 1: a position-only tick queued while the full-text RPC was in
-        // flight and failed is upgraded in place with the failed full text.
-        queue.push(PublishJob {
-            full: None,
-            prompter_wire: Some(json!({ "state": "playing", "placeChars": 18 })),
-        });
-        queue.record_error(Some(("Recovered script".into(), FontScale::Lg)));
-        assert!(!queue.take_error());
-        let upgraded = queue.take().expect("upgraded job").into_payload();
-        assert_eq!(upgraded["text"], "Recovered script");
-        assert_eq!(upgraded["fontScale"], "lg");
-        assert_eq!(upgraded["prompter"]["placeChars"], 18);
+    fn publish_worker_retries_failed_last_update_and_upgrades_subsequent_deltas() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let queue = Arc::new(PublishQueue::new());
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let delivered = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+            let done_notify = Arc::new(tokio::sync::Notify::new());
 
-        // Case 2: nothing queued when the RPC fails -> sets needs_full_resync
-        // so the next send_now includes full text.
-        queue.record_error(Some(("Recovered script".into(), FontScale::Lg)));
-        assert!(queue.take_error());
-        assert!(!queue.take_error());
+            let w_queue = queue.clone();
+            let w_attempts = attempts.clone();
+            let w_delivered = delivered.clone();
+            let w_done = done_notify.clone();
+            let worker = tokio::spawn(async move {
+                run_publish_worker(w_queue, Duration::from_millis(15), move |payload| {
+                    let attempts = w_attempts.clone();
+                    let delivered = w_delivered.clone();
+                    let done = w_done.clone();
+                    async move {
+                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        // Fail attempt 1 (last edit) and attempt 3 (new edit while playing).
+                        if n == 1 || n == 3 {
+                            return Err(());
+                        }
+                        delivered.lock().unwrap().push(payload);
+                        done.notify_one();
+                        Ok(())
+                    }
+                })
+                .await;
+            });
+
+            // 1. A failed last update (with no later user action) is retried
+            // automatically after RETRY_DELAY and delivers full text.
+            queue.push(PublishJob {
+                full: Some(("Final edit before pause".into(), FontScale::Lg)),
+                prompter_wire: Some(json!({ "state": "paused", "placeChars": 5 })),
+            });
+            tokio::time::timeout(Duration::from_secs(2), done_notify.notified())
+                .await
+                .expect("failed last update should retry and succeed");
+            {
+                let got = delivered.lock().unwrap();
+                assert_eq!(got.len(), 1);
+                assert_eq!(got[0]["text"], "Final edit before pause");
+                assert_eq!(got[0]["prompter"]["state"], "paused");
+            }
+
+            // 2. A failed full-text publish followed by a position-only tick
+            // upgrades the position-only tick with full text automatically.
+            queue.push(PublishJob {
+                full: Some(("Edited during playback".into(), FontScale::Xl)),
+                prompter_wire: Some(json!({ "state": "playing", "placeChars": 0 })),
+            });
+            // Wait until attempt 3 has failed, then push a position-only delta.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while attempts.load(Ordering::SeqCst) < 3 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("attempt 3 should run and fail");
+            queue.push(PublishJob {
+                full: None,
+                prompter_wire: Some(json!({ "state": "playing", "placeChars": 20 })),
+            });
+            tokio::time::timeout(Duration::from_secs(2), done_notify.notified())
+                .await
+                .expect("upgraded delta should deliver");
+            {
+                let got = delivered.lock().unwrap();
+                assert_eq!(got.len(), 2);
+                assert_eq!(got[1]["text"], "Edited during playback");
+                assert_eq!(got[1]["fontScale"], "xl");
+                assert_eq!(got[1]["prompter"]["placeChars"], 20);
+            }
+
+            // 3. Clearing while Notes turns off cancels pending retries and
+            // never leaks stale text.
+            let before = attempts.load(Ordering::SeqCst);
+            queue.clear();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(attempts.load(Ordering::SeqCst), before);
+
+            worker.abort();
+        });
+    }
+
+    #[test]
+    fn publish_worker_stops_after_bounded_retries_and_drops_retry_on_clear() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let queue = Arc::new(PublishQueue::new());
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let w_queue = queue.clone();
+            let w_attempts = attempts.clone();
+            let worker = tokio::spawn(async move {
+                run_publish_worker(w_queue, Duration::from_millis(10), move |_payload| {
+                    let attempts = w_attempts.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        Err(())
+                    }
+                })
+                .await;
+            });
+
+            queue.push(PublishJob {
+                full: Some(("Dead backend".into(), FontScale::Md)),
+                prompter_wire: None,
+            });
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            // 1 initial attempt + MAX_CONSECUTIVE_RETRIES retries = 4 total, then idle.
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                (MAX_CONSECUTIVE_RETRIES + 1) as usize
+            );
+
+            // Clearing after an in-flight failure drops the retry completely.
+            let generation = { queue.state.lock().unwrap().generation };
+            queue.clear();
+            assert!(!queue.record_error(
+                generation,
+                PublishJob {
+                    full: Some(("Stale after off".into(), FontScale::Lg)),
+                    prompter_wire: None,
+                },
+                true,
+            ));
+            assert!(queue.take().is_none());
+
+            worker.abort();
+        });
     }
 
     #[gpui::test]
@@ -670,35 +839,5 @@ mod tests {
             frames[1]
         );
         assert_eq!(frames[1]["prompter"]["placeChars"], 13);
-        drop(frames);
-
-        // After a failed publish RPC, the next tick must resend full text.
-        cx.update(|cx| {
-            if let Some(state) = state_mut(cx)
-                && let PublishSink::TestRecorder {
-                    needs_full_resync, ..
-                } = &state.sink
-            {
-                needs_full_resync.store(true, Ordering::Release);
-            }
-            publish_prompter(
-                text,
-                FontScale::Lg,
-                PrompterUpdate {
-                    state: PlayState::Playing,
-                    place_bytes: 16,
-                    progress: 600,
-                    words_per_minute: 150,
-                    count: None,
-                },
-                true,
-                cx,
-            );
-        });
-        let frames = recorded.lock().unwrap();
-        assert_eq!(frames.len(), 3);
-        assert_eq!(frames[2]["text"], text);
-        assert_eq!(frames[2]["fontScale"], "lg");
-        assert_eq!(frames[2]["prompter"]["placeChars"], 16);
     }
 }

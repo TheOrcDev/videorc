@@ -1772,11 +1772,43 @@ mod tests {
         assert_eq!(clamped.text.chars().count(), MAX_LAN_NOTES_CHARS);
         assert_eq!(clamped.font_scale, "md");
 
-        // Atomic send_modify preserves cleared text when policy notifies afterward.
+        // Concurrent position-only ticks and policy notifications must never
+        // restore cleared text via a stale snapshot copy.
         let shared = new_remote_lan_slot(LanRuntime::default());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w_shared = shared.clone();
+        let w_done = done.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..2_000usize {
+                if w_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                w_shared.publish_notes(
+                    None,
+                    None,
+                    Some(LanNotesPrompter {
+                        state: "playing".into(),
+                        place_chars: i,
+                        progress: 500,
+                        words_per_minute: 150,
+                        count: None,
+                    }),
+                );
+                w_shared.notify_notes_policy_changed();
+            }
+        });
         shared.publish_notes(Some("Live line"), Some("lg"), None);
+        std::thread::yield_now();
         shared.clear_notes();
-        shared.notify_notes_policy_changed();
+        for _ in 0..500 {
+            assert!(
+                shared.notes_tx.borrow().text.is_empty(),
+                "concurrent position-only tick or policy notify restored cleared text"
+            );
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
         assert!(shared.notes_tx.borrow().text.is_empty());
     }
 }
