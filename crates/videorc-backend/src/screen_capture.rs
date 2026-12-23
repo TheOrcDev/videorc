@@ -716,7 +716,7 @@ mod windows_native {
     use windows::Win32::Foundation::{LUID, RECT};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, DXGI_OUTPUT_DESC,
-        IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+        IDXGIDevice, IDXGIFactory1,
     };
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     use windows::core::{Interface, PCWSTR};

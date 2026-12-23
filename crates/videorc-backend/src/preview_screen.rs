@@ -7240,8 +7240,8 @@ struct NativeScreenPreviewConfig {
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     // the Linux portal picks its own source
     source_kind: PreviewScreenSourceKind,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-    // the Linux portal picks its own source
+    // Windows captures a monitor by its ID (`windows_displays`), no number.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only ScreenCaptureKit reads it
     display_id: Option<u32>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only ScreenCaptureKit reads it
     window_id: Option<u32>,
