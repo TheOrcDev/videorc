@@ -13,6 +13,8 @@ import {
   captionStripLines,
   captionsHaveATake,
   captionsBarRunning,
+  captionsStopStep,
+  CAPTIONS_STOP_RETRY_MS,
   captionsStatusIsActive,
   decideCaptionsRuntimeIntent,
   decideOverlayPush,
@@ -156,8 +158,7 @@ describe('caption runtime helpers', () => {
         suppressForSession: false,
         captureActive: false,
         status: { state: 'idle', desiredEnabled: false },
-        startAttempted: false,
-        stopAttempted: false
+        startAttempted: false
       })
     ).toBe('start')
     expect(
@@ -166,8 +167,7 @@ describe('caption runtime helpers', () => {
         suppressForSession: false,
         captureActive: false,
         status: { state: 'ready', desiredEnabled: true },
-        startAttempted: true,
-        stopAttempted: false
+        startAttempted: true
       })
     ).toBe('none')
   })
@@ -181,8 +181,7 @@ describe('caption runtime helpers', () => {
           suppressForSession: false,
           captureActive: false,
           status: { state, desiredEnabled: true },
-          startAttempted: false,
-          stopAttempted: false
+          startAttempted: false
         })
       ).toBe('stop')
     }
@@ -195,8 +194,7 @@ describe('caption runtime helpers', () => {
         suppressForSession: false,
         captureActive: true,
         status: { state: 'ready', desiredEnabled: true },
-        startAttempted: false,
-        stopAttempted: false
+        startAttempted: false
       })
     ).toBe('start')
     expect(
@@ -205,20 +203,34 @@ describe('caption runtime helpers', () => {
         suppressForSession: false,
         captureActive: true,
         status: { state: 'blocked', desiredEnabled: true },
-        startAttempted: true,
-        stopAttempted: false
+        startAttempted: true
       })
     ).toBe('none')
+  })
+})
+
+describe('captionsStopStep', () => {
+  it('asks at once, then once a second until captions are off', () => {
+    let step = captionsStopStep({}, { wanted: true, canAsk: true, nowMs: 0 })
+    expect(step).toMatchObject({ ask: true, overdue: false, againInMs: CAPTIONS_STOP_RETRY_MS })
+    // Its answer (a failure) and other news within the second ask nothing.
+    step = captionsStopStep(step.requests, { wanted: true, canAsk: true, nowMs: 20 })
+    expect(step).toMatchObject({ ask: false, overdue: false, againInMs: 980 })
+    for (let second = 1; second <= 60; second += 1) {
+      step = captionsStopStep(step.requests, { wanted: true, canAsk: true, nowMs: second * 1000 })
+      expect(step).toMatchObject({ ask: true, overdue: true })
+    }
+    step = captionsStopStep(step.requests, { wanted: false, canAsk: true, nowMs: 60_100 })
+    expect(step).toEqual({ requests: {}, ask: false, overdue: false, againInMs: null })
+  })
+
+  it('is overdue while a stop has no answer, and asks nothing twice', () => {
+    const asked = captionsStopStep({}, { wanted: true, canAsk: true, nowMs: 0 })
+    const waiting = captionsStopStep(asked.requests, { wanted: true, canAsk: false, nowMs: 1000 })
+    expect(waiting).toMatchObject({ ask: false, overdue: true, againInMs: null })
     expect(
-      decideCaptionsRuntimeIntent({
-        persistedEnabled: false,
-        suppressForSession: false,
-        captureActive: false,
-        status: { state: 'error', desiredEnabled: true },
-        startAttempted: false,
-        stopAttempted: true
-      })
-    ).toBe('none')
+      captionsStopStep(waiting.requests, { wanted: true, canAsk: true, nowMs: 30_000 }).ask
+    ).toBe(true)
   })
 })
 

@@ -115,8 +115,11 @@ export function captionsHaveATake(
 
 /**
  * Reconciles persisted caption consent with backend-owned desired intent.
- * Attempts are tracked by StudioProvider per toggle/capture/client scope so a
- * blocked provider cannot spin, while an explicit retry edge can try once.
+ * Starts are tracked by StudioProvider per toggle/capture/client scope so a
+ * blocked provider cannot spin, while an explicit retry edge can try once. A
+ * stop is wanted for as long as the backend still means to caption: a stop
+ * that failed leaves the microphone going to the service. `captionsStopStep`
+ * spaces the asking.
  */
 export function decideCaptionsRuntimeIntent(input: {
   persistedEnabled: boolean
@@ -124,13 +127,12 @@ export function decideCaptionsRuntimeIntent(input: {
   captureActive: boolean
   status: CaptionsStatus
   startAttempted: boolean
-  stopAttempted: boolean
 }): 'start' | 'stop' | 'none' {
   const shouldEnable = input.persistedEnabled && !input.suppressForSession
   const backendHasIntent = input.status.state !== 'idle' || input.status.desiredEnabled === true
 
   if (!shouldEnable) {
-    return backendHasIntent && !input.stopAttempted ? 'stop' : 'none'
+    return backendHasIntent ? 'stop' : 'none'
   }
   if (captionsStatusIsActive(input.status)) {
     return 'none'
@@ -143,6 +145,59 @@ export function decideCaptionsRuntimeIntent(input: {
     return 'none'
   }
   return input.startAttempted ? 'none' : 'start'
+}
+
+/** How long between two `captions.stop` requests, and how long a stop may take
+ * before the page says captions aren't off yet (the app core's `STOP_RETRY`). */
+export const CAPTIONS_STOP_RETRY_MS = 1_000
+
+/** When a stop was first wanted, and last asked for. */
+export interface CaptionsStopRequests {
+  sinceMs?: number
+  askedMs?: number
+}
+
+export interface CaptionsStopStep {
+  requests: CaptionsStopRequests
+  /** Send `captions.stop` now. */
+  ask: boolean
+  /** The stop is overdue: the page says so while the microphone is heard. */
+  overdue: boolean
+  /** Step again after this long, even if nothing else changes. */
+  againInMs: number | null
+}
+
+/**
+ * `captions.stop`, asked again until the backend says captions are off. One
+ * failed request used to be the last one: the page read Off while the
+ * microphone kept going to the service. The app core's `StopRequests`.
+ */
+export function captionsStopStep(
+  requests: CaptionsStopRequests,
+  input: {
+    /** `decideCaptionsRuntimeIntent` says stop. */
+    wanted: boolean
+    /** Connected, and no caption request is on its way. */
+    canAsk: boolean
+    nowMs: number
+  }
+): CaptionsStopStep {
+  if (!input.wanted) return { requests: {}, ask: false, overdue: false, againInMs: null }
+  const left = (fromMs: number): number =>
+    Math.max(0, CAPTIONS_STOP_RETRY_MS - (input.nowMs - fromMs))
+  const sinceMs = requests.sinceMs ?? input.nowMs
+  const ask = input.canAsk && (requests.askedMs === undefined || left(requests.askedMs) === 0)
+  const askedMs = ask ? input.nowMs : requests.askedMs
+  // A new connection or an answer steps again on its own.
+  const waits = [left(sinceMs), askedMs === undefined ? 0 : left(askedMs)].filter(
+    (wait) => wait > 0
+  )
+  return {
+    requests: { sinceMs, askedMs },
+    ask,
+    overdue: left(sinceMs) === 0,
+    againInMs: waits.length > 0 ? Math.min(...waits) : null
+  }
 }
 
 export function captionLineIdentity(line: CaptionsUpdate): string {

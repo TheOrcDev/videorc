@@ -10,10 +10,10 @@
 
 use std::sync::Arc;
 
-use gpui::{App, AppContext, Context, Entity, Global};
+use gpui::{App, AppContext, Context, Entity, Global, Task};
 use serde_json::Value;
 use videorc_app_core::account::entitlements::{EntitlementGate, cloud_ai_upload_gate};
-use videorc_app_core::captions::{self as c, Lines, RuntimeIntent, Status, methods};
+use videorc_app_core::captions::{self as c, Lines, RuntimeIntent, Status, StopRequests, methods};
 use videorc_app_core::client::RpcError;
 use videorc_app_core::livestream::captions_preflight;
 use videorc_app_core::protocol::{EntitlementsSnapshot, RecordingState};
@@ -78,7 +78,11 @@ pub struct CaptionsFeed {
     entitlements_generation: Option<u64>,
     scope: Option<Scope>,
     start_attempted: bool,
-    stop_attempted: bool,
+    /// `captions.stop`, repeated until the backend says captions are off.
+    stop: StopRequests,
+    stop_overdue: bool,
+    /// Steps [`StopRequests`] again; dropped with the need for it.
+    stop_timer: Option<Task<()>>,
     pending: u32,
     was_capturing: bool,
     style_sent: Option<Value>,
@@ -136,7 +140,9 @@ impl CaptionsFeed {
             entitlements_generation: None,
             scope: None,
             start_attempted: false,
-            stop_attempted: false,
+            stop: StopRequests::default(),
+            stop_overdue: false,
+            stop_timer: None,
             pending: 0,
             was_capturing: false,
             style_sent: None,
@@ -161,6 +167,11 @@ impl CaptionsFeed {
     /// `captionsCommandPending`: the switch and Retry wait for it.
     pub fn pending(&self) -> bool {
         self.pending > 0
+    }
+
+    /// Captions should be off, and the stop is taking too long.
+    pub fn stop_overdue(&self) -> bool {
+        self.stop_overdue
     }
 
     /// `cloudAiUploadGate`.
@@ -312,28 +323,46 @@ impl CaptionsFeed {
         if self.scope.as_ref() != Some(&scope) {
             self.scope = Some(scope);
             self.start_attempted = false;
-            self.stop_attempted = false;
         }
-        if !connected || self.pending() {
-            return;
-        }
-        match c::runtime_intent(
+        let intent = c::runtime_intent(
             enabled,
             suppressed,
             capturing,
             &status,
             self.start_attempted,
-            self.stop_attempted,
-        ) {
+        );
+        let can_ask = connected && !self.pending();
+        let stop = self.stop.step(
+            intent == RuntimeIntent::Stop,
+            can_ask,
+            cx.background_executor().now(),
+        );
+        // Out of touch, what the backend does isn't known.
+        let overdue = connected && stop.overdue;
+        if self.stop_overdue != overdue {
+            self.stop_overdue = overdue;
+            cx.notify();
+        }
+        self.stop_timer = stop.again_in.map(|wait| {
+            let timer = cx.background_executor().timer(wait);
+            cx.spawn(async move |entity, cx| {
+                timer.await;
+                let _ = entity.update(cx, |this, cx| this.drive(cx));
+            })
+        });
+        if !can_ask {
+            return;
+        }
+        match intent {
             RuntimeIntent::Start => {
                 self.start_attempted = true;
-                self.stop_attempted = false;
                 self.start(language, cx);
             }
             RuntimeIntent::Stop => {
                 self.start_attempted = false;
-                self.stop_attempted = true;
-                self.command(methods::STOP, Value::Null, cx);
+                if stop.ask {
+                    self.command(methods::STOP, Value::Null, cx);
+                }
             }
             RuntimeIntent::None => {}
         }
@@ -491,5 +520,195 @@ mod tests {
         );
         assert!(offline.contains("reconnecting"), "{offline}");
         assert!(!offline.contains("not-connected"), "{offline}");
+    }
+
+    /// A backend that captions and refuses the first `refusals` stops, then
+    /// stops as the real one does: the idle status goes out, then the answer.
+    mod refusing_backend {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::Message;
+        use videorc_app_core::process::BackendBootstrap;
+        use videorc_protocol::backend_proof::{ProofKey, prove_answer};
+
+        const TOKEN: &str = "11111111-2222-3333-4444-555555555555";
+        const ADMIN: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        const PID: u32 = 4242;
+        const START: u64 = 7;
+
+        pub async fn start(refusals: usize) -> (BackendBootstrap, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stops = Arc::new(AtomicUsize::new(0));
+            let counted = stops.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(serve(stream, port, refusals, counted.clone()));
+                }
+            });
+            let bootstrap = BackendBootstrap {
+                host: "127.0.0.1".into(),
+                port,
+                token: TOKEN.into(),
+                admin_token: ADMIN.into(),
+                pid: PID,
+                start: Some(START),
+                parent_pid: None,
+                managed_asset_roots: None,
+            };
+            (bootstrap, stops)
+        }
+
+        async fn serve(stream: TcpStream, port: u16, refusals: usize, stops: Arc<AtomicUsize>) {
+            let mut head = [0u8; 32];
+            while stream.peek(&mut head).await.is_ok_and(|read| read < 21) {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            if head.starts_with(b"GET /supervisor/prove") {
+                return prove(stream).await;
+            }
+            let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut sink, mut source) = socket.split();
+            let ready = json!({
+                "event": "backend.ready",
+                "payload": { "host": "127.0.0.1", "port": port, "token": TOKEN, "pid": PID }
+            });
+            let _ = sink.send(Message::text(ready.to_string())).await;
+            let mut status = json!({ "state": "live", "desiredEnabled": true });
+            while let Some(Ok(message)) = source.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let command: Value = serde_json::from_str(text.as_str()).unwrap();
+                let answer = match command["method"].as_str().unwrap_or_default() {
+                    "captions.stop" if stops.fetch_add(1, Ordering::SeqCst) < refusals => {
+                        Err(json!({ "code": "backend-busy", "message": "Not now." }))
+                    }
+                    "captions.stop" => {
+                        status = json!({ "state": "idle", "desiredEnabled": false });
+                        let event = json!({ "event": "captions.status", "payload": status });
+                        let _ = sink.send(Message::text(event.to_string())).await;
+                        Ok(status.clone())
+                    }
+                    "captions.status.get" => Ok(status.clone()),
+                    "events.setIncluded" => Ok(json!({ "included": command["params"]["events"] })),
+                    "events.setExcluded" => Ok(json!({ "excluded": command["params"]["events"] })),
+                    _ => Err(json!({ "code": "not-here", "message": "Not in this test." })),
+                };
+                let reply = match answer {
+                    Ok(payload) => json!({ "id": command["id"], "ok": true, "payload": payload }),
+                    Err(error) => json!({ "id": command["id"], "ok": false, "error": error }),
+                };
+                if sink.send(Message::text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        /// The token-free proof the client asks for before it sends a token.
+        async fn prove(mut stream: TcpStream) {
+            let mut buffer = vec![0u8; 4096];
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let field = |name: &str| -> String {
+                request
+                    .split(&format!("{name}="))
+                    .nth(1)
+                    .unwrap_or_default()
+                    .chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect()
+            };
+            let key = ProofKey::parse(&field("key")).unwrap_or(ProofKey::Renderer);
+            let token = match key {
+                ProofKey::Renderer => TOKEN,
+                ProofKey::Admin => ADMIN,
+            };
+            let proof = prove_answer(token, key, &field("challenge"), PID, Some(START));
+            let body = json!({ "pid": PID, "start": START, "proof": proof }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    }
+
+    /// Captions are off and the backend refuses to stop: the app asks again
+    /// until it does, and says so meanwhile. The refused stop used to be the
+    /// last one: the page read Off while the microphone went on to the
+    /// service.
+    #[gpui::test]
+    fn a_refused_stop_is_repeated_until_captions_are_off(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        use videorc_app_core::studio::StudioConfig;
+        use videorc_app_core::{BackendState, ClientConfig};
+
+        const REFUSALS: usize = 3;
+        cx.executor().allow_parking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let (bootstrap, stops) = runtime.block_on(refusing_backend::start(REFUSALS));
+        let (_backend, state) = tokio::sync::watch::channel(BackendState::Ready {
+            generation: 1,
+            bootstrap,
+        });
+        let (client, events) = BackendClient::start(state, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        runtime.spawn(studio.clone().drive(events));
+        let handle = runtime.handle().clone();
+        let feed = cx.new(|cx| CaptionsFeed::new(studio, handle, cx));
+
+        // The socket answers in real time; the feed's second is the test's.
+        let until = |what: &str, done: &mut dyn FnMut(&CaptionsFeed) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                cx.run_until_parked();
+                if feed.read_with(cx, |feed, _| done(feed)) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: {} asked, {:?}",
+                    stops.load(Ordering::SeqCst),
+                    feed.read_with(cx, |feed, _| (feed.status(), feed.pending()))
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let asked = |count: usize| {
+            let stops = stops.clone();
+            move |feed: &CaptionsFeed| stops.load(Ordering::SeqCst) == count && !feed.pending()
+        };
+        until("the first stop", &mut asked(1));
+        for refused in 1..=REFUSALS {
+            cx.executor().advance_clock(c::STOP_RETRY);
+            until("the stop is asked again", &mut asked(refused + 1));
+            if refused < REFUSALS {
+                until("the page says so", &mut |feed| feed.stop_overdue());
+            }
+        }
+        until("captions are off", &mut |feed| {
+            feed.status().state == "idle" && !feed.stop_overdue()
+        });
+
+        // Off: nothing more is asked.
+        cx.executor().advance_clock(c::STOP_RETRY * 5);
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(stops.load(Ordering::SeqCst), REFUSALS + 1);
     }
 }

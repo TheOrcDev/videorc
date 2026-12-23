@@ -10,6 +10,8 @@
 
 pub mod overlay;
 
+use std::time::{Duration, Instant};
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -25,6 +27,9 @@ pub const PANEL_DESCRIPTION: &str = "Turn on Live captions to put what you say o
 /// The switch's line while it is off.
 pub const OFF_HINT: &str = "Puts captions on your livestream. Your microphone is transcribed only while you record or go live.";
 pub const RETRY: &str = "Retry";
+/// The switch is off and the caption service still hears the microphone.
+pub const STILL_ON_TITLE: &str = "Captions aren't off yet";
+pub const STILL_ON_DETAIL: &str = "Your microphone is still being transcribed. Videorc keeps trying to stop it. To stop it now, mute your microphone.";
 pub const ROOM_TITLE: &str = "Host microphone only";
 pub const ROOM_DESCRIPTION: &str = "Captions and Sidekick hear your published microphone. Muting it stops speech uploads. Guests and soundboard audio are excluded. Cloud caption timing and program delivery have not been qualified.";
 pub const BLOCKER_TITLE: &str = "Captions can't go out on your next livestream";
@@ -487,20 +492,21 @@ pub enum RuntimeIntent {
 }
 
 /// `decideCaptionsRuntimeIntent`: the stored switch against the backend's
-/// intent. One attempt per toggle, session and connection, so a blocked
-/// provider never spins.
+/// intent. One start per toggle, session and connection, so a blocked
+/// provider never spins. A stop is wanted for as long as the backend still
+/// means to caption: a stop that failed leaves the microphone going to the
+/// service. [`StopRequests`] spaces the asking.
 pub fn runtime_intent(
     persisted_enabled: bool,
     suppress_for_session: bool,
     capture_active: bool,
     status: &Status,
     start_attempted: bool,
-    stop_attempted: bool,
 ) -> RuntimeIntent {
     let should_enable = persisted_enabled && !suppress_for_session;
     let backend_has_intent = status.state != "idle" || status.desired_enabled == Some(true);
     if !should_enable {
-        return if backend_has_intent && !stop_attempted {
+        return if backend_has_intent {
             RuntimeIntent::Stop
         } else {
             RuntimeIntent::None
@@ -516,6 +522,57 @@ pub fn runtime_intent(
         RuntimeIntent::None
     } else {
         RuntimeIntent::Start
+    }
+}
+
+/// How long between two `captions.stop` requests, and how long a stop may
+/// take before the page says captions aren't off yet
+/// (`CAPTIONS_STOP_RETRY_MS`).
+pub const STOP_RETRY: Duration = Duration::from_secs(1);
+
+/// What [`StopRequests::step`] decided.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StopStep {
+    /// Send `captions.stop` now.
+    pub ask: bool,
+    /// The stop is overdue: the page says so while the microphone is heard.
+    pub overdue: bool,
+    /// Step again after this long, even if nothing else changes.
+    pub again_in: Option<Duration>,
+}
+
+/// `captionsStopStep`: `captions.stop`, asked again until the backend says
+/// captions are off. One failed request used to be the last one.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StopRequests {
+    since: Option<Instant>,
+    asked: Option<Instant>,
+}
+
+impl StopRequests {
+    /// `wanted`: [`runtime_intent`] says Stop. `can_ask`: connected, and no
+    /// caption request is on its way.
+    pub fn step(&mut self, wanted: bool, can_ask: bool, now: Instant) -> StopStep {
+        if !wanted {
+            *self = Self::default();
+            return StopStep::default();
+        }
+        let left = |from: Instant| STOP_RETRY.saturating_sub(now.saturating_duration_since(from));
+        let overdue_in = left(*self.since.get_or_insert(now));
+        let ask = can_ask && self.asked.is_none_or(|asked| left(asked).is_zero());
+        if ask {
+            self.asked = Some(now);
+        }
+        StopStep {
+            ask,
+            overdue: overdue_in.is_zero(),
+            // A new connection or an answer steps again on its own.
+            again_in: [Some(overdue_in), self.asked.map(left)]
+                .into_iter()
+                .flatten()
+                .filter(|wait| !wait.is_zero())
+                .min(),
+        }
     }
 }
 
@@ -586,6 +643,9 @@ pub struct PageInputs<'a> {
     pub microphone_device: Option<&'a str>,
     /// From `overlays.layout.get`; none until it is read.
     pub placement_bottom: Option<bool>,
+    /// Captions should be off and the stop is taking too long
+    /// ([`StopStep::overdue`]).
+    pub stop_overdue: bool,
 }
 
 /// The page, decided: every word and every lock.
@@ -600,6 +660,8 @@ pub struct PageView {
     /// The switch's line: the status detail while on, the hint while off.
     pub switch_line: String,
     pub show_retry: bool,
+    /// The switch is off, and the microphone still goes to the service.
+    pub still_on: bool,
     pub room_open: bool,
     pub platform_unavailable: bool,
     pub livestream_blocker: Option<&'static str>,
@@ -673,6 +735,7 @@ pub fn page(inputs: &PageInputs<'_>) -> PageView {
         status_tone: inputs.status.tone(Some(enabled)),
         switch_line,
         show_retry,
+        still_on: !enabled && inputs.stop_overdue && inputs.status.is_active(),
         room_open: inputs.room_open,
         platform_unavailable,
         livestream_blocker,
@@ -769,6 +832,36 @@ mod tests {
         Status::of(Some(&value))
     }
 
+    /// Off reads as off only once nothing is transcribed.
+    #[test]
+    fn the_page_says_when_captions_that_are_off_still_hear_you() {
+        let gate = EntitlementGate::Allowed;
+        let still_on = |enabled: bool, state: &str, stop_overdue: bool| {
+            let capture = json!({ "captions": { "enabled": enabled } });
+            let status = status(json!({ "state": state }));
+            page(&PageInputs {
+                capture: &capture,
+                status: &status,
+                session_active: true,
+                room_open: false,
+                gate: &gate,
+                platform: "darwin",
+                microphone_device: None,
+                placement_bottom: None,
+                stop_overdue,
+            })
+            .still_on
+        };
+        assert!(still_on(false, "live", true));
+        assert!(still_on(false, "reconnecting", true));
+        // A stop on its way says nothing yet, and a stopped one never does.
+        assert!(!still_on(false, "live", false));
+        assert!(!still_on(false, "idle", true));
+        assert!(!still_on(false, "blocked", true));
+        // On, the status line already says it.
+        assert!(!still_on(true, "live", true));
+    }
+
     #[test]
     fn only_a_recording_or_livestream_offers_retry_and_holds_the_language() {
         let capture = json!({ "captions": { "enabled": true, "language": "en" } });
@@ -784,6 +877,7 @@ mod tests {
                 platform: "win32",
                 microphone_device: None,
                 placement_bottom: None,
+                stop_overdue: false,
             })
         };
 
@@ -878,30 +972,76 @@ mod tests {
     fn captions_start_with_a_session_once_and_stop_when_turned_off() {
         let idle = Status::of(None);
         assert_eq!(
-            runtime_intent(true, false, true, &idle, false, false),
+            runtime_intent(true, false, true, &idle, false),
             RuntimeIntent::Start
         );
         assert_eq!(
-            runtime_intent(true, false, true, &idle, true, false),
+            runtime_intent(true, false, true, &idle, true),
             RuntimeIntent::None
         );
         let ready = status(json!({ "state": "ready", "desiredEnabled": true }));
         assert_eq!(
-            runtime_intent(true, false, false, &ready, false, false),
+            runtime_intent(true, false, false, &ready, false),
             RuntimeIntent::None
         );
         assert_eq!(
-            runtime_intent(false, false, true, &ready, false, false),
+            runtime_intent(false, false, true, &ready, false),
             RuntimeIntent::Stop
         );
         assert_eq!(
-            runtime_intent(false, false, true, &ready, false, true),
+            runtime_intent(false, false, false, &idle, false),
             RuntimeIntent::None
         );
+    }
+
+    /// A stop that failed was never asked for again: the page read Off while
+    /// the microphone kept going to the service.
+    #[test]
+    fn a_stop_is_asked_for_until_captions_are_off() {
+        let live = status(json!({ "state": "live", "desiredEnabled": true }));
         assert_eq!(
-            runtime_intent(false, false, false, &idle, false, false),
-            RuntimeIntent::None
+            runtime_intent(false, false, true, &live, false),
+            RuntimeIntent::Stop
         );
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut stop = StopRequests::default();
+        let first = stop.step(true, true, at(0));
+        assert!(first.ask && !first.overdue);
+        assert_eq!(first.again_in, Some(STOP_RETRY));
+        // Its answer (a failure) and other news within the second ask nothing.
+        assert!(!stop.step(true, true, at(20)).ask);
+        assert!(!stop.step(true, true, at(999)).ask);
+        // Then once a second, for as long as it takes.
+        for second in 1..=60 {
+            let step = stop.step(true, true, at(second * 1000));
+            assert!(step.ask && step.overdue, "second {second}");
+            assert!(!stop.step(true, true, at(second * 1000 + 500)).ask);
+        }
+        // Off at last: nothing more is asked, and nothing wakes the app.
+        assert_eq!(stop.step(false, true, at(60_100)), StopStep::default());
+        // The next time starts over, at once.
+        let next = stop.step(true, true, at(60_200));
+        assert!(next.ask && !next.overdue);
+    }
+
+    /// A stop with no answer yet says so on the page, and asks nothing twice.
+    #[test]
+    fn a_stop_with_no_answer_is_overdue_after_a_second() {
+        let start = Instant::now();
+        let mut stop = StopRequests::default();
+        assert!(stop.step(true, true, start).ask);
+        let waiting = stop.step(true, false, start + STOP_RETRY);
+        assert!(!waiting.ask && waiting.overdue);
+        assert_eq!(waiting.again_in, None);
+        // The request failed at last: the next one goes at once.
+        assert!(stop.step(true, true, start + STOP_RETRY * 30).ask);
+        // Not connected: nothing to ask, and nothing polls.
+        let mut offline = StopRequests::default();
+        assert!(!offline.step(true, false, start).ask);
+        let later = offline.step(true, false, start + STOP_RETRY);
+        assert!(!later.ask);
+        assert_eq!(later.again_in, None);
     }
 
     #[test]

@@ -53,6 +53,8 @@ import {
   CAPTIONS_OUTPUTS_LOCK_REASON,
   CAPTIONS_OUTPUT_OPTIONS,
   CAPTIONS_PANEL_DESCRIPTION,
+  CAPTIONS_STILL_ON_DETAIL,
+  CAPTIONS_STILL_ON_TITLE,
   captionsAllowanceLabel,
   captionsOutputsDescription,
   captionsPlacementSummary,
@@ -121,6 +123,7 @@ export function CaptionsControls(): ReactElement {
   const {
     captionsCommandPending,
     captionsStatus,
+    captionsStopOverdue,
     captionsWindow,
     captureConfig,
     entitlements,
@@ -253,6 +256,12 @@ export function CaptionsControls(): ReactElement {
             </div>
           </SettingsRow>
         </FieldGroup>
+        {!captions.enabled && captionsStopOverdue && runtimeActive ? (
+          <Alert data-testid="captions-still-on" variant="warning">
+            <AlertTitle>{CAPTIONS_STILL_ON_TITLE}</AlertTitle>
+            <AlertDescription>{CAPTIONS_STILL_ON_DETAIL}</AlertDescription>
+          </Alert>
+        ) : null}
         {roomOpen && (
           <Alert>
             <AlertTitle>Host microphone only</AlertTitle>

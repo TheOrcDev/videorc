@@ -35,7 +35,8 @@ function render({
   overlayCaptions = { showOnStream: true, showInRecording: false },
   platform = 'darwin',
   burnTarget = 'stream' as CaptureConfig['captions']['burnTarget'],
-  isSessionActive = false
+  isSessionActive = false,
+  stopOverdue = false
 } = {}): string {
   const captureConfig: CaptureConfig = {
     ...defaultCaptureConfig,
@@ -49,6 +50,7 @@ function render({
   mocked.core = {
     captionsCommandPending: false,
     captionsStatus: status,
+    captionsStopOverdue: stopOverdue,
     captionsWindow: { open: false, enabled: true },
     captureConfig,
     entitlements: null,
@@ -122,6 +124,17 @@ describe('Captions page (plan 174 S3.7)', () => {
     expect(markup).not.toContain('data-variant="locked"')
     expect(disabledAttr(markup, 'role="switch"')).toBe(false)
     expect(disabledAttr(markup, 'id="caption-language"')).toBe(false)
+  })
+
+  it('says when captions that are off still hear you', () => {
+    const live = { state: 'live' } as CaptionsStatus
+    const marker = 'data-testid="captions-still-on"'
+    expect(render({ status: live, stopOverdue: true })).toContain(marker)
+    // A stop on its way says nothing yet, a stopped one never does, and on,
+    // the status line already says it.
+    expect(render({ status: live })).not.toContain(marker)
+    expect(render({ stopOverdue: true })).not.toContain(marker)
+    expect(render({ enabled: true, status: live, stopOverdue: true })).not.toContain(marker)
   })
 
   it('says the state once: no chip beside the switch, one dot while on (V-5)', () => {
