@@ -66,6 +66,9 @@ export async function startFakeCaptionService({
     assistantResponseOnNextAudio: false,
     assistantResponses: 0,
     realtimePartialProgress: false,
+    // What the next streams say instead of the canned text, one per socket. The
+    // item id stays the same on every socket, as a provider's own ids do.
+    realtimeFinals: [],
     chunkRequests: 0,
     chunkFinals: [],
     chunkFailureCode: null,
@@ -333,14 +336,16 @@ export async function startFakeCaptionService({
       }
       if (transcriptSent || !autoTranscript) return
       transcriptSent = true
-      send({ type: 'transcript-partial', id: itemId, text: provisionalFinalText, startSecond: 0 })
+      const scripted = state.realtimeFinals.shift()
+      const provisional = scripted ?? provisionalFinalText
+      send({ type: 'transcript-partial', id: itemId, text: provisional, startSecond: 0 })
       // Two finals for one item: the backend must upsert one canonical cue.
       setTimeout(
         () =>
           send({
             type: 'transcript-final',
             id: itemId,
-            text: provisionalFinalText,
+            text: provisional,
             startSecond: 0,
             endSecond: timeline.sentMs / 1000
           }),
@@ -351,7 +356,7 @@ export async function startFakeCaptionService({
           send({
             type: 'transcript-final',
             id: itemId,
-            text: finalText,
+            text: scripted ?? finalText,
             startSecond: 0,
             endSecond: timeline.sentMs / 1000
           }),
