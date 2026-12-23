@@ -28,14 +28,16 @@
 // the Library's pictures) are deleted.
 //
 // The outline is drawn as a solid block in a marker colour: a thin line blurs
-// away in H.264. It lies under the camera, which would hide a leak in the
-// finished video, so the check reads every frame of the separate Screen file
-// too. Its window keeps a readable sharing type in every pass, so that only
-// Videorc's own filter can keep it out.
+// away in H.264. It lies under the camera, which is round here: a leak shows at
+// its corners in the finished video, and whole in the separate Screen file. The
+// check reads every frame of both. The test picture carries the time it was
+// drawn, so only pictures drawn while the outline was lit count as proof. Its
+// window keeps a readable sharing type in every pass, so that only Videorc's
+// own filter can keep it out.
 //
 // - control: turned on, and never named to the capture. It must be found in
-//   the Screen file, as big as the app said, and be covered by the camera in
-//   the finished video; or the check proves nothing.
+//   the Screen file, as big as the app said, and only around the camera in the
+//   finished video; or the check proves nothing.
 // - on: turned on and lit while nothing records, then Record. Before that it
 //   is followed on another page, where no compositor runs.
 // - during: turned on in the middle of the recording.
@@ -61,18 +63,23 @@ import { promisify } from 'node:util'
 import { launchDevApp } from './lib/app-launcher.mjs'
 import {
   BLIND_SPOTS_MARKER,
+  PICTURE_CLOCK,
   PICTURE_LEVEL,
   QUIET_CAMERA,
+  drawnAt,
   expectedShare,
   grabFailures,
   judgeBlindSpotsPass,
   judgeGrabPass,
   judgeRefusedPass,
+  litSpans,
+  picturesWithin,
   placeFailures,
   samePlace,
   startPatiently,
   strangeSources,
   takeFiles,
+  uncoveredShare,
   waysOf,
   windowFailures
 } from './lib/blind-spots-capture.mjs'
@@ -92,8 +99,9 @@ const BEFORE_MS = 1500
 /** Longer than this to light up, and the clip is over. */
 const LIGHT_MS = 2000
 /**
- * Every wait four times as long, starts tried again and no pass ending the
- * others: for a slow hosted Mac whose screen belongs to nobody.
+ * Every wait four times as long, starts tried again, no pass ending the others
+ * and a Screen file that may end early: for a slow hosted Mac whose screen
+ * belongs to nobody.
  */
 const SLOW = process.env.VIDEORC_BLIND_SPOTS_CAPTURE_SLOW === '1'
 const PATIENCE = SLOW ? 4 : 1
@@ -103,7 +111,8 @@ const MAX_CLIP_MS = 7500 * PATIENCE
 const NAME = 'smoke:blind-spots-capture'
 const wait = promisify(execFile)
 
-function framesOf(file, ffmpeg) {
+/** Every frame's share of the marker, and when its picture was drawn. */
+function framesOf(file, ffmpeg, shown) {
   const { width, height } = SAMPLE
   const run = spawnSync(
     ffmpeg,
@@ -114,7 +123,50 @@ function framesOf(file, ffmpeg) {
     { maxBuffer: 1024 * 1024 * 1024 }
   )
   if (run.status !== 0) throw new Error(`ffmpeg could not read ${file}: ${run.stderr}`)
-  return readFrames(run.stdout, { ...SAMPLE, marker: BLIND_SPOTS_MARKER })
+  const read = readFrames(run.stdout, { ...SAMPLE, marker: BLIND_SPOTS_MARKER })
+  const size = width * height * 3
+  const drawn = Array.from({ length: read.frames }, (_, at) =>
+    drawnAt(run.stdout.subarray(at * size, (at + 1) * size), SAMPLE, shown)
+  )
+  return { ...read, drawn }
+}
+
+/** What a report holds of a file: numbers, never a picture. */
+const summary = ({ ratios: _ratios, drawn, moving: _moving, ...read }) => ({
+  ...read,
+  readable: drawn.filter((at) => at !== null).length,
+  pictures: new Set(drawn.filter((at) => at !== null)).size
+})
+
+/** Asks whether the outline is lit, again and again, until told to stop. */
+function watchLight(state) {
+  const answers = []
+  let last = null
+  let watching = true
+  const watched = (async () => {
+    while (watching) {
+      const asked = Date.now()
+      const now = await state().catch(() => null)
+      const lit = now?.lit === true
+      if (lit) last = now
+      answers.push({
+        asked,
+        answered: Date.now(),
+        lit,
+        why: now && { line: now.line, ...now.capture }
+      })
+      await sleep(100)
+    }
+  })()
+  return async () => {
+    watching = false
+    await watched
+    const start = answers[0]?.asked
+    const changes = answers
+      .filter(({ lit }, at) => lit !== answers[at - 1]?.lit)
+      .map(({ asked, lit, why }) => ({ atMs: asked - start, lit, ...why }))
+    return { spans: litSpans(answers), changes, last }
+  }
 }
 
 /** The video's size, or null while it can't be read yet. */
@@ -277,6 +329,7 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
   let stimulus = null
   const takes = []
   let clipEnds = null
+  let light = null
   try {
     await onlyShares(null)
     const place = testWindow ? TEST_WINDOW : stimulusWindowOptionsFromDisplayBounds(display)
@@ -287,6 +340,7 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       level: testWindow ? 0 : PICTURE_LEVEL,
       freeze: testWindow,
       withoutMagenta: true,
+      clock: testWindow ? null : PICTURE_CLOCK,
       verifyVisible: false,
       outputDirectory: stateDir,
       ffmpegPath: ffmpeg
@@ -316,9 +370,10 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     await configure({
       // FFmpeg's own grab records one file.
       separateSourceRecordings: { enabled: !grab, keepCombined: true },
-      // The marker fills the camera's box, so the camera has to as well.
+      // The marker fills the camera's box: it would show around a round one.
       layout: {
-        cameraShape: 'rectangle',
+        cameraShape: testWindow ? 'rectangle' : 'circle',
+        cameraSize: testWindow ? 'medium' : 'large',
         cameraFit: 'fill',
         // The Screen file is fitted the same way, whole.
         horizontalScreenFraming: 'fit'
@@ -383,19 +438,25 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     clipEnds = setTimeout(() => {
       command('studio-stop', { timeoutMs: 5000 }).catch(() => app.stop())
     }, MAX_CLIP_MS)
+    const shown = { display, place, nearMs: Date.now() }
+    light = watchLight(state)
     await sleep(BEFORE_MS)
     if (way === 'during') await set({ on: true })
     if (way.startsWith('look')) await set({ [way]: true })
     const lit = grab ? await state() : await lights(LIGHT_MS)
     const [windows] = await Promise.all([windowsOnScreen(), sleep(way === 'look3' ? 0 : AFTER_MS)])
-    const last = await state()
+    const now = await state()
     const setup = grab
       ? [...coverFailures(windows, place), ...grabFailures(await commandLines(), screens)]
-      : windowFailures(lit, windows, place, last)
+      : []
     if (way === 'look3') {
       await until('the outline to go by itself', async () => !(await state()).lit, 4000)
       await sleep(500)
     }
+    const { spans, changes, last: lastLit } = await light()
+    const last = grab ? now : lastLit
+    if (!grab) setup.push(...windowFailures(lit, windows, place, last))
+    else if (lastLit) setup.push('the outline was lit while FFmpeg grabbed the screen')
     const stopping = await command('studio-stop', { timeoutMs: 30000 }, 40000)
     clearTimeout(clipEnds)
     // Turned on, it outlives the recording; a look ends by itself.
@@ -411,13 +472,14 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     if (!finishedPath || !existsSync(finishedPath))
       throw new Error(`${way}: no recording at ${finishedPath}`)
     if (grab) {
-      const finished = framesOf(finishedPath, ffmpeg)
-      const { ratios: _ratios, ...read } = finished
+      const finished = framesOf(finishedPath, ffmpeg, shown)
+      const read = summary(finished)
       return {
         way,
         finished: read,
+        changes,
         window: last.window,
-        ...judgeGrabPass({ finished, last, setup })
+        ...judgeGrabPass({ finished, pictures: read.pictures, last, setup })
       }
     }
     const files = takeSiblingPaths(finishedPath)
@@ -428,27 +490,40 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       async () => existsSync(files.screen) && sizeOf(files.screen, ffprobe),
       60000
     )
-    const [screen, finished] = [files.screen, files.combined].map((file) => framesOf(file, ffmpeg))
-    const expected = expectedShare(last.status?.spots, display, video)
-    const summary = ({ ratios: _ratios, ...read }) => read
+    const [screen, finished] = [files.screen, files.combined].map((file) =>
+      framesOf(file, ffmpeg, shown)
+    )
+    const expected = expectedShare(last?.status?.spots, display, video)
+    const around = uncoveredShare(last?.status?.spots, display, sizeOf(files.combined, ffprobe))
+    const litFrames = {
+      screen: picturesWithin(screen.drawn, spans),
+      finished: picturesWithin(finished.drawn, spans)
+    }
     return {
       way,
       screen: summary(screen),
       finished: summary(finished),
+      litFrames,
       expected,
-      window: last.window,
+      around,
+      changes,
+      window: last?.window,
       ...judgeBlindSpotsPass({
         negative,
         screen,
         finished,
+        litFrames,
         expected,
-        windowNumber: last.window?.windowNumber,
-        leftOut: last.capture?.leftOut,
+        around,
+        mayEnd: SLOW,
+        windowNumber: last?.window?.windowNumber,
+        leftOut: last?.capture?.leftOut,
         setup
       })
     }
   } finally {
     clearTimeout(clipEnds)
+    await light?.()
     await app.stop().catch((error) => console.error(`stopping the app: ${error?.message}`))
     // The test picture goes last: it covers the screen until nothing captures.
     if (stimulus) await stopScreenMotionStimulus(stimulus).catch(() => undefined)
@@ -462,8 +537,8 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
  * and still follows a changed layout.
  */
 async function followsAtRest({ command, configure, state, idle }) {
-  const spotOf = (now) => now.status?.spots?.[0]?.covered
-  const seen = (now) => `${now.lit ? 'lit' : 'dark'} at ${JSON.stringify(spotOf(now) ?? null)}`
+  const spotOf = (now) => now?.status?.spots?.[0]?.covered
+  const seen = (now) => `${now?.lit ? 'lit' : 'dark'} at ${JSON.stringify(spotOf(now) ?? null)}`
   await command('open-tab', { tab: 'library' })
   // Longer than the Preview takes to rest (REST_AFTER, 1 s).
   await sleep(2500)
@@ -607,11 +682,12 @@ async function look(tools) {
 const dryLine = ({ way, pass }) =>
   `DRY ${pass ? 'good' : 'FAIL'} ${way}: the outline's window over the test picture; nothing was captured`
 
-function passLine({ way, pass, screen, finished, expected, answer, sharing }) {
+function passLine({ way, pass, screen, finished, litFrames, expected, around, answer, sharing }) {
   const said = [
     screen &&
-      `Screen file worst ${screen.worst} in ${screen.frames} frames, the app said ${expected}`,
-    finished && `finished video worst ${finished.worst} in ${finished.frames} frames`,
+      `Screen file worst ${screen.worst} in ${screen.frames} frames (${litFrames.screen} pictures drawn while lit), a leak covers ${expected}`,
+    finished &&
+      `finished video worst ${finished.worst} in ${finished.frames} frames (${litFrames ? `${litFrames.finished} pictures drawn while lit), a leak covers ${around}` : `${finished.pictures} pictures of the screen)`}`,
     sharing && `the outline's window is shared: ${sharing}`,
     answer
   ]
@@ -675,6 +751,7 @@ async function main() {
     for (const row of result.rows ?? []) console.log(`COST ${JSON.stringify(row)}`)
     console.log(result.dry ? dryLine(result) : passLine(result))
     for (const failure of result.failures) console.log(`  - ${failure}`)
+    if (result.changes) console.log(`  light: ${JSON.stringify(result.changes)}`)
     // A control that sees nothing makes the others worthless: record no more.
     if (way === 'control' && !result.pass) break
   }

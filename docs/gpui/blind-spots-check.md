@@ -63,29 +63,38 @@ control.
 `VIDEORC_BLIND_SPOTS_CAPTURE_SLOW=1` is for a slow hosted Mac only, never for
 someone's own screen: waits are four times as long, clips can last 30 seconds,
 Record is tried up to five times when the screen gives no picture in time, and a
-pass that breaks off doesn't end the others.
+pass that breaks off doesn't end the others. A Mac that can't keep up ends the
+Screen file early (plan 200 D1), often before the outline is lit; there that file
+is only judged for a leak, and the finished video has to bring the proof.
 
 A good run:
 
 ```text
-PASS control: Screen file worst 0.0…, finished video worst 0, the app said 0.0…
-PASS on: Screen file worst 0 …
-PASS during: Screen file worst 0 …
-PASS look10: Screen file worst 0 …
-PASS look3: Screen file worst 0 …
-PASS grab: finished video worst 0 …
+PASS control: Screen file worst 0.0… a leak covers 0.0…; finished video worst 0.0… a leak covers 0.0…
+PASS on: Screen file worst 0 … finished video worst 0 … pictures drawn while lit …
+PASS during: Screen file worst 0 … finished video worst 0 …
+PASS look10: Screen file worst 0 … finished video worst 0 …
+PASS look3: Screen file worst 0 … finished video worst 0 …
+PASS grab: finished video worst 0 … pictures of the screen
 PASS refused: … Turn off Blind spots, then record or go live again.
 ```
 
 - The test picture is at window level 100, just under the outline's own 101, and
   has no magenta in it: the marker is one. The test camera wears greens for the
   same reason.
-- The outline lies exactly under the camera, so the finished video would hide
-  a leak. The check reads every frame of the separate **Screen file** too: the
-  same capture, without the camera.
+- The outline lies exactly under the camera, which would hide a leak. So the
+  check paints the camera's whole box and the camera is round: a leak shows at
+  its corners in the finished video, and whole in the separate **Screen file**,
+  the same capture without the camera. Every frame of both is read.
+- The test picture carries the time it was drawn, as black and white cells. Only
+  pictures drawn while the app said the outline was lit count, and at least 10
+  are needed: a clean file from before it was lit proves nothing.
+- The `light:` line under each pass says when the outline lit and went dark, and
+  what the capture said then. It goes dark for a moment when the capture starts
+  over; that is what it should do.
 - **control** keeps the outline out of the exclusion list on purpose. It must be
-  found in the Screen file, as big as the app says, and be fully covered by the
-  camera in the finished video. That is also the proof that it is in the right
+  found in the Screen file, as big as the app says, and in the finished video
+  only at the camera's corners. That is also the proof that it is in the right
   place. If the control fails, the check stops: the rest would prove nothing.
 - **on** turns it on while nothing records. The outline must light, stay on
   another page (where the Preview rests), follow the camera to another corner
