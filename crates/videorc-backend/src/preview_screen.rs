@@ -11383,6 +11383,73 @@ mod tests {
         assert_eq!(at(&mut shared, Some(alpha), much_later), None);
     }
 
+    /// Every way the window switched to can sit, move or go away and still be
+    /// the window on air.
+    #[test]
+    fn a_switched_window_is_shown_wherever_it_goes() {
+        let alpha = (40.0, 40.0, 1280.0, 720.0);
+        let beta = (200.0, 230.0, 1280.0, 720.0);
+        let at = super::frame_capture_generation;
+        let second = Duration::from_secs(1);
+
+        // B is exactly where A is, and as large. Until the completion a frame
+        // there may be either's; from then on it is B's, however long B stays.
+        let mut shared = swap_in_flight(alpha, alpha);
+        assert_eq!(at(&mut shared, Some(alpha), Instant::now()), None);
+        let confirmed_at = confirm_capture_generation(&mut shared, 2);
+        assert_eq!(at(&mut shared, Some(alpha), confirmed_at), Some(2));
+        assert_eq!(at(&mut shared, Some(alpha), confirmed_at + second), Some(2));
+
+        // B is moved or resized: at once anywhere else, A's corner or A's size
+        // alone included, and at A's place and size once the swap settled.
+        let mut shared = swap_in_flight(beta, alpha);
+        let confirmed_at = confirm_capture_generation(&mut shared, 2);
+        for elsewhere in [
+            beta,
+            (600.0, 10.0, 1280.0, 720.0),
+            (200.0, 230.0, 900.0, 500.0),
+            (40.0, 40.0, 900.0, 500.0),
+            (41.0, 40.0, 1280.0, 720.0),
+        ] {
+            assert_eq!(
+                at(&mut shared, Some(elsewhere), confirmed_at),
+                Some(2),
+                "{elsewhere:?}"
+            );
+        }
+        assert!(shared.swap_attribution.is_some(), "the rule is still armed");
+        assert_eq!(at(&mut shared, Some(alpha), confirmed_at + second), Some(2));
+
+        // B is minimized for a minute: nothing comes. It returns at A's place.
+        let mut shared = swap_in_flight(beta, alpha);
+        let confirmed_at = confirm_capture_generation(&mut shared, 2);
+        assert_eq!(at(&mut shared, Some(beta), confirmed_at), Some(2));
+        assert_eq!(at(&mut shared, None, confirmed_at), Some(2));
+        assert_eq!(
+            at(&mut shared, Some(alpha), confirmed_at + 60 * second),
+            Some(2)
+        );
+
+        // Back to A: B's late frame stays out, and A is shown at its own place
+        // and when it is moved to B's.
+        let switched_back_at = confirmed_at + 61 * second;
+        arm_capture_generation(
+            &mut shared,
+            SwapAttribution {
+                next_generation: 3,
+                next_rect: Some(alpha),
+                previous_generation: 2,
+                previous_rect: Some(beta),
+                frames_left: 0,
+            },
+        );
+        assert_eq!(at(&mut shared, Some(beta), switched_back_at), Some(2));
+        let confirmed_at = confirm_capture_generation(&mut shared, 3);
+        assert_eq!(at(&mut shared, Some(beta), confirmed_at), None);
+        assert_eq!(at(&mut shared, Some(alpha), confirmed_at), Some(3));
+        assert_eq!(at(&mut shared, Some(beta), confirmed_at + second), Some(3));
+    }
+
     #[test]
     fn a_swap_in_place_needs_another_screencapturekit_target_on_the_same_canvas() {
         let video = VideoSettings {
