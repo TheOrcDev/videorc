@@ -7364,11 +7364,6 @@ fn streaming_handover_after(lease_seconds: Option<u64>) -> std::time::Duration {
     std::time::Duration::from_secs(seconds)
 }
 
-/// Every streaming socket this process opened: part of each transcript item's
-/// id, so an item never takes an earlier one's place when a task changes
-/// between the stream and chunks, or starts again in the same recording.
-static STREAM_SOCKETS: AtomicU64 = AtomicU64::new(0);
-
 /// The handover mint starts this long before the handover itself.
 const STREAMING_HANDOVER_PREMINT: std::time::Duration = std::time::Duration::from_secs(15);
 
