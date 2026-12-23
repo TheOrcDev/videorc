@@ -3,11 +3,8 @@
 //
 // On the GPUI app (VIDEORC_APP=gpui, C8) the renderer seams become smoke
 // commands: the consent through studio-ai-consent (the Studio reads it live,
-// so no reload) and the Listen settings read back from the backend. The run
-// then stops at a named gap: the GPUI Stream Manager has no record-only
-// composer (marker context), parity P973, so /marker can't be typed. The later
-// renderer steps (the theme captures, the Library markers dialog, P1352/P1360)
-// wait on it.
+// so no reload), the Listen settings read back from the backend, and the
+// record-only composer (parity P973) counted in the Stream Manager.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { waitForOwnedTcpListener } from './lib/live-control-recycle-smoke.mjs'
@@ -179,15 +176,15 @@ try {
   assert.ok(sessionId)
   await command('comments-window-open')
   if (gpuiApp) {
-    // A named gap, never a silent pass: GPUI has no marker context, so its
-    // Stream Manager shows no composer for a record-only session.
+    // GPUI has no marker context to ask: its Stream Manager shows the
+    // composer for a record-only session (P973), or /marker can't be typed.
     await waitFor(
       () => command('comments-window-reader-state'),
       (view) => view?.composerCount === 1,
       'Record-only composer did not become available'
     ).catch((error) => {
       throw new Error(
-        `session markers FAIL: KNOWN GAP P973: the GPUI Stream Manager has no record-only composer (Electron's marker context), so /marker can't be typed. ${error.message}`
+        `session markers FAIL: the Stream Manager shows no composer for a record-only session, so /marker can't be typed. ${error.message}`
       )
     })
   } else {
