@@ -125,7 +125,7 @@ impl ShortcutActions for StudioActions {
         }
         // Plan 283: the outline lives on GPUI's thread, as the ring light.
         if action == videorc_app_core::desktop::global_shortcuts::BLIND_SPOTS_PEEK {
-            crate::blind_spots::request_peek();
+            crate::blind_spots::request_look();
             return;
         }
         // Plan 269 S1: Focus zoom is the backend's; the key only asks it.

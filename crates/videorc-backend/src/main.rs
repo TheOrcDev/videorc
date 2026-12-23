@@ -6638,6 +6638,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "test.focusZoom.pointer"
         // Plan 283: whether the app wants to hear what the camera covers.
         | "blindSpots.set"
+        | "blindSpots.cleared"
         // Plan 274 S1: Point's settings, the Point here key, the clear, and
         // the debug utterance.
         | "point.set"
@@ -16422,6 +16423,9 @@ async fn handle_text_message_with_role(
             match serde_json::from_value::<protocol::SceneConfigParams>(command.params) {
                 Ok(params) => {
                     let scene = scene_from_capture_config(params.clone());
+                    if let Some(video) = params.video.as_ref() {
+                        state.blind_spots.canvas_is((video.width, video.height));
+                    }
                     match live_layout::commit_idle_scene_with_layout(
                         state,
                         &scene,
@@ -16616,6 +16620,17 @@ async fn handle_text_message_with_role(
                     command.id,
                     compositor::blind_spots::set(state, params.enabled),
                 ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "blindSpots.cleared" => {
+            match serde_json::from_value::<protocol::BlindSpotsClearedParams>(command.params) {
+                Ok(params) => {
+                    state.blind_spots.cleared(params.hold);
+                    ServerResponse::ok(command.id, serde_json::json!({}))
+                }
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }

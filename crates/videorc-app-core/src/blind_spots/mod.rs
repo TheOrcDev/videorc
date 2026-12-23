@@ -15,6 +15,8 @@ pub use model::{CaptureView, Model, Plan};
 pub use videorc_protocol::{BlindSpot, BlindSpotRect, BlindSpotShape, BlindSpotsStatus};
 
 pub const SET_METHOD: &str = "blindSpots.set";
+/// The app's answer to [`BlindSpotsStatus::hold`]: its outline is dark.
+pub const CLEARED_METHOD: &str = "blindSpots.cleared";
 /// The backend's event for every change.
 pub const CHANGED_EVENT: &str = "blindSpots.changed";
 /// The switch's key in `ui-local.json`; "on" or "off". Missing is off.

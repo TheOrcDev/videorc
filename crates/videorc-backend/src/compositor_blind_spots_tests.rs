@@ -12,8 +12,8 @@ use crate::compositor::*;
 use crate::focus_zoom::{FocusZoomFrame, SourcePoint};
 use crate::protocol::{
     ArrangementMode, CameraCorner, CameraFit, CameraShape, CameraSize, HorizontalScreenFraming,
-    LayoutPreset, LayoutSettings, SceneConfigParams, SourceSelection, VerticalScreenFraming,
-    VideoPreset, VideoSettings,
+    LayoutPreset, LayoutSettings, SceneConfigParams, ServerEvent, SourceSelection,
+    VerticalScreenFraming, VideoPreset, VideoSettings,
 };
 
 const PRESETS: [LayoutPreset; 10] = [
@@ -871,6 +871,16 @@ fn a_paused_picture_or_a_place_unknown_has_no_spots() {
     assert_eq!(no_camera.spots.len(), 1);
 }
 
+fn said(
+    control: &BlindSpotsControl,
+    status: BlindSpotsStatus,
+    now: Instant,
+) -> Option<BlindSpotsStatus> {
+    let mut heard = None;
+    control.say(status, now, |status| heard = Some(status));
+    heard
+}
+
 #[test]
 fn clients_hear_changes_only_and_the_last_place_always() {
     let control = BlindSpotsControl::default();
@@ -878,35 +888,35 @@ fn clients_hear_changes_only_and_the_last_place_always() {
     let at = |x: f64| tick_of(&case.clone().at(x, 0.2, 0.3, 0.3), false);
     let start = Instant::now();
     let ms = |ms| start + Duration::from_millis(ms);
-    assert_eq!(control.next(at(0.1), start), None, "off says nothing");
+    assert_eq!(said(&control, at(0.1), start), None, "off says nothing");
     assert!(control.set(true).spots.is_empty());
-    assert!(control.next(at(0.1), start).is_some());
-    assert!(control.next(at(0.1), ms(500)).is_none(), "nothing changed");
-    assert!(control.next(at(0.2), ms(600)).is_some());
-    assert!(control.next(at(0.3), ms(616)).is_none(), "too soon");
+    assert!(said(&control, at(0.1), start).is_some());
+    assert!(
+        said(&control, at(0.1), ms(500)).is_none(),
+        "nothing changed"
+    );
+    assert!(said(&control, at(0.2), ms(600)).is_some());
+    assert!(said(&control, at(0.3), ms(616)).is_none(), "too soon");
     assert_eq!(
-        control.next(at(0.3), ms(650)),
+        said(&control, at(0.3), ms(650)),
         Some(at(0.3)),
         "the last place still goes out"
     );
     // Going is never held back.
-    assert!(control.next(tick_of(&case, true), ms(651)).is_some());
-    assert!(control.next(at(0.3), ms(652)).is_some());
+    assert!(said(&control, tick_of(&case, true), ms(651)).is_some());
+    assert!(said(&control, at(0.3), ms(652)).is_some());
     // On while on keeps what it knows; off and on starts again.
     assert_eq!(control.set(true).spots.len(), 1);
     assert!(control.set(false).spots.is_empty());
-    assert_eq!(control.next(at(0.4), ms(900)), None);
+    assert_eq!(said(&control, at(0.4), ms(900)), None);
     control.set(true);
     assert!(
-        control.next(tick_of(&case, true), ms(901)).is_some(),
+        said(&control, tick_of(&case, true), ms(901)).is_some(),
         "an empty answer is an answer"
     );
 }
 
-/// The Preview's capture may leave the outline out while FFmpeg's own grab of
-/// the same screen can't.
-#[tokio::test]
-async fn a_session_that_grabs_the_display_itself_has_no_spots() {
+fn state_with_events() -> (AppState, tokio::sync::broadcast::Receiver<ServerEvent>) {
     let (sender, _) = tokio::sync::broadcast::channel(16);
     let state = AppState::new(
         "test-token".to_string(),
@@ -914,25 +924,157 @@ async fn a_session_that_grabs_the_display_itself_has_no_spots() {
         sender,
         crate::storage::Database::open_in_memory_for_tests(),
     );
-    let mut events = state.events.subscribe();
-    let case = Case::new(LayoutPreset::ScreenCamera, (960, 540), |_| {});
-    state.blind_spots.set(true);
-    let shown = state
-        .blind_spots
-        .next(tick_of(&case, false), Instant::now());
-    assert_eq!(shown.expect("told").spots.len(), 1);
-    assert!(!state.blind_spots.grabbed());
+    let events = state.events.subscribe();
+    (state, events)
+}
 
-    let grab = hold_for_display_grab(&state);
-    let told = events.try_recv().expect("told before FFmpeg starts");
+/// The Preview's capture may leave the outline out while FFmpeg's own grab of
+/// the same screen can't. It may be lit when that grab wants to start.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_grabs_the_display_waits_until_the_outline_is_dark() {
+    let (state, mut events) = state_with_events();
+    let control = &state.blind_spots;
+    let case = Case::new(LayoutPreset::ScreenCamera, (960, 540), |_| {});
+    let spots = || tick_of(&case, false);
+    control.set(true);
+    assert!(said(control, spots(), Instant::now()).is_some(), "lit");
+
+    let start = tokio::spawn({
+        let state = state.clone();
+        async move { hold_for_display_grab(&state).await }
+    });
+    let told = events.recv().await.expect("told before FFmpeg starts");
     assert_eq!(told.event, CHANGED_EVENT);
     assert_eq!(told.payload["spots"], serde_json::json!([]));
-    assert!(state.blind_spots.grabbed());
+    let hold = told.payload["hold"].as_u64().expect("a hold") as u32;
+    // A tick that began before the hold can't light it again.
+    assert_eq!(said(control, spots(), Instant::now()), None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!start.is_finished(), "FFmpeg waits for the app");
+    control.cleared(hold.wrapping_sub(1));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!start.is_finished(), "an older answer is no answer");
+    control.cleared(hold);
+    let grab = start.await.expect("joined").expect("it starts");
+
+    // Asked again meanwhile, on or off and on, the answer names the hold.
+    assert_eq!(control.set(true).hold, Some(hold));
+    control.set(false);
+    let again = control.set(true);
+    assert!(again.spots.is_empty() && again.hold == Some(hold));
     // A second one (a restart) that ends first must not end the first.
-    drop(state.blind_spots.grab());
-    assert!(state.blind_spots.grabbed());
+    drop(control.grab());
+    assert_eq!(control.set(true).hold, Some(hold));
     drop(grab);
-    assert!(!state.blind_spots.grabbed());
+    let back = said(control, spots(), Instant::now()).expect("it comes back");
+    assert!(back.hold.is_none() && back.spots.len() == 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outline_that_stays_lit_refuses_the_start() {
+    let (state, _events) = state_with_events();
+    // Off, there is nothing to wait for.
+    let off = tokio::time::Instant::now();
+    drop(hold_for_display_grab(&state).await.expect("off"));
+    assert_eq!(off.elapsed(), Duration::ZERO);
+
+    state.blind_spots.set(true);
+    let refused = hold_for_display_grab(&state).await.expect_err("no answer");
+    assert_eq!(refused.to_string(), NOT_CLEARED);
+    assert_eq!(state.blind_spots.set(true).hold, None, "the hold is over");
+
+    // Switched off while it waits: the window is gone before that is said.
+    let waiting = tokio::spawn({
+        let state = state.clone();
+        async move { hold_for_display_grab(&state).await.is_ok() }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    state.blind_spots.set(false);
+    assert!(waiting.await.expect("joined"));
+}
+
+/// On another page the Preview rests and no compositor runs, while the
+/// outline stays on the screen: the scene and the frames it needs are there.
+#[tokio::test]
+async fn it_is_followed_while_no_compositor_runs() {
+    let (state, _events) = state_with_events();
+    let case = Case::new(LayoutPreset::ScreenCamera, (960, 540), |_| {});
+    let place = |_: &SceneSource| Some(case.place);
+    state.compositor.lock().await.scene = Some(case.snapshot.clone());
+    let video = VideoSettings {
+        preset: VideoPreset::Custom,
+        width: case.frame.0,
+        height: case.frame.1,
+        fps: 30,
+        bitrate_kbps: 6000,
+    };
+    crate::preview_screen::test_install_live_screen_generation(
+        &state,
+        "screen:test:1",
+        1,
+        1,
+        &video,
+    )
+    .await;
+    state.blind_spots.set(true);
+    assert!(resting(&state).await.is_none(), "no canvas is known yet");
+    state.blind_spots.canvas_is(case.canvas);
+    let now = resting(&state).await.expect("nothing else speaks");
+    // No camera frame: its whole box is covered, as a tick without one says.
+    let mut without = tick_of(&case, false);
+    without.spots = blind_spots(
+        &DrawnScene {
+            camera: None,
+            ..case.drawn()
+        },
+        case.place,
+    );
+    assert_eq!(without.spots.len(), 1);
+    assert_eq!(status_for_tick(&now.tick(), now.paused, place), without);
+
+    // A changed layout is seen at the next look.
+    let moved = case.clone().at(0.1, 0.1, 0.4, 0.4);
+    state.compositor.lock().await.scene = Some(moved.snapshot.clone());
+    let next = resting(&state).await.expect("still nothing else");
+    let spots = status_for_tick(&next.tick(), next.paused, place).spots;
+    assert!(spots.len() == 1 && spots != without.spots);
+
+    // A capture the scene doesn't name places nothing.
+    crate::preview_screen::test_install_live_screen_generation(
+        &state,
+        "screen:test:2",
+        2,
+        2,
+        &video,
+    )
+    .await;
+    let other = resting(&state).await.expect("still nothing else");
+    assert!(
+        status_for_tick(&other.tick(), false, place)
+            .spots
+            .is_empty()
+    );
+
+    // A run, or a session that draws the program, speaks for itself.
+    let session = state.blind_spots.session_draws();
+    assert!(resting(&state).await.is_none());
+    drop(session);
+    state.compositor.lock().await.run_id = Some("run".into());
+    assert!(resting(&state).await.is_none());
+}
+
+/// Each switch-on has one follower, and it ends with it.
+#[tokio::test(start_paused = true)]
+async fn switching_off_ends_the_follower() {
+    let (state, _events) = state_with_events();
+    let refs = || Arc::strong_count(&state.blind_spots);
+    let idle = refs();
+    set(&state, true);
+    set(&state, true);
+    assert_eq!(refs(), idle + 1, "one, however often it is asked");
+    set(&state, false);
+    tokio::time::sleep(REST_EVERY * 2).await;
+    assert_eq!(refs(), idle);
 }
 
 #[test]

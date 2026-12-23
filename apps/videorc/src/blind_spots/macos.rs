@@ -252,6 +252,9 @@ impl MacPresenter {
             CATransaction::setDisableActions(true);
             panel.lines.setOpacity(0.0);
             CATransaction::commit();
+            // Out to the window server now, not at the end of this turn: a
+            // session's own grab of the screen may be waiting for it.
+            CATransaction::flush();
         }
     }
 }

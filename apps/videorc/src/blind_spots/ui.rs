@@ -1,12 +1,15 @@
 //! Blind spots' control under the Preview (plan 283), beside the ring light,
 //! Focus zoom and Point and built like theirs: the switch, and a caret that
-//! opens what it does, what it is doing now, and "Show for 3 seconds".
+//! opens what it does, what it is doing now, and three buttons: Turn on (the
+//! same switch, which then says Turn off) and the two looks.
+
+use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window,
     div, prelude::*, px,
 };
-use videorc_app_core::blind_spots::copy;
+use videorc_app_core::blind_spots::{copy, model};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::popover::Popover;
@@ -50,7 +53,21 @@ impl Panel {
         let controller = self.controller.read(cx);
         let can_show = controller.model().capture().live;
         let now = copy::status_line(controller.model(), controller.is_lit());
-        let peek = self.controller.clone();
+        let on = controller.model().is_on();
+        let switch = self.controller.clone();
+        // The switch alone always works. A look has nothing to add to an
+        // outline that stays; the line above says that it does.
+        let look = |id: &'static str, words: &'static str, time: Duration| {
+            let controller = self.controller.clone();
+            Button::new(id)
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Xs)
+                .label(words)
+                .disabled(on || !can_show)
+                .on_click(move |_, _, cx| {
+                    controller.update(cx, |controller, cx| controller.look(time, cx));
+                })
+        };
         div()
             .id("blind-spots-settings")
             .flex()
@@ -66,16 +83,32 @@ impl Panel {
             .child(line("blind-spots-what", copy::WHAT_LINE))
             .child(line("blind-spots-now", now))
             .child(
-                div().flex().child(
-                    Button::new("blind-spots-peek")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Xs)
-                        .label(copy::PEEK_BUTTON)
-                        .disabled(!can_show)
-                        .on_click(move |_, _, cx| {
-                            peek.update(cx, |controller, cx| controller.peek(cx));
-                        }),
-                ),
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("blind-spots-switch")
+                            .variant(if on {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Default
+                            })
+                            .size(ButtonSize::Xs)
+                            .label(if on { copy::TURN_OFF } else { copy::TURN_ON })
+                            .on_click(move |_, _, cx| {
+                                switch.update(cx, |controller, cx| controller.set_on(!on, cx));
+                            }),
+                    )
+                    .child(look(
+                        "blind-spots-look-long",
+                        copy::LOOK_LONG_BUTTON,
+                        model::LOOK_LONG,
+                    ))
+                    .child(look(
+                        "blind-spots-peek",
+                        copy::LOOK_SHORT_BUTTON,
+                        model::LOOK_SHORT,
+                    )),
             )
             .when(cfg!(target_os = "macos"), |content| {
                 content.child(line("blind-spots-other-apps", copy::OTHER_APPS_LINE))
@@ -111,7 +144,8 @@ impl Render for Panel {
         let content = cx.entity().downgrade();
         let popover = Popover::new("blind-spots-settings-popover")
             .open(self.open)
-            .width(320.)
+            // Wide enough for the three buttons in one row.
+            .width(380.)
             .on_open_change(move |open, _, cx| {
                 let _ = opener.update(cx, |panel, cx| {
                     panel.open = open;

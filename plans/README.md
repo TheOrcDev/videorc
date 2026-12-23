@@ -1,5 +1,9 @@
 # Implementation Plans
 
+- 2026-12-23: [Plan 283](283-blind-spots.md) changed by the owner after the
+  first version: **Turn on** (stays until turned off, recording or not),
+  **Show 10 seconds** and **Show 3 seconds**.
+
 - 2026-12-22: [Plan 283](283-blind-spots.md), the owner's pick (W71, round 3
   ideas Q443): **Blind spots**. While recording or streaming a screen (or a
   single window on macOS), Videorc draws a quiet, click-through outline on

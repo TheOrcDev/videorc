@@ -542,8 +542,6 @@ fn main() -> Result<()> {
     let sleep_guard = sleep::follow(runtime.handle(), capture_state.clone(), logger.clone());
     // Plan 263 R5: the ring light's auto-on follows the session too.
     let ring_light_capture = capture_state.clone();
-    // Plan 283: Blind spots shows while it runs.
-    let blind_spots_session = capture_state.clone();
     let permissions = Permissions::install(
         runtime.handle(),
         supervisor.restarter(),
@@ -897,11 +895,10 @@ fn main() -> Result<()> {
         // Point (plan 274): the backend holds it; the control follows.
         point::install(studio.clone(), &core_handle, cx);
         // Blind spots (plan 283): what the camera covers, outlined on the
-        // real screen while recording or live.
+        // real screen until it is turned off.
         blind_spots::install(
             paths.user_data_dir.clone(),
             studio.clone(),
-            blind_spots_session.clone(),
             &core_handle,
             cx,
         );

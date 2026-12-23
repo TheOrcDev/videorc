@@ -6,10 +6,13 @@ import {
   BLIND_SPOTS_MARKER,
   PICTURE_LEVEL,
   QUIET_CAMERA,
+  WAYS,
   expectedShare,
   judgeBlindSpotsPass,
+  judgeGrabPass,
   placeFailures,
   takeFiles,
+  waysOf,
   windowFailures
 } from './blind-spots-capture.mjs'
 import { readFrames } from './notes-capture.mjs'
@@ -227,6 +230,28 @@ test('a dry run judges the window without its light', () => {
   assert.deepEqual(placeFailures(window, [waiting, cover], picture), [])
   assert.match(placeFailures(window, [cover, waiting], picture)[0], /behind the test picture/)
   assert.match(placeFailures(null, [cover], picture)[0], /no window/)
+})
+
+test('the control always runs first', () => {
+  assert.equal(WAYS[0], 'control')
+  assert.deepEqual(waysOf(undefined), WAYS)
+  assert.deepEqual(waysOf('look3, on'), ['control', 'on', 'look3'])
+  assert.throws(() => waysOf('before'), /no such pass: before/)
+})
+
+test("FFmpeg's own grab passes only with a dark outline that was asked for", () => {
+  const last = { on: true, lit: false, cleared: 4, status: { spots: [], hold: 4 } }
+  const finished = read(clean)
+  const failures = (change, frames = finished) =>
+    judgeGrabPass({ finished: frames, last: { ...last, ...change } }).failures
+  assert.deepEqual(failures({}), [])
+  assert.match(failures({ status: { spots: [] } })[0], /did not go through the grab/)
+  assert.match(failures({ cleared: 3 })[0], /never answered hold 4/)
+  assert.match(failures({ on: false })[0], /was not on/)
+  assert.match(failures({ lit: true })[0], /is lit/)
+  const once = read(clean.map((_, step) => (step === 0 ? 80 : 0)))
+  assert.match(failures({}, once)[0], /1 of 16 frames/)
+  assert.match(failures({}, read([]))[0], /no frame/)
 })
 
 test('only the clip and its own files are deleted', () => {

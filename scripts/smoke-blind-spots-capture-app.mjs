@@ -3,21 +3,22 @@
 // the GPUI app on macOS, and lies exactly where the camera is.
 //
 //   VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED=1 \
-//   VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN=main \
+//   VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN=virtual \
 //   pnpm smoke:blind-spots-capture
 //
-// ATTENDED ONLY, as smoke:notes-capture: ScreenCaptureKit has no test display,
-// so this records a real screen of this Mac. It refuses to run without both
-// variables and never picks a screen itself (`main` is the one with the menu
-// bar; any other is screen:screencapturekit:<display id>). It lays a moving
-// test picture over that screen first (the menu bar, the Dock and 16 px at the
-// edges can show). A debug build, an isolated profile, the fixture camera and
-// no microphone.
+// ATTENDED ONLY, as smoke:notes-capture. `virtual` makes a display for the run
+// (scripts/fixtures/virtual-display.m): empty, beside the real ones, and gone
+// with it, so nobody's screen is recorded. `main` (the one with the menu bar)
+// or screen:screencapturekit:<display id> records a real screen, and needs its
+// owner's yes for that run. It refuses to run without both variables and never
+// picks a screen itself. It lays a moving test picture over the screen first
+// (the menu bar, the Dock and 16 px at the edges can show). A debug build, an
+// isolated profile, the fixture camera and no microphone.
 //
-// Exactly one clip per pass, three in all, of about six seconds: a clip is
-// stopped at MAX_CLIP_MS whatever happens and never tried again. As a pass
-// ends, also when it failed, its clip, the separate files and its whole profile
-// (which holds the Library's pictures) are deleted.
+// Exactly one clip per pass, of about six seconds: a clip is stopped at
+// MAX_CLIP_MS whatever happens and never tried again. As a pass ends, also when
+// it failed, its clip, the separate files and its whole profile (which holds
+// the Library's pictures) are deleted.
 //
 // The outline is drawn as a solid block in a marker colour: a thin line blurs
 // away in H.264. It lies under the camera, which would hide a leak in the
@@ -25,20 +26,30 @@
 // too. Its window keeps a readable sharing type in every pass, so that only
 // Videorc's own filter can keep it out.
 //
-// - before: the switch is on when the recording starts.
-// - during: it is turned on in the middle of the recording.
-// - control: never named to the capture. It must be found in the Screen file,
-//   as big as the app said, and be covered by the camera in the finished
-//   video; or the check proves nothing.
+// - control: turned on, and never named to the capture. It must be found in
+//   the Screen file, as big as the app said, and be covered by the camera in
+//   the finished video; or the check proves nothing.
+// - on: turned on and lit while nothing records, then Record. Before that it
+//   is followed on another page, where no compositor runs.
+// - during: turned on in the middle of the recording.
+// - look10, look3: shown for a moment in the middle of the recording.
+// - grab: the fallback that records the screen through FFmpeg, which can leave
+//   no window out (4K at 60 fps takes it). Lit before Record, the outline must
+//   be dark in the recording and come back after it.
 //
-// VIDEORC_BLIND_SPOTS_CAPTURE_DRY=1 stops before the screen is captured: it
-// only checks the test picture's place in the window list.
+// VIDEORC_BLIND_SPOTS_CAPTURE_ONLY=on,look3 runs some passes, always after the
+// control. VIDEORC_BLIND_SPOTS_CAPTURE_DRY=1 stops before the screen is
+// captured: it only checks the test picture's place in the window list.
+// VIDEORC_BLIND_SPOTS_CAPTURE_COST=1 records nothing and measures the CPU time
+// of a still picture with the outline off and on.
 
-import { execFile, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 import { launchDevApp } from './lib/app-launcher.mjs'
@@ -48,8 +59,10 @@ import {
   QUIET_CAMERA,
   expectedShare,
   judgeBlindSpotsPass,
+  judgeGrabPass,
   placeFailures,
   takeFiles,
+  waysOf,
   windowFailures
 } from './lib/blind-spots-capture.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
@@ -118,6 +131,39 @@ let windows: [[String: Any]] = list.map { info in
 print(String(data: try! JSONSerialization.data(withJSONObject: windows), encoding: .utf8)!)
 `)
 
+/** The display of `virtual`, for as long as the run lasts. */
+async function virtualDisplay(directory) {
+  const program = join(directory, 'virtual-display')
+  const source = fileURLToPath(new URL('./fixtures/virtual-display.m', import.meta.url))
+  await wait(
+    'cc',
+    ['-fobjc-arc', '-framework', 'Foundation', '-framework', 'CoreGraphics', source, '-o', program],
+    { timeout: 60000 }
+  )
+  const child = spawn(program, ['1920', '1080'], { stdio: ['pipe', 'pipe', 'inherit'] })
+  const id = await new Promise((answer, refuse) => {
+    createInterface({ input: child.stdout }).once('line', answer)
+    child.once('exit', (code) => refuse(new Error(`no virtual display (exit ${code})`)))
+    child.once('error', refuse)
+  })
+  return { screen: `screen:screencapturekit:${id}`, close: () => child.stdin.end() }
+}
+
+/** The CPU seconds each process has used so far. */
+function cpuSeconds(pids) {
+  const run = spawnSync('ps', ['-o', 'pid=,time=', '-p', pids.join(',')], { encoding: 'utf8' })
+  return Object.fromEntries(
+    run.stdout
+      .trim()
+      .split('\n')
+      .map((line) => line.trim().split(/\s+/))
+      .map(([pid, time]) => [
+        pid,
+        time.split(':').reduce((sum, part) => sum * 60 + Number(part), 0)
+      ])
+  )
+}
+
 /** The agreed screen: `main`, or the display its source id names. */
 const displayOf = (screen) =>
   swift(`
@@ -140,6 +186,7 @@ async function until(what, read, timeoutMs = 15000) {
 
 async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffprobe }) {
   const negative = way === 'control'
+  const grab = way === 'grab'
   // A folder of its own: it is deleted whole.
   const stateDir = join(outputDirectory, `${way}-${process.pid}`)
   const cameraDir = join(stateDir, 'camera')
@@ -158,38 +205,54 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       VIDEORC_BLIND_SPOTS_VISIBLE: '1',
       VIDEORC_BLIND_SPOTS_MARKER: '1',
       VIDEORC_BLIND_SPOTS_READABLE: '1',
-      ...(negative ? { VIDEORC_BLIND_SPOTS_NO_EXCLUSION: '1' } : {})
+      ...(negative ? { VIDEORC_BLIND_SPOTS_NO_EXCLUSION: '1' } : {}),
+      ...(grab ? { VIDEORC_RECORDING_ENCODER_BRIDGE: '0' } : {})
     }
   })
   const smoke = app.connections['preview-motion-ready']
   const command = (name, params = {}, timeoutMs = 20000) =>
     requestSmokeCommand(smoke, name, params, { timeoutMs })
   const state = () => command('blind-spots-state')
+  const set = (params) => command('blind-spots-set', params)
+  const lights = (timeoutMs) =>
+    until(
+      'the outline to light',
+      async () => {
+        const now = await state()
+        return now.lit ? now : null
+      },
+      timeoutMs
+    )
+  const configure = (config) => command('studio-capture-configure', { config })
   let stimulus = null
   const takes = []
   let clipEnds = null
   try {
     const place = stimulusWindowOptionsForSource({ id: screenId })
     if (!place) throw new Error(`the screen ${screenId} has no bounds`)
-    stimulus = await launchScreenMotionStimulus({
-      ...place,
-      driver: 'native',
-      level: PICTURE_LEVEL,
-      withoutMagenta: true,
-      verifyVisible: false,
-      outputDirectory: stateDir,
-      ffmpegPath: ffmpeg
-    })
-    await until(
-      'the test picture over the whole screen',
-      async () => coverFailures(await windowsOnScreen(), place).length === 0
-    ).catch(() => {
-      throw new Error(`${way}: the test picture does not cover the screen: nothing was captured`)
-    })
+    // The cost is that of a still screen: nothing is laid over it, and nothing
+    // is recorded.
+    if (way !== 'cost') {
+      stimulus = await launchScreenMotionStimulus({
+        ...place,
+        driver: 'native',
+        level: PICTURE_LEVEL,
+        withoutMagenta: true,
+        verifyVisible: false,
+        outputDirectory: stateDir,
+        ffmpegPath: ffmpeg
+      })
+      await until(
+        'the test picture over the whole screen',
+        async () => coverFailures(await windowsOnScreen(), place).length === 0
+      ).catch(() => {
+        throw new Error(`${way}: the test picture does not cover the screen: nothing was captured`)
+      })
+    }
     if (dry) {
       // Its window comes up clear with the switch, and is raised like the lit
       // one: everything about it but the light can be checked here.
-      await command('blind-spots-set', { on: true })
+      await set({ on: true })
       const { window } = await until('the outline to have a window', async () => {
         const now = await state()
         return now.window ? now : null
@@ -198,16 +261,15 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       return { way, dry, window, pass: failures.length === 0, failures }
     }
 
-    await command('studio-capture-configure', {
-      config: {
-        separateSourceRecordings: { enabled: true, keepCombined: true },
-        // The marker fills the camera's box, so the camera has to as well.
-        layout: {
-          cameraShape: 'rectangle',
-          cameraFit: 'fill',
-          // The Screen file is fitted the same way, whole.
-          horizontalScreenFraming: 'fit'
-        }
+    await configure({
+      // FFmpeg's own grab records one file.
+      separateSourceRecordings: { enabled: !grab, keepCombined: true },
+      // The marker fills the camera's box, so the camera has to as well.
+      layout: {
+        cameraShape: 'rectangle',
+        cameraFit: 'fill',
+        // The Screen file is fitted the same way, whole.
+        horizontalScreenFraming: 'fit'
       }
     })
     await command('select-layout-preset', { preset: 'screen-camera' })
@@ -222,14 +284,16 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       return {
         skip: 'the dev app has no Screen Recording grant (System Settings, Privacy & Security, Screen & System Audio Recording)'
       }
-    if (way !== 'during') {
-      await command('blind-spots-set', { on: true })
-      await until('the outline to know its place', async () => {
-        const now = await state()
-        return now.status?.spots?.length > 0 && now.window ? now : null
-      })
+    if (way === 'cost') return await cost({ app, command, set, lights })
+    const before = ['control', 'on', 'grab'].includes(way)
+    let idle = null
+    if (before) {
+      await set({ on: true })
+      idle = await lights(15000)
     }
-    if ((await state()).lit) throw new Error(`${way}: the outline is lit while idle`)
+    if (way === 'on') await followsAtRest({ command, configure, state, idle })
+    if (!before && (await state()).lit)
+      throw new Error(`${way}: the outline is lit before its turn`)
 
     const recording = await command('studio-record', { timeoutMs: 20000 }, 30000)
     takes.push(recording.state?.status?.outputPath)
@@ -237,21 +301,22 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       command('studio-stop', { timeoutMs: 5000 }).catch(() => app.stop())
     }, MAX_CLIP_MS)
     await sleep(BEFORE_MS)
-    if (way === 'during') await command('blind-spots-set', { on: true })
-    const lit = await until(
-      'the outline to light',
-      async () => {
-        const now = await state()
-        return now.lit ? now : null
-      },
-      LIGHT_MS
-    )
-    const [windows] = await Promise.all([windowsOnScreen(), sleep(AFTER_MS)])
+    if (way === 'during') await set({ on: true })
+    if (way.startsWith('look')) await set({ [way]: true })
+    const lit = grab ? await state() : await lights(LIGHT_MS)
+    const [windows] = await Promise.all([windowsOnScreen(), sleep(way === 'look3' ? 0 : AFTER_MS)])
     const last = await state()
-    const setup = windowFailures(lit, windows, place, last)
+    const setup = grab ? [] : windowFailures(lit, windows, place, last)
+    if (way === 'look3') {
+      await until('the outline to go by itself', async () => !(await state()).lit, 4000)
+      await sleep(500)
+    }
     const stopping = await command('studio-stop', { timeoutMs: 30000 }, 40000)
     clearTimeout(clipEnds)
-    await until('the outline to go with the recording', async () => !(await state()).lit, 5000)
+    // Turned on, it outlives the recording; a look ends by itself.
+    if (way.startsWith('look')) {
+      await until('the outline to go by itself', async () => !(await state()).lit, 12000)
+    } else await lights(10000)
     const finishedPath = await resolveFinalRecordingPath({
       started: recording.state?.status ?? {},
       stopped: stopping.state?.status ?? {},
@@ -260,6 +325,11 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     takes.push(stopping.state?.status?.outputPath, finishedPath)
     if (!finishedPath || !existsSync(finishedPath))
       throw new Error(`${way}: no recording at ${finishedPath}`)
+    if (grab) {
+      const finished = framesOf(finishedPath, ffmpeg)
+      const { ratios: _ratios, ...read } = finished
+      return { way, finished: read, window: last.window, ...judgeGrabPass({ finished, last }) }
+    }
     const files = takeSiblingPaths(finishedPath)
     // The app exports the finished video first and the separate files after it
     // (0.1 to 0.2 s, measured): there, and whole enough to read.
@@ -297,16 +367,76 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
   }
 }
 
+/**
+ * On another page the Preview rests and no compositor runs. The outline stays,
+ * and still follows a changed layout.
+ */
+async function followsAtRest({ command, configure, state, idle }) {
+  const spotOf = (now) => JSON.stringify(now.status?.spots?.[0]?.covered ?? null)
+  await command('open-tab', { tab: 'library' })
+  // Longer than the Preview takes to rest (REST_AFTER, 1 s).
+  await sleep(2500)
+  const resting = await state()
+  if (!resting.lit || spotOf(resting) !== spotOf(idle))
+    throw new Error(`on: on another page the outline is ${resting.lit ? 'elsewhere' : 'dark'}`)
+  const corner = async (cameraCorner) => {
+    await configure({ layout: { cameraCorner } })
+    return until('the outline to follow the camera', async () => {
+      const now = await state()
+      const moved = spotOf(now) !== spotOf(idle)
+      return now.lit && moved === (cameraCorner === 'top-left') ? now : null
+    })
+  }
+  await corner('top-left')
+  await corner('bottom-right')
+  await command('open-tab', { tab: 'studio' })
+  await sleep(1500)
+}
+
+/** Still picture, outline off and on, in the Studio and on another page. */
+async function cost({ app, command, set, lights }) {
+  const PHASE_MS = 12000
+  const names = spawnSync('ps', ['-axo', 'pid=,comm='], { encoding: 'utf8' }).stdout.split('\n')
+  const server = names.find((line) => line.endsWith('/WindowServer'))
+  const pids = {
+    app: app.connections['preview-motion-ready'].appPid,
+    backend: app.connections['backend-ready'].pid,
+    windowServer: Number(server?.trim().split(/\s+/)[0])
+  }
+  const known = Object.entries(pids).filter(([, pid]) => Number.isSafeInteger(pid) && pid > 1)
+  const rows = []
+  for (const [tab, on] of [
+    ['studio', false],
+    ['studio', true],
+    ['library', false],
+    ['library', true]
+  ]) {
+    await command('open-tab', { tab })
+    await set({ on })
+    if (on) await lights(15000)
+    await sleep(3000)
+    const start = cpuSeconds(known.map(([, pid]) => pid))
+    await sleep(PHASE_MS)
+    const end = cpuSeconds(known.map(([, pid]) => pid))
+    const share = known.map(([name, pid]) => [
+      name,
+      Number((((end[pid] - start[pid]) / (PHASE_MS / 1000)) * 100).toFixed(1))
+    ])
+    rows.push({ tab, on, ...Object.fromEntries(share) })
+  }
+  return { way: 'cost', rows, pass: true, failures: [] }
+}
+
 async function main() {
   if (process.platform !== 'darwin') {
     console.log(`SKIP ${NAME}: macOS only (ScreenCaptureKit)`)
     return
   }
   const agreed = process.env.VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN ?? ''
-  const named = /^(main|screen:screencapturekit:\d+)$/.test(agreed)
+  const named = /^(virtual|main|screen:screencapturekit:\d+)$/.test(agreed)
   if (process.env.VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED !== '1' || !named) {
     console.error(
-      `${NAME} records a real screen of this Mac under a moving test picture: attended only, on a Mac and screen its owner agreed to. Set VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED=1 and VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN=main or screen:screencapturekit:<display id> (docs/gpui/blind-spots-check.md).`
+      `${NAME} records a screen under a moving test picture: attended only. Set VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED=1 and VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN=virtual (a display made for the run), or main or screen:screencapturekit:<display id> for a real screen its owner agreed to (docs/gpui/blind-spots-check.md).`
     )
     process.exitCode = 1
     return
@@ -316,14 +446,27 @@ async function main() {
       join(tmpdir(), `videorc-blind-spots-capture-${Date.now()}`)
   )
   mkdirSync(outputDirectory, { recursive: true })
+  const costs = process.env.VIDEORC_BLIND_SPOTS_CAPTURE_COST === '1'
+  const ways = costs ? ['cost'] : waysOf(process.env.VIDEORC_BLIND_SPOTS_CAPTURE_ONLY)
+  const made = agreed === 'virtual' ? await virtualDisplay(outputDirectory) : null
+  try {
+    await run({ agreed: made?.screen ?? agreed, ways, costs, outputDirectory })
+  } finally {
+    made?.close()
+  }
+}
+
+async function run({ agreed, ways, costs, outputDirectory }) {
   const display = await displayOf(agreed)
   const screenId = `screen:screencapturekit:${display.id}`
   const dry = process.env.VIDEORC_BLIND_SPOTS_CAPTURE_DRY === '1'
-  console.log(
-    `${dry ? 'dry run, nothing is captured' : 'three clips of about six seconds, deleted once read'}: ${agreed} is ${screenId}, ${display.width}x${display.height}`
-  )
+  const what =
+    dry || costs
+      ? 'nothing is recorded'
+      : `${ways.length} clips of about six seconds, deleted once read`
+  console.log(`${what}: ${agreed} is ${screenId}, ${display.width}x${display.height}`)
   const results = []
-  for (const way of ['control', 'before', 'during']) {
+  for (const way of ways) {
     const result = await pass({
       way,
       dry,
@@ -338,10 +481,14 @@ async function main() {
       return
     }
     results.push(result)
+    if (result.rows) {
+      for (const row of result.rows) console.log(`COST ${JSON.stringify(row)}`)
+      continue
+    }
     console.log(
       result.dry
         ? `DRY ${result.pass ? 'good' : 'FAIL'} ${way}: the outline's window over the test picture; nothing was captured`
-        : `${result.pass ? 'PASS' : 'FAIL'} ${way}: Screen file worst ${result.screen.worst} in ${result.screen.frames} frames, finished video worst ${result.finished.worst}, the app said ${result.expected}`
+        : `${result.pass ? 'PASS' : 'FAIL'} ${way}: ${result.screen ? `Screen file worst ${result.screen.worst} in ${result.screen.frames} frames, the app said ${result.expected}; ` : ''}finished video worst ${result.finished.worst} in ${result.finished.frames} frames`
     )
     for (const failure of result.failures) console.log(`  - ${failure}`)
     // A control that sees nothing makes the others worthless: record no more.
