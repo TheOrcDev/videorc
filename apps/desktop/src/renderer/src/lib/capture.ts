@@ -3361,6 +3361,25 @@ export function sourceStandIn(
   }
 }
 
+export const WINDOWS_SCREEN_GONE = "Your screen isn't connected. Reconnect it, or choose another."
+
+/**
+ * Why a start waits when the chosen Windows screen is not there, or null.
+ * Nothing stands in for it, so the take would have no screen at all.
+ */
+export function missingWindowsScreenReason(
+  sources: SourceSelection,
+  devices: Device[]
+): string | null {
+  if (!isWindowsScreenSourceId(sources.wantedScreenId) || sources.screenId || sources.windowId)
+    return null
+  return sourceStandIn(sources, 'capture', devices)?.pickAgain
+    ? PICK_SCREEN_AGAIN
+    : WINDOWS_SCREEN_GONE
+}
+
+export const PICK_SCREEN_AGAIN = "Choose your screen again. Videorc can't tell which one it was."
+
 export function sourceSelectionChangeEvents(
   previous: SourceSelection,
   next: SourceSelection

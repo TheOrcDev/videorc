@@ -1,7 +1,7 @@
 import type { StatusTone } from '@/components/status-badge'
 import type { Device, DeviceStatus, PreviewCameraState, PreviewScreenState } from '@/lib/backend'
 import { cameraLowFrameRateLine, type CameraLowFrameRate } from '@/lib/camera-frame-rate'
-import type { SourceStandIn } from '@/lib/capture'
+import { PICK_SCREEN_AGAIN, type SourceStandIn } from '@/lib/capture'
 import { MIC_SILENT_LABEL, SOURCE_RECEIVING_LABEL, systemAudioIssueLabel } from '@/lib/state-labels'
 import type { SystemAudioSwitchView } from '@/lib/system-audio'
 
@@ -70,8 +70,6 @@ export const SCREEN_SHARE_DIALOG_PENDING_MESSAGE =
  * it this session. Said calmly, idle too: it is news, not a fault.
  */
 export const SOURCE_STAND_IN_LABEL = 'Stand-in'
-
-export const PICK_SCREEN_AGAIN = "Choose your screen again. Videorc can't tell which one it was."
 
 export function standInLine(standIn: SourceStandIn): string {
   if (standIn.pickAgain) return PICK_SCREEN_AGAIN

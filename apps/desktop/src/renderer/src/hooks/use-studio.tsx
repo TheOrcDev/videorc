@@ -330,6 +330,7 @@ import {
   layoutPresetMemoryPatch,
   layoutPresetOrientation,
   mergeSourceKind,
+  missingWindowsScreenReason,
   STORAGE_KEYS,
   streamOutputVideosForTargets,
   streamOutputVideoSettings,
@@ -16542,6 +16543,12 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       const sourceOff = sceneSourceOffBlockedReason(turnedOff)
       if (sourceOff) {
         return sourceOff
+      }
+      const missingScreen = layoutShowsScreen(config.layout)
+        ? missingWindowsScreenReason(config.sources, deviceList.devices)
+        : null
+      if (missingScreen) {
+        return missingScreen
       }
       const recordingProfileGate = intent.record
         ? videoProfileEntitlementGate({ entitlements, kind: 'recording', video: config.video })

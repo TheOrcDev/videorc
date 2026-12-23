@@ -1171,6 +1171,29 @@ pub fn scene_source_off_blocked_reason(screen: bool, camera: bool) -> Option<&'s
     }
 }
 
+/// `WINDOWS_SCREEN_GONE`.
+pub const WINDOWS_SCREEN_GONE: &str =
+    "Your screen isn't connected. Reconnect it, or choose another.";
+
+/// `missingWindowsScreenReason`: why a start waits when the chosen Windows
+/// screen is not there. Nothing stands in for it, so the take would have no
+/// screen at all.
+pub fn missing_windows_screen_reason(sources: &Value, devices: &[Device]) -> Option<&'static str> {
+    if !text_of(sources, "wantedScreenId").is_some_and(|id| is_windows_screen_source_id(&id))
+        || text_of(sources, "screenId").is_some()
+        || text_of(sources, "windowId").is_some()
+    {
+        return None;
+    }
+    let again = source_stand_in(sources, SourceKind::Capture, devices)
+        .is_some_and(|stand_in| stand_in.pick_again);
+    Some(if again {
+        PICK_SCREEN_AGAIN
+    } else {
+        WINDOWS_SCREEN_GONE
+    })
+}
+
 // ── The device picker's words (`lib/source-select-state.ts`) ────────────
 
 /// `DevicePickerCopy`.

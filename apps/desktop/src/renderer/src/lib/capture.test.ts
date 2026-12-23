@@ -33,6 +33,7 @@ import {
   legacyStreamKeyMigrationCandidates,
   loadCaptureConfig,
   mergeSourceKind,
+  missingWindowsScreenReason,
   microphonePickerDevices,
   normalizeAudioSettings,
   normalizeLayoutSettings,
@@ -3010,6 +3011,10 @@ describe('a Windows screen is one monitor, never a position (0.39.14)', () => {
       available: false
     })
     expect(wantedSourceSelection(next)).toMatchObject({ screenId: LEFT })
+    // No take without the screen it should show.
+    expect(missingWindowsScreenReason(next, rest)).toBe(
+      "Your screen isn't connected. Reconnect it, or choose another."
+    )
 
     // A scene switch during a recording changes nothing about that.
     const held = reconcileSourceSelection(next, rest, { holdStandIns: true })
@@ -3023,6 +3028,7 @@ describe('a Windows screen is one monitor, never a position (0.39.14)', () => {
       })
       expect(back.screenId).toBe(LEFT)
       expect(back.wantedScreenId).toBeUndefined()
+      expect(missingWindowsScreenReason(back, rest)).toBeNull()
     }
   })
 
@@ -3053,6 +3059,9 @@ describe('a Windows screen is one monitor, never a position (0.39.14)', () => {
       expect(next.screenId).toBeUndefined()
       expect(next.wantedScreenId).toBe(OLD_FIRST)
       expect(sourceStandIn(next, 'capture', list)?.pickAgain).toBe(true)
+      expect(missingWindowsScreenReason(next, list)).toBe(
+        "Choose your screen again. Videorc can't tell which one it was."
+      )
     }
   })
 })

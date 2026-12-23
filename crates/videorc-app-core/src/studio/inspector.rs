@@ -37,7 +37,9 @@ use super::health::{HealthTelemetry, RecentDrops};
 use super::health_page::{OPEN_HEALTH_LABEL, format_frame_rate, status_word_from_value};
 use super::remote::ProgramOverlays;
 use super::session::{SESSION_START_FAILED_TOAST_TITLE, SessionStartIntent, session_is_live};
-use super::source_selection::{scene_source_off_blocked_reason, scene_sources_turned_off};
+use super::source_selection::{
+    missing_windows_screen_reason, scene_source_off_blocked_reason, scene_sources_turned_off,
+};
 use super::transport::OPEN_DESTINATIONS_LABEL;
 use super::{StudioSnapshot, connection_blocked_reason, start_blocked_copy};
 use crate::livestream::cloud_status::CloudStatus;
@@ -408,6 +410,13 @@ fn start_source_blocked_reason(
     }
     let (screen, camera) = scene_sources_turned_off(&visual, &snapshot.sources.devices.devices);
     let (shows_screen, _) = scene_layout_shows(&visual);
+    if shows_screen
+        && let Some(sources) = snapshot.settings.capture_doc.get("sources")
+        && let Some(reason) =
+            missing_windows_screen_reason(sources, &snapshot.sources.devices.devices)
+    {
+        return Some(reason.to_string());
+    }
     if camera && !screen && shows_screen && screen_source_chosen(&visual) {
         return None;
     }
