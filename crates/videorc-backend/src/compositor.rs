@@ -2775,7 +2775,7 @@ fn apply_focus_zoom_for_tick(
     control: &crate::focus_zoom::FocusZoomControl,
     point: PointZoom,
     benchmark: bool,
-    last_screen_frame_size: Option<(u32, u32)>,
+    last_screen_content: Option<crate::frame_store::ContentPlace>,
     snapshot: Option<CompositorSceneSnapshot>,
     simulcast: Option<CompositorSceneSnapshot>,
 ) -> (
@@ -2804,9 +2804,6 @@ fn apply_focus_zoom_for_tick(
         }
         return (snapshot, simulcast);
     }
-    // Plan 269 (Neon review): a window capture fits the window into its
-    // buffer, so the pointer is placed by the last frame's size.
-    let frame_size = last_screen_frame_size;
     let now = Instant::now();
     let legs = focus_zoom_legs(
         control,
@@ -2815,7 +2812,7 @@ fn apply_focus_zoom_for_tick(
         snapshot,
         simulcast,
         now,
-        |selection| crate::focus_zoom_pointer::read_pointer(selection, frame_size),
+        |selection| crate::focus_zoom_pointer::read_pointer(selection, last_screen_content),
     );
     if legs.turned_off {
         let scene = legs
@@ -2923,7 +2920,7 @@ fn point_frame_for_tick(
     focus_zoom: &crate::focus_zoom::FocusZoomControl,
     benchmark: bool,
     capturing: bool,
-    last_screen_frame_size: Option<(u32, u32)>,
+    last_screen_content: Option<crate::frame_store::ContentPlace>,
     snapshot: Option<&CompositorSceneSnapshot>,
 ) -> (Option<crate::say_point::PointFrame>, bool) {
     let now = Instant::now();
@@ -2943,7 +2940,7 @@ fn point_frame_for_tick(
             capturing,
             now,
         },
-        |selection| crate::focus_zoom_pointer::read_pointer(selection, last_screen_frame_size),
+        |selection| crate::focus_zoom_pointer::read_pointer(selection, last_screen_content),
     );
     if result.marking_changed {
         control.tell_mark(world, now, |status| emit_point_changed(state, status));
@@ -7834,9 +7831,9 @@ impl CompositorRuntime {
     /// `source_render_edit`, which the CPU tick's Focus zoom never touches.
     /// This ticks Point and Focus zoom for one session tick, as the CPU tick
     /// does (Point first, so its Zoom look steers this tick's zoom), and
-    /// crops both legs the same way. A window capture is never placed on
-    /// Windows, so no frame size is needed. Returns Point's mark for this
-    /// tick too, which the session draws on each leg
+    /// crops both legs the same way. Windows captures whole displays only,
+    /// which fill their frame, so there is no place to pass. Returns Point's
+    /// mark for this tick too, which the session draws on each leg
     /// ([`windows_point_mark_draws`], plan 274 S5).
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn focus_zoomed_render_edit(
@@ -12547,7 +12544,7 @@ fn publish_compositor_frame(
         live_sources
             .last_screen_frame
             .as_ref()
-            .map(|frame| (frame.width, frame.height)),
+            .and_then(|frame| frame.content()),
         snapshot.as_ref(),
     );
     // Plan 269 S1: Focus zoom crops the base capture source of both legs,
@@ -12564,7 +12561,7 @@ fn publish_compositor_frame(
         live_sources
             .last_screen_frame
             .as_ref()
-            .map(|frame| (frame.width, frame.height)),
+            .and_then(|frame| frame.content()),
         snapshot,
         simulcast_snapshot,
     );
