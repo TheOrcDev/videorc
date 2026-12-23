@@ -15,6 +15,11 @@
 - **Asked by** the owner on 2026-12-22 (W70), picked from the ideas page
   "New ideas nobody else has": a real key or password is on the creator's
   screen, and viewers see a fake one in its place.
+- **S0's result, 2026-12-23: STOP on both systems.** On unseen screens the
+  built-in readers hid the whole secret in 137 of 176 cases on the Mac (78 %) and
+  67 of 176 on Windows (38 %); the rule stops under 90 %. No later slice starts.
+  The owner has the numbers and the question whether to end it here (Q452). See
+  `docs/acceptance/2026-12-23-leak-guard-s0.md`.
 - **State:** DECIDED 2026-12-22: the owner took all four recommended answers (see [Owner decisions](#owner-decisions)). Only S0, the measurement, may start. Nothing after it is built before the owner answers a second page with S0's numbers. Reviewed by Neon, see
   [Review changes](#review-changes).
 - **Base:** `origin/main` `0c94bb2b0` (2026-12-22).

@@ -82,6 +82,8 @@ by the label `leak-guard-bench` on its pull request.
 It is virtual, shared and has few cores, and as far as we know Apple's reader gets no Neural Engine
 there. A time that passes there should pass on a real Mac or PC. A time that
 fails there settles nothing. Processor time here is this process's own: work that
-the system does for it elsewhere is not in it. How well a key is found, and how
-often something harmless is covered, should not depend on the machine, but can
-depend on the system's version.
+the system does for it elsewhere is not in it. How well a key is found, and how often something harmless is covered, should not depend on the machine, but can depend on the system's version. Apple's accurate level is the exception to doubt: on the hosted Mac it found no words on whole pages, which may be the virtual graphics.
+
+## The result
+
+Stop, on both systems: `docs/acceptance/2026-12-23-leak-guard-s0.md`. The held-out set is used up: changed rules need new unseen screens.
