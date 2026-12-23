@@ -1,0 +1,406 @@
+// Plan 274 S9: reads Point's marks back from finished video, and finds the
+// spoken word in the sound the fake transcription service received.
+//
+// The ring and the Highlight's dim are measured in the picture alone: nothing
+// here asks the app what it drew. A file is judged as an ordered list of
+// marks (`marksFromFrames`), each with where it was and how long it stayed,
+// never by lining the file up with a wall clock (a recording's timeline is
+// not wall-true under load).
+//
+// The measures mirror `overlay_raster/point_ring.rs` and
+// `overlay_raster/point_highlight.rs`; a change there must change them here.
+
+/** `RING_ACCENT` in point_ring.rs. */
+export const RING_ACCENT = Object.freeze([0xff, 0xc8, 0x3d])
+/** `DIM_ALPHA` in point_highlight.rs: 40 % black, so 60 % of the light stays. */
+export const DIM_KEEPS = 1 - 102 / 255
+
+export const POINT_GATE = Object.freeze({
+  /** How far a mark may be from its spot, as a share of the canvas (plan 274 S1). */
+  maxOffset: 0.03,
+  /** Share of the ring's outline that must be in the accent colour. */
+  minRingCoverage: 0.7,
+  /** Fewer accent pixels than this share of a whole ring is no ring. */
+  minRingPixels: 0.35,
+  /** The dim outside a Highlight, as light kept, and how far off it may be. */
+  dimTolerance: 0.1,
+  /** A gap this short inside one mark is a decode or scan miss, not its end. */
+  maxGapSeconds: 0.1,
+  /** Shorter than this is still a mark: nothing is ignored for being brief. */
+  easeSeconds: 0.45
+})
+
+const scaleFor = (width, height) => Math.min(4, Math.max(0.25, Math.min(width, height) / 1080))
+
+/** The circle ring on a `width` x `height` picture. */
+export function ringSize(width, height) {
+  const scale = scaleFor(width, height)
+  return { radius: 52 * scale, stroke: Math.max(2, 4 * scale) }
+}
+
+/** The Highlight's clear box around the pointer. */
+export function highlightSize(width, height) {
+  const scale = scaleFor(width, height)
+  return { width: 360 * scale, height: 200 * scale, feather: Math.max(2, 18 * scale) }
+}
+
+/** The ring's yellow after H.264 and 4:2:0; not the test pattern's paler block. */
+export function isAccent(r, g, b) {
+  return r >= 185 && g >= 135 && g <= 226 && b <= 150 && r - b >= 80 && r - g >= 18 && g - b >= 45
+}
+
+const median = (values) => {
+  if (values.length === 0) return null
+  const sorted = [...values].sort((a, b) => a - b)
+  return sorted[sorted.length >> 1]
+}
+
+function accentPixels({ width, height, rgb }) {
+  const xs = []
+  const ys = []
+  for (let y = 0, at = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1, at += 3) {
+      if (isAccent(rgb[at], rgb[at + 1], rgb[at + 2])) {
+        xs.push(x)
+        ys.push(y)
+      }
+    }
+  }
+  return { xs, ys }
+}
+
+function accentNear(frame, x, y, reach) {
+  const { width, height, rgb } = frame
+  const x0 = Math.max(0, Math.round(x - reach))
+  const x1 = Math.min(width - 1, Math.round(x + reach))
+  const y0 = Math.max(0, Math.round(y - reach))
+  const y1 = Math.min(height - 1, Math.round(y + reach))
+  for (let py = y0; py <= y1; py += 1) {
+    for (let px = x0; px <= x1; px += 1) {
+      const at = (py * width + px) * 3
+      if (isAccent(rgb[at], rgb[at + 1], rgb[at + 2])) return true
+    }
+  }
+  return false
+}
+
+const RING_SAMPLES = 72
+
+/** Share of a circle around (cx, cy) that is drawn in the accent colour. */
+export function ringCoverage(frame, cx, cy, radius) {
+  let hits = 0
+  for (let step = 0; step < RING_SAMPLES; step += 1) {
+    const angle = (step / RING_SAMPLES) * 2 * Math.PI
+    if (accentNear(frame, cx + radius * Math.cos(angle), cy + radius * Math.sin(angle), 1))
+      hits += 1
+  }
+  return hits / RING_SAMPLES
+}
+
+/** Share of a box's outline that is drawn in the accent colour. */
+export function boxCoverage(frame, { x0, y0, x1, y1 }) {
+  let hits = 0
+  let samples = 0
+  // The corners are round: sample the straight middle 80 % of each side.
+  for (let step = 0; step <= 16; step += 1) {
+    const share = 0.1 + (0.8 * step) / 16
+    const x = x0 + (x1 - x0) * share
+    const y = y0 + (y1 - y0) * share
+    for (const [px, py] of [
+      [x, y0],
+      [x, y1],
+      [x0, y],
+      [x1, y]
+    ]) {
+      samples += 1
+      if (accentNear(frame, px, py, 2)) hits += 1
+    }
+  }
+  return hits / samples
+}
+
+/**
+ * The Point ring anywhere in a picture, or null. `kind` is `circle` (at the
+ * pointer) or `box` (around a named thing); `x` and `y` are its middle as
+ * shares of the canvas, `box` its size likewise.
+ * @param {{width:number,height:number,rgb:Uint8Array}} frame
+ */
+export function findRing(frame, gate = POINT_GATE) {
+  const { width, height } = frame
+  const { radius, stroke } = ringSize(width, height)
+  const { xs, ys } = accentPixels(frame)
+  const wholeRing = 2 * Math.PI * radius * stroke
+  if (xs.length < wholeRing * gate.minRingPixels) return null
+  // The ring is even all the way round, so its pixels' median is its middle,
+  // and a few stray pixels elsewhere don't move it.
+  const middle = [median(xs), median(ys)]
+  let best = { coverage: 0, x: middle[0], y: middle[1] }
+  const reach = Math.ceil(radius * 0.5)
+  for (const [span, step] of [
+    [reach, 3],
+    [3, 1]
+  ]) {
+    const { x: cx, y: cy } = best
+    for (let dy = -span; dy <= span; dy += step) {
+      for (let dx = -span; dx <= span; dx += step) {
+        const coverage = ringCoverage(frame, cx + dx, cy + dy, radius)
+        if (coverage > best.coverage) best = { coverage, x: cx + dx, y: cy + dy }
+      }
+    }
+  }
+  // A filled spot is no ring: inside the stroke the picture shows.
+  const hollow = ringCoverage(frame, best.x, best.y, radius * 0.7) < 0.3
+  if (hollow && best.coverage >= gate.minRingCoverage) {
+    return {
+      kind: 'circle',
+      x: best.x / width,
+      y: best.y / height,
+      coverage: best.coverage
+    }
+  }
+  const at = (values, share) => {
+    const sorted = [...values].sort((a, b) => a - b)
+    return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * share))]
+  }
+  // The outline's own extent, a stray pixel or two aside, to the middle of
+  // the stroke.
+  const box = {
+    x0: at(xs, 0.004) + stroke / 2,
+    y0: at(ys, 0.004) + stroke / 2,
+    x1: at(xs, 0.996) - stroke / 2,
+    y1: at(ys, 0.996) - stroke / 2
+  }
+  const coverage = boxCoverage(frame, box)
+  if (coverage < gate.minRingCoverage) return null
+  return {
+    kind: 'box',
+    x: (box.x0 + box.x1) / 2 / width,
+    y: (box.y0 + box.y1) / 2 / height,
+    box: { w: (box.x1 - box.x0) / width, h: (box.y1 - box.y0) / height },
+    coverage
+  }
+}
+
+function medianLight(frame, { x0, y0, x1, y1 }) {
+  const { width, height, rgb } = frame
+  const left = Math.max(0, Math.ceil(x0))
+  const right = Math.min(width - 1, Math.floor(x1))
+  const top = Math.max(0, Math.ceil(y0))
+  const bottom = Math.min(height - 1, Math.floor(y1))
+  if (right - left < 4 || bottom - top < 4) return null
+  const values = []
+  const step = Math.max(1, Math.floor(Math.min(right - left, bottom - top) / 24))
+  for (let y = top; y <= bottom; y += step) {
+    for (let x = left; x <= right; x += step) {
+      const at = (y * width + x) * 3
+      values.push(0.2126 * rgb[at] + 0.7152 * rgb[at + 1] + 0.0722 * rgb[at + 2])
+    }
+  }
+  return median(values)
+}
+
+/**
+ * How much of its light the picture keeps on each side of a Highlight box
+ * whose middle should be at (`x`, `y`): about 1 with no Highlight there,
+ * about 0.6 on all four sides with one. The strips hug the box, so a box
+ * that is off by more than its soft edge reads wrong on one side. `size`
+ * (shares of the canvas) is a named thing's box; the pointer's by default.
+ */
+export function dimAround(frame, { x, y, size }) {
+  const { width, height } = frame
+  const pointer = highlightSize(width, height)
+  const hole = size
+    ? { width: size.w * width, height: size.h * height, feather: pointer.feather }
+    : pointer
+  const [cx, cy] = [x * width, y * height]
+  const [halfWidth, halfHeight] = [hole.width / 2, hole.height / 2]
+  const inset = Math.min(hole.feather * 1.5, halfWidth * 0.4, halfHeight * 0.4)
+  const inside = medianLight(frame, {
+    x0: cx - halfWidth + inset,
+    y0: cy - halfHeight + inset,
+    x1: cx + halfWidth - inset,
+    y1: cy + halfHeight - inset
+  })
+  if (!inside) return null
+  const gap = hole.feather * 1.6
+  const depth = Math.max(60 * scaleFor(width, height), 12)
+  const strips = {
+    left: [-halfWidth - gap - depth, -halfHeight, -halfWidth - gap, halfHeight],
+    right: [halfWidth + gap, -halfHeight, halfWidth + gap + depth, halfHeight],
+    top: [-halfWidth, -halfHeight - gap - depth, halfWidth, -halfHeight - gap],
+    bottom: [-halfWidth, halfHeight + gap, halfWidth, halfHeight + gap + depth]
+  }
+  const sides = {}
+  for (const [side, [x0, y0, x1, y1]] of Object.entries(strips)) {
+    const light = medianLight(frame, { x0: cx + x0, y0: cy + y0, x1: cx + x1, y1: cy + y1 })
+    // A side past the canvas edge has nothing to dim.
+    if (light !== null) sides[side] = light / inside
+  }
+  return sides
+}
+
+/** Whether every side `dimAround` measured is a full Highlight's dim. */
+export function isHighlight(sides, gate = POINT_GATE) {
+  const kept = Object.values(sides ?? {})
+  return kept.length >= 2 && kept.every((light) => Math.abs(light - DIM_KEEPS) <= gate.dimTolerance)
+}
+
+/**
+ * What one picture shows: `ring`, a `highlight` at one of the spots a
+ * Highlight is expected at, or nothing.
+ */
+export function readMark(frame, { highlights = [], gate = POINT_GATE } = {}) {
+  const ring = findRing(frame, gate)
+  if (ring) return { look: 'circle', ...ring }
+  for (const spot of highlights) {
+    if (isHighlight(dimAround(frame, spot), gate))
+      return { look: 'highlight', x: spot.x, y: spot.y }
+  }
+  return null
+}
+
+const sameSpot = (a, b) =>
+  a.look === b.look &&
+  (a.kind ?? null) === (b.kind ?? null) &&
+  Math.abs(a.x - b.x) <= 0.02 &&
+  Math.abs(a.y - b.y) <= 0.02
+
+/**
+ * The marks of a file in the order they show, from one reading per frame
+ * (`readMark`, null for none). Every frame counts: a mark seen in a single
+ * frame is a mark.
+ */
+export function marksFromFrames(readings, { fps, gate = POINT_GATE }) {
+  const maxGap = Math.max(1, Math.round(gate.maxGapSeconds * fps))
+  const marks = []
+  readings.forEach((reading, index) => {
+    if (!reading) return
+    const last = marks.at(-1)
+    if (last && index - last.lastFrame <= maxGap + 1 && sameSpot(last.readings.at(-1), reading)) {
+      last.lastFrame = index
+      last.readings.push(reading)
+      return
+    }
+    marks.push({ firstFrame: index, lastFrame: index, readings: [reading] })
+  })
+  return marks.map(({ firstFrame, lastFrame, readings: seen }) => ({
+    look: seen[0].look,
+    ...(seen[0].kind ? { kind: seen[0].kind } : {}),
+    x: median(seen.map((one) => one.x)),
+    y: median(seen.map((one) => one.y)),
+    ...(seen[0].box
+      ? { box: { w: median(seen.map((o) => o.box.w)), h: median(seen.map((o) => o.box.h)) } }
+      : {}),
+    frames: seen.length,
+    startsAt: firstFrame / fps,
+    seconds: (lastFrame - firstFrame + 1) / fps,
+    /** The file starts or ends inside this mark. */
+    cut: firstFrame === 0 || lastFrame === readings.length - 1
+  }))
+}
+
+const describe = (mark) =>
+  `${mark.look}${mark.kind === 'box' ? ' box' : ''} at (${mark.x.toFixed(3)}, ${mark.y.toFixed(3)}) for ${mark.seconds.toFixed(2)} s`
+
+/**
+ * The marks in a file against the ones asked for, in order. Each expected
+ * mark has `name`, `look`, `x`, `y` (null: not checked), `minSeconds` and
+ * `maxSeconds`. A Clips save keeps the end of a session, so `tail: true`
+ * takes the last marks of the list and lets the first of them be cut short.
+ * Anything on the picture nobody asked for fails.
+ */
+export function judgeMarks(
+  marks,
+  expected,
+  { tail = false, minMarks = 1, gate = POINT_GATE } = {}
+) {
+  const failures = []
+  let wanted = expected
+  if (tail && marks.length <= expected.length)
+    wanted = expected.slice(expected.length - marks.length)
+  if (marks.length !== wanted.length || marks.length < Math.min(minMarks, expected.length)) {
+    failures.push(
+      `${marks.length} marks where ${tail ? `the last ${minMarks} to ${expected.length}` : expected.length} were expected: ${marks.map(describe).join('; ') || 'none'}`
+    )
+  }
+  const rows = wanted.map((want, index) => {
+    const mark = marks[index]
+    if (!mark) {
+      failures.push(`${want.name}: no mark`)
+      return { name: want.name, ok: false }
+    }
+    const before = failures.length
+    if (mark.look !== want.look) failures.push(`${want.name}: a ${mark.look}, not a ${want.look}`)
+    if (want.kind && mark.kind !== want.kind)
+      failures.push(`${want.name}: a ${mark.kind}, not a ${want.kind}`)
+    for (const axis of ['x', 'y']) {
+      if (want[axis] === null || want[axis] === undefined) continue
+      const off = Math.abs(mark[axis] - want[axis])
+      if (off > (want.maxOffset ?? gate.maxOffset))
+        failures.push(
+          `${want.name}: ${axis} is ${mark[axis].toFixed(3)}, ${(off * 100).toFixed(1)} % of the canvas from ${want[axis].toFixed(3)}`
+        )
+    }
+    const mayBeShort = mark.cut || (tail && index === 0)
+    if (!mayBeShort && mark.seconds < want.minSeconds)
+      failures.push(
+        `${want.name}: shown for ${mark.seconds.toFixed(2)} s, under ${want.minSeconds} s`
+      )
+    if (mark.seconds > want.maxSeconds)
+      failures.push(
+        `${want.name}: shown for ${mark.seconds.toFixed(2)} s, over ${want.maxSeconds} s`
+      )
+    return { name: want.name, ok: failures.length === before, ...mark }
+  })
+  return { ok: failures.length === 0, failures, rows, marks }
+}
+
+/**
+ * Finds the first speech in a stream of 16-bit mono PCM, as the fake
+ * transcription service receives it: the stream time of the first 20 ms
+ * louder than `threshold` (RMS, 0 to 1). `arm()` starts looking again.
+ */
+export function createSpeechOnset({ rate, threshold = 0.02 }) {
+  const window = Math.round(rate * 0.02)
+  let received = 0
+  let energy = 0
+  let filled = 0
+  let armed = false
+  let startedAt = null
+  let peak = 0
+  return {
+    get secondsReceived() {
+      return received / rate
+    },
+    get startedAt() {
+      return startedAt
+    },
+    /** The loudest 20 ms since `arm()`: what a failure prints. */
+    get peak() {
+      return peak
+    },
+    arm() {
+      armed = true
+      startedAt = null
+      energy = 0
+      filled = 0
+      peak = 0
+    },
+    push(bytes) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      for (let at = 0; at + 1 < bytes.byteLength; at += 2) {
+        const sample = view.getInt16(at, true) / 32768
+        received += 1
+        energy += sample * sample
+        filled += 1
+        if (filled < window) continue
+        const level = Math.sqrt(energy / filled)
+        energy = 0
+        filled = 0
+        if (!armed) continue
+        peak = Math.max(peak, level)
+        if (startedAt === null && level >= threshold) startedAt = (received - window) / rate
+      }
+    }
+  }
+}
