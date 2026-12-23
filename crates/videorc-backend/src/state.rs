@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use tokio::sync::{Notify, broadcast, watch};
 
+use crate::camera_pool::CameraPool;
 use crate::capture_health::{CaptureHealthStageLatchesSlot, new_capture_health_stage_latches_slot};
 use crate::capture_interruption::CaptureInterruptionCoordinator;
 use crate::capture_recovery::{
@@ -23,7 +24,6 @@ use crate::ffmpeg_work::FfmpegWorkCoordinator;
 use crate::live_chat::{LiveChatCoordinator, LiveChatSlot};
 use crate::live_chat_persistence::LiveChatPersistence;
 use crate::oauth::OAuthSessions;
-use crate::preview_camera::{PreviewCameraSlot, initial_preview_camera_state};
 use crate::preview_screen::{PreviewScreenSlot, initial_preview_screen_state};
 use crate::preview_surface::{PreviewSurfaceSlot, initial_preview_surface_state};
 use crate::protocol::{
@@ -1128,7 +1128,7 @@ pub struct AppState {
     pub preview_frames: broadcast::Sender<Vec<u8>>,
     pub preview_latest_frame: Arc<tokio::sync::RwLock<Option<PreviewFrame>>>,
     pub preview_metrics: Arc<tokio::sync::Mutex<PreviewMetricsState>>,
-    pub preview_camera: PreviewCameraSlot,
+    pub cameras: CameraPool,
     pub preview_screen: PreviewScreenSlot,
     /// Hide screen (plan 210 S7): the gate every screen capture publishes
     /// through. In memory only; a launch starts visible.
@@ -1563,7 +1563,7 @@ impl AppState {
             preview_frames: broadcast::channel(PREVIEW_FRAME_CHANNEL_CAPACITY).0,
             preview_latest_frame: Arc::new(tokio::sync::RwLock::new(None)),
             preview_metrics: Arc::new(tokio::sync::Mutex::new(PreviewMetricsState::default())),
-            preview_camera: Arc::new(tokio::sync::Mutex::new(initial_preview_camera_state())),
+            cameras: CameraPool::default(),
             preview_screen: Arc::new(tokio::sync::Mutex::new(initial_preview_screen_state())),
             screen_privacy: Arc::new(crate::screen_privacy::ScreenPrivacyGate::default()),
             protected_windows: Arc::new(crate::protected_windows::ProtectedWindows::default()),

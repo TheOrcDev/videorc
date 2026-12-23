@@ -834,7 +834,7 @@ pub async fn get(state: &AppState, session_id: &str) -> Result<SessionSources, S
             })
             .ok_or(SwitchError::InactiveSession)?
     };
-    let camera_slot = state.preview_camera.lock().await;
+    let camera_slot = state.cameras.lock_main().await;
     let capture_slot = state.preview_screen.lock().await;
     let compositor = state.compositor.lock().await;
     let camera = &camera_slot.status;
