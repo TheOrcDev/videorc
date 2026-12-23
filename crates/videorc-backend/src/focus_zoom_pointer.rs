@@ -55,6 +55,7 @@ pub fn availability() -> PointerPlatform {
 }
 
 /// Whether this computer can read the pointer.
+#[cfg(test)]
 pub fn platform_supported() -> bool {
     availability() == PointerPlatform::Readable
 }

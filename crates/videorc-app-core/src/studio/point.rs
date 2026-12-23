@@ -296,16 +296,19 @@ pub fn status_lines(status: Option<&PointStatus>, wayland: bool) -> Vec<String> 
         .as_ref()
         .filter(|_| !status.available)
     {
-        if wayland && reason == PLATFORM_REASON {
-            let names = if status.names_available {
-                WAYLAND_NAMES
-            } else {
-                ""
-            };
-            lines.push(format!("{WAYLAND_LINE}{names}"));
+        let words = if wayland && reason == PLATFORM_REASON {
+            WAYLAND_LINE
         } else {
-            lines.push(reason.clone());
-        }
+            reason
+        };
+        let names = if status.names_available
+            && (words == WAYLAND_LINE || reason == SHARED_WINDOW_REASON)
+        {
+            NAMES_WORK
+        } else {
+            ""
+        };
+        lines.push(format!("{words}{names}"));
     }
     if status.enabled
         && let Some(line) = hearing_line(&status.hearing)
@@ -318,10 +321,15 @@ pub fn status_lines(status: Option<&PointStatus>, wayland: bool) -> Vec<String> 
 /// The backend's reason when it can't read the pointer here.
 pub const PLATFORM_REASON: &str =
     "Point here needs the pointer, and Videorc can't read it on this computer yet.";
+/// The backend's reason over a window shared through Linux's portal, which
+/// never says where the window is.
+pub const SHARED_WINDOW_REASON: &str =
+    "Point can't find the pointer over a shared window here. Share the screen to point.";
 /// Plan 274 §2: Wayland's honest line.
 pub const WAYLAND_LINE: &str = "Wayland doesn't share where the pointer is, so \u{201c}look at this\u{201d} can't find it here.";
-/// Added where names work there (Neon review, #3279: not before).
-const WAYLAND_NAMES: &str = " Naming things works.";
+/// Added to both where names work (Neon review, #3279: not before): they
+/// need no pointer.
+const NAMES_WORK: &str = " Naming things works.";
 /// Saying it is Premium while it goes through Sidekick's listening (D5).
 pub const PREMIUM_LINE: &str = "Saying \u{201c}look at this\u{201d} is part of Videorc Premium. The Point here key works without it.";
 pub const VIEW_PREMIUM: &str = "View Premium";
@@ -418,11 +426,14 @@ impl Missed {
 
 /// Whether `status` takes the private line away before its time (Neon
 /// review, #3311): a mark came, no mark could show any more, or the backend
-/// is gone. On a computer whose pointer can't be read names still mark.
+/// is gone. Where only the pointer is missing names still mark.
 pub fn ends_missed(status: Option<&PointStatus>) -> bool {
     status.is_none_or(|status| {
-        let names_can_mark =
-            status.available || status.unavailable_reason.as_deref() == Some(PLATFORM_REASON);
+        let names_can_mark = status.available
+            || matches!(
+                status.unavailable_reason.as_deref(),
+                Some(PLATFORM_REASON | SHARED_WINDOW_REASON)
+            );
         status.marking || !names_can_mark
     })
 }
@@ -678,6 +689,18 @@ mod tests {
                 "Wayland doesn't share where the pointer is, so \u{201c}look at this\u{201d} can't find it here. Naming things works."
             ]
         );
+        // A window shared on Linux: where to point instead, on any session.
+        let mut window = ready(json!({ "on": false }));
+        window.available = false;
+        window.unavailable_reason = Some(SHARED_WINDOW_REASON.into());
+        assert_eq!(status_lines(Some(&window), false), [SHARED_WINDOW_REASON]);
+        window.names_available = true;
+        assert_eq!(
+            status_lines(Some(&window), false),
+            [
+                "Point can't find the pointer over a shared window here. Share the screen to point. Naming things works."
+            ]
+        );
         // Point off: no line about hearing.
         let mut off = premium.clone();
         off.enabled = false;
@@ -797,8 +820,9 @@ mod tests {
         assert!(ends_missed(Some(&cannot(
             "Point is off while the screen is hidden."
         ))));
-        // Wayland: only the key needs the pointer.
+        // Wayland and a shared window: only the pointer is missing.
         assert!(!ends_missed(Some(&cannot(PLATFORM_REASON))));
+        assert!(!ends_missed(Some(&cannot(SHARED_WINDOW_REASON))));
 
         let names = PointPrefs {
             enabled: true,
