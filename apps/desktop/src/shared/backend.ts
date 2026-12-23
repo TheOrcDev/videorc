@@ -472,6 +472,11 @@ export interface Device {
   height?: number
   /** Plan 263 R3: cameras only, the computer's built-in camera. */
   builtin?: boolean
+  /**
+   * Windows displays only: the one monitor this computer ever had, so a screen
+   * ID saved before 0.39.14 (by position) can only mean this one.
+   */
+  onlyKnownDisplay?: boolean
 }
 
 export interface DeviceList {

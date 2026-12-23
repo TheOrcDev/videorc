@@ -20,6 +20,9 @@ use crate::studio::capture_config::{
 };
 use crate::studio::js_value::{get, json_parse, list_format, stored_text, string, truthy};
 use crate::studio::preview_scene::{layout_preset_needs_camera, layout_preset_needs_screen};
+use crate::studio::source_selection::{
+    is_old_windows_screen_source_id, is_windows_screen_source_id,
+};
 
 /// `SCENE_LIBRARY_KEY`.
 pub const SCENE_LIBRARY_KEY: &str = "videorc.scene-presets.v1";
@@ -629,13 +632,22 @@ pub fn same_scene_visual(a: &Value, b: &Value) -> bool {
 }
 
 /// `findRememberedSource`: a display's UUID first (it outlives the id macOS
-/// gives it), then the id, then the name (and 0.18.0's iPhone tag).
+/// gives it), then the id, then the name (and 0.18.0's iPhone tag). A Windows
+/// screen is found by its id alone, which is its monitor's: names repeat.
 pub fn find_remembered_source<'a>(
     source_id: Option<&str>,
     source_name: Option<&str>,
     devices: &[&'a Device],
     display_uuid: Option<&str>,
 ) -> Option<&'a Device> {
+    if let Some(id) = source_id.filter(|id| is_windows_screen_source_id(id)) {
+        return devices.iter().copied().find(|device| {
+            device.id == id
+                || (is_old_windows_screen_source_id(id)
+                    && is_windows_screen_source_id(&device.id)
+                    && device.only_known_display == Some(true))
+        });
+    }
     let display_uuid = display_uuid.filter(|uuid| !uuid.is_empty());
     if let Some(uuid) = display_uuid
         && let Some(display) = devices
@@ -656,6 +668,7 @@ pub fn find_remembered_source<'a>(
     let name = source_name.map(str::trim).filter(|name| !name.is_empty())?;
     candidates
         .iter()
+        .filter(|device| !is_windows_screen_source_id(&device.id))
         .find(|device| device.name.trim() == name)
         .or_else(|| {
             candidates.iter().find(|device| {
@@ -720,7 +733,9 @@ pub fn scene_display_refresh(
     let display = scene_display(sources, devices)?;
     let same = match source_str(sources, "screenUuid") {
         Some(uuid) => display.display_uuid.as_deref() == Some(uuid),
-        None => source_str(sources, "screenId") == Some(display.id.as_str()),
+        // An old Windows ID is only ever found as the monitor it must mean.
+        None => source_str(sources, "screenId")
+            .is_some_and(|id| id == display.id || is_old_windows_screen_source_id(id)),
     };
     let unchanged = source_str(sources, "screenId") == Some(display.id.as_str())
         && string(get(Some(sources), "screenName")) == Some(display.name.as_str())

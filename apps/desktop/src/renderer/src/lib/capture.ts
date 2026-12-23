@@ -2692,6 +2692,16 @@ export function findRememberedSource(
   devices: readonly Device[],
   displayUuid?: string
 ): Device | undefined {
+  // A Windows screen is found by its id alone, which is its monitor's: names
+  // repeat, and "Display 1" is only a place in the list.
+  if (sourceId && isWindowsScreenSourceId(sourceId)) {
+    const old = isOldWindowsScreenSourceId(sourceId)
+    return devices.find(
+      (device) =>
+        device.id === sourceId ||
+        (old && isWindowsScreenSourceId(device.id) && device.onlyKnownDisplay === true)
+    )
+  }
   // Plan 213 F1: a display's UUID outlives the id macOS gives it, so it
   // decides first; a match under another id is the same display. A display
   // with another UUID is another display, whatever its id or name.
@@ -2715,7 +2725,9 @@ export function findRememberedSource(
   }
 
   return (
-    candidates.find((device) => device.name.trim() === normalizedName) ??
+    candidates.find(
+      (device) => !isWindowsScreenSourceId(device.id) && device.name.trim() === normalizedName
+    ) ??
     // 0.18.0 saved this tag even when the name already said iPhone. Keep
     // those picks working after an id change, behind id and exact-name matches.
     candidates.find(
@@ -2729,10 +2741,24 @@ function sourceIdentityFor(device: Device | undefined): { id?: string; name?: st
   return { id: device?.id, name: device?.name }
 }
 
+/**
+ * A screen the Windows backend captures by its monitor. Such a pick is that one
+ * monitor: never another one with its name or its place in the list, and
+ * nothing stands in for it.
+ */
+export function isWindowsScreenSourceId(sourceId: string | undefined): boolean {
+  return sourceId?.startsWith('screen:dxgi:') === true
+}
+
+/** Saved before 0.39.14, by the place in the list instead of the monitor. */
+export function isOldWindowsScreenSourceId(sourceId: string | undefined): boolean {
+  return isWindowsScreenSourceId(sourceId) && sourceId?.startsWith('screen:dxgi:monitor:') === false
+}
+
 export function isNativeScreenSourceId(sourceId: string | undefined): boolean {
   return (
     sourceId?.startsWith('screen:screencapturekit:') === true ||
-    sourceId?.startsWith('screen:dxgi:') === true ||
+    isWindowsScreenSourceId(sourceId) ||
     sourceId === 'screen:gdigrab:desktop'
   )
 }
@@ -3093,6 +3119,7 @@ export function reconcileSourceSelection(
     // ever saved (`wantedSourceSelection`).
     const pick = wantedCapture(nextSources)
     const usingId = nextSources.windowId ?? nextSources.screenId
+    const windowsScreen = pick.kind === 'screen' && isWindowsScreenSourceId(pick.id)
     const heldStandIn =
       options.holdStandIns && pick.standIn
         ? selectableCaptureDevices.find((device) => device.id === usingId)
@@ -3105,10 +3132,13 @@ export function reconcileSourceSelection(
         selectableCaptureDevices.filter((device) => device.kind === pick.kind),
         pick.displayUuid
       )
-    const holdingCapture = options.holdStandIns && pick.standIn
+    // A missing Windows screen has no stand-in to hold: it comes back where it
+    // was, in a session too.
+    const holdingCapture =
+      options.holdStandIns && pick.standIn && !(windowsScreen && usingId === undefined)
     const selectedCapture = holdingCapture
       ? selectableCaptureDevices.find((device) => device.id === usingId)
-      : (rememberedCapture ?? defaultCaptureDevice)
+      : (rememberedCapture ?? (windowsScreen ? undefined : defaultCaptureDevice))
     const standIn = holdingCapture || (!rememberedCapture && Boolean(pick.id || pick.name))
     // Plan 213 F1: a display found by its UUID under a new id takes that id,
     // silently; it is the same display.
@@ -3298,6 +3328,11 @@ export interface SourceStandIn {
   /** The stand-in's name; absent when nothing stands in (the slot is empty). */
   usingName?: string
   available?: boolean
+  /**
+   * The pick is an old Windows screen ID that more than one monitor could mean:
+   * only the streamer can say which.
+   */
+  pickAgain?: boolean
 }
 
 export function sourceStandIn(
@@ -3317,7 +3352,13 @@ export function sourceStandIn(
       pick.displayUuid
     )
   )
-  return { kind: pick.kind, wantedName: pick.name, usingName, available }
+  return {
+    kind: pick.kind,
+    wantedName: pick.name,
+    usingName,
+    available,
+    ...(!available && isOldWindowsScreenSourceId(pick.id) ? { pickAgain: true } : {})
+  }
 }
 
 export function sourceSelectionChangeEvents(

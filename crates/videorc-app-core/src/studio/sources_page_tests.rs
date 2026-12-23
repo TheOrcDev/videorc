@@ -236,6 +236,7 @@ fn a_stand_in_explains_itself_idle_too() {
         wanted_name: Some("Brio".into()),
         using_name: Some("FaceTime HD Camera".into()),
         available: false,
+        pick_again: false,
     };
     let quiet = camera(VideoStatusInput {
         selected: true,

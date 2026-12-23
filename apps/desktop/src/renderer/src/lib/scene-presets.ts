@@ -9,6 +9,7 @@ import type {
 import {
   defaultCaptureConfig,
   findRememberedSource,
+  isOldWindowsScreenSourceId,
   layoutPresetNeedsCamera,
   layoutPresetNeedsScreen,
   normalizeLayoutSettings,
@@ -501,7 +502,8 @@ export function sceneDisplayRefresh(
   if (!display) return null
   const same = sources.screenUuid
     ? display.displayUuid === sources.screenUuid
-    : display.id === sources.screenId
+    : // An old Windows id is only ever found as the monitor it must mean.
+      display.id === sources.screenId || isOldWindowsScreenSourceId(sources.screenId)
   if (
     !same ||
     (display.id === sources.screenId &&

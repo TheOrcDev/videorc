@@ -746,3 +746,28 @@ describe('a saved scene finds its display by UUID first (plan 213 F1)', () => {
     })
   })
 })
+
+describe("a saved scene's Windows screen (0.39.14)", () => {
+  const LEFT = 'screen:dxgi:monitor:00112233445566778899aabbccddeeff'
+  const RIGHT = 'screen:dxgi:monitor:ffeeddccbbaa99887766554433221100'
+  const right: Device = { id: RIGHT, name: 'Display 1', kind: 'screen', status: 'available' }
+
+  it('finds its monitor or none, never the one with its name', () => {
+    const sources: VisualSources = { screenId: LEFT, screenName: 'Display 1' }
+    expect(sceneDisplay(sources, [right])).toBeUndefined()
+    expect(sceneDisplay(sources, [right, { ...right, id: LEFT }])?.id).toBe(LEFT)
+  })
+
+  it('an old position is rewritten only when one monitor was ever here', () => {
+    const old: VisualSources = {
+      screenId: 'screen:dxgi:00000000000003f1:0',
+      screenName: 'Display 1'
+    }
+    expect(sceneDisplayRefresh(old, [right])).toBeNull()
+    expect(sceneDisplayRefresh(old, [{ ...right, onlyKnownDisplay: true }])).toEqual({
+      screenId: RIGHT,
+      screenName: 'Display 1',
+      screenUuid: undefined
+    })
+  })
+})

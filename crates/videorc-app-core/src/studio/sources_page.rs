@@ -244,7 +244,7 @@ pub fn video_source_status(input: &VideoStatusInput<'_>) -> Option<SourceStatus>
         None => {
             Some(SourceStatus::new(copy::STAND_IN, ChipTone::Neutral).hint(stand_in_line(stand_in)))
         }
-        Some(status) if status.hint.is_some() => Some(status),
+        Some(status) if status.hint.is_some() && !stand_in.pick_again => Some(status),
         Some(status) => Some(status.hint(stand_in_line(stand_in))),
     }
 }

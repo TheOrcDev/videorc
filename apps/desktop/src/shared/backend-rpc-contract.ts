@@ -1459,6 +1459,8 @@ const deviceSchema = objectSchema(
     displayUuid: optionalText,
     // Plan 263 R3: cameras only, the computer's built-in camera.
     builtin: optionalSchema(booleanSchema),
+    // Windows displays only: what an old position-based screen ID must mean.
+    onlyKnownDisplay: optionalSchema(booleanSchema),
     id: boundedString,
     name: boundedString,
     kind: enumSchema(['screen', 'window', 'camera', 'microphone', 'system-audio']),

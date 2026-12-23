@@ -71,7 +71,10 @@ export const SCREEN_SHARE_DIALOG_PENDING_MESSAGE =
  */
 export const SOURCE_STAND_IN_LABEL = 'Stand-in'
 
+export const PICK_SCREEN_AGAIN = "Choose your screen again. Videorc can't tell which one it was."
+
 export function standInLine(standIn: SourceStandIn): string {
+  if (standIn.pickAgain) return PICK_SCREEN_AGAIN
   const noun = standIn.kind === 'camera' ? 'camera' : standIn.kind
   const wanted = standIn.wantedName?.trim() || `Your ${noun}`
   const missing = standIn.available
@@ -127,7 +130,9 @@ export function videoSourceStatus(input: {
   // do (permission, not found, failed) keeps its place.
   if (!status)
     return { label: SOURCE_STAND_IN_LABEL, tone: 'neutral', hint: standInLine(input.standIn) }
-  return status.hint ? status : { ...status, hint: standInLine(input.standIn) }
+  return status.hint && !input.standIn.pickAgain
+    ? status
+    : { ...status, hint: standInLine(input.standIn) }
 }
 
 function pipelineSourceStatus(

@@ -56,6 +56,19 @@ pub fn is_native_screen_source_id(id: &str) -> bool {
         || id == "screen:gdigrab:desktop"
 }
 
+/// `isWindowsScreenSourceId`: a screen the Windows backend captures by its
+/// monitor. Such a pick is that one monitor: never another one with its name
+/// or its place in the list, and nothing stands in for it.
+pub fn is_windows_screen_source_id(id: &str) -> bool {
+    id.starts_with("screen:dxgi:")
+}
+
+/// `isOldWindowsScreenSourceId`: saved before 0.39.14, by the place in the
+/// list instead of the monitor.
+pub fn is_old_windows_screen_source_id(id: &str) -> bool {
+    is_windows_screen_source_id(id) && !id.starts_with("screen:dxgi:monitor:")
+}
+
 /// `isNativeWindowSourceId`.
 pub fn is_native_window_source_id(id: &str) -> bool {
     id.starts_with("window:screencapturekit:")
@@ -603,7 +616,13 @@ pub fn reconcile_source_selection(
     } else {
         let pick = wanted_capture(&sources_value);
         let using_id = field("windowId").or_else(|| field("screenId"));
-        let holding = options.hold_stand_ins && pick.stand_in;
+        let windows_screen = pick.kind == DeviceKind::Screen
+            && pick.id.as_deref().is_some_and(is_windows_screen_source_id);
+        let default_capture = default_capture.filter(|_| !windows_screen);
+        // A missing Windows screen has no stand-in to hold: it comes back
+        // where it was, in a session too.
+        let holding =
+            options.hold_stand_ins && pick.stand_in && !(windows_screen && using_id.is_none());
         let held = holding
             .then(|| {
                 selectable
@@ -881,6 +900,9 @@ pub struct SourceStandIn {
     pub wanted_name: Option<String>,
     pub using_name: Option<String>,
     pub available: bool,
+    /// The pick is an old Windows screen ID that more than one monitor could
+    /// mean: only the streamer can say which.
+    pub pick_again: bool,
 }
 
 /// `sourceStandIn`.
@@ -915,14 +937,26 @@ pub fn source_stand_in(
     .is_some();
     Some(SourceStandIn {
         kind: pick.kind,
+        pick_again: !available
+            && pick
+                .id
+                .as_deref()
+                .is_some_and(is_old_windows_screen_source_id),
         wanted_name: pick.name,
         using_name,
         available,
     })
 }
 
+/// `PICK_SCREEN_AGAIN`.
+pub const PICK_SCREEN_AGAIN: &str =
+    "Choose your screen again. Videorc can't tell which one it was.";
+
 /// `standInLine`: "Studio Display isn't connected · using Built-in Display".
 pub fn stand_in_line(stand_in: &SourceStandIn) -> String {
+    if stand_in.pick_again {
+        return PICK_SCREEN_AGAIN.to_string();
+    }
     let noun = match stand_in.kind {
         DeviceKind::Camera => "camera",
         DeviceKind::Window => "window",
