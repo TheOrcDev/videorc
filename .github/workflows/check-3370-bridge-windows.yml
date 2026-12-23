@@ -1,0 +1,104 @@
+# Throwaway check for PR #3370 (branch check/3370-bridge-windows, never merged):
+# the bridge's own tests on Windows, the loopback test 25 times, and
+# smoke:agent-mcp against the dev app. Fixture devices only, no secrets.
+name: 'Check 3370: bridge on Windows'
+
+on:
+  push:
+    branches: [check/3370-bridge-windows]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-3370-bridge-windows
+  cancel-in-progress: true
+
+jobs:
+  bridge:
+    name: Bridge tests 25x and agent smoke
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Only this workflow file differs from the PR's commit
+        shell: pwsh
+        run: |
+          $parent = git rev-parse HEAD^
+          $files = git diff --name-only HEAD^ HEAD
+          Write-Host "PR commit: $parent; changed here: $files"
+          if ($parent -ne '85b38b3e4699b4575a1ea2c77d7147d3001ae1dc') { throw 'wrong parent' }
+          if ("$files" -ne '.github/workflows/check-3370-bridge-windows.yml') { throw 'more than the workflow changed' }
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - name: Bridge tests once, then the loopback test 25 times
+        id: tests
+        shell: pwsh
+        env:
+          RUST_MIN_STACK: '8388608'
+        run: |
+          cargo test --locked -p videorc-backend --bin videorc-mcp
+          if ($LASTEXITCODE -ne 0) { throw "bridge tests failed with exit code $LASTEXITCODE" }
+          $test = 'loopback_http_handles_chunked_eof_crlf_and_timeouts'
+          $name = cargo test --locked -p videorc-backend --bin videorc-mcp -- --list --format terse |
+            Where-Object { $_ -match "$test`: test$" } | ForEach-Object { $_ -replace ': test$', '' }
+          if (@($name).Count -ne 1) { throw "expected one test named $test, found: $name" }
+          for ($pass = 1; $pass -le 25; $pass++) {
+            $result = cargo test --locked -p videorc-backend --bin videorc-mcp -- --exact $name 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            if ($code -ne 0 -or $result -notmatch 'test result: ok\. 1 passed') {
+              Write-Host $result
+              throw "loopback pass $pass/25 failed with exit code $code"
+            }
+            Write-Host "loopback pass $pass/25 ok"
+          }
+
+      - name: Set up pnpm
+        if: ${{ !cancelled() }}
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+
+      - name: Set up Node
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+
+      - name: Install dependencies and the pinned FFmpeg
+        id: deps
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm ffmpeg:fetch:windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Debug build of the backend and the bridge
+        id: build
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+
+      - name: 'Smoke: agent MCP through the bridge'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm smoke:agent-mcp
+        env:
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}\agent-mcp
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}\vendor\ffmpeg\windows-x64\bin\ffmpeg.exe
+          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}\vendor\ffmpeg\windows-x64\bin\ffprobe.exe
+          VIDEORC_SMOKE_TIMEOUT_MS: '180000'
