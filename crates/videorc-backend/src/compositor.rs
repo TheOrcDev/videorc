@@ -13501,8 +13501,16 @@ fn publish_compositor_frame(
         {
             // A leg whose file ended (shed under encoder pressure, its source
             // removed, or Stop) no longer renders: after a shed the GPU work
-            // goes back to the Combined recording (plan 200 D1).
+            // goes back to the Combined recording (plan 200 D1), and so do
+            // the capture frames it drew last. Kept until Stop, the screen's
+            // is one of the capture's three buffers for good, and macOS can
+            // then stop sending pictures when a window is left out of the
+            // capture (Notes, the ring light, Hide from stream).
             if leg_snapshot.is_none() || !membership.active[leg_index + 1] {
+                #[cfg(target_os = "macos")]
+                if let Some(gpu) = gpu {
+                    gpu.release_capture_imports();
+                }
                 continue;
             }
             let leg_camera_frame = camera_frame
