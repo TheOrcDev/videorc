@@ -13,12 +13,20 @@ pub const ARIA_LABEL: &str = "Notes for this recording";
 
 /// Status-bar line while capture protection holds.
 pub const HIDDEN_FROM_CAPTURE: &str = "Hidden from recordings and streams";
+/// The same line where the desktop draws a black box over the window
+/// (Hyprland), and what it means.
+pub const HIDDEN_BY_BLACK_BOX: &str = "Hidden: recordings show a black box";
+pub const HIDDEN_BY_BLACK_BOX_WHY: &str = "Hyprland draws a black box where Notes is, in recordings and streams. To avoid the box, put Notes on a screen you don't record.";
+/// Until the desktop has answered (Linux).
+pub const CHECKING_CAPTURE: &str = "Checking if recordings show this…";
 
 /// Capture-exposed alert title.
 pub const CAPTURE_EXPOSED_TITLE: &str = "These notes can appear in your recording";
 
 /// Capture-exposed alert body.
 pub const CAPTURE_EXPOSED_BODY: &str = "Videorc couldn't hide this window from screen capture. Keep it off the screen you capture, or close it.";
+/// The same on Linux, where only some desktops can hide a window.
+pub const CAPTURE_EXPOSED_BODY_LINUX: &str = "Your desktop isn't hiding this window from screen capture. Keep it off the screen you capture, or close it.";
 
 /// Load-failure status line.
 pub const LOAD_FAILED: &str = "Couldn't open your notes. Nothing was changed.";

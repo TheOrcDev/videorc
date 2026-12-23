@@ -17,9 +17,9 @@ use gpui::{
     Task, WeakEntity, Window, WindowVisibility, actions, div, prelude::*, px,
 };
 use videorc_app_core::notes::{
-    self, BACK_LINE, EDIT, FASTER, FontScale, HIDDEN_FROM_CAPTURE, MOTION, MOTION_LINES,
-    MOTION_SMOOTH, NOTES_CHANGED, PACE, PAUSE, PLAY, PLAY_AGAIN, PLAY_ANYWAY, PLAY_EXPOSED_BODY,
-    PLAY_EXPOSED_TITLE, PLAY_NAME, SLOWER, TEXT_SIZE, VISIBLE_IN_CAPTURE, WINDOW_NAME,
+    self, BACK_LINE, EDIT, FASTER, FontScale, MOTION, MOTION_LINES, MOTION_SMOOTH, NOTES_CHANGED,
+    PACE, PAUSE, PLAY, PLAY_AGAIN, PLAY_ANYWAY, PLAY_EXPOSED_BODY, PLAY_EXPOSED_TITLE, PLAY_NAME,
+    SLOWER, TEXT_SIZE, WINDOW_NAME,
     prompter::{Motion, Move, Page, PlayState, Player, Settings},
 };
 use videorc_kit::{
@@ -38,6 +38,7 @@ use videorc_kit::{
 };
 
 use super::window::Notes;
+use super::window::capture_line;
 
 actions!(
     videorc_notes,
@@ -141,7 +142,9 @@ struct Shown {
     wpm: u32,
     scale: FontScale,
     motion: Motion,
-    protected: bool,
+    /// The word on recordings, and why.
+    capture: &'static str,
+    capture_why: Option<&'static str>,
     pinned: bool,
     wide: bool,
 }
@@ -402,7 +405,7 @@ impl Notes {
 
     pub(super) fn refresh_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (scale, pinned) = (self.scale, self.pinned);
-        let protected = self.capture_protected;
+        let (capture, capture_why) = (self.capture_words(), self.capture_tooltip());
         let Some(play) = &mut self.play else {
             return;
         };
@@ -428,7 +431,8 @@ impl Notes {
             wpm: play.player.wpm(),
             scale,
             motion: play.player.motion(),
-            protected,
+            capture,
+            capture_why,
             pinned,
             wide: f32::from(window.viewport_size().width) >= WIDE,
         };
@@ -474,6 +478,17 @@ impl Notes {
             self.focus_page(window, cx);
             cx.notify();
         }
+    }
+
+    /// Hidden or exposed changed. A question about being seen that isn't true
+    /// any more answers itself.
+    #[cfg(target_os = "linux")]
+    pub(super) fn protection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.capture_protected && self.play.as_ref().is_some_and(|play| play.asks_first) {
+            self.start_playing(window, cx);
+            self.focus_page(window, cx);
+        }
+        self.refresh_controls(window, cx);
     }
 
     pub(super) fn play_or_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -780,6 +795,11 @@ impl Notes {
                             .child(static_text_with_id("notes-count", count.to_string()))
                     })),
             )
+            // Not after "Play anyway": then it was said and answered.
+            .children(
+                (self.is_exposed() && !self.exposure_accepted)
+                    .then(|| self.exposed_alert("notes-play-lost", hsla(t.border))),
+            )
             .child(play.controls.clone().cached(full().h(px(controls))))
     }
 
@@ -1019,20 +1039,11 @@ impl Render for Controls {
                     .child(static_text_with_id("notes-time-left", shown.left.clone())),
             );
         }
-        status = status.leading(
-            div()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(static_text_with_id(
-                    "notes-play-hidden",
-                    if shown.protected {
-                        HIDDEN_FROM_CAPTURE
-                    } else {
-                        VISIBLE_IN_CAPTURE
-                    },
-                )),
-        );
+        status = status.leading(capture_line(
+            "notes-play-hidden",
+            shown.capture,
+            shown.capture_why,
+        ));
         status = status.child(
             PinWindowButton::new("notes-play-keep-on-top")
                 .status_bar()
