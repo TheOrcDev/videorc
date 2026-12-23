@@ -283,6 +283,7 @@ async function pass({
   env = {},
   separate = true,
   alone = false,
+  liveBackground = null,
   dry,
   screenId,
   display,
@@ -407,6 +408,8 @@ async function pass({
     })
     await command('select-layout-preset', { preset: 'screen-camera' })
     await command('select-camera-device', { cameraId: FIXTURE_CAMERA_ID, settleMs: 0 })
+    // No background: the screen is the first thing drawn.
+    await command('studio-scene-background', { background: null })
     const live = await until('a live capture of the screen', async () => {
       const { capture } = await command('ring-light-state')
       if (capture?.state === 'permission-needed') return { skip: true }
@@ -466,7 +469,17 @@ async function pass({
     }, MAX_CLIP_MS)
     const shown = { display, place, nearMs: Date.now() }
     light = watchLight(state)
+    if (liveBackground) {
+      await sleep(1000)
+      say('asks for a live background')
+      // At 0% the screen keeps its size over it.
+      await command('studio-scene-background', {
+        background: { assetId: liveBackground, visibilityPercent: 0 }
+      })
+      say('has a live background')
+    }
     await sleep(BEFORE_MS)
+    const asked = Date.now()
     say('asks for the outline')
     if (way === 'during') await set({ on: true })
     if (way === 'notes') await command('notes-window-open')
@@ -518,7 +531,6 @@ async function pass({
     }
     await until('the finished video', async () => sizeOf(finishedPath, ffprobe), 15000)
     const finished = framesOf(finishedPath, ffmpeg, shown)
-    const asked = shown.nearMs + BEFORE_MS
     const times = [...new Set(finished.drawn)].filter((at) => at !== null).sort((a, b) => a - b)
     const gaps = times.slice(1).map((at, index) => [at - times[index], times[index] - asked])
     const longest = gaps.sort((a, b) => b[0] - a[0])[0]
@@ -687,8 +699,11 @@ async function look(tools) {
   return { way: 'look', pass: failures.length === 0, failures }
 }
 
-/** The control: a separate file that was given up keeps its last picture. */
+/** The control: a compositor keeps an old capture picture, as released. */
 const WITHOUT_FIX = { VIDEORC_TRIAL_KEEP_GIVEN_UP: '1' }
+
+/** Separate files off; a live background is switched on during the recording. */
+const LIVE = { way: 'notes', separate: false, liveBackground: 'live-silk-satin' }
 
 const dryLine = ({ way, pass }) =>
   `DRY ${pass ? 'good' : 'FAIL'} ${way}: the outline's window over the test picture; nothing was captured`
@@ -728,14 +743,15 @@ async function main() {
         { way: 'during', name: '4-spots-separate-on', alone }
       ]
     : [
-        { way: 'notes', name: '1-notes-without-fix', env: WITHOUT_FIX },
-        { way: 'notes', name: '2-notes-with-fix' },
-        { way: 'during', name: '3-spots-with-fix' },
-        { way: 'during', name: '4-spots-without-fix', env: WITHOUT_FIX },
-        { way: 'notes', name: '5-notes-with-fix' },
-        { way: 'during', name: '6-spots-with-fix' },
-        { way: 'notes', name: '7-notes-with-fix' },
-        { way: 'notes', name: '8-notes-without-fix', env: WITHOUT_FIX }
+        { way: 'notes', name: '1-separate-without-fix', env: WITHOUT_FIX },
+        { way: 'notes', name: '2-separate-with-fix' },
+        { ...LIVE, name: '3-live-without-fix', env: WITHOUT_FIX },
+        { ...LIVE, name: '4-live-with-fix' },
+        { way: 'during', name: '5-separate-with-fix' },
+        { ...LIVE, name: '6-live-without-fix', env: WITHOUT_FIX },
+        { ...LIVE, name: '7-live-with-fix' },
+        { way: 'notes', name: '8-separate-with-fix' },
+        { way: 'notes', name: '9-separate-without-fix', env: WITHOUT_FIX }
       ]
   const display = testWindow ? null : await displayOf(agreed)
   const screenId = testWindow ? null : `screen:screencapturekit:${display.id}`

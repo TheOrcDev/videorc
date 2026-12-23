@@ -56,7 +56,7 @@ jobs:
           wait
           pnpm install --frozen-lockfile
       - name: The recording check
-        timeout-minutes: 35
+        timeout-minutes: 40
         env:
           VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/blind-spots
         run: pnpm smoke:blind-spots-capture

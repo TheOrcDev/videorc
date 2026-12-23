@@ -2270,6 +2270,43 @@ impl MetalSceneCompositor {
         released
     }
 
+    /// A source that draws from elsewhere (the live background's texture, a
+    /// banner's own slot) leaves its position's slot unused: without this, a
+    /// capture frame drawn there before stays held for as long as the
+    /// compositor runs, a buffer of the capture's own small pool.
+    ///
+    /// Before anything is encoded: the last compose has completed, and this
+    /// one doesn't read these slots.
+    fn release_unused_source_slots(&mut self, sources: &[GpuSource<'_>]) {
+        for (slot, source) in self.source_textures.iter_mut().zip(sources) {
+            if source.texture.is_none() && keyed_slot_id(source).is_none() {
+                continue;
+            }
+            // Trial: a control clip keeps the old picture, as the release does.
+            let old = slot
+                .as_ref()
+                .is_some_and(|cached| !matches!(cached.backing, CachedSourceBacking::ByteUpload));
+            let keeps = std::env::var_os("VIDEORC_TRIAL_KEEP_GIVEN_UP").is_some();
+            if old {
+                static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                    crate::freeze_trace::line(&format!(
+                        "SLOT drawn from elsewhere still has a capture picture, keeps it: {keeps}"
+                    ));
+                }
+            }
+            if keeps {
+                continue;
+            }
+            if let Some(cached) = slot.take()
+                && !matches!(cached.backing, CachedSourceBacking::ByteUpload)
+                && let Some(cache) = self.source_texture_cache.as_mut()
+            {
+                cache.flush_policy.flush_requested = true;
+            }
+        }
+    }
+
     /// Composite `sources` over `background` into an offscreen BGRA8 target and read back.
     pub fn compose_bgra(
         &mut self,
@@ -2333,6 +2370,7 @@ impl MetalSceneCompositor {
                 .count(),
         );
         self.source_textures.truncate(sources.len());
+        self.release_unused_source_slots(sources);
         self.keyed_cameras.truncate(sources.len());
         let mut source_texture_ms = 0.0;
         let mut source_import_stats = MetalSourceImportStats::default();
@@ -6153,6 +6191,86 @@ mod tests {
         assert_eq!(held.source_import_stats.screen_capture_texture_reuses, 0);
         assert_eq!(held.source_import_stats.import_failures, 0);
         assert_eq!(compositor.cached_source_cvmetal_texture_count(), 1);
+    }
+
+    /// A position whose capture frame gives way to a texture of its own (the
+    /// live background) or a banner's slot keeps nothing of the capture, and
+    /// the capture drawn in another position is imported there.
+    #[test]
+    fn a_position_that_draws_from_elsewhere_lets_go_of_its_capture_frame() {
+        let mut compositor = MetalSceneCompositor::new()
+            .expect("focused CVMetal cache tests require a Metal compositor");
+        let side = 16usize;
+        let pixel_buffer = make_iosurface_bgra_pixel_buffer(side, side)
+            .expect("focused CVMetal cache tests require local IOSurface allocation");
+        let bytes = vec![0u8; side * side * 4];
+        let key = |namespace| GpuSourceContentKey {
+            namespace,
+            revision: 1,
+            variant: 0,
+        };
+        let screen = GpuSource {
+            kind: GpuSourceKind::Screen,
+            bgra: &bytes,
+            content_key: Some(key(5)),
+            iosurface: None,
+            pixel_buffer: Some(&pixel_buffer),
+            texture: None,
+            width: side,
+            height: side,
+            dest: [0.0, 0.0, 1.0, 1.0],
+            crop: [0.0; 4],
+            mirror: false,
+            mask: SourceMask::None,
+            blend: false,
+            chroma_key: None,
+            camera_look: None,
+            corners: None,
+            sampler: GpuSourceSampler::Scene,
+            opacity: 1.0,
+        };
+        let live = {
+            let mut other = MetalSceneCompositor::new().expect("a second Metal compositor");
+            assert!(other.test_draw_capture_buffer());
+            other
+                .latest_target()
+                .expect("a drawn texture")
+                .texture
+                .clone()
+        };
+        let background = GpuSource {
+            kind: GpuSourceKind::Image,
+            content_key: None,
+            pixel_buffer: None,
+            texture: Some(&live),
+            ..screen
+        };
+        let banner = GpuSource {
+            kind: GpuSourceKind::Image,
+            content_key: Some(key(KEYED_TEXTURE_NAMESPACES[1])),
+            pixel_buffer: None,
+            ..screen
+        };
+        let mut held = |sources: &[GpuSource<'_>]| {
+            compositor
+                .compose_target_with_timings(side, side, [0.0, 0.0, 0.0, 1.0], sources)
+                .expect("a compose");
+            (
+                compositor.test_capture_imports(),
+                compositor.texture_cache_imports_since_flush(),
+            )
+        };
+
+        assert_eq!(held(&[screen]), (1, Some(1)));
+        assert_eq!(held(&[background]), (0, Some(0)), "a live background");
+        assert_eq!(held(&[screen]).0, 1);
+        assert_eq!(held(&[banner]), (0, Some(0)), "a banner");
+        assert_eq!(held(&[screen]).0, 1);
+        assert_eq!(
+            held(&[background, screen]).0,
+            1,
+            "only the position the screen is drawn in now"
+        );
     }
 
     /// A parked leg lets go of the capture frame it drew last and keeps
