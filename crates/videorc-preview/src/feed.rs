@@ -125,6 +125,13 @@ const LOWEST_TARGET_FPS: u32 = 30;
 /// S3.1b: the source-to-present latencies `preview.surface.present`
 /// reports, over the last this many frames.
 const LATENCY_WINDOW: usize = 240;
+/// Health calls the app busy when the picture on screen is older than this, ms.
+/// A capture shown again at that age comes from a source that went quiet.
+const QUIET_SOURCE_MS: f64 = 150.0;
+/// Two ages of one capture differ by the time between them, give or take this,
+/// ms, or a tenth of that time: an age leaves out how long the lease's answer
+/// was on its way.
+const SAME_CAPTURE_MS: f64 = 5.0;
 /// S3.1b: the renderer reloads its scene 250 ms after a change
 /// (`SCENE_RELOAD_DELAY`).
 const SCENE_RELOAD_DELAY: Duration = videorc_app_core::studio::preview_scene::SCENE_RELOAD_DELAY;
@@ -529,6 +536,11 @@ pub struct Telemetry {
     pub backend_status: Option<PreviewSurfaceStatus>,
     /// S3.1b: source-to-present latency per presented frame, ms.
     latencies: VecDeque<f64>,
+    /// When the picture shown last was, and its latency, ms.
+    latest_latency: Option<(Instant, f64)>,
+    /// How many of the last latencies are one old capture, shown again while
+    /// its source is quiet.
+    quiet_latencies: usize,
     /// S3.1b: a measurement in progress (`measure-native-preview-surface`).
     measurement: Option<Measurement>,
 }
@@ -737,8 +749,27 @@ impl Telemetry {
         self.picture_shown = None;
     }
 
-    /// S3.1b: one presented frame's source-to-present latency.
-    pub(crate) fn note_latency(&mut self, ms: f64) {
+    /// S3.1b: one presented frame's source-to-present latency. While a source
+    /// is quiet (its window closed, or its capture hung) the same capture is
+    /// shown again, a second older each time, and Health says so. Its next
+    /// capture ends that: kept, those ages were the P95 of the still window
+    /// after it for minutes.
+    pub(crate) fn note_latency(&mut self, at: Instant, ms: f64) {
+        let again = self.latest_latency.is_some_and(|(last_at, last_ms)| {
+            at.checked_duration_since(last_at).is_some_and(|passed| {
+                let passed_ms = passed.as_secs_f64() * 1000.0;
+                // More than the time passed is no repeat: the app was late.
+                (ms - last_ms - passed_ms).abs() <= SAME_CAPTURE_MS.max(passed_ms / 10.0)
+            })
+        });
+        self.latest_latency = Some((at, ms));
+        if !again {
+            let kept = self.latencies.len().saturating_sub(self.quiet_latencies);
+            self.latencies.truncate(kept);
+            self.quiet_latencies = 0;
+        } else if ms > QUIET_SOURCE_MS {
+            self.quiet_latencies += 1;
+        }
         if self.latencies.len() >= LATENCY_WINDOW {
             self.latencies.pop_front();
         }
@@ -3461,7 +3492,7 @@ fn finish_present(
                     .saturating_duration_since(leased.acquired_at)
                     .as_secs_f64()
                     * 1000.0;
-                t.note_latency(age as f64 + lease_to_commit);
+                t.note_latency(committed_at, age as f64 + lease_to_commit);
             }
             if let Some(revision) = leased.frame_scene_revision {
                 t.presented_scene_revision = Some(revision);
@@ -3947,6 +3978,64 @@ mod tests {
         let stalls = t.own_gaps_ms();
         let slow = stalls.iter().filter(|gap| **gap > 50.0).count();
         assert_eq!(slow, 3, "{stalls:?}");
+    }
+
+    /// A window closed for 15 s and then a still one: Health said "App busy" for
+    /// minutes. The same steps are in `native-preview-present-metrics.test.ts`.
+    #[test]
+    fn a_closed_window_keeps_the_app_busy_only_until_the_next_one_shows() {
+        let mut t = Telemetry::default();
+        let mut at = Instant::now();
+        // (gap to the picture before, its age), ms; the P95 and the age reported.
+        let mut show = |gap_ms: u64, age_ms: f64| {
+            at += Duration::from_millis(gap_ms);
+            t.note_latency(at, age_ms);
+            let params = t.present_params();
+            (
+                params.input_to_present_latency_p95_ms.unwrap(),
+                params.input_to_present_latency_ms.unwrap(),
+            )
+        };
+        for _ in 0..300 {
+            assert_eq!(show(33, 12.0), (12, 12));
+        }
+        // Closed: the last capture again each second. Busy at once by its age,
+        // and by the P95 too when it lasts, as for a capture that hangs.
+        for second in 1..=15 {
+            let (_, age) = show(1_000, 12.0 + f64::from(second) * 1_000.0);
+            assert!(age > 150, "{second} s closed, but {age} ms");
+        }
+        assert!(show(1_000, 16_012.0).0 > 1_000, "a hung source stays busy");
+        // The new window: quiet from its first picture on, though it is still.
+        for picture in 0..300 {
+            let (p95, age) = show(if picture == 0 { 400 } else { 1_000 }, 20.0);
+            assert!(p95 <= 50 && age <= 150, "{picture}: {p95} ms, {age} ms");
+        }
+        // An app that is late with new captures is still busy, also when it is
+        // on time now and then.
+        for n in 0..60 {
+            show(183, if n % 4 == 3 { 20.0 } else { 170.0 });
+        }
+        assert_eq!(show(183, 20.0), (170, 20));
+        // And after a source that went quiet, its late pictures count again.
+        show(1_000, 1_170.0);
+        assert_eq!(show(183, 170.0), (170, 170));
+        // One picture in ten is suddenly late, by more than the time since the
+        // one before it: no repeat, so they all count.
+        for n in 0..240 {
+            show(33, if n % 10 == 5 { 200.0 } else { 20.0 });
+        }
+        assert_eq!(show(33, 20.0), (200, 20));
+        // On time again, then closed on a busy computer: each lease's answer
+        // takes a little longer or shorter.
+        for _ in 0..240 {
+            show(33, 20.0);
+        }
+        for second in 1..=15 {
+            let jitter = if second % 2 == 0 { 30.0 } else { 0.0 };
+            show(1_000, 20.0 + jitter + f64::from(second) * 1_000.0);
+        }
+        assert_eq!(show(400, 20.0), (20, 20));
     }
 
     /// The same rows are in `native-preview-present-metrics.test.ts`: Health
@@ -4681,8 +4770,9 @@ mod tests {
         t.presented = 1;
         t.start_measurement();
         for i in 1..=5u64 {
-            t.note_commit(t0 + Duration::from_millis(i * 20));
-            t.note_latency(3.0);
+            let at = t0 + Duration::from_millis(i * 20);
+            t.note_commit(at);
+            t.note_latency(at, 3.0);
             t.presented += 1;
         }
         t.frames_rendered = 9;
