@@ -8,7 +8,7 @@
 //! subsequent launches do not repeat the same notice.
 
 use std::any::Any;
-use std::backtrace::{Backtrace, BacktraceStatus};
+use std::ffi::c_void;
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -64,6 +64,10 @@ pub struct AppCrashRecord {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Executable identifier for matching external symbols (ELF GNU Build ID
+    /// on Linux, Mach-O `LC_UUID` on macOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backtrace: Vec<String>,
     /// True once a subsequent launch has surfaced the bell notice for this crash.
@@ -137,6 +141,7 @@ pub fn build_app_crash_record(
         thread,
         message,
         location,
+        build_id: None,
         backtrace,
         notified: false,
     }
@@ -217,6 +222,324 @@ pub fn take_unnotified_app_crash(path: &Path) -> Option<AppCrashRecord> {
     Some(latest)
 }
 
+/// Adjusts a backtrace frame's return address (`frame.ip()`) back by one byte
+/// so it points inside the `call` instruction that produced the frame rather
+/// than the instruction after it. For diverging calls such as `panic!`, the
+/// instruction after the call can belong to an unrelated basic block or
+/// function and lose its file/line mapping in `addr2line` and `atos`.
+#[inline]
+fn call_site_ip(return_ip: *mut c_void) -> *mut c_void {
+    (return_ip as usize).saturating_sub(1) as *mut c_void
+}
+
+/// Returns `(module_basename, offset_from_load_base)` for a call-site `ip`
+/// (`frame.ip() - 1`).
+///
+/// On Unix, the offset is relative to `dladdr`'s `dli_fbase` (the module's
+/// runtime load address): feed it directly to `addr2line -f -C -i -e
+/// <name>.debug 0x<offset>` on Linux or `atos -o <name>.dSYM/.../<name>
+/// -offset 0x<offset>` on macOS.
+#[cfg(unix)]
+fn module_offset_for_ip(ip: *mut c_void) -> Option<(String, usize)> {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: `dladdr` queries the dynamic loader for the object containing
+    // `ip` without dereferencing `ip`.
+    if unsafe { libc::dladdr(ip, &mut info) } == 0 || info.dli_fbase.is_null() {
+        return None;
+    }
+    let offset = (ip as usize).checked_sub(info.dli_fbase as usize)?;
+    let module = if info.dli_fname.is_null() {
+        "<unknown>".to_string()
+    } else {
+        // SAFETY: `dladdr` returned non-null `dli_fname` pointing to a NUL-
+        // terminated static path owned by the dynamic loader.
+        let raw = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+        // Keep only the basename so user install paths never leak into logs.
+        Path::new(raw.as_ref())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| raw.into_owned())
+    };
+    Some((module, offset))
+}
+
+#[cfg(windows)]
+fn module_offset_for_ip(ip: *mut c_void) -> Option<(String, usize)> {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: `FROM_ADDRESS | UNCHANGED_REFCOUNT` resolves the module owning
+    // `ip` without dereferencing `ip` or altering its reference count.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            ip as *const u16,
+            &mut module,
+        )
+    };
+    if ok == 0 || module.is_null() {
+        return None;
+    }
+    let offset = (ip as usize).checked_sub(module as usize)?;
+    let mut buf = [0u16; 1024];
+    // SAFETY: `module` is a valid loaded module handle and `buf` has length
+    // `buf.len()`.
+    let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let module_name = if len > 0 && len < buf.len() {
+        let raw = String::from_utf16_lossy(&buf[..len]);
+        Path::new(&raw)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(raw)
+    } else {
+        "<unknown>".to_string()
+    };
+    Some((module_name, offset))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn module_offset_for_ip(_ip: *mut c_void) -> Option<(String, usize)> {
+    None
+}
+
+fn format_module_offset(ip: *mut c_void) -> String {
+    match module_offset_for_ip(ip) {
+        Some((module, offset)) => format!("{module}+0x{offset:x}"),
+        None => format!("0x{:x}", ip as usize),
+    }
+}
+
+fn format_backtrace_line(
+    frame_index: usize,
+    symbol_name: Option<&str>,
+    file: Option<&Path>,
+    line: Option<u32>,
+    location_tag: &str,
+) -> String {
+    let name = symbol_name.unwrap_or("<unknown>");
+    let mut out = format!("{frame_index}: {name}");
+    if let Some(file) = file {
+        if let Some(line) = line {
+            out.push_str(&format!(" at {}:{line}", file.display()));
+        } else {
+            out.push_str(&format!(" at {}", file.display()));
+        }
+    }
+    out.push_str(&format!(" [{location_tag}]"));
+    out
+}
+
+/// Captures a bounded backtrace whose every line carries a module-relative
+/// call-site offset (`[Videorc+0x...]`, computed from `frame.ip() - 1` minus
+/// the module load base), so stripped release binaries remain
+/// offline-symbolicatable with their external `.debug` / `.dSYM` / `.pdb`.
+pub fn capture_backtrace_text() -> Option<String> {
+    let bt = backtrace::Backtrace::new();
+    let mut lines = Vec::new();
+    for (frame_index, frame) in bt.frames().iter().enumerate() {
+        if lines.len() >= APP_CRASH_BACKTRACE_LINES {
+            break;
+        }
+        let location_tag = format_module_offset(call_site_ip(frame.ip()));
+        let symbols = frame.symbols();
+        if symbols.is_empty() {
+            lines.push(format_backtrace_line(
+                frame_index,
+                None,
+                None,
+                None,
+                &location_tag,
+            ));
+            continue;
+        }
+        for symbol in symbols {
+            if lines.len() >= APP_CRASH_BACKTRACE_LINES {
+                break;
+            }
+            let name = symbol.name().map(|name| name.to_string());
+            lines.push(format_backtrace_line(
+                frame_index,
+                name.as_deref(),
+                symbol.filename(),
+                symbol.lineno(),
+                &location_tag,
+            ));
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Parses an ELF `PT_NOTE` payload for `NT_GNU_BUILD_ID` (`name = "GNU\0"`,
+/// `type = 3`), returning lowercase hex matching `readelf -n`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_elf_gnu_build_id(notes: &[u8]) -> Option<String> {
+    const NT_GNU_BUILD_ID: u32 = 3;
+    let align4 = |n: usize| (n + 3) & !3;
+    let mut pos = 0usize;
+    while pos.checked_add(12).is_some_and(|end| end <= notes.len()) {
+        let namesz = u32::from_ne_bytes(notes[pos..pos + 4].try_into().ok()?) as usize;
+        let descsz = u32::from_ne_bytes(notes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let ntype = u32::from_ne_bytes(notes[pos + 8..pos + 12].try_into().ok()?);
+        let name_start = pos + 12;
+        let name_end = name_start.checked_add(namesz)?;
+        let desc_start = name_start.checked_add(align4(namesz))?;
+        let desc_end = desc_start.checked_add(descsz)?;
+        let next = desc_start.checked_add(align4(descsz))?;
+        if desc_end > notes.len() {
+            break;
+        }
+        if ntype == NT_GNU_BUILD_ID && &notes[name_start..name_end] == b"GNU\0" && descsz > 0 {
+            let mut hex = String::with_capacity(descsz * 2);
+            for byte in &notes[desc_start..desc_end] {
+                hex.push_str(&format!("{byte:02x}"));
+            }
+            return Some(hex);
+        }
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    None
+}
+
+/// Parses a 64-bit Mach-O header plus load commands for `LC_UUID` (`0x1b`),
+/// returning uppercase `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` matching
+/// `dwarfdump --uuid`.
+#[cfg(any(target_os = "macos", test))]
+fn parse_macho_uuid(bytes: &[u8]) -> Option<String> {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const LC_UUID: u32 = 0x1b;
+    const HEADER_SIZE: usize = 32;
+    if bytes.len() < HEADER_SIZE {
+        return None;
+    }
+    let magic = u32::from_ne_bytes(bytes[0..4].try_into().ok()?);
+    if magic != MH_MAGIC_64 {
+        return None;
+    }
+    let ncmds = u32::from_ne_bytes(bytes[16..20].try_into().ok()?) as usize;
+    let sizeofcmds = u32::from_ne_bytes(bytes[20..24].try_into().ok()?) as usize;
+    let end = HEADER_SIZE.checked_add(sizeofcmds)?.min(bytes.len());
+    let mut pos = HEADER_SIZE;
+    for _ in 0..ncmds {
+        if pos.checked_add(8).is_none_or(|h| h > end) {
+            break;
+        }
+        let cmd = u32::from_ne_bytes(bytes[pos..pos + 4].try_into().ok()?);
+        let cmdsize = u32::from_ne_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        if cmdsize < 8 || pos.checked_add(cmdsize).is_none_or(|next| next > end) {
+            break;
+        }
+        if cmd == LC_UUID && cmdsize >= 24 {
+            let u = &bytes[pos + 8..pos + 24];
+            return Some(format!(
+                "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+                u[0],
+                u[1],
+                u[2],
+                u[3],
+                u[4],
+                u[5],
+                u[6],
+                u[7],
+                u[8],
+                u[9],
+                u[10],
+                u[11],
+                u[12],
+                u[13],
+                u[14],
+                u[15]
+            ));
+        }
+        pos += cmdsize;
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn current_executable_build_id() -> Option<String> {
+    unsafe extern "C" fn visit(
+        info: *mut libc::dl_phdr_info,
+        _size: libc::size_t,
+        data: *mut c_void,
+    ) -> libc::c_int {
+        let Some(info) = (unsafe { info.as_ref() }) else {
+            return 0;
+        };
+        // The main executable is always reported with an empty `dlpi_name`.
+        let is_main = info.dlpi_name.is_null()
+            || unsafe { std::ffi::CStr::from_ptr(info.dlpi_name) }
+                .to_bytes()
+                .is_empty();
+        if !is_main || info.dlpi_phdr.is_null() {
+            return 0;
+        }
+        let phdrs = unsafe { std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize) };
+        for phdr in phdrs {
+            if phdr.p_type != libc::PT_NOTE || phdr.p_memsz == 0 || phdr.p_memsz > 64 * 1024 {
+                continue;
+            }
+            let ptr = (info.dlpi_addr as usize).wrapping_add(phdr.p_vaddr as usize) as *const u8;
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, phdr.p_memsz as usize) };
+            if let Some(id) = parse_elf_gnu_build_id(bytes) {
+                let slot = unsafe { &mut *(data as *mut Option<String>) };
+                *slot = Some(id);
+                return 1;
+            }
+        }
+        1
+    }
+
+    let mut found: Option<String> = None;
+    // SAFETY: `dl_iterate_phdr` invokes `visit` synchronously with our `found`
+    // pointer and read-only program header pointers for the live executable.
+    unsafe {
+        libc::dl_iterate_phdr(Some(visit), (&raw mut found).cast::<c_void>());
+    }
+    found
+}
+
+#[cfg(target_os = "macos")]
+pub fn current_executable_build_id() -> Option<String> {
+    const HEADER_SIZE: usize = 32;
+    const MAX_CMDS_SIZE: usize = 1024 * 1024;
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    let ip = current_executable_build_id as *const c_void;
+    // SAFETY: `dladdr` resolves the Mach-O header (`dli_fbase`) of the image
+    // containing this function without dereferencing `ip`.
+    if unsafe { libc::dladdr(ip, &mut info) } == 0 || info.dli_fbase.is_null() {
+        return None;
+    }
+    let base = info.dli_fbase as *const u8;
+    // SAFETY: `dli_fbase` points to the mapped `mach_header_64` of this image.
+    let header = unsafe { std::slice::from_raw_parts(base, HEADER_SIZE) };
+    let sizeofcmds = u32::from_ne_bytes(header[20..24].try_into().ok()?) as usize;
+    if sizeofcmds > MAX_CMDS_SIZE {
+        return None;
+    }
+    let total = HEADER_SIZE.checked_add(sizeofcmds)?;
+    // SAFETY: The Mach-O load commands sit contiguously after the header in
+    // the mapped `__TEXT` segment.
+    let bytes = unsafe { std::slice::from_raw_parts(base, total) };
+    parse_macho_uuid(bytes)
+}
+
+// Windows panic records omit `build_id` (matched offline by `appVersion` +
+// release commit in `symbols-manifest.json`; native WER minidumps embed the
+// PE CodeView PDB GUID and age directly).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn current_executable_build_id() -> Option<String> {
+    None
+}
+
 /// Captures panic details from `info` and writes them into `path`.
 pub fn record_panic_info(
     path: &Path,
@@ -231,15 +554,15 @@ pub fn record_panic_info(
     let location = info
         .location()
         .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
-    let bt = Backtrace::force_capture();
-    let bt_text = (bt.status() == BacktraceStatus::Captured).then(|| bt.to_string());
-    let record = build_app_crash_record(
+    let bt_text = capture_backtrace_text();
+    let mut record = build_app_crash_record(
         app_version,
         &thread,
         &message,
         location.as_deref(),
         bt_text.as_deref(),
     );
+    record.build_id = current_executable_build_id();
     append_app_crash_record(path, record.clone())?;
     Ok(record)
 }
@@ -310,6 +633,7 @@ mod tests {
             thread: "main".to_string(),
             message: message.to_string(),
             location: Some("apps/videorc/src/main.rs:10:5".to_string()),
+            build_id: None,
             backtrace: vec!["0: videorc::main".to_string()],
             notified: false,
         }
@@ -430,5 +754,101 @@ mod tests {
         assert_eq!(panic_message(&*owned), "oops");
         let num: Box<dyn Any + Send> = Box::new(123usize);
         assert_eq!(panic_message(&*num), "unknown panic payload");
+    }
+
+    #[test]
+    fn call_site_ip_subtracts_one_without_underflow() {
+        assert_eq!(call_site_ip(std::ptr::null_mut()) as usize, 0);
+        assert_eq!(call_site_ip(0x1000 as *mut c_void) as usize, 0x0fff);
+    }
+
+    #[test]
+    fn format_backtrace_line_keeps_module_offsets_when_stripped() {
+        assert_eq!(
+            format_backtrace_line(0, None, None, None, "Videorc+0x1a2b"),
+            "0: <unknown> [Videorc+0x1a2b]"
+        );
+        assert_eq!(
+            format_backtrace_line(
+                2,
+                Some("videorc::main"),
+                Some(Path::new("apps/videorc/src/main.rs")),
+                Some(42),
+                "Videorc+0x3c4d"
+            ),
+            "2: videorc::main at apps/videorc/src/main.rs:42 [Videorc+0x3c4d]"
+        );
+    }
+
+    #[test]
+    fn capture_backtrace_text_includes_module_relative_offsets() {
+        let text = capture_backtrace_text().expect("backtrace captured");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines.is_empty());
+        assert!(lines.len() <= APP_CRASH_BACKTRACE_LINES);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("+0x") && line.ends_with(']')),
+            "expected at least one module+0xoffset frame for offline symbolication, got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn parse_elf_gnu_build_id_extracts_hex_id() {
+        let mut note = Vec::new();
+        // First a non-build-id note to ensure iteration advances cleanly.
+        note.extend_from_slice(&4u32.to_ne_bytes()); // namesz ("GNU\0")
+        note.extend_from_slice(&4u32.to_ne_bytes()); // descsz
+        note.extend_from_slice(&1u32.to_ne_bytes()); // NT_GNU_ABI_TAG
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(&[0, 0, 0, 0]);
+        // Then NT_GNU_BUILD_ID (type 3) with 4 bytes: de ad be ef.
+        note.extend_from_slice(&4u32.to_ne_bytes());
+        note.extend_from_slice(&4u32.to_ne_bytes());
+        note.extend_from_slice(&3u32.to_ne_bytes());
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+        assert_eq!(parse_elf_gnu_build_id(&note).as_deref(), Some("deadbeef"));
+        assert_eq!(parse_elf_gnu_build_id(&note[..20]), None);
+    }
+
+    #[test]
+    fn parse_macho_uuid_extracts_standard_uuid() {
+        let mut buf = Vec::new();
+        // mach_header_64 (32 bytes): magic, cputype, cpusubtype, filetype, ncmds=2, sizeofcmds=32
+        buf.extend_from_slice(&0xfeed_facfu32.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&2u32.to_ne_bytes());
+        buf.extend_from_slice(&2u32.to_ne_bytes()); // ncmds
+        buf.extend_from_slice(&32u32.to_ne_bytes()); // sizeofcmds
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        // Dummy 8-byte command (cmd=0x1, cmdsize=8)
+        buf.extend_from_slice(&1u32.to_ne_bytes());
+        buf.extend_from_slice(&8u32.to_ne_bytes());
+        // LC_UUID (cmd=0x1b, cmdsize=24)
+        buf.extend_from_slice(&0x1bu32.to_ne_bytes());
+        buf.extend_from_slice(&24u32.to_ne_bytes());
+        buf.extend_from_slice(&[
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ]);
+
+        assert_eq!(
+            parse_macho_uuid(&buf).as_deref(),
+            Some("01234567-89AB-CDEF-FEDC-BA9876543210")
+        );
+        assert_eq!(parse_macho_uuid(&buf[..16]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_executable_build_id_is_present_on_linux() {
+        let id = current_executable_build_id().expect("Linux ELF has GNU Build ID");
+        assert!(id.len() >= 16);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

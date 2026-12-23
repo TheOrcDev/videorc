@@ -539,6 +539,16 @@ jobs:
           if ($env:VIDEORC_RELEASE_ID -cnotmatch "^$escaped-beta\.[1-9][0-9]*$") {
             throw "release_id $env:VIDEORC_RELEASE_ID does not name version $version as a GPUI Beta (use $version-beta.N)."
           }
+          # Plan 280: fail fast before tool setup or compilation if the Windows
+          # symbols public key is missing or contains private key material.
+          $pubKeyPath = 'config/release-windows-symbols-public.pem'
+          if (-not (Test-Path -LiteralPath $pubKeyPath)) {
+            throw "Missing Windows symbols public key: $pubKeyPath (refusing to build without encryption)."
+          }
+          $pubKeyText = Get-Content -Raw -LiteralPath $pubKeyPath
+          if ($pubKeyText -match 'PRIVATE\s+KEY') {
+            throw "Refusing private key material at $pubKeyPath."
+          }
           "source_sha=$actual" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Cache capture FFmpeg sources
@@ -558,6 +568,12 @@ jobs:
         with:
           node-version: 24.6.0
           cache: pnpm
+      - name: Validate Windows symbols encryption public key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/encrypt-gpui-symbols.mjs --check-key --public-key config/release-windows-symbols-public.pem
+          if ($LASTEXITCODE -ne 0) { throw 'Windows symbols public key validation failed.' }
       - name: Set up Rust
         shell: pwsh
         run: |
@@ -578,6 +594,8 @@ jobs:
       - name: Build unsigned GPUI staging payload
         shell: pwsh
         env:
+          VERSION: ${{ steps.source.outputs.version }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
           # The same bundled-OAuth secrets the Electron candidate build
           # compiles into the backend, by the same names.
           VIDEORC_BUNDLED_TWITCH_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_TWITCH_CLIENT_ID }}
@@ -608,6 +626,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release GPUI app build failed.' }
           pnpm package:gpui:windows -- --stage-only
           if ($LASTEXITCODE -ne 0) { throw 'GPUI staging failed.' }
+          # Plan 280: archive release PDBs outside win-unpacked (Cargo writes
+          # underscore PDB names for hyphenated binaries: videorc_backend.pdb,
+          # videorc_mcp.pdb, Videorc.pdb), verify none contain bundled OAuth
+          # secrets (public-repo Actions handoff guard), and record each
+          # binary's PE CodeView RSDS GUID+age in symbols-manifest.json.
+          $symbolsZip = Join-Path 'target/gpui-package/windows' "Videorc-$($env:VERSION)-win-x64-symbols.zip"
+          if (Test-Path -LiteralPath $symbolsZip) { Remove-Item -Force -LiteralPath $symbolsZip }
+          $pdbFiles = @('target/release/Videorc.pdb', 'target/release/videorc_backend.pdb', 'target/release/videorc_mcp.pdb')
+          foreach ($pdb in $pdbFiles) {
+            if (-not (Test-Path -LiteralPath $pdb)) { throw "Missing release PDB: $pdb." }
+          }
+          Compress-Archive -Path $pdbFiles -DestinationPath $symbolsZip -CompressionLevel Optimal
+          node scripts/build-windows-symbols-manifest.mjs --binaries target/release --staged target/gpui-package/windows/win-unpacked --archive $symbolsZip --out target/gpui-package/windows --version $env:VERSION --source-commit $env:SOURCE_SHA --require-oauth-env
+          if ($LASTEXITCODE -ne 0) { throw 'Windows symbols manifest or secret scan failed.' }
+          # Encrypt the PDB zip with the repo's RSA public key (fresh random
+          # AES-256-GCM key per build) and delete the plaintext zip before the
+          # 1-day Actions handoff upload. Fails closed if the key is missing or
+          # invalid; never falls back to a plain upload.
+          $symbolsEnc = "$symbolsZip.enc"
+          if (Test-Path -LiteralPath $symbolsEnc) { Remove-Item -Force -LiteralPath $symbolsEnc }
+          node scripts/encrypt-gpui-symbols.mjs --input $symbolsZip --output $symbolsEnc --public-key config/release-windows-symbols-public.pem --delete-input
+          if ($LASTEXITCODE -ne 0) { throw 'Encrypting Windows PDB symbols failed.' }
+          if (Test-Path -LiteralPath $symbolsZip) { throw "Plaintext symbols zip still exists after encryption: $symbolsZip." }
       - name: Hash-bind the unsigned GPUI staging payload
         id: handoff
         shell: pwsh
@@ -665,6 +706,17 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           include-hidden-files: true
+          overwrite: false
+          retention-days: 1
+      - name: Upload one-day encrypted Windows GPUI PDB symbols handoff
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gpui-windows-symbols-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/gpui-package/windows/Videorc-${{ steps.source.outputs.version }}-win-x64-symbols.zip.enc
+            target/gpui-package/windows/symbols-manifest.json
+          if-no-files-found: error
+          compression-level: 0
           overwrite: false
           retention-days: 1
   gpui-sign:
@@ -1230,7 +1282,8 @@ jobs:
           VIDEORC_WINDOWS_PUBLISHER_NAME: ${{ vars.VIDEORC_WINDOWS_PUBLISHER_NAME }}
         run: |
           $ErrorActionPreference = 'Stop'
-          node scripts/write-gpui-windows-candidate.mjs --dir $env:GPUI_PACKAGE_ROOT --release-id $env:RELEASE_ID --source-commit $env:SOURCE_SHA --publisher $env:VIDEORC_WINDOWS_PUBLISHER_NAME
+          $stageRoot = Join-Path $env:GPUI_PACKAGE_ROOT 'win-unpacked'
+          node scripts/write-gpui-windows-candidate.mjs --dir $env:GPUI_PACKAGE_ROOT --release-id $env:RELEASE_ID --source-commit $env:SOURCE_SHA --publisher $env:VIDEORC_WINDOWS_PUBLISHER_NAME --staged $stageRoot
           if ($LASTEXITCODE -ne 0) { throw 'Writing the GPUI candidate files failed.' }
           node scripts/validate-gpui-windows-release.mjs --dir $env:GPUI_PACKAGE_ROOT --release-id $env:RELEASE_ID --source-commit $env:SOURCE_SHA --publisher $env:VIDEORC_WINDOWS_PUBLISHER_NAME
           if ($LASTEXITCODE -ne 0) { throw 'The GPUI candidate failed release:validate:gpui:windows.' }
