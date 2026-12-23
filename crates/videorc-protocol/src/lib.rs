@@ -5159,11 +5159,12 @@ pub struct CompositorFrameReady {
     pub metal_target_width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metal_target_height: Option<u32>,
-    /// How long the compositor held the picture before this one on purpose,
-    /// because nothing had changed: no part of the presenter's gap between
-    /// the two. Only a leased frame says so.
+    /// How long the compositor had held pictures on purpose, in all,
+    /// because nothing had changed, when this one was drawn. What it grew by
+    /// since the last picture shown is no part of the presenter's gap. Only a
+    /// leased frame says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub held_before_ms: Option<u32>,
+    pub held_total_ms: Option<u32>,
     pub updated_at: String,
 }
 
