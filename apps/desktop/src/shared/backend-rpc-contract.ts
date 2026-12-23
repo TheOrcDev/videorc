@@ -2632,7 +2632,7 @@ const compositorFrameReadySchema = boundedSemanticValue(
       height: nonNegativeInteger,
       framesRendered: nonNegativeInteger,
       frameAgeMs: optionalSchema(nonNegativeInteger),
-      heldBeforeMs: optionalSchema(numberSchema({ integer: true, min: 0 })),
+      heldTotalMs: optionalSchema(numberSchema({ integer: true, min: 0 })),
       updatedAt: timestamp
     },
     { allowUnknown: true }

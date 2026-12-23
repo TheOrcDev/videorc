@@ -256,7 +256,7 @@ The soft ring Point draws where the pointer was when the streamer said
 "look at this" (or "right here", "circle this"), or pressed the Point here
 key: it eases in, holds 3 seconds and fades, on every output except the
 Screen file. There is only ever one; "never mind" or "clear that" removes it
-at once. Saying it is Premium while it goes through Sidekick's listening;
+at once. Saying it is Premium, because it goes through Sidekick's listening;
 the Point here key is free and unset until chosen in Settings → Shortcuts.
 Hide screen, a takeover on air and a scene without a screen remove it.
 "Say it, see it" is only the What's new headline. Plan 274.

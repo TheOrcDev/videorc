@@ -254,7 +254,7 @@ export function createNativePreviewInProcessDriver(
       const cadence = presentMetrics.record({
         frameId: request.handoff.frameId,
         frameAgeMs: request.frameAgeMs,
-        heldBeforeMs: request.heldBeforeMs,
+        heldTotalMs: request.heldTotalMs,
         targetFps: request.targetFps,
         compositorUpdatedAt: request.compositorUpdatedAt
       })

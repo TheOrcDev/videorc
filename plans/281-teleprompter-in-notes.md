@@ -28,8 +28,9 @@
 - **Reading of the request:** "letters going down" is taken as what every
   teleprompter does: the script plays by itself, and the words move **up**
   past a fixed reading line while you read down the page.
-- **Needs plan 278's F5** (`local_stt`) for S7 only. Nothing else here waits
-  for another plan.
+- **Needs plan 278's F5** (`local_stt`) for S7 only. The owner stopped F5 on
+  2026-12-23, so S7 can't start without a new decision. Nothing else here
+  waits for another plan.
 
 ## What the creator gets
 
@@ -38,8 +39,8 @@ pace past a line near the top of the window. Press Space to stop, ↑ to go
 back a line, − and = to change pace while you talk. The window stays out of
 your recording where the system allows it, and says so plainly where it
 doesn't. Later slices start it with Record, let you run it from any app, your
-phone or a Stream Deck, make it wait when you stop talking, and then follow
-your words.
+phone or a Stream Deck, and make it wait when you stop talking. Following your
+words (S7) is on hold.
 
 ## How Notes works today
 
@@ -106,19 +107,19 @@ The desktop sometimes can, and a person has to set it:
 
 ### What we can reuse, and what isn't there
 
-| Piece                            | State                                                                                                                                                                                                                                      |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **On-device speech recognition** | **Not there yet.** Captions (plan 175) and Point's hearing (274 S1) both use the cloud. Plan 278 F5 plans it: SpeechAnalyzer on macOS 26 and later, a small streaming Zipformer on Windows and Linux, English only. No code and no open PR |
-| Its foundations                  | On main: ONNX Runtime shipped on Linux (F3a, #3290) and the model store with checked downloads (F3b, #3291)                                                                                                                                |
-| "Is someone talking?"            | There: `audio.levels`, the microphone's peak and RMS about 20 times a second, recording or idle (`studio/audio_levels.rs`, `videorc-protocol/src/lib.rs:2539-2598`)                                                                        |
-| Microphone while idle            | There: the warm microphone sends about 20 levels a second while Studio is visible (`warm_microphone.rs`)                                                                                                                                   |
-| Global shortcuts                 | There, in one table (`desktop/global_shortcuts.rs`). Taken by default: Control+Alt+H, Control+Alt+Z and the scene positions. None on Linux Wayland without the shortcuts portal                                                            |
-| Phone remote and Stream Deck     | There. New intents need an allowlisted projection and a leak argument                                                                                                                                                                      |
-| Scenes                           | There. A scene has a stable id, so a script can point at one (`scenes/model.rs:68`)                                                                                                                                                        |
-| Countdown (plan 268)             | Not reusable. It is an on-stream takeover of 10 s or more, and viewers see it. The count-in here is private, inside Notes                                                                                                                  |
-| Clean cut                        | There. It finds retakes with the cloud and proposes cuts (`clean_cut/edl.rs`). S6 can hand it exact retake points                                                                                                                          |
-| Markers                          | There, with labels, on the recording's own time (`session_markers.rs`)                                                                                                                                                                     |
-| Display sleep guard              | There, but it holds for one reason only, recording or live (`app/sleep.rs:21-59`). S1 lets two holders share it                                                                                                                            |
+| Piece                            | State                                                                                                                                                                            |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **On-device speech recognition** | **Not there yet.** Captions (plan 175) and Point's hearing (274 S1) both use the cloud. Plan 278 F5 planned it, and the owner stopped it on 2026-12-23. Nothing of it is on main |
+| Its foundations                  | On main: ONNX Runtime shipped on Linux (F3a, #3290) and the model store with checked downloads (F3b, #3291)                                                                      |
+| "Is someone talking?"            | There: `audio.levels`, the microphone's peak and RMS about 20 times a second, recording or idle (`studio/audio_levels.rs`, `videorc-protocol/src/lib.rs:2539-2598`)              |
+| Microphone while idle            | There: the warm microphone sends about 20 levels a second while Studio is visible (`warm_microphone.rs`)                                                                         |
+| Global shortcuts                 | There, in one table (`desktop/global_shortcuts.rs`). Taken by default: Control+Alt+H, Control+Alt+Z and the scene positions. None on Linux Wayland without the shortcuts portal  |
+| Phone remote and Stream Deck     | There. New intents need an allowlisted projection and a leak argument                                                                                                            |
+| Scenes                           | There. A scene has a stable id, so a script can point at one (`scenes/model.rs:68`)                                                                                              |
+| Countdown (plan 268)             | Not reusable. It is an on-stream takeover of 10 s or more, and viewers see it. The count-in here is private, inside Notes                                                        |
+| Clean cut                        | There. It finds retakes with the cloud and proposes cuts (`clean_cut/edl.rs`). S6 can hand it exact retake points                                                                |
+| Markers                          | There, with labels, on the recording's own time (`session_markers.rs`)                                                                                                           |
+| Display sleep guard              | There, but it holds for one reason only, recording or live (`app/sleep.rs:21-59`). S1 lets two holders share it                                                                  |
 
 ## What good teleprompters do
 
@@ -391,12 +392,15 @@ while you talk and stops when you stop.
 - **No level for 1 s** (muted, no microphone, no permission, an open talk
   show): it doesn't pretend. It plays at the steady pace and says "No
   microphone, so it keeps a steady pace."
-- F5's Silero voice detector can replace the level rule when it lands, which
-  also ignores typing and knocks.
+- The level rule can't tell typing and knocks from talking. The voice
+  detector that could was part of plan 278 F5, which is stopped.
 
 ### Following your words (S7), on-device only
 
-- **What we ship for this today: nothing.** It uses plan 278 F5: Apple's
+> **On hold:** the owner stopped plan 278 F5, which this needs, on
+> 2026-12-23. The rest of this section is the design as it was planned.
+
+- **What we ship for this today: nothing.** It was to use plan 278 F5: Apple's
   SpeechAnalyzer on **macOS 26 and later**, the small streaming Zipformer on
   **Windows and Linux** (a one-time checked download). **English only** at
   first, because F5 is. On macOS 25 and older, and in other languages, the
@@ -528,7 +532,7 @@ Battle order. Sizes are S, M or L.
 4. **S4** Scripts and cues (S1). **M**
 5. **S5** Waits when you stop talking (S1). **S**
 6. **S6** Only in Videorc: retakes, markers, scene cues (S2, S4). **M**
-7. **S7** Follows your words (S4, S5, plan 278 F5). **L**
+7. **S7** Follows your words (S4, S5, plan 278 F5, which is stopped). **L**
 8. **S8** Glass prompter: mirror and second display (S3). **L**
 9. **S9** One build and one smoke per platform on main. **S**
 
@@ -711,6 +715,9 @@ people use scene cues).
 
 ## Slice S7: Follows your words
 
+> **On hold:** the owner stopped plan 278's F5 on 2026-12-23. S7 needs a new
+> decision before anyone starts it.
+
 **Goal:** the text goes where you are, on-device.
 **Depends on:** S4 (bracket cues aren't words), S5, and plan 278 F5 merged and
 measured.
@@ -760,8 +767,8 @@ reason for each box, and the owner has read one real script on the Mac.
 - **Reflections and eyes.** Glasses mirror a bright window and wide lines make
   eyes sweep. Dark ground, a narrow column and Place under camera help; no
   software removes it.
-- **Voice in noisy rooms** (S5). Said in the app, and Silero improves it.
-- **F5 may slip or miss its numbers.** S1 to S6 don't need it.
+- **Voice in noisy rooms** (S5). Said in the app.
+- **F5 is stopped**, so S7 is on hold. S1 to S6 don't need it.
 - **A scene cue firing at the wrong time is on air.** Off by default, only
   while playing, never on a jump.
 - **Typing now rewrites the whole notes file at each change.** Pace and place
