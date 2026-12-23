@@ -23,7 +23,7 @@ pub const UI_LOCAL_KEY: &str = "videorc.blindSpots";
 /// Whether the app draws an outline on `platform` (as Node names it). No
 /// control, ⌘K row or shortcut shows where it doesn't.
 pub fn drawn_on(platform: &str) -> bool {
-    platform == "darwin"
+    matches!(platform, "darwin" | "win32")
 }
 
 pub fn stored(on: bool) -> &'static str {
@@ -56,7 +56,7 @@ mod tests {
 
     #[test]
     fn linux_has_no_outline() {
-        assert!(drawn_on("darwin"));
+        assert!(drawn_on("darwin") && drawn_on("win32"));
         assert!(!drawn_on("linux"));
     }
 

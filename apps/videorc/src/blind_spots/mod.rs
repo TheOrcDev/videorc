@@ -10,12 +10,14 @@
 //!   stop looking.
 //! - The switch is remembered in `ui-local.json`; it starts off.
 //!
-//! macOS only for now; elsewhere [`install`] sets nothing up, so there is no
+//! macOS and Windows; on Linux [`install`] sets nothing up, so there is no
 //! control, no ⌘K row and no shortcut.
 
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod ui;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,10 +106,10 @@ pub trait Presenter {
 }
 
 /// [`CONTROL_ENV`]: a window that never exists.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 struct NoWindow;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl Presenter for NoWindow {
     fn show(&mut self, _: &[BlindSpot], _: Style, _: bool) -> Result<(), String> {
         Ok(())
@@ -128,7 +130,13 @@ fn platform_presenter() -> Option<Box<dyn Presenter>> {
             READABLE_ENV,
         ))))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        Some(Box::new(windows::WinPresenter::new(!debug_switch(
+            NO_EXCLUSION_ENV,
+        ))))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         debug_switch(CONTROL_ENV).then(|| Box::new(NoWindow) as Box<dyn Presenter>)
     }
