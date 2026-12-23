@@ -10,6 +10,7 @@ import { join } from 'node:path'
 
 import { devAppSpawnOptions, stopProcess } from './lib/app-launcher.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
+import { awaitPublishedRecordingMp4 } from './lib/recording-smoke-guards.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 if (process.platform !== 'darwin' || process.env.GITHUB_ACTIONS !== 'true') {
@@ -451,9 +452,11 @@ try {
   const initialCaptureScreens = listCaptureScreensFromFfmpeg()
   report.ffmpegCaptureScreens = initialCaptureScreens
 
+  const requiredFailures = []
+
   await withBackend({}, async ({ ws, recordingsDir, root }) => {
     // Pass 1: missing chosen display at 4K 60 refuses with plain copy, zero avfoundation spawns.
-    {
+    try {
       const sampler = startFfmpegProcessSampler(50)
       let errorMessage = null
       try {
@@ -483,13 +486,14 @@ try {
           files.length === 0
       }
       report.passes.missingDisplay4k60Refused = pass
-      if (!pass.ok) {
-        throw new Error(`Pass 1 (missingDisplay4k60Refused) failed: ${JSON.stringify(pass)}`)
-      }
+      if (!pass.ok) requiredFailures.push('missingDisplay4k60Refused')
+    } catch (error) {
+      report.passes.missingDisplay4k60Refused = { ok: false, error: String(error?.stack ?? error) }
+      requiredFailures.push('missingDisplay4k60Refused')
     }
 
     // Pass 2: chosen window at 4K 60 refuses with plain copy, zero avfoundation spawns.
-    {
+    try {
       const sampler = startFfmpegProcessSampler(50)
       let errorMessage = null
       try {
@@ -519,15 +523,16 @@ try {
           files.length === 0
       }
       report.passes.chosenWindow4k60Refused = pass
-      if (!pass.ok) {
-        throw new Error(`Pass 2 (chosenWindow4k60Refused) failed: ${JSON.stringify(pass)}`)
-      }
+      if (!pass.ok) requiredFailures.push('chosenWindow4k60Refused')
+    } catch (error) {
+      report.passes.chosenWindow4k60Refused = { ok: false, error: String(error?.stack ?? error) }
+      requiredFailures.push('chosenWindow4k60Refused')
     }
 
     // Pass 3: Screen Off + Camera Off (voice-only with synthetic microphone) at
     // 4K 60 opens NO display, emits NO testsrc2 / sine, and records solid black
-    // 3840x2160 frames matching 1080p with everything off.
-    {
+    // 3840x2160 frames matching 1080p with everything off, passing the analyzer.
+    try {
       const sampler = startFfmpegProcessSampler(50)
       const started = await request(
         ws,
@@ -542,8 +547,22 @@ try {
       await sleep(2500)
       const stopped = await request(ws, timeoutMs, 'session.stop', {})
       const sampled = sampler.stop()
-      const outputPath =
-        stopped?.outputPath ?? started?.outputPath ?? listRecordings(recordingsDir)[0]
+      const { mp4Path: outputPath } = await awaitPublishedRecordingMp4({
+        scenarioLabel: 'screenOffCameraOff4k60Blank',
+        stopped,
+        timeoutMs,
+        loadSessionItem: async (sessionId) => {
+          const response = await request(ws, 10_000, 'sessions.list', { limit: 50 })
+          return (response?.items ?? []).find((item) => item.id === sessionId) ?? null
+        },
+        loadHealthEvents: async (sessionId) => {
+          const health = await request(ws, 10_000, 'sessions.healthEvents.list', {
+            sessionId,
+            limit: 120
+          })
+          return health?.items ?? []
+        }
+      })
       const probe = outputPath && existsSync(outputPath) ? probeVideoFile(outputPath) : null
       const stats = outputPath && existsSync(outputPath) ? measureSignalStats(outputPath) : null
       const analysis =
@@ -605,14 +624,19 @@ try {
           analyzerPassed
       }
       report.passes.screenOffCameraOff4k60Blank = pass
-      if (!pass.ok) {
-        throw new Error(`Pass 3 (screenOffCameraOff4k60Blank) failed: ${JSON.stringify(pass)}`)
+      if (!pass.ok) requiredFailures.push('screenOffCameraOff4k60Blank')
+    } catch (error) {
+      await request(ws, 5_000, 'session.stop', {}).catch(() => {})
+      report.passes.screenOffCameraOff4k60Blank = {
+        ok: false,
+        error: String(error?.stack ?? error)
       }
+      requiredFailures.push('screenOffCameraOff4k60Blank')
     }
 
     // Pass 4: real chosen display at real 4K 60 (no env bridge override) opens the
     // exact avfoundation Capture screen index and finishes a valid 3840x2160 recording.
-    {
+    try {
       const deviceList = await request(ws, timeoutMs, 'devices.list', { ffmpegPath })
       const sckScreen = (deviceList?.devices ?? []).find(
         (device) =>
@@ -632,7 +656,6 @@ try {
         )
       }
       const expectedFlag = `-i ${screen0.avfoundationIndex}:none`
-      const filesBefore = new Set(listRecordings(recordingsDir))
       const sampler = startFfmpegProcessSampler(50)
       const started = await request(
         ws,
@@ -643,10 +666,22 @@ try {
       await sleep(2500)
       const stopped = await request(ws, timeoutMs, 'session.stop', {})
       const sampled = sampler.stop()
-      const outputPath =
-        stopped?.outputPath ??
-        started?.outputPath ??
-        listRecordings(recordingsDir).find((path) => !filesBefore.has(path))
+      const { mp4Path: outputPath } = await awaitPublishedRecordingMp4({
+        scenarioLabel: 'chosenRealDisplay4k60ExactIndex',
+        stopped,
+        timeoutMs,
+        loadSessionItem: async (sessionId) => {
+          const response = await request(ws, 10_000, 'sessions.list', { limit: 50 })
+          return (response?.items ?? []).find((item) => item.id === sessionId) ?? null
+        },
+        loadHealthEvents: async (sessionId) => {
+          const health = await request(ws, 10_000, 'sessions.healthEvents.list', {
+            sessionId,
+            limit: 120
+          })
+          return health?.items ?? []
+        }
+      })
       const probe = outputPath && existsSync(outputPath) ? probeVideoFile(outputPath) : null
       const stats = outputPath && existsSync(outputPath) ? measureSignalStats(outputPath) : null
       const stream = probe?.streams?.[0] ?? null
@@ -670,15 +705,20 @@ try {
           (stats?.frames ?? 0) > 0
       }
       report.passes.chosenRealDisplay4k60ExactIndex = pass
-      if (!pass.ok) {
-        throw new Error(`Pass 4 (chosenRealDisplay4k60ExactIndex) failed: ${JSON.stringify(pass)}`)
+      if (!pass.ok) requiredFailures.push('chosenRealDisplay4k60ExactIndex')
+    } catch (error) {
+      await request(ws, 5_000, 'session.stop', {}).catch(() => {})
+      report.passes.chosenRealDisplay4k60ExactIndex = {
+        ok: false,
+        error: String(error?.stack ?? error)
       }
+      requiredFailures.push('chosenRealDisplay4k60ExactIndex')
     }
 
     // Pass 5 (best-effort, non-blocking if runner cannot create CGVirtualDisplay):
     // create a second virtual display, confirm 4K 60 picks its exact index, then
     // remove the second display and prove 4K 60 refuses instead of recording display 0.
-    {
+    try {
       report.virtualSecondDisplay.attempted = true
       const vdisp = await tryStartVirtualDisplay(root)
       if (!vdisp.supported) {
@@ -770,11 +810,7 @@ try {
               ),
               ok: virtualOk
             }
-            if (!virtualOk) {
-              throw new Error(
-                `Pass 5 (virtualSecondDisplay) failed: ${JSON.stringify(report.virtualSecondDisplay)}`
-              )
-            }
+            if (!virtualOk) requiredFailures.push('virtualSecondDisplay')
           }
         } finally {
           try {
@@ -784,11 +820,25 @@ try {
           }
         }
       }
+    } catch (error) {
+      await request(ws, 5_000, 'session.stop', {}).catch(() => {})
+      report.virtualSecondDisplay = {
+        attempted: true,
+        supported: true,
+        ok: false,
+        error: String(error?.stack ?? error)
+      }
+      requiredFailures.push('virtualSecondDisplay')
     }
   })
 
-  report.ok = true
+  report.requiredFailures = requiredFailures
+  report.ok = requiredFailures.length === 0
   writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`)
+  if (!report.ok) {
+    console.error('W98 hosted macOS proof FAIL:', JSON.stringify(report, null, 2))
+    process.exit(1)
+  }
   console.log('W98 hosted macOS proof PASS:', JSON.stringify(report, null, 2))
 } catch (error) {
   report.error = String(error?.stack ?? error)

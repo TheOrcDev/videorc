@@ -1,19 +1,20 @@
 # Trial (W98), never merged: hosted macOS 15 proof for PR #3392.
-# Drives the real debug videorc-backend binary and Videorc's own bundled
-# FFmpeg 8.1.1 (built via `pnpm ffmpeg:build:macos`) on a hosted runner whose
-# screen belongs to nobody:
+# Drives the real debug videorc-backend binary and Videorc's published bundled
+# FFmpeg 8.1.1 (verified by sha256 from Videorc-0.39.14-mac-arm64.zip) on a
+# hosted runner whose screen belongs to nobody:
 #   1. Missing chosen display at 4K 60 refuses with plain copy, no ffmpeg avfoundation spawn.
 #   2. Chosen window at 4K 60 refuses with plain copy, no ffmpeg avfoundation spawn.
 #   3. Screen Off + Camera Off (synthetic mic) at 4K 60 opens no display, records solid black
-#      3840x2160 (no testsrc2, no 880 Hz tone), and passes scripts/lib/recording-analyzer.mjs.
+#      3840x2160 (no testsrc2, no 880 Hz tone), awaits the published MP4, and passes
+#      scripts/lib/recording-analyzer.mjs.
 #   4. Real chosen display at 4K 60 opens the exact Capture screen index resolved from
-#      CGGetActiveDisplayList + bundled FFmpeg 8.1.1 -list_devices and finishes a 3840x2160 file.
+#      CGGetActiveDisplayList + bundled FFmpeg 8.1.1 -list_devices and finishes a 3840x2160 MP4.
 #   5. Best-effort virtual second display (CGVirtualDisplay): if supported on the runner,
 #      picks the second display, confirms its index, removes it, and proves 4K 60 refuses
 #      instead of recording the remaining first display. Non-blocking if unsupported.
 #   6. Headless `smoke:recording-studio` (`VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE=1`) using
-#      the bundled FFmpeg 8.1.1.
-# Uploads JSON/JSONL numbers only (no video, no screenshots).
+#      the bundled FFmpeg 8.1.1, printing every skipped part by name and why.
+# Every pass runs and reports even if an earlier one fails. Uploads JSON/JSONL numbers only.
 name: Trial W98 Mac Screen Fallback
 on:
   push:
@@ -53,23 +54,40 @@ jobs:
         with:
           node-version: '24.6.0'
           cache: pnpm
-      - name: Install JS deps, build bundled FFmpeg 8.1.1, and build backend
+      - name: Stage published bundled FFmpeg 8.1.1 (sha256 verified)
+        run: |
+          set -euo pipefail
+          ZIP="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          EXPECTED_SHA="8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30"
+          curl -fL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$ZIP"
+          ACTUAL_SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "Published macOS app zip sha256 mismatch: expected $EXPECTED_SHA, got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          EXTRACT="$RUNNER_TEMP/published-app"
+          rm -rf "$EXTRACT"
+          ditto -x -k "$ZIP" "$EXTRACT"
+          mkdir -p "$PWD/vendor/ffmpeg"
+          rm -rf "$PWD/vendor/ffmpeg/current"
+          cp -R "$EXTRACT/Videorc.app/Contents/Resources/ffmpeg" "$PWD/vendor/ffmpeg/current"
+          chmod +x "$PWD/vendor/ffmpeg/current/bin/ffmpeg" "$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          "$PWD/vendor/ffmpeg/current/bin/ffmpeg" -version
+      - name: Install JS deps and build backend
         timeout-minutes: 60
         run: |
           pnpm install --frozen-lockfile
-          pnpm ffmpeg:build:macos &
-          ffmpeg_pid=$!
           cargo build -p videorc-backend --bin videorc-backend
-          wait "$ffmpeg_pid"
-          "$PWD/vendor/ffmpeg/current/bin/ffmpeg" -version | head -2
       - name: Run hosted macOS W98 proof against bundled FFmpeg 8.1.1
+        id: w98_proof
         timeout-minutes: 15
         env:
           VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
           VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffprobe
           VIDEORC_TRIAL_REPORT_PATH: ${{ runner.temp }}/w98-macos-hosted-proof.json
         run: node scripts/trial-w98-macos-hosted-proof.mjs
-      - name: Run headless smoke:recording-studio gates
+      - name: Run headless smoke:recording-studio gates and print skipped steps
+        if: ${{ !cancelled() }}
         timeout-minutes: 60
         env:
           VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE: '1'
@@ -79,7 +97,19 @@ jobs:
           VIDEORC_RECORDING_STUDIO_RESULTS_DIR: ${{ runner.temp }}/recording-studio
         run: |
           export PATH="$PWD/vendor/ffmpeg/current/bin:$PATH"
-          pnpm smoke:recording-studio
+          node -e "
+            import('./scripts/lib/recording-studio-gates.mjs').then((m) => {
+              const headless = new Set(m.buildRecordingStudioGateSteps({ includeAppSmoke: false, includeDeviceSmoke: false }).map((s) => s.label));
+              const full = m.buildRecordingStudioGateSteps({ includeAppSmoke: true, includeDeviceSmoke: false });
+              const device = m.buildRecordingStudioGateSteps({ includeAppSmoke: true, includeDeviceSmoke: true });
+              const fullSet = new Set(full.map((s) => s.label));
+              console.log('=== Skipped app smokes (VIDEORC_RECORDING_STUDIO_SKIP_APP_SMOKE=1: require interactive GUI/TCC session) ===');
+              for (const s of full) if (!headless.has(s.label)) console.log('SKIPPED: ' + s.label);
+              console.log('=== Skipped device smokes (require real macOS camera/mic hardware) ===');
+              for (const s of device) if (!fullSet.has(s.label)) console.log('SKIPPED: ' + s.label);
+            });
+          "
+          pnpm smoke:recording-studio -- --keep-going
       - uses: actions/upload-artifact@v4
         if: always()
         with:
