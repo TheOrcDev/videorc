@@ -110,10 +110,24 @@ fn load_prefs(database: &Database) -> anyhow::Result<LowLightPrefs> {
 }
 
 /// The user's choice for this camera (off unless they turned it on).
+/// Checks the camera's current `alternate_id` alias (legacy <-> twin) when no
+/// direct entry exists so low-light settings survive twin plug/unplug.
 pub fn stored_compensation(database: &Database, camera_id: &str) -> anyhow::Result<bool> {
-    Ok(load_prefs(database)?
-        .get(camera_id)
-        .copied()
+    let alias = crate::camera_capture::camera_alternate_id_for(camera_id);
+    stored_compensation_with_alias(database, camera_id, alias.as_deref())
+}
+
+fn stored_compensation_with_alias(
+    database: &Database,
+    camera_id: &str,
+    alternate_id: Option<&str>,
+) -> anyhow::Result<bool> {
+    let prefs = load_prefs(database)?;
+    if let Some(&value) = prefs.get(camera_id) {
+        return Ok(value);
+    }
+    Ok(alternate_id
+        .and_then(|alias| prefs.get(alias).copied())
         .unwrap_or(false))
 }
 
@@ -142,8 +156,23 @@ pub fn save_compensation(
     camera_id: &str,
     compensation: bool,
 ) -> anyhow::Result<()> {
+    let alias = crate::camera_capture::camera_alternate_id_for(camera_id);
+    save_compensation_with_alias(database, camera_id, alias.as_deref(), compensation)
+}
+
+fn save_compensation_with_alias(
+    database: &Database,
+    camera_id: &str,
+    alternate_id: Option<&str>,
+    compensation: bool,
+) -> anyhow::Result<()> {
     let _serialized = PREF_SAVES.lock().unwrap_or_else(PoisonError::into_inner);
-    let prefs = load_prefs(database)?;
+    let mut prefs = load_prefs(database)?;
+    if let Some(alias) = alternate_id
+        && alias != camera_id
+    {
+        prefs.remove(alias);
+    }
     if compensation && !prefs.contains_key(camera_id) && prefs.len() >= CAMERA_LOW_LIGHT_MAX_CAMERAS
     {
         anyhow::bail!(
@@ -1499,5 +1528,17 @@ mod tests {
         let twin_2 = parse_windows_dshow_camera_identity(&devices[1].id).unwrap();
         assert_eq!(select_windows_mf_camera_index(&twin_1, &entries), Ok(0));
         assert_eq!(select_windows_mf_camera_index(&twin_2, &entries), Ok(1));
+
+        // Low-light setting saved under the legacy id follows twin 1 via its
+        // alternate_id without leaking onto twin 2, and turning twin 1 off
+        // clears the legacy alias too.
+        let database = Database::open_in_memory().unwrap();
+        let legacy = crate::camera_capture::windows_dshow_camera_device_id("USB Camera");
+        save_compensation_with_alias(&database, &legacy, Some(&devices[0].id), true).unwrap();
+        assert!(stored_compensation_with_alias(&database, &devices[0].id, Some(&legacy)).unwrap());
+        assert!(!stored_compensation_with_alias(&database, &devices[1].id, None).unwrap());
+        save_compensation_with_alias(&database, &devices[0].id, Some(&legacy), false).unwrap();
+        assert!(!stored_compensation_with_alias(&database, &devices[0].id, Some(&legacy)).unwrap());
+        assert!(!stored_compensation_with_alias(&database, &legacy, Some(&devices[0].id)).unwrap());
     }
 }

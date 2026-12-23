@@ -11,6 +11,7 @@ fn device(id: &str, name: &str, kind: DeviceKind) -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         id: id.to_string(),
         name: name.to_string(),
@@ -717,4 +718,80 @@ fn twin_cameras_each_get_their_own_picker_entry_and_never_guess_on_ambiguous_nam
         ),
         None
     );
+}
+
+#[test]
+fn plugging_or_unplugging_a_twin_keeps_the_same_camera_and_reopened_windows_stay_windows() {
+    let with_alt = |id: &str, name: &str, alt: Option<&str>| Device {
+        alternate_id: alt.map(str::to_string),
+        ..device(id, name, DeviceKind::Camera)
+    };
+    const LEG: &str = "camera:windows-dshow:5553422043616d657261";
+    const T1: &str = "camera:windows-dshow:5553422043616d657261~1111111111111111";
+    const T2: &str = "camera:windows-dshow:5553422043616d657261~2222222222222222";
+    let brio = device("camera:windows-dshow:4252494f", "BRIO", DeviceKind::Camera);
+
+    // 1. Running Windows "USB Camera" alone -> plug in twin 2: keeps twin 1, never jumps to BRIO.
+    let before = vec![brio.clone(), with_alt(LEG, "USB Camera", Some(T1))];
+    let picked = reconcile(
+        json!({"cameraId": LEG, "cameraName": "USB Camera"}),
+        &before,
+    );
+    let after_plug = vec![
+        brio.clone(),
+        with_alt(T1, "USB Camera (1)", Some(LEG)),
+        with_alt(T2, "USB Camera (2)", None),
+    ];
+    let next = reconcile(picked, &after_plug);
+    assert_eq!(next["cameraId"], json!(T1));
+
+    // 2. Picked twin 2 -> unplug twin 1 (even on fresh restart where twin 2 is listed as LEG
+    //    with alternate_id = T2): keeps twin 2, never jumps to BRIO.
+    let twin2_alone = vec![brio.clone(), with_alt(LEG, "USB Camera", Some(T2))];
+    let next_unplug = reconcile(
+        json!({"cameraId": T2, "cameraName": "USB Camera (2)"}),
+        &twin2_alone,
+    );
+    assert_eq!(next_unplug["cameraId"], json!(LEG));
+
+    //    A scene saved with twin 2 NEVER matches twin 1 when twin 1 is alone!
+    let twin1_alone = vec![brio, with_alt(LEG, "USB Camera", Some(T1))];
+    let wrong_twin = crate::scenes::model::find_remembered_source(
+        Some(T2),
+        Some("USB Camera (2)"),
+        &camera_picker_devices(&twin1_alone),
+        None,
+    );
+    assert_eq!(wrong_twin, None);
+
+    // 3. Linux: picked twin 2 (by-path) -> unplug twin 1 (twin 2 now listed as by-id with
+    //    alternate_id = by-path): keeps twin 2, never jumps to FaceTime.
+    let lid = device("camera:linux-v4l2:aa", "FaceTime", DeviceKind::Camera);
+    let next_linux = reconcile(
+        json!({"cameraId": "camera:linux-v4l2:bb", "cameraName": "USB Camera (2) · USB 1-3"}),
+        &[
+            lid,
+            with_alt(
+                "camera:linux-v4l2:cc",
+                "USB Camera",
+                Some("camera:linux-v4l2:bb"),
+            ),
+        ],
+    );
+    assert_eq!(next_linux["cameraId"], json!("camera:linux-v4l2:cc"));
+
+    // 4. Reopened window with a common title ("Terminal") still matches a window,
+    //    never falling back to the whole display.
+    let win = |id: &str| device(id, "Terminal", DeviceKind::Window);
+    let screen = device("screen:screencapturekit:1", "Display", DeviceKind::Screen);
+    let next_win = reconcile(
+        json!({"windowId": "window:screencapturekit:9", "windowName": "Terminal"}),
+        &[
+            screen,
+            win("window:screencapturekit:20"),
+            win("window:screencapturekit:21"),
+        ],
+    );
+    assert_eq!(next_win["windowId"], json!("window:screencapturekit:20"));
+    assert!(next_win.get("screenId").is_none());
 }

@@ -82,6 +82,7 @@ fn synthetic_microphone_devices(
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         id: format!("microphone:coreaudio:{device_id}"),
         name: name.to_string(),
@@ -371,6 +372,7 @@ async fn list_macos_devices(ffmpeg_path: &str) -> DeviceList {
                                 app: None,
                                 window_title: None,
                                 display_uuid: None,
+                                alternate_id: None,
                                 builtin: None,
                                 id: format!("camera:avfoundation:{}", device.index),
                                 name: format!("FFmpeg fallback - {}", device.name),
@@ -461,6 +463,7 @@ fn unsupported_device_list() -> DeviceList {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
             id: "screen:unsupported-platform".to_string(),
             name: "Primary Display".to_string(),
@@ -474,6 +477,7 @@ fn unsupported_device_list() -> DeviceList {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
             id: "window:unsupported-platform".to_string(),
             name: "Window Capture".to_string(),
@@ -530,6 +534,7 @@ fn avfoundation_screen_devices(
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
             id: format!("screen:avfoundation:{}", device.index),
             name: device.name.clone(),
@@ -558,6 +563,7 @@ fn missing_avfoundation_screen_device() -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         id: "screen:avfoundation-missing".to_string(),
         name: "Primary Display".to_string(),
@@ -578,6 +584,7 @@ fn avfoundation_probe_failed_screen_device() -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         id: "screen:probe-failed".to_string(),
         name: "Primary Display".to_string(),
@@ -772,6 +779,7 @@ fn system_audio_device_for(support: SystemAudioSupport) -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         id: SYSTEM_AUDIO_DEVICE_ID.to_string(),
         name: "System audio".to_string(),
@@ -902,37 +910,19 @@ pub(crate) fn disambiguate_duplicate_camera_labels(devices: &mut [Device]) {
         if indices.len() < 2 {
             continue;
         }
-        let raw_ports: Vec<Option<String>> = indices
+        let ports: Vec<Option<String>> = indices
             .iter()
             .map(|&index| camera_usb_port_label(&devices[index]))
             .collect();
         let mut port_counts: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
-        for port in raw_ports.iter().flatten() {
-            *port_counts.entry(port.as_str()).or_insert(0) += 1;
-        }
-        // Only show a USB port hint when it actually distinguishes this twin
-        // from the others in its group (Windows composite devices can share a
-        // trailing `0000` interface id, so retry with the parent-port token).
-        let ports: Vec<Option<String>> = indices
-            .iter()
-            .zip(raw_ports.iter())
-            .map(|(&index, port)| match port {
-                Some(label) if port_counts.get(label.as_str()).copied().unwrap_or(0) == 1 => {
-                    Some(label.clone())
-                }
-                _ => windows_usb_parent_port_label(&devices[index]),
-            })
-            .collect();
-        let mut final_port_counts: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
         for port in ports.iter().flatten() {
-            *final_port_counts.entry(port.as_str()).or_insert(0) += 1;
+            *port_counts.entry(port.as_str()).or_insert(0) += 1;
         }
 
         for (ordinal, (&index, port)) in indices.iter().zip(ports.iter()).enumerate() {
             let suffix = match port {
-                Some(label) if final_port_counts.get(label.as_str()).copied().unwrap_or(0) == 1 => {
+                Some(label) if port_counts.get(label.as_str()).copied().unwrap_or(0) == 1 => {
                     format!(" · {label}")
                 }
                 _ => String::new(),
@@ -943,13 +933,14 @@ pub(crate) fn disambiguate_duplicate_camera_labels(devices: &mut [Device]) {
 }
 
 fn camera_usb_port_label(device: &Device) -> Option<String> {
+    // Linux (`by-path` / sysfs `1-2.1`) and macOS (`locationID`) expose real
+    // USB bus-port paths. Windows' PnP instance string is internal instance
+    // text (or a serial number) rather than a USB port, so Windows twins show
+    // plain "(1)" / "(2)" until M4 reads real USB ports via CfgMgr32.
     if let Some(port) = linux_usb_port_label(device) {
         return Some(port);
     }
-    if let Some(port) = macos_usb_port_label(device) {
-        return Some(port);
-    }
-    windows_usb_port_label(device)
+    macos_usb_port_label(device)
 }
 
 fn linux_usb_port_label(device: &Device) -> Option<String> {
@@ -1012,46 +1003,6 @@ fn macos_usb_port_label(device: &Device) -> Option<String> {
         Some(format!("USB {bus:02x}"))
     } else {
         Some(format!("USB {bus:02x}-{}", hops.join(".")))
-    }
-}
-
-fn windows_device_instance_from_detail(device: &Device) -> Option<String> {
-    let detail = device.detail.as_deref()?;
-    for segment in detail.split('`') {
-        if let Some(instance) = crate::camera_capture::windows_pnp_device_instance_path(segment) {
-            return Some(instance);
-        }
-    }
-    None
-}
-
-fn windows_usb_port_label(device: &Device) -> Option<String> {
-    let instance = windows_device_instance_from_detail(device)?;
-    if !instance.starts_with("usb#") {
-        return None;
-    }
-    let port_segment = instance.rsplit('#').next()?;
-    let parts: Vec<&str> = port_segment.split('&').collect();
-    let last = parts.last().copied().unwrap_or("");
-    if !last.is_empty() && !last.bytes().all(|byte| byte == b'0') {
-        return Some(format!("USB port {last}"));
-    }
-    windows_usb_parent_port_label(device)
-}
-
-fn windows_usb_parent_port_label(device: &Device) -> Option<String> {
-    let instance = windows_device_instance_from_detail(device)?;
-    if !instance.starts_with("usb#") {
-        return None;
-    }
-    let port_segment = instance.rsplit('#').next()?;
-    let parts: Vec<&str> = port_segment.split('&').collect();
-    if let Some(parent_id) = parts.get(1).copied().filter(|part| !part.is_empty()) {
-        Some(format!("USB port {parent_id}"))
-    } else if !port_segment.is_empty() {
-        Some(format!("USB port {port_segment}"))
-    } else {
-        None
     }
 }
 
@@ -1516,6 +1467,7 @@ fn avfoundation_microphone_device(device: &AvFoundationDevice) -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         id,
         name: device.name.clone(),
@@ -2066,6 +2018,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: "screen:screencapturekit:1".to_string(),
                 name: "Display 1".to_string(),
@@ -2079,6 +2032,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: "window:screencapturekit:42".to_string(),
                 name: "Editor".to_string(),
@@ -2092,6 +2046,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: "camera:native".to_string(),
                 name: "Camera".to_string(),
@@ -2123,6 +2078,7 @@ mod tests {
                     app: None,
                     window_title: None,
                     display_uuid: None,
+                    alternate_id: None,
                     builtin: None,
                     id: "screen:dxgi:0000000000000001:0".to_string(),
                     name: "Display 1".to_string(),
@@ -2139,6 +2095,7 @@ mod tests {
                     app: None,
                     window_title: None,
                     display_uuid: None,
+                    alternate_id: None,
                     builtin: None,
                     id: "camera:windows-dshow:5553422043616d657261".to_string(),
                     name: "USB Camera".to_string(),
@@ -2154,6 +2111,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: "microphone:windows-dshow:4d6963726f70686f6e65204172726179".to_string(),
                 name: "Microphone Array".to_string(),
@@ -2415,6 +2373,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: "screen:screencapturekit:111".to_string(),
                 name: "Display 1".to_string(),
@@ -2428,6 +2387,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: "screen:screencapturekit:222".to_string(),
                 name: "Display 2".to_string(),
@@ -2483,6 +2443,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: "camera:windows-dshow:5553422043616d657261~1111111111111111".to_string(),
                 name: "USB Camera".to_string(),
@@ -2499,6 +2460,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: "camera:windows-dshow:5553422043616d657261~2222222222222222".to_string(),
                 name: "USB Camera".to_string(),
@@ -2515,6 +2477,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: "camera:windows-dshow:4661636554696d65".to_string(),
                 name: "FaceTime".to_string(),
@@ -2526,31 +2489,57 @@ mod tests {
             },
         ];
         disambiguate_duplicate_camera_labels(&mut windows_devices);
-        assert_eq!(
-            windows_devices[0].name,
-            "USB Camera (1) · USB port 2800b706"
-        );
-        assert_eq!(
-            windows_devices[1].name,
-            "USB Camera (2) · USB port 3a11c902"
-        );
+        assert_eq!(windows_devices[0].name, "USB Camera (1)");
+        assert_eq!(windows_devices[1].name, "USB Camera (2)");
         assert_eq!(windows_devices[2].name, "FaceTime");
         // Calling a second time is a no-op.
         disambiguate_duplicate_camera_labels(&mut windows_devices);
-        assert_eq!(
-            windows_devices[0].name,
-            "USB Camera (1) · USB port 2800b706"
-        );
-        assert_eq!(
-            windows_devices[1].name,
-            "USB Camera (2) · USB port 3a11c902"
-        );
+        assert_eq!(windows_devices[0].name, "USB Camera (1)");
+        assert_eq!(windows_devices[1].name, "USB Camera (2)");
+
+        // Non-English Windows twin names never panic and get numbered cleanly.
+        for name in ["USB 视频设备", "USB 摄像头", "Caméra intégrée"] {
+            let mut intl = vec![
+                Device {
+                    app: None,
+                    window_title: None,
+                    display_uuid: None,
+                    alternate_id: None,
+                    builtin: None,
+                    id: "camera:windows-dshow:aaaa~1111111111111111".to_string(),
+                    name: name.to_string(),
+                    kind: DeviceKind::Camera,
+                    status: DeviceStatus::Available,
+                    detail: Some(format!("Windows MediaFoundation camera `{name}`.")),
+                    width: None,
+                    height: None,
+                },
+                Device {
+                    app: None,
+                    window_title: None,
+                    display_uuid: None,
+                    alternate_id: None,
+                    builtin: None,
+                    id: "camera:windows-dshow:aaaa~2222222222222222".to_string(),
+                    name: name.to_string(),
+                    kind: DeviceKind::Camera,
+                    status: DeviceStatus::Available,
+                    detail: Some(format!("Windows MediaFoundation camera `{name}`.")),
+                    width: None,
+                    height: None,
+                },
+            ];
+            disambiguate_duplicate_camera_labels(&mut intl);
+            assert_eq!(intl[0].name, format!("{name} (1)"));
+            assert_eq!(intl[1].name, format!("{name} (2)"));
+        }
 
         let mut linux_devices = vec![
             Device {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: crate::linux_v4l2_camera::linux_v4l2_camera_id(
                     "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:2.1:1.0-video-index0",
@@ -2566,6 +2555,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: crate::linux_v4l2_camera::linux_v4l2_camera_id(
                     "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:3:1.0-video-index0",
@@ -2587,6 +2577,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: Some(false),
                 id: crate::camera_capture::native_camera_device_id("0x100000046d0825"),
                 name: "USB Camera".to_string(),
@@ -2600,6 +2591,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: Some(false),
                 id: crate::camera_capture::native_camera_device_id("0x14310000046d0825"),
                 name: "USB Camera".to_string(),

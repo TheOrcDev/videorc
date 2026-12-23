@@ -25,9 +25,7 @@ use crate::audio::{
     create_native_audio_fifo, native_audio_fifo_path, parse_coreaudio_microphone_id,
     parse_windows_dshow_microphone_id,
 };
-use crate::camera_capture::{
-    native_camera_name_for_id, parse_native_camera_id, parse_windows_dshow_camera_id,
-};
+use crate::camera_capture::{native_camera_name_for_id, parse_native_camera_id};
 use crate::capture_input::{
     MicrophoneInput, VideoInput, WindowsScreenCaptureBackend, append_avfoundation_video_input,
     append_microphone_input, append_windows_dshow_video_input, append_windows_screen_video_input,
@@ -16935,8 +16933,49 @@ async fn resolve_primary_camera_video_input(
     if let Some(index) = parse_avfoundation_id(camera_id) {
         return Some(VideoInput::MacCamera { index });
     }
-    if let Some(device_name) = parse_windows_dshow_camera_id(camera_id) {
-        return Some(VideoInput::WindowsCamera { device_name });
+    if let Some(identity) = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id) {
+        if identity.instance_hash.is_none() {
+            return Some(VideoInput::WindowsCamera {
+                device_name: identity.friendly_name,
+            });
+        }
+        // Plan 279 M1: a Windows twin id must never become a bare friendly
+        // name (`-i video=USB Camera`), which cannot tell twins apart. Resolve
+        // its exact DirectShow `@device_pnp_...` moniker on Windows, or refuse.
+        #[cfg(target_os = "windows")]
+        {
+            let ffmpeg = ffmpeg_path.to_string();
+            let target = tokio::task::spawn_blocking(move || {
+                let output = crate::process_job::output_owned_std_with_timeout(
+                    std::process::Command::new(ffmpeg).args([
+                        "-hide_banner",
+                        "-list_devices",
+                        "true",
+                        "-f",
+                        "dshow",
+                        "-i",
+                        "dummy",
+                    ]),
+                    Duration::from_secs(5),
+                )
+                .ok()?;
+                crate::audio_capture_adapter::resolve_dshow_video_identity(
+                    &String::from_utf8_lossy(&output.stderr),
+                    &identity,
+                )
+                .ok()
+            })
+            .await
+            .ok()
+            .flatten()?;
+            return Some(VideoInput::WindowsCamera {
+                device_name: target,
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return None;
+        }
     }
 
     let camera_name = native_camera_name_for_id(camera_id)?;
@@ -34363,6 +34402,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 id: camera.into(),
                 name: "Fixture camera".into(),
@@ -40270,8 +40310,8 @@ mod tests {
             // The same capture producers must admit a subsequent real Start.
         }
         state.live_source_switch.lock().unwrap().observe_devices(&[
-            crate::protocol::Device { app: None, window_title: None, display_uuid: None, builtin: None, id: "camera:iso-runtime".into(), name: "Controlled camera".into(), kind: crate::protocol::DeviceKind::Camera, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
-            crate::protocol::Device { app: None, window_title: None, display_uuid: None, builtin: None, id: screen_fixture_id.into(), name: "Controlled capture".into(), kind: if screen_fixture_id.starts_with("window:") { crate::protocol::DeviceKind::Window } else { crate::protocol::DeviceKind::Screen }, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
+            crate::protocol::Device { app: None, window_title: None, display_uuid: None, alternate_id: None, builtin: None, id: "camera:iso-runtime".into(), name: "Controlled camera".into(), kind: crate::protocol::DeviceKind::Camera, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
+            crate::protocol::Device { app: None, window_title: None, display_uuid: None, alternate_id: None, builtin: None, id: screen_fixture_id.into(), name: "Controlled capture".into(), kind: if screen_fixture_id.starts_with("window:") { crate::protocol::DeviceKind::Window } else { crate::protocol::DeviceKind::Screen }, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
         ]);
         let failure_case = std::env::var("VIDEORC_SOURCE_ISO_RUNTIME_FAILURE").ok();
         // Plan 198 (owner's 0.11.0 take): a screen latch from an incident long
@@ -46624,6 +46664,18 @@ mod tests {
         );
         assert!(capture.camera_index.is_none());
         assert!(capture.microphone.is_none());
+
+        // Plan 279 M1: a Windows twin id never resolves to a bare friendly name.
+        let twin_id = crate::camera_capture::windows_dshow_twin_camera_device_id(
+            "USB Camera",
+            r"usb#vid_046d&pid_0892&mi_00#6&2800b706&0&0000",
+        );
+        assert_ne!(
+            resolve_primary_camera_video_input("ffmpeg-does-not-exist", Some(&twin_id)).await,
+            Some(VideoInput::WindowsCamera {
+                device_name: "USB Camera".to_string(),
+            })
+        );
     }
 
     #[test]

@@ -1605,8 +1605,9 @@ pub(crate) fn resolve_dshow_video_identity(
         let mut matched_devices: Vec<&str> = Vec::new();
         for (_, alternates) in &devices {
             let matching_moniker = alternates.iter().find(|alternate| {
-                alternate.len() >= "@device_pnp_".len()
-                    && alternate[.."@device_pnp_".len()].eq_ignore_ascii_case("@device_pnp_")
+                alternate
+                    .get(..12)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("@device_pnp_"))
                     && crate::camera_capture::windows_pnp_device_instance_path(alternate)
                         .map(|inst| crate::camera_capture::windows_pnp_instance_hash(&inst))
                         .as_deref()

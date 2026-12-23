@@ -463,6 +463,11 @@ export interface Device {
    * macOS can hand the same display a new id.
    */
   displayUuid?: string
+  /**
+   * Plan 279 M1: a camera's other stable id (`~<hash>` / `by-path` when alone,
+   * or the legacy id it previously held in this run when a twin plugged in).
+   */
+  alternateId?: string
   id: string
   name: string
   kind: DeviceKind

@@ -174,6 +174,7 @@ pub fn fixture_camera_device() -> Option<crate::protocol::Device> {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         id: fixture_camera_device_id(),
         name: FIXTURE_CAMERA_NAME.to_string(),

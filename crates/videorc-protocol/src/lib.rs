@@ -332,6 +332,13 @@ pub struct Device {
     /// reconnect; macOS can hand the same display a new id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_uuid: Option<String>,
+    /// Plan 279 M1: a camera's other stable id (`~<instance-hash>` or
+    /// `/dev/v4l/by-path` when listed under its legacy id alone, or the legacy
+    /// id it previously owned in this run when a twin plugged in), so saved
+    /// scenes and active picks follow the same physical camera across twin
+    /// plug/unplug without guessing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_id: Option<String>,
     pub id: String,
     pub name: String,
     pub kind: DeviceKind,

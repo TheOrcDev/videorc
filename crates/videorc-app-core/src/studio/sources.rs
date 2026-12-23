@@ -180,6 +180,7 @@ mod tests {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
             id: id.to_string(),
             name: id.to_string(),

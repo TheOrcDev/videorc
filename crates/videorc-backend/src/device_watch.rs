@@ -615,9 +615,11 @@ mod linux_cameras {
             .collect()
     }
 
-    /// Disconnects, then connects. A camera in both listings whose node was
-    /// deleted in between (an unplug and replug inside one debounce) bounces:
-    /// its capture child died with the old node, so it must reconnect.
+    /// Disconnects, then connects. Compares by physical `/dev/videoN` node
+    /// when known so a running camera whose listed id transitions between
+    /// `by-id` and `by-path` when a twin is plugged in or out is never marked
+    /// disconnected (plan 279 M1). A camera whose node was deleted in between
+    /// (unplug and replug inside one debounce) still bounces.
     pub fn edges(
         before: &BTreeMap<String, SeenCamera>,
         after: &BTreeMap<String, SeenCamera>,
@@ -632,20 +634,29 @@ mod linux_cameras {
             device_type: "v4l2".to_string(),
             transport: 0,
         };
-        let bounced = |id: &String, camera: &SeenCamera| {
-            after.contains_key(id)
-                && camera
-                    .node
-                    .as_ref()
-                    .is_some_and(|node| removed_nodes.contains(node))
+        let before_nodes: BTreeSet<&str> = before
+            .values()
+            .filter_map(|camera| camera.node.as_deref())
+            .collect();
+        let after_nodes: BTreeSet<&str> = after
+            .values()
+            .filter_map(|camera| camera.node.as_deref())
+            .collect();
+        let still_present_after = |id: &String, camera: &SeenCamera| match camera.node.as_deref() {
+            Some(node) => after_nodes.contains(node) && !removed_nodes.contains(node),
+            None => after.contains_key(id),
+        };
+        let was_present_before = |id: &String, camera: &SeenCamera| match camera.node.as_deref() {
+            Some(node) => before_nodes.contains(node) && !removed_nodes.contains(node),
+            None => before.contains_key(id),
         };
         let gone = before
             .iter()
-            .filter(|(id, camera)| !after.contains_key(*id) || bounced(id, camera))
+            .filter(|(id, camera)| !still_present_after(id, camera))
             .map(|(id, camera)| event(id, camera, false));
         let came = after
             .iter()
-            .filter(|(id, _)| before.get(*id).is_none_or(|camera| bounced(id, camera)))
+            .filter(|(id, camera)| !was_present_before(id, camera))
             .map(|(id, camera)| event(id, camera, true));
         gone.chain(came).collect()
     }
@@ -720,7 +731,11 @@ mod linux {
             unsafe { libc::close(fd) };
             return Err(error);
         };
-        let links = [dev.join("v4l"), dev.join("v4l/by-id")];
+        let links = [
+            dev.join("v4l"),
+            dev.join("v4l/by-id"),
+            dev.join("v4l/by-path"),
+        ];
         for link_dir in &links {
             add_watch(fd, link_dir);
         }
@@ -943,6 +958,7 @@ mod tests {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
             id: crate::linux_v4l2_camera::linux_v4l2_camera_id(path),
             name: name.to_string(),
@@ -1259,5 +1275,59 @@ mod tests {
         let mut receiver = task.await.unwrap();
         drop(sender);
         assert!(!next_change(&mut receiver).await);
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    #[test]
+    fn linux_hotplug_keeps_running_camera_connected_when_twin_id_switches_between_by_id_and_by_path()
+     {
+        use linux_cameras::{SeenCamera, edges};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut before = BTreeMap::new();
+        before.insert(
+            "/dev/v4l/by-id/usb-046d_USB_Camera-video-index0".to_string(),
+            SeenCamera {
+                name: "USB Camera".to_string(),
+                node: Some("video0".to_string()),
+            },
+        );
+        // Twin 2 plugs in: camera 1 transitions to by-path (still video0),
+        // camera 2 arrives on video2.
+        let mut after_plug = BTreeMap::new();
+        after_plug.insert(
+            "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:2.1:1.0-video-index0".to_string(),
+            SeenCamera {
+                name: "USB Camera (1) · USB 1-2.1".to_string(),
+                node: Some("video0".to_string()),
+            },
+        );
+        after_plug.insert(
+            "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:3:1.0-video-index0".to_string(),
+            SeenCamera {
+                name: "USB Camera (2) · USB 1-3".to_string(),
+                node: Some("video2".to_string()),
+            },
+        );
+        let plug_events = edges(&before, &after_plug, &BTreeSet::new(), "t1");
+        assert_eq!(plug_events.len(), 1, "{plug_events:?}");
+        assert!(plug_events[0].connected);
+        assert!(plug_events[0].unique_id.contains("0:3"));
+
+        // Twin 1 (video0) unplugs: twin 2 (video2) switches back to by-id with
+        // zero disconnect event for twin 2.
+        let mut after_unplug = BTreeMap::new();
+        after_unplug.insert(
+            "/dev/v4l/by-id/usb-046d_USB_Camera-video-index0".to_string(),
+            SeenCamera {
+                name: "USB Camera".to_string(),
+                node: Some("video2".to_string()),
+            },
+        );
+        let removed = BTreeSet::from(["video0".to_string()]);
+        let unplug_events = edges(&after_plug, &after_unplug, &removed, "t2");
+        assert_eq!(unplug_events.len(), 1, "{unplug_events:?}");
+        assert!(!unplug_events[0].connected);
+        assert!(unplug_events[0].unique_id.contains("0:2.1"));
     }
 }

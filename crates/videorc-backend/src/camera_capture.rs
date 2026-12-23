@@ -237,12 +237,12 @@ pub fn list_native_cameras() -> NativeCameraDevices {
 /// Linux (L3): V4L2 capture nodes from sysfs.
 #[cfg(target_os = "linux")]
 pub fn list_native_cameras() -> NativeCameraDevices {
-    use crate::linux_v4l2_camera::{V4l2Roots, list_v4l2_cameras, node_access};
+    use crate::linux_v4l2_camera::{V4l2Roots, list_v4l2_cameras_sticky, node_access};
 
     // No camera found is no warning (see `media_foundation_camera_list`):
     // Sources would say it couldn't check every device.
     NativeCameraDevices {
-        devices: list_v4l2_cameras(&V4l2Roots::default(), node_access),
+        devices: list_v4l2_cameras_sticky(&V4l2Roots::default(), node_access),
         warnings: Vec::new(),
     }
 }
@@ -366,15 +366,15 @@ pub(crate) const WINDOWS_TWIN_REPLUG_HINT: &str = "plug it back into the port it
 /// and a DirectShow PnP moniker
 /// (`@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&2800b706&0&0000#{65e8773d-...}\global`).
 /// Returns `None` for friendly names and software proxy monikers (`@device_sw_...`).
+#[cfg(any(test, target_os = "windows"))]
 pub(crate) fn windows_pnp_device_instance_path(path: &str) -> Option<String> {
     let trimmed = path.trim();
-    let without_pnp = if trimmed.len() >= "@device_pnp_".len()
-        && trimmed[.."@device_pnp_".len()].eq_ignore_ascii_case("@device_pnp_")
-    {
-        &trimmed["@device_pnp_".len()..]
-    } else {
-        trimmed
-    };
+    // Safe UTF-8 prefix check: non-English camera names (e.g. "USB 视频设备")
+    // can split mid-character at byte 12, so never slice with `trimmed[..12]`.
+    let without_pnp = trimmed
+        .get(..12)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("@device_pnp_"))
+        .map_or(trimmed, |_| &trimmed[12..]);
     let without_prefix = without_pnp
         .strip_prefix(r"\\?\")
         .or_else(|| without_pnp.strip_prefix(r"\??\"))?;
@@ -805,7 +805,13 @@ mod windows_native {
         }
         unsafe { CoTaskMemFree(Some(activates.cast())) };
 
-        Ok(windows_cameras_from_media_foundation(entries))
+        let mut sticky = windows_camera_sticky_ids()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(windows_cameras_from_media_foundation_with_state(
+            entries,
+            &mut sticky,
+        ))
     }
 
     fn mf_string(activate: &IMFActivate, key: &GUID) -> Option<String> {
@@ -843,6 +849,7 @@ mod windows_native {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
             id: id.to_string(),
             name: "Camera".to_string(),
@@ -872,19 +879,109 @@ pub(crate) enum WindowsMfMatchError {
     Ambiguous(String),
 }
 
+/// In-run identity memory for Windows cameras (plan 279 M1):
+/// - Once a physical camera (`instance_path`) was listed under its twin id
+///   (`~<hash>`) in this run, it keeps that id even if its twin is unplugged
+///   (so active picks, hotplug state, and low-light settings never churn).
+/// - When a physical camera was first listed alone under its legacy name id
+///   (`camera:windows-dshow:<hex>`), we remember that physical instance owned
+///   that legacy id in this run: if a twin plugs in later, only that camera
+///   advertises `alternate_id = Some(legacy_id)` and can still resolve a
+///   mid-show restart of `legacy_id` without guessing.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug, Default)]
+pub(crate) struct WindowsCameraStickyIds {
+    /// Physical `instance_path` -> sticky twin id once listed as a twin in this run.
+    sticky_twin_id: std::collections::HashMap<String, String>,
+    /// Friendly name -> physical `instance_path` that unambiguously owned the
+    /// legacy hex-of-name id alone earlier in this run.
+    legacy_owner_instance: std::collections::HashMap<String, String>,
+    /// Current `id <-> alternate_id` aliases from the latest enumeration, so
+    /// per-camera settings (`camera_low_light`) follow the physical camera
+    /// across twin plug/unplug.
+    current_aliases: std::collections::HashMap<String, String>,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl WindowsCameraStickyIds {
+    pub(crate) fn legacy_owner_hash(&self, friendly_name: &str) -> Option<String> {
+        self.legacy_owner_instance
+            .get(friendly_name)
+            .map(|instance| windows_pnp_instance_hash(instance))
+    }
+
+    pub(crate) fn alternate_id_for(&self, camera_id: &str) -> Option<String> {
+        self.current_aliases.get(camera_id).cloned()
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn windows_camera_sticky_ids() -> &'static std::sync::Mutex<WindowsCameraStickyIds> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<WindowsCameraStickyIds>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(WindowsCameraStickyIds::default()))
+}
+
+/// If a physical camera unambiguously owned `friendly_name`'s legacy id alone
+/// earlier in this run, returns its normalized PnP instance path hash so an
+/// already-running camera is not refused if a twin plugs in mid-show.
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_in_run_legacy_owner_hash(friendly_name: &str) -> Option<String> {
+    windows_camera_sticky_ids()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .legacy_owner_hash(friendly_name)
+}
+
+/// Alternate camera id (`legacy <-> twin` on Windows, `by-id <-> by-path` on
+/// Linux) for `camera_id` from the latest enumeration, so per-camera settings
+/// (`camera_low_light`) survive twin plug/unplug.
+pub(crate) fn camera_alternate_id_for(camera_id: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(alias) = crate::linux_v4l2_camera::linux_camera_alternate_id_for(camera_id) {
+        return Some(alias);
+    }
+    #[cfg(any(test, target_os = "windows"))]
+    {
+        windows_camera_sticky_ids()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .alternate_id_for(camera_id)
+    }
+    #[cfg(not(any(test, target_os = "windows")))]
+    {
+        let _ = camera_id;
+        None
+    }
+}
+
 /// Turns raw Media Foundation video capture entries into Videorc `Device` rows
-/// (plan 279 M1):
-/// - Filters out Videorc Camera itself (plan 214 A5).
-/// - A camera with a unique friendly name keeps today's hex-of-name id so
-///   saved scenes keep working.
-/// - Cameras sharing a friendly name each get an id keyed by their normalized
-///   PnP device instance path (`~<hash>`), shared with DirectShow's
-///   `@device_pnp_...` moniker.
-/// - When twins cannot be told apart (missing or identical PnP instance path),
-///   they are marked unavailable with a plain reason instead of guessing.
+/// (plan 279 M1) without prior run state (for stateless unit tests).
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) fn windows_cameras_from_media_foundation(
     entries: Vec<MediaFoundationCameraEntry>,
+) -> Vec<Device> {
+    let mut state = WindowsCameraStickyIds::default();
+    windows_cameras_from_media_foundation_with_state(entries, &mut state)
+}
+
+/// Turns raw Media Foundation video capture entries into Videorc `Device` rows
+/// (plan 279 M1), updating in-run sticky ids and `alternate_id` aliases:
+/// - Filters out Videorc Camera itself (plan 214 A5).
+/// - A lone camera keeps today's hex-of-name id on first listing (with
+///   `alternate_id = Some(twin_id)` so scenes saved with that twin resolve when
+///   it is alone), or keeps its sticky `twin_id` (with `alternate_id = Some(legacy_id)`)
+///   if its twin was unplugged during this run.
+/// - Cameras sharing a friendly name each get an id keyed by their normalized
+///   PnP device instance path (`~<hash>`), shared with DirectShow's
+///   `@device_pnp_...` moniker; only a camera that previously owned the legacy
+///   id alone in this run carries `alternate_id = Some(legacy_id)`.
+/// - When twins cannot be told apart (missing or identical PnP instance path),
+///   they are marked unavailable with a plain reason instead of guessing.
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn windows_cameras_from_media_foundation_with_state(
+    entries: Vec<MediaFoundationCameraEntry>,
+    state: &mut WindowsCameraStickyIds,
 ) -> Vec<Device> {
     let entries: Vec<MediaFoundationCameraEntry> = entries
         .into_iter()
@@ -927,20 +1024,43 @@ pub(crate) fn windows_cameras_from_media_foundation(
         }
     }
 
-    entries
+    state.current_aliases.clear();
+    let devices: Vec<Device> = entries
         .iter()
         .zip(instances.iter())
         .enumerate()
         .map(|(index, (entry, instance))| {
             let friendly_name = &entry.friendly_name;
+            let legacy_id = windows_dshow_camera_device_id(friendly_name);
             let count = name_counts.get(friendly_name.as_str()).copied().unwrap_or(0);
             if count <= 1 {
+                let (id, alternate_id) = match instance.as_deref() {
+                    Some(inst) => {
+                        let twin_id = windows_dshow_twin_camera_device_id(friendly_name, inst);
+                        if let Some(sticky) = state.sticky_twin_id.get(inst).cloned() {
+                            // Unplugging the other twin keeps this camera's id
+                            // stable for the rest of the run.
+                            (sticky, Some(legacy_id.clone()))
+                        } else {
+                            state
+                                .legacy_owner_instance
+                                .insert(friendly_name.clone(), inst.to_string());
+                            (legacy_id.clone(), Some(twin_id))
+                        }
+                    }
+                    None => (legacy_id.clone(), None),
+                };
+                if let Some(alt) = alternate_id.as_deref() {
+                    state.current_aliases.insert(id.clone(), alt.to_string());
+                    state.current_aliases.insert(alt.to_string(), id.clone());
+                }
                 return Device {
                     app: None,
                     window_title: None,
                     display_uuid: None,
+                    alternate_id,
                     builtin: None,
-                    id: windows_dshow_camera_device_id(friendly_name),
+                    id,
                     name: friendly_name.clone(),
                     kind: DeviceKind::Camera,
                     status: DeviceStatus::Available,
@@ -961,26 +1081,51 @@ pub(crate) fn windows_cameras_from_media_foundation(
                     == 1
             });
             match unique_instance {
-                Some(inst) => Device {
-                    app: None,
-                    window_title: None,
-                    display_uuid: None,
-                    builtin: None,
-                    id: windows_dshow_twin_camera_device_id(friendly_name, inst),
-                    name: friendly_name.clone(),
-                    kind: DeviceKind::Camera,
-                    status: DeviceStatus::Available,
-                    detail: Some(windows_media_foundation_camera_detail(
-                        friendly_name,
-                        entry.symbolic_link.as_deref().unwrap_or(friendly_name),
-                    )),
-                    width: None,
-                    height: None,
-                },
+                Some(inst) => {
+                    let twin_id = windows_dshow_twin_camera_device_id(friendly_name, inst);
+                    state
+                        .sticky_twin_id
+                        .insert(inst.to_string(), twin_id.clone());
+                    // Only the camera that previously held the legacy id alone
+                    // in this run carries it as an alternate id; a newly added
+                    // twin (or two twins present at launch) gets None.
+                    let alternate_id = (state
+                        .legacy_owner_instance
+                        .get(friendly_name.as_str())
+                        .map(String::as_str)
+                        == Some(inst))
+                    .then_some(legacy_id);
+                    if let Some(alt) = alternate_id.as_deref() {
+                        state
+                            .current_aliases
+                            .insert(twin_id.clone(), alt.to_string());
+                        state
+                            .current_aliases
+                            .insert(alt.to_string(), twin_id.clone());
+                    }
+                    Device {
+                        app: None,
+                        window_title: None,
+                        display_uuid: None,
+                        alternate_id,
+                        builtin: None,
+                        id: twin_id,
+                        name: friendly_name.clone(),
+                        kind: DeviceKind::Camera,
+                        status: DeviceStatus::Available,
+                        detail: Some(windows_media_foundation_camera_detail(
+                            friendly_name,
+                            entry.symbolic_link.as_deref().unwrap_or(friendly_name),
+                        )),
+                        width: None,
+                        height: None,
+                    }
+                }
                 None => Device {
                     app: None,
                     window_title: None,
                     display_uuid: None,
+                    alternate_id: None,
                     builtin: None,
                     id: format!(
                         "camera:windows-dshow-ambiguous:{}:{}",
@@ -998,7 +1143,8 @@ pub(crate) fn windows_cameras_from_media_foundation(
                 },
             }
         })
-        .collect()
+        .collect();
+    devices
 }
 
 /// Finds the unique Media Foundation entry matching `identity` (plan 279 M1).
@@ -1093,6 +1239,7 @@ fn media_foundation_camera_list(found: Vec<Device>) -> NativeCameraDevices {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
             id: "camera:windows-mediafoundation-missing".to_string(),
             name: "Camera".to_string(),
@@ -1217,6 +1364,7 @@ fn macos_unavailable_camera(id: &str, detail: &str) -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         id: id.to_string(),
         name: "Camera".to_string(),
@@ -1291,6 +1439,7 @@ pub(crate) fn macos_cameras_from_avfoundation(
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             // Plan 263 R3: the ring light's default screen reads it.
             builtin: Some(is_builtin),
             id: device_id,
@@ -2390,6 +2539,10 @@ mod tests {
             ),
             None
         );
+        // Non-English camera names never panic on UTF-8 boundaries.
+        for non_ascii in ["USB 视频设备", "USB 摄像头", "Caméra intégrée"] {
+            assert_eq!(windows_pnp_device_instance_path(non_ascii), None);
+        }
         // Malformed hashes are rejected.
         assert_eq!(
             parse_windows_dshow_camera_identity("camera:windows-dshow:555342~short"),
@@ -2567,6 +2720,75 @@ mod tests {
         assert_eq!(
             parse_native_camera_id(&result.devices[1].id).as_deref(),
             Some("0x14300000046d0825")
+        );
+    }
+
+    #[test]
+    fn windows_sticky_ids_and_alternate_ids_survive_twin_plug_and_unplug() {
+        let link_1 = r"\\?\USB#VID_046D&PID_0892&MI_00#6&2800B706&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL";
+        let link_2 = r"\\?\USB#VID_046D&PID_0892&MI_00#6&3A11C902&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL";
+        let legacy = windows_dshow_camera_device_id("USB Camera");
+        let twin_1_id = windows_dshow_twin_camera_device_id(
+            "USB Camera",
+            &windows_pnp_device_instance_path(link_1).unwrap(),
+        );
+        let twin_2_id = windows_dshow_twin_camera_device_id(
+            "USB Camera",
+            &windows_pnp_device_instance_path(link_2).unwrap(),
+        );
+
+        let entry_1 = MediaFoundationCameraEntry {
+            friendly_name: "USB Camera".to_string(),
+            symbolic_link: Some(link_1.to_string()),
+        };
+        let entry_2 = MediaFoundationCameraEntry {
+            friendly_name: "USB Camera".to_string(),
+            symbolic_link: Some(link_2.to_string()),
+        };
+
+        // 1. Start alone: listed under legacy id with twin_1 as alternate_id.
+        let mut state = WindowsCameraStickyIds::default();
+        let alone =
+            windows_cameras_from_media_foundation_with_state(vec![entry_1.clone()], &mut state);
+        assert_eq!(alone[0].id, legacy);
+        assert_eq!(alone[0].alternate_id.as_deref(), Some(twin_1_id.as_str()));
+
+        // 2. Plug in twin 2: camera 1 gets twin_1_id + alternate_id = legacy,
+        // while twin 2 gets twin_2_id + alternate_id = None (never steals legacy).
+        let both = windows_cameras_from_media_foundation_with_state(
+            vec![entry_1.clone(), entry_2.clone()],
+            &mut state,
+        );
+        assert_eq!(both[0].id, twin_1_id);
+        assert_eq!(both[0].alternate_id.as_deref(), Some(legacy.as_str()));
+        assert_eq!(both[1].id, twin_2_id);
+        assert_eq!(both[1].alternate_id, None);
+        assert_eq!(
+            state.legacy_owner_hash("USB Camera").as_deref(),
+            Some(
+                windows_pnp_instance_hash(&windows_pnp_device_instance_path(link_1).unwrap())
+                    .as_str()
+            )
+        );
+
+        // 3. Unplug camera 1: camera 2 keeps its sticky twin_2_id for this run
+        // and carries legacy as alternate_id.
+        let remaining =
+            windows_cameras_from_media_foundation_with_state(vec![entry_2.clone()], &mut state);
+        assert_eq!(remaining[0].id, twin_2_id);
+        assert_eq!(remaining[0].alternate_id.as_deref(), Some(legacy.as_str()));
+
+        // 4. Fresh app launch with both twins: neither claims legacy.
+        let fresh_both = windows_cameras_from_media_foundation(vec![entry_1, entry_2.clone()]);
+        assert_eq!(fresh_both[0].alternate_id, None);
+        assert_eq!(fresh_both[1].alternate_id, None);
+
+        // 5. Fresh app launch with only twin 2: id is legacy, alternate_id is twin_2_id.
+        let fresh_alone = windows_cameras_from_media_foundation(vec![entry_2]);
+        assert_eq!(fresh_alone[0].id, legacy);
+        assert_eq!(
+            fresh_alone[0].alternate_id.as_deref(),
+            Some(twin_2_id.as_str())
         );
     }
 }

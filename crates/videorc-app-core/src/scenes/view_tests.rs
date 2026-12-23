@@ -621,6 +621,7 @@ fn screen(id: &str, display_uuid: &str) -> Device {
         app: None,
         window_title: None,
         display_uuid: Some(display_uuid.into()),
+        alternate_id: None,
         builtin: None,
         id: id.into(),
         name: "Display 1".into(),

@@ -163,6 +163,7 @@ fn a_failed_switch_toasts_once_and_says_why_on_its_row() {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         id: "mic:b".into(),
         name: "Mic B".into(),

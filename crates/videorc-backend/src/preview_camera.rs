@@ -1223,9 +1223,49 @@ fn resolve_windows_camera_in_inventory(
     camera_id: &str,
     fallback_name: &str,
 ) -> Result<String, String> {
-    if let Some(identity) = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id) {
-        crate::audio_capture_adapter::resolve_dshow_video_identity(inventory, &identity)
-            .map_err(|error| error.to_string())
+    let owner_hash = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id)
+        .filter(|identity| identity.instance_hash.is_none())
+        .and_then(|identity| {
+            crate::camera_capture::windows_in_run_legacy_owner_hash(&identity.friendly_name)
+        });
+    resolve_windows_camera_in_inventory_with_owner(
+        inventory,
+        camera_id,
+        fallback_name,
+        owner_hash.as_deref(),
+    )
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn resolve_windows_camera_in_inventory_with_owner(
+    inventory: &str,
+    camera_id: &str,
+    fallback_name: &str,
+    legacy_owner_hash: Option<&str>,
+) -> Result<String, String> {
+    if let Some(mut identity) =
+        crate::camera_capture::parse_windows_dshow_camera_identity(camera_id)
+    {
+        match crate::audio_capture_adapter::resolve_dshow_video_identity(inventory, &identity) {
+            Ok(target) => Ok(target),
+            Err(error) => {
+                // Plan 279 M1 (Blocker 1c): if this camera was listed alone
+                // under its legacy id earlier in this run and a twin plugged
+                // in mid-show, resolve the remembered physical camera rather
+                // than dropping the on-air camera. Never guesses when both
+                // twins were present from launch (`legacy_owner_hash == None`).
+                if identity.instance_hash.is_none()
+                    && let Some(owner_hash) = legacy_owner_hash
+                {
+                    identity.instance_hash = Some(owner_hash.to_string());
+                    return crate::audio_capture_adapter::resolve_dshow_video_identity(
+                        inventory, &identity,
+                    )
+                    .map_err(|err| err.to_string());
+                }
+                Err(error.to_string())
+            }
+        }
     } else {
         crate::audio_capture_adapter::resolve_dshow_video_name(inventory, fallback_name)
             .map_err(|error| error.to_string())
@@ -14754,5 +14794,41 @@ Error opening input file video=HP HD Camera."#;
         assert!(after_key > after_generation);
         let _ = slot.active.take();
         assert!(slot.publication_epoch.current() > after_key);
+    }
+
+    #[test]
+    fn windows_inventory_resolution_keeps_mid_show_legacy_owner_and_refuses_unknown_twins() {
+        let moniker_1 = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&2800b706&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        let moniker_2 = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&3a11c902&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        let inventory = format!(
+            "[dshow @ 0x1] \"USB Camera\" (video)\n\
+             [dshow @ 0x1]   Alternative name \"{moniker_1}\"\n\
+             [dshow @ 0x1] \"USB Camera\" (video)\n\
+             [dshow @ 0x1]   Alternative name \"{moniker_2}\"\n"
+        );
+        let legacy_id = crate::camera_capture::windows_dshow_camera_device_id("USB Camera");
+        let owner_hash = crate::camera_capture::windows_pnp_instance_hash(
+            &crate::camera_capture::windows_pnp_device_instance_path(moniker_1).unwrap(),
+        );
+
+        // Fresh launch with both twins (`legacy_owner_hash == None`): refuses instead of guessing.
+        let refused = resolve_windows_camera_in_inventory_with_owner(
+            &inventory,
+            &legacy_id,
+            "USB Camera",
+            None,
+        )
+        .expect_err("ambiguous legacy id must be refused when no camera owned it alone");
+        assert!(refused.contains("USB Camera"), "{refused}");
+
+        // Mid-show twin plug (`legacy_owner_hash == Some(owner_hash)`): resolves camera 1.
+        let resolved = resolve_windows_camera_in_inventory_with_owner(
+            &inventory,
+            &legacy_id,
+            "USB Camera",
+            Some(&owner_hash),
+        )
+        .expect("camera that owned the legacy id alone earlier in this run must still resolve");
+        assert_eq!(resolved, moniker_1);
     }
 }

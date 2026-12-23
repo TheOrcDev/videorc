@@ -126,6 +126,7 @@ impl StudioBackend for AgentFakeBackend {
                     window_title: None,
                     detail: None,
                     display_uuid: None,
+                    alternate_id: None,
                     builtin: None,
                 },
                 Device {
@@ -139,6 +140,7 @@ impl StudioBackend for AgentFakeBackend {
                     window_title: None,
                     detail: None,
                     display_uuid: None,
+                    alternate_id: None,
                     builtin: None,
                 },
             ],

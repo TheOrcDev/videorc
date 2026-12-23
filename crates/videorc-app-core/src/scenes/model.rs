@@ -653,9 +653,21 @@ pub fn find_remembered_source<'a>(
     {
         return Some(exact);
     }
+    // Plan 279 M1: match a camera's alternate id (`~<hash>` / `by-path` when
+    // alone, or the legacy id it previously owned in this run when a twin
+    // plugged in) only when unique across candidates.
+    if let Some(id) = source_id.filter(|id| !id.is_empty()) {
+        let by_alt: Vec<&&&Device> = candidates
+            .iter()
+            .filter(|device| device.alternate_id.as_deref() == Some(id))
+            .collect();
+        if by_alt.len() == 1 {
+            return Some(**by_alt[0]);
+        }
+    }
     // Plan 279 M1: a Windows twin id (`~<instance-hash>`) is bound to one
-    // physical USB port; if that id is absent, never guess another camera by
-    // name.
+    // physical USB port; if neither `id` nor `alternate_id` matched, never
+    // guess another camera by name.
     if source_id.is_some_and(is_windows_twin_camera_id) {
         return None;
     }
@@ -668,8 +680,17 @@ pub fn find_remembered_source<'a>(
         return Some(**by_name[0]);
     }
     if by_name.len() > 1 {
-        // Two listed devices share this exact name; never guess the first one.
-        return None;
+        // Plan 279 M1: never guess between identical cameras sharing a name;
+        // reopened windows, screens and microphones keep their existing
+        // first-match rule so a common window title never falls back to the
+        // whole display.
+        if by_name
+            .iter()
+            .all(|device| device.kind == DeviceKind::Camera)
+        {
+            return None;
+        }
+        return Some(**by_name[0]);
     }
     let by_iphone: Vec<&&&Device> = candidates
         .iter()
