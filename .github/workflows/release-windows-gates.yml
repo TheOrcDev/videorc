@@ -46,8 +46,8 @@ jobs:
       - name: Set up Rust
         shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
-          rustup default stable
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt --no-self-update
+          rustup default 1.100.1
 
       - name: CI-only fast backend build profile
         # Plan 242 S6: the profile ci.yml (macOS) and linux.yml already use.
