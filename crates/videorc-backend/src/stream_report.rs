@@ -13,7 +13,8 @@
 //!   225 D15).
 //! - New followers: one count per platform ([`new_followers`]) from the saved
 //!   follower totals and the named follows; the support line's follows are
-//!   their sum. YouTube's subscribers are the change of its total.
+//!   their sum. YouTube's subscribers are the change of its total, with
+//!   whether YouTube gave both readings unrounded.
 //! - Busiest moments in chat: [`crate::chat_moments`], as times and counts.
 //! - Total views: each platform's own cumulative view count (`stream-views`
 //!   logs; today YouTube's `statistics.viewCount`), the latest valid read.
@@ -160,6 +161,10 @@ pub struct ReportAudience {
     /// New followers, never negative; for subscribers the change of the
     /// total, negative when people left.
     pub delta: i64,
+    /// Subscribers only: whether both totals behind `delta` were below 1,000,
+    /// where YouTube doesn't round them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -586,6 +591,7 @@ fn new_followers(
                 AudienceMetric::Subscribers => entry.change,
                 AudienceMetric::Followers => entry.change.max(0),
             },
+            exact: (entry.metric == AudienceMetric::Subscribers).then_some(entry.exact),
         })
         .collect();
     for (platform, count) in named {
@@ -599,6 +605,7 @@ fn new_followers(
                 platform: *platform,
                 metric: AudienceMetric::Followers,
                 delta: count,
+                exact: None,
             }),
         }
     }
@@ -1255,6 +1262,7 @@ mod tests {
             platform,
             metric,
             change,
+            exact: true,
         }
     }
 
@@ -1354,6 +1362,12 @@ mod tests {
         assert_eq!(gained(Twitch), Some(5));
         assert_eq!(gained(X), Some(0));
         assert_eq!(gained(Youtube), Some(0));
+        // Only YouTube's row says whether its totals were exact.
+        let wire = serde_json::to_value(&report.audience).unwrap();
+        for row in wire.as_array().unwrap() {
+            let exact = (row["platform"] == "youtube").then_some(serde_json::json!(false));
+            assert_eq!(row.get("exact"), exact.as_ref(), "{row}");
+        }
         assert_eq!(report.support.unwrap().follows, 5);
     }
 
