@@ -1,24 +1,20 @@
-# Trial (plan 283), never merged: the Blind spots recording check on a hosted
-# Mac, whose screen belongs to nobody.
-name: Trial Mac Blind spots
+# Trial (plan 283), never merged: does a real 4K 60 recording keep moving?
+# Plain main, this branch with Blind spots off, and on, on one hosted Mac whose
+# screen belongs to nobody. Each picture gets the time it was drawn, captured
+# and written.
+name: Trial Mac 4K 60 timeline
 on:
   push:
     branches: [trial/283-leak-after-freeze-fix]
 permissions:
   contents: read
 jobs:
-  capture:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 110
+  timeline:
+    runs-on: macos-26
+    timeout-minutes: 150
     env:
-      VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED: '1'
-      VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN: main
-      VIDEORC_BLIND_SPOTS_CAPTURE_SLOW: '1'
-      VIDEORC_BLIND_SPOTS_CAPTURE_ONLY: grab,refused
+      # The main that this branch has merged.
+      PLAIN_MAIN: e9d310b94a9f4f5248f52cbc4ed3389e67a58475
       VIDEORC_SMOKE_SKIP_PREBUILD: '1'
       VIDEORC_SMOKE_HOST_LOCK: '0'
       VIDEORC_SMOKE_MEMORY_CHECK: '0'
@@ -42,33 +38,43 @@ jobs:
         with:
           node-version: '24.6.0'
           cache: pnpm
-      - name: The test picture's program is good Swift
-        run: |
-          node -e "Promise.all(['screen-motion-stimulus', 'blind-spots-capture'].map((name) => import('./scripts/lib/' + name + '.mjs'))).then(([s, b]) => console.log(s.nativeStimulusSwift(false, { level: b.PICTURE_LEVEL, withoutMagenta: true, clock: b.PICTURE_CLOCK })))" > "$RUNNER_TEMP/stimulus.swift"
-          swiftc -typecheck "$RUNNER_TEMP/stimulus.swift"
-      - name: Build
+      - name: Build this branch
         timeout-minutes: 60
         run: |
-          (command -v ffmpeg || brew install --quiet ffmpeg) & 
+          (command -v ffmpeg || brew install --quiet ffmpeg) &
           cargo build -p videorc-backend --bin videorc-backend
           cargo build -p videorc-app
           wait
           pnpm install --frozen-lockfile
-      - name: Dry run
-        timeout-minutes: 20
-        run: VIDEORC_BLIND_SPOTS_CAPTURE_DRY=1 pnpm smoke:blind-spots-capture
-      - name: The recording check
-        timeout-minutes: 28
+      - name: Build plain main
+        timeout-minutes: 60
+        run: |
+          main="$RUNNER_TEMP/plain-main"
+          git fetch --no-tags --depth=1 origin "$PLAIN_MAIN"
+          git worktree add --detach "$main" "$PLAIN_MAIN"
+          cp -cR target "$main/target"
+          # Newer than the copied build, so every crate of the repo is built again.
+          (cd "$main" && git ls-files -z | xargs -0 touch)
+          (cd "$main" && cargo build -p videorc-backend --bin videorc-backend && cargo build -p videorc-app)
+          echo "VIDEORC_TRIAL_MAIN_TREE=$main" >> "$GITHUB_ENV"
+      - name: Each tree holds its own program
+        run: |
+          main="$VIDEORC_TRIAL_MAIN_TREE"
+          # Words only this branch has.
+          grep -q 'Blind spots is still on your screen' target/debug/videorc-backend
+          grep -q 'Show 10 seconds' target/debug/Videorc
+          if grep -q 'Blind spots is still on your screen' "$main/target/debug/videorc-backend"; then exit 1; fi
+          if grep -q 'Show 10 seconds' "$main/target/debug/Videorc"; then exit 1; fi
+      - name: The comparison
+        timeout-minutes: 40
         env:
-          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/blind-spots
-        run: pnpm smoke:blind-spots-capture
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/timeline
+        run: node scripts/trial-4k60-timeline-app.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: blind-spots-capture-${{ matrix.os }}
-          # Numbers, and one picture of the test app's own window.
-          path: |
-            ${{ runner.temp }}/blind-spots/blind-spots-capture.json
-            ${{ runner.temp }}/blind-spots/refused.png
+          name: timeline-4k60
+          # Numbers only.
+          path: ${{ runner.temp }}/timeline/timeline.json
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14
