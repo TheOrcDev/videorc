@@ -11225,10 +11225,14 @@ fn preset_naming_both_sources(
 ) -> crate::protocol::LayoutPreset {
     use crate::protocol::LayoutPreset;
     match preset {
-        LayoutPreset::ScreenOnly | LayoutPreset::CameraOnly => LayoutPreset::ScreenCamera,
-        LayoutPreset::VerticalScreenOnly | LayoutPreset::VerticalCameraOnly => {
-            LayoutPreset::VerticalScreenCamera
-        }
+        LayoutPreset::ScreenOnly
+        | LayoutPreset::CameraOnly
+        | LayoutPreset::DualSplit
+        | LayoutPreset::CameraPip => LayoutPreset::ScreenCamera,
+        LayoutPreset::VerticalScreenOnly
+        | LayoutPreset::VerticalCameraOnly
+        | LayoutPreset::VerticalDualSplit
+        | LayoutPreset::VerticalCameraPip => LayoutPreset::VerticalScreenCamera,
         shows_both => shows_both,
     }
 }
@@ -12894,11 +12898,16 @@ mod tests {
         let vertical_screen = (&screen, LayoutPreset::VerticalScreenOnly, "");
         for (first, second, both) in [
             (camera_only.clone(), screen_only.clone(), "Screen + Camera"),
-            (screen_only, camera_only.clone(), "Screen + Camera"),
+            (screen_only.clone(), camera_only.clone(), "Screen + Camera"),
             (
                 vertical_camera,
                 vertical_screen,
                 "Vertical · Screen + Camera",
+            ),
+            (
+                screen_only,
+                (&camera, LayoutPreset::DualSplit, ""),
+                "Screen + Camera",
             ),
             (
                 camera_only,
