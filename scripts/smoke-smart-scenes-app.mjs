@@ -664,9 +664,11 @@ try {
       variant.resizes = []
       for (let index = 0; index < 3; index += 1) {
         const resized = await resizeFixtureApp(alpha)
-        await sleep(1500)
+        await sleep(1200)
         const status = await request(ws, timeoutMs, 'preview.screen.status')
         variant.resizes.push({ ...resized, checkedAtMs: Date.now(), status })
+        // The picture read at `checkedAtMs` must be from before the next size.
+        await sleep(400)
       }
     })
     const failures = []
