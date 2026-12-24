@@ -22,6 +22,7 @@ import {
 } from './capture'
 import { BUILTIN_LAYOUTS } from './layout-framing-memory'
 import { canonicalJson } from './scene-visibility-identity'
+import { sceneSourceOffBlockedReason } from './start-blocked-copy'
 import { BUNDLED_BACKGROUND_MANIFEST } from '../../../shared/background-import'
 import { parseLivePosterAssetId } from '../../../shared/live-background-ids'
 
@@ -607,6 +608,19 @@ export function missingWindowsScreenReason(
   return sourceStandIn(sources, 'capture', [...devices])?.pickAgain
     ? PICK_SCREEN_AGAIN
     : WINDOWS_SCREEN_GONE
+}
+
+/** The scene's own source problem that makes a start wait: the missing Windows
+ * screen first, as the native app says it, then what is turned off. */
+export function sceneSourceBlockedReason(
+  turnedOff: { screen: boolean; camera: boolean },
+  layout: LayoutSettings,
+  sources: SourceSelection,
+  devices: readonly Device[]
+): string | null {
+  return (
+    missingWindowsScreenReason(layout, sources, devices) ?? sceneSourceOffBlockedReason(turnedOff)
+  )
 }
 
 export function sceneSourceProblems(visual: SceneVisual, devices: readonly Device[]): string[] {

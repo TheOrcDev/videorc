@@ -3867,6 +3867,28 @@ async fn restart_followed_windows_display(
     false
 }
 
+/// The captured Windows monitor was unplugged, or moved to another output.
+/// Nothing else is captured; the monitor's own return starts it again.
+#[cfg(any(target_os = "windows", test))]
+const SCREEN_NOT_CONNECTED_MESSAGE: &str =
+    "Your screen isn't connected. Reconnect it or choose another.";
+
+/// A Windows monitor's capture has ended, though the status says so only at
+/// the next metrics tick. Until then it is neither running nor reusable.
+fn windows_screen_capture_ended(slot: &PreviewScreenRuntime) -> bool {
+    slot.source_key
+        .as_ref()
+        .is_some_and(|key| is_windows_monitor_screen_id(&key.id))
+        && slot.active.as_ref().is_some_and(|active| {
+            active
+                .shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .last_error
+                .is_some()
+        })
+}
+
 /// The start to run again when `devices` lists the Windows monitor the slot
 /// still wants and no capture of it runs. A stopped slot wants no source.
 #[cfg(any(target_os = "windows", test))]
@@ -3874,12 +3896,11 @@ fn returned_windows_screen_start(
     slot: &PreviewScreenRuntime,
     devices: &[crate::protocol::Device],
 ) -> Option<PreviewScreenStartParams> {
-    if slot.starting.is_some()
-        || !matches!(
-            slot.status.state,
-            PreviewScreenState::Failed | PreviewScreenState::SourceMissing
-        )
-    {
+    let ended = matches!(
+        slot.status.state,
+        PreviewScreenState::Failed | PreviewScreenState::SourceMissing
+    ) || windows_screen_capture_ended(slot);
+    if slot.starting.is_some() || !ended {
         return None;
     }
     let start = slot.last_start.as_ref()?;
@@ -3929,6 +3950,33 @@ pub(crate) async fn restore_returned_windows_screen(
     let restart_state = state.clone();
     state.spawn_process_task(async move {
         let _ = start_preview_screen(restart_state, params).await;
+    });
+}
+
+/// Whether this tick is the one that says the monitor's capture ended.
+#[cfg(any(target_os = "windows", test))]
+fn windows_screen_just_left(before: &PreviewScreenState, after: &PreviewScreenStatus) -> bool {
+    *before != PreviewScreenState::Failed
+        && after.state == PreviewScreenState::Failed
+        && after.message.as_deref() == Some(SCREEN_NOT_CONNECTED_MESSAGE)
+}
+
+/// The capture can end after the device watch has already looked: `ddagrab`
+/// does when another monitor's unplug moves the chosen one to a new output.
+/// No further change follows then, so the end itself asks once whether the
+/// monitor is here. If it isn't, its return is the device watch's.
+#[cfg(target_os = "windows")]
+fn restore_windows_screen_that_moved(state: &AppState) {
+    // Its own task: a start ends the metrics task that calls this.
+    let restore_state = state.clone();
+    state.spawn_process_task(async move {
+        let listed = tokio::task::spawn_blocking(|| {
+            crate::screen_capture::list_native_capture_sources().devices
+        })
+        .await;
+        if let Ok(devices) = listed {
+            restore_returned_windows_screen(&restore_state, &devices).await;
+        }
     });
 }
 
@@ -6528,6 +6576,7 @@ fn reuse_current_screen_source_locked(
     if slot.source_key.as_ref() != Some(&start_key.source_key)
         || slot.starting.is_some()
         || slot.status.state != PreviewScreenState::Live
+        || windows_screen_capture_ended(slot)
     {
         return None;
     }
@@ -7077,7 +7126,13 @@ async fn poll_screen_metrics(
             if slot.run_id.as_deref() != Some(run_id.as_str()) {
                 break;
             }
+            #[cfg(target_os = "windows")]
+            let before = slot.status.state.clone();
             apply_screen_snapshot_to_status(&mut slot.status, &snapshot, target_fps);
+            #[cfg(target_os = "windows")]
+            if windows_screen_just_left(&before, &slot.status) {
+                restore_windows_screen_that_moved(&state);
+            }
             slot.status.clone()
         };
         {
@@ -7668,11 +7723,6 @@ mod windows {
     use crate::capture_input::WindowsScreenCaptureBackend;
     use crate::process_job::spawn_owned_std;
     use crate::windows_displays::{CaptureHold, OpenedBy, ScreenWatch, WindowsScreenId};
-
-    /// The captured monitor was unplugged. Nothing else is captured, and the
-    /// device watch starts it again when it is back.
-    const SCREEN_NOT_CONNECTED_MESSAGE: &str =
-        "Your screen isn't connected. Reconnect it or choose another.";
 
     pub fn run_native_screen_preview(
         config: NativeScreenPreviewConfig,
@@ -15468,6 +15518,80 @@ mod tests {
         slot.status.state = PreviewScreenState::SourceMissing;
         slot.source_key = None;
         assert!(again(&slot, &[CHOSEN]).is_none(), "a stopped one stays off");
+    }
+
+    #[tokio::test]
+    async fn a_windows_capture_that_just_ended_is_not_reused_and_can_return_at_once() {
+        const CHOSEN: &str = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+        const MAC: &str = "screen:screencapturekit:5";
+        let video = test_video();
+        for (id, reusable_after_error) in [(CHOSEN, false), (MAC, true)] {
+            let state = test_state();
+            test_install_live_screen_generation(&state, id, 7, 3, &video).await;
+            let key = PreviewScreenStartKey {
+                source_key: SourceKey::screen(id),
+                ffmpeg_path: resolve_ffmpeg_path(None),
+                video: video.clone(),
+                target_fps: video.fps,
+                protected_overlay_window_ids: Vec::new(),
+            };
+            let devices = [crate::protocol::Device {
+                app: None,
+                window_title: None,
+                display_uuid: None,
+                builtin: None,
+                only_known_display: None,
+                id: id.to_string(),
+                name: "Acme 27".to_string(),
+                kind: crate::protocol::DeviceKind::Screen,
+                status: crate::protocol::DeviceStatus::Available,
+                detail: None,
+                width: Some(1920),
+                height: Some(1080),
+            }];
+            let mut slot = state.preview_screen.lock().await;
+            slot.last_start = Some(key.clone());
+            assert!(reuse_current_screen_source_locked(&mut slot, &key).is_some());
+            assert!(returned_windows_screen_start(&slot, &devices).is_none());
+
+            // The capture thread ended; the status still says live.
+            slot.active
+                .as_ref()
+                .unwrap()
+                .shared
+                .lock()
+                .unwrap()
+                .last_error = Some(SCREEN_NOT_CONNECTED_MESSAGE.to_string());
+            assert_eq!(slot.status.state, PreviewScreenState::Live);
+            assert_eq!(
+                reuse_current_screen_source_locked(&mut slot, &key).is_some(),
+                reusable_after_error,
+                "{id}"
+            );
+            assert_eq!(
+                returned_windows_screen_start(&slot, &devices).is_none(),
+                reusable_after_error,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lost_windows_monitor_is_looked_for_once_when_its_capture_ends() {
+        let mut status = initial_preview_screen_state().status;
+        status.state = PreviewScreenState::Failed;
+        status.message = Some(SCREEN_NOT_CONNECTED_MESSAGE.to_string());
+        assert!(windows_screen_just_left(&PreviewScreenState::Live, &status));
+        assert!(!windows_screen_just_left(
+            &PreviewScreenState::Failed,
+            &status
+        ));
+        // Another failure is not a lost monitor: no restart loop.
+        status.message = Some("readback failed".to_string());
+        assert!(!windows_screen_just_left(
+            &PreviewScreenState::Live,
+            &status
+        ));
     }
 
     #[test]

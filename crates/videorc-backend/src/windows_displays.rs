@@ -357,8 +357,8 @@ mod platform {
         QueryDisplayConfig,
     };
     use windows::Win32::Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
-        ERROR_SUCCESS,
+        ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
     };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
     use windows::Win32::Graphics::Gdi::{
@@ -646,18 +646,26 @@ mod platform {
         ));
         let mut block = vec![0_u8; 1024];
         let mut length = block.len() as u32;
-        // SAFETY: the buffer is `length` bytes long and outlives the call.
-        let read = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                &key,
-                w!("EDID"),
-                RRF_RT_REG_BINARY,
-                None,
-                Some(block.as_mut_ptr().cast()),
-                Some(&mut length),
-            )
+        let read_block = |block: &mut Vec<u8>, length: &mut u32| {
+            // SAFETY: the buffer is `length` bytes long and outlives the call.
+            unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    &key,
+                    w!("EDID"),
+                    RRF_RT_REG_BINARY,
+                    None,
+                    Some(block.as_mut_ptr().cast()),
+                    Some(length),
+                )
+            }
         };
+        let mut read = read_block(&mut block, &mut length);
+        if read == ERROR_MORE_DATA {
+            // A long EDID; Windows said how long.
+            block.resize(length as usize, 0);
+            read = read_block(&mut block, &mut length);
+        }
         if read == ERROR_SUCCESS {
             block.truncate(length as usize);
             Ok(Some(block))

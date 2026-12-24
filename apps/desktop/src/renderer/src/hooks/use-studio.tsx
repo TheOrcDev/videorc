@@ -142,7 +142,7 @@ import {
   sceneMicrophone,
   sceneNameError,
   sceneSourceProblems,
-  missingWindowsScreenReason,
+  sceneSourceBlockedReason,
   sceneSourcesTurnedOff,
   sourceVisibilityFromScene,
   withSceneDisplay,
@@ -206,11 +206,7 @@ import {
   type RecentStreamDrops,
   type StreamDropActivity
 } from '@/lib/stream-drop-activity'
-import {
-  connectionBlockedReason,
-  sceneSourceOffBlockedReason,
-  START_BLOCKED_COPY
-} from '@/lib/start-blocked-copy'
+import { connectionBlockedReason, START_BLOCKED_COPY } from '@/lib/start-blocked-copy'
 import { copyText } from '@/lib/copy-text'
 import { platformLabel } from '@/lib/platform-copy'
 import {
@@ -16540,17 +16536,14 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           `app-${state && state !== 'ready' ? state : 'not-running'}`
         )
       }
-      const sourceOff = sceneSourceOffBlockedReason(turnedOff)
-      if (sourceOff) {
-        return sourceOff
-      }
-      const missingScreen = missingWindowsScreenReason(
+      const sourceBlocked = sceneSourceBlockedReason(
+        turnedOff,
         config.layout,
         config.sources,
         deviceList.devices
       )
-      if (missingScreen) {
-        return missingScreen
+      if (sourceBlocked) {
+        return sourceBlocked
       }
       const recordingProfileGate = intent.record
         ? videoProfileEntitlementGate({ entitlements, kind: 'recording', video: config.video })

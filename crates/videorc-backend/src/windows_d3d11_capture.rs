@@ -1673,7 +1673,11 @@ mod runtime {
                 Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     self.diagnostics.acquisition_timeouts =
                         self.diagnostics.acquisition_timeouts.saturating_add(1);
-                    return Ok(None);
+                    // No picture: a pulled monitor sends none, so ask anyway.
+                    return match self.watch.hold() {
+                        CaptureHold::Stop(error) => Err(screen_gone(error)),
+                        CaptureHold::Publish | CaptureHold::Wait => Ok(None),
+                    };
                 }
                 Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
                     self.diagnostics.access_lost_events =

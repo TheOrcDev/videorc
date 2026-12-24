@@ -12,6 +12,7 @@ import {
   hydrateSceneLibrary,
   hydrateWorkingScene,
   missingWindowsScreenReason,
+  sceneSourceBlockedReason,
   normalizeSavedBackground,
   normalizeSceneVisual,
   resolveSavedBackground,
@@ -836,6 +837,17 @@ describe('a missing Windows screen at Record and Go Live', () => {
     ).toBeNull()
     expect(missingWindowsScreenReason(layout, { ...wanted, testPattern: true }, devices)).toBeNull()
     expect(missingWindowsScreenReason(layout, { screenId: other.id }, devices)).toBeNull()
+  })
+
+  it('names the missing screen before a camera that is off', () => {
+    const layout = layoutOf('screen-camera')
+    const cameraOff = { screen: false, camera: true }
+    expect(sceneSourceBlockedReason(cameraOff, layout, wanted, devices)).toBe(
+      "Your screen isn't connected. Reconnect it or choose another."
+    )
+    expect(sceneSourceBlockedReason(cameraOff, layout, { screenId: other.id }, devices)).toBe(
+      sceneSourceOffBlockedReason(cameraOff)
+    )
   })
 
   it('asks again for a screen saved by position', () => {
