@@ -2160,6 +2160,14 @@ mod runtime {
                 // startup display. Current committed BGRA/None supplies frames.
                 authority_adapter_luid
             } else {
+                // Record pressed during a display change: the capture's first
+                // picture must be the chosen monitor's.
+                let asked_at = Instant::now();
+                if !crate::windows_displays::wait_until_still(|| {
+                    asked_at.elapsed() > 2 * crate::windows_displays::STAND_STILL
+                }) {
+                    return Err("the displays keep changing".to_string());
+                }
                 let capture = client
                     .start_capture(capture_plan)
                     .map_err(|error| format!("could not start D3D11 capture: {error}"))?;
@@ -3388,6 +3396,15 @@ mod runtime {
                         && startup_tx.is_none() =>
                 {
                     native_capture = false;
+                    // The Preview may not have noticed yet that the displays
+                    // changed: its newest picture can be another monitor's.
+                    if crate::windows_displays::displays_are_changing()
+                        && let Some(source) = committed
+                            .as_ref()
+                            .and_then(|current| current.capture.as_ref())
+                    {
+                        source.withdraw_unproven_picture(Instant::now());
+                    }
                     // This iteration already reads the BGRA store below.
                     // Restore its full copy rate before taking that frame.
                     slowed_store_copies = None;

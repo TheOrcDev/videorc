@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -40,6 +40,7 @@ fn display(key: Option<WindowsMonitorKey>, output_index: u32) -> AttachedDisplay
         output_index,
         gdi_name: format!(r"\\.\DISPLAY{}", output_index + 1),
         monitor: 0x1000 + output_index as isize,
+        place: Some((output_index as i32 * 1920, 0)),
         friendly_name: Some("Acme 27".to_string()),
         adapter_name: None,
         width: Some(1920),
@@ -253,9 +254,7 @@ fn an_unplug_during_a_recording_stops_the_picture_and_shows_no_other_monitor() {
     let id = saved(left());
     let before = attached(&[left(), right()]);
     let bound = before.find(id).unwrap().clone();
-    let hold_by = |opened_by, now: &DisplaySnapshot| {
-        capture_hold(&bound, opened_by, now.find(id), Duration::ZERO)
-    };
+    let hold_by = |opened_by, now: &DisplaySnapshot| capture_hold(&bound, opened_by, now.find(id));
     let gone = CaptureHold::Stop(ScreenLookupError::NotAttached);
     // The other monitor now has output 0, `\\.\DISPLAY1` and even the handle.
     let after = attached(&[right()]);
@@ -267,35 +266,78 @@ fn an_unplug_during_a_recording_stops_the_picture_and_shows_no_other_monitor() {
     for opened_by in [OpenedBy::Monitor, OpenedBy::OutputNumber] {
         assert_eq!(hold_by(opened_by, &before), CaptureHold::Publish);
         assert_eq!(hold_by(opened_by, &after), gone);
-        assert_eq!(hold_by(opened_by, &reordered), gone);
+        assert_eq!(hold_by(opened_by, &reordered), CaptureHold::Moved);
     }
 
     // Another monitor joined in front of it. Its handle still names it; the
     // number FFmpeg opened does not.
     let mut joined = reordered;
     joined.displays[1].monitor = bound.monitor;
+    joined.displays[1].place = bound.place;
     joined.displays[0].monitor = 0x2000;
     assert_eq!(hold_by(OpenedBy::Monitor, &joined), CaptureHold::Publish);
-    assert_eq!(hold_by(OpenedBy::OutputNumber, &joined), gone);
+    assert_eq!(hold_by(OpenedBy::OutputNumber, &joined), CaptureHold::Moved);
+}
+
+/// W141: the chosen monitor becomes Windows' main display. Its handle and its
+/// output stay, but its place on the desktop is the other monitor's old one,
+/// and until Windows has moved the windows the capture reads what is there.
+#[test]
+fn a_monitor_that_changes_its_place_on_the_desktop_is_captured_anew() {
+    let id = saved(right());
+    let before = attached(&[left(), right()]);
+    let bound = before.find(id).unwrap().clone();
+    let hold_by = |opened_by, now: &DisplaySnapshot| capture_hold(&bound, opened_by, now.find(id));
+    let mut main = before.clone();
+    main.displays[0].place = Some((-1920, 0));
+    main.displays[1].place = Some((0, 0));
+    let mut unknown = before.clone();
+    unknown.displays[1].place = None;
+    for opened_by in [OpenedBy::Monitor, OpenedBy::OutputNumber] {
+        assert_eq!(hold_by(opened_by, &before), CaptureHold::Publish);
+        assert_eq!(hold_by(opened_by, &main), CaptureHold::Moved);
+        assert_eq!(hold_by(opened_by, &unknown), CaptureHold::Moved);
+    }
+
+    // Only the other monitor moved, or the chosen one has a new size: the
+    // capture reads the same place and goes on.
+    let mut same_place = before.clone();
+    same_place.displays[0].place = Some((-1920, 400));
+    same_place.displays[1].width = Some(1280);
+    assert_eq!(
+        hold_by(OpenedBy::Monitor, &same_place),
+        CaptureHold::Publish
+    );
 }
 
 #[test]
-fn a_display_change_under_way_holds_the_picture_for_a_moment_only() {
+fn a_new_capture_waits_until_the_displays_have_stood_still() {
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let mut still = StandStill::new(at(0));
+    assert!(!still.observe(&"two monitors", at(0)));
+    assert!(!still.observe(&"two monitors", at(1_400)));
+    // Another step of the same change starts the wait again.
+    assert!(!still.observe(&"monitor two is main", at(1_450)));
+    assert!(!still.observe(&"monitor two is main", at(2_900)));
+    assert!(still.observe(&"monitor two is main", at(2_950)));
+
+    // A change that ended a while ago holds nothing up.
+    let mut earlier = StandStill::new(at(0));
+    assert!(earlier.observe(&"monitor two is main", at(1_500)));
+}
+
+/// Nothing may stand on a guess: a monitor Windows can't place right now is
+/// captured anew, like one that moved.
+#[test]
+fn a_monitor_windows_cannot_place_right_now_is_captured_anew() {
     let bound = attached(&[left()]).displays[0].clone();
-    let unreadable = Err(ScreenLookupError::Unreadable);
-    assert_eq!(
-        capture_hold(
-            &bound,
-            OpenedBy::Monitor,
-            unreadable,
-            Duration::from_millis(100)
-        ),
-        CaptureHold::Wait
-    );
-    assert_eq!(
-        capture_hold(&bound, OpenedBy::Monitor, unreadable, UNREADABLE_LIMIT),
-        CaptureHold::Stop(ScreenLookupError::Unreadable)
-    );
+    for opened_by in [OpenedBy::Monitor, OpenedBy::OutputNumber] {
+        assert_eq!(
+            capture_hold(&bound, opened_by, Err(ScreenLookupError::Unreadable)),
+            CaptureHold::Moved
+        );
+    }
 }
 
 #[test]

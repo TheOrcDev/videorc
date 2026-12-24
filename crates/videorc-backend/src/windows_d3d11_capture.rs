@@ -1483,6 +1483,25 @@ mod runtime {
         })
     }
 
+    /// Ends this capture for good: the session then draws the Preview's
+    /// pictures, whose capture opens again on the chosen monitor.
+    fn screen_moved() -> WindowsD3d11CaptureError {
+        WindowsD3d11CaptureError::new(
+            WindowsD3d11CaptureFallbackReason::OutputUnavailable,
+            crate::windows_graphics_capture::ScreenMoved.to_string(),
+        )
+    }
+
+    /// An error ends this capture for the whole session, so none of its
+    /// pictures can stand while nobody knows whose they are.
+    fn on_the_chosen_monitor(hold: CaptureHold) -> Result<(), WindowsD3d11CaptureError> {
+        match hold {
+            CaptureHold::Publish => Ok(()),
+            CaptureHold::Moved => Err(screen_moved()),
+            CaptureHold::Stop(error) => Err(screen_gone(error)),
+        }
+    }
+
     fn screen_gone(error: ScreenLookupError) -> WindowsD3d11CaptureError {
         WindowsD3d11CaptureError::new(
             WindowsD3d11CaptureFallbackReason::OutputUnavailable,
@@ -1674,14 +1693,12 @@ mod runtime {
                     self.diagnostics.acquisition_timeouts =
                         self.diagnostics.acquisition_timeouts.saturating_add(1);
                     // No picture: a pulled monitor sends none, so ask anyway.
-                    return match self.watch.hold() {
-                        CaptureHold::Stop(error) => Err(screen_gone(error)),
-                        CaptureHold::Publish | CaptureHold::Wait => Ok(None),
-                    };
+                    return on_the_chosen_monitor(self.watch.hold()).map(|()| None);
                 }
                 Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
                     self.diagnostics.access_lost_events =
                         self.diagnostics.access_lost_events.saturating_add(1);
+                    on_the_chosen_monitor(self.watch.hold())?;
                     return Err(WindowsD3d11CaptureError::new(
                         WindowsD3d11CaptureFallbackReason::DesktopDuplicationAccessLost,
                         format!("Desktop Duplication access was lost: {error}"),
@@ -1714,14 +1731,7 @@ mod runtime {
                 &self.duplication,
                 desktop_changed && hold == CaptureHold::Publish,
             )?;
-            match hold {
-                CaptureHold::Publish => {}
-                CaptureHold::Wait => {
-                    guard.release()?;
-                    return Ok(None);
-                }
-                CaptureHold::Stop(error) => return Err(screen_gone(error)),
-            }
+            on_the_chosen_monitor(hold)?;
             if desktop_changed {
                 let resource = resource.ok_or_else(|| {
                     WindowsD3d11CaptureError::new(
@@ -2256,10 +2266,7 @@ mod runtime {
             self.diagnostics.wgc_frame_callbacks = callback_count;
             if callback_count == self.drained_callback_count {
                 // No picture: a pulled monitor sends none, so ask anyway.
-                return match self.watch.hold() {
-                    CaptureHold::Stop(error) => Err(screen_gone(error)),
-                    CaptureHold::Publish | CaptureHold::Wait => Ok(None),
-                };
+                return on_the_chosen_monitor(self.watch.hold()).map(|()| None);
             }
             let mut latest: Option<Direct3D11CaptureFrame> = None;
             let pending_callbacks = callback_count.saturating_sub(self.drained_callback_count);
@@ -2280,13 +2287,9 @@ mod runtime {
             let Some(frame) = latest else {
                 return Ok(None);
             };
-            match self.watch.hold() {
-                CaptureHold::Publish => {}
-                CaptureHold::Wait => {
-                    let _ = frame.Close();
-                    return Ok(None);
-                }
-                CaptureHold::Stop(error) => return Err(screen_gone(error)),
+            if let Err(error) = on_the_chosen_monitor(self.watch.hold()) {
+                let _ = frame.Close();
+                return Err(error);
             }
             let timestamp = frame.SystemRelativeTime().map_err(|error| {
                 WindowsD3d11CaptureError::new(

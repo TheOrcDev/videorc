@@ -160,6 +160,8 @@ pub(crate) struct AttachedDisplay {
     pub(crate) gdi_name: String,
     /// The output's `HMONITOR`.
     pub(crate) monitor: isize,
+    /// Where the monitor's top left corner is on the desktop.
+    pub(crate) place: Option<(i32, i32)>,
     pub(crate) friendly_name: Option<String>,
     pub(crate) adapter_name: Option<String>,
     pub(crate) width: Option<u32>,
@@ -170,6 +172,8 @@ impl AttachedDisplay {
     fn still_held_by(&self, opened_by: OpenedBy, now: &Self) -> bool {
         self.key == now.key
             && self.adapter_luid == now.adapter_luid
+            && self.place.is_some()
+            && self.place == now.place
             && match opened_by {
                 OpenedBy::Monitor => self.monitor == now.monitor,
                 OpenedBy::OutputNumber => self.output_index == now.output_index,
@@ -315,38 +319,67 @@ pub(crate) enum OpenedBy {
 pub(crate) enum CaptureHold {
     /// The capture still holds the chosen monitor's output.
     Publish,
-    /// Not known yet: publish nothing, ask again.
-    Wait,
-    /// The output is no longer the chosen monitor's: stop this capture.
+    /// The chosen monitor is on another output or at another place on the
+    /// desktop, or Windows can't say where it is right now. Windows moves the desktop before it moves the windows,
+    /// so for a moment the monitor's new place still holds what another
+    /// monitor showed there; and a running capture can go silent without an
+    /// error. Publish nothing more: only a new capture, opened once the
+    /// displays stand still, shows the chosen monitor again (W141).
+    Moved,
+    /// The chosen monitor is not here: stop this capture.
     Stop(ScreenLookupError),
 }
 
-/// How long a running capture may wait for Windows to finish a display change
-/// before it counts as lost.
-pub(crate) const UNREADABLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the displays must stand still before a capture opens after a
+/// change. Making a second monitor the main one took 0.8 s in a virtual
+/// machine until both desktops were drawn.
+pub(crate) const STAND_STILL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Says when the displays have been the same for [`STAND_STILL`].
+pub(crate) struct StandStill<T> {
+    since: std::time::Instant,
+    last: Option<T>,
+}
+
+impl<T: Clone + PartialEq> StandStill<T> {
+    /// `changed_at` is the last change known of.
+    pub(crate) fn new(changed_at: std::time::Instant) -> Self {
+        Self {
+            since: changed_at,
+            last: None,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, displays: &T, at: std::time::Instant) -> bool {
+        if self.last.as_ref().is_some_and(|last| last != displays) {
+            self.since = at;
+        }
+        self.last = Some(displays.clone());
+        at.saturating_duration_since(self.since) >= STAND_STILL
+    }
+}
 
 pub(crate) fn capture_hold(
     bound: &AttachedDisplay,
     opened_by: OpenedBy,
     now: Result<&AttachedDisplay, ScreenLookupError>,
-    unreadable_for: std::time::Duration,
 ) -> CaptureHold {
     match now {
         Ok(display) if bound.still_held_by(opened_by, display) => CaptureHold::Publish,
-        // The monitor is here, on another output than the one held.
-        Ok(_) => CaptureHold::Stop(ScreenLookupError::NotAttached),
-        Err(ScreenLookupError::Unreadable) if unreadable_for < UNREADABLE_LIMIT => {
-            CaptureHold::Wait
-        }
+        Ok(_) | Err(ScreenLookupError::Unreadable) => CaptureHold::Moved,
         Err(error) => CaptureHold::Stop(error),
     }
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use platform::{ScreenWatch, ddagrab_display, lookup, snapshot};
+pub(crate) use platform::{
+    ScreenWatch, ddagrab_display, displays_are_changing, lookup, note_display_change, snapshot,
+    wait_until_still,
+};
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use windows::Win32::Devices::Display::{
@@ -358,17 +391,18 @@ mod platform {
     };
     use windows::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
-        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, LPARAM, RECT,
     };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
     use windows::Win32::Graphics::Gdi::{
-        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, EnumDisplayDevicesW,
+        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors,
+        GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_READ, RRF_RT_REG_BINARY, RegCloseKey,
         RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
     };
-    use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+    use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
     use super::*;
     use crate::screen_capture::{utf16_z, windows_dxgi_output_native_dimensions};
@@ -468,6 +502,7 @@ mod platform {
                     output_index,
                     gdi_name: gdi_name.clone(),
                     monitor: output_desc.Monitor.0 as isize,
+                    place: desktop_place(output_desc.Monitor.0 as isize),
                     friendly_name: None,
                     adapter_name: utf16_z(&adapter_desc.Description),
                     width,
@@ -491,6 +526,89 @@ mod platform {
             }
         }
         Ok(displays)
+    }
+
+    /// Read for every picture; `None` when the handle names no monitor now.
+    fn desktop_place(monitor: isize) -> Option<(i32, i32)> {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a query by value; a stale handle is refused by Windows.
+        unsafe { GetMonitorInfoW(HMONITOR(monitor as *mut _), &mut info) }
+            .as_bool()
+            .then_some((info.rcMonitor.left, info.rcMonitor.top))
+    }
+
+    /// Every monitor's handle and rectangle on the desktop.
+    fn desktop_layout() -> Vec<(isize, [i32; 4])> {
+        unsafe extern "system" fn add(
+            monitor: HMONITOR,
+            _: HDC,
+            rect: *mut RECT,
+            layout: LPARAM,
+        ) -> BOOL {
+            // SAFETY: `layout` is the vector below, alive for the whole call,
+            // and Windows hands over a valid rectangle.
+            let (layout, rect) =
+                unsafe { (&mut *(layout.0 as *mut Vec<(isize, [i32; 4])>), &*rect) };
+            layout.push((
+                monitor.0 as isize,
+                [rect.left, rect.top, rect.right, rect.bottom],
+            ));
+            BOOL::from(true)
+        }
+
+        let mut layout: Vec<(isize, [i32; 4])> = Vec::new();
+        // SAFETY: the callback runs only during this call.
+        let _ =
+            unsafe { EnumDisplayMonitors(None, None, Some(add), LPARAM(&raw mut layout as isize)) };
+        // Windows promises no order.
+        layout.sort_unstable();
+        layout
+    }
+
+    static LAST_DISPLAY_CHANGE: Mutex<Option<Instant>> = Mutex::new(None);
+
+    /// Windows, or a capture on its own, noticed that the displays change.
+    pub(crate) fn note_display_change() {
+        *LAST_DISPLAY_CHANGE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+    }
+
+    fn last_display_change() -> Option<Instant> {
+        *LAST_DISPLAY_CHANGE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A display change was noticed less than [`STAND_STILL`] ago.
+    pub(crate) fn displays_are_changing() -> bool {
+        last_display_change().is_some_and(|at| at.elapsed() < STAND_STILL)
+    }
+
+    /// Waits until a display change noticed a moment ago is over; at once when
+    /// there was none. `false` when `given_up` ended the wait.
+    pub(crate) fn wait_until_still(mut given_up: impl FnMut() -> bool) -> bool {
+        let Some(changed_at) = last_display_change().filter(|at| at.elapsed() < STAND_STILL) else {
+            return true;
+        };
+        let mut still = StandStill::new(changed_at);
+        loop {
+            if given_up() {
+                return false;
+            }
+            let seen = (
+                crate::device_watch::topology_generation(),
+                last_display_change(),
+                desktop_layout(),
+            );
+            if still.observe(&seen, Instant::now()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// `None` when Windows holds a serial it will not hand over: a key
@@ -746,7 +864,6 @@ mod platform {
         opened_by: OpenedBy,
         /// `None` asks again before the next picture.
         settled: Option<Settled>,
-        unreadable_since: Option<Instant>,
     }
 
     struct Settled {
@@ -784,35 +901,30 @@ mod platform {
                 bound,
                 opened_by,
                 settled: None,
-                unreadable_since: None,
             }
         }
 
         pub(crate) fn hold(&mut self) -> CaptureHold {
-            if self.settled.as_ref().is_some_and(Settled::holds) {
+            // The place is asked for every time: a picture can arrive before
+            // Windows tells anyone that the displays changed.
+            if desktop_place(self.bound.monitor) == self.bound.place
+                && self.settled.as_ref().is_some_and(Settled::holds)
+            {
                 return CaptureHold::Publish;
             }
             // Taken before the look-up: a change during it asks once more.
             let settled = Settled::now();
             let now = lookup(self.id);
-            let unreadable_for = match now {
-                Err(ScreenLookupError::Unreadable) => self
-                    .unreadable_since
-                    .get_or_insert_with(Instant::now)
-                    .elapsed(),
-                _ => Duration::ZERO,
-            };
             let hold = capture_hold(
                 &self.bound,
                 self.opened_by,
                 now.as_ref().map_err(|error| *error),
-                unreadable_for,
             );
             if hold == CaptureHold::Publish {
                 self.settled = settled;
-                self.unreadable_since = None;
             } else {
                 self.settled = None;
+                note_display_change();
             }
             hold
         }

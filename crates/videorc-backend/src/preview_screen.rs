@@ -933,6 +933,19 @@ impl PreviewScreenFrameSource {
         )
     }
 
+    /// [`withdraw_unproven_picture`], asked for by a reader. Its capture then
+    /// opens again: on a still screen no other picture would come.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn withdraw_unproven_picture(&self, noticed_at: Instant) {
+        let mut guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if withdraw_unproven_picture(&mut guard, noticed_at) {
+            guard.reopen_wanted = true;
+        }
+    }
+
     #[cfg(target_os = "windows")]
     pub fn begin_direct_d3d11_recording(&self) -> Option<PreviewScreenD3D11FrameSource> {
         {
@@ -1330,6 +1343,10 @@ pub struct PreviewScreenShared {
     /// the lease's once-only release is unit-tested on every platform.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     direct_d3d11_consumers: usize,
+    /// A reader withdrew the newest picture (W141): the Windows Graphics
+    /// Capture behind this store opens again.
+    #[cfg(any(target_os = "windows", test))]
+    reopen_wanted: bool,
     capture_callback_count: u64,
     /// When the capture last vouched for the picture in `frame_store`
     /// ([`note_picture_current`]).
@@ -2003,6 +2020,76 @@ fn frost_d3d11_texture_into_store(
             guard.last_error = Some(message);
         }
     }
+}
+
+/// The chosen monitor changed its place on the desktop (W141). A picture
+/// published shortly before that was noticed can already be another
+/// monitor's, and every reader keeps the last picture it got until the new
+/// capture's first one, so no screen (black) takes its place. An older
+/// picture stays: it is from before the change. Whether one was withdrawn.
+#[cfg(any(target_os = "windows", test))]
+fn withdraw_unproven_picture(guard: &mut PreviewScreenShared, noticed_at: Instant) -> bool {
+    let unproven = |frame: &FrameHandle<PreviewScreenPixelFormat>| {
+        noticed_at.saturating_duration_since(frame.captured_at)
+            < crate::windows_displays::STAND_STILL
+    };
+    let mut withdrawn = false;
+    #[cfg(target_os = "windows")]
+    if !guard.privacy.view().hidden
+        && let Some(frame) = guard.d3d11_frame_store.latest().filter(unproven)
+    {
+        withdrawn = true;
+        let (width, height) = (frame.width, frame.height);
+        let texture = frame.source_d3d11_texture.as_ref().and_then(|texture| {
+            crate::screen_privacy::d3d11::create_bgra_texture(
+                texture,
+                width,
+                height,
+                &black_bgra(vec![0; width as usize * height as usize * 4]),
+            )
+            .ok()
+        });
+        if let Some(texture) = texture {
+            guard.frames_captured = guard.frames_captured.saturating_add(1);
+            guard.d3d11_frame_store.publish_with_d3d11_texture(
+                guard.frames_captured,
+                width,
+                height,
+                PreviewScreenPixelFormat::Bgra8,
+                noticed_at,
+                Vec::new(),
+                texture,
+            );
+        } else {
+            guard.d3d11_frame_store.retire();
+        }
+    }
+    if let Some(frame) = guard.frame_store.latest().filter(unproven) {
+        withdrawn = true;
+        let (width, height, len) = (frame.width, frame.height, frame.bytes.len());
+        drop(frame);
+        guard.frames_captured = guard.frames_captured.saturating_add(1);
+        let sequence = guard.frames_captured;
+        let bytes = black_bgra(guard.frame_store.checkout_overwrite_buffer(len));
+        publish_gated_bgra_frame_at(
+            guard,
+            sequence,
+            width,
+            height,
+            bytes,
+            noticed_at,
+            ScreenFrameTime::Captured(noticed_at),
+        );
+    }
+    withdrawn
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn black_bgra(mut bytes: Vec<u8>) -> Vec<u8> {
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[0, 0, 0, 255]);
+    }
+    bytes
 }
 
 /// [`frost_d3d11_store_now`] right after [`frost_cpu_store_now`], which
@@ -3987,6 +4074,11 @@ fn restore_windows_screen_that_moved(state: &AppState) {
     let restore_state = state.clone();
     state.spawn_process_task(async move {
         let listed = tokio::task::spawn_blocking(|| {
+            // During a change Windows may not name its monitors yet.
+            let asked_at = Instant::now();
+            crate::windows_displays::wait_until_still(|| {
+                asked_at.elapsed() > 2 * crate::windows_displays::STAND_STILL
+            });
             crate::screen_capture::list_native_capture_sources().devices
         })
         .await;
@@ -7771,6 +7863,13 @@ mod windows {
         let screen = WindowsScreenId::parse(&config.source_id);
         let _capture_outline =
             screen.and_then(crate::windows_capture_outline::CaptureOutline::show_for_source);
+        // Also when a monitor came back or moved a moment ago: until the
+        // displays stand still, its place can show another one's desktop.
+        if screen.is_some()
+            && !crate::windows_displays::wait_until_still(|| capture_stop_asked(&stop_rx))
+        {
+            return;
+        }
         let mut graphics_capture_fallback_reason = None;
         if crate::windows_graphics_capture::enabled()
             && let Some(screen) = screen
@@ -7876,13 +7975,15 @@ mod windows {
                         .map_or(CaptureHold::Publish, ScreenWatch::hold)
                     {
                         CaptureHold::Publish => {}
-                        CaptureHold::Wait => continue,
-                        CaptureHold::Stop(error) => {
+                        // Its end asks for a new one when the monitor is
+                        // here (`restore_windows_screen_that_moved`).
+                        hold @ (CaptureHold::Moved | CaptureHold::Stop(_)) => {
                             tracing::warn!(
                                 source_id = %config.source_id,
-                                %error,
+                                ?hold,
                                 "Windows FFmpeg screen preview stopped: its output is not the chosen monitor's"
                             );
+                            withdraw_now(&shared);
                             if startup_sent {
                                 set_capture_error(
                                     &shared,
@@ -7936,6 +8037,7 @@ mod windows {
                     {
                         // `ddagrab` ends when the displays change. Said only
                         // when the monitor is gone, so its return restarts it.
+                        withdraw_now(&shared);
                         set_capture_error(&shared, SCREEN_NOT_CONNECTED_MESSAGE.to_string());
                     }
                     break;
@@ -7966,18 +8068,59 @@ mod windows {
         )
         .map_err(|error| error.to_string())?;
         let mut cadence_gate = WindowsCaptureCadenceGate::new(fps);
-        let first_frame_deadline = Instant::now() + Duration::from_secs(8);
+        let mut first_frame_deadline = Instant::now() + Duration::from_secs(8);
         let mut startup_sent = false;
         let mut last_capture_drops = 0_u64;
         let mut buffer = Vec::new();
         let mut last_cpu_readback_at: Option<Instant> = None;
+        let mut last_picture_at = Instant::now();
+        let mut moved = false;
 
         loop {
-            match stop_rx.try_recv() {
-                Ok(_) | Err(std_mpsc::TryRecvError::Disconnected) => return Ok(()),
-                Err(std_mpsc::TryRecvError::Empty) => {}
+            if capture_stop_asked(stop_rx) {
+                return Ok(());
             }
-            let frame = match capture.recv_timeout(Duration::from_millis(50)) {
+            if moved || reopen_wanted(shared) {
+                let moved_at = Instant::now();
+                withdraw_now(shared);
+                crate::diagnostics::mark_session_capture_disturbed();
+                drop(capture);
+                if !crate::windows_displays::wait_until_still(|| capture_stop_asked(stop_rx)) {
+                    return Ok(());
+                }
+                // Asked for during the wait: this new capture answers it too.
+                reopen_wanted(shared);
+                capture = match crate::windows_graphics_capture::WindowsGraphicsCapture::start(
+                    screen,
+                    fps,
+                    config.include_cursor,
+                ) {
+                    Ok(capture) => capture,
+                    Err(error) if !startup_sent => return Err(error.to_string()),
+                    Err(error) => {
+                        say_graphics_capture_ended(shared, &error);
+                        return Ok(());
+                    }
+                };
+                tracing::info!(
+                    source_id = %config.source_id,
+                    after_ms = moved_at.elapsed().as_millis() as u64,
+                    "the chosen Windows monitor has a new place on the desktop; its capture was opened again"
+                );
+                cadence_gate = WindowsCaptureCadenceGate::new(fps);
+                first_frame_deadline = Instant::now() + Duration::from_secs(8);
+                last_capture_drops = 0;
+                moved = false;
+            }
+            // Right after a picture the monitor is asked for more often: a
+            // capture that goes silent at a display change leaves its last
+            // one standing until then.
+            let patience = if last_picture_at.elapsed() < Duration::from_millis(100) {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_millis(50)
+            };
+            let frame = match capture.recv_timeout(patience) {
                 Ok(Some(frame)) => frame,
                 Ok(None) if !startup_sent && Instant::now() >= first_frame_deadline => {
                     return Err(
@@ -7986,18 +8129,13 @@ mod windows {
                     );
                 }
                 Ok(None) => continue,
+                Err(error) if error.is::<crate::windows_graphics_capture::ScreenMoved>() => {
+                    moved = true;
+                    continue;
+                }
                 Err(error) if !startup_sent => return Err(error.to_string()),
                 Err(error) => {
-                    tracing::error!(
-                        error = %error,
-                        "Windows Graphics Capture stopped after becoming live"
-                    );
-                    let message = if error.is::<crate::windows_graphics_capture::ScreenGone>() {
-                        SCREEN_NOT_CONNECTED_MESSAGE.to_string()
-                    } else {
-                        format!("Windows Graphics Capture stopped after becoming live: {error}")
-                    };
-                    set_capture_error(shared, message);
+                    say_graphics_capture_ended(shared, &error);
                     return Ok(());
                 }
             };
@@ -8019,6 +8157,7 @@ mod windows {
             }
             let retained_texture = frame.retained_texture(capture.adapter_luid());
             let frame_time = wgc_frame_time(frame.timestamp_100ns, Instant::now());
+            last_picture_at = Instant::now();
             let sequence = publish_d3d11_texture_frame(
                 shared,
                 frame.width,
@@ -8065,6 +8204,10 @@ mod windows {
                     return Ok(());
                 }
             };
+            if !capture.still_on_its_monitor() {
+                moved = true;
+                continue;
+            }
             last_cpu_readback_at = Some(Instant::now());
             buffer = publish_bgra_readback_frame(
                 shared,
@@ -8097,6 +8240,47 @@ mod windows {
                 startup_sent = true;
             }
         }
+    }
+
+    fn withdraw_now(shared: &Arc<StdMutex<PreviewScreenShared>>) {
+        withdraw_unproven_picture(
+            &mut shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Instant::now(),
+        );
+    }
+
+    /// A reader withdrew this capture's newest picture. Says so once.
+    fn reopen_wanted(shared: &Arc<StdMutex<PreviewScreenShared>>) -> bool {
+        std::mem::take(
+            &mut shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .reopen_wanted,
+        )
+    }
+
+    /// A stop was asked for, or nobody holds this capture any more.
+    fn capture_stop_asked(stop_rx: &std_mpsc::Receiver<NativeScreenCommand>) -> bool {
+        !matches!(stop_rx.try_recv(), Err(std_mpsc::TryRecvError::Empty))
+    }
+
+    fn say_graphics_capture_ended(
+        shared: &Arc<StdMutex<PreviewScreenShared>>,
+        error: &anyhow::Error,
+    ) {
+        tracing::error!(
+            error = %error,
+            "Windows Graphics Capture stopped after becoming live"
+        );
+        let message = if error.is::<crate::windows_graphics_capture::ScreenGone>() {
+            withdraw_now(shared);
+            SCREEN_NOT_CONNECTED_MESSAGE.to_string()
+        } else {
+            format!("Windows Graphics Capture stopped after becoming live: {error}")
+        };
+        set_capture_error(shared, message);
     }
 
     fn set_capture_error(shared: &Arc<StdMutex<PreviewScreenShared>>, error: String) {
@@ -11712,6 +11896,72 @@ mod tests {
         let back = shared.frame_store.latest().unwrap();
         assert_eq!(back.bytes, privacy_stripes(0));
         assert_eq!(back.content(), place);
+    }
+
+    /// W141: the chosen monitor became the main display. The other
+    /// monitor's picture may have been published a moment before Videorc
+    /// noticed, and must not stand until the new capture's first picture.
+    #[test]
+    fn a_picture_from_just_before_a_display_change_does_not_stay() {
+        let gate = Arc::new(ScreenPrivacyGate::default());
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::with_privacy(
+            Arc::clone(&gate),
+        )));
+        shared.lock().unwrap().capture_generation = 1;
+        let source = PreviewScreenFrameSource {
+            shared: Arc::clone(&shared),
+            source_key: None,
+            generation: 1,
+        };
+        let published_at = Instant::now();
+        let publish = || {
+            let mut guard = shared.lock().unwrap();
+            guard.frames_captured += 1;
+            let sequence = guard.frames_captured;
+            publish_gated_bgra_frame(
+                &mut guard,
+                sequence,
+                PRIVACY_W,
+                PRIVACY_H,
+                privacy_stripes(0),
+                published_at,
+            );
+            sequence
+        };
+        let noticed = |after: Duration| {
+            source.withdraw_unproven_picture(published_at + after);
+            std::mem::take(&mut shared.lock().unwrap().reopen_wanted)
+        };
+        let latest = || source.try_latest_frame_result().unwrap().unwrap();
+
+        // Nothing changed on the screen for a while: the picture is from
+        // before the change and stays.
+        publish();
+        assert!(!noticed(crate::windows_displays::STAND_STILL));
+        assert_eq!(latest().bytes, privacy_stripes(0));
+
+        // A new picture just before: whose it is, nobody knows.
+        let sequence = publish();
+        // On a still screen only a new capture brings a picture again.
+        assert!(noticed(Duration::from_millis(40)));
+        let withdrawn = latest();
+        assert!(
+            withdrawn.sequence > sequence,
+            "readers take it as a new one"
+        );
+        assert_eq!((withdrawn.width, withdrawn.height), (PRIVACY_W, PRIVACY_H));
+        assert!(
+            withdrawn
+                .bytes
+                .chunks_exact(4)
+                .all(|pixel| pixel == [0, 0, 0, 255])
+        );
+
+        // While the screen is hidden, the still is what is there.
+        publish();
+        gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+        assert!(noticed(Duration::from_millis(40)));
+        assert!(source.try_latest_still_frame_result().unwrap().is_some());
     }
 
     /// The Windows D3D11 session composes from this store while hidden. Its

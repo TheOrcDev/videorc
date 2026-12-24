@@ -556,6 +556,7 @@ mod win32 {
             // monitor again before its next picture.
             if super::windows_events::changes_displays(&watched) {
                 super::note_topology_change();
+                crate::windows_displays::note_display_change();
             }
             let timestamp = chrono::Utc::now().to_rfc3339();
             let reaction = CONTEXT.with_borrow_mut(|context| {

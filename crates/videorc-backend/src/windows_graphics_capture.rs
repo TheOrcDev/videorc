@@ -495,15 +495,15 @@ impl WindowsGraphicsCapture {
         self.dropped_frames.load(Ordering::Relaxed)
     }
 
-    /// The next picture of the chosen monitor. An error once the monitor is
-    /// gone; nothing while Windows is still changing its displays.
+    /// The next picture of the chosen monitor. [`ScreenMoved`] when a new
+    /// capture must take over, [`ScreenGone`] once the monitor is gone.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<WindowsCaptureFrame>> {
         let event = self.receiver.recv_timeout(timeout);
         // Asked after the picture arrived, so one taken before a display
         // change is judged by what is true now.
         match self.watch.hold() {
             CaptureHold::Publish => {}
-            CaptureHold::Wait => return Ok(None),
+            CaptureHold::Moved => return Err(ScreenMoved.into()),
             CaptureHold::Stop(error) => return Err(ScreenGone(error).into()),
         }
         match event {
@@ -516,6 +516,12 @@ impl WindowsGraphicsCapture {
                 bail!("Windows Graphics Capture frame callback disconnected")
             }
         }
+    }
+
+    /// Asked once more after a picture was copied, right before it is
+    /// published: the copy takes a few milliseconds.
+    pub fn still_on_its_monitor(&mut self) -> bool {
+        self.watch.hold() == CaptureHold::Publish
     }
 
     pub fn read_bgra(
@@ -678,6 +684,18 @@ impl std::fmt::Display for ScreenGone {
 }
 
 impl std::error::Error for ScreenGone {}
+
+/// The chosen monitor is attached, but this capture is no longer on it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScreenMoved;
+
+impl std::fmt::Display for ScreenMoved {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the chosen monitor has a new place on the desktop")
+    }
+}
+
+impl std::error::Error for ScreenMoved {}
 
 /// The adapter and handle of the chosen monitor, found by the monitor itself.
 pub(crate) fn find_dxgi_output(
