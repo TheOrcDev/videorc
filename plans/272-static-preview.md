@@ -33,7 +33,7 @@ Measured on main `8f7c5e5a6` plus this change, on the Core Ultra 7 270K Plus PC 
 
 The last three rows are the controls: nothing is held there, and their ranges overlap. No watchdog recovery and no "Slow frames" warning in any of the six runs. Before the rebase, a 60 s window wrote 60 ring frames (accepted: 55 to 62).
 
-What it does not do: a scene with a live screen costs what it did. The app picks the first display itself on Windows, so that is what most idle Previews show, and a display that shows the Preview keeps moving. Plan 270's next step, cached views around the Preview, is the one that helps there.
+What it did not do (see the follow-up below): a scene with a live screen costs what it did. The app picks the first display itself on Windows, so that is what most idle Previews show, and a display that shows the Preview keeps moving. Plan 270's next step, cached views around the Preview, is the one that helps there.
 
 Found on the way: the presenter reports a held picture's 1 s gaps, and Health read them as "Slow frames", on and off about every second. The first version of this plan kept the compositor's own rate and frame times in Health for 10 s after a held picture. On macOS that hid a real presenter stall (0 of 3 runs reported it, against 3 of 3 on main; found in the #3312 review on an Apple Silicon Mac), so it is gone. Since #3321 and #3381 each picture carries the total time a picture was held on purpose, and the presenter takes the part since the last picture it showed off its own gap: a held picture is no slow frame, and a stall still is.
 
@@ -52,6 +52,28 @@ Also run before the rebase: `smoke:gpui-studio` passes. The GPUI preview lifecyc
 `smoke:virtual-camera` skips from a staged package folder: Videorc Camera is not available on Windows yet. So a camera viewer's veto is covered by the unit tests only.
 
 Not run: anything on macOS, the app itself on Linux, and `smoke:smart-scenes` beyond its Windows Hide screen step.
+
+## Follow-up: a live screen that does not change · 2026-12-23
+
+Windows now holds with a live source in the scene too. The key already carried each source's frame, so a camera or a moving screen composes every frame it sends, as before.
+
+Holding alone is not enough on the display that shows the Preview: each picture the Preview presents is a change of that display, so its capture and the Preview kept each other going (24% of a core with the rule alone, one run). The Windows capture now compares each picture it reads back with the stored one, and stores no picture that is pixel for pixel the same.
+
+Measured on the Core Ultra 7 270K Plus PC on main `0f90cadc3` plus this change. Release build, the same binary with `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` and without, in the order compose, hold, hold, compose, 25 s windows, plain still windows behind the app. CPU is app and backend together, one core = 100%, both runs:
+
+| Live screen in the Preview   | Always compose | Hold       | Redraws/s, compose to hold |
+| ---------------------------- | -------------- | ---------- | -------------------------- |
+| The app's own display, still | 26.3, 32.0     | 9.5, 3.9   | 30 to 1                    |
+| Second display, still        | 22.5, 26.8     | 3.3, 4.7   | 30 to 1                    |
+| Second display, moving block | 40.5, 31.9     | 31.0, 29.2 | 30 to 25                   |
+
+The moving display is the control: it composes once per picture the display sends (24 to 27 a second there), not once per tick.
+
+**Still or hung?** Windows Graphics Capture sends nothing while a display is still, and nothing when it hangs. Health ages a picture from its capture, so on main a still second display read 1,124 ms and could show as "App busy" or "Lagging". The capture's silence now counts as "still the right picture" for 5 s after a frame. Then a second capture opens for one frame (about 32 ms, 1 to 2 ms of CPU) and its picture is compared with the stored one. The same picture vouches for another 5 s. A different one is what the capture missed: it is published through the Hide screen gate, and the capture stays unproven, so a hung one still reads as late. Nothing in a running capture could be asked instead: recreating its pool, or setting its cursor or interval, brought no frame. Where Windows cannot turn its yellow capture border off there is no check, and a still display ages as before.
+
+Hide screen decides first: a picture with the same pixels is never taken as confirmed while hidden, for the still, or before the first frame after a Show.
+
+Not covered: the FFmpeg fallback capture (it sends every frame, changed or not) and Linux.
 
 ## Proposed acceptance and rollback
 
