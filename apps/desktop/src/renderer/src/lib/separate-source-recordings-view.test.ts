@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  separateFileEndedEarly,
   separateFileFailedToast,
   separateFileRoleFromMessage,
   separateFileStopped
@@ -43,6 +44,39 @@ function row(
     ...overrides
   }
 }
+
+describe('separateFileEndedEarly', () => {
+  const shed = (overrides: Partial<Parameters<typeof separateFileEndedEarly>[0]> = {}) =>
+    separateFileEndedEarly({
+      recordingRole: 'camera',
+      finalizationState: 'finalized',
+      durationMs: 4_900,
+      endedEarly: { mainRecordingComplete: true },
+      ...overrides
+    })
+
+  it('says where the file ended and that the main recording is complete', () => {
+    expect(shed()).toBe(
+      "Ended early, at 0:04. Your computer couldn't keep up. The main recording is complete."
+    )
+  })
+
+  it('calls the main recording complete only when it is', () => {
+    expect(shed({ endedEarly: { mainRecordingComplete: false } })).toBe(
+      "Ended early, at 0:04. Your computer couldn't keep up."
+    )
+  })
+
+  it('stays off every other row, and off a file that stopped on an error', () => {
+    expect(shed({ endedEarly: undefined })).toBeNull()
+    expect(
+      shed({
+        finalizationState: 'failed',
+        finalizationError: 'Camera muxer exited with exit status: 1'
+      })
+    ).toBeNull()
+  })
+})
 
 describe('separateFileStopped', () => {
   it('reads every backend reason as one plain sentence', () => {

@@ -90,11 +90,15 @@ function openInLibrary(sessionId: string | undefined): NotificationAction {
   }
 }
 
-export const SEPARATE_FILES_SHED_WORDS = {
-  title: 'Separate files stopped so the main recording keeps up',
-  description:
-    'Your Mac fell behind encoding the separate files. The separate files keep what they recorded, and your Combined recording keeps going.'
-} as const
+/** The file the message names when only one ended (W135; the backend's
+ * `shed_message` in `source_iso.rs` writes it). */
+export function separateFilesShedTitle(message: string): string {
+  const screen = message.includes('Screen file')
+  const camera = message.includes('Camera file')
+  if (screen && !camera) return 'Screen file stopped early'
+  if (camera && !screen) return 'Camera file stopped early'
+  return 'Separate files stopped early'
+}
 
 export const DISK_FULL_WORDS = {
   title: 'Recording stopped: the recordings folder is full',
@@ -202,8 +206,8 @@ export function publishHealthEvent(
     store.publish({
       key: `separate-files-shed:${event.sessionId ?? 'take'}`,
       kind: 'separate-file',
-      title: SEPARATE_FILES_SHED_WORDS.title,
-      detail: SEPARATE_FILES_SHED_WORDS.description,
+      title: separateFilesShedTitle(event.message),
+      detail: event.message,
       actions: [door('health')],
       once: true
     })

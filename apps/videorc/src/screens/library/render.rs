@@ -216,6 +216,8 @@ const WIDE_WINDOW: f32 = 1280.;
 /// `LIBRARY_POSTER_CLASS`: the 72 × 40 poster frame.
 const POSTER_WIDTH: f32 = 72.;
 const POSTER_HEIGHT: f32 = 40.;
+/// Between the poster and the title.
+const POSTER_GAP: f32 = 12.;
 
 /// One header or body row's cells on the table's columns, `gap-2 px-gutter`.
 fn columns(actions_width: f32, cells: [gpui::AnyElement; 7]) -> gpui::Div {
@@ -956,7 +958,7 @@ impl LibraryScreen {
             .min_w(px(0.))
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(POSTER_GAP))
             .child(self.poster_cell(row, t, cx))
             .child(
                 div()
@@ -1113,6 +1115,23 @@ impl LibraryScreen {
                 ),
             ));
 
+        // Under the whole row, from the title's edge: the Name column is no
+        // wider than its poster in a small window (W135).
+        let ended_early = row.ended_early.as_ref().map(|line| {
+            div()
+                .pl(px(size::GUTTER
+                    + COLUMN_SELECT
+                    + 8.
+                    + POSTER_WIDTH
+                    + POSTER_GAP))
+                .pr(px(size::GUTTER))
+                .type_scale(text::META)
+                .text_color(muted)
+                .child(videorc_kit::label::static_text_with_id(
+                    SharedString::from(format!("ended-early-{}", row.id)),
+                    line.clone(),
+                ))
+        });
         // Electron's LIBRARY_ROW_CLASS: a picked or revealed row is tinted;
         // the active row only shows the inset focus ring, and only while the
         // list has focus from a key (`focus-visible`), not on opening.
@@ -1148,6 +1167,7 @@ impl LibraryScreen {
                     actions.into_any_element(),
                 ],
             ))
+            .children(ended_early)
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     let m = event.modifiers();

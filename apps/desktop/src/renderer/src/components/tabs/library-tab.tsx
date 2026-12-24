@@ -90,6 +90,7 @@ import {
   recordingRoleLabel,
   recordingRoleRowNote,
   SEPARATE_FILE_NOTHING_TO_EXPORT,
+  separateFileEndedEarly,
   separateFileStopped
 } from '@/lib/separate-source-recordings-view'
 import { dayLabel, durationMsLabel, formatBytes, plural } from '@/lib/format'
@@ -957,6 +958,8 @@ function LibraryRow({
   const recovered = interruptedTakeBadge(session)
   // Plan 198: a Screen or Camera file that stopped during the take.
   const fileStopped = separateFileStopped(session)
+  // W135: one the computer couldn't keep up with.
+  const endedEarly = separateFileEndedEarly(session)
   // A Clean cut copy (plan 119 S14): `cleanCutOfSessionId` names its source.
   const cleanCutMode = (session as CleanCutSession).cleanCutOfSessionId
     ? ((session as CleanCutSession).cleanCutMode ?? 'clean')
@@ -1143,6 +1146,16 @@ function LibraryRow({
         <div role="gridcell">
           <RowActions actions={actions} session={session} tabIndex={controlTabIndex} />
         </div>
+        {endedEarly ? (
+          // Under the whole row, from the title's edge: the Name column is too
+          // narrow for it in a small window (W135).
+          <div
+            className="col-span-full -mt-2 pl-[7.75rem] text-meta text-muted-foreground"
+            data-separate-file-ended-early=""
+          >
+            {endedEarly}
+          </div>
+        ) : null}
       </div>
     </KebabContextMenu>
   )

@@ -169,6 +169,20 @@ export function separateFileStopped(
   }
 }
 
+/**
+ * Why a Screen or Camera file is shorter than its take (W135). The time is the
+ * row's own length, so the two never disagree. A file that stopped on an error
+ * says that instead.
+ */
+export function separateFileEndedEarly(
+  session: Pick<SessionListItem, 'endedEarly'> & Parameters<typeof separateFileStopped>[0]
+): string | null {
+  if (!session.endedEarly || session.durationMs == null) return null
+  if (separateFileStopped(session)) return null
+  const line = `Ended early, at ${formatTimecode(session.durationMs)}. Your computer couldn't keep up.`
+  return session.endedEarly.mainRecordingComplete ? `${line} The main recording is complete.` : line
+}
+
 /** Why "Export MP4" is off on a file that stopped before it recorded anything. */
 export const SEPARATE_FILE_NOTHING_TO_EXPORT =
   'Nothing usable was recorded before this file stopped.'

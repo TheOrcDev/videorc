@@ -108,8 +108,8 @@ struct BatchState {
     shed_reported: bool,
     /// The member that fell too far behind and by how many ticks, for the log.
     shed_by: Option<(usize, u64)>,
-    /// Members [`SourceIsoBatchStore::shed_if_late_at_stop`] has judged.
-    judged_at_stop: [bool; MEMBERS],
+    /// [`SourceIsoBatchStore::shed_late_files_at_stop`] has judged the files.
+    judged_at_stop: bool,
     /// Turns the late limits into ticks. Zero: nobody may be late.
     fps: u64,
 }
@@ -217,7 +217,7 @@ impl Default for SourceIsoBatchStore {
                 shed_frames: [None; MEMBERS],
                 shed_reported: false,
                 shed_by: None,
-                judged_at_stop: [false; MEMBERS],
+                judged_at_stop: false,
                 fps: 0,
             }),
         }
@@ -379,26 +379,28 @@ impl SourceIsoBatchStore {
 
     /// W135: Stop reached a separate file that is still catching up, further
     /// behind than the Stop drain can encode. It ends at its own last latched
-    /// tick; the other files are not touched. Judged once, so the file's
-    /// encoder and its supervisor, which both ask, act on the same answer.
-    pub fn shed_if_late_at_stop(&self, role: usize) {
+    /// tick; the other files are not touched. Both files are judged at once and
+    /// only once: every encoder and supervisor asks, and they act on the same
+    /// answer, which the take's one notice names.
+    pub fn shed_late_files_at_stop(&self) {
         let mut retired = Vec::new();
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if role == COMBINED || !state.membership.active[role] || state.judged_at_stop[role] {
+            if std::mem::replace(&mut state.judged_at_stop, true) {
                 return;
             }
-            state.judged_at_stop[role] = true;
-            let Some(last) = state.last_index[role] else {
-                return;
-            };
-            let late = state.late_by(last);
-            if late * 1_000 <= STOP_LATE_LIMIT_MS * state.fps {
-                return;
+            for role in SEPARATE_MEMBERS {
+                let Some(last) = state.last_index[role].filter(|_| state.membership.active[role])
+                else {
+                    continue;
+                };
+                let late = state.late_by(last);
+                if late * 1_000 > STOP_LATE_LIMIT_MS * state.fps {
+                    state.shed_frames[role] = Some(last + 1);
+                    state.shed_by.get_or_insert((role, late));
+                    state.leave(role, &mut retired);
+                }
             }
-            state.shed_frames[role] = Some(last + 1);
-            state.shed_by.get_or_insert((role, late));
-            state.leave(role, &mut retired);
         }
         drop(retired);
     }
@@ -412,23 +414,31 @@ impl SourceIsoBatchStore {
             .shed_frames[role]
     }
 
-    /// The take's one shed notice: true for exactly one caller after a shed.
-    pub fn claim_shed_report(&self) -> bool {
-        let (claim, shed_by) = {
+    /// The take's one shed notice: `Some` for exactly one caller after a shed,
+    /// with the frames each shed file keeps. A member that never took a frame
+    /// is left out: the take had no such file, or its file is empty and says
+    /// so itself.
+    pub fn claim_shed_report(&self) -> Option<[Option<u64>; MEMBERS]> {
+        let (kept, shed_by) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let claim = !state.shed_reported && state.shed_frames.iter().any(Option::is_some);
-            state.shed_reported |= claim;
-            (claim, state.shed_by)
+            if state.shed_reported || state.shed_frames.iter().all(Option::is_none) {
+                return None;
+            }
+            state.shed_reported = true;
+            let kept = state
+                .shed_frames
+                .map(|frames| frames.filter(|frames| *frames > 0));
+            (kept, state.shed_by)
         };
         // The writers' own lag limit logs itself where it fires.
-        if claim && let Some((role, late_frames)) = shed_by {
+        if let Some((role, late_frames)) = shed_by {
             tracing::warn!(
                 role = ["combined", "screen", "camera"][role],
                 late_frames,
                 "separate source files shed: one encoder fell too far behind the others"
             );
         }
-        claim
+        Some(kept)
     }
 
     /// Membership is terminal for this take: re-adding a source does not
@@ -612,7 +622,7 @@ mod tests {
                     assert_eq!(shown, to + 10, "caught up with the others");
                     assert_eq!(store.membership().active, [true; MEMBERS]);
                     assert_eq!(store.shed_frames(SCREEN), None);
-                    assert!(!store.claim_shed_report());
+                    assert_eq!(store.claim_shed_report(), None);
                     // Nothing extra was kept for it.
                     assert!(store.state.lock().unwrap().indexed.len() <= 2);
                 }
@@ -656,32 +666,33 @@ mod tests {
                 let other = SCREEN + CAMERA - late;
                 // Late, but the Stop drain has time for it: it ends with the take.
                 let store = one_member_pauses(fps, late, 5, 5 + fits);
-                store.shed_if_late_at_stop(late);
+                store.shed_late_files_at_stop();
                 assert_eq!(store.shed_frames(late), None);
                 assert_eq!(store.membership().active, [true; MEMBERS]);
 
                 // One tick more is too late, up to the whole second a start allows.
                 for ticks in [fits + 1, u64::from(fps) - 1] {
                     let store = one_member_pauses(fps, late, 5, 5 + ticks);
-                    store.shed_if_late_at_stop(late);
-                    store.shed_if_late_at_stop(other);
-                    store.shed_if_late_at_stop(COMBINED);
+                    store.shed_late_files_at_stop();
                     assert_eq!(store.shed_frames(late), Some(6), "what it encoded");
                     assert_eq!(store.shed_frames(other), None, "the other file is whole");
                     let active = store.membership().active;
                     assert!(active[COMBINED] && active[other] && !active[late]);
                     assert_eq!(store.select(6, late, |_| true).unwrap_err(), LEFT_BATCH);
-                    assert!(store.claim_shed_report());
+                    // The notice names this file alone.
+                    let mut kept = [None; MEMBERS];
+                    kept[late] = Some(6);
+                    assert_eq!(store.claim_shed_report(), Some(kept));
                 }
 
                 // Judged once: an answer already acted on never changes.
                 let store = one_member_pauses(fps, late, 5, 5 + fits);
-                store.shed_if_late_at_stop(late);
+                store.shed_late_files_at_stop();
                 let at = Instant::now();
                 let next = 6 + fits;
                 assert!(store.publish(store.membership(), next + 10, frames(next + 10, at)));
                 store.select(next, COMBINED, |_| true).unwrap();
-                store.shed_if_late_at_stop(late);
+                store.shed_late_files_at_stop();
                 assert_eq!(store.shed_frames(late), None);
             }
         }
@@ -692,7 +703,7 @@ mod tests {
         let store = SourceIsoBatchStore::default();
         let at = Instant::now();
         separate_files_ahead_of_combined(&store, at);
-        assert!(!store.claim_shed_report(), "nothing shed yet");
+        assert_eq!(store.claim_shed_report(), None, "nothing shed yet");
         // Index 1 is past the two-tick history the separate files fixed.
         // Before plan 200 this was Combined's terminal error.
         let combined = store
@@ -725,9 +736,9 @@ mod tests {
             let frame = store.select(index, COMBINED, |_| true).unwrap().unwrap();
             assert_eq!(frame.frame.sequence, 14);
         }
-        // One notice per take.
-        assert!(store.claim_shed_report());
-        assert!(!store.claim_shed_report());
+        // One notice per take, with each file's own end.
+        assert_eq!(store.claim_shed_report(), Some([None, Some(4), Some(4)]));
+        assert_eq!(store.claim_shed_report(), None);
         assert!(!store.shed_separate_files(), "nothing left to shed");
     }
 
@@ -775,7 +786,17 @@ mod tests {
         assert_eq!(store.shed_frames(SCREEN), Some(1));
         assert_eq!(store.shed_frames(CAMERA), None);
         assert!(!store.shed_separate_files());
-        assert!(store.claim_shed_report());
+        // Only the file that shed is named.
+        assert_eq!(store.claim_shed_report(), Some([None, Some(1), None]));
+
+        // Nor is one that never took a frame: the take has no such file.
+        let store = SourceIsoBatchStore::default();
+        assert!(store.publish(store.membership(), 10, frames(10, at)));
+        for role in [COMBINED, CAMERA] {
+            store.select(0, role, |_| true).unwrap();
+        }
+        assert!(store.shed_separate_files());
+        assert_eq!(store.claim_shed_report(), Some([None, None, Some(1)]));
     }
 
     #[test]
@@ -793,7 +814,7 @@ mod tests {
             store.select(2, COMBINED, |_| true).unwrap_err(),
             FELL_BEHIND
         );
-        assert!(!store.claim_shed_report());
+        assert_eq!(store.claim_shed_report(), None);
     }
 
     #[test]
