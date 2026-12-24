@@ -6,6 +6,10 @@
 //!   The list is the whole truth: a camera that leaves it is closed unless it
 //!   is the main camera. Its order is the strip's order.
 //! - `cameras.status` (no params) answers [`CamerasStatus`].
+//! - `cameras.syncCheck.start` ([`CameraSyncCheckParams`]),
+//!   `cameras.syncCheck.cancel` and `cameras.syncCheck.get` (no params) answer
+//!   [`CameraSyncCheckStatus`]. The check keeps nothing: send what it found as
+//!   `delayMs` with the next `cameras.ready.set`.
 //! - `compositor.cameraCut` ([`CameraCutParams`]) answers [`CameraCutResult`],
 //!   or an error whose code is a [`CameraCutRefusal`].
 //!
@@ -36,6 +40,7 @@
 //!
 //! Event: `cameras.status.changed` carries a whole [`CamerasStatus`], sent when
 //! something in it changed and at most about once a second for rates.
+//! `cameras.syncCheck.changed` carries a whole [`CameraSyncCheckStatus`].
 //!
 //! The backend keeps no list on disk: no camera opens until the app asks, so
 //! the app sends `cameras.ready.set` again after every backend start.
@@ -365,6 +370,100 @@ pub struct CamerasStatus {
     pub cameras: Vec<PoolCameraStatus>,
 }
 
+/// `cameras.syncCheck.start` while something records or streams, or a room is
+/// open.
+pub const SYNC_CHECK_BUSY_CODE: &str = "sync-check-busy";
+/// `cameras.syncCheck.start` with fewer than two ready cameras running.
+pub const SYNC_CHECK_TOO_FEW_CAMERAS_CODE: &str = "sync-check-too-few-cameras";
+
+/// The Sync check: the creator claps three times where every camera sees it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraSyncCheckParams {
+    /// The microphone the creator records with, by its device id.
+    pub microphone_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraSyncPhase {
+    /// No check since the backend started.
+    #[default]
+    Idle,
+    /// Waiting for the claps; `claps` counts them.
+    Listening,
+    /// All three were heard.
+    Measuring,
+    Done,
+    Failed,
+}
+
+impl CameraSyncPhase {
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Listening | Self::Measuring)
+    }
+}
+
+/// Why a check found nothing. A code and its data: the app writes the words.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "code",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum CameraSyncFailure {
+    Cancelled,
+    /// A recording, a livestream or a room took the microphone.
+    SessionStarted,
+    /// Fewer than three claps in 20 seconds.
+    TooFewClaps,
+    /// No camera's picture showed them.
+    Unseen,
+    /// The three claps gave no camera one delay.
+    Unclear,
+    /// The microphone didn't open, or stopped.
+    Microphone {
+        /// The system's own words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}
+
+/// Why one camera has no delay after a check that found another one's.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraSyncMiss {
+    Unseen,
+    Unclear,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraSyncResult {
+    pub camera_id: String,
+    /// For [`ReadyCamera::delay_ms`]. Absent when `miss` says why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss: Option<CameraSyncMiss>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraSyncCheckStatus {
+    /// Counts the checks since the backend started: which one this is about.
+    pub check: u64,
+    pub phase: CameraSyncPhase,
+    /// Claps heard so far.
+    pub claps: u32,
+    /// In the ready list's order, once `phase` is `done`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cameras: Vec<CameraSyncResult>,
+    /// Once `phase` is `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<CameraSyncFailure>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CameraCutParams {
@@ -619,6 +718,54 @@ mod tests {
             assert_eq!(CameraCutRefusal::from_code(refusal.code()), Some(refusal));
         }
         assert_eq!(CameraCutRefusal::from_code("invalid-params"), None);
+    }
+
+    #[test]
+    fn a_sync_check_keeps_its_wire_names() {
+        let done = CameraSyncCheckStatus {
+            check: 2,
+            phase: CameraSyncPhase::Done,
+            claps: 3,
+            cameras: vec![
+                CameraSyncResult {
+                    camera_id: "camera:a".to_string(),
+                    delay_ms: Some(-4),
+                    miss: None,
+                },
+                CameraSyncResult {
+                    camera_id: "camera:b".to_string(),
+                    delay_ms: None,
+                    miss: Some(CameraSyncMiss::Unseen),
+                },
+            ],
+            failure: None,
+        };
+        let failed = CameraSyncCheckStatus {
+            check: 3,
+            phase: CameraSyncPhase::Failed,
+            failure: Some(CameraSyncFailure::TooFewClaps),
+            ..CameraSyncCheckStatus::default()
+        };
+        for (status, wire) in [
+            (
+                done,
+                json!({ "check": 2, "phase": "done", "claps": 3, "cameras": [
+                    { "cameraId": "camera:a", "delayMs": -4 },
+                    { "cameraId": "camera:b", "miss": "unseen" },
+                ] }),
+            ),
+            (
+                failed,
+                json!({
+                    "check": 3, "phase": "failed", "claps": 0,
+                    "failure": { "code": "too-few-claps" },
+                }),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&status).unwrap(), wire);
+            let read: CameraSyncCheckStatus = serde_json::from_value(wire).unwrap();
+            assert_eq!(read, status);
+        }
     }
 
     #[test]

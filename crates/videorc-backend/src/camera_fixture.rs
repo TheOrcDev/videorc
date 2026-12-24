@@ -23,8 +23,14 @@
 //! colour with its number and a frame counter drawn as cells, so a smoke can
 //! tell which camera a picture shows and whether a frame was lost.
 //! `VIDEORC_FIXTURE_CAMERA_NAMES=Face,Overhead` names them.
+//!
+//! Plan 279 M8: `VIDEORC_FIXTURE_CAMERA_DELAYS=40,160` (debug builds only)
+//! makes them show the same two hands clapping once a second, each camera that
+//! many milliseconds late, with a white box that lights up at each clap. The
+//! synthetic microphone clicks at the claps, on time.
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -264,6 +270,84 @@ pub fn numbered_fixture_devices() -> Vec<crate::protocol::Device> {
         .collect()
 }
 
+/// How late each numbered fixture camera shows the clapping hands, in ms.
+pub const FIXTURE_CAMERA_DELAYS_ENV: &str = "VIDEORC_FIXTURE_CAMERA_DELAYS";
+const CLAP_EVERY: Duration = Duration::from_secs(1);
+
+/// Pure: the delays a build honours for the variable, in camera order.
+pub fn resolve_fixture_delays(
+    dev_build: bool,
+    value: Option<&str>,
+) -> Result<Vec<Duration>, String> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    if !dev_build {
+        return Err(format!(
+            "{FIXTURE_CAMERA_DELAYS_ENV} is refused in packaged builds."
+        ));
+    }
+    value
+        .split(',')
+        .map(|delay| match delay.trim().parse::<u64>() {
+            Ok(delay) if delay <= 1_000 => Ok(Duration::from_millis(delay)),
+            _ => Err(format!(
+                "{FIXTURE_CAMERA_DELAYS_ENV} must be milliseconds up to 1000, separated by commas, got {value}."
+            )),
+        })
+        .collect()
+}
+
+fn fixture_delays() -> &'static [Duration] {
+    static DELAYS: OnceLock<Vec<Duration>> = OnceLock::new();
+    DELAYS.get_or_init(|| {
+        let value = std::env::var(FIXTURE_CAMERA_DELAYS_ENV).ok();
+        resolve_fixture_delays(cfg!(debug_assertions), value.as_deref()).unwrap_or_else(|error| {
+            tracing::warn!("{error}");
+            Vec::new()
+        })
+    })
+}
+
+/// How late this numbered fixture shows the hands. `None`: it shows no hands.
+pub fn fixture_delay(number: usize) -> Option<Duration> {
+    fixture_delays().get(number - 1).copied()
+}
+
+/// Whether the fixtures clap, so that the synthetic microphone clicks.
+#[cfg(debug_assertions)]
+pub fn fixtures_clap() -> bool {
+    !fixture_delays().is_empty()
+}
+
+/// How long before `at` the last clap was. One schedule for every camera and
+/// the microphone.
+pub fn since_clap(at: Instant) -> Duration {
+    static FIRST_CLAP: OnceLock<Instant> = OnceLock::new();
+    let now = Instant::now();
+    // Long ago, so that a camera's delay never reaches back before it.
+    let first = *FIRST_CLAP.get_or_init(|| now.checked_sub(CLAP_EVERY * 10).unwrap_or(now));
+    let since = at.saturating_duration_since(first);
+    Duration::from_nanos((since.as_nanos() % CLAP_EVERY.as_nanos()) as u64)
+}
+
+/// How long a camera `delay` late waits with its first frame so that every clap
+/// falls a quarter of a frame before one of them. Which frame shows the hands
+/// meet is then the same in every run.
+pub fn before_first_clapping_frame(now: Instant, delay: Duration, every: Duration) -> Duration {
+    let shown = since_clap(now.checked_sub(delay).unwrap_or(now)) + CLAP_EVERY - every / 4;
+    let into_frame = (shown.as_nanos() % every.as_nanos().max(1)) as u64;
+    every - Duration::from_nanos(into_frame)
+}
+
+/// The gap between the hands, 0 to 1: they close fast, stop, rest, open.
+fn hands_gap(since_clap: Duration) -> f64 {
+    let since = since_clap.as_secs_f64();
+    let before = CLAP_EVERY.as_secs_f64() - since;
+    let opening = ((since - 0.08) / 0.3).clamp(0.0, 1.0);
+    (before / 0.13).min(1.0).min(opening)
+}
+
 /// Cells in the numbered fixture's code: four for the number (one is white),
 /// then the frame count's low 16 bits, most significant first.
 pub const NUMBERED_FIXTURE_CELLS: u32 = 4 + 16;
@@ -315,6 +399,35 @@ impl NumberedFixtureRenderer {
                     out[(base + start as usize) * 4..(base + end as usize) * 4].chunks_exact_mut(4)
                 {
                     pixel.copy_from_slice(&[level, level, level, 255]);
+                }
+            }
+        }
+    }
+}
+
+impl NumberedFixtureRenderer {
+    /// Two white hands under the code strip, and a box at the top that lights
+    /// up at a clap and fades, over a frame `render_into` drew.
+    pub fn clap_into(&self, since_clap: Duration, out: &mut [u8]) {
+        let gap = hands_gap(since_clap) * 0.2;
+        self.lighten(out, [0.36 - gap, 0.7, 0.5 - gap, 0.95], 1.0);
+        self.lighten(out, [0.5 + gap, 0.7, 0.64 + gap, 0.95], 1.0);
+        let light = 1.0 - since_clap.as_secs_f64() / 0.4;
+        if light > 0.0 {
+            self.lighten(out, [0.46, 0.03, 0.54, 0.08], light);
+        }
+    }
+
+    /// Moves a box (left, top, right, bottom, of the frame) towards white.
+    fn lighten(&self, out: &mut [u8], [left, top, right, bottom]: [f64; 4], light: f64) {
+        let at =
+            |part: f64, size: u32| ((part * f64::from(size)).round() as usize).min(size as usize);
+        let (left, right) = (at(left, self.width), at(right, self.width));
+        for row in at(top, self.height)..at(bottom, self.height) {
+            let base = row * self.width as usize;
+            for pixel in out[(base + left) * 4..(base + right) * 4].chunks_exact_mut(4) {
+                for level in &mut pixel[..3] {
+                    *level += ((235.0 - f64::from(*level)).max(0.0) * light) as u8;
                 }
             }
         }
@@ -496,6 +609,50 @@ pub fn person_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_delays_are_for_debug_builds_only() {
+        assert_eq!(resolve_fixture_delays(true, None), Ok(Vec::new()));
+        assert_eq!(
+            resolve_fixture_delays(true, Some("40, 160")),
+            Ok(vec![Duration::from_millis(40), Duration::from_millis(160)])
+        );
+        assert!(resolve_fixture_delays(true, Some("40,late")).is_err());
+        assert!(resolve_fixture_delays(false, Some("40")).is_err());
+    }
+
+    /// The Sync check's own eye on the fixture's hands, as the smoke uses them.
+    #[test]
+    fn the_sync_check_finds_a_fixture_cameras_delay() {
+        const LATE: Duration = Duration::from_millis(160);
+        let (width, height) = (160_u32, 90_u32);
+        let every = Duration::from_secs(1) / 30;
+        for number in 1..=MAX_NUMBERED_FIXTURES {
+            let renderer = NumberedFixtureRenderer::new(number, width, height);
+            let now = Instant::now();
+            let start = now + before_first_clapping_frame(now, LATE, every);
+            let first = now + CLAP_EVERY - since_clap(now) + CLAP_EVERY;
+            let claps = [first, first + CLAP_EVERY, first + CLAP_EVERY * 2];
+            let mut motion = crate::camera_clap::Motion::default();
+            let mut frame = Vec::new();
+            for index in 0..150_u32 {
+                let arrived = start + every * index;
+                renderer.render_into(u64::from(index), &mut frame);
+                renderer.clap_into(since_clap(arrived - LATE), &mut frame);
+                let grey: Vec<u8> = frame
+                    .chunks_exact(4)
+                    .map(|pixel| {
+                        let [blue, green, red] = [pixel[0], pixel[1], pixel[2]].map(u32::from);
+                        ((red * 54 + green * 183 + blue * 19) / 256) as u8
+                    })
+                    .collect();
+                motion.see(arrived, &grey);
+            }
+            let found = motion.delay(&claps).unwrap();
+            // A quarter of a frame after 160 ms.
+            assert!((167..=169).contains(&found), "camera {number}: {found} ms");
+        }
+    }
 
     #[test]
     fn numbered_fixtures_are_refused_in_packaged_builds() {
