@@ -61796,6 +61796,63 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         }
     }
 
+    /// Trial only (W154): the exact arguments of a camera-only 4K 60 take on a
+    /// Mac, and of its MP4 export, for a stand-in input on a hosted Mac.
+    #[test]
+    #[ignore = "trial: writes the arguments to VIDEORC_TRIAL_ARGS"]
+    fn trial_camera_only_arguments() {
+        let mut params = base_params(true, false);
+        params.sources.screen_id = None;
+        params.layout.layout_preset = LayoutPreset::CameraOnly;
+        params.output.video.width = 3840;
+        params.output.video.height = 2160;
+        params.output.video.fps = 60;
+        params.output.video.bitrate_kbps = 50_000;
+        let capture = CaptureInputs {
+            video: VideoInput::MacCamera { index: 0 },
+            camera_index: None,
+            microphone: Some(MicrophoneInput::SessionPcm {
+                fifo_path: PathBuf::from("SOUND"),
+            }),
+        };
+        let ring = ReplayOutput {
+            dir: PathBuf::from("RING"),
+            seconds: 30,
+        };
+        let take = |replay: Option<&ReplayOutput>| {
+            ffmpeg_args_with_encoder_and_replay(
+                &capture,
+                &params,
+                Some(Path::new("TAKE.mkv")),
+                &[],
+                None,
+                &ResolvedFfmpegH264Encoder::for_platform(FfmpegH264Platform::Macos),
+                replay,
+            )
+            .unwrap()
+        };
+        let export = |rate: (u64, u64)| {
+            let mut probe = probe_with_rate(Some(rate));
+            probe.audio_codec = Some("aac".to_string());
+            mp4_export_args(
+                Path::new("TAKE.mkv"),
+                Path::new("TAKE.mp4"),
+                &Mp4ExportOptions::plan(&probe, Some(&videorc_take(Some(60)))),
+            )
+        };
+        let all = serde_json::json!({
+            "take": take(None),
+            "takeWithClips": take(Some(&ring)),
+            "exportWholeRate": export((1_000_000, 1)),
+            "exportOtherRate": export((30_000, 1_001)),
+        });
+        std::fs::write(
+            std::env::var("VIDEORC_TRIAL_ARGS").unwrap(),
+            serde_json::to_string_pretty(&all).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn a_legacy_scene_takes_every_picture_from_the_capture() {
         for background in [false, true] {

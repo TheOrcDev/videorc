@@ -1,0 +1,52 @@
+# Trial (W154), never merged: FFmpeg guesses 1,000,000 pictures a second for a
+# Mac camera. What does the real Mac encoder make of it at 4K 60, now that
+# nothing hides the guess? A made-up input stands in for the camera.
+name: Trial Mac guessed camera rate
+on:
+  push:
+    branches: [trial/w154-guessed-rate]
+permissions:
+  contents: read
+jobs:
+  rate:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+      - name: The FFmpeg that Videorc ships
+        timeout-minutes: 40
+        run: bash scripts/build-ffmpeg-macos.sh
+      - name: The arguments this branch builds
+        timeout-minutes: 60
+        env:
+          VIDEORC_TRIAL_ARGS: ${{ runner.temp }}/args.json
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          cargo test -p videorc-backend --bin videorc-backend -- --ignored --exact recording::tests::trial_camera_only_arguments
+          test -s "$VIDEORC_TRIAL_ARGS"
+      - name: The takes
+        timeout-minutes: 15
+        env:
+          VIDEORC_TRIAL_ARGS: ${{ runner.temp }}/args.json
+          VIDEORC_TRIAL_DIR: ${{ runner.temp }}/rate
+        run: node scripts/trial-guessed-rate.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guessed-rate
+          # Numbers and arguments only.
+          path: |
+            ${{ runner.temp }}/args.json
+            ${{ runner.temp }}/rate/results.json
+          if-no-files-found: warn
+          retention-days: 14
