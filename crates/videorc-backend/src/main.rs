@@ -414,8 +414,8 @@ use encoder_bridge::run_synthetic_encoder_bridge;
 use futures_util::stream;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use preview_camera::{
-    latest_preview_camera_bmp, latest_preview_camera_png, preview_camera_status,
-    start_preview_camera, stop_preview_camera_from_client,
+    latest_camera_picture, latest_preview_camera_bmp, latest_preview_camera_png,
+    preview_camera_status, start_preview_camera, stop_preview_camera_from_client,
 };
 use preview_screen::{
     latest_preview_screen_bmp, latest_preview_screen_png, preview_screen_status,
@@ -890,6 +890,11 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
         .route("/preview/screen/live.png", get(live_screen_frame_handler))
         .route("/preview/camera/latest.bmp", get(live_camera_bmp_handler))
         .route("/preview/screen/latest.bmp", get(live_screen_bmp_handler))
+        // Plan 279: one open camera's small picture for the Cameras strip.
+        .route(
+            videorc_protocol::cameras::CAMERA_PICTURE_ROUTE,
+            get(camera_picture_handler),
+        )
         // Plan 205 S9: the Buddy's layer for the Electron proof surface.
         .route(
             "/preview/buddy/latest.bmp",
@@ -1523,6 +1528,9 @@ struct WsQuery {
     /// Plan 257 S3: `i420` for the Linux Preview's planar frames; BMP otherwise.
     #[serde(default)]
     format: Option<String>,
+    /// Plan 279: whose picture `CAMERA_PICTURE_ROUTE` answers.
+    #[serde(default)]
+    camera_id: Option<String>,
     /// PNG endpoints are retained only as an explicit developer/debug fallback.
     #[serde(default)]
     debug: bool,
@@ -2032,6 +2040,25 @@ async fn live_camera_bmp_handler(
     })
     .await;
     match poll {
+        Some(poll) => latest_preview_bmp_response(poll),
+        None => preview_bmp_not_found_response(),
+    }
+}
+
+/// Not counted as a Preview poll: the strip asks whether or not a Preview is
+/// open.
+async fn camera_picture_handler(
+    State(state): State<AppState>,
+    Query(query): Query<WsQuery>,
+) -> Response {
+    if http_backend_role(&state, &query.token).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(camera_id) = query.camera_id.as_deref() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let cursor = query.preview_bmp_cursor();
+    match latest_camera_picture(&state, camera_id, query.max_width, cursor).await {
         Some(poll) => latest_preview_bmp_response(poll),
         None => preview_bmp_not_found_response(),
     }

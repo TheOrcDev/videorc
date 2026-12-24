@@ -42,6 +42,9 @@ use crate::state::{AppState, CaptureRecoveryExplicitCameraMutationLease};
 
 const PREVIEW_CAMERA_DEFAULT_PNG_WIDTH: u32 = 1280;
 const PREVIEW_CAMERA_MAX_PNG_WIDTH: u32 = 1920;
+/// The Cameras strip's pictures (plan 279).
+const CAMERA_PICTURE_DEFAULT_WIDTH: u32 = 320;
+const CAMERA_PICTURE_MAX_WIDTH: u32 = 640;
 #[cfg(target_os = "macos")]
 const CAMERA_CAPTURE_CPU_COPY_ENV: &str = "VIDEORC_CAMERA_CAPTURE_CPU_COPY";
 /// Must stay inside the 10 s mutation contract together with the up-to-2 s
@@ -3995,8 +3998,43 @@ pub async fn latest_preview_camera_bmp(
     cursor: Option<PreviewBmpCursor>,
     format: crate::preview_bmp::PreviewFrameFormat,
 ) -> Option<LatestPreviewBmpPoll> {
+    let slot = state.cameras.lock_main().await;
+    latest_camera_bmp(slot, requested_max_width, cursor, format).await
+}
+
+/// A small picture of one open camera, on air or only ready, for the Cameras
+/// strip. Its background effect is already in it. `None` for a camera that is
+/// not open: never another camera's picture.
+pub async fn latest_camera_picture(
+    state: &AppState,
+    camera_id: &str,
+    requested_max_width: Option<u32>,
+    cursor: Option<PreviewBmpCursor>,
+) -> Option<LatestPreviewBmpPoll> {
+    let slot = state
+        .cameras
+        .entry_showing(Some(camera_id))
+        .lock_owned()
+        .await;
+    // While a camera is replaced its entry still runs the one before it.
+    let shown = &slot.active.as_ref()?.camera_id;
+    if !state.cameras.same_camera(shown, camera_id) {
+        return None;
+    }
+    let max_width = requested_max_width
+        .unwrap_or(CAMERA_PICTURE_DEFAULT_WIDTH)
+        .min(CAMERA_PICTURE_MAX_WIDTH);
+    let format = crate::preview_bmp::PreviewFrameFormat::Bmp;
+    latest_camera_bmp(slot, Some(max_width), cursor, format).await
+}
+
+async fn latest_camera_bmp(
+    slot: tokio::sync::OwnedMutexGuard<PreviewCameraRuntime>,
+    requested_max_width: Option<u32>,
+    cursor: Option<PreviewBmpCursor>,
+    format: crate::preview_bmp::PreviewFrameFormat,
+) -> Option<LatestPreviewBmpPoll> {
     let (generation, frame, shared, raw_epoch) = {
-        let slot = state.cameras.lock_main().await;
         let active = slot.active.as_ref()?;
         let generation = slot.run_id.clone()?;
         let shared = Arc::clone(&active.shared);
