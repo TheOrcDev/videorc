@@ -331,8 +331,9 @@ test('the control always runs first', () => {
 test("FFmpeg's own grab passes only with a dark outline that was asked for", () => {
   const last = { on: true, lit: false, cleared: 4, status: { spots: [], hold: 4 } }
   const finished = read(clean)
+  const size = { width: 3840, height: 2160 }
   const failures = (change, frames = finished) =>
-    judgeGrabPass({ finished: frames, pictures: 12, last: { ...last, ...change } }).failures
+    judgeGrabPass({ finished: frames, pictures: 12, size, last: { ...last, ...change } }).failures
   assert.deepEqual(failures({}), [])
   assert.match(failures({ status: { spots: [] } })[0], /did not go through the grab/)
   assert.match(failures({ cleared: 3 })[0], /never answered hold 4/)
@@ -341,8 +342,15 @@ test("FFmpeg's own grab passes only with a dark outline that was asked for", () 
   const once = read(clean.map((_, step) => (step === 0 ? 80 : 0)))
   assert.match(failures({}, once)[0], /1 of 16 frames/)
   assert.match(failures({}, read([]))[0], /no frame/)
-  assert.deepEqual(judgeGrabPass({ finished, pictures: 12, last, setup: ['no'] }).failures, ['no'])
-  assert.match(judgeGrabPass({ finished, pictures: 3, last }).failures[0], /3 pictures of the/)
+  assert.deepEqual(judgeGrabPass({ finished, pictures: 12, last, size, setup: ['no'] }).failures, [
+    'no'
+  ])
+  assert.match(
+    judgeGrabPass({ finished, pictures: 3, last, size }).failures[0],
+    /3 pictures of the/
+  )
+  const hd = { width: 1920, height: 1080 }
+  assert.match(judgeGrabPass({ finished, pictures: 12, last, size: hd }).failures[0], /1920x1080/)
 })
 
 test('the grab counts only when FFmpeg records the one screen', () => {
@@ -352,6 +360,8 @@ test('the grab counts only when FFmpeg records the one screen', () => {
   assert.deepEqual(grabFailures(['node a.mjs', command(1)], devices), [])
   assert.match(grabFailures([command(0)], devices)[0], /open: 0/)
   assert.match(grabFailures(['ffmpeg -f lavfi -i testsrc2'], devices)[0], /open: none/)
+  const slow = command(1).replace('-framerate 60', '-framerate 30')
+  assert.match(grabFailures([slow], devices)[0], /open: 1 not at 60 fps/)
   assert.match(grabFailures([command(1)], `${devices}[x] [2] Capture screen 1`)[0], /2 screens/)
 })
 

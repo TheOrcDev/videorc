@@ -105,10 +105,11 @@ PASS refused: … Turn off Blind spots, then record or go live again.
   from there, be lit through the recording and stay lit after Stop.
 - **during** turns it on in the middle of the recording; **look10** and
   **look3** show it for a moment there, and it must go by itself.
-- **grab** takes the fallback that records the screen through FFmpeg (4K at 60
-  fps does). That grab can leave no window out, so the outline must go dark
-  before it starts, stay dark, and come back after Stop. It makes one file, so
-  the finished video is what the check reads.
+- **grab** records at 4K and 60 fps, set as in Output: such a recording takes
+  the screen through FFmpeg. That grab can leave no window out, so the outline
+  must go dark before it starts, stay dark, and come back after Stop. It makes
+  one file, so the finished video is what the check reads, and it must be 3840 by 2160. A slow Mac may write fewer than 60 frames a second; the pass needs 10
+  pictures of the screen.
 - **refused** is the same with an app that never says its outline is dark. Record
   must be refused, in words that say what to do, and the outline comes back.
 - FFmpeg picks a screen by its place in a list. With more than one screen it

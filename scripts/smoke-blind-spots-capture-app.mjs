@@ -43,8 +43,8 @@
 // - during: turned on in the middle of the recording.
 // - look10, look3: shown for a moment in the middle of the recording.
 // - grab: the fallback that records the screen through FFmpeg, which can leave
-//   no window out (4K at 60 fps takes it). Lit before Record, the outline must
-//   be dark in the recording and come back after it. FFmpeg picks a screen by
+//   no window out. A 4K 60 fps recording takes it, and this is one. Lit before
+//   Record, the outline must be dark in the recording and come back after it. FFmpeg picks a screen by
 //   its place in a list, so this runs only where there is one screen.
 // - refused: the same, with an app that never says its outline is dark. Record
 //   must be refused, in words that say what to do, and nothing is recorded.
@@ -95,6 +95,14 @@ import { takeSiblingPaths } from './lib/separate-source-take-gates.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 
+/** The quality whose recording FFmpeg grabs the screen for, set as Output does. */
+const GRAB_VIDEO = {
+  preset: 'record-4k60-experimental',
+  width: 3840,
+  height: 2160,
+  fps: 60,
+  bitrateKbps: 50000
+}
 const SAMPLE = { width: 320, height: 180 }
 const BEFORE_MS = 1500
 /** Longer than this to light up, and the clip is over. */
@@ -313,7 +321,6 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       ...(testWindow ? {} : { VIDEORC_BLIND_SPOTS_MARKER: '1' }),
       ...(way === 'cost' ? {} : { VIDEORC_BLIND_SPOTS_READABLE: '1' }),
       ...(negative ? { VIDEORC_BLIND_SPOTS_NO_EXCLUSION: '1' } : {}),
-      ...(grab ? { VIDEORC_RECORDING_ENCODER_BRIDGE: '0' } : {}),
       ...(way === 'refused' ? { VIDEORC_BLIND_SPOTS_NO_ANSWER: '1' } : {})
     }
   })
@@ -409,6 +416,7 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     await configure({
       // FFmpeg's own grab records one file.
       separateSourceRecordings: { enabled: !grab, keepCombined: true },
+      ...(grab ? { video: GRAB_VIDEO } : {}),
       // The marker fills the camera's box: it would show around a round one.
       layout: {
         cameraShape: testWindow ? 'rectangle' : 'circle',
@@ -513,12 +521,14 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     if (grab) {
       const finished = framesOf(finishedPath, ffmpeg, shown)
       const read = summary(finished)
+      const size = sizeOf(finishedPath, ffprobe)
       return {
         way,
         finished: read,
         changes,
         window: last.window,
-        ...judgeGrabPass({ finished, pictures: read.pictures, last, setup })
+        size,
+        ...judgeGrabPass({ finished, pictures: read.pictures, last, size, setup })
       }
     }
     const files = takeSiblingPaths(finishedPath)
@@ -766,7 +776,7 @@ async function main() {
   const named = /^(window|main|screen:screencapturekit:\d+)$/.test(agreed)
   if (process.env.VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED !== '1' || !named) {
     console.error(
-      `${NAME} records a screen under a moving test picture: attended only. Set VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED=1 and VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN=window (a test window; nothing is recorded), or main or screen:screencapturekit:<display id> for a screen its owner agreed to (docs/gpui/blind-spots-check.md).`
+      `${NAME} records a screen under a moving test picture: attended only. Set VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED=1 and VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN=window (a test window; no file is kept), or main or screen:screencapturekit:<display id> for a screen its owner agreed to (docs/gpui/blind-spots-check.md).`
     )
     process.exitCode = 1
     return
