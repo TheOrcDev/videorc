@@ -114,14 +114,24 @@ impl CameraPool {
         }
     }
 
-    /// Fixes the clock for the session that keeps the answer.
-    pub(crate) async fn start_session_clock(&self, state: &AppState) -> Arc<SessionClock> {
+    /// Fixes the clock for the session that keeps the answer. Clips alone
+    /// (`clips_only`) run for hours while nothing else does, so they only take
+    /// the microphone's place from it: a new camera, check or trim still moves
+    /// the pictures, and the app starts Clips again when the sound has to move.
+    pub(crate) async fn start_session_clock(
+        &self,
+        state: &AppState,
+        clips_only: bool,
+    ) -> Arc<SessionClock> {
         let session = {
             let mut pool = self.lock();
             let session = Arc::new(SessionClock {
                 common: pool.common_clock(),
                 timings: pool.clock.timings.clone(),
             });
+            if clips_only {
+                return session;
+            }
             pool.clock.session = Arc::downgrade(&session);
             session
         };

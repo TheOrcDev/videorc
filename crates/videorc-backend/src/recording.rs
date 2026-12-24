@@ -5289,7 +5289,7 @@ async fn start_session_with_timeline(
     let camera_clock = if compositor_encoder_bridge_ruled_out(&params) {
         None
     } else {
-        let clock = state.cameras.start_session_clock(&state).await;
+        let clock = state.cameras.start_session_clock(&state, replay_only).await;
         clock.move_microphone(&mut params.audio);
         Some(clock)
     };

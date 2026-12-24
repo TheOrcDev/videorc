@@ -1411,6 +1411,25 @@ mod tests {
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
+    /// They are on by default and run whenever nothing else does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clips_alone_never_keep_the_cameras_on_an_old_clock() {
+        let state = test_state();
+        let mut audio = crate::protocol::AudioSettings::default();
+        let cameras = [(1, 40, 0), (2, 160, 0)];
+        set_ready_cameras(&state, timed(&cameras)).await.unwrap();
+        let clips = state.cameras.start_session_clock(&state, true).await;
+        clips.move_microphone(&mut audio);
+        assert_eq!(audio.microphone_sync_offset_ms, 160);
+        // A check that found other times, and a camera slower than both.
+        let cameras = [(1, 90, 0), (2, 160, 0), (3, 200, 0)];
+        let status = set_ready_cameras(&state, timed(&cameras)).await.unwrap();
+        assert_eq!(holds(&status), [110, 40, 0]);
+        assert_eq!(too_slow(&status), [false; 3]);
+        drop(clips);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_session_keeps_the_clock_it_started_with() {
         let state = test_state();
@@ -1422,7 +1441,7 @@ mod tests {
         set_ready_cameras(&state, timed(&[(1, 40, 0)]))
             .await
             .unwrap();
-        let alone = state.cameras.start_session_clock(&state).await;
+        let alone = state.cameras.start_session_clock(&state, false).await;
         alone.move_microphone(&mut audio);
         assert_eq!(audio.microphone_sync_offset_ms, -30);
         let cameras = [(1, 40, 0), (2, 160, 0)];
@@ -1431,7 +1450,7 @@ mod tests {
         drop(alone);
         assert_eq!(holds(&cameras_status(&state).await), [120, 0]);
 
-        let session = state.cameras.start_session_clock(&state).await;
+        let session = state.cameras.start_session_clock(&state, false).await;
         session.move_microphone(&mut audio);
         assert_eq!(audio.microphone_sync_offset_ms, 160);
         // A new check, a new trim and a camera opened during the session.
