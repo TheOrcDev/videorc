@@ -148,7 +148,7 @@ pub fn background_limit(name: &str, limit: u32) -> String {
         _ => "as many cameras as they can",
     };
     format!(
-        "{name} is off because background effects run on {many}. Turn off the background of another camera to use it."
+        "{name} is off because background effects run on {many}. Turn off another camera's background to use it."
     )
 }
 

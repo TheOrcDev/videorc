@@ -309,7 +309,7 @@ fn a_camera_kept_off_for_its_background_says_so_and_never_looks_like_starting() 
         ),
         camera("Wide", "closed"),
     ]);
-    let words = "Desk camera is off because background effects run on two cameras at a time. Turn off the background of another camera to use it.";
+    let words = "Desk camera is off because background effects run on two cameras at a time. Turn off another camera's background to use it.";
     let rows = ReadyCamerasView::of(&all).rows;
     assert_eq!((rows[1].status, rows[1].tone), ("Off", Tone::Warn));
     assert_eq!(rows[1].line.as_deref(), Some(words));
