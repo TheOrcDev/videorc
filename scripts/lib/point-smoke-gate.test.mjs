@@ -89,6 +89,15 @@ test('the ring around a named thing is a box with its size', () => {
   assert.ok(Math.abs(found.box.w - 0.2) < 0.01 && Math.abs(found.box.h - 0.1) < 0.01)
 })
 
+test('yellow of the test pattern is no box where nothing can be named', () => {
+  const yellow = picture(boxAt(480, 270, 672, 324))
+  assert.equal(findRing(yellow, undefined, { boxes: false }), null)
+  assert.equal(readMark(yellow, { boxes: false }), null)
+  assert.equal(readMark(yellow).kind, 'box')
+  // The pointer's own ring is still one.
+  assert.equal(readMark(picture(ringAt(0.25, 0.75)), { boxes: false }).kind, 'circle')
+})
+
 test('a highlight dims all four sides, only where it is', () => {
   const frame = picture(highlightAt(0.7, 0.6))
   assert.ok(isHighlight(dimAround(frame, { x: 0.7, y: 0.6 })))

@@ -140,10 +140,11 @@ export function boxCoverage(frame, { x0, y0, x1, y1 }) {
 /**
  * The Point ring anywhere in a picture, or null. `kind` is `circle` (at the
  * pointer) or `box` (around a named thing); `x` and `y` are its middle as
- * shares of the canvas, `box` its size likewise.
+ * shares of the canvas, `box` its size likewise. `boxes: false` where nothing
+ * can be named: the test pattern has yellow of its own that reads as one.
  * @param {{width:number,height:number,rgb:Uint8Array}} frame
  */
-export function findRing(frame, gate = POINT_GATE) {
+export function findRing(frame, gate = POINT_GATE, { boxes = true } = {}) {
   const { width, height } = frame
   const { radius, stroke } = ringSize(width, height)
   const { xs, ys } = accentPixels(frame)
@@ -176,6 +177,7 @@ export function findRing(frame, gate = POINT_GATE) {
       coverage: best.coverage
     }
   }
+  if (!boxes) return null
   const at = (values, share) => {
     const sorted = [...values].sort((a, b) => a - b)
     return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * share))]
@@ -288,8 +290,11 @@ export function deployZoom({ width, height, rgb }, share) {
  * Highlight is expected at, a `zoom` (with `deployWidth`, the button's share
  * of the canvas unzoomed), or nothing.
  */
-export function readMark(frame, { highlights = [], deployWidth, gate = POINT_GATE } = {}) {
-  const ring = findRing(frame, gate)
+export function readMark(
+  frame,
+  { highlights = [], deployWidth, boxes = true, gate = POINT_GATE } = {}
+) {
+  const ring = findRing(frame, gate, { boxes })
   if (ring) return { look: 'circle', ...ring }
   for (const spot of highlights) {
     if (isHighlight(dimAround(frame, spot, gate), gate))

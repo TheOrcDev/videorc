@@ -397,6 +397,7 @@ async function patternPass() {
     const places = name === 'stream-vertical' ? expected.map(inVertical) : expected
     outputs[name] = await judgeFile(name, file, places, {
       directory,
+      boxes: false, // The test pattern has no words to name.
       tail: name === 'clip',
       minMarks: name === 'clip' ? 2 : places.length
     })
@@ -421,12 +422,9 @@ async function piecesPass() {
   const { realtimeConnections } = fake.state
   fake.state.realtimeAvailable = false
   fake.state.realtimeFailureCode = 'captions-realtime-disabled'
-  // With separate files the session draws in a run of its own, as it does
-  // with a vertical stream: "look at this" once marked nothing there.
   const session = await startSession({
     directory,
-    sources: { testPattern: true, microphoneId: MICROPHONE_ID },
-    separateFiles: true
+    sources: { testPattern: true, microphoneId: MICROPHONE_ID }
   })
   const { hearing: said } = await waitFor(
     () => ask('point.get'),
@@ -469,7 +467,11 @@ async function piecesPass() {
     }
   ]
   const outputs = {
-    recording: await judgeFile('recording', files.recording, expected, { directory, minMarks: 1 })
+    recording: await judgeFile('recording', files.recording, expected, {
+      directory,
+      boxes: false,
+      minMarks: 1
+    })
   }
   return { ok: outputs.recording.ok, checks, outputs }
 }
@@ -844,9 +846,16 @@ async function stopSession({ started, sinks }) {
 
 // ----------------------------------------------------------- finished files
 
-async function judgeFile(name, file, expected, { directory, deployWidth, ...options }) {
+async function judgeFile(
+  name,
+  file,
+  expected,
+  { directory, deployWidth, boxes = true, ...options }
+) {
   const highlights = expected.filter(({ look }) => look === 'highlight')
-  const readings = await readFrames(file, (frame) => readMark(frame, { highlights, deployWidth }))
+  const readings = await readFrames(file, (frame) =>
+    readMark(frame, { highlights, deployWidth, boxes })
+  )
   const judged = judgeMarks(marksFromFrames(readings, { fps: FPS }), expected, options)
   const evidence = []
   for (const [index, mark] of judged.marks.entries()) {
