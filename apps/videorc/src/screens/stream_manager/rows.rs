@@ -1,9 +1,10 @@
 //! Chat rows and their menus (P966–P969, P1268): ManagerRow chrome, the ⋯
 //! menu from `pane::row_menu`, and the person right-click menu (About /
 //! Same person / Mark as bot). A click on the row and ⋯ Highlight put the
-//! message on stream; a right-click on a link in the words opens the link's
-//! own menu (Open link / Copy link) instead of the person's. Remove from chat runs the Studio's moderation request
-//! after the 3 s Undo toast.
+//! message on stream; a right-click on a link in the words opens the same
+//! menu with the link's part (Open link / Copy link) above the person's.
+//! Remove from chat runs the Studio's moderation request after the 3 s Undo
+//! toast.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -186,6 +187,7 @@ pub(super) fn chat_row(
         live,
         pictures,
         painted_images,
+        person_target.as_ref(),
         callbacks,
     );
     let message_id = message.id.clone();
@@ -249,18 +251,21 @@ pub(super) fn chat_row(
     let Some(target) = person_target else {
         return row.into_any_element();
     };
-    let on_person = callbacks.on_person.clone();
-    let on_mark_as_bot = callbacks.on_mark_as_bot.clone();
+    let callbacks = callbacks.clone();
 
     ContextMenu::new(
         SharedString::from(format!("chat-person-{}", view.row.id)),
         row,
     )
-    .menu(move |_, _| person_menu(target.clone(), on_person.clone(), on_mark_as_bot.clone()))
+    .menu(move |_, _| person_part(Menu::new(), target.clone(), &callbacks))
     .into_any_element()
 }
 
-fn person_menu(target: PersonCardTarget, on_person: OnPerson, on_mark_as_bot: OnMarkAsBot) -> Menu {
+/// The person's part of a row's right-click menu, added to `menu`: the whole
+/// menu beside a link, and what follows the link's part on one.
+fn person_part(menu: Menu, target: PersonCardTarget, callbacks: &RowCallbacks) -> Menu {
+    let on_person = callbacks.on_person.clone();
+    let on_mark_as_bot = callbacks.on_mark_as_bot.clone();
     let x = target.platform == "x";
     let name = target.name.clone();
     let about_target = target.clone();
@@ -275,8 +280,7 @@ fn person_menu(target: PersonCardTarget, on_person: OnPerson, on_mark_as_bot: On
     if x {
         same = same.disabled_reason(X_SELF_LINK_REASON);
     }
-    Menu::new()
-        .label(name.clone())
+    menu.label(name.clone())
         .item(
             MenuItem::new(format!("About {name}")).on_select(move |window, cx| {
                 on_person(about_target.clone(), false, window, cx);
@@ -288,15 +292,16 @@ fn person_menu(target: PersonCardTarget, on_person: OnPerson, on_mark_as_bot: On
         }))
 }
 
-/// A link's own menu (`comment-row.tsx`'s `ChatLink`, plan 151 D10): where
-/// it goes, then Open link and Copy link. A right-click on the link opens
-/// this one and never the row's person menu; a left click stays the row's.
-fn link_menu(link: &ChatLink, callbacks: &RowCallbacks) -> Menu {
+/// The right-click menu on a link: where it goes, Open link and Copy link
+/// (`comment-row.tsx`'s `ChatLink`, plan 151 D10), then the person's part
+/// under a line. Electron shows the link's part alone; the owner asked for
+/// both in one menu (2026-12-24). A left click on the link stays the row's.
+fn link_menu(link: &ChatLink, person: Option<&PersonCardTarget>, callbacks: &RowCallbacks) -> Menu {
     let open = callbacks.on_open_link.clone();
     let copy = callbacks.on_copy.clone();
     let open_href = link.href.clone();
     let copy_href = link.href.clone();
-    Menu::new()
+    let menu = Menu::new()
         .label(link.host.clone())
         .item(
             MenuItem::new(pane::copy::OPEN_LINK)
@@ -307,7 +312,11 @@ fn link_menu(link: &ChatLink, callbacks: &RowCallbacks) -> Menu {
             MenuItem::new(pane::copy::COPY_LINK)
                 .icon(|color| icon(menu_icon("copy"), 14., color))
                 .on_select(move |window, cx| copy(copy_href.clone(), true, window, cx)),
-        )
+        );
+    match person {
+        Some(target) => person_part(menu.separator(), target.clone(), callbacks),
+        None => menu,
+    }
 }
 
 /// `CohostMarks`' flag chip (`comment-row.tsx`): the flag's kind in a
@@ -356,14 +365,16 @@ fn row_body(
     live: bool,
     pictures: &HashMap<String, Picture>,
     painted_images: &super::image_proof::PaintedImages,
+    person: Option<&PersonCardTarget>,
     callbacks: &RowCallbacks,
 ) -> AnyElement {
     let with_link_menu = |index: usize, link: &ChatLink, words: AnyElement| {
         let key = format!("chat-link-{}-{index}", view.row.id);
         let link = link.clone();
+        let person = person.cloned();
         let callbacks = callbacks.clone();
         ContextMenu::new(SharedString::from(key), words)
-            .menu(move |_, _| link_menu(&link, &callbacks))
+            .menu(move |_, _| link_menu(&link, person.as_ref(), &callbacks))
             .into_any_element()
     };
     let observe = |url: &str, slot, element| {
@@ -611,18 +622,30 @@ mod tests {
             on_open_link: Rc::new(move |href, _, _| open(&href)),
             on_remove: Rc::new(move |id, _, _| remove(id)),
             on_select: Rc::new(move |id, _, _| select(id)),
-            on_person: Rc::new(move |target, _, _, _| person(&target.name)),
+            on_person: Rc::new(move |target, same, _, _| {
+                let what = if same { "same as" } else { "about" };
+                person(&format!("{what} {}", target.name));
+            }),
             on_mark_as_bot: Rc::new(move |target, _, _| bot(&target.name)),
         }
     }
 
     fn mount<'a>(cx: &'a mut TestAppContext, words: &str) -> (Calls, &'a mut VisualTestContext) {
+        mount_from(cx, "twitch", Some("ada-1"), words)
+    }
+
+    fn mount_from<'a>(
+        cx: &'a mut TestAppContext,
+        platform: &str,
+        author_id: Option<&str>,
+        words: &str,
+    ) -> (Calls, &'a mut VisualTestContext) {
         cx.update(videorc_kit::init);
         let calls = Calls::default();
         let message = Arc::new(LiveChatMessage {
             id: "m1".into(),
-            platform: "twitch".into(),
-            author_id: Some("ada-1".into()),
+            platform: platform.into(),
+            author_id: author_id.map(str::to_string),
             author_name: "Ada".into(),
             message_text: words.into(),
             event_type: "message".into(),
@@ -640,20 +663,91 @@ mod tests {
         window.run_until_parked();
     }
 
+    /// What each row of the link's menu does, from the top by keyboard, and
+    /// that one more step down is the first row again.
+    fn keyboard_walk(calls: &Calls, window: &mut VisualTestContext, rows: usize) -> Vec<String> {
+        (1..=rows + 1)
+            .map(|downs| {
+                right_click_link(window, "chat-link-0");
+                window.simulate_keystrokes(&format!("{}enter", "down ".repeat(downs)));
+                window.run_until_parked();
+                let done = calls.borrow_mut().split_off(0);
+                assert_eq!(done.len(), 1, "one row, one action: {done:?}");
+                done[0].clone()
+            })
+            .collect()
+    }
+
     #[gpui::test]
-    fn a_right_click_on_a_link_opens_or_copies_that_link(cx: &mut TestAppContext) {
+    fn a_right_click_on_a_link_has_the_links_part_then_the_persons(cx: &mut TestAppContext) {
+        let (calls, window) = mount(cx, "videorc.com");
+        assert_eq!(
+            keyboard_walk(&calls, window, 5),
+            [
+                "open https://videorc.com",
+                "copy https://videorc.com",
+                "person about Ada",
+                "person same as Ada",
+                "bot Ada",
+                "open https://videorc.com",
+            ]
+        );
+        // Escape closes it and does nothing.
+        right_click_link(window, "chat-link-0");
+        window.simulate_keystrokes("down escape");
+        window.run_until_parked();
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn on_x_same_person_stays_disabled_in_the_links_menu(cx: &mut TestAppContext) {
+        let (calls, window) = mount_from(cx, "x", Some("ada-1"), "videorc.com");
+        assert_eq!(
+            keyboard_walk(&calls, window, 4),
+            [
+                "open https://videorc.com",
+                "copy https://videorc.com",
+                "person about Ada",
+                "bot Ada",
+                "open https://videorc.com",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_link_with_no_viewer_behind_it_has_the_links_part_alone(cx: &mut TestAppContext) {
+        let (calls, window) = mount_from(cx, "twitch", None, "videorc.com");
+        assert_eq!(
+            keyboard_walk(&calls, window, 2),
+            [
+                "open https://videorc.com",
+                "copy https://videorc.com",
+                "open https://videorc.com",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn each_link_in_a_message_has_its_own_menu(cx: &mut TestAppContext) {
         // Pieces: "see ", the first link, " or ", the second.
         let (calls, window) = mount(cx, "see videorc.com/a or www.example.com");
         for (selector, keys, wanted) in [
             ("chat-link-1", "down enter", "open https://videorc.com/a"),
-            ("chat-link-1", "end enter", "copy https://videorc.com/a"),
+            (
+                "chat-link-1",
+                "down down enter",
+                "copy https://videorc.com/a",
+            ),
             ("chat-link-3", "down enter", "open https://www.example.com"),
-            ("chat-link-3", "end enter", "copy https://www.example.com"),
+            (
+                "chat-link-3",
+                "down down enter",
+                "copy https://www.example.com",
+            ),
         ] {
             right_click_link(window, selector);
             window.simulate_keystrokes(keys);
             window.run_until_parked();
-            // The link alone: no person menu, and nothing on stream.
             assert_eq!(calls.borrow_mut().split_off(0), [wanted]);
         }
     }
@@ -670,14 +764,11 @@ mod tests {
         );
         right_click_link(window, "chat-link-0");
         let menu = window.debug_bounds("menu-scroll").expect("the menu opened");
-        // The last row: Copy link.
+        // The last row: Mark as bot.
         let last = point(menu.center().x, menu.bottom() - px(16.));
         window.simulate_click(last, Modifiers::none());
         window.run_until_parked();
-        assert_eq!(
-            calls.borrow_mut().split_off(0),
-            ["copy https://videorc.com"]
-        );
+        assert_eq!(calls.borrow_mut().split_off(0), ["bot Ada"]);
     }
 
     #[gpui::test]
@@ -689,7 +780,7 @@ mod tests {
         window.run_until_parked();
         window.simulate_keystrokes("down enter");
         window.run_until_parked();
-        assert_eq!(calls.borrow_mut().split_off(0), ["person Ada"]);
+        assert_eq!(calls.borrow_mut().split_off(0), ["person about Ada"]);
     }
 
     #[gpui::test]
