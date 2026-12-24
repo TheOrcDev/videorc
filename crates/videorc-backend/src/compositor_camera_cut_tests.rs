@@ -262,8 +262,12 @@ async fn a_plain_frame_of_a_camera_with_an_effect_reaches_no_output() {
     use crate::preview_camera as camera;
     let (state, first, _) = two_cameras_on_air().await;
     let outputs = outputs(&state).await;
-    let iso = state.compositor.lock().await.source_iso_frame_stores.clone();
-    let iso = iso.unwrap();
+    let leg = SourceIsoCameraLeg {
+        camera_id: first.clone(),
+        size: (WIDTH, HEIGHT),
+    };
+    let iso = CompositorSourceIsoFrameStores::new(false, vec![leg]);
+    state.compositor.lock().await.source_iso_frame_stores = Some(iso.clone());
     let mut sources = CompositorLiveSources::default();
     let mut cache = CompositorRenderCache::refresh_initial(&state).await;
     let mut sequence = 0;
@@ -280,14 +284,12 @@ async fn a_plain_frame_of_a_camera_with_an_effect_reaches_no_output() {
         state.cameras.note_background(&first, &layout);
         let main = state.cameras.main();
         assert!(camera::test_raw_frames_reach_consumers(&main).await);
-        let shown = (!blurred).then_some(1);
-        let mut complete = 0;
+        let (mut complete, mut seen) = (0, [None; 3]);
         for _ in 0..40 {
             sequence += 1;
             tick(&state, sequence, &mut sources, &mut cache);
-            for output in [&outputs.program, &outputs.vertical, &outputs.camera_file] {
-                assert_eq!(camera_in(output), shown, "blur {blurred}");
-            }
+            seen = [&outputs.program, &outputs.vertical, &iso.cameras[0].store].map(camera_in);
+            assert!(!blurred || seen == [None; 3], "{seen:?}");
             let newest = iso
                 .batches
                 .select(sequence, source_iso_batch::COMBINED, |_| true);
@@ -296,6 +298,7 @@ async fn a_plain_frame_of_a_camera_with_an_effect_reaches_no_output() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(complete > 20, "the recording goes on: {complete} of 40");
+        assert_eq!(seen, [(!blurred).then_some(1); 3], "blur {blurred}");
 
         // The Preview and the small pictures.
         let ground = camera::effect_stage::NEUTRAL_GROUND_BGRA;
