@@ -6370,6 +6370,7 @@ fn windows_planned_camera_attempts(
     for (index, rung) in rungs.iter().enumerate() {
         let matched = advertised.and_then(|modes| {
             modes
+                .modes
                 .iter()
                 .find(|mode| {
                     mode.width == rung.width
@@ -8949,6 +8950,7 @@ mod windows {
             .as_ref()
             .map(|modes| {
                 modes
+                    .modes
                     .iter()
                     .map(|mode| dshow_mode_to_spec(mode, fps))
                     .collect()
