@@ -1,0 +1,106 @@
+# Trial (W116), never merged: hosted macOS 15 camera-by-name proof for PR #3420.
+# Runs on a hosted macOS 15 runner (no camera required) strictly against
+# Videorc's published bundled FFmpeg 8.1.1 (sha256 verified from
+# Videorc-0.39.14-mac-arm64.zip):
+#   1. Bundled FFmpeg 8.1.1 with nonexistent safe camera names exits with an
+#      error and opens no screen (even though Capture screen 0 is at index 0).
+#   2. Real `videorc-backend` at 4K 60 fps refuses CameraOnly on Capture screen 0
+#      and omits it safely on ScreenCamera.
+#   3. Real `videorc-backend` at 4K 60 fps refuses every odd/unsafe camera name
+#      (`Captures`, `Capturescreen`, `Capture  screen 1`, `4K Camera`, colons,
+#      leading spaces, reserved words, duplicates, shared prefixes) BEFORE
+#      FFmpeg starts.
+#   4. Runs the W116 Rust unit + start_session tests directly on macOS 15.
+# Uploads JSON numbers/results only (no video, no screenshots).
+name: Trial W116 Mac Camera By Name
+on:
+  push:
+    branches: [trial/w116-mac-camera-by-name]
+permissions:
+  contents: read
+jobs:
+  proof_w116:
+    name: Hosted macOS 15 W116 proof (bundled FFmpeg 8.1.1)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: CI-only fast backend build profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<'TOML'
+          [profile.dev]
+          debug = "line-tables-only"
+          [profile.dev.package.videorc-backend]
+          opt-level = 0
+          TOML
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: Stage published bundled FFmpeg 8.1.1 (sha256 verified)
+        run: |
+          set -euo pipefail
+          ZIP="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          EXPECTED_SHA="8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30"
+          curl -fL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$ZIP"
+          ACTUAL_SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "Published macOS app zip sha256 mismatch: expected $EXPECTED_SHA, got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          EXTRACT="$RUNNER_TEMP/published-app"
+          rm -rf "$EXTRACT"
+          ditto -x -k "$ZIP" "$EXTRACT"
+          mkdir -p "$PWD/vendor/ffmpeg"
+          rm -rf "$PWD/vendor/ffmpeg/current"
+          cp -R "$EXTRACT/Videorc.app/Contents/Resources/ffmpeg" "$PWD/vendor/ffmpeg/current"
+          chmod +x "$PWD/vendor/ffmpeg/current/bin/ffmpeg" "$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          "$PWD/vendor/ffmpeg/current/bin/ffmpeg" -version
+      - name: Install JS deps and build videorc-backend
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          cargo build -p videorc-backend --bin videorc-backend
+      - name: Run hosted macOS W116 proof against bundled FFmpeg 8.1.1
+        id: w116_proof
+        timeout-minutes: 15
+        env:
+          VIDEORC_SMOKE_HOST_LOCK: '0'
+          VIDEORC_SMOKE_MEMORY_CHECK: '0'
+          VIDEORC_SMOKE_BUILD_SLOTS: '0'
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
+          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffprobe
+          VIDEORC_TRIAL_REPORT_PATH: ${{ runner.temp }}/w116-macos-camera-by-name-proof.json
+        run: |
+          node scripts/trial-w116-macos-camera-by-name.mjs
+      - name: Run W116 Rust tests on real macOS 15
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          cargo test -p videorc-backend --bin videorc-backend -- \
+            capture_input::tests:: \
+            devices::tests::camera_name_resolution_rejects_unsafe_duplicate_and_prefix_colliding_names \
+            recording::tests::start_session_refuses_when_topology_changes_right_before_spawn \
+            recording::tests::start_session_opens_macos_camera_by_name_and_handles_unsafe_camera_names_safely \
+            recording::tests::start_session_emits_camera_unavailable_when_startup_refresh_drops_camera
+      - name: Upload W116 proof JSON (numbers only, no video)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: w116-macos-camera-by-name-proof
+          path: ${{ runner.temp }}/w116-macos-camera-by-name-proof.json
+          if-no-files-found: warn
