@@ -338,6 +338,10 @@ pub struct PreviewCameraRuntime {
     /// Plan 279 M4 (macOS): rung offset used when stepping down a zero-frame
     /// session before frame 1 arrives (capped at `MAX_BUS_FULL_STEP_DOWNS`).
     pub(crate) macos_warmup_rung_offset: usize,
+    /// Plan 279 M4: number of planned rungs produced for the active session
+    /// (0 when unconstrained), so macOS warm-up never reopens a single-rung
+    /// camera at the same size (G13dw M4b note 4).
+    pub(crate) planned_rung_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -865,6 +869,7 @@ pub struct PreviewCameraShared {
     /// before sending `NativeCameraStartup::Live` / `Failed`.
     bandwidth_reason: Option<videorc_protocol::cameras::PoolCameraReason>,
     bandwidth_full_mode: Option<videorc_protocol::cameras::PoolCameraMode>,
+    planned_rung_count: usize,
     /// Last monotonic capture instant published on macOS after CMIO host-PTS
     /// compensation, preventing backward timestamp jumps across callbacks.
     #[cfg(target_os = "macos")]
@@ -1191,6 +1196,7 @@ pub fn initial_preview_camera_state() -> PreviewCameraRuntime {
         bandwidth_full_mode: None,
         usb_full_revision: None,
         macos_warmup_rung_offset: 0,
+        planned_rung_count: 0,
         publication_epoch,
     }
 }
@@ -2214,11 +2220,15 @@ async fn start_registered_preview_camera(
                 system_effect: None,
                 camera_background: None,
             };
-            let (bandwidth_reason, bandwidth_full_mode) = {
+            let (bandwidth_reason, bandwidth_full_mode, planned_rung_count) = {
                 let guard = shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                (guard.bandwidth_reason.clone(), guard.bandwidth_full_mode)
+                (
+                    guard.bandwidth_reason.clone(),
+                    guard.bandwidth_full_mode,
+                    guard.planned_rung_count,
+                )
             };
             let capture_target = camera_capture_target_dimensions(&params.layout, &params.video);
             let installed = {
@@ -2263,6 +2273,7 @@ async fn start_registered_preview_camera(
                     slot.bandwidth_reason = bandwidth_reason;
                     slot.bandwidth_full_mode = bandwidth_full_mode;
                     slot.usb_full_revision = None;
+                    slot.planned_rung_count = planned_rung_count;
                     true
                 }
             };
@@ -2427,6 +2438,7 @@ async fn start_registered_preview_camera(
                     };
                     slot.usb_full_revision =
                         is_usb_full.then(|| state.camera_reservations.revision());
+                    slot.planned_rung_count = 0;
                 }
                 acquire_preview_camera_source(
                     &state,
@@ -3624,6 +3636,7 @@ async fn run_camera_stop_supervisor(
         slot.bandwidth_full_mode = None;
         slot.usb_full_revision = None;
         slot.macos_warmup_rung_offset = 0;
+        slot.planned_rung_count = 0;
         (slot.active.take(), active_generation)
     };
 
@@ -5211,6 +5224,11 @@ async fn poll_camera_metrics(
             slot.status.updated_at = Utc::now().to_rfc3339();
             slot.status.clone()
         };
+        if snapshot.frames_captured > 0 {
+            state
+                .camera_reservations
+                .mark_slot_delivered(camera_slot_id(&camera));
+        }
         // A camera that is only ready keeps its own numbers; the pool reads
         // them for `cameras.status.changed`.
         if !state.cameras.is_main(&camera) {
@@ -5530,6 +5548,16 @@ fn set_shared_bandwidth_status(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.bandwidth_reason = reason;
     guard.bandwidth_full_mode = full_mode;
+}
+
+fn set_shared_planned_rung_count(
+    shared: &Arc<StdMutex<PreviewCameraShared>>,
+    planned_rung_count: usize,
+) {
+    let mut guard = shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.planned_rung_count = planned_rung_count;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6366,10 +6394,17 @@ fn windows_planned_camera_attempts(
             modes
                 .modes
                 .iter()
-                .find(|mode| {
-                    mode.width == rung.width
+                .filter(|mode| {
+                    !matches!(mode.format, DshowModeFormat::OtherCodec(_))
+                        && mode.width == rung.width
                         && mode.height == rung.height
                         && dshow_format_to_pixel_format(&mode.format) == rung.format
+                })
+                .max_by_key(|mode| {
+                    (
+                        mode.max_fps + 0.5 >= f64::from(rung.fps),
+                        (mode.max_fps * 100.0) as u64,
+                    )
                 })
                 .cloned()
         });
@@ -6882,7 +6917,7 @@ fn run_fixture_frames(
     // In production fixture cameras have `NonUsb` topology (no reservation).
     // M4 integration tests may inject a fake USB topology via
     // `state.camera_topology` to exercise end-to-end pool planning & guards.
-    let (selected_width, selected_height, selected_fps, _reservation_guard) =
+    let (selected_width, selected_height, selected_fps, reservation_guard) =
         if config.bandwidth.topology != crate::camera_topology::CameraBusTopology::NonUsb {
             let modes = vec![
                 crate::camera_topology::CameraModeSpec {
@@ -6923,6 +6958,7 @@ fn run_fixture_frames(
                     ..
                 } => {
                     set_shared_bandwidth_status(shared, reason, full_mode.map(Into::into));
+                    set_shared_planned_rung_count(shared, rungs.len());
                     if let Some(primary) = rungs.first() {
                         (primary.width, primary.height, primary.fps, guard)
                     } else {
@@ -6949,6 +6985,9 @@ fn run_fixture_frames(
         render(started.elapsed(), frame, &mut buffer);
         buffer = publish_bgra_frame(shared, width, height, buffer);
         if frame == 0 {
+            if let Some(guard) = reservation_guard.as_ref() {
+                guard.mark_delivered();
+            }
             let _ = startup_tx.send(NativeCameraStartup::Live {
                 requested_width: width,
                 requested_height: height,
@@ -7290,13 +7329,23 @@ mod linux {
         };
         let mut planned = Vec::new();
         for rung in rungs {
-            if let Some(matched) = modes.iter().find(|mode| {
-                mode.width == rung.width
-                    && mode.height == rung.height
-                    && crate::camera_topology::CameraPixelFormat::from_fourcc(
-                        &mode.fourcc.to_le_bytes(),
-                    ) == rung.format
-            }) {
+            if let Some(matched) = modes
+                .iter()
+                .filter(|mode| {
+                    crate::linux_v4l2_camera::ffmpeg_input_format(mode.fourcc).is_some()
+                        && mode.width == rung.width
+                        && mode.height == rung.height
+                        && crate::camera_topology::CameraPixelFormat::from_fourcc(
+                            &mode.fourcc.to_le_bytes(),
+                        ) == rung.format
+                })
+                .max_by_key(|mode| {
+                    (
+                        mode.max_fps + 0.5 >= f64::from(rung.fps),
+                        (mode.max_fps * 100.0) as u64,
+                    )
+                })
+            {
                 let req = V4l2CaptureRequest::Mode(*matched);
                 if !planned.contains(&req) {
                     planned.push(req);
@@ -7382,13 +7431,19 @@ mod linux {
         };
 
         // Plan 279 M4: serialize bucket claims and build planned rungs before
-        // opening the camera. `_reservation_guard` stays alive for the whole
+        // opening the camera. `reservation_guard` stays alive for the whole
         // session and releases automatically when the thread exits.
         let available_specs: Vec<crate::camera_topology::CameraModeSpec> = modes
             .as_deref()
             .unwrap_or(&[])
             .iter()
+            .filter(|mode| {
+                crate::linux_v4l2_camera::ffmpeg_input_format(mode.fourcc).is_some()
+                    && mode.width > 0
+                    && mode.height > 0
+            })
             .map(|mode| v4l2_mode_to_spec(mode, fps))
+            .filter(|spec| spec.format.is_supported_for_planning())
             .collect();
         let (plan, reservation_guard) = config.bandwidth.reservations.plan_and_reserve(
             config.bandwidth.slot_id,
@@ -7405,6 +7460,9 @@ mod linux {
             plan,
             crate::camera_topology::PlannedCameraMode::Planned { .. }
         );
+        if let crate::camera_topology::PlannedCameraMode::Planned { rungs, .. } = &plan {
+            set_shared_planned_rung_count(&shared, rungs.len());
+        }
         let planned_full_mode = match &plan {
             crate::camera_topology::PlannedCameraMode::Planned { full_mode, .. } => *full_mode,
             crate::camera_topology::PlannedCameraMode::Unconstrained { .. } => None,
@@ -7476,7 +7534,7 @@ mod linux {
                     ));
                     return Attempt::Stopped;
                 };
-                run_attempt(
+                let attempt_outcome = run_attempt(
                     &config,
                     &shared,
                     &startup_tx,
@@ -7493,7 +7551,13 @@ mod linux {
                         start_deadline,
                         later_rungs,
                     },
-                )
+                );
+                if matches!(attempt_outcome, Attempt::ProducedFrames)
+                    && let Some(guard) = reservation_guard.as_ref()
+                {
+                    guard.mark_delivered();
+                }
+                attempt_outcome
             },
         );
         drop(reservation_guard);
@@ -8946,7 +9010,9 @@ mod windows {
                 modes
                     .modes
                     .iter()
+                    .filter(|mode| !matches!(mode.format, DshowModeFormat::OtherCodec(_)))
                     .map(|mode| dshow_mode_to_spec(mode, fps))
+                    .filter(|spec| spec.format.is_supported_for_planning())
                     .collect()
             })
             .unwrap_or_else(|| {
@@ -8975,6 +9041,9 @@ mod windows {
             plan,
             crate::camera_topology::PlannedCameraMode::Planned { .. }
         );
+        if let crate::camera_topology::PlannedCameraMode::Planned { rungs, .. } = &plan {
+            set_shared_planned_rung_count(&shared, rungs.len());
+        }
         let planned_full_mode = match &plan {
             crate::camera_topology::PlannedCameraMode::Planned { full_mode, .. } => *full_mode,
             crate::camera_topology::PlannedCameraMode::Unconstrained { .. } => None,
@@ -9068,6 +9137,9 @@ mod windows {
             let attempt_ms = attempt_started_at.elapsed().as_millis() as u64;
             match outcome {
                 CameraPreviewAttempt::ProducedFrames => {
+                    if let Some(guard) = reservation_guard.as_ref() {
+                        guard.mark_delivered();
+                    }
                     tracing::info!(
                         camera = %config.unique_id,
                         attempt = attempt_index + 1,
@@ -10083,8 +10155,16 @@ mod macos {
         }
 
         let target_canvas = camera_capture_target_dimensions(layout, video);
-        let mode_specs: Vec<crate::camera_topology::CameraModeSpec> = entries
+        // Honor an armed adaptive format ceiling on shared USB ports too so a
+        // slow >1080p camera still steps down (G13dw M4b blocker 5).
+        let ceiling = crate::camera_capture::camera_format_ceiling(camera_id);
+        let planned_canvas = ceiling.map_or(target_canvas, |c| {
+            crate::camera_capture::apply_camera_step_down_ceiling(target_canvas, c)
+        });
+        let ceiling_max_long = ceiling.map(|(w, h)| w.max(h));
+        let all_supported_specs: Vec<crate::camera_topology::CameraModeSpec> = entries
             .iter()
+            .filter(|(_, pixel_format, _)| pixel_format.is_supported_for_planning())
             .map(|(summary, pixel_format, _)| {
                 let mode_fps = if summary.max_fps.is_finite() && summary.max_fps > 0.0 {
                     (summary.max_fps.round() as u32).clamp(1, target_fps)
@@ -10099,12 +10179,27 @@ mod macos {
                 }
             })
             .collect();
+        let mode_specs: Vec<crate::camera_topology::CameraModeSpec> = match ceiling_max_long {
+            Some(max_long) => {
+                let within_ceiling: Vec<_> = all_supported_specs
+                    .iter()
+                    .copied()
+                    .filter(|spec| spec.long_side() <= max_long)
+                    .collect();
+                if within_ceiling.is_empty() {
+                    all_supported_specs
+                } else {
+                    within_ceiling
+                }
+            }
+            None => all_supported_specs,
+        };
 
         let (plan, reservation_guard) = bandwidth.reservations.plan_and_reserve(
             bandwidth.slot_id,
             camera_id.to_string(),
             bandwidth.topology.clone(),
-            target_canvas,
+            planned_canvas,
             None,
             1.0,
             target_fps,
@@ -10118,13 +10213,21 @@ mod macos {
             && let Some(chosen_rung) = rungs
                 .get(bandwidth.initial_rung_offset)
                 .or_else(|| rungs.last())
-            && let Some((summary, _, native_format)) = entries.iter().find(|(summary, fmt, _)| {
-                summary.width == chosen_rung.width
-                    && summary.height == chosen_rung.height
-                    && *fmt == chosen_rung.format
-                    && summary.max_fps + 0.5 >= f64::from(chosen_rung.fps)
-            })
+            && let Some((summary, _, native_format)) = entries
+                .iter()
+                .filter(|(summary, fmt, _)| {
+                    summary.width == chosen_rung.width
+                        && summary.height == chosen_rung.height
+                        && *fmt == chosen_rung.format
+                })
+                .max_by_key(|(summary, _, _)| {
+                    (
+                        summary.max_fps + 0.5 >= f64::from(chosen_rung.fps),
+                        (summary.max_fps * 100.0) as u64,
+                    )
+                })
         {
+            set_shared_planned_rung_count(shared, rungs.len());
             let side = match &bandwidth.topology {
                 crate::camera_topology::CameraBusTopology::Usb { side, .. } => match side {
                     crate::camera_topology::UsbSide::Unknown => {
@@ -10165,7 +10268,7 @@ mod macos {
             );
             set_shared_bandwidth_status(shared, reason, full_mode.map(Into::into));
             let (output_width, output_height) = crate::camera_capture::camera_capture_box(
-                target_canvas,
+                planned_canvas,
                 summary.width,
                 summary.height,
             );
@@ -10173,8 +10276,8 @@ mod macos {
                 NativeCameraFormatSelection {
                     format: summary.clone(),
                     native_format: native_format.clone(),
-                    requested_width: target_canvas.0,
-                    requested_height: target_canvas.1,
+                    requested_width: planned_canvas.0,
+                    requested_height: planned_canvas.1,
                     output_width,
                     output_height,
                     fallback_reason: None,
@@ -10789,6 +10892,7 @@ pub(crate) struct CameraEntryView {
     pub bandwidth_full_mode: Option<videorc_protocol::cameras::PoolCameraMode>,
     pub usb_full_revision: Option<u64>,
     pub macos_warmup_rung_offset: usize,
+    pub planned_rung_count: usize,
 }
 
 /// The entry runs a camera, or is opening or closing one.
@@ -10827,6 +10931,7 @@ pub(crate) async fn camera_entry_view(camera: &PreviewCameraSlot) -> CameraEntry
         bandwidth_full_mode: slot.bandwidth_full_mode,
         usb_full_revision: slot.usb_full_revision,
         macos_warmup_rung_offset: slot.macos_warmup_rung_offset,
+        planned_rung_count: slot.planned_rung_count,
     }
 }
 
@@ -10942,6 +11047,77 @@ pub(crate) async fn close_ready_camera(state: &AppState, camera: &PreviewCameraS
         None,
     )
     .await;
+}
+
+/// Plan 279 M4 (macOS): stop a ready camera that delivered zero frames on a
+/// shared USB 1/2 bucket, wait for the stop supervisor to join the capture
+/// thread and clear transient fields, and only then mark the slot `Failed`
+/// with `UsbFull` at the post-teardown reservation revision (G13dw M4b
+/// blocker 4). Never touches the main camera.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) async fn pause_ready_camera_usb_full(
+    state: &AppState,
+    camera: &PreviewCameraSlot,
+    camera_id: String,
+    reason: videorc_protocol::cameras::PoolCameraReason,
+) -> bool {
+    if state.cameras.is_main(camera) {
+        return false;
+    }
+    let before_stop_generation = {
+        let slot = camera.lock().await;
+        slot.start_generation
+    };
+    if let Some(key) = camera.lock().await.source_key.clone() {
+        state
+            .source_registry
+            .lock()
+            .await
+            .release(&key, &SourceConsumerReason::Ready);
+    }
+    let stop = try_begin_preview_camera_stop_supervised(
+        state,
+        camera,
+        CameraStopForce::Beside,
+        None,
+        None,
+    )
+    .await;
+    let expected_generation = match stop {
+        Some(PreviewCameraStop {
+            completion: Some(handle),
+            ..
+        }) => {
+            let _ = handle.await;
+            before_stop_generation.wrapping_add(1).max(1)
+        }
+        Some(PreviewCameraStop {
+            completion: None, ..
+        }) => before_stop_generation,
+        None => return false,
+    };
+    if state.cameras.is_main(camera) {
+        return false;
+    }
+    let revision = state.camera_reservations.revision();
+    let updated = {
+        let mut slot = camera.lock().await;
+        if slot.start_generation != expected_generation || camera_slot_is_busy(&slot) {
+            false
+        } else {
+            slot.status.state = PreviewCameraState::Failed;
+            slot.status.camera_id = Some(camera_id);
+            slot.bandwidth_reason = Some(reason);
+            slot.usb_full_revision = Some(revision);
+            slot.macos_warmup_rung_offset = 0;
+            slot.planned_rung_count = 0;
+            true
+        }
+    };
+    if updated {
+        state.cameras.wake();
+    }
+    updated
 }
 
 /// Put a ready camera's own background and mirror on its running session.
@@ -16505,17 +16681,27 @@ Error opening input file video=HP HD Camera."#;
             reason: None,
         };
 
-        // Windows shared bucket: ONLY planned Mode rungs, never ExactRate or NegotiatedDefault.
+        // Windows shared bucket: ONLY planned Mode rungs, never ExactRate or
+        // NegotiatedDefault; duplicate-size entries pick the rate-capable mode
+        // rather than a 5 fps one (G13dw M4b note 3), and H.264 is ignored.
         let advertised = DshowAdvertisedVideoModes {
             modes: vec![
+                test_dshow_mode(
+                    DshowModeFormat::OtherCodec("h264".to_string()),
+                    1280,
+                    720,
+                    30.0,
+                    30.0,
+                ),
                 test_dshow_mode(DshowModeFormat::Mjpeg, 1920, 1080, 5.0, 30.0),
+                test_dshow_mode(DshowModeFormat::Mjpeg, 1280, 720, 5.0, 5.0),
                 test_dshow_mode(DshowModeFormat::Mjpeg, 1280, 720, 5.0, 30.0),
                 test_dshow_mode(DshowModeFormat::Mjpeg, 640, 480, 5.0, 30.0),
                 test_dshow_mode(yuy2(), 640, 360, 5.0, 30.0),
             ],
         };
         assert_eq!(
-            dshow_mode_to_spec(&advertised.modes[0], 30),
+            dshow_mode_to_spec(&advertised.modes[1], 30),
             CameraModeSpec {
                 width: 1920,
                 height: 1080,
@@ -16531,6 +16717,15 @@ Error opening input file video=HP HD Camera."#;
                 .iter()
                 .all(|attempt| matches!(attempt, WindowsCameraCaptureAttempt::Mode { .. }))
         );
+        match &win_planned[0] {
+            WindowsCameraCaptureAttempt::Mode { mode, fps, .. } => {
+                assert_eq!(mode.width, 1280);
+                assert_eq!(mode.height, 720);
+                assert_eq!(mode.format, DshowModeFormat::Mjpeg);
+                assert!(*fps >= 29.5, "should pick 30 fps over 5 fps, got {fps}");
+            }
+            other => panic!("expected Mode attempt, got {other:?}"),
+        }
         // Lone/unconstrained keeps ExactRate and NegotiatedDefault unchanged.
         let win_unconstrained = windows_planned_camera_attempts(
             1920,

@@ -261,6 +261,14 @@ pub enum CameraPixelFormat {
 }
 
 impl CameraPixelFormat {
+    /// Returns `true` for formats Videorc's capture pipelines actually decode
+    /// (`Mjpeg`, `MacOs420v`, and uncompressed YUV/RGB). Excludes `Other`
+    /// (H.264, infrared, depth) so the planner never plans them as MJPEG
+    /// (G13dw M4b blocker 1).
+    pub fn is_supported_for_planning(self) -> bool {
+        !matches!(self, Self::Other)
+    }
+
     pub fn is_raw_for_side(self, side: UsbSide) -> bool {
         match self {
             Self::Mjpeg => false,
@@ -272,7 +280,7 @@ impl CameraPixelFormat {
 
     pub fn from_fourcc(code: &[u8; 4]) -> Self {
         match code {
-            b"MJPG" | b"JPEG" | b"dmb1" => Self::Mjpeg,
+            b"MJPG" | b"JPEG" | b"jpeg" | b"dmb1" => Self::Mjpeg,
             b"420v" | b"420f" => Self::MacOs420v,
             b"NV12" => Self::Nv12,
             b"YU12" | b"I420" => Self::Yuv420p,
@@ -446,9 +454,16 @@ pub enum PlannedCameraMode {
 
 /// Pure bandwidth planner for one camera open (Plan 279 M4).
 pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
+    let supported_modes: Vec<CameraModeSpec> = request
+        .available_modes
+        .iter()
+        .copied()
+        .filter(|mode| mode.format.is_supported_for_planning())
+        .collect();
+
     let Some(budget_mbps) = request.topology.bucket_budget_mbps() else {
         let preferred = pick_best_mode(
-            &request.available_modes,
+            &supported_modes,
             request.canvas,
             request.target_fps,
             UsbSide::Usb3,
@@ -473,7 +488,7 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
     // open or configured plugged-in peer in its bucket.
     if request.bucket_peers.is_empty() {
         let preferred = pick_best_mode(
-            &request.available_modes,
+            &supported_modes,
             request.canvas,
             request.target_fps,
             side,
@@ -489,7 +504,7 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
     }
 
     let full_mode = pick_best_mode(
-        &request.available_modes,
+        &supported_modes,
         request.canvas,
         request.target_fps,
         side,
@@ -526,8 +541,7 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
 
     // Filter eligible modes within remaining budget; raw YUYV above 480p is
     // never planned on a shared USB 2 / Unknown bucket.
-    let eligible: Vec<CameraModeSpec> = request
-        .available_modes
+    let eligible: Vec<CameraModeSpec> = supported_modes
         .iter()
         .copied()
         .filter(|&mode| {
@@ -552,7 +566,7 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
         // Zero-fit rule (G13dw #3 & v2): never refuse blindly before trying;
         // make one attempt at the smallest MJPEG mode (or smallest mode at all)
         // and let the host controller decide.
-        smallest_mjpeg_or_any(&request.available_modes, side)
+        smallest_mjpeg_or_any(&supported_modes, side)
     });
 
     let Some(primary) = primary else {
@@ -564,7 +578,7 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
         };
     };
 
-    let rungs = build_step_down_rungs(primary, &request.available_modes, side);
+    let rungs = build_step_down_rungs(primary, &supported_modes, side);
     let estimated_mbps = estimate_mode_bandwidth_mbps(primary, side);
 
     let reason =
@@ -741,6 +755,7 @@ fn next_step_down_mode(
             .copied()
             .filter(|mode| {
                 !already_chosen.contains(mode)
+                    && mode.format.is_supported_for_planning()
                     && !mode.format.is_raw_for_side(side)
                     && mode.pixels() <= current.pixels()
                     && mode.fps <= current.fps
@@ -750,20 +765,37 @@ fn next_step_down_mode(
         return Some(mjpeg);
     }
 
-    // Next lower compressed mode (smaller pixels, or same pixels at lower fps).
-    let lower_mjpeg = available
+    // Next lower compressed mode (G13dw M4b blocker 2): each step should at
+    // least halve the estimated rate (e.g. 1080p30 -> 720p30 -> 640x480@30 on
+    // a C920, skipping intermediate sizes like 1600x896 or 800x448). If no
+    // compressed mode halves the current rate, jump directly to the smallest
+    // strictly lower compressed mode instead of inching down.
+    let current_mbps = estimate_mode_bandwidth_mbps(current, side);
+    let lower_compressed = |mode: &CameraModeSpec| {
+        !already_chosen.contains(mode)
+            && mode.format.is_supported_for_planning()
+            && !mode.format.is_raw_for_side(side)
+            && (mode.pixels() < current.pixels()
+                || (mode.pixels() == current.pixels() && mode.fps < current.fps))
+    };
+    let halved_mjpeg = available
         .iter()
         .copied()
         .filter(|mode| {
-            !already_chosen.contains(mode)
-                && !mode.format.is_raw_for_side(side)
-                && (mode.pixels() < current.pixels()
-                    || (mode.pixels() == current.pixels() && mode.fps < current.fps))
+            lower_compressed(mode)
+                && estimate_mode_bandwidth_mbps(*mode, side) <= current_mbps * 0.5 + 0.01
         })
         .max_by_key(|mode| (mode.pixels(), mode.fps));
-
-    if lower_mjpeg.is_some() {
-        return lower_mjpeg;
+    if halved_mjpeg.is_some() {
+        return halved_mjpeg;
+    }
+    let smallest_lower_mjpeg = available
+        .iter()
+        .copied()
+        .filter(lower_compressed)
+        .min_by_key(|mode| (mode.pixels(), mode.fps));
+    if smallest_lower_mjpeg.is_some() {
+        return smallest_lower_mjpeg;
     }
 
     // When no lower compressed mode exists, allow a small raw escape rung
@@ -775,6 +807,7 @@ fn next_step_down_mode(
         .copied()
         .filter(|mode| {
             !already_chosen.contains(mode)
+                && mode.format.is_supported_for_planning()
                 && mode.format.is_raw_for_side(side)
                 && mode.long_side() <= RAW_FALLBACK_MAX_LONG_SIDE
                 && mode.short_side() <= RAW_FALLBACK_MAX_SHORT_SIDE
@@ -898,7 +931,18 @@ pub fn classify_bus_full_start_failure(
                 || lower.contains("8007001f")
                 || lower.contains("could not run graph");
             if ambiguous_start_error {
-                BusFailureAction::TryNextRungOnly
+                // G13dw M4b blocker 6: FFmpeg's dshow demuxer prints only
+                // "Could not run graph (...)" with no HRESULT. In a known
+                // shared USB bucket with an open peer, report UsbFull with
+                // `suspected: true` once the ladder runs out of rungs.
+                if known_usb_bucket {
+                    BusFailureAction::StepDownOrUsbFull(PoolCameraReason::UsbFull {
+                        other_camera_ids: open_peer_ids.to_vec(),
+                        suspected: true,
+                    })
+                } else {
+                    BusFailureAction::TryNextRungOnly
+                }
             } else {
                 BusFailureAction::NotBusBandwidth
             }
@@ -925,15 +969,25 @@ pub fn classify_bus_full_start_failure(
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveReservation {
     pub slot_id: usize,
+    /// Monotonic token per reservation so an older exiting thread can never
+    /// release or clobber a newer session's reservation on the same slot
+    /// (G13dw M4b note 2).
+    pub token: u64,
     pub camera_id: String,
     pub bucket: UsbBucketKey,
     pub reserved_mbps: f64,
     pub full_mode_mbps: f64,
+    /// `true` once this session delivered at least one frame. Releasing a
+    /// failed try that never delivered a frame does NOT bump `revision`, so
+    /// two cameras that don't fit never ping-pong waking each other (G13dw
+    /// M4b blocker 3).
+    pub delivered_frame: bool,
 }
 
 #[derive(Debug, Default)]
 struct ReservationState {
     revision: u64,
+    next_token: u64,
     /// Keyed by camera pool slot identity (`Arc::as_ptr(slot) as usize`), not
     /// `camera_id`, because a twin camera can switch between its old and new
     /// ids while running (`G2a7l` point #3).
@@ -973,18 +1027,78 @@ impl BucketReservationTable {
     ) -> u64 {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let camera_id = camera_id.into();
-        let freed_capacity = guard
-            .active
-            .get(&slot_id)
-            .is_some_and(|prev| prev.bucket != bucket || reserved_mbps + 0.01 < prev.reserved_mbps);
+        let freed_capacity = guard.active.get(&slot_id).is_some_and(|prev| {
+            prev.delivered_frame
+                && (prev.bucket != bucket || reserved_mbps + 0.01 < prev.reserved_mbps)
+        });
+        guard.next_token = guard.next_token.wrapping_add(1).max(1);
+        let token = guard.next_token;
         guard.active.insert(
             slot_id,
             ActiveReservation {
                 slot_id,
+                token,
                 camera_id,
                 bucket,
                 reserved_mbps,
                 full_mode_mbps,
+                delivered_frame: true,
+            },
+        );
+        if freed_capacity {
+            guard.revision = guard.revision.wrapping_add(1);
+        }
+        guard.revision
+    }
+
+    /// Marks the active reservation for `slot_id` as having delivered at least
+    /// one frame, so releasing it later counts as freed room and bumps
+    /// `revision` (G13dw M4b blocker 3).
+    pub fn mark_slot_delivered(&self, slot_id: usize) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.active.get_mut(&slot_id) {
+            entry.delivered_frame = true;
+        }
+    }
+
+    fn mark_token_delivered(&self, slot_id: usize, token: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.active.get_mut(&slot_id)
+            && entry.token == token
+        {
+            entry.delivered_frame = true;
+        }
+    }
+
+    fn update_token(
+        &self,
+        slot_id: usize,
+        token: u64,
+        camera_id: String,
+        bucket: UsbBucketKey,
+        reserved_mbps: f64,
+        full_mode_mbps: f64,
+    ) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(prev) = guard.active.get(&slot_id) else {
+            return guard.revision;
+        };
+        if prev.token != token {
+            return guard.revision;
+        }
+        let delivered_frame = prev.delivered_frame;
+        let freed_capacity =
+            delivered_frame && (prev.bucket != bucket || reserved_mbps + 0.01 < prev.reserved_mbps);
+        guard.active.insert(
+            slot_id,
+            ActiveReservation {
+                slot_id,
+                token,
+                camera_id,
+                bucket,
+                reserved_mbps,
+                full_mode_mbps,
+                delivered_frame,
             },
         );
         if freed_capacity {
@@ -994,14 +1108,31 @@ impl BucketReservationTable {
     }
 
     /// Releases `slot_id`'s reservation on close or start failure, bumping
-    /// `revision` when a reservation was held.
+    /// `revision` ONLY when the reservation had delivered at least one frame
+    /// (G13dw M4b blocker 3).
     pub fn release(&self, slot_id: usize) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let removed = guard.active.remove(&slot_id).is_some();
-        if removed {
+        let removed = guard.active.remove(&slot_id);
+        if removed.as_ref().is_some_and(|entry| entry.delivered_frame) {
             guard.revision = guard.revision.wrapping_add(1);
         }
-        removed
+        removed.is_some()
+    }
+
+    fn release_token(&self, slot_id: usize, token: u64) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .active
+            .get(&slot_id)
+            .is_none_or(|entry| entry.token != token)
+        {
+            return false;
+        }
+        let removed = guard.active.remove(&slot_id);
+        if removed.as_ref().is_some_and(|entry| entry.delivered_frame) {
+            guard.revision = guard.revision.wrapping_add(1);
+        }
+        removed.is_some()
     }
 
     /// Bumps `revision` on device arrival/removal or Ready-list changes.
@@ -1128,18 +1259,22 @@ impl BucketReservationTable {
                 (*estimated_mbps, full_mbps)
             }
         };
-        let freed_capacity = guard
-            .active
-            .get(&slot_id)
-            .is_some_and(|prev| prev.bucket != bucket || reserved_mbps + 0.01 < prev.reserved_mbps);
+        let freed_capacity = guard.active.get(&slot_id).is_some_and(|prev| {
+            prev.delivered_frame
+                && (prev.bucket != bucket || reserved_mbps + 0.01 < prev.reserved_mbps)
+        });
+        guard.next_token = guard.next_token.wrapping_add(1).max(1);
+        let token = guard.next_token;
         guard.active.insert(
             slot_id,
             ActiveReservation {
                 slot_id,
+                token,
                 camera_id,
                 bucket,
                 reserved_mbps,
                 full_mode_mbps,
+                delivered_frame: false,
             },
         );
         if freed_capacity {
@@ -1152,6 +1287,7 @@ impl BucketReservationTable {
             Some(BandwidthReservationGuard {
                 table: Arc::clone(self),
                 slot_id,
+                token,
             }),
         )
     }
@@ -1177,18 +1313,27 @@ impl BucketReservationTable {
 }
 
 /// RAII guard holding one pool slot's active USB bandwidth reservation.
-/// Dropping the guard (on normal stop, start failure, cancellation, or thread
-/// exit) releases the slot's reservation and bumps the table's revision so
-/// `UsbFull`-paused peers learn capacity may have freed.
+/// Keyed by `(slot_id, token)` so an older thread's drop never releases a
+/// newer session's reservation on the same slot (G13dw M4b note 2), and
+/// releasing a try that never delivered a frame never bumps `revision`
+/// (G13dw M4b blocker 3).
 #[derive(Debug)]
 pub struct BandwidthReservationGuard {
     table: Arc<BucketReservationTable>,
     slot_id: usize,
+    token: u64,
 }
 
 impl BandwidthReservationGuard {
-    /// Updates the slot's committed reservation (e.g. after a start ladder
-    /// succeeds on a stepped-down rung). Lowers bump the table revision.
+    /// Marks this reservation as having delivered at least one frame so
+    /// releasing it later counts as freed room and bumps `revision`.
+    pub fn mark_delivered(&self) {
+        self.table.mark_token_delivered(self.slot_id, self.token);
+    }
+
+    /// Updates this token's committed reservation (e.g. after a start ladder
+    /// succeeds on a stepped-down rung). Lowers bump the table revision only
+    /// once a frame has been delivered.
     pub fn update(
         &self,
         camera_id: impl Into<String>,
@@ -1196,9 +1341,10 @@ impl BandwidthReservationGuard {
         reserved_mbps: f64,
         full_mode_mbps: f64,
     ) -> u64 {
-        self.table.reserve(
+        self.table.update_token(
             self.slot_id,
-            camera_id,
+            self.token,
+            camera_id.into(),
             bucket,
             reserved_mbps,
             full_mode_mbps,
@@ -1208,7 +1354,7 @@ impl BandwidthReservationGuard {
 
 impl Drop for BandwidthReservationGuard {
     fn drop(&mut self) {
-        self.table.release(self.slot_id);
+        self.table.release_token(self.slot_id, self.token);
     }
 }
 
@@ -1266,6 +1412,15 @@ impl TopologyCache {
 
     pub fn get_or_unknown(&self, camera_id: &str) -> CameraBusTopology {
         self.get(camera_id).unwrap_or(CameraBusTopology::Unknown)
+    }
+
+    /// Merges freshly enumerated camera topologies without erasing cameras
+    /// transiently absent from a single device listing (G13dw M4b note 5).
+    pub fn merge(&self, entries: HashMap<String, CameraBusTopology>) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(entries);
     }
 
     pub fn replace_all(&self, entries: HashMap<String, CameraBusTopology>) {
@@ -2675,7 +2830,9 @@ mod tests {
             ),
             BusFailureAction::NotBusBandwidth
         );
-        // Generic ERROR_GEN_FAILURE / "Could not run graph" alone -> TryNextRungOnly.
+        // Generic ERROR_GEN_FAILURE / "Could not run graph" in a known shared
+        // USB bucket -> StepDownOrUsbFull with suspected = true (G13dw M4b
+        // blocker 6: FFmpeg dshow prints only "Could not run graph" with no HR).
         assert_eq!(
             classify_bus_full_start_failure(
                 CameraStartFailureEvidence::Windows {
@@ -2683,6 +2840,35 @@ mod tests {
                     stderr: "Could not run graph (device already in use?)",
                 },
                 &usb2,
+                &peers
+            ),
+            BusFailureAction::StepDownOrUsbFull(PoolCameraReason::UsbFull {
+                other_camera_ids: peers.clone(),
+                suspected: true,
+            })
+        );
+        assert_eq!(
+            classify_bus_full_start_failure(
+                CameraStartFailureEvidence::Windows {
+                    hresult: None,
+                    stderr: "Could not run graph (sometimes caused by a device already in use by other application)",
+                },
+                &usb2,
+                &peers
+            ),
+            BusFailureAction::StepDownOrUsbFull(PoolCameraReason::UsbFull {
+                other_camera_ids: peers.clone(),
+                suspected: true,
+            })
+        );
+        // Same error in an Unknown bucket -> TryNextRungOnly (no UsbFull claim).
+        assert_eq!(
+            classify_bus_full_start_failure(
+                CameraStartFailureEvidence::Windows {
+                    hresult: None,
+                    stderr: "Could not run graph",
+                },
+                &CameraBusTopology::Unknown,
                 &peers
             ),
             BusFailureAction::TryNextRungOnly
@@ -3012,6 +3198,236 @@ mod tests {
                 Path::new(crate::srt_camera::SRT_CAMERA_ID),
             ),
             CameraBusTopology::NonUsb
+        );
+    }
+
+    #[test]
+    fn other_formats_are_excluded_and_step_downs_at_least_halve_rate() {
+        // G13dw M4b blockers 1 & 2: C920-style mode list with H.264 (Other)
+        // listed first plus intermediate resolutions (1600x896, 864x480, 800x448).
+        let c920_modes = vec![
+            CameraModeSpec {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                format: CameraPixelFormat::Other, // H.264
+            },
+            CameraModeSpec {
+                width: 1600,
+                height: 896,
+                fps: 30,
+                format: CameraPixelFormat::Other,
+            },
+            CameraModeSpec {
+                width: 1280,
+                height: 720,
+                fps: 30,
+                format: CameraPixelFormat::Other,
+            },
+            CameraModeSpec {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
+            CameraModeSpec {
+                width: 1600,
+                height: 896,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
+            CameraModeSpec {
+                width: 1280,
+                height: 720,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
+            CameraModeSpec {
+                width: 960,
+                height: 540,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
+            CameraModeSpec {
+                width: 864,
+                height: 480,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
+            CameraModeSpec {
+                width: 800,
+                height: 448,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
+            CameraModeSpec {
+                width: 640,
+                height: 480,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
+            CameraModeSpec {
+                width: 640,
+                height: 360,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
+        ];
+
+        let plan = plan_camera_modes(&CameraPlanRequest {
+            camera_id: "cam-2".into(),
+            topology: usb2_topology("xhci-14"),
+            canvas: (1920, 1080),
+            scene_box: None,
+            crop_fraction: 1.0,
+            target_fps: 30,
+            available_modes: c920_modes.clone(),
+            bucket_peers: vec![BucketPeer {
+                camera_id: "cam-1".into(),
+                reserved_mbps: Some(110.0),
+                full_mode_mbps: 110.0,
+            }],
+        });
+        let PlannedCameraMode::Planned { rungs, .. } = plan else {
+            panic!("expected Planned");
+        };
+        assert!(
+            rungs.iter().all(|m| m.format != CameraPixelFormat::Other),
+            "H.264 / Other formats must never be planned: {rungs:?}"
+        );
+        // 1920x1080 (110) -> 1280x720 (55) -> 800x448 (27.4 <= 27.5): each step
+        // at least halves estimated bitrate, skipping 1600x896, 960x540, 864x480.
+        assert_eq!(rungs.len(), 3, "{rungs:?}");
+        assert_eq!((rungs[0].width, rungs[0].height), (1920, 1080));
+        assert_eq!((rungs[1].width, rungs[1].height), (1280, 720));
+        assert_eq!((rungs[2].width, rungs[2].height), (800, 448));
+
+        // When starting near the bottom (864x480 ~= 30.09 Mbit/s with 31 Mbit/s
+        // left), no compressed mode halves it, so it jumps straight to the
+        // smallest MJPEG (640x360) instead of inching to 800x448 or 640x480.
+        let low_plan = plan_camera_modes(&CameraPlanRequest {
+            camera_id: "cam-3".into(),
+            topology: usb2_topology("xhci-14"),
+            canvas: (1920, 1080),
+            scene_box: None,
+            crop_fraction: 1.0,
+            target_fps: 30,
+            available_modes: c920_modes,
+            bucket_peers: vec![
+                BucketPeer {
+                    camera_id: "cam-1".into(),
+                    reserved_mbps: Some(110.0),
+                    full_mode_mbps: 110.0,
+                },
+                BucketPeer {
+                    camera_id: "cam-2".into(),
+                    reserved_mbps: Some(139.0),
+                    full_mode_mbps: 110.0,
+                },
+            ],
+        });
+        let PlannedCameraMode::Planned { rungs, .. } = low_plan else {
+            panic!("expected Planned");
+        };
+        assert_eq!((rungs[0].width, rungs[0].height), (864, 480));
+        assert_eq!((rungs[1].width, rungs[1].height), (640, 360));
+    }
+
+    #[test]
+    fn failed_reservation_never_bumps_revision_and_stale_token_cannot_release_newer_session() {
+        // G13dw M4b blocker 3 & note 2: two cameras failing before frame 1
+        // must not wake each other in a loop; an old guard dropping late must
+        // not release a newer session on the same slot.
+        let table = Arc::new(BucketReservationTable::new());
+        let topo = usb2_topology("xhci-14");
+        let modes = vec![CameraModeSpec {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            format: CameraPixelFormat::Mjpeg,
+        }];
+
+        let rev0 = table.revision();
+        let (_, guard_a) = table.plan_and_reserve(
+            1,
+            "cam-a".into(),
+            topo.clone(),
+            (1280, 720),
+            None,
+            1.0,
+            30,
+            modes.clone(),
+            vec![],
+        );
+        // Never delivered a frame -> drop must NOT bump revision.
+        drop(guard_a);
+        assert_eq!(table.revision(), rev0);
+        assert!(!table.has_reservation(1));
+
+        // Delivered a frame -> drop MUST bump revision.
+        let (_, guard_b) = table.plan_and_reserve(
+            2,
+            "cam-b".into(),
+            topo.clone(),
+            (1280, 720),
+            None,
+            1.0,
+            30,
+            modes.clone(),
+            vec![],
+        );
+        guard_b.as_ref().unwrap().mark_delivered();
+        drop(guard_b);
+        assert_eq!(table.revision(), rev0 + 1);
+
+        // Stale token on slot 3 cannot release a newer reservation on slot 3.
+        let (_, stale_guard) = table.plan_and_reserve(
+            3,
+            "cam-c-old".into(),
+            topo.clone(),
+            (1280, 720),
+            None,
+            1.0,
+            30,
+            modes.clone(),
+            vec![],
+        );
+        let (_, fresh_guard) = table.plan_and_reserve(
+            3,
+            "cam-c-new".into(),
+            topo,
+            (1280, 720),
+            None,
+            1.0,
+            30,
+            modes,
+            vec![],
+        );
+        fresh_guard.as_ref().unwrap().mark_delivered();
+        let rev_before_stale_drop = table.revision();
+        drop(stale_guard);
+        assert!(table.has_reservation(3));
+        assert_eq!(table.revision(), rev_before_stale_drop);
+        drop(fresh_guard);
+        assert!(!table.has_reservation(3));
+        assert_eq!(table.revision(), rev_before_stale_drop + 1);
+    }
+
+    #[test]
+    fn topology_cache_merge_preserves_transiently_missing_cameras() {
+        // G13dw M4b note 5: a single listing missing a camera keeps its entry.
+        let cache = TopologyCache::new();
+        cache.merge(HashMap::from([
+            ("cam-1".to_string(), usb2_topology("xhci-1")),
+            ("cam-2".to_string(), usb3_topology("xhci-2", 5_000)),
+        ]));
+        cache.merge(HashMap::from([(
+            "cam-1".to_string(),
+            usb2_topology("xhci-1"),
+        )]));
+        assert_eq!(
+            cache.get_or_unknown("cam-2"),
+            usb3_topology("xhci-2", 5_000)
         );
     }
 }

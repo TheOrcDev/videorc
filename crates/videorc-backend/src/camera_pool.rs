@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, TryLockError};
 
 use crate::compositor::CamerasInUse;
+#[cfg(any(target_os = "macos", test))]
+use crate::preview_camera::pause_ready_camera_usb_full;
 use crate::preview_camera::{
     CameraEntryView, PreviewCameraRuntime, PreviewCameraSlot, PreviewCameraStartKey,
     apply_ready_camera_background, camera_entry_view, camera_slot_is_busy, close_ready_camera,
@@ -1177,6 +1179,17 @@ fn macos_zero_frame_action(
     topology: &crate::camera_topology::CameraBusTopology,
     open_peer_ids: &[String],
 ) -> MacOsZeroFrameAction {
+    // Only act on known USB 1/2 shared buckets: USB 3 HDMI capture cards with
+    // no signal must stay open and wait (G13dw M4b blocker 4).
+    if !matches!(
+        topology,
+        crate::camera_topology::CameraBusTopology::Usb {
+            side: crate::camera_topology::UsbSide::Usb1 | crate::camera_topology::UsbSide::Usb2,
+            ..
+        }
+    ) {
+        return MacOsZeroFrameAction::None;
+    }
     if !view.active
         || view.starting
         || view.unplugged
@@ -1189,7 +1202,13 @@ fn macos_zero_frame_action(
     {
         return MacOsZeroFrameAction::None;
     }
-    if view.macos_warmup_rung_offset < crate::camera_topology::MAX_BUS_FULL_STEP_DOWNS {
+    let max_step_downs = if view.planned_rung_count > 0 {
+        crate::camera_topology::MAX_BUS_FULL_STEP_DOWNS
+            .min(view.planned_rung_count.saturating_sub(1))
+    } else {
+        crate::camera_topology::MAX_BUS_FULL_STEP_DOWNS
+    };
+    if view.macos_warmup_rung_offset < max_step_downs {
         return MacOsZeroFrameAction::StepDown(view.macos_warmup_rung_offset + 1);
     }
     match crate::camera_topology::classify_bus_full_start_failure(
@@ -1204,10 +1223,10 @@ fn macos_zero_frame_action(
     }
 }
 
-/// Plan 279 M4 (macOS): steps down a shared-USB session that acked `Live` but
-/// delivered zero frames within `MACOS_USB_WARMUP_TIMEOUT`, strictly before
-/// frame 1 (never restarting an on-air camera that has delivered frames or
-/// while a recording/stream holds an output).
+/// Plan 279 M4 (macOS): steps down a shared-USB-2 ready session that acked
+/// `Live` but delivered zero frames within `MACOS_USB_WARMUP_TIMEOUT`,
+/// strictly before frame 1 (never touching the main camera or any camera
+/// currently on air).
 async fn maybe_step_down_macos_zero_frame(
     state: &AppState,
     key: &SourceKey,
@@ -1223,8 +1242,9 @@ async fn maybe_step_down_macos_zero_frame(
     }
     #[cfg(target_os = "macos")]
     {
-        // Never restart a main camera on air while a recording/stream is active.
-        if is_main && on_air && state.recording.try_lock().is_ok_and(|r| r.is_some()) {
+        // Never kill or mark Failed the main camera or an on-air camera
+        // (G13dw M4b blocker 4).
+        if is_main || on_air {
             return false;
         }
         let topology = state.camera_topology_for(&key.id);
@@ -1243,14 +1263,7 @@ async fn maybe_step_down_macos_zero_frame(
                 true
             }
             MacOsZeroFrameAction::MarkUsbFull(reason) => {
-                close_ready_camera(state, camera).await;
-                let revision = state.camera_reservations.revision();
-                let mut slot = camera.lock().await;
-                slot.status.state = PreviewCameraState::Failed;
-                slot.status.camera_id = Some(key.id.clone());
-                slot.bandwidth_reason = Some(reason);
-                slot.usb_full_revision = Some(revision);
-                true
+                pause_ready_camera_usb_full(state, camera, key.id.clone(), reason).await
             }
         }
     }
@@ -2609,6 +2622,7 @@ mod tests {
             bandwidth_full_mode: None,
             usb_full_revision: None,
             macos_warmup_rung_offset: 0,
+            planned_rung_count: 0,
         }
     }
 
@@ -2909,13 +2923,22 @@ mod tests {
         assert!(!needs_reopening(&key(1), false, &stalled_usb_full, 7));
         assert!(needs_reopening(&key(1), false, &stalled_usb_full, 8));
 
-        // macOS zero-frame warm-up: steps down twice before frame 1, then UsbFull
-        // on known USB bucket, and NEVER fires after frame 1 arrives.
+        // macOS zero-frame warm-up: steps down up to min(2, planned_rung_count - 1)
+        // before frame 1 on USB 1/2, then UsbFull; NEVER touches USB 3 capture cards
+        // (no HDMI signal) or unknown buckets, and NEVER fires after frame 1 arrives.
         let topo = shared_usb2_topology();
+        let usb3_topo = crate::camera_topology::CameraBusTopology::Usb {
+            controller_id: "xhci-usb3-card".to_string(),
+            side: crate::camera_topology::UsbSide::Usb3,
+            link_speed_mbps: Some(5000),
+            port_path: Some("2-1".to_string()),
+            root_hub: Some("usb2".to_string()),
+        };
         let peers = vec!["cam-1".to_string()];
         let mut zero_frame = view(PreviewCameraState::Live, None);
         zero_frame.live_for = Some(MACOS_USB_WARMUP_TIMEOUT);
         zero_frame.status.frames_captured = 0;
+        zero_frame.planned_rung_count = 3;
         assert_eq!(
             macos_zero_frame_action(&zero_frame, &topo, &peers),
             MacOsZeroFrameAction::StepDown(1)
@@ -2933,7 +2956,27 @@ mod tests {
                 suspected: true,
             })
         );
-        // Unknown bucket withholds UsbFull after step 2.
+        // A single-rung camera must NOT reopen twice at the same size (G13dw note 4).
+        let mut single_rung = view(PreviewCameraState::Live, None);
+        single_rung.live_for = Some(MACOS_USB_WARMUP_TIMEOUT);
+        single_rung.status.frames_captured = 0;
+        single_rung.planned_rung_count = 1;
+        assert_eq!(
+            macos_zero_frame_action(&single_rung, &topo, &peers),
+            MacOsZeroFrameAction::MarkUsbFull(PoolCameraReason::UsbFull {
+                other_camera_ids: peers.clone(),
+                suspected: true,
+            })
+        );
+        // USB 3 capture card with no HDMI signal stays open and waits (G13dw blocker 4).
+        let mut usb3_zero = view(PreviewCameraState::Live, None);
+        usb3_zero.live_for = Some(MACOS_USB_WARMUP_TIMEOUT);
+        usb3_zero.status.frames_captured = 0;
+        assert_eq!(
+            macos_zero_frame_action(&usb3_zero, &usb3_topo, &peers),
+            MacOsZeroFrameAction::None
+        );
+        // Unknown bucket withholds UsbFull and step-downs.
         assert_eq!(
             macos_zero_frame_action(
                 &zero_frame,
@@ -2950,5 +2993,81 @@ mod tests {
             macos_zero_frame_action(&after_frame_one, &topo, &peers),
             MacOsZeroFrameAction::None
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pause_ready_camera_usb_full_waits_for_stop_supervisor_and_leaves_main_alone() {
+        let state = test_state();
+        let topo = shared_usb2_topology();
+        for n in [1, 2] {
+            state
+                .camera_topology
+                .insert(numbered_fixture_device_id(n), topo.clone());
+        }
+
+        let mut cam1_start = show(1);
+        cam1_start.video = video_1080p();
+        start_preview_camera(state.clone(), cam1_start).await;
+        let main_slot = entry(&state, 1);
+
+        let cam2_slot = new_entry();
+        {
+            let mut entries = state.cameras.lock();
+            entries.beside.insert(
+                key(2),
+                BesideCamera::new(Arc::clone(&cam2_slot), Reopen::default()),
+            );
+        }
+        let mut cam2_start = show(2);
+        cam2_start.video = video_1080p();
+        start_ready_camera(&state, &cam2_slot, cam2_start)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !camera_entry_view(&cam2_slot).await.active && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(camera_entry_view(&cam2_slot).await.active);
+
+        let reason = PoolCameraReason::UsbFull {
+            other_camera_ids: vec![numbered_fixture_device_id(1)],
+            suspected: true,
+        };
+
+        // Main camera must NEVER be marked Failed by pause_ready_camera_usb_full.
+        assert!(
+            !pause_ready_camera_usb_full(
+                &state,
+                &main_slot,
+                numbered_fixture_device_id(1),
+                reason.clone(),
+            )
+            .await
+        );
+        assert!(camera_entry_view(&main_slot).await.active);
+
+        // Ready camera waits for stop supervisor teardown, drops its
+        // reservation, and holds Failed + UsbFull at the post-teardown revision.
+        assert!(
+            pause_ready_camera_usb_full(
+                &state,
+                &cam2_slot,
+                numbered_fixture_device_id(2),
+                reason.clone(),
+            )
+            .await
+        );
+        let cam2_slot_id = crate::preview_camera::camera_slot_id(&cam2_slot);
+        assert!(!state.camera_reservations.has_reservation(cam2_slot_id));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let paused_view = camera_entry_view(&cam2_slot).await;
+        let rev_after = state.camera_reservations.revision();
+        assert_eq!(paused_view.status.state, PreviewCameraState::Failed);
+        assert_eq!(paused_view.bandwidth_reason, Some(reason));
+        assert_eq!(paused_view.usb_full_revision, Some(rev_after));
+        assert!(usb_full_paused(rev_after, &paused_view));
+
+        crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 }

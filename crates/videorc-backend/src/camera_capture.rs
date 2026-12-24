@@ -264,7 +264,7 @@ pub fn list_native_cameras() -> NativeCameraDevices {
             }
         }
     }
-    global_topology_cache().replace_all(topologies);
+    global_topology_cache().merge(topologies);
     // No camera found is no warning (see `media_foundation_camera_list`):
     // Sources would say it couldn't check every device.
     NativeCameraDevices {
@@ -866,7 +866,7 @@ mod windows_native {
                 }
             }
         }
-        crate::camera_topology::global_topology_cache().replace_all(topologies);
+        crate::camera_topology::global_topology_cache().merge(topologies);
         Ok(devices)
     }
 
@@ -1727,7 +1727,7 @@ mod macos {
             );
             topologies.insert(native_camera_device_id(&entry.unique_id), topo);
         }
-        crate::camera_topology::global_topology_cache().replace_all(topologies);
+        crate::camera_topology::global_topology_cache().merge(topologies);
 
         macos_cameras_from_avfoundation(entries, permission)
     }
