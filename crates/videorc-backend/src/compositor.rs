@@ -8423,6 +8423,11 @@ impl CompositorRuntime {
                         .and_then(|snapshot| snapshot.selected_sources.as_ref())
                         .and_then(|selected| selected.camera_id.clone()),
                 )
+                // Into or out of its close-up the camera itself goes on.
+                .filter(|(_, camera_id)| {
+                    let next = edit.primary.selected_sources.as_ref();
+                    next.and_then(|selected| selected.camera_id.as_ref()) != Some(camera_id)
+                })
                 .map(|(stores, camera_id)| IsoCamera {
                     camera_id,
                     take: Arc::clone(&stores.batches),

@@ -191,7 +191,7 @@ fn band_width(store: &CompositorFrameStore) -> f64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_close_up_reaches_every_output_on_one_tick_but_never_the_camera_file() {
-    let (state, first, _) = two_cameras_on_air().await;
+    let (state, first, second) = two_cameras_on_air().await;
     let outputs = outputs(&state).await;
     let mut sources = CompositorLiveSources::default();
     let mut cache = CompositorRenderCache::refresh_initial(&state).await;
@@ -207,10 +207,10 @@ async fn a_close_up_reaches_every_output_on_one_tick_but_never_the_camera_file()
         offset_y: 0,
     };
     for round in 0..6 {
-        let (close_up, zoom) = if round % 2 == 0 {
-            (Some(close), 1.25)
+        let (close_up, zoom, before) = if round % 2 == 0 {
+            (Some(close), 1.25, 1.0)
         } else {
-            (None, 1.0)
+            (None, 1.0, 1.25)
         };
         crate::camera_cut::cut_to(&state, &first, close_up)
             .await
@@ -221,9 +221,12 @@ async fn a_close_up_reaches_every_output_on_one_tick_but_never_the_camera_file()
             sequence += 1;
             tick(&state, sequence, &mut sources, &mut cache);
             now = widths();
-            if (now[0] / wide[0] - zoom).abs() < 0.05 {
+            let shown = now[0] / wide[0];
+            if (shown - zoom).abs() < 0.05 {
                 break;
             }
+            // A cut, not a glide.
+            assert!((shown - before).abs() < 0.05, "round {round}: {shown}");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         for (name, now, wide, zoom) in [
@@ -239,6 +242,15 @@ async fn a_close_up_reaches_every_output_on_one_tick_but_never_the_camera_file()
         }
         assert_eq!(camera_in(&outputs.program), Some(1), "round {round}");
     }
+    // The Camera file keeps a camera only once a cut took it off air.
+    assert!(state.compositor.lock().await.iso_camera_id().is_none());
+    crate::camera_cut::cut_to(&state, &second, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.compositor.lock().await.iso_camera_id(),
+        Some(first.as_str())
+    );
     crate::preview_camera::shutdown_preview_camera(&state).await;
 }
 
