@@ -1077,6 +1077,7 @@ mod tests {
         coordinator.start(
             "session".into(),
             SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:1".into()),
                 window_id: None,
                 camera_id: Some("camera:A".into()),
@@ -1110,6 +1111,7 @@ mod tests {
         coordinator.start(
             "session".into(),
             SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -1166,6 +1168,7 @@ mod tests {
         owner.start(
             "session".into(),
             SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -1220,6 +1223,7 @@ mod tests {
     fn visual_intent_commits_capture_tuple_and_off_without_reverting_newer_microphone() {
         let mut owner = coordinator();
         let picked = SourceSelection {
+            cameras: Vec::new(),
             camera_id: Some("camera:A".into()),
             screen_id: Some("screen:A".into()),
             window_id: None,
@@ -1239,6 +1243,7 @@ mod tests {
             (None, None, None, false),
         ] {
             let selected = SourceSelection {
+                cameras: Vec::new(),
                 camera_id: camera.map(str::to_owned),
                 screen_id: screen.map(str::to_owned),
                 window_id: window.map(str::to_owned),

@@ -1590,6 +1590,7 @@ fn source_edit_camera_none_round_trip_preserves_every_scene_field_on_both_legs()
     use crate::live_source_switch::SourceKind;
     let mut primary = snapshot(SceneSourceKind::Camera);
     primary.selected_sources = Some(crate::protocol::SourceSelection {
+        cameras: Vec::new(),
         camera_id: Some("camera:A".into()),
         screen_id: None,
         window_id: None,
@@ -1613,6 +1614,7 @@ fn source_edit_camera_none_round_trip_preserves_every_scene_field_on_both_legs()
         auxiliary: Some(auxiliary),
     };
     let mut sources = crate::protocol::SourceSelection {
+        cameras: Vec::new(),
         camera_id: None,
         screen_id: None,
         window_id: None,
@@ -1672,6 +1674,7 @@ fn source_edit_inserts_only_a_never_created_camera_slot_and_keeps_auxiliary_dema
         auxiliary: Some(auxiliary),
     };
     let sources = crate::protocol::SourceSelection {
+        cameras: Vec::new(),
         camera_id: Some("camera:B".into()),
         screen_id: Some("screen:fixture".into()),
         window_id: None,
@@ -1717,6 +1720,7 @@ fn source_edit_inserts_missing_capture_only_where_the_existing_layout_admits_it(
         auxiliary: Some(auxiliary),
     };
     let sources = crate::protocol::SourceSelection {
+        cameras: Vec::new(),
         camera_id: base.device_id.clone(),
         screen_id: Some("screen:B".into()),
         window_id: None,
@@ -1756,6 +1760,7 @@ fn camera_only_initial_none_never_reveals_retained_screen_after_round_trip() {
         primary.layout.layout_preset = preset;
         primary.layout.arrangement_mode = crate::protocol::ArrangementMode::Preset;
         let mut sources = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             camera_id: None,
             screen_id: Some("screen:retained".into()),
             window_id: None,
@@ -1927,6 +1932,7 @@ async fn source_edit_publication_refuses_stale_camera_and_failed_auxiliary_outpu
             .await
             .unwrap();
         let selected = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             camera_id: Some("camera:B".into()),
             screen_id: None,
             window_id: None,
@@ -2159,6 +2165,7 @@ async fn source_edit_takeover_pixels_do_not_prove_hidden_capture_and_clear_revea
         coordinator.start(
             "proof".into(),
             crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 camera_id: None,
                 screen_id: Some("screen:fixture".into()),
                 window_id: None,

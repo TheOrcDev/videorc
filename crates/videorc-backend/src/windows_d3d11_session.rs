@@ -655,9 +655,13 @@ pub(crate) enum WindowsD3d11SessionSelection {
     NaturalFallback(WindowsD3d11NaturalFallback),
 }
 
+/// The session draws one camera, until plan 279 M10.
+pub(crate) const TWO_CAMERAS_FEATURE: &str = "two-cameras";
+
 /// The visible layers of a requested scene the D3D11 scene plan cannot draw
 /// (#1067). The plan maps the background (picture or live), the image
-/// takeover, and screen and camera sources; a visible test pattern would be
+/// takeover, and screen and camera sources; a second camera would show the
+/// first one's picture, a visible test pattern would be
 /// skipped and a window source would be drawn from the display, so either
 /// keeps the session on the compositor that draws them.
 pub(crate) fn windows_d3d11_unmapped_scene_features(
@@ -676,6 +680,13 @@ pub(crate) fn windows_d3d11_unmapped_scene_features(
     }
     if visible(SceneSourceKind::Window) {
         features.push("window-source");
+    }
+    let cameras = scene
+        .sources
+        .iter()
+        .filter(|source| source.visible && source.kind == SceneSourceKind::Camera);
+    if cameras.count() > 1 {
+        features.push(TWO_CAMERAS_FEATURE);
     }
     features
 }
@@ -4552,6 +4563,7 @@ mod runtime {
         let mut layout = crate::protocol::default_layout_settings();
         layout.camera_fit = crate::protocol::CameraFit::Fill;
         let confirmed = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -4737,6 +4749,7 @@ mod runtime {
         });
         let layout = crate::protocol::default_layout_settings();
         let confirmed = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:dxgi:00000000000003f1:2".into()),
             window_id: None,
             camera_id: None,
@@ -5554,6 +5567,7 @@ mod runtime {
             camera: None,
             capture: None,
             confirmed: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen-1".into()),
                 window_id: None,
                 camera_id: None,
@@ -5864,6 +5878,7 @@ mod runtime {
         )
         .await;
         let confirmed = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             camera_id: Some("camera:A".into()),
             screen_id: None,
             window_id: None,
@@ -5979,6 +5994,7 @@ mod runtime {
         state.live_source_switch.lock().unwrap().start(
             "session".into(),
             crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 camera_id: Some(first.clone()),
                 screen_id: None,
                 window_id: None,
@@ -6068,6 +6084,7 @@ mod runtime {
         )
         .await;
         let requested = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             camera_id: Some("camera:A".into()),
             screen_id: None,
             window_id: None,
@@ -7346,6 +7363,14 @@ mod tests {
             .push(source(SceneSourceKind::TestPattern, false));
         scene.sources.push(source(SceneSourceKind::Window, false));
         assert!(windows_d3d11_unmapped_scene_features(&scene).is_empty());
+
+        // The session draws one camera (plan 279 M5, until M10).
+        scene.sources.push(source(SceneSourceKind::Camera, true));
+        assert_eq!(
+            windows_d3d11_unmapped_scene_features(&scene),
+            [TWO_CAMERAS_FEATURE]
+        );
+        scene.sources.pop();
 
         // A visible layer the plan cannot draw is named, never dropped.
         scene

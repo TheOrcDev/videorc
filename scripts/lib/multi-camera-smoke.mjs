@@ -43,6 +43,52 @@ export function cameraInColour([red, green, blue], tolerance = 40) {
   return index < 0 ? null : index + 1
 }
 
+/** The size `scenePointFilter` reads a frame at, RGB. */
+export const SCENE_SAMPLE = Object.freeze({ width: 64, height: 36 })
+const SCENE_SAMPLE_BYTES = SCENE_SAMPLE.width * SCENE_SAMPLE.height * 3
+
+/** The whole frame, small, for scenes with more than one camera. */
+export function scenePointFilter() {
+  return `[0:v]scale=${SCENE_SAMPLE.width}:${SCENE_SAMPLE.height}:flags=area,format=rgb24[out]`
+}
+
+/**
+ * Which layout each frame of `scenePointFilter`'s bytes shows, as runs. A
+ * layout is `{ name, points: [[x, y, camera], …] }`, points as fractions of
+ * the frame; a frame that is none of them is `null`.
+ */
+export function layoutRuns(bytes, layouts) {
+  if (bytes.length % SCENE_SAMPLE_BYTES !== 0) {
+    throw new Error(`${bytes.length} bytes is not a whole number of scene samples.`)
+  }
+  const cameraAt = (frame, [x, y]) => {
+    const column = Math.floor(x * SCENE_SAMPLE.width)
+    const row = Math.floor(y * SCENE_SAMPLE.height)
+    const at = frame + (row * SCENE_SAMPLE.width + column) * 3
+    return cameraInColour([bytes[at], bytes[at + 1], bytes[at + 2]])
+  }
+  const runs = []
+  for (let frame = 0; frame < bytes.length; frame += SCENE_SAMPLE_BYTES) {
+    const name =
+      layouts.find(({ points }) => points.every((point) => cameraAt(frame, point) === point[2]))
+        ?.name ?? null
+    if (runs.at(-1)?.name === name) runs.at(-1).frames += 1
+    else runs.push({ name, start: frame / SCENE_SAMPLE_BYTES, frames: 1 })
+  }
+  return runs
+}
+
+/** Each layout in order, one straight after the other. */
+export function assessLayoutRuns(runs, order) {
+  const shown = [...runs]
+  // Before the first camera frame a file may open on black.
+  while (shown[0]?.name === null) shown.shift()
+  const names = shown.map((run) => run.name)
+  return JSON.stringify(names) === JSON.stringify(order)
+    ? []
+    : [`it shows ${JSON.stringify(shown)}, expected ${JSON.stringify(order)}`]
+}
+
 /** Every frame of `frameReaderFilter`'s bytes: `{ camera, counter }`. */
 export function readFrames(bytes) {
   if (bytes.length % FRAME_SAMPLE_BYTES !== 0) {

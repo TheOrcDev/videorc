@@ -2427,6 +2427,7 @@ mod tests {
         StartSessionParams {
             replay: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:1".into()),
                 window_id: None,
                 camera_id: Some("camera:1".into()),

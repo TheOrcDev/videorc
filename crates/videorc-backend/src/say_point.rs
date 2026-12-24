@@ -1705,6 +1705,7 @@ mod tests {
 
     fn selection() -> SourceSelection {
         SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:screencapturekit:1".into()),
             window_id: None,
             camera_id: None,

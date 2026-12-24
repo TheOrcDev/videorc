@@ -13,6 +13,11 @@
 //           starts on the same camera frame in both. A cut to a camera that
 //           is not ready is refused with its code.
 //
+//   --layouts  (M5) one recording that starts in Dual split and goes to
+//           Picture in picture and to a Freeform scene with three cameras.
+//           Every frame shows each camera's colour in its own box, and
+//           nothing else in between.
+//
 // Without a flag it runs every step. Fixture cameras only: it never opens a
 // real one, and nothing goes live.
 import assert from 'node:assert/strict'
@@ -27,18 +32,21 @@ import { launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import {
   assessCutOutput,
+  assessLayoutRuns,
   assessPoolRecording,
   assessReadyCameras,
   assessSameFrameCuts,
   frameReaderFilter,
+  layoutRuns,
   numberedFixtureCameraId,
-  readFrames
+  readFrames,
+  scenePointFilter
 } from './lib/multi-camera-smoke.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
-const STEPS = { pool: poolStep, cut: cutStep }
+const STEPS = { pool: poolStep, cut: cutStep, layouts: layoutsStep }
 const { values: flags } = parseArgs({
   options: Object.fromEntries(Object.keys(STEPS).map((name) => [name, { type: 'boolean' }]))
 })
@@ -175,6 +183,64 @@ async function cutStep(app) {
   }
 }
 
+async function layoutsStep(app) {
+  const [main, second, third] = cameraIds
+  await readyCameras(app, [main, second, third])
+  const session = await startSession(
+    app,
+    main,
+    {},
+    { cameras: [second], layoutPreset: 'dual-split' }
+  )
+  await sleep(3000)
+  const inset = await showCameras(app, main, [second], { layoutPreset: 'camera-pip' })
+  await sleep(3000)
+  const box = (x) => ({ x, y: 0.55, width: 0.4, height: 0.4 })
+  await showCameras(app, main, [second, third], {
+    layoutPreset: 'dual-split',
+    arrangementMode: 'freeform',
+    sourceTransformOverrides: {
+      'source:camera': { x: 0, y: 0, width: 1, height: 1 },
+      [`source:camera:${second}`]: box(0.05),
+      [`source:camera:${third}`]: box(0.55)
+    }
+  })
+  await sleep(3000)
+  const recording = await stopSession(app, session)
+  // The plain colour of an inset is above its middle; the fixtures' code
+  // strip is just under it.
+  const { transform } = inset.scene.sources[1]
+  const insetPoint = [transform.x + transform.width / 2, transform.y + transform.height * 0.25, 2]
+  const layouts = [
+    {
+      name: 'dual-split',
+      points: [
+        [0.25, 0.2, 1],
+        [0.75, 0.2, 2],
+        [0.25, 0.72, 1],
+        [0.75, 0.72, 2]
+      ]
+    },
+    { name: 'camera-pip', points: [[0.25, 0.2, 1], [0.75, 0.2, 1], [0.25, 0.72, 1], insetPoint] },
+    {
+      name: 'freeform',
+      points: [
+        [0.25, 0.2, 1],
+        [0.75, 0.2, 1],
+        [0.25, 0.72, 2],
+        [0.75, 0.72, 3]
+      ]
+    }
+  ]
+  const runs = layoutRuns(decodeVideo(recording, scenePointFilter()), layouts)
+  const failures = assessLayoutRuns(
+    runs,
+    layouts.map((layout) => layout.name)
+  )
+  assert.deepEqual(failures, [], failures.join('\n'))
+  return { recording, runs }
+}
+
 /** FFmpeg as the ingest: it takes one publisher on this machine only. */
 function startReceiver(url, path) {
   const child = spawn(
@@ -249,7 +315,12 @@ async function readyCameras(app, ids) {
   }
 }
 
-async function startSession(app, cameraId, output = {}) {
+async function startSession(
+  app,
+  cameraId,
+  output = {},
+  { cameras = [], layoutPreset = 'camera-only' } = {}
+) {
   await app.call('preview.camera.start', {
     sources: sourcesFor(cameraId),
     layout: layoutFor('camera-only'),
@@ -263,8 +334,8 @@ async function startSession(app, cameraId, output = {}) {
     { timeoutMs }
   )
   const started = await app.call('session.start', {
-    sources: sourcesFor(cameraId),
-    layout: layoutFor('camera-only'),
+    sources: { ...sourcesFor(cameraId), cameras },
+    layout: layoutFor(layoutPreset),
     output: {
       recordEnabled: true,
       streamEnabled: false,
@@ -301,17 +372,29 @@ function showScene(app, cameraId, layoutPreset, testPattern) {
   })
 }
 
+function showCameras(app, cameraId, cameras, layout) {
+  return app.call('scene.layout.apply_live', {
+    sources: { ...sourcesFor(cameraId), cameras },
+    layout: { ...layoutFor(layout.layoutPreset), ...layout },
+    video
+  })
+}
+
 function readVideo(path) {
+  return readFrames(decodeVideo(path, frameReaderFilter()))
+}
+
+function decodeVideo(path, filter) {
   const decoded = spawnSync(
     ffmpegPath,
     ['-hide_banner', '-loglevel', 'error', '-i', path].concat(
-      ['-filter_complex', frameReaderFilter(), '-map', '[out]', '-fps_mode', 'passthrough'],
+      ['-filter_complex', filter, '-map', '[out]', '-fps_mode', 'passthrough'],
       ['-f', 'rawvideo', 'pipe:1']
     ),
     { maxBuffer: 256 * 1024 * 1024 }
   )
   assert.equal(decoded.status, 0, `ffmpeg could not read ${path}: ${decoded.stderr}`)
-  return readFrames(decoded.stdout)
+  return decoded.stdout
 }
 
 function sourcesFor(cameraId) {

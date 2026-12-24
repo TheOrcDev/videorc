@@ -4509,6 +4509,7 @@ async fn begin_forced_screen_restart(
         };
         let params = PreviewScreenStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id,
                 window_id,
                 camera_id: None,
@@ -4628,6 +4629,7 @@ async fn begin_failed_screen_recovery_retry(
         };
         let params = PreviewScreenStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id,
                 window_id,
                 camera_id: None,
@@ -13200,6 +13202,7 @@ mod tests {
     fn screen_params(screen_id: Option<&str>, window_id: Option<&str>) -> PreviewScreenStartParams {
         PreviewScreenStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: screen_id.map(str::to_string),
                 window_id: window_id.map(str::to_string),
                 camera_id: None,

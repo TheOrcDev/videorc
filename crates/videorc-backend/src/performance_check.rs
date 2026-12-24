@@ -1357,6 +1357,7 @@ fn forced_failure_above_height() -> Option<u32> {
 fn benchmark_session_params(video: &VideoSettings, directory: &Path) -> StartSessionParams {
     StartSessionParams {
         sources: SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,

@@ -2099,6 +2099,7 @@ impl Database {
         )?;
         if let Some((show, room)) = active {
             let sources = SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -2280,6 +2281,7 @@ impl Database {
             container: None,
             stream_preset: Some("stream-safe-1080p30".to_string()),
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -2333,6 +2335,7 @@ impl Database {
         )?;
         let recorded: SourceSelection = serde_json::from_str(&sources_json)?;
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: recorded.screen_id.or_else(|| joined.screen_id.clone()),
             window_id: recorded.window_id.or_else(|| joined.window_id.clone()),
             camera_id: recorded.camera_id.or_else(|| joined.camera_id.clone()),
@@ -11244,6 +11247,10 @@ pub fn session_scene_label(
             crate::protocol::LayoutPreset::VerticalScreenCamera => "Vertical · Screen + Camera",
             crate::protocol::LayoutPreset::VerticalScreenOnly => "Vertical · Screen only",
             crate::protocol::LayoutPreset::VerticalCameraOnly => "Vertical · Camera only",
+            crate::protocol::LayoutPreset::DualSplit => "Dual split",
+            crate::protocol::LayoutPreset::CameraPip => "Picture in picture",
+            crate::protocol::LayoutPreset::VerticalDualSplit => "Vertical · Dual split",
+            crate::protocol::LayoutPreset::VerticalCameraPip => "Vertical · Picture in picture",
         }
         .to_string(),
     )
@@ -12767,6 +12774,7 @@ mod tests {
     fn scene_labels_say_what_was_recorded_when_a_source_was_off() {
         use crate::protocol::{LayoutPreset, SourceSelection};
         let sources = |screen: bool, window: bool, camera: bool| SourceSelection {
+            cameras: Vec::new(),
             screen_id: screen.then(|| "screen:portal:monitor".to_string()),
             window_id: window.then(|| "window:portal:window".to_string()),
             camera_id: camera.then(|| "camera:1".to_string()),
@@ -12815,6 +12823,7 @@ mod tests {
     fn w50_a_voice_take_joined_by_a_camera_then_a_screen_names_both() {
         use crate::protocol::{LayoutPreset, SourceSelection};
         let voice = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -12884,6 +12893,7 @@ mod tests {
     fn w50_a_take_with_no_camera_and_no_screen_is_a_voice_take() {
         use crate::protocol::{LayoutPreset, SourceSelection};
         let voice = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -14615,6 +14625,7 @@ mod tests {
             container: Some("mkv".to_string()),
             stream_preset: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:avfoundation:1".to_string()),
                 window_id: None,
                 camera_id: None,
@@ -14622,6 +14633,7 @@ mod tests {
                 test_pattern: false,
             },
             layout: LayoutSettings {
+                camera_options: Default::default(),
                 layout_preset: LayoutPreset::ScreenCamera,
                 camera_transform_mode: CameraTransformMode::Preset,
                 camera_transform: None,
@@ -14980,6 +14992,7 @@ mod tests {
     #[test]
     fn session_payload_round_trips_through_json() {
         let layout = LayoutSettings {
+            camera_options: Default::default(),
             layout_preset: LayoutPreset::ScreenOnly,
             camera_transform_mode: CameraTransformMode::Preset,
             camera_transform: None,
@@ -15012,6 +15025,7 @@ mod tests {
             camera_chroma_key_edges: Default::default(),
         };
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:avfoundation:1".to_string()),
             window_id: None,
             camera_id: Some("camera:avfoundation:0".to_string()),
