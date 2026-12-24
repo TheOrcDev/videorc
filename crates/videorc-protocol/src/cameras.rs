@@ -84,11 +84,6 @@ pub fn is_other_camera_source_id(source_id: &str) -> bool {
 /// and so is the main camera when the list names it too.
 pub const MAX_OTHER_CAMERAS: usize = 3;
 
-/// A switch into a scene with more than one camera while a Windows session
-/// runs on the media path that draws one. Nothing changes; the session has to
-/// be restarted.
-pub const TWO_CAMERAS_NEED_RESTART_CODE: &str = "two-cameras-need-restart";
-
 /// How one of the scene's other cameras is shown. Its box takes the layout's
 /// value where a field is absent; its picture never does, because a zoom, a
 /// look or a green screen set for the main camera is wrong for another one.

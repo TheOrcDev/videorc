@@ -914,12 +914,19 @@ path.
 **Depends on:** M5.
 **Touches:** `windows_d3d11_session.rs` (N camera inputs in the scene
 plan; "multi-camera" leaves the unmapped list).
+**Decided (2026-12-24):** a session that starts in a scene without a screen
+(Camera only, Dual split, Picture in picture) stays on the CPU path. The
+D3D11 session starts from a display capture, and Videorc never captures a
+screen nobody shows. A session that starts with a screen stays on the D3D11
+path when it switches to those layouts.
 **Done when:** Windows CI tests draw two and four cameras through the
 D3D11 plan; per `AGENTS.md`, process tests 25 times and the full Windows
 suite three times.
 **Prove it:** `pnpm smoke:multi-camera -- --layouts` on a Windows box
-reports the D3D11 media path; `pnpm perf:gpui` better than M5's CPU
-bridge numbers.
+reports the D3D11 media path; there it starts in Screen + Camera, not in
+Dual split, and then goes through the same layouts. `pnpm perf:gpui`
+better than M5's CPU bridge numbers. Both need a PC whose graphics card
+runs the D3D11 path.
 **Out of scope:** ISO on the D3D11 path (#1631).
 
 ## Slice M11 — Crop angles (plan 277 B1)

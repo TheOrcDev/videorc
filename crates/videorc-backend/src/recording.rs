@@ -3683,16 +3683,6 @@ impl ActiveRecording {
 }
 
 impl ActiveRecording {
-    /// The session's picture is drawn by the Windows D3D11 media path, which
-    /// draws one camera until plan 279 M10.
-    pub(crate) fn draws_one_camera(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        let one = self.windows_d3d11_media.is_some();
-        #[cfg(not(target_os = "windows"))]
-        let one = false;
-        one
-    }
-
     /// See the `accepts_banners` field (plan 186 S4).
     pub(crate) fn accepts_banners(&self) -> bool {
         self.accepts_banners
@@ -4755,6 +4745,32 @@ async fn log_startup_scene_cameras(
 struct RecordingStartupSceneLease {
     scene_revision: u64,
     _scene_commit: OwnedMutexGuard<()>,
+}
+
+/// Commits the scene the D3D11 pump draws from its first tick: the app's, or
+/// with other cameras the one the capture config gives, because only a scene
+/// names them (plan 279 M10). Without the commit the pump would start with what
+/// the idle Preview showed. `None`: the pump starts from the layout alone.
+#[cfg(any(target_os = "windows", test))]
+async fn commit_d3d11_startup_scene(
+    state: &AppState,
+    params: &StartSessionParams,
+    active_screen: Option<StreamScreen>,
+) -> Option<RecordingStartupSceneLease> {
+    if params.scene.is_none() && params.sources.cameras.is_empty() {
+        return None;
+    }
+    Some(
+        commit_recording_startup_scene_at_time(
+            state,
+            &requested_session_scene(params),
+            params.layout.clone(),
+            active_screen,
+            u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0),
+            Some(&params.sources),
+        )
+        .await,
+    )
 }
 
 async fn commit_recording_startup_scene_at_time(
@@ -6216,12 +6232,15 @@ async fn start_session_with_timeline(
         let media_mode = windows_d3d11_media_mode;
         let (layout_capability, camera_required) = windows_d3d11_camera_needs(&params);
         let camera_input = if camera_required {
-            preview_camera_frame_source(&state)
-                .await
-                .map(|source| WindowsD3d11CameraInput {
-                    source,
-                    layout: params.layout.clone(),
-                })
+            crate::preview_camera::camera_frame_source_showing(
+                &state,
+                params.sources.camera_id.as_deref(),
+            )
+            .await
+            .map(|source| WindowsD3d11CameraInput {
+                source,
+                layout: params.layout.clone(),
+            })
         } else {
             None
         };
@@ -6248,13 +6267,6 @@ async fn start_session_with_timeline(
             // the Screen and Camera files come from the CPU compositor's ISO
             // legs.
             unsupported_scene_features.push("separate-source-recordings".to_string());
-        }
-        // Plan 279 M5: the D3D11 session draws one camera until M10. A second
-        // ready camera could join the picture mid-session, so it starts where
-        // two can be drawn.
-        if state.cameras.ready_count() > 1 || !params.sources.cameras.is_empty() {
-            unsupported_scene_features
-                .push(crate::windows_d3d11_session::TWO_CAMERAS_FEATURE.to_string());
         }
         // #1067: an explicit scene (a background, or a start from the scene
         // editor) is drawn by the D3D11 scene plan; only the layers it cannot
@@ -6434,24 +6446,14 @@ async fn start_session_with_timeline(
                 // so an idle reload cannot replace it meanwhile.
                 let live_sources =
                     crate::windows_d3d11_session::WindowsLiveSources::new(&state, &session_id);
-                let (_d3d11_startup_scene, live_sources) = match params.scene.as_ref() {
-                    Some(scene) => (
-                        Some(
-                            commit_recording_startup_scene_at_time(
-                                &state,
-                                scene,
-                                params.layout.clone(),
-                                active_screen.clone(),
-                                u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0),
-                                Some(&params.sources),
-                            )
-                            .await,
-                        ),
-                        live_sources
-                            .with_startup_scene(params.sources.clone())
-                            .await,
-                    ),
-                    None => (None, live_sources),
+                let d3d11_startup_lease =
+                    commit_d3d11_startup_scene(&state, &params, active_screen.clone()).await;
+                let live_sources = if d3d11_startup_lease.is_some() {
+                    live_sources
+                        .with_startup_scene(params.sources.clone())
+                        .await
+                } else {
+                    live_sources
                 };
                 // Without the app's scene the pump draws the compositor's own
                 // committed scene, and its camera failure names that side.
@@ -40016,6 +40018,50 @@ mod tests {
             .expect("competing commit should resume after startup proof")
             .expect("competing commit task");
         assert!(committed.scene_revision > 1_000);
+    }
+
+    /// Plan 279 M10: with another camera and no scene from the app, the D3D11
+    /// session starts from the scene its request describes, not from the one
+    /// the idle Preview still had.
+    #[tokio::test]
+    async fn a_d3d11_start_with_two_cameras_replaces_the_idle_preview_scene() {
+        async fn cameras_on_air(state: &AppState) -> Vec<String> {
+            let compositor = state.compositor.lock().await;
+            let edit = compositor.source_render_edit(Instant::now()).unwrap();
+            let sources = edit.scenes().flat_map(|scene| &scene.sources);
+            sources
+                .filter(|source| source.visible && source.kind == SceneSourceKind::Camera)
+                .filter_map(|source| source.device_id.clone())
+                .collect()
+        }
+        let state = test_state();
+        let mut idle = base_params(true, false);
+        idle.layout.layout_preset = LayoutPreset::ScreenOnly;
+        crate::live_layout::commit_scene_with_layout(
+            &state,
+            &requested_session_scene(&idle),
+            idle.layout.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut params = base_params(true, false);
+        params.layout.layout_preset = LayoutPreset::DualSplit;
+        assert!(
+            commit_d3d11_startup_scene(&state, &params, None)
+                .await
+                .is_none(),
+            "one camera and no scene start from the layout alone"
+        );
+        assert_eq!(cameras_on_air(&state).await, [""; 0]);
+
+        params.sources.cameras = vec!["camera:avfoundation:7".to_string()];
+        let lease = commit_d3d11_startup_scene(&state, &params, None).await;
+        assert!(lease.is_some(), "the pump takes the committed scene");
+        let mut shown = cameras_on_air(&state).await;
+        shown.sort();
+        assert_eq!(shown, ["camera:avfoundation:0", "camera:avfoundation:7"]);
     }
 
     #[test]
