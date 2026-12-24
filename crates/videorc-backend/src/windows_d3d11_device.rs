@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Instant;
 
-const WINDOWS_DXGI_SCREEN_PREFIX: &str = "screen:dxgi:";
+use crate::windows_displays::WindowsScreenId;
+
 const D3D11_MAX_TEXTURE_DIMENSION: u32 = 16_384;
 const D3D11_MAX_TEXTURES_PER_FORMAT: usize = 8;
 /// NV12 gets a deeper ceiling than BGRA: a Record encoder queues a time
@@ -33,77 +34,61 @@ impl fmt::Display for DxgiAdapterLuid {
     }
 }
 
+/// The chosen monitor, and the output it was on when a session began. Only the
+/// monitor says which screen to capture: every open looks it up again
+/// (`windows_d3d11_capture::bind_selected_output`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WindowsDxgiOutputSelection {
+    pub(crate) screen: WindowsScreenId,
     pub(crate) adapter_luid: DxgiAdapterLuid,
     pub(crate) output_index: u32,
 }
 
 impl WindowsDxgiOutputSelection {
-    pub(crate) fn parse(screen_id: &str) -> Result<Self, WindowsD3d11Error> {
-        let value = screen_id
-            .strip_prefix(WINDOWS_DXGI_SCREEN_PREFIX)
-            .ok_or_else(|| {
-                WindowsD3d11Error::new(
-                    WindowsD3d11ErrorCode::InvalidScreenId,
-                    "screen ID must use the screen:dxgi: namespace",
-                )
-            })?;
-        let (adapter_luid, output_index) = value.rsplit_once(':').ok_or_else(|| {
-            WindowsD3d11Error::new(
-                WindowsD3d11ErrorCode::InvalidScreenId,
-                "screen ID must contain an adapter LUID and output index",
-            )
+    /// The chosen monitor's output right now.
+    #[cfg(all(target_os = "windows", not(test)))]
+    pub(crate) fn resolve(screen_id: &str) -> Result<Self, WindowsD3d11Error> {
+        let screen = Self::parse_screen(screen_id)?;
+        let display = crate::windows_displays::lookup(screen).map_err(|error| {
+            WindowsD3d11Error::new(WindowsD3d11ErrorCode::OutputNotFound, error.to_string())
         })?;
-        if adapter_luid.len() != 16
-            || !adapter_luid
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(WindowsD3d11Error::new(
-                WindowsD3d11ErrorCode::InvalidScreenId,
-                "adapter LUID must be exactly 16 lowercase hexadecimal digits",
-            ));
-        }
-        let adapter_luid_value = u64::from_str_radix(adapter_luid, 16).map_err(|error| {
-            WindowsD3d11Error::new(
-                WindowsD3d11ErrorCode::InvalidScreenId,
-                format!("adapter LUID could not be parsed: {error}"),
-            )
-        })?;
-        if output_index.is_empty()
-            || !output_index.bytes().all(|byte| byte.is_ascii_digit())
-            || (output_index.len() > 1 && output_index.starts_with('0'))
-        {
-            return Err(WindowsD3d11Error::new(
-                WindowsD3d11ErrorCode::InvalidScreenId,
-                "output index must be canonical unsigned decimal",
-            ));
-        }
-        let output_index = output_index.parse::<u32>().map_err(|error| {
-            WindowsD3d11Error::new(
-                WindowsD3d11ErrorCode::InvalidScreenId,
-                format!("output index could not be parsed: {error}"),
-            )
-        })?;
-        let selection = Self {
-            adapter_luid: DxgiAdapterLuid::from_u64(adapter_luid_value),
-            output_index,
-        };
-        if selection.screen_id() != screen_id {
-            return Err(WindowsD3d11Error::new(
-                WindowsD3d11ErrorCode::InvalidScreenId,
-                "screen ID is not in canonical DXGI form",
-            ));
-        }
-        Ok(selection)
+        Ok(Self {
+            screen,
+            adapter_luid: DxgiAdapterLuid::from_u64(display.adapter_luid),
+            output_index: display.output_index,
+        })
     }
 
-    pub(crate) fn screen_id(self) -> String {
-        format!(
-            "{WINDOWS_DXGI_SCREEN_PREFIX}{}:{}",
-            self.adapter_luid, self.output_index
-        )
+    /// Tests name an output by its numbers; they never open it.
+    #[cfg(any(test, not(target_os = "windows")))]
+    pub(crate) fn resolve(screen_id: &str) -> Result<Self, WindowsD3d11Error> {
+        let screen = Self::parse_screen(screen_id)?;
+        let numbers = screen_id
+            .strip_prefix("screen:dxgi:")
+            .and_then(|value| value.rsplit_once(':'))
+            .and_then(|(luid, index)| {
+                Some((u64::from_str_radix(luid, 16).ok()?, index.parse().ok()?))
+            });
+        let Some((adapter_luid, output_index)) = numbers else {
+            return Err(WindowsD3d11Error::new(
+                WindowsD3d11ErrorCode::OutputNotFound,
+                "the chosen monitor is not attached",
+            ));
+        };
+        Ok(Self {
+            screen,
+            adapter_luid: DxgiAdapterLuid::from_u64(adapter_luid),
+            output_index,
+        })
+    }
+
+    fn parse_screen(screen_id: &str) -> Result<WindowsScreenId, WindowsD3d11Error> {
+        WindowsScreenId::parse(screen_id).ok_or_else(|| {
+            WindowsD3d11Error::new(
+                WindowsD3d11ErrorCode::InvalidScreenId,
+                "screen ID does not name a Windows monitor",
+            )
+        })
     }
 }
 
@@ -2354,9 +2339,9 @@ mod runtime {
                         format!("DXGI adapter {adapter_luid} is software-only"),
                     ));
                 }
-                // Validate the output half of the stable source ID on the same
-                // adapter before creating any D3D resources.
-                // SAFETY: output_index came from the canonical u32 source ID.
+                // The adapter must still have the output. Which monitor is on
+                // it is asked again when the capture opens.
+                // SAFETY: output_index came from DXGI for this monitor.
                 match unsafe { adapter.EnumOutputs(selection.output_index) } {
                     Ok(_) => return Ok(adapter),
                     Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => {
@@ -3860,6 +3845,10 @@ mod runtime {
                 reply,
             })?;
             receive_response(response)
+        }
+
+        pub(crate) const fn adapter_luid(&self) -> DxgiAdapterLuid {
+            self.selection.adapter_luid
         }
 
         pub(crate) fn start_capture(
@@ -6704,6 +6693,36 @@ mod runtime {
         })
     }
 
+    /// A media device on the hardware adapter, else on WARP (Windows CI
+    /// runners have no GPU).
+    #[cfg(test)]
+    pub(crate) fn media_device_for_test() -> Option<WindowsD3d11Device> {
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+        };
+        let create = |driver: D3D_DRIVER_TYPE| {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            // SAFETY: the outputs live for the call.
+            unsafe {
+                D3D11CreateDevice(
+                    None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
+                    driver,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            }
+            .ok()?;
+            WindowsD3d11Device::from_raw_for_test(device?.cast().ok()?, context?.cast().ok()?).ok()
+        };
+        create(D3D_DRIVER_TYPE_HARDWARE).or_else(|| create(D3D_DRIVER_TYPE_WARP))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -6714,38 +6733,8 @@ mod runtime {
             WindowsD3d11SceneSourceKind, build_windows_d3d11_scene_plan,
         };
         use crate::windows_d3d11_cpu_readback::FrameMetadata;
-        use windows::Win32::Graphics::Direct3D::{
-            D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
-        };
 
         const CANVAS: (u32, u32) = (64, 36);
-
-        /// A media device on the hardware adapter, else on WARP (Windows CI
-        /// runners have no GPU).
-        fn media_device() -> Option<WindowsD3d11Device> {
-            let create = |driver: D3D_DRIVER_TYPE| {
-                let mut device: Option<ID3D11Device> = None;
-                let mut context: Option<ID3D11DeviceContext> = None;
-                // SAFETY: the outputs live for the call.
-                unsafe {
-                    D3D11CreateDevice(
-                        None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
-                        driver,
-                        HMODULE::default(),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        Some(&[D3D_FEATURE_LEVEL_11_0]),
-                        D3D11_SDK_VERSION,
-                        Some(&mut device),
-                        None,
-                        Some(&mut context),
-                    )
-                }
-                .ok()?;
-                WindowsD3d11Device::from_raw_for_test(device?.cast().ok()?, context?.cast().ok()?)
-                    .ok()
-            };
-            create(D3D_DRIVER_TYPE_HARDWARE).or_else(|| create(D3D_DRIVER_TYPE_WARP))
-        }
 
         /// The colour frame `number` is filled with, as BGRA.
         fn colour(number: u64) -> [u8; 4] {
@@ -6802,7 +6791,7 @@ mod runtime {
         /// signal needs the GPU instead: 30 to 950 tries in 30 of 30 frames.
         #[test]
         fn a_composes_fence_signal_hands_the_previews_read_back_copy_to_the_gpu() {
-            let Some(mut device) = media_device() else {
+            let Some(mut device) = media_device_for_test() else {
                 eprintln!("skipping: no D3D11 media device in this environment");
                 return;
             };
@@ -6961,6 +6950,9 @@ pub(crate) use runtime::{
     WindowsD3d11MediaClient, WindowsD3d11MediaThread, WindowsD3d11PreviewOffer,
     WindowsD3d11TestPatternSubmission, WindowsD3d11TicketedTexture, WindowsD3d11UploadPixels,
 };
+
+#[cfg(all(target_os = "windows", test))]
+pub(crate) use runtime::media_device_for_test;
 
 #[cfg(test)]
 mod tests {
@@ -7128,30 +7120,21 @@ mod tests {
     }
 
     #[test]
-    fn canonical_dxgi_screen_id_round_trips_adapter_and_output() {
-        let selection =
-            WindowsDxgiOutputSelection::parse("screen:dxgi:89abcdef01234567:12").unwrap();
-        assert_eq!(
-            selection.adapter_luid,
-            DxgiAdapterLuid::from_u64(0x89ab_cdef_0123_4567)
-        );
-        assert_eq!(selection.output_index, 12);
-        assert_eq!(selection.screen_id(), "screen:dxgi:89abcdef01234567:12");
-    }
-
-    #[test]
-    fn windows_d3d11_adapter_selection_rejects_invalid_screen_ids() {
+    fn a_screen_id_that_names_no_monitor_is_refused() {
         for screen_id in [
             "screen:dxgi:1:0",
-            "screen:dxgi:89ABCDEF01234567:0",
-            "screen:dxgi:89abcdef01234567:00",
             "screen:dxgi:89abcdef01234567:+1",
             "screen:dxgi:89abcdef01234567:4294967296",
             "screen:gdigrab:desktop",
         ] {
-            let error = WindowsDxgiOutputSelection::parse(screen_id).unwrap_err();
+            let error = WindowsDxgiOutputSelection::resolve(screen_id).unwrap_err();
             assert_eq!(error.code, WindowsD3d11ErrorCode::InvalidScreenId);
         }
+        let error = WindowsDxgiOutputSelection::resolve(
+            "screen:dxgi:monitor:00112233445566778899aabbccddeeff",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, WindowsD3d11ErrorCode::OutputNotFound);
     }
 
     #[test]

@@ -86,12 +86,6 @@ pub const QUIT_VIDEORC_LABEL: &str = "Quit Videorc";
 /// Why Start recording waits while Go Live's checks run: the Studio shows
 /// it beside Record ("Checking…" on Go Live), the menu has no Go Live row.
 pub const GO_LIVE_CHECKS_WAIT: &str = "Wait for Go Live's checks to finish.";
-/// The item's words when the OS can't draw its picture: never an empty,
-/// invisible item.
-pub const FALLBACK_TITLE: &str = APP_NAME;
-/// The same, lit (a recording or a livestream runs). Never colour alone:
-/// the status line has the word.
-pub const FALLBACK_LIT_TITLE: &str = "\u{25CF} Videorc";
 /// The status bar's word on air ([`crate::studio::transport::session_status`]).
 const ON_AIR_WORD: &str = "On air";
 /// The status bar's word while a file is written.
@@ -102,8 +96,8 @@ const READY_WORD: &str = "Ready";
 /// too, so the room's state takes its place as it takes Ready's.
 const FAILED_WORD: &str = "Failed";
 
-/// The item's picture. Colour is information: idle is the system's tint,
-/// red only while Record is lit or on air, never blinking.
+/// The item's picture (`menu_bar_picture`). Colour is information: idle is
+/// the system's tint, red only while Record is lit or on air, never blinking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusItemIcon {
     /// Nothing is recorded or streamed (the Clips buffer included).
@@ -113,14 +107,6 @@ pub enum StatusItemIcon {
     Recording,
     /// A livestream runs (a local Go Live, or the talk-show room's legs).
     OnAir,
-}
-
-/// The item's words in place of a picture the OS could not draw.
-pub fn fallback_title(icon: StatusItemIcon) -> &'static str {
-    match icon {
-        StatusItemIcon::Idle => FALLBACK_TITLE,
-        StatusItemIcon::Recording | StatusItemIcon::OnAir => FALLBACK_LIT_TITLE,
-    }
 }
 
 impl StatusItemIcon {
@@ -1720,16 +1706,6 @@ mod tests {
             Some(StatusItemEntry::Line { title }) => Some(title.as_str()),
             _ => None,
         }
-    }
-
-    #[test]
-    fn the_fallback_words_name_the_app() {
-        assert_eq!(fallback_title(StatusItemIcon::Idle), "Videorc");
-        assert_eq!(
-            fallback_title(StatusItemIcon::Recording),
-            "\u{25CF} Videorc"
-        );
-        assert_eq!(fallback_title(StatusItemIcon::OnAir), "\u{25CF} Videorc");
     }
 
     #[test]

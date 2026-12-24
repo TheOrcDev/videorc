@@ -36,6 +36,8 @@ import {
 import { SegmentedControl, type SegmentedControlOption } from '@/components/ui/segmented-control'
 import { Switch } from '@/components/ui/switch'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { CAPTIONS_STOP_RETRY_MS } from '@/hooks/use-captions-stop'
+import { useHeldFor } from '@/hooks/use-held-for'
 import { useStudioCaptions, useStudioCore, useStudioCloud } from '@/hooks/use-studio'
 import type { CaptionStyleId } from '@/lib/backend'
 import {
@@ -53,6 +55,8 @@ import {
   CAPTIONS_OUTPUTS_LOCK_REASON,
   CAPTIONS_OUTPUT_OPTIONS,
   CAPTIONS_PANEL_DESCRIPTION,
+  CAPTIONS_STILL_ON_DETAIL,
+  CAPTIONS_STILL_ON_TITLE,
   captionsAllowanceLabel,
   captionsOutputsDescription,
   captionsPlacementSummary,
@@ -130,7 +134,8 @@ export function CaptionsControls(): ReactElement {
     selectedMicrophone,
     setCaptureConfig,
     startCaptions,
-    toggleCaptionsWindow
+    toggleCaptionsWindow,
+    wsStatus
   } = useStudioCore()
   const { captionLines } = useStudioCaptions()
   const { cloudStatus } = useStudioCloud()
@@ -143,6 +148,11 @@ export function CaptionsControls(): ReactElement {
   // turn them off.
   const locked = !gate.allowed
   const runtimeActive = captionsStatusIsActive(captionsStatus)
+  // The Studio keeps asking for the stop; one that takes this long is said.
+  const stillOn = useHeldFor(
+    !captions.enabled && runtimeActive && wsStatus === 'connected',
+    CAPTIONS_STOP_RETRY_MS
+  )
   const statusOptions = { enabled: captions.enabled, sessionActive: speechSourceActive }
   const allowance = captionsAllowanceLabel(captionsStatus.remainingSeconds)
   // Captions hear the Sources microphone; "Off" when none is chosen.
@@ -253,6 +263,12 @@ export function CaptionsControls(): ReactElement {
             </div>
           </SettingsRow>
         </FieldGroup>
+        {stillOn ? (
+          <Alert data-testid="captions-still-on" variant="warning">
+            <AlertTitle>{CAPTIONS_STILL_ON_TITLE}</AlertTitle>
+            <AlertDescription>{CAPTIONS_STILL_ON_DETAIL}</AlertDescription>
+          </Alert>
+        ) : null}
         {roomOpen && (
           <Alert>
             <AlertTitle>Host microphone only</AlertTitle>

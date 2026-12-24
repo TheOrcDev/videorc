@@ -94,6 +94,9 @@ fn note(log: &Mutex<UpdaterLog>, status: &UpdateStatus) {
                 "update {version} is downloaded, checked and ready"
             ));
         }
+        UpdateStatus::NeedsNewerSystem { version, needs } => {
+            log.info(&format!("update {version} needs {needs} or newer"));
+        }
         UpdateStatus::Error { message } => log.error(message),
         UpdateStatus::Unreachable => {
             log.error("neither videorc.com nor videorc.app could be reached");

@@ -89,6 +89,79 @@ export function assessLayoutRuns(runs, order) {
     : [`it shows ${JSON.stringify(shown)}, expected ${JSON.stringify(order)}`]
 }
 
+/** Bytes per frame of `flashReaderFilter`'s output: two RGB pixels. */
+const FLASH_SAMPLE_BYTES = 6
+
+/**
+ * Two pixels per frame at a steady rate from time 0: the camera's plain
+ * colour, and the box that lights up at each clap (plan 279 M8,
+ * `clap_into` in `camera_fixture.rs`).
+ */
+export function flashReaderFilter(fps) {
+  return (
+    `[0:v]fps=${fps}:start_time=0,split[a][b];` +
+    '[a]crop=iw/8:ih/8:iw*0.4375:ih/4,scale=1:1:flags=area,setsar=1[c];' +
+    '[b]crop=iw/25:ih/50:iw*0.48:ih*0.045,scale=1:1:flags=area,setsar=1[f];' +
+    '[c][f]vstack,format=rgb24[out]'
+  )
+}
+
+/** Every clap `flashReaderFilter`'s bytes show: `{ camera, seconds }`. */
+export function readFlashes(bytes, fps) {
+  if (bytes.length % FLASH_SAMPLE_BYTES !== 0) {
+    throw new Error(`${bytes.length} bytes is not a whole number of flash samples.`)
+  }
+  const flashes = []
+  let wasLit = true
+  for (let at = 0; at < bytes.length; at += FLASH_SAMPLE_BYTES) {
+    const camera = cameraInColour([bytes[at], bytes[at + 1], bytes[at + 2]])
+    // No fixture's plain colour has all three channels high.
+    const lit = Math.min(bytes[at + 3], bytes[at + 4], bytes[at + 5]) > 130
+    if (lit && !wasLit) flashes.push({ camera, seconds: at / FLASH_SAMPLE_BYTES / fps })
+    wasLit = lit
+  }
+  return flashes
+}
+
+/** When each click in one channel of float samples begins, in seconds. */
+export function readClicks(samples, sampleRate) {
+  const clicks = []
+  for (let index = 0; index < samples.length; index += 1) {
+    const seconds = index / sampleRate
+    if (Math.abs(samples[index]) >= 0.1 && !(seconds - clicks.at(-1) < 0.5)) clicks.push(seconds)
+  }
+  return clicks
+}
+
+/**
+ * How late each camera shows the claps after their click, in ms, one entry per
+ * clap. Each flash belongs to the last click before it, or to one that comes
+ * up to a tenth of a second after it.
+ */
+export function flashLags(flashes, clicks, cameraIds) {
+  const lags = Object.fromEntries(cameraIds.map((camera) => [camera, []]))
+  for (const { camera, seconds } of flashes) {
+    const click = clicks.findLast((at) => at <= seconds + 0.1)
+    if (click !== undefined && seconds - click < 0.9) {
+      lags[camera]?.push(Math.round((seconds - click) * 1000))
+    }
+  }
+  return lags
+}
+
+/** Every clap within one frame of its click, on every camera. */
+export function assessFlashLags(lags, { fps, least = 2 }) {
+  // Opus and AAC move an edge by a few samples.
+  const frameMs = 1000 / fps + 3
+  return Object.entries(lags).flatMap(([camera, ms]) => {
+    if (ms.length < least) return [`camera ${camera} shows ${ms.length} claps, expected ${least}`]
+    const off = ms.filter((lag) => Math.abs(lag) > frameMs)
+    return off.length === 0
+      ? []
+      : [`camera ${camera} shows claps ${off.join(', ')} ms after their click, more than a frame`]
+  })
+}
+
 /** Every frame of `frameReaderFilter`'s bytes: `{ camera, counter }`. */
 export function readFrames(bytes) {
   if (bytes.length % FRAME_SAMPLE_BYTES !== 0) {
@@ -179,6 +252,29 @@ export function cameraRuns(frames) {
     else runs.push({ camera, start: index, frames: 1 })
   }
   return runs
+}
+
+/**
+ * One camera's own file (plan 279 M7): that camera from its first frame to its
+ * last, whatever was on air, and never still for a second.
+ */
+export function assessCameraFile(frames, { camera, fps }) {
+  const runs = cameraRuns(frames)
+  // Before the camera's first frame a file may open on black.
+  if (runs[0]?.camera === null) runs.shift()
+  const shown = runs.map((run) => run.camera)
+  if (JSON.stringify(shown) !== JSON.stringify([camera])) {
+    return [`it shows ${JSON.stringify(shown)}, expected only camera ${camera}`]
+  }
+  const counters = frames.map((frame) => frame.counter).filter((counter) => counter !== null)
+  if (counters.length < frames.length / 2) return ['its frame counter is not readable']
+  let still = 0
+  let longest = 0
+  for (const [index, counter] of counters.entries()) {
+    still = counter === counters[index - 1] ? still + 1 : 0
+    longest = Math.max(longest, still)
+  }
+  return longest >= fps ? [`it stands still for ${longest} frames`] : []
 }
 
 /** Frames a camera's own counter moved between two of its frames. */

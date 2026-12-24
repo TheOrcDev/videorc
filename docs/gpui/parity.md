@@ -1129,7 +1129,7 @@ textarea, the word count, the save state ("Saved", and "Not saved" after the deb
 New in the GPUI app, with no Electron twin and no row here: Play in the Notes header, the page with its reading line,
 pace, line by line, a fourth text size (XL, 48 px), and the keys (Space, the arrows, Page Up and Page Down, `-` and
 `=`, Home, Escape). `pnpm smoke:notes-prompter` holds it. Proven on Linux; the Mac steps are in
-`notes-capture-check.md`, Windows is open.
+`notes-capture-check.md`, Windows is open. The pace is also a field between `-` and `+` (2026-12-23).
 
 ## Notes hidden on KDE and Hyprland (2026-12-22)
 

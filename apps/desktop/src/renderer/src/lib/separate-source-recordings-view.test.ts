@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  separateFileEndedEarly,
   separateFileFailedToast,
+  cameraWithoutFileToast,
   separateFileRoleFromMessage,
   separateFileStopped
 } from './separate-source-recordings-view'
@@ -43,6 +45,39 @@ function row(
     ...overrides
   }
 }
+
+describe('separateFileEndedEarly', () => {
+  const shed = (overrides: Partial<Parameters<typeof separateFileEndedEarly>[0]> = {}) =>
+    separateFileEndedEarly({
+      recordingRole: 'camera',
+      finalizationState: 'finalized',
+      durationMs: 4_900,
+      endedEarly: { mainRecordingComplete: true },
+      ...overrides
+    })
+
+  it('says where the file ended and that the main recording is complete', () => {
+    expect(shed()).toBe(
+      "Ended early, at 0:04. Your computer couldn't keep up. The main recording is complete."
+    )
+  })
+
+  it('calls the main recording complete only when it is', () => {
+    expect(shed({ endedEarly: { mainRecordingComplete: false } })).toBe(
+      "Ended early, at 0:04. Your computer couldn't keep up."
+    )
+  })
+
+  it('stays off every other row, and off a file that stopped on an error', () => {
+    expect(shed({ endedEarly: undefined })).toBeNull()
+    expect(
+      shed({
+        finalizationState: 'failed',
+        finalizationError: 'Camera muxer exited with exit status: 1'
+      })
+    ).toBeNull()
+  })
+})
 
 describe('separateFileStopped', () => {
   it('reads every backend reason as one plain sentence', () => {
@@ -139,6 +174,26 @@ describe('separateFileFailedToast', () => {
     const copy = separateFileFailedToast('Screen file: something new happened', true)
     expect(copy.title).toBe('Screen file stopped')
     expect(copy.description).not.toContain('something new')
+  })
+})
+
+describe('a take with several cameras (plan 279 M7)', () => {
+  it('names the file after its camera', () => {
+    const title = (message: string): string => separateFileFailedToast(message, true).title
+    expect(title('Camera (Desk) capture failed after source recovery')).toBe('Desk file stopped')
+    expect(title('Camera (FaceTime HD Camera (Built-in)) muxer failed: gone')).toBe(
+      'FaceTime HD Camera (Built-in) file stopped'
+    )
+    expect(title('Camera (Desk muxer failed: gone')).toBe('Camera file stopped')
+    expect(title('Camera () muxer failed: gone')).toBe('Camera file stopped')
+  })
+
+  it('says which camera has no file of its own', () => {
+    expect(cameraWithoutFileToast('Camera (Desk) has no separate file: x')).toEqual({
+      title: 'Desk gets no separate file',
+      description:
+        "This computer can't encode another video at the same time. Desk is still in your Combined recording when a scene shows it."
+    })
   })
 })
 

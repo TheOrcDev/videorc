@@ -165,6 +165,7 @@ fn a_failed_switch_toasts_once_and_says_why_on_its_row() {
         display_uuid: None,
         alternate_id: None,
         builtin: None,
+        only_known_display: None,
         id: "mic:b".into(),
         name: "Mic B".into(),
         kind: DeviceKind::Microphone,

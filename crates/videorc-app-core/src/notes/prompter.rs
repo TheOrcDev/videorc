@@ -132,8 +132,9 @@ pub struct Player {
     counting_since: Option<Instant>,
     held_until: Option<Instant>,
     hidden_since: Option<Instant>,
-    /// Line by line: what has passed of this line's time.
-    line_time: Duration,
+    /// Line by line: how much of this line is read, 0 to 1. A part and not a
+    /// time, so a new pace moves no line early.
+    line_read: f32,
 }
 
 impl Player {
@@ -147,7 +148,7 @@ impl Player {
             counting_since: None,
             held_until: None,
             hidden_since: None,
-            line_time: Duration::ZERO,
+            line_read: 0.0,
         }
     }
 
@@ -215,7 +216,7 @@ impl Player {
     /// The reader moved the page to somewhere: `at_end` when that is the last
     /// line.
     pub fn jumped(&mut self, at_end: bool) {
-        self.line_time = Duration::ZERO;
+        self.line_read = 0.0;
         match (self.state, at_end) {
             (PlayState::Ended, false) => self.pause(),
             (PlayState::Playing | PlayState::Paused, true) => self.end(),
@@ -234,15 +235,20 @@ impl Player {
 
     /// Faster or slower by `steps` of [`WPM_STEP`].
     pub fn change_pace(&mut self, steps: i32, now: Instant) {
-        let from = self.pace(now);
         let wpm = self.wpm as i32 + steps * WPM_STEP as i32;
-        self.wpm = (wpm.max(0) as u32).clamp(WPM_MIN, WPM_MAX);
+        self.set_pace(wpm.max(0) as u32, now);
+    }
+
+    /// To `wpm`, or the nearest pace allowed.
+    pub fn set_pace(&mut self, wpm: u32, now: Instant) {
+        let from = self.pace(now);
+        self.wpm = wpm.clamp(WPM_MIN, WPM_MAX);
         self.easing = Some((from, now));
     }
 
     pub fn set_motion(&mut self, motion: Motion) {
         self.motion = motion;
-        self.line_time = Duration::ZERO;
+        self.line_read = 0.0;
     }
 
     /// Words a minute right now.
@@ -345,21 +351,20 @@ impl Player {
                 }
             }
             Motion::Lines => {
-                self.line_time += gap;
-                let line = Duration::from_secs_f32(page.line_height / speed.max(0.01));
-                if self.line_time < line {
-                    let left = line - self.line_time;
-                    return Tick {
-                        page: Move::None,
-                        // Often enough to notice sleep and a hidden window.
-                        again: Some(left.clamp(FASTEST, WAIT)),
-                    };
-                }
-                // What a late timer ran over counts for the next line.
-                self.line_time = (self.line_time - line).min(line);
+                let lines_a_second = (speed / page.line_height.max(1.0)).max(0.001);
+                self.line_read += lines_a_second * gap.as_secs_f32();
+                let page = if self.line_read < 1.0 {
+                    Move::None
+                } else {
+                    // What a late timer ran over counts for the next line.
+                    self.line_read = (self.line_read - 1.0).min(1.0);
+                    Move::Line
+                };
+                let left = Duration::from_secs_f32((1.0 - self.line_read) / lines_a_second);
                 Tick {
-                    page: Move::Line,
-                    again: Some((line - self.line_time).clamp(FASTEST, WAIT)),
+                    page,
+                    // Often enough to notice sleep and a hidden window.
+                    again: Some(left.clamp(FASTEST, WAIT)),
                 }
             }
         }
@@ -377,8 +382,16 @@ impl Player {
         self.held_until = None;
         self.hidden_since = None;
         self.easing = None;
-        self.line_time = Duration::ZERO;
+        self.line_read = 0.0;
     }
+}
+
+/// The pace someone typed: the nearest one allowed, or `None` when it isn't a
+/// number.
+pub fn typed_pace(typed: &str) -> Option<u32> {
+    let wpm: f64 = typed.trim().parse().ok()?;
+    wpm.is_finite()
+        .then(|| wpm.round().clamp(f64::from(WPM_MIN), f64::from(WPM_MAX)) as u32)
 }
 
 /// What is remembered between runs, beside the text.
@@ -714,6 +727,58 @@ mod tests {
         assert_eq!(player.wpm(), WPM_MIN);
         player.change_pace(100, now);
         assert_eq!(player.wpm(), WPM_MAX);
+    }
+
+    #[test]
+    fn a_typed_pace_is_the_nearest_one_allowed_or_no_number() {
+        for (typed, wpm) in [
+            ("180", 180),
+            (" 163 ", 163),
+            ("162.5", 163),
+            ("20", WPM_MIN),
+            ("-5", WPM_MIN),
+            ("0", WPM_MIN),
+            ("301", WPM_MAX),
+            ("99999999999999999999", WPM_MAX),
+        ] {
+            assert_eq!(typed_pace(typed), Some(wpm), "{typed:?}");
+        }
+        for typed in ["", "  ", "fast", "18o", "1 80", "inf", "NaN"] {
+            assert_eq!(typed_pace(typed), None, "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_far_pace_moves_no_line_early_and_none_twice() {
+        // From the slowest to the fastest and back, late in a line.
+        for (from, to) in [(WPM_MIN, WPM_MAX), (WPM_MAX, WPM_MIN)] {
+            let now = Instant::now();
+            let mut player = playing(now);
+            player.set_motion(Motion::Lines);
+            player.set_pace(from, now);
+            player.easing = None;
+            // Six words a line: 6 s at 60 a minute, 1.2 s at 300.
+            let line = Duration::from_secs_f32(360.0 / from as f32);
+            let mut at = now;
+            while at + ms(20) < now + line.mul_f32(0.9) {
+                at += ms(20);
+                assert_eq!(player.tick(Some(&PAGE), true, at).page, Move::None);
+            }
+            player.set_pace(to, at);
+            let changed = at;
+            let mut moves = Vec::new();
+            while moves.len() < 2 {
+                at += ms(20);
+                if player.tick(Some(&PAGE), true, at).page == Move::Line {
+                    moves.push(at - changed);
+                }
+            }
+            // A tenth of the line was left, and the next one takes its time.
+            let next = 360.0 / to as f32;
+            let gap = (moves[1] - moves[0]).as_secs_f32();
+            assert!(moves[0] > ms(20), "{from} to {to}: {moves:?}");
+            assert!((gap - next).abs() < 0.1 * next, "{from} to {to}: {moves:?}");
+        }
     }
 
     #[test]

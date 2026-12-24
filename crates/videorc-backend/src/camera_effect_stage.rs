@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
+use super::camera_frames::CameraFrameStage;
 use super::{PreviewCameraPixelFormat, PreviewCameraShared};
 #[cfg(test)]
 use crate::camera_background::MAX_MASK_AGE;
@@ -403,6 +404,9 @@ impl TimingRing {
 pub(crate) struct CameraEffectStage {
     setting: Option<CameraBackground>,
     look: Option<EffectLook>,
+    /// Plan 278 F1: the newest frame this stage put in `frame_store`, and
+    /// whether it is processed or the cover.
+    published: Option<(u64, CameraFrameStage)>,
     /// Bumps on every arm, disarm and engine change: a frame drawn for an
     /// older generation is dropped, never published.
     generation: u64,
@@ -476,6 +480,7 @@ impl CameraEffectStage {
         Self {
             setting: None,
             look: None,
+            published: None,
             generation: 0,
             look_revision: 0,
             held_frame_look: None,
@@ -514,6 +519,14 @@ impl CameraEffectStage {
     /// An effect is on: no raw frame may be published.
     pub(crate) fn is_armed(&self) -> bool {
         self.look.is_some()
+    }
+
+    /// What the frame with this storage identity went through. The store holds
+    /// one frame, so a frame that isn't this stage's newest is the camera's.
+    pub(crate) fn stage_of(&self, identity: u64) -> CameraFrameStage {
+        self.published
+            .filter(|(published, _)| *published == identity)
+            .map_or(CameraFrameStage::Raw, |(_, stage)| stage)
     }
 
     /// Plan 258 S5: whether a frame read off the store's lock may be raw,
@@ -858,7 +871,15 @@ pub(crate) fn apply_look(
                 let sequence = latest.sequence;
                 guard.effect.note_cover(Instant::now());
                 guard.effect.last_published_sequence = sequence;
-                publish_output(guard, output, sequence, Instant::now());
+                publish_output(
+                    guard,
+                    output,
+                    CameraFrameStage::Cover,
+                    sequence,
+                    Instant::now(),
+                );
+                // Nor one that a held camera has not shown yet (plan 279 M8).
+                guard.frame_store.show_latest_now();
             }
             None => {
                 // No pixels to draw a cover from: no frame beats a raw one.
@@ -978,7 +999,13 @@ pub(crate) fn finish_cover(shared: &Arc<StdMutex<PreviewCameraShared>>, pending:
     }
     guard.effect.note_cover(Instant::now());
     guard.effect.last_published_sequence = pending.sequence;
-    publish_output(guard, output, pending.sequence, pending.captured_at);
+    publish_output(
+        guard,
+        output,
+        CameraFrameStage::Cover,
+        pending.sequence,
+        pending.captured_at,
+    );
 }
 
 /// Publish a processed frame or a cover into the camera store, with the
@@ -986,6 +1013,7 @@ pub(crate) fn finish_cover(shared: &Arc<StdMutex<PreviewCameraShared>>, pending:
 fn publish_output(
     guard: &mut PreviewCameraShared,
     output: EffectOutput,
+    stage: CameraFrameStage,
     sequence: u64,
     captured_at: Instant,
 ) {
@@ -1019,7 +1047,7 @@ fn publish_output(
         let _ = pixel_buffer;
         None
     };
-    guard.frame_store.publish_with_source_handles(
+    let frame = guard.frame_store.publish_with_source_handles(
         sequence,
         width,
         height,
@@ -1029,6 +1057,7 @@ fn publish_output(
         None,
         pixel_buffer,
     );
+    guard.effect.published = Some((frame.storage_identity(), stage));
 }
 
 /// The CPU cover: for a blur the whole frame reduced to a 16-cell-wide grid
@@ -1326,7 +1355,13 @@ impl Worker {
                 "Camera background segmentation recovered from cover fallback"
             );
         }
-        publish_output(guard, output, job.sequence, job.captured_at);
+        publish_output(
+            guard,
+            output,
+            CameraFrameStage::Processed,
+            job.sequence,
+            job.captured_at,
+        );
     }
 }
 
@@ -1578,6 +1613,70 @@ mod tests {
         }
     }
 
+    /// Plan 278 F1: a reader hears whether its frame is the camera's own,
+    /// processed or the cover, and the grey copies come from before the effect.
+    #[tokio::test]
+    async fn a_reader_hears_which_stage_its_frame_went_through() {
+        use crate::preview_camera::camera_frames::{CameraFrameReader, tests::camera_showing};
+        let mut harness = Harness::new();
+        let mut reader = CameraFrameReader::published(camera_showing(&harness.shared), 240.0)
+            .await
+            .unwrap();
+        let mut at = harness.clock;
+        let mut stage = || {
+            at += FRAME;
+            reader.try_next(at).map(|frame| frame.stage())
+        };
+        harness.capture();
+        assert_eq!(stage(), Some(CameraFrameStage::Raw));
+        harness.apply(CameraBackgroundMode::Blur);
+        assert_eq!(stage(), Some(CameraFrameStage::Cover), "arming covers");
+        harness.capture();
+        assert_eq!(stage(), Some(CameraFrameStage::Cover), "starting");
+        harness.segment();
+        assert_eq!(stage(), Some(CameraFrameStage::Processed));
+        // The segmenter stalls: the picture holds, then the cover takes over.
+        let stalled: Vec<_> = (0..30)
+            .filter_map(|_| {
+                harness.capture();
+                stage()
+            })
+            .collect();
+        assert!(!stalled.is_empty(), "the cover came");
+        assert!(
+            stalled
+                .iter()
+                .all(|stage| *stage == CameraFrameStage::Cover),
+            "{stalled:?}"
+        );
+        harness.off();
+        harness.capture();
+        assert_eq!(stage(), Some(CameraFrameStage::Raw));
+    }
+
+    /// Plan 278 D2: the grey copy shows the camera's own picture while the
+    /// store holds only the cover, and it never enters the store.
+    #[tokio::test]
+    async fn the_grey_copy_is_from_before_the_effect_and_stays_out_of_the_store() {
+        use crate::preview_camera::camera_frames::{CameraFrameReader, tests::camera_showing};
+        let mut harness = Harness::new();
+        harness.apply(CameraBackgroundMode::Blur);
+        let mut grey = CameraFrameReader::pre_effect_grey(camera_showing(&harness.shared), 10.0, W)
+            .await
+            .unwrap();
+        let bytes = vec![RAW; (W * H * 4) as usize];
+        crate::preview_camera::publish_bgra_frame(&harness.shared, W, H, bytes);
+        let read = grey.try_next(Instant::now()).expect("a grey copy");
+        assert!(
+            read.image
+                .values
+                .iter()
+                .all(|value| value.abs_diff(RAW) <= 1)
+        );
+        assert_eq!((read.image.width, read.image.height), (W / 2, H / 2));
+        harness.assert_never_raw("with a grey reader");
+    }
+
     /// Privacy invariant 1, the stalled, failing and empty-matte segmenter:
     /// every capture leaves a processed frame or the cover in the store.
     #[test]
@@ -1713,6 +1812,37 @@ mod tests {
         assert_eq!(fresh.latest_tag(), None);
         fresh.capture();
         assert_eq!(fresh.latest_tag(), Some(COVER));
+    }
+
+    /// Plan 279 M8: a camera held back to the slowest one keeps plain frames
+    /// that no output has shown yet. Turning an effect on forgets them and shows
+    /// the cover on the very next read, not after the delay: a compositor that
+    /// is given nothing keeps drawing the plain frame it has.
+    #[test]
+    fn a_held_camera_shows_the_cover_on_the_read_after_arming() {
+        let mut harness = Harness::new();
+        harness.capture();
+        let shown = |harness: &Harness| {
+            let mut shared = harness.shared.lock().unwrap();
+            shared.frame_store.on_show().unwrap().bytes[3]
+        };
+        let hold = Some(Duration::from_secs(3600));
+        harness.shared.lock().unwrap().frame_store.set_hold(hold);
+        for _ in 0..3 {
+            harness.capture();
+        }
+        assert_eq!(shown(&harness), RAW);
+        harness.apply(CameraBackgroundMode::Blur);
+        assert_ne!(shown(&harness), RAW);
+        // And it stays until a processed frame is old enough itself.
+        harness.capture();
+        harness.segment();
+        assert_eq!(harness.latest_tag(), Some(PROCESSED));
+        let still = shown(&harness);
+        assert!(still != RAW && still != PROCESSED);
+        // Without a delay the processed frame is on show.
+        harness.shared.lock().unwrap().frame_store.set_hold(None);
+        assert_eq!(shown(&harness), PROCESSED);
     }
 
     /// Plan 258 S5: a reader that copied a frame while the stage was off

@@ -18,14 +18,27 @@ use crate::notices::Store;
 use crate::notices::health_kinds::{HEALTH_SOURCE, HealthDoor, HealthRow, health_kind_for};
 use crate::notices::toasts::RuntimeActivity;
 use crate::notices::toasts::{
-    NoticeKind, recording_startup_health_toast, separate_file_failed_copy, separate_file_role,
+    NoticeKind, camera_without_file_copy, recording_startup_health_toast, separate_file_camera,
+    separate_file_failed_copy, separate_file_role,
 };
 use crate::notices::types::{Action, ActionKind, Input, Resolution, Tone};
 use crate::studio::session::RecordingFailedNotice;
 
-/// `SEPARATE_FILES_SHED_WORDS`.
-pub const SEPARATE_FILES_SHED_TITLE: &str = "Separate files stopped so the main recording keeps up";
-pub const SEPARATE_FILES_SHED_DESCRIPTION: &str = "Your Mac fell behind encoding the separate files. The separate files keep what they recorded, and your Combined recording keeps going.";
+/// `separateFileShed`: the file that stopped early, named in the backend's
+/// words (`shed_message` in `source_iso.rs`, W135): Screen, Camera, or the
+/// camera's name.
+pub fn separate_file_shed(message: &str) -> Option<&str> {
+    let (_, rest) = message.split_once(" The ")?;
+    rest.rsplit_once(" file ends at ").map(|(file, _)| file)
+}
+
+/// `separateFileShedTitle`.
+pub fn separate_file_shed_title(message: &str) -> String {
+    match separate_file_shed(message) {
+        Some(file) => format!("{file} file stopped early"),
+        None => "Separate files stopped early".to_string(),
+    }
+}
 /// `DISK_FULL_WORDS`.
 pub const DISK_FULL_TITLE: &str = "Recording stopped: the recordings folder is full";
 pub const DISK_FULL_DESCRIPTION: &str =
@@ -221,10 +234,35 @@ fn publish_custom(
                 && matches!(context.state.as_deref(), Some("recording" | "streaming"));
             let (title, description) = separate_file_failed_copy(&event.message, take_running);
             let role = separate_file_role(&event.message).unwrap_or("file");
+            // One notice per file: a take can have several cameras.
+            let file = match separate_file_camera(&event.message) {
+                Some(camera) => format!("{role}:{camera}"),
+                None => role.to_string(),
+            };
             store.publish(
                 Input {
                     key: format!(
-                        "separate-file:{}:{role}",
+                        "separate-file:{}:{file}",
+                        event.session_id.as_deref().unwrap_or("take")
+                    ),
+                    kind: "separate-file".into(),
+                    title,
+                    detail: Some(description),
+                    actions: vec![door(HealthDoor::Health)],
+                    once: true,
+                    ..Input::default()
+                },
+                now,
+            );
+            true
+        }
+        "separate-source-recordings-encoder-limit" => {
+            let (title, description) = camera_without_file_copy(&event.message);
+            let camera = separate_file_camera(&event.message).unwrap_or("camera");
+            store.publish(
+                Input {
+                    key: format!(
+                        "separate-file:{}:no-encoder:{camera}",
                         event.session_id.as_deref().unwrap_or("take")
                     ),
                     kind: "separate-file".into(),
@@ -241,13 +279,15 @@ fn publish_custom(
         "separate-source-recordings-shed" => {
             store.publish(
                 Input {
+                    // One notice per file: they stop one at a time.
                     key: format!(
-                        "separate-files-shed:{}",
-                        event.session_id.as_deref().unwrap_or("take")
+                        "separate-files-shed:{}:{}",
+                        event.session_id.as_deref().unwrap_or("take"),
+                        separate_file_shed(&event.message).unwrap_or("file")
                     ),
                     kind: "separate-file".into(),
-                    title: SEPARATE_FILES_SHED_TITLE.into(),
-                    detail: Some(SEPARATE_FILES_SHED_DESCRIPTION.into()),
+                    title: separate_file_shed_title(&event.message),
+                    detail: Some(event.message.clone()),
                     actions: vec![door(HealthDoor::Health)],
                     once: true,
                     ..Input::default()
@@ -702,6 +742,48 @@ mod tests {
         assert_eq!(ids, ["2", "3"]);
     }
 
+    /// Plan 279 M7: a take with several cameras says each file on its own.
+    #[test]
+    fn every_camera_file_has_its_own_notice() {
+        let mut store = Store::new(0, 0);
+        let context = HealthContext::default();
+        for (id, code, message) in [
+            (
+                "1",
+                "separate-source-recordings-role-failed",
+                "Camera (Desk) muxer failed: x",
+            ),
+            (
+                "2",
+                "separate-source-recordings-role-failed",
+                "Camera (Top) muxer failed: x",
+            ),
+            (
+                "3",
+                "separate-source-recordings-encoder-limit",
+                "Camera (Side) has no separate file: x",
+            ),
+        ] {
+            let mut event = health(id, code, HealthLevel::Warn, "2026-12-24T10:00:00Z");
+            event.message = message.into();
+            assert!(publish_health_event(&mut store, &event, &context, 1_000));
+        }
+        let mut titles: Vec<String> = store
+            .snapshot()
+            .iter()
+            .map(|entry| entry.title.clone())
+            .collect();
+        titles.sort();
+        assert_eq!(
+            titles,
+            [
+                "Desk file stopped early",
+                "Side gets no separate file",
+                "Top file stopped early"
+            ]
+        );
+    }
+
     #[test]
     fn a_failed_take_is_urgent_and_offers_what_it_saved() {
         use crate::studio::session::SessionActivity;
@@ -781,6 +863,47 @@ mod tests {
         assert_eq!(state("cloud-status"), Some(State::Open));
     }
 
+    /// W135: the backend's own words, with a notice for every file that ended.
+    #[test]
+    fn a_shed_names_the_file_that_ended_and_shows_the_backends_words() {
+        let mut store = Store::new(0, 0);
+        let files = [
+            ("Screen", "Screen file stopped early"),
+            ("Camera", "Camera file stopped early"),
+            (
+                "Desk (The left one)",
+                "Desk (The left one) file stopped early",
+            ),
+        ];
+        for (file, title) in files {
+            let mut event = health(
+                file,
+                "separate-source-recordings-shed",
+                HealthLevel::Warn,
+                "a",
+            );
+            event.message = format!(
+                "Your computer couldn't keep up. The {file} file ends at 0:04. Your main recording keeps going."
+            );
+            for _ in 0..2 {
+                assert!(publish_health_event(
+                    &mut store,
+                    &event,
+                    &HealthContext::default(),
+                    1_000
+                ));
+            }
+            let entries = store.snapshot();
+            let entry = entries.iter().find(|entry| entry.title == title);
+            assert_eq!(
+                entry.and_then(|entry| entry.detail.as_deref()),
+                Some(event.message.as_str())
+            );
+        }
+        assert_eq!(store.snapshot().len(), files.len());
+        assert_eq!(separate_file_shed_title(""), "Separate files stopped early");
+    }
+
     /// The words are Electron's.
     #[test]
     fn the_words_are_electrons() {
@@ -788,8 +911,8 @@ mod tests {
             "../../../../../apps/desktop/src/renderer/src/lib/notifications/sources/health.ts"
         );
         for words in [
-            SEPARATE_FILES_SHED_TITLE,
-            SEPARATE_FILES_SHED_DESCRIPTION,
+            &separate_file_shed_title(""),
+            "} file stopped early",
             DISK_FULL_TITLE,
             DISK_FULL_DESCRIPTION,
             "label: 'Open Permissions'",

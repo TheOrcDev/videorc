@@ -751,13 +751,20 @@ pub fn apply_finalization_event(
     true
 }
 
-/// `finalizationEventNeedsRefresh`: a finished take whose row isn't loaded.
+/// `finalizationEventNeedsRefresh`: a finished take whose row isn't loaded, or
+/// one file of a take with separate files, whose other rows speak about it
+/// ([`separate_file_ended_early`]).
 pub fn finalization_event_needs_refresh(
     sessions: &[SessionListItem],
     event: &RecordingFinalizationEvent,
 ) -> bool {
     event.state == RecordingFinalizationState::Finalized
-        && !sessions.iter().any(|row| row.id == event.session_id)
+        && (!sessions.iter().any(|row| row.id == event.session_id)
+            || sessions.iter().any(|row| {
+                row.take_id.is_some()
+                    && (row.id == event.session_id
+                        || row.take_id.as_ref() == Some(&event.session_id))
+            }))
 }
 
 /// `FinalizationSnapshotJournal`: events received after a list request
@@ -960,6 +967,25 @@ pub fn separate_file_stopped(session: &SessionListItem) -> Option<FileStopped> {
     })
 }
 
+/// `separateFileEndedEarly`: why a Screen or Camera file is shorter than its
+/// take (W135). The time is the row's own length, so the two never disagree.
+/// A file that stopped on an error says that instead.
+pub fn separate_file_ended_early(session: &SessionListItem) -> Option<String> {
+    let ended = session.ended_early?;
+    let end = session.duration_ms?;
+    if separate_file_stopped(session).is_some() {
+        return None;
+    }
+    let mut line = format!(
+        "Ended early, at {}. Your computer couldn't keep up.",
+        format_timecode(end, false)
+    );
+    if ended.main_recording_complete {
+        line.push_str(" The main recording is complete.");
+    }
+    Some(line)
+}
+
 /// `takeSiblings`: the other rows of the same take, in Combined → Screen →
 /// Camera order (a row with no role last).
 pub fn take_siblings<'a>(
@@ -1003,10 +1029,11 @@ pub fn separate_file_role_from_message(message: &str) -> Option<&'static str> {
 /// (title, description).
 pub fn separate_file_failed_toast(message: &str, take_running: bool) -> (String, String) {
     let role = separate_file_role_from_message(message);
-    let name = match role {
-        Some("camera") => copy::CAMERA_FILE,
-        Some("screen") => copy::SCREEN_FILE,
-        _ => copy::SEPARATE_FILE,
+    let name = match (crate::notices::separate_file_camera(message), role) {
+        (Some(camera), _) => format!("{camera} file"),
+        (None, Some("camera")) => copy::CAMERA_FILE.to_string(),
+        (None, Some("screen")) => copy::SCREEN_FILE.to_string(),
+        _ => copy::SEPARATE_FILE.to_string(),
     };
     let kind = file_failure(Some(message));
     let sentence = kind.map_or(copy::FILE_NOT_FINISHED, |kind| {

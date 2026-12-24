@@ -242,7 +242,11 @@ line.
 
 ### Pace
 
-- 60 to 300 words a minute, in steps of 5, **150** by default. Boyd's
+- 60 to 300 words a minute, **150** by default: − and + go in steps of 5, and
+  the number between them is a field for any whole number (the owner asked for
+  it on 2026-12-23). Return or leaving it applies the number, Escape puts the
+  old one back, a number out of range becomes the nearest allowed one, and
+  anything else the old one. Boyd's
   _Broadcast Journalism_ puts a comfortable range at 140 to 220 and the BBC
   World Service at 140 to 160; Elgato uses 150, BIGVU 160.
 - The text moves at one steady speed:
@@ -253,7 +257,8 @@ line.
 
 ### Keys
 
-In the play view (nothing is being typed, so plain keys are free there):
+In the play view (plain keys are free there; while the pace field has the
+focus they are the field's, and Return or Escape gives them back):
 
 | Key                               | Does                                                          |
 | --------------------------------- | ------------------------------------------------------------- |
@@ -337,12 +342,21 @@ would be about 7 points. Notes is a far smaller window, but it rebuilds rather
 than only presents, so its cost is **not known yet**. S1 measures it before any
 UI is built.
 
-If it misses the budget: move two pixels at a time (half the redraws, a coarser
-step), or offer Line by line first on that machine. Sliding text that is already
-drawn, as GPUI does for the recording dot, is **not** open to us: it only moves
-single-colour sprites, not Windows' and Linux's subpixel text or emoji
-(`patches/gpui-pre/src/scene.rs:117-127`, `window.rs:5448`). If neither is good
-enough, the plan comes back to the owner before S1 goes on.
+**It missed at first, and is inside now (2026-12-23, #3369).** 0.39.12 cost
+4.39 points on an M4: about half of the main thread's time was drawing the
+whole Notes window for each pixel. A step now moves the text already painted
+and presents the window again, without drawing it: a step is a whole device
+pixel, so the letters are the same pictures one pixel up. Our GPUI does that
+for subpixel text and emoji too (`Scene::slide`, `patches/gpui-pre.patch` part
+10); GPUI's own sliding, for the recording dot, moves single-colour sprites
+only. Measured back to back on that M4 (built-in display, 120 Hz, scale 2, a
+second 30 Hz monitor connected): **3.58 points before, 2.42 after**, 30 steps a
+second in both. The 4.39 was with the built-in display alone; the new build is
+not measured that way yet.
+
+If it misses the budget again: move two pixels at a time (half the steps, a
+coarser one), or offer Line by line first on that machine. Both change what
+the reader sees, so the owner decides.
 
 **Known limit:** steps are whole pixels, so on a 60 Hz display 36 steps a
 second fall one or two frames apart, and on a normal-density display slow small
@@ -565,7 +579,8 @@ window that is really left out of the recording.
 
    In the real app while recording a test pattern, playing cost 0.65 points
    over paused (one run of 20 s, `perf:gpui --phases prompter`). The limit
-   there is 5. The Mac's 3 points and Windows are not measured yet.
+   there is 5. The Mac: 2.42 points since #3369 ("The number to hold"). Windows
+   is not measured yet.
 
 2. **Notes is really hidden on the Mac: done apart** (Status). Check that the
    PR is merged and that `pnpm smoke:notes-capture` passed on a Mac. Its rules

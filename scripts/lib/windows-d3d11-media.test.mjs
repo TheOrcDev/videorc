@@ -419,7 +419,7 @@ describe('Windows D3D11 hardware proof', () => {
     const identity = deriveWindowsD3d11HostIdentity({
       declaredClass: 'intel-xe-integrated',
       operatingSystem: windowsOs(),
-      selectedScreenId: 'screen:dxgi:0000000000000002:0',
+      selectedScreenId: 'screen:dxgi:monitor:ffeeddccbbaa99887766554433221100',
       selectedScreenDetail: 'Windows DXGI output DISPLAY1 on NVIDIA RTX 4090.',
       adapterLuid: '0000000000000002',
       settingsSha256: digest('wrong-class')
@@ -1083,7 +1083,7 @@ function hostIdentity(hardwareClass) {
   return deriveWindowsD3d11HostIdentity({
     declaredClass: hardwareClass,
     operatingSystem: windowsOs(),
-    selectedScreenId: `screen:dxgi:${adapterLuid}:0`,
+    selectedScreenId: 'screen:dxgi:monitor:00112233445566778899aabbccddeeff',
     selectedScreenDetail: details[hardwareClass],
     adapterLuid,
     settingsSha256: digest(`${hardwareClass}-screen-settings`)

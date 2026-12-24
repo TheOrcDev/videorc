@@ -25,6 +25,7 @@ fn device(id: &str, status: DeviceStatus) -> Device {
         display_uuid: None,
         alternate_id: None,
         builtin: None,
+        only_known_display: None,
     }
 }
 

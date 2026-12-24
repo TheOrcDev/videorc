@@ -82,7 +82,7 @@ jobs:
           key: windows-ffmpeg-capture-src-${{ hashFiles('vendor/ffmpeg/windows-capture-pin.json', 'vendor/ffmpeg/windows-pin.json') }}
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -276,7 +276,7 @@ jobs:
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
           # Only main saves; dispatch branches and PRs restore main's cache.

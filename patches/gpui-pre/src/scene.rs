@@ -46,7 +46,36 @@ struct Layer {
     /// Whether a native view was painted in the layer, which then can't be
     /// drawn as one: what was painted after the view has to cover it.
     has_native_view: bool,
+    /// Whether what is painted here can slide (Videorc, plan 281).
+    slides: bool,
 }
+
+/// Text that was painted once and then moves by whole device pixels without
+/// the window being drawn again (Videorc, plan 281). One to a scene.
+#[derive(Copy, Clone, Debug)]
+pub struct Slide {
+    /// What of it shows: its sprites are clipped to this wherever they are.
+    mask: ContentMask<ScaledPixels>,
+    /// How far above and below the mask sprites were painted.
+    overscan: ScaledPixels,
+    /// How far it went since it was painted, down being positive.
+    moved: ScaledPixels,
+}
+
+impl Slide {
+    /// Text that shows inside `mask` and was painted `overscan` past it.
+    pub fn new(mask: ContentMask<ScaledPixels>, overscan: ScaledPixels) -> Self {
+        Self {
+            mask,
+            overscan,
+            moved: ScaledPixels(0.),
+        }
+    }
+}
+
+/// Marks a sprite that slides. It sits in the instance's padding, which
+/// renderers ignore, and is no animation's index.
+const SLIDES: u32 = u32::MAX - 1;
 
 #[derive(Default)]
 #[expect(missing_docs)]
@@ -65,6 +94,9 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    slide: Option<Slide>,
+    /// Layers begun inside the sliding one, which stays one layer.
+    layers_in_slide: usize,
 }
 
 #[expect(missing_docs)]
@@ -84,6 +116,58 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.slide = None;
+        self.layers_in_slide = 0;
+    }
+
+    /// Starts a layer whose sprites [`Self::slide`] can move. It covers all
+    /// of the mask, so what is painted over it stays over it when it moves.
+    /// Returns whether it slides: a scene's second one is a plain layer.
+    pub fn push_sliding_layer(&mut self, slide: Slide) -> bool {
+        self.push_layer();
+        let slides = self.slide.is_none();
+        if slides && let Some(layer) = self.layers.back_mut() {
+            layer.slides = true;
+            self.slide = Some(slide);
+        }
+        slides
+    }
+
+    /// Moves the sliding sprites down by `by`. Refuses, moving nothing, when
+    /// there are none or when more would show than was painted: a caller that
+    /// is told it moved something can rely on a new picture.
+    pub fn slide(&mut self, by: ScaledPixels) -> bool {
+        let Some(slide) = &mut self.slide else {
+            return false;
+        };
+        let moved = slide.moved + by;
+        if moved.0.abs() > slide.overscan.0 {
+            return false;
+        }
+        let mut tops = self
+            .monochrome_sprites
+            .iter_mut()
+            .filter(|sprite| sprite.animation.0 == SLIDES)
+            .map(|sprite| &mut sprite.bounds.origin.y)
+            .chain(
+                self.subpixel_sprites
+                    .iter_mut()
+                    .filter(|sprite| sprite.pad == SLIDES)
+                    .map(|sprite| &mut sprite.bounds.origin.y),
+            )
+            .chain(
+                self.polychrome_sprites
+                    .iter_mut()
+                    .filter(|sprite| sprite.pad == SLIDES)
+                    .map(|sprite| &mut sprite.bounds.origin.y),
+            )
+            .peekable();
+        if tops.peek().is_none() {
+            return false;
+        }
+        tops.for_each(|top| *top += by);
+        slide.moved = moved;
+        true
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -132,7 +216,21 @@ impl Scene {
         self.paint_operations.len()
     }
 
+    /// Whether the layer being painted is the one that slides.
+    fn paints_slide(&self) -> bool {
+        self.layer_stack
+            .last()
+            .and_then(|&layer| self.layers.get(layer))
+            .is_some_and(|layer| layer.slides)
+    }
+
     pub fn push_layer(&mut self) {
+        // GPUI paints each line of text in a layer. In the sliding one they
+        // don't overlap, and one layer keeps them under what covers the view.
+        if self.paints_slide() {
+            self.layers_in_slide += 1;
+            return;
+        }
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             primitives: SmallVec::new(),
@@ -140,11 +238,16 @@ impl Scene {
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
             has_native_view: false,
+            slides: false,
         });
         self.paint_operations.push(PaintOperation::StartLayer);
     }
 
     pub fn pop_layer(&mut self) {
+        if self.layers_in_slide > 0 {
+            self.layers_in_slide -= 1;
+            return;
+        }
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
             while let Some(layer) = self.layers.pop_front() {
@@ -222,11 +325,21 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
         }
+
+        // Painted past the mask, but only ever shown inside it.
+        let clipped_bounds = if self.paints_slide()
+            && let Some(slide) = self.slide
+        {
+            primitive.set_sliding(slide.mask);
+            slide.mask.bounds
+        } else {
+            clipped_bounds
+        };
 
         let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last()
@@ -294,7 +407,12 @@ impl Scene {
                     {
                         self.insert_animated_sprite(*sprite, *animation);
                     } else {
-                        self.insert_primitive(primitive.clone());
+                        let mut primitive = primitive.clone();
+                        // Where it is now; replayed text no longer slides.
+                        if let Some(slide) = prev_scene.slide {
+                            primitive.stop_sliding(slide.moved);
+                        }
+                        self.insert_primitive(primitive);
                     }
                 }
                 PaintOperation::StartLayer => self.push_layer(),
@@ -504,6 +622,44 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    /// Clips a sprite to `mask` and marks it as one that slides. Nothing but
+    /// sprites can.
+    fn set_sliding(&mut self, mask: ContentMask<ScaledPixels>) {
+        match self {
+            Primitive::MonochromeSprite(sprite) => {
+                sprite.animation = SpriteAnimationId(SLIDES);
+                sprite.content_mask = mask;
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                sprite.pad = SLIDES;
+                sprite.content_mask = mask;
+            }
+            Primitive::PolychromeSprite(sprite) => {
+                sprite.pad = SLIDES;
+                sprite.content_mask = mask;
+            }
+            _ => debug_assert!(false, "only sprites slide"),
+        }
+    }
+
+    fn stop_sliding(&mut self, moved: ScaledPixels) {
+        match self {
+            Primitive::MonochromeSprite(sprite) if sprite.animation.0 == SLIDES => {
+                sprite.animation = SpriteAnimationId::NONE;
+                sprite.bounds.origin.y += moved;
+            }
+            Primitive::SubpixelSprite(sprite) if sprite.pad == SLIDES => {
+                sprite.pad = 0;
+                sprite.bounds.origin.y += moved;
+            }
+            Primitive::PolychromeSprite(sprite) if sprite.pad == SLIDES => {
+                sprite.pad = 0;
+                sprite.bounds.origin.y += moved;
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,

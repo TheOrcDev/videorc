@@ -271,9 +271,6 @@ pub mod copy {
     pub const DROPPED_FRAMES: &str = "This recording has dropped frames";
     pub const NO_SOUND: &str = "Recording has no sound";
     pub const MICROPHONE_SILENT: &str = "Microphone is silent";
-    pub const SEPARATE_FILES_SHED_TITLE: &str =
-        "Separate files stopped so the main recording keeps up";
-    pub const SEPARATE_FILES_SHED_DESCRIPTION: &str = "Your Mac fell behind encoding the separate files. The separate files keep what they recorded, and your Combined recording keeps going.";
     pub const MP4_FINALIZING_DESCRIPTION: &str =
         "Your recording is safe. Long recordings can take several minutes to save as MP4.";
     pub const MP4_READY: &str = "MP4 ready";
@@ -1270,6 +1267,40 @@ pub(crate) fn separate_file_role(message: &str) -> Option<&'static str> {
     None
 }
 
+/// The camera a message names, `Desk` in `Camera (Desk) muxer failed`, once a
+/// take has more than one camera file (plan 279 M7). A name may hold brackets
+/// itself; one whose brackets don't close names no camera.
+pub(crate) fn separate_file_camera(message: &str) -> Option<&str> {
+    if separate_file_role(message) != Some("camera") {
+        return None;
+    }
+    let inside = message.trim()["camera".len()..].strip_prefix(" (")?;
+    let mut open = 1;
+    for (at, letter) in inside.char_indices() {
+        match letter {
+            '(' => open += 1,
+            ')' => open -= 1,
+            _ => {}
+        }
+        if open == 0 {
+            return Some(inside[..at].trim()).filter(|name| !name.is_empty());
+        }
+    }
+    None
+}
+
+/// "This computer runs no further video encoder" (plan 279 M7): the camera's
+/// own file is missing, the take is not.
+pub fn camera_without_file_copy(message: &str) -> (String, String) {
+    let name = separate_file_camera(message).unwrap_or("A camera");
+    (
+        format!("{name} gets no separate file"),
+        format!(
+            "This computer can't encode another video at the same time. {name} is still in your Combined recording when a scene shows it."
+        ),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeparateFileFailure {
     Capture,
@@ -1346,10 +1377,11 @@ fn separate_file_failure_sentence(kind: SeparateFileFailure, role: Option<&str>)
 /// `separateFileFailedToast`: the take's Screen or Camera file stopped.
 pub fn separate_file_failed_copy(message: &str, take_running: bool) -> (String, String) {
     let role = separate_file_role(message);
-    let name = match role {
-        Some("camera") => "Camera file",
-        Some("screen") => "Screen file",
-        _ => "Separate file",
+    let name = match (separate_file_camera(message), role) {
+        (Some(camera), _) => format!("{camera} file"),
+        (None, Some("camera")) => "Camera file".to_string(),
+        (None, Some("screen")) => "Screen file".to_string(),
+        _ => "Separate file".to_string(),
     };
     let kind = separate_file_failure(message);
     let sentence = kind

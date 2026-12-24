@@ -309,7 +309,7 @@ pub(crate) mod tests {
                     .map(|(camera_id, background)| ReadyCamera {
                         camera_id: camera_id.clone(),
                         background,
-                        mirror: false,
+                        ..ReadyCamera::default()
                     })
                     .collect(),
                 video: video(),

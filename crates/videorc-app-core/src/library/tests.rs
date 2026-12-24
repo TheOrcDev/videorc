@@ -407,6 +407,44 @@ fn finalization(session_id: &str, state: RecordingFinalizationState) -> Recordin
     }
 }
 
+/// W135.
+#[test]
+fn a_file_that_ended_early_says_where_and_calls_the_main_recording_complete_only_when_it_is() {
+    let row = |overrides: Value| {
+        let mut base = json!({
+            "id": "take-camera",
+            "takeId": "take",
+            "recordingRole": "camera",
+            "finalizationState": "finalized",
+            "durationMs": 4900,
+            "endedEarly": {"mainRecordingComplete": true},
+        });
+        base.as_object_mut()
+            .unwrap()
+            .extend(overrides.as_object().unwrap().clone());
+        separate_file_ended_early(&session(base))
+    };
+    assert_eq!(
+        row(json!({})).as_deref(),
+        Some(
+            "Ended early, at 0:04. Your computer couldn't keep up. The main recording is complete."
+        )
+    );
+    assert_eq!(
+        row(json!({"endedEarly": {"mainRecordingComplete": false}})).as_deref(),
+        Some("Ended early, at 0:04. Your computer couldn't keep up.")
+    );
+    assert_eq!(row(json!({"endedEarly": null})), None);
+    // A file that stopped on an error says that instead.
+    assert_eq!(
+        row(json!({
+            "finalizationState": "failed",
+            "finalizationError": "Camera muxer exited with exit status: 1",
+        })),
+        None
+    );
+}
+
 #[test]
 fn finalization_patches_rows_and_journals_late_pages() {
     let finalizing =
@@ -440,6 +478,21 @@ fn finalization_patches_rows_and_journals_late_pages() {
     assert!(!finalization_event_needs_refresh(
         &rows,
         &finalization("other", RecordingFinalizationState::Finalizing)
+    ));
+    // One file of a take: its other files' rows speak about it (W135).
+    let take = [
+        session(json!({"id": "take"})),
+        session(json!({"id": "take-screen", "takeId": "take", "recordingRole": "screen"})),
+    ];
+    for id in ["take", "take-screen"] {
+        assert!(finalization_event_needs_refresh(
+            &take,
+            &finalization(id, RecordingFinalizationState::Finalized)
+        ));
+    }
+    assert!(!finalization_event_needs_refresh(
+        &take,
+        &finalization("take", RecordingFinalizationState::Failed)
     ));
 
     // A page asked for before the event lands after it: the event wins.
@@ -1306,6 +1359,10 @@ fn a_takes_siblings_and_the_separate_file_toast() {
     let (title, description) = toast("Screen file: something new happened", true);
     assert_eq!(title, "Screen file stopped");
     assert!(!description.contains("something new"), "{description}");
+    assert_eq!(
+        toast("Camera (Desk) muxer failed: x", true).0,
+        "Desk file stopped"
+    );
 }
 
 fn noise_job(source: &str, status: &str) -> videorc_protocol::NoiseCleanupJob {

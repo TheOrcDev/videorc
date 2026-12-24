@@ -12,7 +12,7 @@ import {
   windowsD3d11ScreenOnlyLayoutIntent
 } from './windows-d3d11-preview-sources.mjs'
 
-const SCREEN = 'screen:dxgi:0000000000010e89:0'
+const SCREEN = 'screen:dxgi:monitor:00112233445566778899aabbccddeeff'
 
 const configuredState = () => ({
   sources: {
@@ -27,7 +27,10 @@ const configuredState = () => ({
 test('the harness state is accepted only as the one ScreenOnly screen source', () => {
   assert.deepEqual(windowsD3d11HarnessStateFailures(configuredState(), SCREEN), [])
   for (const [mutate, failure] of [
-    [(state) => (state.sources.screenId = 'screen:dxgi:0000000000010e89:1'), /screenId=/],
+    [
+      (state) => (state.sources.screenId = 'screen:dxgi:monitor:ffeeddccbbaa99887766554433221100'),
+      /screenId=/
+    ],
     [(state) => (state.sources.cameraId = 'camera:c920'), /cameraId=camera:c920/],
     [(state) => (state.sources.cameraOff = false), /camera is not off/],
     [(state) => (state.sources.microphoneId = 'mic:c920'), /microphoneId=mic:c920/],
