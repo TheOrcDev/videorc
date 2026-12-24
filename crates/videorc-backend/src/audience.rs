@@ -105,14 +105,13 @@ pub struct PlatformAudience {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bits_points_scopes: Option<bool>,
     /// Followers gained this stream, one entry per read that rose above the
-    /// session's highest total, oldest first. X never says who followed and
-    /// Twitch only does with the opt-in scope, so Activity lists these.
+    /// session's highest total, oldest first. They only feed the "+N" beside
+    /// the total: Activity lists named follows and nothing else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follower_gains: Vec<FollowerGain>,
     /// Since when a follow event subscription has been naming each new
     /// follower this session (Twitch `channel.follow`, X `follow.follow`;
-    /// plan 071). Gains read from then on are already named rows, so
-    /// Activity skips them. Absent while no follow subscription is live.
+    /// plan 071). Absent while no follow subscription is live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_follows_since: Option<String>,
     /// When that subscription stopped (the connector failed or lost it):
