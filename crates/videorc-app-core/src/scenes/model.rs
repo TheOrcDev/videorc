@@ -765,32 +765,6 @@ pub(crate) fn camera_alternate_id_matches(
     true
 }
 
-/// The other id that names the same physical camera in `devices` (legacy
-/// id <-> twin id on Windows, `by-id` <-> `by-path` on Linux), if unique.
-#[cfg(test)]
-pub(crate) fn camera_alias_for<'a>(camera_id: &str, devices: &'a [Device]) -> Option<&'a str> {
-    if camera_id.is_empty() {
-        return None;
-    }
-    if let Some(device) = devices
-        .iter()
-        .find(|device| device.kind == DeviceKind::Camera && device.id == camera_id)
-    {
-        return device
-            .alternate_id
-            .as_deref()
-            .filter(|alt| !alt.is_empty() && *alt != camera_id);
-    }
-    let mut matches = devices.iter().filter(|device| {
-        device.kind == DeviceKind::Camera
-            && device.alternate_id.as_deref() == Some(camera_id)
-            && !device.id.is_empty()
-            && device.id != camera_id
-    });
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first.id.as_str())
-}
-
 /// The alias entry that belongs to `camera_id` itself and should be removed
 /// when the user edits `camera_id`'s background or look.
 ///
