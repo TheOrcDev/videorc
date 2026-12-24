@@ -358,7 +358,7 @@ impl CameraPool {
 
     /// Whether two ids name one physical camera.
     pub fn same_camera(&self, one: &str, other: &str) -> bool {
-        self.lock().same_camera(one, other)
+        one == other || self.lock().same_camera(one, other)
     }
 
     /// The entry a start of `key` runs on: its own when it is open, the main
@@ -521,6 +521,84 @@ impl CameraPool {
     ) -> Option<CameraBackground> {
         self.lock()
             .background(camera_id, layout.camera_background.as_ref())
+    }
+
+    pub(crate) fn ready_ids(&self) -> Vec<String> {
+        let pool = self.lock();
+        pool.ready.iter().map(|key| key.id.clone()).collect()
+    }
+
+    pub(crate) fn name_of(&self, camera_id: &str) -> Option<String> {
+        let pool = self.lock();
+        let known = |name: &&String| !name.is_empty();
+        let own = pool.names.get(camera_id).filter(known);
+        // A camera plugged in elsewhere may be listed by its other id.
+        let other = || {
+            let mut names = pool.names.iter();
+            names.find_map(|(id, name)| {
+                Some(name).filter(|name| known(name) && pool.same_camera(id, camera_id))
+            })
+        };
+        own.or_else(other).cloned()
+    }
+
+    /// The id a camera's frames carry and their size, while it delivers.
+    pub(crate) async fn delivering(&self, camera_id: &str) -> Option<(String, (u32, u32))> {
+        let (key, camera) = self.running_entry(camera_id).await.ok()?;
+        let size = crate::preview_camera::camera_entry_view(&camera)
+            .await
+            .frame_size?;
+        Some((key.id, size))
+    }
+
+    pub(crate) fn is_ready(&self, camera_id: &str) -> bool {
+        self.lock().is_ready(&SourceKey::camera(camera_id))
+    }
+
+    /// Whether the camera's own setting mirrors it, for a picture no layout
+    /// describes.
+    pub(crate) fn mirror_of(&self, camera_id: &str) -> bool {
+        self.lock().layout_for(camera_id).camera_mirror
+    }
+
+    #[cfg(test)]
+    /// The numbered fixture cameras `numbers` as the ready list, once they all
+    /// deliver.
+    pub(crate) async fn test_run_fixtures(state: &AppState, numbers: &[usize]) {
+        use crate::camera_fixture::numbered_fixture_device_id;
+        let cameras = numbers
+            .iter()
+            .map(|&number| ReadyCamera {
+                camera_id: numbered_fixture_device_id(number),
+                background: None,
+                mirror: false,
+            })
+            .collect();
+        let video = VideoSettings {
+            preset: crate::protocol::VideoPreset::Custom,
+            width: 320,
+            height: 180,
+            fps: 30,
+            bitrate_kbps: 1000,
+        };
+        let params = CamerasReadySetParams {
+            cameras,
+            video,
+            ffmpeg_path: Some("ffmpeg".to_string()),
+        };
+        set_ready_cameras(state, params).await.unwrap();
+        for _ in 0..200 {
+            let mut waiting = false;
+            for &number in numbers {
+                let camera_id = numbered_fixture_device_id(number);
+                waiting |= state.cameras.delivering(&camera_id).await.is_none();
+            }
+            if !waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the fixture cameras {numbers:?} did not start");
     }
 
     #[cfg(test)]
@@ -2334,6 +2412,11 @@ mod tests {
             entries.main_key = Some(key(1));
             entries.ready = vec![key(1)];
         }
+        assert!(pool.is_ready(&key(3).id) && !pool.is_ready(&key(2).id));
+        pool.lock().names.insert(key(1).id, "Desk".into());
+        pool.lock().names.insert(key(3).id, String::new());
+        assert_eq!(pool.name_of(&key(3).id).as_deref(), Some("Desk"));
+        assert_eq!(pool.name_of(&key(2).id), None);
         assert!(Arc::ptr_eq(&main, &pool.entry_for_start(&key(3))));
         assert!(!Arc::ptr_eq(&main, &pool.entry_for_start(&key(2))));
         // Beside another camera, a start under the new id takes its entry.
@@ -2419,6 +2502,7 @@ mod tests {
             canvas: None,
             unplugged: false,
             frame_age,
+            frame_size: None,
             live_for: Some(Duration::from_secs(60)),
             lent_to_talk_show: false,
         }

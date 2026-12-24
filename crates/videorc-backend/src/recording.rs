@@ -758,7 +758,7 @@ impl Drop for SourceIsoCaptureStartupGuard {
             return;
         };
         if let Some(batches) = self.batches.take() {
-            for role in 0..3 {
+            for role in 0..crate::compositor::source_iso_batch::MEMBERS {
                 batches.retire(role, None);
             }
         }
@@ -5322,6 +5322,9 @@ async fn start_session_with_timeline(
     }
     timeline.mark(RecordingStartPhase::FfmpegWorkPermit);
     validate_outputs(&params)?;
+    // Plan 157: separate source recordings. `Some` means the session must carry
+    // these files or fail to start.
+    let source_iso_plan = crate::source_iso::armed_plan(&state, &params).await?;
     refuse_voice_take(&state, &params, replay_only)?;
     if let Some(scene) = params.scene.as_ref()
         && let Err(message) = validate_scene_background(scene)
@@ -5388,9 +5391,6 @@ async fn start_session_with_timeline(
     // stored `started_at` (RFC3339 UTC) and the output filename stay UTC.
     let output_path = (params.output.record_enabled && !replay_only)
         .then(|| recording_output_path(&output_dir, &started_at, &session_id));
-    // Plan 157: separate source recordings. Validated above; `Some` means the
-    // session must carry Screen + Camera ISO legs or fail to start.
-    let source_iso_plan = crate::source_iso::armed_plan(&params.output);
     let mut source_iso_capture_startup = SourceIsoCaptureStartupGuard {
         state: source_iso_plan.as_ref().map(|_| state.clone()),
         batches: None,
@@ -5475,27 +5475,17 @@ async fn start_session_with_timeline(
             output: params.output.clone(),
         })?;
         if let (Some(plan), Some(path)) = (source_iso_plan.as_ref(), output_path.as_deref()) {
-            let roles = plan
-                .iso_roles()
-                .map(|role| {
-                    (
-                        role.as_str(),
-                        role.title_suffix(),
-                        crate::source_iso::recording_role_mkv_path(path, role)
-                            .display()
-                            .to_string(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            for (_, _, path) in &roles {
+            let files = plan.reservations(path);
+            for file in &files {
                 anyhow::ensure!(
-                    !Path::new(path).exists(),
-                    "Separate recording path already exists: {path}"
+                    !file.path.exists(),
+                    "Separate recording path already exists: {}",
+                    file.path.display()
                 );
             }
             state
                 .database
-                .reserve_source_iso_sessions(&session_id, &roles)?;
+                .reserve_source_iso_sessions(&session_id, &files)?;
         }
         if params.purpose.is_performance_check() {
             // Benchmark rows never reach the Library and must not replace the
@@ -5558,8 +5548,9 @@ async fn start_session_with_timeline(
         (
             output_dir.clone(),
             params.output.video.bitrate_kbps,
-            crate::source_iso::armed_plan(&params.output)
-                .map_or(0, |plan| plan.iso_roles().count()),
+            source_iso_plan
+                .as_ref()
+                .map_or(0, |plan| plan.files().count()),
         )
     });
 
@@ -5948,10 +5939,7 @@ async fn start_session_with_timeline(
                 );
             }
             let taps = crate::source_iso::prepare_source_audio_taps(&session_id, plan)?;
-            if let Some(tap) = taps.microphone.as_ref() {
-                startup_resources.track_fifo(tap.path());
-            }
-            if let Some(tap) = taps.system.as_ref() {
+            for tap in taps.iter() {
                 startup_resources.track_fifo(tap.path());
             }
             Some(Arc::new(taps))
@@ -7141,18 +7129,16 @@ async fn start_session_with_timeline(
                         height: params.output.video.height,
                         frame_consumer: compositor_frame_consumer,
                         stream_output: encoder_bridge_stream_output,
-                        source_iso_output: source_iso_plan.as_ref().map(|_| {
-                            let (camera_width, camera_height) = crate::source_iso::camera_leg_size(
+                        source_iso_output: source_iso_plan.as_ref().map(|plan| {
+                            crate::source_iso::compositor_take(
+                                plan,
+                                crate::compositor::CompositorSourceIsoOutput {
+                                    width: params.output.video.width,
+                                    height: params.output.video.height,
+                                    frame_consumer: compositor_frame_consumer,
+                                },
                                 source_iso_camera_format,
-                                (params.output.video.width, params.output.video.height),
-                            );
-                            crate::compositor::CompositorSourceIsoOutput {
-                                width: params.output.video.width,
-                                height: params.output.video.height,
-                                camera_width,
-                                camera_height,
-                                frame_consumer: compositor_frame_consumer,
-                            }
+                            )
                         }),
                         // Per-leg overlay plan (R1): primary is the clean source
                         // recording (or the stream when stream-only); aux is the
@@ -8179,9 +8165,9 @@ async fn start_session_with_timeline(
     .map_or(params.audio.microphone_sync_offset_ms, |split| {
         split.track_shift_ms
     });
-    let source_iso_start_barrier = source_iso_plan.as_ref().map(|_| {
+    let source_iso_start_barrier = source_iso_plan.as_ref().map(|plan| {
         crate::encoder_bridge::RecordingStartBarrier::new(
-            3 + usize::from(encoder_bridge_stream_profile.is_some()),
+            1 + plan.files().count() + usize::from(encoder_bridge_stream_profile.is_some()),
             encoder_bridge_frame_store.clone(),
             params.output.video.fps,
             source_iso_track_shift_ms,
@@ -8230,7 +8216,7 @@ async fn start_session_with_timeline(
                         Some(&session_id),
                         HealthLevel::Info,
                         crate::source_iso::HEALTH_STARTED,
-                        "Separate source recordings armed: Screen and Camera files record beside the Combined recording.",
+                        "Separate source recordings armed: the separate files record beside the Combined recording.",
                     );
                     // Cleanup-owned until `pending_active` takes it: the
                     // startup-failure and overlay-failure returns below, and
@@ -20358,7 +20344,12 @@ async fn prepare_source_iso_selected_capture(
                 .await
             }
         },
-        ensure_selected_preview_screen_live(state, params, ffmpeg_path)
+        async {
+            if !crate::source_iso::names_screen(&params.sources) {
+                return None;
+            }
+            Some(ensure_selected_preview_screen_live(state, params, ffmpeg_path).await)
+        }
     );
     // Plan 219 S2: the streamer reads the refusal verbatim, so it carries the
     // capture's own sentence (or a plain fallback) and never a state enum or
@@ -20375,7 +20366,9 @@ async fn prepare_source_iso_selected_capture(
             source_iso_capture_refusal(SourceIsoRefusalRole::Camera, camera.message.as_deref())
         );
     }
-    if !matches!(screen.state, crate::protocol::PreviewScreenState::Live) {
+    if let Some(screen) = screen
+        && !matches!(screen.state, crate::protocol::PreviewScreenState::Live)
+    {
         tracing::warn!(
             state = ?screen.state,
             screen_id = ?params.sources.screen_id,
@@ -48635,7 +48628,7 @@ mod tests {
         });
         assert!(normalize_replay_only_params(&mut buffer));
         assert!(buffer.output.record_enabled);
-        assert!(crate::source_iso::armed_plan(&buffer.output).is_none());
+        assert!(!crate::source_iso::is_armed(&buffer.output));
         crate::source_iso::validate_separate_source_recordings(&buffer)
             .expect("a buffer-only start carries no ISO request");
 
@@ -48647,7 +48640,7 @@ mod tests {
         });
         assert!(!normalize_replay_only_params(&mut record));
         assert_eq!(record.output.separate_source_recordings, separate);
-        assert!(crate::source_iso::armed_plan(&record.output).is_some());
+        assert!(crate::source_iso::is_armed(&record.output));
     }
 
     /// Plan 205 D2 (owner): a buffer-only (Clips) session keeps planning
@@ -52638,7 +52631,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 );
             }
             if let Some(stores) = newer_stores {
-                for role in 0..3 {
+                for role in 0..crate::compositor::source_iso_batch::MEMBERS {
                     stores.batches.retire(role, None);
                 }
             }

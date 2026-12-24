@@ -361,6 +361,10 @@ pub const HEALTH_KINDS: &[(&str, HealthRow)] = &[
     // The take's files and its start.
     ("separate-source-recordings-role-failed", HealthRow::Custom),
     ("separate-source-recordings-shed", HealthRow::Custom),
+    (
+        "separate-source-recordings-encoder-limit",
+        HealthRow::Custom,
+    ),
     ("recording-quality-not-100", HealthRow::Custom),
     ("recording-startup-cadence-unsteady", HealthRow::Custom),
     ("recording-output-stepped-down", HealthRow::Custom),
