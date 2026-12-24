@@ -161,6 +161,7 @@ impl<B: StudioBackend> Studio<B> {
         let current = background_for(
             snapshot.settings.studio.get("cameraBackgrounds"),
             Some(&camera_id),
+            &snapshot.sources.devices.devices,
         );
         let next = background_for_choice(&current, &choice);
         if !self.apply_camera_background(&next).await {

@@ -612,6 +612,7 @@ impl EditorModel {
         let camera_background = state.background_draft.shown(
             snapshot.settings.studio.get("cameraBackgrounds"),
             camera_id.as_deref(),
+            &snapshot.sources.devices.devices,
         );
         let background_view = (inspector.kind == InspectorKind::Camera).then(|| {
             background_section_view(

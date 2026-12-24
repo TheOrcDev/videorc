@@ -7,9 +7,13 @@
 //! S1.6b part 4: the output half (`cameraBackgroundLayout`, the key taken
 //! from the camera once the D4 migration settled, `cameraOutputLayout`).
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value, json};
+use videorc_protocol::{Device, DeviceKind};
 
 use super::js_value::{clamp_number, finite_number, is_object_like, round, string, truthy};
+use crate::scenes::model::camera_base_name;
 
 /// `CAMERA_BACKGROUND_MODES` (`shared/backend.ts`).
 pub const MODES: [&str; 7] = ["off", "blur", "image", "video", "cutout", "green", "blue"];
@@ -128,8 +132,40 @@ pub fn normalize_camera_background(raw: Option<&Value>) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-/// `normalizeCameraBackgrounds`: every camera's stored background, bounded;
-/// cameras with nothing usable are dropped, and `None` when none is left.
+/// `normalizeStoredCameraBackground`: a persisted `cameraBackgrounds` entry.
+/// Keeps the plain background fields from [`normalize_camera_background`] plus
+/// the stored metadata (`cameraName`, and `coversIds` on `off` entries) used
+/// by [`read_camera_background`] and [`save_camera_background`]. Never send
+/// the result to the backend: [`normalize_camera_background`] strips those
+/// fields before any layout or RPC leaves the app.
+pub fn normalize_stored_camera_background(raw: Option<&Value>) -> Option<Value> {
+    let mut out = normalize_camera_background(raw)?.as_object()?.clone();
+    let object = raw?.as_object()?;
+    if let Some(name) = string(object.get("cameraName"))
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.encode_utf16().count() <= ASSET_ID_MAX)
+    {
+        out.insert("cameraName".into(), json!(name));
+    }
+    if out.get("mode").and_then(Value::as_str) == Some("off")
+        && let Some(covers) = object.get("coversIds").and_then(Value::as_array)
+    {
+        let ids: BTreeSet<&str> = covers
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        out.insert(
+            "coversIds".into(),
+            Value::Array(ids.into_iter().map(|id| json!(id)).collect()),
+        );
+    }
+    Some(Value::Object(out))
+}
+
+/// `normalizeCameraBackgrounds`: every camera's stored background, bounded
+/// (keeping `cameraName` and `coversIds` on stored entries); cameras with
+/// nothing usable are dropped, and `None` when none is left.
 pub fn normalize_camera_backgrounds(raw: Option<&Value>) -> Option<Value> {
     let object = raw.and_then(Value::as_object)?;
     let mut out = Map::new();
@@ -137,11 +173,247 @@ pub fn normalize_camera_backgrounds(raw: Option<&Value>) -> Option<Value> {
         if camera_id.is_empty() {
             continue;
         }
-        if let Some(background) = normalize_camera_background(Some(stored)) {
+        if let Some(background) = normalize_stored_camera_background(Some(stored)) {
             out.insert(camera_id.clone(), background);
         }
     }
     (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// Plan 279 M1: the result of reading a camera's background under the
+/// fail-closed twin-camera rule.
+///
+/// Both `Effect` and `CoveredOff` carry a plain background normalized by
+/// [`normalize_camera_background`] (no `cameraName` or `coversIds`), so it
+/// parses into `videorc_protocol::CameraBackground` and can leave the app.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResolvedCameraBackground {
+    /// An active background (`mode != "off"`) saved under the camera's id,
+    /// one of its other ids, or another camera of the same base name.
+    Effect(Value),
+    /// A saved `off` under one of this camera's ids whose `coversIds` covers
+    /// every id the camera has now.
+    CoveredOff(Value),
+    /// Neither a covering `off` nor an active effect is saved (including an
+    /// `off` that does not cover all of this camera's current ids).
+    NothingSaved,
+}
+
+fn windows_dshow_lone_id(id: &str) -> Option<&str> {
+    let prefix = "camera:windows-dshow:";
+    let rest = id.strip_prefix(prefix)?;
+    let tilde = rest.find('~')?;
+    (tilde > 0 && tilde + 1 < rest.len()).then_some(&id[..prefix.len() + tilde])
+}
+
+pub(crate) fn decode_windows_dshow_camera_name(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("camera:windows-dshow:")?;
+    let hex = rest.split('~').next()?;
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let text = std::str::from_utf8(pair).ok()?;
+        let byte = u8::from_str_radix(text, 16).ok()?;
+        bytes.push(byte);
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn matched_camera<'a>(camera_id: &str, devices: &'a [Device]) -> Option<&'a Device> {
+    if let Some(exact) = devices
+        .iter()
+        .find(|device| device.kind == DeviceKind::Camera && device.id == camera_id)
+    {
+        return Some(exact);
+    }
+    let mut by_alt = devices.iter().filter(|device| {
+        device.kind == DeviceKind::Camera && device.alternate_id.as_deref() == Some(camera_id)
+    });
+    let first = by_alt.next()?;
+    by_alt.next().is_none().then_some(first)
+}
+
+fn camera_identity(camera_id: &str, devices: &[Device]) -> (BTreeSet<String>, Option<String>) {
+    let mut ids = BTreeSet::new();
+    ids.insert(camera_id.to_string());
+    let device = matched_camera(camera_id, devices);
+    if let Some(device) = device {
+        ids.insert(device.id.clone());
+        if let Some(alt) = device.alternate_id.as_deref().filter(|alt| !alt.is_empty()) {
+            ids.insert(alt.to_string());
+        }
+    }
+    let lone_ids: Vec<String> = ids
+        .iter()
+        .filter_map(|id| windows_dshow_lone_id(id).map(str::to_string))
+        .collect();
+    ids.extend(lone_ids);
+
+    let base_name = device
+        .map(|device| camera_base_name(&device.name).to_string())
+        .or_else(|| {
+            decode_windows_dshow_camera_name(camera_id)
+                .map(|decoded| camera_base_name(&decoded).to_string())
+        })
+        .filter(|name| !name.is_empty());
+
+    (ids, base_name)
+}
+
+fn stored_covered_ids(key: &str, stored: &Value) -> BTreeSet<String> {
+    if let Some(covers) = stored.get("coversIds").and_then(Value::as_array) {
+        covers
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        BTreeSet::from([key.to_string()])
+    }
+}
+
+/// Plan 279 M1: reads a camera's background under the fail-closed rule.
+///
+/// A camera goes out plain only if one saved `off` under one of its current
+/// ids covers every id it has now, or if no active effect is saved under any
+/// of its ids or for any camera of the same base name. An `off` that does not
+/// cover every id the camera has now returns [`ResolvedCameraBackground::NothingSaved`]
+/// when no active effect is found, never [`ResolvedCameraBackground::CoveredOff`].
+pub fn read_camera_background(
+    camera_id: Option<&str>,
+    devices: &[Device],
+    backgrounds: Option<&Value>,
+) -> ResolvedCameraBackground {
+    let Some(camera_id) = camera_id.filter(|id| !id.is_empty()) else {
+        return ResolvedCameraBackground::NothingSaved;
+    };
+    let Some(map) = backgrounds.and_then(Value::as_object) else {
+        return ResolvedCameraBackground::NothingSaved;
+    };
+
+    let (ids, device_base_name) = camera_identity(camera_id, devices);
+    let base_name = device_base_name.or_else(|| {
+        map.get(camera_id)
+            .and_then(|entry| string(entry.get("cameraName")))
+            .map(camera_base_name)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    });
+
+    // Check `camera_id` first, then the remaining ids in deterministic order.
+    let ordered_ids = std::iter::once(camera_id)
+        .chain(ids.iter().map(String::as_str).filter(|id| *id != camera_id));
+
+    for id in ordered_ids.clone() {
+        let Some(stored) = normalize_stored_camera_background(map.get(id)) else {
+            continue;
+        };
+        if string(stored.get("mode")) != Some("off") {
+            continue;
+        }
+        let covered = stored_covered_ids(id, &stored);
+        if ids.iter().all(|need| covered.contains(need))
+            && let Some(plain) = normalize_camera_background(Some(&stored))
+        {
+            return ResolvedCameraBackground::CoveredOff(plain);
+        }
+    }
+
+    for id in ordered_ids {
+        if let Some(plain) = normalize_camera_background(map.get(id))
+            && string(plain.get("mode")) != Some("off")
+        {
+            return ResolvedCameraBackground::Effect(plain);
+        }
+    }
+
+    if let Some(target_base) = base_name.as_deref() {
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        for key in keys {
+            let Some(stored) = normalize_stored_camera_background(map.get(key)) else {
+                continue;
+            };
+            if string(stored.get("mode")) == Some("off") {
+                continue;
+            }
+            let stored_base = string(stored.get("cameraName"))
+                .map(camera_base_name)
+                .filter(|name| !name.is_empty());
+            if stored_base == Some(target_base)
+                && let Some(plain) = normalize_camera_background(Some(&stored))
+            {
+                return ResolvedCameraBackground::Effect(plain);
+            }
+        }
+    }
+
+    ResolvedCameraBackground::NothingSaved
+}
+
+/// Plan 279 M1: saves a camera's background choice under the fail-closed rule.
+///
+/// - Choosing an active effect (`mode != "off"`) stores it under every id the
+///   camera has now (with `cameraName`) and removes those ids from `coversIds`
+///   on every saved `off` entry.
+/// - Choosing `off` stores it under `camera_id` only (with `cameraName` and
+///   `coversIds` covering all of the camera's current ids) and leaves every
+///   other entry alone.
+pub fn save_camera_background(
+    backgrounds: Option<&Value>,
+    devices: &[Device],
+    camera_id: &str,
+    choice: &Value,
+) -> Option<Value> {
+    if camera_id.is_empty() {
+        return None;
+    }
+    let plain = normalize_camera_background(Some(choice))?;
+    let mut map = normalize_camera_backgrounds(backgrounds)
+        .and_then(|all| all.as_object().cloned())
+        .unwrap_or_default();
+    let (ids, base_name) = camera_identity(camera_id, devices);
+    let mut entry = plain.as_object()?.clone();
+    if let Some(name) = base_name {
+        entry.insert("cameraName".into(), json!(name));
+    }
+
+    if string(plain.get("mode")) == Some("off") {
+        entry.insert(
+            "coversIds".into(),
+            Value::Array(ids.into_iter().map(|id| json!(id)).collect()),
+        );
+        map.insert(camera_id.to_string(), Value::Object(entry));
+    } else {
+        for (key, value) in map.iter_mut() {
+            if ids.contains(key) || string(value.get("mode")) != Some("off") {
+                continue;
+            }
+            let mut covered = stored_covered_ids(key, value);
+            if ids.iter().any(|id| covered.contains(id)) {
+                for id in &ids {
+                    covered.remove(id);
+                }
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "coversIds".into(),
+                        Value::Array(covered.into_iter().map(|id| json!(id)).collect()),
+                    );
+                }
+            }
+        }
+        let stored = Value::Object(entry);
+        for id in ids {
+            map.insert(id, stored.clone());
+        }
+    }
+
+    Some(Value::Object(map))
 }
 
 /// `DEFAULT_CAMERA_BACKGROUND`: what a camera has before anything is
@@ -212,13 +484,16 @@ pub fn camera_background_layout(
     layout: &Value,
     camera_id: Option<&str>,
     backgrounds: Option<&Value>,
+    devices: &[Device],
     key_from_camera: bool,
 ) -> Value {
     let mut rest = layout.as_object().cloned().unwrap_or_default();
     rest.remove("cameraBackground");
-    let background = camera_id
-        .filter(|id| !id.is_empty())
-        .and_then(|id| normalize_camera_background(backgrounds.and_then(|all| all.get(id))));
+    let background = match read_camera_background(camera_id, devices, backgrounds) {
+        ResolvedCameraBackground::Effect(background)
+        | ResolvedCameraBackground::CoveredOff(background) => Some(background),
+        ResolvedCameraBackground::NothingSaved => None,
+    };
     let mut base = if key_from_camera {
         camera_key_layout(rest, background.as_ref())
     } else {
@@ -238,6 +513,7 @@ pub fn camera_output_layout(
     layout: &Value,
     camera_id: Option<&str>,
     studio: &super::settings::StudioSettings,
+    devices: &[Device],
 ) -> Value {
     let mut looked = layout.as_object().cloned().unwrap_or_default();
     looked.remove("cameraLook");
@@ -248,6 +524,7 @@ pub fn camera_output_layout(
         &Value::Object(looked),
         camera_id,
         studio.get("cameraBackgrounds"),
+        devices,
         studio.camera_background_migrated(),
     )
 }
@@ -339,10 +616,10 @@ mod tests {
         off["mode"] = json!("off");
         let backgrounds = json!({"camera-a": minimal, "camera-b": off});
         let with_a =
-            camera_background_layout(&layout(), Some("camera-a"), Some(&backgrounds), false);
+            camera_background_layout(&layout(), Some("camera-a"), Some(&backgrounds), &[], false);
         assert_eq!(with_a["cameraBackground"], minimal);
         for camera in [Some("camera-b"), Some("camera-c"), None] {
-            let out = camera_background_layout(&with_a, camera, Some(&backgrounds), false);
+            let out = camera_background_layout(&with_a, camera, Some(&backgrounds), &[], false);
             assert!(out.get("cameraBackground").is_none(), "{camera:?}");
         }
     }
@@ -356,6 +633,7 @@ mod tests {
             Some("camera-a"),
             &studio(json!({"cameraLooks": {"camera-a": look},
                            "cameraBackgrounds": {"camera-a": full}})),
+            &[],
         );
         assert!(out.get("cameraLook").is_some());
         assert_eq!(out["cameraBackground"], full);
@@ -384,6 +662,7 @@ mod tests {
             &keyed,
             Some("camera-a"),
             &migrated(json!({"camera-a": blue})),
+            &[],
         );
         assert_eq!(out["cameraChromaKeyEnabled"], true);
         assert_eq!(out["cameraChromaKeyColor"], "#0000FF");
@@ -398,6 +677,7 @@ mod tests {
             &keyed,
             Some("camera-a"),
             &migrated(json!({"camera-a": green})),
+            &[],
         );
         assert_eq!(plain["cameraChromaKeyColor"], "#00FF00");
         assert_eq!(plain["cameraChromaKeySimilarityPct"], 40);
@@ -415,7 +695,7 @@ mod tests {
             (Some("camera-b"), json!({"camera-a": blue})),
             (None, json!({"camera-a": blue})),
         ] {
-            let out = camera_output_layout(&keyed, camera, &migrated(backgrounds.clone()));
+            let out = camera_output_layout(&keyed, camera, &migrated(backgrounds.clone()), &[]);
             assert_eq!(out["cameraChromaKeyEnabled"], false, "{backgrounds}");
             // Off touches only the switch: a rollback still reads the tuning.
             assert_eq!(out["cameraChromaKeySimilarityPct"], 12);
@@ -431,14 +711,118 @@ mod tests {
         from_scene["layoutPreset"] = json!("camera-only");
         assert!(from_scene.get("cameraBackground").is_none());
         assert_eq!(
-            camera_output_layout(&from_scene, Some("camera-a"), &stored)["cameraBackground"],
+            camera_output_layout(&from_scene, Some("camera-a"), &stored, &[])["cameraBackground"],
             strong
         );
         let mut stale = from_scene.clone();
         stale["cameraBackground"] = json!({"mode": "off", "blurPct": 70, "edges": "balanced"});
         assert_eq!(
-            camera_output_layout(&stale, Some("camera-a"), &stored)["cameraBackground"],
+            camera_output_layout(&stale, Some("camera-a"), &stored, &[])["cameraBackground"],
             strong
         );
+    }
+
+    #[test]
+    fn stored_normalizer_keeps_metadata_while_plain_normalizer_strips_it() {
+        let raw = json!({
+            "mode": "off",
+            "blurPct": 70,
+            "edges": "balanced",
+            "cameraName": "USB Camera",
+            "coversIds": ["id-b", "id-a", "", "id-a"]
+        });
+        let plain = normalize_camera_background(Some(&raw)).unwrap();
+        assert!(plain.get("cameraName").is_none());
+        assert!(plain.get("coversIds").is_none());
+        let parsed: videorc_protocol::CameraBackground =
+            serde_json::from_value(plain).expect("plain background parses into protocol type");
+        assert_eq!(parsed.mode, videorc_protocol::CameraBackgroundMode::Off);
+
+        let stored = normalize_stored_camera_background(Some(&raw)).unwrap();
+        assert_eq!(stored["cameraName"], "USB Camera");
+        assert_eq!(stored["coversIds"], json!(["id-a", "id-b"]));
+
+        // An empty coversIds array stays present on Off so it never falls back
+        // to covering its own key like a pre-M1 entry without coversIds.
+        let empty_covers = json!({
+            "mode": "off",
+            "blurPct": 70,
+            "edges": "balanced",
+            "coversIds": []
+        });
+        let stored_empty = normalize_stored_camera_background(Some(&empty_covers)).unwrap();
+        assert_eq!(stored_empty["coversIds"], json!([]));
+
+        let all = normalize_camera_backgrounds(Some(&json!({"cam-1": raw}))).unwrap();
+        assert_eq!(all["cam-1"]["cameraName"], "USB Camera");
+        assert_eq!(all["cam-1"]["coversIds"], json!(["id-a", "id-b"]));
+    }
+
+    #[test]
+    fn read_distinguishes_effect_covered_off_and_nothing_saved_and_strips_metadata() {
+        let leg = "camera:windows-dshow:5553422043616d657261";
+        let t1 = "camera:windows-dshow:5553422043616d657261~1111111111111111";
+        let t2 = "camera:windows-dshow:5553422043616d657261~2222222222222222";
+        let dev = |id: &str, name: &str, alt: Option<&str>| Device {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: DeviceKind::Camera,
+            status: videorc_protocol::DeviceStatus::Available,
+            alternate_id: alt.map(str::to_string),
+            app: None,
+            window_title: None,
+            display_uuid: None,
+            builtin: None,
+            detail: None,
+            width: None,
+            height: None,
+        };
+        let twin_devices = vec![
+            dev(t1, "USB Camera (1)", Some(leg)),
+            dev(t2, "USB Camera (2)", None),
+        ];
+
+        // Pre-M1 Off under `leg` (no coversIds) covers only `{leg}`, not `{t1, leg}`.
+        // With no blur saved for this name, Read must answer NothingSaved, not CoveredOff.
+        let legacy_off = json!({ leg: {"mode": "off", "blurPct": 70, "edges": "balanced"} });
+        assert_eq!(
+            read_camera_background(Some(t1), &twin_devices, Some(&legacy_off)),
+            ResolvedCameraBackground::NothingSaved
+        );
+
+        // Save Blur on t1: writes to {t1, leg} with cameraName; both t1 and t2 read Effect
+        // stripped of metadata (valid protocol::CameraBackground).
+        let blur = json!({"mode": "blur", "blurPct": 75, "edges": "balanced"});
+        let saved_blur =
+            save_camera_background(Some(&legacy_off), &twin_devices, t1, &blur).unwrap();
+        for cam in [t1, leg, t2] {
+            let ResolvedCameraBackground::Effect(bg) =
+                read_camera_background(Some(cam), &twin_devices, Some(&saved_blur))
+            else {
+                panic!("expected Effect for {cam}");
+            };
+            assert_eq!(bg, blur);
+            let parsed: videorc_protocol::CameraBackground =
+                serde_json::from_value(bg).expect("Effect must parse without unknown fields");
+            assert_eq!(parsed.mode, videorc_protocol::CameraBackgroundMode::Blur);
+        }
+
+        // Save Off on t2: covers {t2, leg}; t2 is CoveredOff while t1 still gets blur.
+        let off = json!({"mode": "off", "blurPct": 75, "edges": "balanced"});
+        let saved_t2_off =
+            save_camera_background(Some(&saved_blur), &twin_devices, t2, &off).unwrap();
+        let ResolvedCameraBackground::CoveredOff(t2_off) =
+            read_camera_background(Some(t2), &twin_devices, Some(&saved_t2_off))
+        else {
+            panic!("expected CoveredOff for t2");
+        };
+        assert_eq!(t2_off, off);
+        let parsed_off: videorc_protocol::CameraBackground =
+            serde_json::from_value(t2_off).expect("CoveredOff must parse without unknown fields");
+        assert_eq!(parsed_off.mode, videorc_protocol::CameraBackgroundMode::Off);
+        assert!(matches!(
+            read_camera_background(Some(t1), &twin_devices, Some(&saved_t2_off)),
+            ResolvedCameraBackground::Effect(_)
+        ));
     }
 }

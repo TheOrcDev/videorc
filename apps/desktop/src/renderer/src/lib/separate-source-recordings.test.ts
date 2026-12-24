@@ -178,7 +178,12 @@ describe('separate source recordings (plan 157)', () => {
   })
 
   it('keeps an ISO-off session.start byte-identical to before', () => {
-    const params = buildStartSessionParams({ captureConfig: config(), scene, settings })
+    const params = buildStartSessionParams({
+      captureConfig: config(),
+      scene,
+      settings,
+      devices: []
+    })
     expect('separateSourceRecordings' in params.output).toBe(true)
     expect(params.output.separateSourceRecordings).toBeUndefined()
     expect(JSON.stringify(params.output)).not.toContain('separateSourceRecordings')
@@ -188,7 +193,8 @@ describe('separate source recordings (plan 157)', () => {
     const params = buildStartSessionParams({
       captureConfig: config({ separateSourceRecordings: { enabled: true, keepCombined: true } }),
       scene,
-      settings
+      settings,
+      devices: []
     })
     expect(params.output.separateSourceRecordings).toEqual({ enabled: true, keepCombined: true })
     expect(params.output.recordEnabled).toBe(true)
@@ -199,8 +205,13 @@ describe('separate source recordings (plan 157)', () => {
     expect(separateSourceRecordingsIneligibility(armed, 'linux')).toBe('unsupported-platform')
     expect(separateSourceRecordingsForSession(armed, 'linux')).toBeUndefined()
     expect(
-      buildStartSessionParams({ captureConfig: armed, scene, settings, platform: 'linux' }).output
-        .separateSourceRecordings
+      buildStartSessionParams({
+        captureConfig: armed,
+        scene,
+        settings,
+        devices: [],
+        platform: 'linux'
+      }).output.separateSourceRecordings
     ).toBeUndefined()
     expect(separateSourceRecordingsIneligibilityCopy('unsupported-platform')).toContain(
       'Mac and Windows only'
@@ -213,8 +224,8 @@ describe('separate source recordings (plan 157)', () => {
         keepCombined: true
       })
       expect(
-        buildStartSessionParams({ captureConfig: armed, scene, settings, platform }).output
-          .separateSourceRecordings
+        buildStartSessionParams({ captureConfig: armed, scene, settings, devices: [], platform })
+          .output.separateSourceRecordings
       ).toEqual({ enabled: true, keepCombined: true })
     }
     expect(separateSourceRecordingsForSession(armed)).toEqual({ enabled: true, keepCombined: true })

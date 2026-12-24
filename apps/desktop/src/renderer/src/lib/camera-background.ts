@@ -24,6 +24,28 @@ import { cameraAlternateIdMatches, cameraBaseName, isLinuxByPathCameraId } from 
 // camera's choice is also what keys (once the D4 migration has settled), so
 // the Studio and the Scene page edit only this setting.
 
+/**
+ * A persisted `cameraBackgrounds` entry. Keeps the plain `CameraBackground`
+ * fields plus the twin-camera metadata (`cameraName`, and `coversIds` on `off`
+ * entries). Never send this type to the backend: `normalizeCameraBackground` /
+ * `readCameraBackground` strips both metadata fields before any layout or RPC
+ * leaves the app.
+ */
+export type StoredCameraBackground = CameraBackground & {
+  cameraName?: string
+  coversIds?: string[]
+}
+
+/**
+ * Plan 279 M1: the result of reading a camera's background under the
+ * fail-closed twin-camera rule. Both `effect` and `covered-off` carry a plain
+ * `CameraBackground` with no stored metadata (`cameraName`, `coversIds`).
+ */
+export type ResolvedCameraBackground =
+  | { kind: 'effect'; background: CameraBackground }
+  | { kind: 'covered-off'; background: CameraBackground }
+  | { kind: 'nothing-saved' }
+
 /** What a camera has before anything is picked: Off, with Strong blur ready. */
 export const DEFAULT_CAMERA_BACKGROUND: CameraBackground = {
   mode: 'off',
@@ -84,8 +106,9 @@ export function normalizeKey(value: unknown): CameraBackgroundKey | undefined {
 }
 
 /**
- * A stored or received background, bounded; `undefined` when it isn't one.
+ * A plain background, bounded; `undefined` when it isn't one.
  * An unknown mode reads as Off, never as an effect it might not be.
+ * Always strips `cameraName` and `coversIds` so nothing extra can enter a layout.
  */
 export function normalizeCameraBackground(value: unknown): CameraBackground | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
@@ -114,17 +137,228 @@ export function normalizeCameraBackground(value: unknown): CameraBackground | un
   }
 }
 
+/**
+ * A persisted `cameraBackgrounds` entry: keeps the plain fields from
+ * `normalizeCameraBackground` plus `cameraName` and (on `off` entries)
+ * `coversIds` (including an empty array `[]`).
+ */
+export function normalizeStoredCameraBackground(
+  value: unknown
+): StoredCameraBackground | undefined {
+  const plain = normalizeCameraBackground(value)
+  if (!plain || !value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const raw = value as Partial<Record<keyof StoredCameraBackground, unknown>>
+  const cameraName =
+    typeof raw.cameraName === 'string' &&
+    raw.cameraName.trim().length > 0 &&
+    raw.cameraName.trim().length <= ASSET_ID_MAX
+      ? raw.cameraName.trim()
+      : undefined
+  let coversIds: string[] | undefined
+  if (plain.mode === 'off' && Array.isArray(raw.coversIds)) {
+    const unique = new Set<string>()
+    for (const item of raw.coversIds) {
+      if (typeof item === 'string' && item.length > 0) unique.add(item)
+    }
+    coversIds = [...unique].sort()
+  }
+  return {
+    ...plain,
+    ...(cameraName ? { cameraName } : {}),
+    ...(coversIds !== undefined ? { coversIds } : {})
+  }
+}
+
 /** Every camera's stored background, bounded; cameras with nothing usable are dropped. */
 export function normalizeCameraBackgrounds(
   value: unknown
-): Record<string, CameraBackground> | undefined {
+): Record<string, StoredCameraBackground> | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
-  const backgrounds: Record<string, CameraBackground> = {}
+  const backgrounds: Record<string, StoredCameraBackground> = {}
   for (const [cameraId, stored] of Object.entries(value)) {
-    const background = cameraId ? normalizeCameraBackground(stored) : undefined
+    const background = cameraId ? normalizeStoredCameraBackground(stored) : undefined
     if (background) backgrounds[cameraId] = background
   }
   return Object.keys(backgrounds).length > 0 ? backgrounds : undefined
+}
+
+function windowsDshowLoneId(id: string): string | undefined {
+  const prefix = 'camera:windows-dshow:'
+  if (!id.startsWith(prefix)) return undefined
+  const rest = id.slice(prefix.length)
+  const tilde = rest.indexOf('~')
+  return tilde > 0 && tilde + 1 < rest.length ? id.slice(0, prefix.length + tilde) : undefined
+}
+
+function decodeWindowsDshowCameraName(id: string): string | undefined {
+  const prefix = 'camera:windows-dshow:'
+  if (!id.startsWith(prefix)) return undefined
+  const rest = id.slice(prefix.length)
+  const tilde = rest.indexOf('~')
+  const hex = tilde === -1 ? rest : rest.slice(0, tilde)
+  if (!hex || hex.length % 2 !== 0) return undefined
+  const bytes = new Uint8Array(hex.length / 2)
+  for (let i = 0; i < hex.length; i += 2) {
+    const byte = Number.parseInt(hex.slice(i, i + 2), 16)
+    if (Number.isNaN(byte)) return undefined
+    bytes[i / 2] = byte
+  }
+  const decoded = new TextDecoder().decode(bytes).trim()
+  return decoded.length > 0 ? decoded : undefined
+}
+
+function matchedCamera(cameraId: string, devices: readonly Device[]): Device | undefined {
+  const exact = devices.find((device) => device.kind === 'camera' && device.id === cameraId)
+  if (exact) return exact
+  const byAlt = devices.filter(
+    (device) => device.kind === 'camera' && device.alternateId === cameraId
+  )
+  return byAlt.length === 1 ? byAlt[0] : undefined
+}
+
+function cameraIdentity(
+  cameraId: string,
+  devices: readonly Device[]
+): { ids: string[]; baseName: string | undefined } {
+  const idSet = new Set<string>([cameraId])
+  const device = matchedCamera(cameraId, devices)
+  if (device) {
+    idSet.add(device.id)
+    if (device.alternateId) idSet.add(device.alternateId)
+  }
+  for (const id of [...idSet]) {
+    const lone = windowsDshowLoneId(id)
+    if (lone) idSet.add(lone)
+  }
+  const rawName = device?.name ?? decodeWindowsDshowCameraName(cameraId)
+  const baseName = rawName ? cameraBaseName(rawName) || undefined : undefined
+  return { ids: [...idSet].sort(), baseName }
+}
+
+function storedCoveredIds(key: string, stored: StoredCameraBackground): Set<string> {
+  if (Array.isArray(stored.coversIds)) {
+    return new Set(stored.coversIds.filter((id) => id.length > 0))
+  }
+  return new Set([key])
+}
+
+/**
+ * Plan 279 M1: reads a camera's background under the fail-closed rule.
+ *
+ * A camera goes out plain only if one saved Off under one of its current ids
+ * covers every id it has now, or if no active effect is saved under any of its
+ * ids or for any camera of the same base name. An Off that does not cover
+ * every id the camera has now returns `nothing-saved` when no active effect is
+ * found, never `covered-off`.
+ */
+export function readCameraBackground(
+  cameraId: string | undefined,
+  devices: readonly Device[],
+  backgrounds: Record<string, StoredCameraBackground> | undefined
+): ResolvedCameraBackground {
+  if (!cameraId || !backgrounds) return { kind: 'nothing-saved' }
+  const { ids, baseName: deviceBaseName } = cameraIdentity(cameraId, devices)
+  const storedName =
+    typeof backgrounds[cameraId]?.cameraName === 'string'
+      ? cameraBaseName(backgrounds[cameraId].cameraName) || undefined
+      : undefined
+  const baseName = deviceBaseName ?? storedName
+  const orderedIds = [cameraId, ...ids.filter((id) => id !== cameraId)]
+
+  for (const id of orderedIds) {
+    const stored = normalizeStoredCameraBackground(backgrounds[id])
+    if (!stored || stored.mode !== 'off') continue
+    const covered = storedCoveredIds(id, stored)
+    if (ids.every((need) => covered.has(need))) {
+      const plain = normalizeCameraBackground(stored)
+      if (plain) return { kind: 'covered-off', background: plain }
+    }
+  }
+
+  for (const id of orderedIds) {
+    const plain = normalizeCameraBackground(backgrounds[id])
+    if (plain && plain.mode !== 'off') return { kind: 'effect', background: plain }
+  }
+
+  if (baseName) {
+    for (const key of Object.keys(backgrounds).sort()) {
+      const stored = normalizeStoredCameraBackground(backgrounds[key])
+      if (!stored || stored.mode === 'off') continue
+      const entryBase = stored.cameraName ? cameraBaseName(stored.cameraName) : undefined
+      if (entryBase === baseName) {
+        const plain = normalizeCameraBackground(stored)
+        if (plain) return { kind: 'effect', background: plain }
+      }
+    }
+  }
+
+  return { kind: 'nothing-saved' }
+}
+
+/**
+ * Plan 279 M1: saves a camera's background choice under the fail-closed rule.
+ *
+ * - Choosing an active effect (`mode !== 'off'`) writes it under every id the
+ *   camera has now (with `cameraName`) and removes those ids from `coversIds`
+ *   on every saved `off` entry.
+ * - Choosing `off` writes it under `cameraId` only (with `cameraName` and
+ *   `coversIds` covering all of the camera's current ids) and leaves every
+ *   other entry alone.
+ */
+export function saveCameraBackground(
+  backgrounds: Record<string, StoredCameraBackground> | undefined,
+  devices: readonly Device[],
+  cameraId: string,
+  choice: CameraBackground
+): Record<string, StoredCameraBackground> | undefined {
+  if (!cameraId) return undefined
+  const plain = normalizeCameraBackground(choice)
+  if (!plain) return undefined
+  const next: Record<string, StoredCameraBackground> = {
+    ...(normalizeCameraBackgrounds(backgrounds) ?? {})
+  }
+  const { ids, baseName } = cameraIdentity(cameraId, devices)
+  const idSet = new Set(ids)
+
+  if (plain.mode === 'off') {
+    next[cameraId] = {
+      ...plain,
+      ...(baseName ? { cameraName: baseName } : {}),
+      coversIds: ids
+    }
+  } else {
+    for (const [key, entry] of Object.entries(next)) {
+      if (idSet.has(key) || entry.mode !== 'off') continue
+      const covered = storedCoveredIds(key, entry)
+      if (ids.some((id) => covered.has(id))) {
+        for (const id of ids) covered.delete(id)
+        next[key] = { ...entry, coversIds: [...covered].sort() }
+      }
+    }
+    const stored: StoredCameraBackground = {
+      ...plain,
+      ...(baseName ? { cameraName: baseName } : {})
+    }
+    for (const id of ids) {
+      next[id] = { ...stored }
+    }
+  }
+
+  return next
+}
+
+/**
+ * Plan 258 S5 / 279 M1: the plain background passed to an open talk-show room
+ * when switching cameras (`setCameraSelection`), or `null` when nothing is
+ * saved. Never leaks stored metadata and never drops a twin's inherited blur.
+ */
+export function cameraBackgroundForRoom(
+  cameraId: string | undefined,
+  devices: readonly Device[],
+  backgrounds: Record<string, StoredCameraBackground> | undefined
+): CameraBackground | null {
+  const resolved = readCameraBackground(cameraId, devices, backgrounds)
+  return resolved.kind === 'nothing-saved' ? null : resolved.background
 }
 
 /** The two screen colours as the key's hex (lib/green-screen's, kept here free of UI imports). */
@@ -165,11 +399,13 @@ function cameraKeyLayout(base: LayoutSettings, background: CameraBackground | un
 export function cameraBackgroundLayout(
   layout: LayoutSettings,
   cameraId: string | undefined,
-  backgrounds: Record<string, CameraBackground> | undefined,
+  backgrounds: Record<string, StoredCameraBackground> | undefined,
+  devices: readonly Device[],
   keyFromCamera = false
 ): LayoutSettings {
   const { cameraBackground: _previous, ...rest } = layout
-  const cameraBackground = normalizeCameraBackground(cameraId ? backgrounds?.[cameraId] : undefined)
+  const resolved = readCameraBackground(cameraId, devices, backgrounds)
+  const cameraBackground = resolved.kind === 'nothing-saved' ? undefined : resolved.background
   const base = keyFromCamera ? cameraKeyLayout(rest, cameraBackground) : rest
   return cameraBackground && cameraBackground.mode !== 'off' ? { ...base, cameraBackground } : base
 }
@@ -184,33 +420,18 @@ export function cameraOutputLayout(
   cameraId: string | undefined,
   settings: {
     cameraLooks?: Parameters<typeof cameraLookLayout>[2]
-    cameraBackgrounds?: Record<string, CameraBackground>
+    cameraBackgrounds?: Record<string, StoredCameraBackground>
     cameraBackgroundMigration?: number
-  }
+  },
+  devices: readonly Device[]
 ): LayoutSettings {
   return cameraBackgroundLayout(
     cameraLookLayout(layout, cameraId, settings.cameraLooks),
     cameraId,
     settings.cameraBackgrounds,
+    devices,
     cameraBackgroundMigrated(settings.cameraBackgroundMigration)
   )
-}
-
-function decodeWindowsDshowCameraName(id: string): string | undefined {
-  const prefix = 'camera:windows-dshow:'
-  if (!id.startsWith(prefix)) return undefined
-  const rest = id.slice(prefix.length)
-  const tilde = rest.indexOf('~')
-  const hex = tilde === -1 ? rest : rest.slice(0, tilde)
-  if (!hex || hex.length % 2 !== 0) return undefined
-  const bytes = new Uint8Array(hex.length / 2)
-  for (let i = 0; i < hex.length; i += 2) {
-    const byte = Number.parseInt(hex.slice(i, i + 2), 16)
-    if (Number.isNaN(byte)) return undefined
-    bytes[i / 2] = byte
-  }
-  const decoded = new TextDecoder().decode(bytes).trim()
-  return decoded.length > 0 ? decoded : undefined
 }
 
 function cameraBaseNameMatchesMissingPick(
@@ -228,15 +449,16 @@ function cameraBaseNameMatchesMissingPick(
 }
 
 /**
- * Plan 279 M1: carries per-camera `cameraBackgrounds` and `cameraLooks` across
- * a reconciled `cameraId` change (linked `alternateId` move, or startup with
- * both twins plugged in whose base name matches the missing pick). Returns a
- * new settings object when anything changed, or `null` otherwise.
+ * Plan 279 M1: carries `cameraLooks` across a reconciled `cameraId` change
+ * (linked `alternateId` move, or startup with both twins plugged in whose base
+ * name matches the missing pick). `cameraBackgrounds` resolves directly
+ * through `readCameraBackground` / `saveCameraBackground` without moving
+ * entries on reconcile.
  */
 export function moveCameraSettingsOnReconcile<
   T extends {
     cameraLooks?: Record<string, CameraLook>
-    cameraBackgrounds?: Record<string, CameraBackground>
+    cameraBackgrounds?: Record<string, StoredCameraBackground>
   }
 >(
   settings: T,
@@ -263,74 +485,36 @@ export function moveCameraSettingsOnReconcile<
   const isLinkedMove = cameraAlternateIdMatches(nextDevice, beforeId, beforeName)
 
   if (isLinkedMove) {
-    let changed = false
-    let nextBackgrounds: Record<string, CameraBackground> | undefined
-    if (settings.cameraBackgrounds) {
-      const moved = normalizeCameraBackground(settings.cameraBackgrounds[beforeId])
-      if (moved) {
-        nextBackgrounds = { ...settings.cameraBackgrounds }
-        delete nextBackgrounds[beforeId]
-        nextBackgrounds[nextId] = moved
-        changed = true
-      }
-    }
-    let nextLooks: Record<string, CameraLook> | undefined
-    if (settings.cameraLooks) {
-      const moved = normalizeCameraLook(settings.cameraLooks[beforeId])
-      if (moved) {
-        nextLooks = { ...settings.cameraLooks }
-        delete nextLooks[beforeId]
-        nextLooks[nextId] = moved
-        changed = true
-      }
-    }
-    if (!changed) return null
-    return {
-      ...settings,
-      ...(nextBackgrounds ? { cameraBackgrounds: nextBackgrounds } : {}),
-      ...(nextLooks ? { cameraLooks: nextLooks } : {})
-    }
+    if (!settings.cameraLooks) return null
+    const moved = normalizeCameraLook(settings.cameraLooks[beforeId])
+    if (!moved) return null
+    const nextLooks = { ...settings.cameraLooks }
+    delete nextLooks[beforeId]
+    nextLooks[nextId] = moved
+    return { ...settings, cameraLooks: nextLooks }
   }
 
   if (!cameraBaseNameMatchesMissingPick(beforeId, beforeName, nextDevice)) return null
 
-  let changed = false
-  let nextBackgrounds: Record<string, CameraBackground> | undefined
-  if (settings.cameraBackgrounds) {
-    const beforeBg = normalizeCameraBackground(settings.cameraBackgrounds[beforeId])
-    if (beforeBg && beforeBg.mode !== 'off') {
-      const nextBg = normalizeCameraBackground(settings.cameraBackgrounds[nextId])
-      if (!nextBg || nextBg.mode === 'off') {
-        nextBackgrounds = { ...settings.cameraBackgrounds, [nextId]: beforeBg }
-        changed = true
-      }
-    }
-  }
-  let nextLooks: Record<string, CameraLook> | undefined
-  if (settings.cameraLooks) {
-    const beforeLook = normalizeCameraLook(settings.cameraLooks[beforeId])
-    if (beforeLook && !normalizeCameraLook(settings.cameraLooks[nextId])) {
-      nextLooks = { ...settings.cameraLooks, [nextId]: beforeLook }
-      changed = true
-    }
-  }
-  if (!changed) return null
+  if (!settings.cameraLooks) return null
+  const beforeLook = normalizeCameraLook(settings.cameraLooks[beforeId])
+  if (!beforeLook || normalizeCameraLook(settings.cameraLooks[nextId])) return null
   return {
     ...settings,
-    ...(nextBackgrounds ? { cameraBackgrounds: nextBackgrounds } : {}),
-    ...(nextLooks ? { cameraLooks: nextLooks } : {})
+    cameraLooks: { ...settings.cameraLooks, [nextId]: beforeLook }
   }
 }
 
 /**
  * Plan 279 M1: read-only settings projection where every camera carrying
- * `alternateId` resolves `cameraBackgrounds` and `cameraLooks` under both its
- * listed `id` and its `alternateId`. Never persists back to storage.
+ * `alternateId` resolves `cameraLooks` under both its listed `id` and its
+ * `alternateId`. (`cameraBackgrounds` resolves directly through
+ * `readCameraBackground` with the device list.) Never persists back to storage.
  */
 export function withCameraAliasesResolved<
   T extends {
     cameraLooks?: Record<string, CameraLook>
-    cameraBackgrounds?: Record<string, CameraBackground>
+    cameraBackgrounds?: Record<string, StoredCameraBackground>
   }
 >(settings: T, devices: readonly Device[]): T {
   const pairs: Array<[string, string]> = []
@@ -339,57 +523,21 @@ export function withCameraAliasesResolved<
     if (!device.alternateId || device.alternateId === device.id) continue
     pairs.push([device.id, device.alternateId])
   }
-  if (!pairs.length) return settings
-
-  let nextBackgrounds: Record<string, CameraBackground> | undefined
-  if (settings.cameraBackgrounds) {
-    const existing = settings.cameraBackgrounds
-    for (const [idA, idB] of pairs) {
-      const bgA = normalizeCameraBackground(existing[idA])
-      const bgB = normalizeCameraBackground(existing[idB])
-      let winner: CameraBackground | undefined
-      if (bgA && !bgB) {
-        winner = bgA
-      } else if (!bgA && bgB) {
-        winner = bgB
-      } else if (bgA && bgB) {
-        if (isLinuxByPathCameraId(idB)) {
-          winner = bgA
-        } else {
-          const aActive = bgA.mode !== 'off'
-          const bActive = bgB.mode !== 'off'
-          if (aActive && !bActive) winner = bgA
-          else if (bActive && !aActive) winner = bgB
-        }
-      }
-      if (winner) {
-        nextBackgrounds ??= { ...existing }
-        nextBackgrounds[idA] = winner
-        nextBackgrounds[idB] = winner
-      }
-    }
-  }
+  if (!pairs.length || !settings.cameraLooks) return settings
 
   let nextLooks: Record<string, CameraLook> | undefined
-  if (settings.cameraLooks) {
-    const existing = settings.cameraLooks
-    for (const [idA, idB] of pairs) {
-      const lookA = normalizeCameraLook(existing[idA])
-      const lookB = normalizeCameraLook(existing[idB])
-      if (lookA && !lookB) {
-        nextLooks ??= { ...existing }
-        nextLooks[idB] = lookA
-      } else if (!lookA && lookB && !isLinuxByPathCameraId(idB)) {
-        nextLooks ??= { ...existing }
-        nextLooks[idA] = lookB
-      }
+  const existing = settings.cameraLooks
+  for (const [idA, idB] of pairs) {
+    const lookA = normalizeCameraLook(existing[idA])
+    const lookB = normalizeCameraLook(existing[idB])
+    if (lookA && !lookB) {
+      nextLooks ??= { ...existing }
+      nextLooks[idB] = lookA
+    } else if (!lookA && lookB && !isLinuxByPathCameraId(idB)) {
+      nextLooks ??= { ...existing }
+      nextLooks[idA] = lookB
     }
   }
 
-  if (!nextBackgrounds && !nextLooks) return settings
-  return {
-    ...settings,
-    ...(nextBackgrounds ? { cameraBackgrounds: nextBackgrounds } : {}),
-    ...(nextLooks ? { cameraLooks: nextLooks } : {})
-  }
+  return nextLooks ? { ...settings, cameraLooks: nextLooks } : settings
 }

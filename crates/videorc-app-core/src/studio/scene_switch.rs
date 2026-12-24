@@ -1326,12 +1326,14 @@ impl<B: StudioBackend> Studio<B> {
             .sources_override
             .clone()
             .unwrap_or_else(|| requested["sources"].clone());
+        let devices = self.lock().sources.devices.devices.clone();
         // Plan 258: the camera's look and background at the output boundary
         // (`cameraOutputLayout`), so no commit can drop either.
         let layout = super::camera_background::camera_output_layout(
             &layout,
             string(sources.get("cameraId")),
             &studio,
+            &devices,
         );
 
         // Plan 210 S3: the strict check, against the held devices (one fresh
@@ -1341,7 +1343,6 @@ impl<B: StudioBackend> Studio<B> {
             if !options.strict_sources {
                 return None;
             }
-            let devices = self.lock().sources.devices.devices.clone();
             let scene_app = options.scene_app.clone().flatten();
             let visual = preflight_visual(&layout, &sources, background.as_ref());
             let backend = self.backend.clone();
@@ -1484,6 +1485,7 @@ impl<B: StudioBackend> Studio<B> {
             let mut scene = studio_scene_params(
                 &CaptureConfigView::from_loaded(&config).config,
                 &studio,
+                &devices,
                 false,
                 &protected,
             );
@@ -2285,25 +2287,16 @@ impl<B: StudioBackend> Studio<B> {
             else {
                 return false;
             };
-            let Some(normalized) =
-                super::camera_background::normalize_camera_background(Some(background))
-            else {
+            let mut settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+            let Some(backgrounds) = super::camera_background::save_camera_background(
+                settings.get("cameraBackgrounds"),
+                &inner.sources.devices.devices,
+                &camera,
+                background,
+            ) else {
                 return false;
             };
-            let mut settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
-            let mut backgrounds = settings
-                .get("cameraBackgrounds")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            backgrounds.insert(camera.clone(), normalized);
-            if let Some(alias) = crate::scenes::model::removable_camera_alias_for(
-                &camera,
-                &inner.sources.devices.devices,
-            ) {
-                backgrounds.remove(alias);
-            }
-            settings.set("cameraBackgrounds", Value::Object(backgrounds));
+            settings.set("cameraBackgrounds", backgrounds);
             settings.set("cameraBackgroundMigration", json!(1));
             let write = SettingWrite::Put {
                 key: keys::SETTINGS.to_string(),
@@ -2320,6 +2313,7 @@ impl<B: StudioBackend> Studio<B> {
                 &inner.capture.config["layout"],
                 Some(&camera),
                 &settings,
+                &inner.sources.devices.devices,
             )
         };
         self.publish();
@@ -2353,24 +2347,15 @@ impl<B: StudioBackend> Studio<B> {
                 state.library.scenes.iter().map(Into::into).collect();
             let camera =
                 string(inner.capture.config["sources"].get("cameraId")).filter(|id| !id.is_empty());
-            let Some(mut next) = super::camera_background_migration::migrated_settings(
+            let Some(next) = super::camera_background_migration::migrated_settings(
                 &settings,
                 camera,
+                &inner.sources.devices.devices,
                 &scenes,
                 inner.scenes.on_stream.as_deref(),
             ) else {
                 return false;
             };
-            if let Some(alias) = camera.and_then(|id| {
-                crate::scenes::model::removable_camera_alias_for(id, &inner.sources.devices.devices)
-            }) && let Some(mut backgrounds) = next
-                .get("cameraBackgrounds")
-                .and_then(Value::as_object)
-                .cloned()
-                && backgrounds.remove(alias).is_some()
-            {
-                next.set("cameraBackgrounds", Value::Object(backgrounds));
-            }
             let write = SettingWrite::Put {
                 key: keys::SETTINGS.to_string(),
                 value: next.stored(),

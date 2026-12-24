@@ -1246,6 +1246,7 @@ impl Inner {
                 &view.capture_doc["layout"],
                 view.capture.sources.camera_id.as_deref(),
                 &view.studio,
+                &self.sources.devices.devices,
             ),
         );
         let scene_on_stream = self
@@ -3322,26 +3323,31 @@ impl<B: StudioBackend> Studio<B> {
                     },
                 );
             (
-                build_start_params(&view.capture, &view.studio, intent, streaming).map(
-                    |mut params| {
-                        // Go Live's settled output: the recording rides the
-                        // stream's one encode, or the stepped-down profile.
-                        if let Some(video) = output_video {
-                            params.output.video = video;
-                        }
-                        params.requested_at_ms = Some(requested_at_ms);
-                        params.scene = scene;
-                        params.simulcast = simulcast;
-                        // Electron's replayArmed: the replacement session
-                        // carries the ring when Record or Go Live takes over
-                        // from buffer-only capture. The saved switch alone
-                        // must not rearm a ring that failed or was disarmed.
-                        params.replay = inner
-                            .clips
-                            .session_replay_params(view.capture.replay_buffer.explicit);
-                        params
-                    },
-                ),
+                build_start_params(
+                    &view.capture,
+                    &view.studio,
+                    &inner.sources.devices.devices,
+                    intent,
+                    streaming,
+                )
+                .map(|mut params| {
+                    // Go Live's settled output: the recording rides the
+                    // stream's one encode, or the stepped-down profile.
+                    if let Some(video) = output_video {
+                        params.output.video = video;
+                    }
+                    params.requested_at_ms = Some(requested_at_ms);
+                    params.scene = scene;
+                    params.simulcast = simulcast;
+                    // Electron's replayArmed: the replacement session
+                    // carries the ring when Record or Go Live takes over
+                    // from buffer-only capture. The saved switch alone
+                    // must not rearm a ring that failed or was disarmed.
+                    params.replay = inner
+                        .clips
+                        .session_replay_params(view.capture.replay_buffer.explicit);
+                    params
+                }),
                 // `sessionCaptureConfig.sources`: what the window rebind reads.
                 view.capture_doc["sources"].clone(),
             )
@@ -5234,6 +5240,7 @@ fn epoch_ms() -> u64 {
 pub fn build_start_params(
     capture: &CaptureConfig,
     studio: &StudioSettings,
+    devices: &[videorc_protocol::Device],
     intent: SessionStartIntent,
     streaming: Option<StreamingSettings>,
 ) -> Result<StartSessionParams, String> {
@@ -5262,6 +5269,7 @@ pub fn build_start_params(
         &capture.layout,
         capture.sources.camera_id.as_deref(),
         studio,
+        devices,
     );
     // `buildSimulcastParams` (the vertical leg from the on-stream scene's
     // 9:16 layout, #1543) is `start_once`'s, with the scene on stream.
@@ -5419,7 +5427,7 @@ mod tests {
         let mut studio = StudioSettings::default();
         studio.set("keepOriginalRecording", Value::Bool(true));
         let params =
-            build_start_params(&capture, &studio, SessionStartIntent::RECORD, None).unwrap();
+            build_start_params(&capture, &studio, &[], SessionStartIntent::RECORD, None).unwrap();
         assert!(params.output.record_enabled);
         assert!(!params.output.stream_enabled);
         assert!(params.streaming.is_none());
@@ -5435,12 +5443,14 @@ mod tests {
             json!({"cam-1": {"brightness": 0.2, "contrast": 1.1, "saturation": 0.9}}),
         );
         let looked =
-            build_start_params(&with_camera, &studio, SessionStartIntent::RECORD, None).unwrap();
+            build_start_params(&with_camera, &studio, &[], SessionStartIntent::RECORD, None)
+                .unwrap();
         assert_eq!(looked.layout.camera_look.brightness, 0.2);
         assert_eq!(looked.layout.camera_look.contrast, 1.1);
         with_camera.sources.camera_id = Some("cam-2".to_string());
         let other =
-            build_start_params(&with_camera, &studio, SessionStartIntent::RECORD, None).unwrap();
+            build_start_params(&with_camera, &studio, &[], SessionStartIntent::RECORD, None)
+                .unwrap();
         assert!(
             other.layout.camera_look.is_neutral(),
             "another camera's look stays"
@@ -5467,9 +5477,12 @@ mod tests {
         let capture = CaptureConfig::default();
         let studio = StudioSettings::default();
         let intent = SessionStartIntent::livestream(false);
-        assert!(build_start_params(&capture, &studio, intent, None).is_err());
-        assert!(build_start_params(&capture, &studio, intent, Some(streaming(false))).is_err());
-        let params = build_start_params(&capture, &studio, intent, Some(streaming(true))).unwrap();
+        assert!(build_start_params(&capture, &studio, &[], intent, None).is_err());
+        assert!(
+            build_start_params(&capture, &studio, &[], intent, Some(streaming(false))).is_err()
+        );
+        let params =
+            build_start_params(&capture, &studio, &[], intent, Some(streaming(true))).unwrap();
         assert!(params.output.stream_enabled);
         assert!(!params.output.record_enabled);
         assert!(params.streaming.is_some());
@@ -5480,6 +5493,7 @@ mod tests {
         let both = build_start_params(
             &capture,
             &studio,
+            &[],
             SessionStartIntent::livestream(true),
             Some(streaming(true)),
         )
@@ -5489,6 +5503,7 @@ mod tests {
             build_start_params(
                 &capture,
                 &studio,
+                &[],
                 SessionStartIntent {
                     record: false,
                     stream: false

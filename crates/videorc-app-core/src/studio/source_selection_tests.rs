@@ -861,7 +861,10 @@ fn plugging_or_unplugging_a_twin_keeps_the_same_camera_and_reopened_windows_stay
 
 #[test]
 fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
-    use crate::studio::camera_background::camera_output_layout;
+    use crate::studio::camera_background::{
+        ResolvedCameraBackground, camera_output_layout, read_camera_background,
+        save_camera_background,
+    };
     use crate::studio::settings::StudioSettings;
 
     const WIN_LEG: &str = "camera:windows-dshow:5553422043616d657261";
@@ -885,8 +888,10 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
     let load = |doc: Value| StudioSettings::load(Some(&Value::String(doc.to_string())));
 
     // Cases 1 & 2 (Windows LEG <-> T1 and Linux by-id <-> by-path):
-    // Twin plugged in while idle and restart with one camera both move
-    // cameraBackgrounds and cameraLooks onto the new id and remove the old id.
+    // Saving blur on `saved` (even if `now` had an older Off) keeps the blur
+    // under `now`, `saved`, and twin 2 (fail-closed same-name rule). Turning
+    // Off on twin 2 sticks for twin 2 while leaving twin 1 blurred. Looks still
+    // move only for the linked twin and are never inherited by twin 2.
     for (saved, now, twin2, now_name, twin2_name) in [
         (WIN_LEG, WIN_T1, WIN_T2, "USB Camera (1)", "USB Camera (2)"),
         (WIN_T1, WIN_LEG, WIN_T2, "USB Camera", "USB Camera (2)"),
@@ -905,8 +910,11 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             "USB Camera (2) · USB 1-3",
         ),
     ] {
+        let before_devices = vec![cam(saved, "USB Camera", None)];
+        let bgs = save_camera_background(Some(&json!({ now: off })), &before_devices, saved, &blur)
+            .unwrap();
         let mut settings = load(json!({
-            "cameraBackgrounds": { saved: blur, now: off },
+            "cameraBackgrounds": bgs,
             "cameraLooks": { saved: look },
             "cameraBackgroundMigration": 1
         }));
@@ -918,60 +926,64 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         let next = reconcile(before.clone(), &devices);
         assert_eq!(next["cameraId"], json!(now));
 
-        // Even with a stale `off` stored under `now`, moving `saved`'s active
-        // blur wins and removes `saved`.
+        // Reconcile moves `cameraLooks`; `cameraBackgrounds` resolves via Read.
         assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
-        assert!(
-            settings
-                .get("cameraBackgrounds")
-                .unwrap()
-                .get(saved)
-                .is_none()
-        );
-        let out = camera_output_layout(&layout, next["cameraId"].as_str(), &settings);
+        let out = camera_output_layout(&layout, next["cameraId"].as_str(), &settings, &devices);
         assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
         assert_eq!(out["cameraLook"]["brightness"], json!(0.2));
 
-        // Twin 2 (no alternate_id) never inherits Twin 1's background or look.
+        // Under the fail-closed rule, twin 2 without its own Off starts with
+        // the blur of its identical camera, and never inherits twin 1's look.
         let resolved = settings.with_camera_aliases_resolved(&devices);
-        let out_t2 = camera_output_layout(&layout, Some(twin2), &resolved);
-        assert!(out_t2.get("cameraBackground").is_none());
+        let out_t2 = camera_output_layout(&layout, Some(twin2), &resolved, &devices);
+        assert_eq!(out_t2["cameraBackground"]["mode"], json!("blur"));
         assert!(out_t2.get("cameraLook").is_none());
 
+        // Turning Off on twin 2 sticks for twin 2 while twin 1 stays blurred.
+        let after_t2_off =
+            save_camera_background(settings.get("cameraBackgrounds"), &devices, twin2, &off)
+                .unwrap();
+        assert!(matches!(
+            read_camera_background(Some(twin2), &devices, Some(&after_t2_off)),
+            ResolvedCameraBackground::CoveredOff(_)
+        ));
+        assert!(matches!(
+            read_camera_background(Some(now), &devices, Some(&after_t2_off)),
+            ResolvedCameraBackground::Effect(_)
+        ));
+
         // Case 3 (read-only lookup): a saved scene referencing `saved` still
-        // finds `now`'s blur and look via `with_camera_aliases_resolved`.
-        let out_saved = camera_output_layout(&layout, Some(saved), &resolved);
+        // finds `now`'s blur and look.
+        let out_saved = camera_output_layout(&layout, Some(saved), &resolved, &devices);
         assert_eq!(out_saved["cameraBackground"]["mode"], json!("blur"));
         assert_eq!(out_saved["cameraLook"]["brightness"], json!(0.2));
     }
 
-    // User turns blur off on the active id, then the id changes (or a scene
-    // with the other id is read): stays off.
+    // User turns blur off on the active id while twin is linked: stays off on
+    // both ids of that camera.
     for (saved, now) in [(WIN_LEG, WIN_T1), (LIN_BY_ID, LIN_BY_PATH_1)] {
-        let mut settings = load(json!({
-            "cameraBackgrounds": { saved: off },
+        let devices = vec![cam(now, "USB Camera (1)", Some(saved))];
+        let bgs = save_camera_background(None, &devices, saved, &blur).unwrap();
+        let bgs = save_camera_background(Some(&bgs), &devices, now, &off).unwrap();
+        let settings = load(json!({
+            "cameraBackgrounds": bgs,
             "cameraBackgroundMigration": 1
         }));
-        let devices = vec![cam(now, "USB Camera (1)", Some(saved))];
-        let before = json!({"cameraId": saved, "cameraName": "USB Camera"});
-        let next = reconcile(before.clone(), &devices);
-        assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
-        let resolved = settings.with_camera_aliases_resolved(&devices);
         assert!(
-            camera_output_layout(&layout, Some(now), &resolved)
+            camera_output_layout(&layout, Some(now), &settings, &devices)
                 .get("cameraBackground")
                 .is_none()
         );
         assert!(
-            camera_output_layout(&layout, Some(saved), &resolved)
+            camera_output_layout(&layout, Some(saved), &settings, &devices)
                 .get("cameraBackground")
                 .is_none()
         );
     }
 
-    // Case 4 (Windows & Linux): app started with both twins already plugged in.
-    // Neither twin has `alternate_id`; reconcile auto-picks twin 1 whose base
-    // name matches the missing pick and carries over its blur and look.
+    // Case 4 (Windows & Linux): app started with both twins already plugged in
+    // (neither has `alternate_id`). Reconcile picks twin 1; BOTH twin 1 and
+    // twin 2 keep the blur (even if the user picks twin 2 by hand).
     for (saved, t1, t2, t1_name, t2_name) in [
         (WIN_LEG, WIN_T1, WIN_T2, "USB Camera (1)", "USB Camera (2)"),
         (
@@ -982,8 +994,10 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             "USB Camera (2) · USB 1-3",
         ),
     ] {
+        let solo = vec![cam(saved, "USB Camera", None)];
+        let bgs = save_camera_background(None, &solo, saved, &blur).unwrap();
         let mut settings = load(json!({
-            "cameraBackgrounds": { saved: blur },
+            "cameraBackgrounds": bgs,
             "cameraLooks": { saved: look },
             "cameraBackgroundMigration": 1
         }));
@@ -992,19 +1006,21 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         let next = reconcile(before.clone(), &devices);
         assert_eq!(next["cameraId"], json!(t1));
         assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
-        let out = camera_output_layout(&layout, next["cameraId"].as_str(), &settings);
+        let out = camera_output_layout(&layout, next["cameraId"].as_str(), &settings, &devices);
         assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
         assert_eq!(out["cameraLook"]["brightness"], json!(0.2));
-        // Twin 2 stays uncovered.
-        let out_t2 = camera_output_layout(&layout, Some(t2), &settings);
-        assert!(out_t2.get("cameraBackground").is_none());
+        // Picking twin 2 by hand keeps the blur too.
+        let out_t2 = camera_output_layout(&layout, Some(t2), &settings, &devices);
+        assert_eq!(out_t2["cameraBackground"]["mode"], json!("blur"));
+        assert!(out_t2.get("cameraLook").is_none());
     }
 
     // Linux: an old `off` stored under a USB port (`by-path`) from a previous
-    // camera never removes the blur of a different camera now sitting in that
-    // port (`by-id` with `alternate_id = by-path`).
+    // camera does not cover a different camera's `by-id`, so the new camera's
+    // blur stays active under both its `by-id` and its port id.
     let c920_by_id = "camera:linux-v4l2:2f6465762f76346c2f62792d69642f63393230";
     let brio_by_id = "camera:linux-v4l2:2f6465762f76346c2f62792d69642f6272696f";
+    let c920_devices = vec![cam(c920_by_id, "Logitech C920", Some(LIN_BY_PATH_1))];
     let settings = load(json!({
         "cameraBackgrounds": {
             c920_by_id: blur,
@@ -1012,126 +1028,44 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         },
         "cameraBackgroundMigration": 1
     }));
-    let c920_devices = vec![cam(c920_by_id, "Logitech C920", Some(LIN_BY_PATH_1))];
-    let resolved = settings.with_camera_aliases_resolved(&c920_devices);
     assert_eq!(
-        camera_output_layout(&layout, Some(c920_by_id), &resolved)["cameraBackground"]["mode"],
+        camera_output_layout(&layout, Some(c920_by_id), &settings, &c920_devices)["cameraBackground"]
+            ["mode"],
         json!("blur")
     );
-    // Blocker 3 (Case C): a scene saved under the port id while C920 runs under
-    // `by-id` with blur also resolves to C920's blur (not the port's stale off).
     assert_eq!(
-        camera_output_layout(&layout, Some(LIN_BY_PATH_1), &resolved)["cameraBackground"]["mode"],
+        camera_output_layout(&layout, Some(LIN_BY_PATH_1), &settings, &c920_devices)["cameraBackground"]
+            ["mode"],
         json!("blur")
     );
 
-    // Blocker 1 (Case A): Linux C920 (known by its port, Off) is replaced by a
-    // BRIO that has blur in the same port. Reconcile picks BRIO, and C920's
-    // port-level Off must NEVER replace BRIO's blur.
+    // Linux mid-show: camera runs under port id with blur while `by-id` holds
+    // an old Off; twin unplugs so camera is listed as `by-id` with `alt = port`.
+    // The old Off on `by-id` does not cover `{by-id, port}`, so the blur stays
+    // active under both ids!
     {
-        let mut settings = load(json!({
-            "cameraBackgrounds": { LIN_BY_PATH_1: off, brio_by_id: blur },
+        let on_air_devices = vec![cam(c920_by_id, "Logitech C920", Some(LIN_BY_PATH_1))];
+        let settings = load(json!({
+            "cameraBackgrounds": {
+                c920_by_id: { "mode": "off", "blurPct": 60, "edges": "balanced", "coversIds": [c920_by_id] },
+                LIN_BY_PATH_1: { "mode": "blur", "blurPct": 60, "edges": "balanced", "cameraName": "Logitech C920" }
+            },
             "cameraBackgroundMigration": 1
         }));
-        let devices = vec![cam(brio_by_id, "BRIO", Some(LIN_BY_PATH_1))];
-        let before = json!({"cameraId": LIN_BY_PATH_1, "cameraName": "C920 (1) · USB 1-2"});
-        let next = reconcile(before.clone(), &devices);
-        assert_eq!(next["cameraId"], json!(brio_by_id));
-        assert!(!settings.move_camera_settings_on_reconcile(&before, &next, &devices));
-        let resolved = settings.with_camera_aliases_resolved(&devices);
         assert_eq!(
-            camera_output_layout(&layout, Some(brio_by_id), &resolved)["cameraBackground"]["mode"],
+            camera_output_layout(&layout, Some(LIN_BY_PATH_1), &settings, &on_air_devices)["cameraBackground"]
+                ["mode"],
             json!("blur")
         );
         assert_eq!(
-            settings.get("cameraBackgrounds").unwrap()[LIN_BY_PATH_1]["mode"],
-            json!("off"),
-            "previous camera's port entry stays untouched"
-        );
-    }
-
-    // Blocker 2 (Case B): last run used a stand-in while the USB camera was
-    // unplugged (saved in wantedCameraId); now both identical twins are in.
-    // Reconcile picks Twin 1 and carries over wantedCameraId's blur.
-    {
-        let mut settings = load(json!({
-            "cameraBackgrounds": { WIN_LEG: blur },
-            "cameraLooks": { WIN_LEG: look },
-            "cameraBackgroundMigration": 1
-        }));
-        let devices = vec![
-            cam(WIN_T1, "USB Camera (1)", None),
-            cam(WIN_T2, "USB Camera (2)", None),
-        ];
-        let before = json!({
-            "cameraId": "camera:gone",
-            "cameraName": "FaceTime",
-            "wantedCameraId": WIN_LEG,
-            "wantedCameraName": "USB Camera"
-        });
-        let next = reconcile(before.clone(), &devices);
-        assert_eq!(next["cameraId"], json!(WIN_T1));
-        assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
-        let out = camera_output_layout(&layout, next["cameraId"].as_str(), &settings);
-        assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
-        assert_eq!(out["cameraLook"]["brightness"], json!(0.2));
-    }
-
-    // Blocker 2 (Case B2): Linux, wanted port id returns alone as `by-id` which
-    // holds an old Off: wanted port's blur beats the old Off.
-    {
-        let mut settings = load(json!({
-            "cameraBackgrounds": { LIN_BY_PATH_1: blur, c920_by_id: off },
-            "cameraBackgroundMigration": 1
-        }));
-        let devices = vec![cam(c920_by_id, "C920", Some(LIN_BY_PATH_1))];
-        let before = json!({
-            "cameraId": "camera:gone",
-            "cameraName": "FaceTime",
-            "wantedCameraId": LIN_BY_PATH_1,
-            "wantedCameraName": "C920 (1) · USB 1-2"
-        });
-        let next = reconcile(before.clone(), &devices);
-        assert_eq!(next["cameraId"], json!(c920_by_id));
-        assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
-        let resolved = settings.with_camera_aliases_resolved(&devices);
-        assert_eq!(
-            camera_output_layout(&layout, Some(c920_by_id), &resolved)["cameraBackground"]["mode"],
+            camera_output_layout(&layout, Some(c920_by_id), &settings, &on_air_devices)["cameraBackground"]
+                ["mode"],
             json!("blur")
         );
     }
 
-    // Blocker 2 (Case E): a twin picked as stand-in for the camera itself got a
-    // blur; next start it is alone under its original id which holds an old Off.
-    // The camera in use (`used`) matches `wanted` via alternate_id, so `used`'s
-    // blur wins over `wanted`'s stale Off.
-    for (used, wanted, name) in [
-        (WIN_T1, WIN_LEG, "USB Camera"),
-        (LIN_BY_PATH_1, c920_by_id, "C920"),
-    ] {
-        let mut settings = load(json!({
-            "cameraBackgrounds": { used: blur, wanted: off },
-            "cameraBackgroundMigration": 1
-        }));
-        let devices = vec![cam(wanted, name, Some(used))];
-        let before = json!({
-            "cameraId": used,
-            "cameraName": format!("{name} (1) · USB 1-2"),
-            "wantedCameraId": wanted,
-            "wantedCameraName": name
-        });
-        let next = reconcile(before.clone(), &devices);
-        assert_eq!(next["cameraId"], json!(wanted));
-        assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
-        let resolved = settings.with_camera_aliases_resolved(&devices);
-        assert_eq!(
-            camera_output_layout(&layout, Some(wanted), &resolved)["cameraBackground"]["mode"],
-            json!("blur")
-        );
-    }
-
-    // Note 1 (Case D): BRIO without a look of its own sitting in a Linux port
-    // that holds another camera's look does not inherit the port's look.
+    // Linux: BRIO without a look of its own sitting in a USB port that holds
+    // another camera's look does not inherit the port's look.
     {
         let settings = load(json!({
             "cameraLooks": { LIN_BY_PATH_1: look },
@@ -1140,24 +1074,597 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         let devices = vec![cam(brio_by_id, "BRIO", Some(LIN_BY_PATH_1))];
         let resolved = settings.with_camera_aliases_resolved(&devices);
         assert!(
-            camera_output_layout(&layout, Some(brio_by_id), &resolved)
+            camera_output_layout(&layout, Some(brio_by_id), &resolved, &devices)
                 .get("cameraLook")
                 .is_none()
         );
     }
+}
 
-    // Note 2: Linux mid-show — camera runs under `by-id` while listed under its
-    // port (`id = by-path`, `alternate_id = Some(by-id)`). Turning blur Off
-    // removes its own port entry (`removable_camera_alias_for` returns `Some(port)`).
-    let mid_show_linux = vec![cam(LIN_BY_PATH_1, "C920 (1) · USB 1-2", Some(c920_by_id))];
-    assert_eq!(
-        crate::scenes::model::removable_camera_alias_for(c920_by_id, &mid_show_linux),
-        Some(LIN_BY_PATH_1)
-    );
-    assert_eq!(
-        crate::scenes::model::removable_camera_alias_for(c920_by_id, &c920_devices),
-        None
-    );
+#[test]
+fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+    use crate::studio::camera_background::{
+        ResolvedCameraBackground, camera_output_layout, read_camera_background,
+        save_camera_background,
+    };
+    use crate::studio::settings::StudioSettings;
+
+    const WIN_LEG: &str = "camera:windows-dshow:5553422043616d657261";
+    const WIN_T1: &str = "camera:windows-dshow:5553422043616d657261~1111111111111111";
+    const WIN_T2: &str = "camera:windows-dshow:5553422043616d657261~2222222222222222";
+    const LIN_BY_ID_AB: &str = "camera:linux-v4l2:2f6465762f76346c2f62792d69642f7573622d63616d";
+    const LIN_BY_ID_X: &str = "camera:linux-v4l2:2f6465762f76346c2f62792d69642f6272696f";
+    const LIN_BY_PATH_1: &str =
+        "camera:linux-v4l2:2f6465762f76346c2f62792d706174682f7063692d7573622d303a32";
+    const LIN_BY_PATH_2: &str =
+        "camera:linux-v4l2:2f6465762f76346c2f62792d706174682f7063692d7573622d303a33";
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+    enum Os {
+        Win,
+        Lin,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+    enum Cam {
+        A,
+        B,
+        X,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+    enum Choice {
+        Blur,
+        Off,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+    struct StoredEntry {
+        mode: Choice,
+        camera_name: Option<String>,
+        covers: Option<Vec<String>>,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+    struct State {
+        at: Vec<u8>,
+        solo: Option<Cam>,
+        seen: Vec<(Cam, String)>,
+        use_id: Option<String>,
+        use_name: Option<String>,
+        show: bool,
+        saved: Vec<(String, StoredEntry)>,
+        hist: Vec<(Vec<String>, Choice, Cam)>,
+    }
+
+    let blur_val = json!({"mode": "blur", "blurPct": 70, "edges": "balanced"});
+    let off_val = json!({"mode": "off", "blurPct": 70, "edges": "balanced"});
+    let layout = json!({"layoutPreset": "camera-only"});
+
+    let lone_id = |os: Os, c: Cam| -> &'static str {
+        match (os, c) {
+            (Os::Win, Cam::A | Cam::B) => WIN_LEG,
+            (Os::Lin, Cam::A | Cam::B) => LIN_BY_ID_AB,
+            (_, Cam::X) => LIN_BY_ID_X,
+        }
+    };
+    let model_name = |c: Cam| -> &'static str {
+        match c {
+            Cam::A | Cam::B => "USB Camera",
+            Cam::X => "Logitech BRIO",
+        }
+    };
+    let port_id = |os: Os, p: u8| -> &'static str {
+        match (os, p) {
+            (Os::Win, 1) => WIN_T1,
+            (Os::Win, 2) => WIN_T2,
+            (Os::Lin, 1) => LIN_BY_PATH_1,
+            (Os::Lin, 2) => LIN_BY_PATH_2,
+            _ => unreachable!(),
+        }
+    };
+
+    let listing = |os: Os,
+                   cams: &[Cam],
+                   at: &[u8],
+                   solo: Option<Cam>,
+                   seen: &[(Cam, String)]|
+     -> Vec<(Device, Cam)> {
+        let twins_present = cams
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| at[*i] != 0 && **c != Cam::X)
+            .count();
+        let mut out = Vec::new();
+        let mut twin_idx = 0usize;
+        for (i, &c) in cams.iter().enumerate() {
+            let p = at[i];
+            if p == 0 {
+                continue;
+            }
+            let pid = port_id(os, p);
+            if c != Cam::X && twins_present == 2 {
+                twin_idx += 1;
+                let alt = (solo == Some(c)).then(|| lone_id(os, c).to_string());
+                let name = if os == Os::Lin {
+                    format!("{} ({twin_idx}) · USB 1-{}", model_name(c), p + 1)
+                } else {
+                    format!("{} ({twin_idx})", model_name(c))
+                };
+                out.push((
+                    Device {
+                        alternate_id: alt,
+                        ..device(pid, &name, DeviceKind::Camera)
+                    },
+                    c,
+                ));
+            } else {
+                let alt = if os == Os::Lin || seen.iter().any(|(sc, sid)| *sc == c && sid == pid) {
+                    Some(pid.to_string())
+                } else {
+                    None
+                };
+                out.push((
+                    Device {
+                        alternate_id: alt,
+                        ..device(lone_id(os, c), model_name(c), DeviceKind::Camera)
+                    },
+                    c,
+                ));
+            }
+        }
+        out
+    };
+
+    let match_cam = |u: &str, devs: &[(Device, Cam)]| -> Option<(Device, Cam)> {
+        if let Some(exact) = devs.iter().find(|(d, _)| d.id == u) {
+            return Some(exact.clone());
+        }
+        let by_alt: Vec<_> = devs
+            .iter()
+            .filter(|(d, _)| d.alternate_id.as_deref() == Some(u))
+            .collect();
+        (by_alt.len() == 1).then(|| by_alt[0].clone())
+    };
+
+    let ids_of = |os: Os, u: &str, devs: &[(Device, Cam)]| -> Vec<String> {
+        let mut s = BTreeSet::new();
+        s.insert(u.to_string());
+        if let Some((d, _)) = match_cam(u, devs) {
+            s.insert(d.id);
+            if let Some(alt) = d.alternate_id {
+                s.insert(alt);
+            }
+        }
+        if os == Os::Win {
+            let lones: Vec<String> = s
+                .iter()
+                .filter_map(|id| id.split_once('~').map(|(prefix, _)| prefix.to_string()))
+                .collect();
+            s.extend(lones);
+        }
+        s.into_iter().collect()
+    };
+
+    let saved_to_json = |saved: &[(String, StoredEntry)]| -> Option<Value> {
+        if saved.is_empty() {
+            return None;
+        }
+        let mut map = serde_json::Map::new();
+        for (k, v) in saved {
+            let mut obj = if v.mode == Choice::Blur {
+                blur_val.as_object().unwrap().clone()
+            } else {
+                off_val.as_object().unwrap().clone()
+            };
+            if let Some(name) = &v.camera_name {
+                obj.insert("cameraName".into(), json!(name));
+            }
+            if let Some(covers) = &v.covers {
+                obj.insert("coversIds".into(), json!(covers));
+            }
+            map.insert(k.clone(), Value::Object(obj));
+        }
+        Some(Value::Object(map))
+    };
+
+    let json_to_saved = |val: Option<&Value>| -> Vec<(String, StoredEntry)> {
+        let Some(map) = val.and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let mut out: BTreeMap<String, StoredEntry> = BTreeMap::new();
+        for (k, v) in map {
+            let mode = if v.get("mode").and_then(Value::as_str) == Some("off") {
+                Choice::Off
+            } else {
+                Choice::Blur
+            };
+            let camera_name = v
+                .get("cameraName")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let covers = v.get("coversIds").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
+            out.insert(
+                k.clone(),
+                StoredEntry {
+                    mode,
+                    camera_name,
+                    covers,
+                },
+            );
+        }
+        out.into_iter().collect()
+    };
+
+    let depth: usize = std::env::var("VIDEORC_BLUR_BFS_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+
+    for (os, cams) in [
+        (Os::Win, vec![Cam::A, Cam::B]),
+        (Os::Lin, vec![Cam::A, Cam::B, Cam::X]),
+    ] {
+        let settle = |at: Vec<u8>,
+                      mut solo: Option<Cam>,
+                      seen: Vec<(Cam, String)>,
+                      mut use_id: Option<String>,
+                      mut use_name: Option<String>,
+                      show: bool,
+                      saved: Vec<(String, StoredEntry)>,
+                      hist: Vec<(Vec<String>, Choice, Cam)>|
+         -> State {
+            let devs = listing(os, &cams, &at, solo, &seen);
+            let mut seen_set: BTreeSet<(Cam, String)> = seen.into_iter().collect();
+            for (d, c) in &devs {
+                if d.id == port_id(os, 1) || d.id == port_id(os, 2) {
+                    seen_set.insert((*c, d.id.clone()));
+                }
+            }
+            if let Some((_, c)) = devs.iter().find(|(d, _)| d.id == lone_id(os, Cam::A)) {
+                solo = Some(*c);
+            }
+            if let Some(s_cam) = solo {
+                let idx = cams.iter().position(|c| *c == s_cam).unwrap();
+                if at[idx] == 0 {
+                    solo = None;
+                }
+            }
+            if let Some(cur_id) = use_id.clone()
+                && !show
+            {
+                let dev_vec: Vec<Device> = devs.iter().map(|(d, _)| d.clone()).collect();
+                let before = json!({
+                    "cameraId": cur_id,
+                    "cameraName": use_name.clone().unwrap_or_default()
+                });
+                let next = reconcile(before, &dev_vec);
+                use_id = next
+                    .get("cameraId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                use_name = next
+                    .get("cameraName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            State {
+                at,
+                solo,
+                seen: seen_set.into_iter().collect(),
+                use_id,
+                use_name,
+                show,
+                saved,
+                hist,
+            }
+        };
+
+        let start = State {
+            at: vec![0; cams.len()],
+            solo: None,
+            seen: Vec::new(),
+            use_id: None,
+            use_name: None,
+            show: false,
+            saved: Vec::new(),
+            hist: Vec::new(),
+        };
+        let mut frontier: Vec<(State, Vec<String>)> = vec![(start.clone(), Vec::new())];
+        let mut known: HashSet<State> = HashSet::from([start]);
+        let mut transitions = 0usize;
+
+        for _ in 0..depth {
+            let mut next_frontier = Vec::new();
+            for (s, path) in frontier {
+                let devs = listing(os, &cams, &s.at, s.solo, &s.seen);
+                let dev_vec: Vec<Device> = devs.iter().map(|(d, _)| d.clone()).collect();
+                let mut candidates: Vec<(String, State)> = Vec::new();
+
+                // Plug / unplug each camera in ports 1..=2.
+                for (k, &c) in cams.iter().enumerate() {
+                    if s.at[k] != 0 {
+                        let mut next_at = s.at.clone();
+                        next_at[k] = 0;
+                        candidates.push((
+                            format!("unplug {c:?}"),
+                            settle(
+                                next_at,
+                                s.solo,
+                                s.seen.clone(),
+                                s.use_id.clone(),
+                                s.use_name.clone(),
+                                s.show,
+                                s.saved.clone(),
+                                s.hist.clone(),
+                            ),
+                        ));
+                    } else {
+                        for p in [1u8, 2u8] {
+                            if !s.at.contains(&p) {
+                                let mut next_at = s.at.clone();
+                                next_at[k] = p;
+                                candidates.push((
+                                    format!("plug {c:?} in port {p}"),
+                                    settle(
+                                        next_at,
+                                        s.solo,
+                                        s.seen.clone(),
+                                        s.use_id.clone(),
+                                        s.use_name.clone(),
+                                        s.show,
+                                        s.saved.clone(),
+                                        s.hist.clone(),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                // Restart.
+                candidates.push((
+                    "restart".into(),
+                    settle(
+                        s.at.clone(),
+                        None,
+                        Vec::new(),
+                        s.use_id.clone(),
+                        s.use_name.clone(),
+                        false,
+                        s.saved.clone(),
+                        s.hist.clone(),
+                    ),
+                ));
+                // Toggle show.
+                if let Some(u) = s.use_id.as_deref()
+                    && match_cam(u, &devs).is_some()
+                {
+                    candidates.push((
+                        if s.show { "end show" } else { "start show" }.into(),
+                        settle(
+                            s.at.clone(),
+                            s.solo,
+                            s.seen.clone(),
+                            s.use_id.clone(),
+                            s.use_name.clone(),
+                            !s.show,
+                            s.saved.clone(),
+                            s.hist.clone(),
+                        ),
+                    ));
+                }
+                // Pick another camera by hand when idle.
+                if !s.show {
+                    for (d, c) in &devs {
+                        if s.use_id.as_deref() != Some(d.id.as_str()) {
+                            candidates.push((
+                                format!("pick {} ({c:?})", d.id),
+                                State {
+                                    use_id: Some(d.id.clone()),
+                                    use_name: Some(d.name.clone()),
+                                    ..s.clone()
+                                },
+                            ));
+                        }
+                    }
+                }
+                // Save Blur or Off using the REAL save_camera_background.
+                if let Some(u) = s.use_id.as_deref()
+                    && let Some((_, c)) = match_cam(u, &devs)
+                {
+                    let cur_ids = ids_of(os, u, &devs);
+                    let existing_json = saved_to_json(&s.saved);
+                    for (label, mode, choice_val) in [
+                        ("blur", Choice::Blur, &blur_val),
+                        ("off", Choice::Off, &off_val),
+                    ] {
+                        let next_bgs =
+                            save_camera_background(existing_json.as_ref(), &dev_vec, u, choice_val);
+                        let mut next_hist: Vec<_> = s
+                            .hist
+                            .iter()
+                            .filter(|h| !(h.0 == cur_ids && h.1 == mode && h.2 == c))
+                            .cloned()
+                            .collect();
+                        next_hist.push((cur_ids.clone(), mode, c));
+                        candidates.push((
+                            label.into(),
+                            State {
+                                saved: json_to_saved(next_bgs.as_ref()),
+                                hist: next_hist,
+                                ..s.clone()
+                            },
+                        ));
+                    }
+                }
+
+                for (step_name, t) in candidates {
+                    transitions += 1;
+                    if let Some(u) = t.use_id.as_deref() {
+                        let t_devs = listing(os, &cams, &t.at, t.solo, &t.seen);
+                        if let Some((_, cam)) = match_cam(u, &t_devs) {
+                            let t_dev_vec: Vec<Device> =
+                                t_devs.iter().map(|(d, _)| d.clone()).collect();
+                            let bgs_json = saved_to_json(&t.saved);
+                            let resolved =
+                                read_camera_background(Some(u), &t_dev_vec, bgs_json.as_ref());
+
+                            // Protocol strictness: any Effect or CoveredOff from Read
+                            // must parse into videorc_protocol::CameraBackground
+                            // (which has deny_unknown_fields).
+                            match &resolved {
+                                ResolvedCameraBackground::Effect(bg)
+                                | ResolvedCameraBackground::CoveredOff(bg) => {
+                                    serde_json::from_value::<videorc_protocol::CameraBackground>(
+                                        bg.clone(),
+                                    )
+                                    .unwrap_or_else(|err| {
+                                        panic!(
+                                            "{os:?} leaked unknown field on {path:?} > {step_name}: {bg} ({err})"
+                                        )
+                                    });
+                                }
+                                ResolvedCameraBackground::NothingSaved => {}
+                            }
+
+                            // Check output layout matches Read.
+                            let mut doc = serde_json::Map::new();
+                            doc.insert("cameraBackgroundMigration".into(), json!(1));
+                            if let Some(bgs) = &bgs_json {
+                                doc.insert("cameraBackgrounds".into(), bgs.clone());
+                            }
+                            let settings = StudioSettings::load(Some(&Value::String(
+                                Value::Object(doc).to_string(),
+                            )));
+                            let out = camera_output_layout(&layout, Some(u), &settings, &t_dev_vec);
+                            let out_is_blur = out.get("cameraBackground").is_some();
+                            assert_eq!(
+                                out_is_blur,
+                                matches!(resolved, ResolvedCameraBackground::Effect(_)),
+                                "{os:?} output/read mismatch at {path:?} > {step_name}"
+                            );
+                            if let Some(wire_bg) = out.get("cameraBackground") {
+                                serde_json::from_value::<videorc_protocol::CameraBackground>(
+                                    wire_bg.clone(),
+                                )
+                                .expect("wire cameraBackground must have no extra fields");
+                            }
+
+                            // Right after pressing Off: Read MUST be CoveredOff and
+                            // the output MUST be plain.
+                            if step_name == "off" {
+                                assert!(
+                                    matches!(resolved, ResolvedCameraBackground::CoveredOff(_)),
+                                    "{os:?} pressing Off did not produce CoveredOff at {path:?} > {step_name}: {resolved:?}"
+                                );
+                                assert!(
+                                    !out_is_blur,
+                                    "{os:?} pressing Off stayed blurred at {path:?} > {step_name}"
+                                );
+                            }
+
+                            // Privacy invariant from camera-rule-model.py: plain is
+                            // forbidden whenever this camera's last choice was blur
+                            // (unless an explicit Off was later pressed covering these
+                            // exact ids or the shared id of an identical camera).
+                            if !out_is_blur {
+                                let cur_s: BTreeSet<String> =
+                                    ids_of(os, u, &t_devs).into_iter().collect();
+                                let mine: Vec<_> = t.hist.iter().filter(|h| h.2 == cam).collect();
+                                let same: Vec<_> = t
+                                    .hist
+                                    .iter()
+                                    .filter(|h| {
+                                        let hs: BTreeSet<&str> =
+                                            h.0.iter().map(String::as_str).collect();
+                                        cur_s.iter().all(|id| hs.contains(id.as_str()))
+                                    })
+                                    .collect();
+                                let same_last_was_off =
+                                    same.last().is_some_and(|h| h.1 == Choice::Off);
+                                if let Some(last_mine) = mine.last()
+                                    && last_mine.1 == Choice::Blur
+                                    && !same_last_was_off
+                                {
+                                    let b_set: BTreeSet<&str> =
+                                        last_mine.0.iter().map(String::as_str).collect();
+                                    let idx = t.hist.iter().position(|h| h == *last_mine).unwrap();
+                                    let shared_bs: Vec<&str> = cur_s
+                                        .iter()
+                                        .map(String::as_str)
+                                        .filter(|id| b_set.contains(id))
+                                        .collect();
+                                    let other_off_same_id = !shared_bs.is_empty()
+                                        && t.hist[idx + 1..].iter().any(|(s2, m2, _)| {
+                                            if *m2 != Choice::Off {
+                                                return false;
+                                            }
+                                            let s2_set: BTreeSet<&str> =
+                                                s2.iter().map(String::as_str).collect();
+                                            cur_s.iter().any(|id| s2_set.contains(id.as_str()))
+                                                && shared_bs.iter().all(|id| s2_set.contains(id))
+                                        });
+                                    assert!(
+                                        other_off_same_id,
+                                        "{os:?} privacy violation (camera went out plain after blur) at {path:?} > {step_name}"
+                                    );
+                                }
+                                for (idx, (b_ids, m, c2)) in t.hist.iter().enumerate() {
+                                    if *m != Choice::Blur || model_name(*c2) != model_name(cam) {
+                                        continue;
+                                    }
+                                    let b_set: BTreeSet<&str> =
+                                        b_ids.iter().map(String::as_str).collect();
+                                    let shared: Vec<&str> = cur_s
+                                        .iter()
+                                        .map(String::as_str)
+                                        .filter(|id| b_set.contains(id))
+                                        .collect();
+                                    if shared.is_empty() {
+                                        continue;
+                                    }
+                                    let covered_by_later_off =
+                                        t.hist[idx + 1..].iter().any(|(s2, m2, _)| {
+                                            if *m2 != Choice::Off {
+                                                return false;
+                                            }
+                                            let s2_set: BTreeSet<&str> =
+                                                s2.iter().map(String::as_str).collect();
+                                            cur_s.iter().any(|id| s2_set.contains(id.as_str()))
+                                                && shared.iter().all(|id| s2_set.contains(id))
+                                        });
+                                    assert!(
+                                        covered_by_later_off,
+                                        "{os:?} privacy violation (shared twin id went out plain) at {path:?} > {step_name}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if known.insert(t.clone()) {
+                        let mut next_path = path.clone();
+                        next_path.push(step_name);
+                        next_frontier.push((t, next_path));
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+        assert!(
+            transitions > 100,
+            "{os:?} BFS must explore a meaningful state space (got {transitions})"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1354,8 +1861,8 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         Value::String(
             json!({
                 "cameraBackgrounds": {
-                    LEG: { "mode": "blur", "blurPct": 60, "edges": "balanced" },
-                    T1: { "mode": "off", "blurPct": 60, "edges": "balanced" }
+                    LEG: { "mode": "blur", "blurPct": 60, "edges": "balanced", "cameraName": "USB Camera" },
+                    T1: { "mode": "off", "blurPct": 60, "edges": "balanced", "coversIds": [T1] }
                 },
                 "cameraLooks": {
                     LEG: { "brightness": 0.2, "contrast": 1.1, "saturation": 0.9 }
@@ -1404,8 +1911,8 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
     }
     studio.publish();
 
-    // 1. Reconcile moves cameraId LEG -> T1 and carries blur + look into T1
-    //    in the same ui.settings.set batch, beating the stale `off` on T1.
+    // 1. Reconcile moves cameraId LEG -> T1 and moves look into T1 atomically;
+    //    Read resolves T1's blur even over T1's stale Off (which only covers [T1]).
     studio.reconcile_working_sources().await;
     let batches = backend.settings_batches.lock().unwrap().clone();
     assert!(
@@ -1418,7 +1925,10 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
     let snap = studio.snapshot();
     assert_eq!(snap.settings.capture.sources.camera_id.as_deref(), Some(T1));
     assert_eq!(
-        snap.settings.studio.camera_background(Some(T1)).unwrap()["mode"],
+        snap.settings
+            .studio
+            .camera_background(Some(T1), &snap.sources.devices.devices)
+            .unwrap()["mode"],
         json!("blur")
     );
     assert_eq!(
@@ -1427,7 +1937,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
     );
 
     // 2. Case 3 (IDLE): switch to the saved scene carrying LEG while blur is
-    //    stored under T1. The sent layout must still have blur + look.
+    //    stored under LEG. The sent layout must carry stripped blur + look.
     let leg_sources = json!({
         "layout": { "layoutPreset": "camera-only", "arrangementMode": "preset" },
         "sources": { "cameraId": LEG, "cameraName": "USB Camera", "captureOff": true },
@@ -1448,6 +1958,8 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         .last_layout_request()
         .expect("idle scene switch sends scene.layout.apply_preview");
     assert_eq!(sent_idle["cameraBackground"]["mode"], json!("blur"));
+    assert!(sent_idle["cameraBackground"].get("cameraName").is_none());
+    assert!(sent_idle["cameraBackground"].get("coversIds").is_none());
     assert_eq!(sent_idle["cameraLook"]["brightness"], json!(0.2));
 
     // 3. Case 3 (SESSION ACTIVE — reconcile skipped!): set session Recording,
@@ -1483,10 +1995,11 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         .expect("live scene switch sends scene.layout.apply_live");
     assert_eq!(sent_live["cameraBackground"]["mode"], json!("blur"));
     assert_eq!(sent_live["cameraBackground"]["blurPct"], json!(75));
+    assert!(sent_live["cameraBackground"].get("cameraName").is_none());
     assert_eq!(sent_live["cameraLook"]["brightness"], json!(0.2));
 
-    // 4. User turns blur OFF while on T1: removes LEG alias entry so switching
-    //    to the LEG scene (live or idle) stays Off.
+    // 4. User turns blur OFF while on T1: saved Off covers {T1, LEG}, so
+    //    switching to the LEG scene (live or idle) stays Off.
     assert!(
         studio
             .apply_camera_background(&json!({"mode": "off", "blurPct": 75, "edges": "balanced"}))
@@ -1511,9 +2024,9 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         "turning blur off must stay off on the other id: {sent_off}"
     );
 
-    // 5. Linux Rule 4 correction: turning blur Off on a lone camera (`by-id`)
-    //    sitting in a USB port (`by-path`) keeps that camera Off AND leaves
-    //    the port's own `by-path` blur entry intact for a previous camera.
+    // 5. Linux: turning blur Off on a lone camera (`by-id`) sitting in a USB
+    //    port (`by-path`) keeps that camera Off (coversIds covers both ids) AND
+    //    leaves the port's own `by-path` blur entry intact for a previous camera.
     const C920_BY_ID: &str = "camera:linux-v4l2:2f6465762f76346c2f62792d69642f63393230";
     const PORT_1_BY_PATH: &str =
         "camera:linux-v4l2:2f6465762f76346c2f62792d706174682f7063692d7573622d303a32";
@@ -1571,7 +2084,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
     assert_eq!(
         snap.settings
             .studio
-            .camera_background(Some(C920_BY_ID))
+            .camera_background(Some(C920_BY_ID), &snap.sources.devices.devices)
             .unwrap()["mode"],
         json!("off")
     );

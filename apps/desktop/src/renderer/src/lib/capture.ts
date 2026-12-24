@@ -1,5 +1,5 @@
 import { windowsBridgeEnvelopeRefusal } from './bridge-envelope'
-import { normalizeCameraBackground } from './camera-background'
+import { normalizeCameraBackground, type StoredCameraBackground } from './camera-background'
 import { normalizeCameraLook } from './camera-look'
 import type { GlobalShortcutsConfig } from '../../../shared/backend'
 import { formatBitrate, formatResolution, formatVideoQuality, resolutionName } from './format-video'
@@ -10,7 +10,6 @@ import type {
   CaptionStyleId,
   AutomaticSourceFallbackEvent,
   AutomaticSourceFallbackSourceKind,
-  CameraBackground,
   CameraKeyEdges,
   CameraLook,
   CameraTransform,
@@ -54,7 +53,7 @@ export type SettingsState = {
    * green or blue screen), kept in every scene. Absent for a camera that
    * never had one: Off.
    */
-  cameraBackgrounds?: Record<string, CameraBackground>
+  cameraBackgrounds?: Record<string, StoredCameraBackground>
   /** The D4 migration (scenes' keys to the camera) this profile has run. */
   cameraBackgroundMigration?: number
   /** Human-readable picker label only; never a filesystem path. */

@@ -1,18 +1,23 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import type { CameraBackground, LayoutSettings } from '../../../shared/backend'
+import type { CameraBackground, Device, LayoutSettings } from '../../../shared/backend'
 import { validateBackendRpcParams } from '../../../shared/backend-rpc-contract'
 import { validateElectronInvokeArgs } from '../../../shared/electron-ipc-contract'
 import {
   CAMERA_BACKGROUND_MIGRATION_SETTLES,
   CAMERA_BACKGROUND_MIGRATION_VERSION,
+  cameraBackgroundForRoom,
   cameraBackgroundLayout,
   cameraOutputLayout,
   DEFAULT_CAMERA_BACKGROUND,
   moveCameraSettingsOnReconcile,
   normalizeCameraBackground,
   normalizeCameraBackgrounds,
-  withCameraAliasesResolved
+  normalizeStoredCameraBackground,
+  readCameraBackground,
+  saveCameraBackground,
+  withCameraAliasesResolved,
+  type StoredCameraBackground
 } from './camera-background'
 import {
   migrateCameraBackgrounds,
@@ -23,7 +28,7 @@ import {
   defaultCaptureConfig,
   normalizeLayoutSettings,
   persistableCaptureConfig,
-  removableCameraAliasFor,
+  reconcileSourceSelection,
   simulcastLegLayout,
   type SettingsState
 } from './capture'
@@ -91,7 +96,7 @@ describe('camera background wire shape (plan 258 S1)', () => {
         'camera-a': background
       })
       // The output boundary puts it on the layout.
-      const injected = cameraBackgroundLayout(layout, 'camera-a', stored.cameraBackgrounds)
+      const injected = cameraBackgroundLayout(layout, 'camera-a', stored.cameraBackgrounds, [])
       expect(injected.cameraBackground).toStrictEqual(background)
       expect(normalizeLayoutSettings(injected).cameraBackground).toStrictEqual(background)
       // Both strict contracts accept it unchanged.
@@ -113,7 +118,8 @@ describe('camera background wire shape (plan 258 S1)', () => {
       settings: {
         ...settings({ 'camera-a': fixture.full }),
         cameraLooks: { 'camera-a': { brightness: 0.05, contrast: 1.1, saturation: 0.8 } }
-      }
+      },
+      devices: []
     })
     expect(params.layout.cameraBackground).toStrictEqual(fixture.full)
     expect(params.layout.cameraLook).toEqual({ brightness: 0.05, contrast: 1.1, saturation: 0.8 })
@@ -151,15 +157,15 @@ describe('camera background at the output boundary', () => {
       'camera-a': fixture.minimal,
       'camera-b': { ...fixture.minimal, mode: 'off' as const }
     }
-    const withA = cameraBackgroundLayout(layout, 'camera-a', backgrounds)
+    const withA = cameraBackgroundLayout(layout, 'camera-a', backgrounds, [])
     expect(withA.cameraBackground).toStrictEqual(fixture.minimal)
-    expect(cameraBackgroundLayout(withA, 'camera-b', backgrounds)).not.toHaveProperty(
+    expect(cameraBackgroundLayout(withA, 'camera-b', backgrounds, [])).not.toHaveProperty(
       'cameraBackground'
     )
-    expect(cameraBackgroundLayout(withA, 'camera-c', backgrounds)).not.toHaveProperty(
+    expect(cameraBackgroundLayout(withA, 'camera-c', backgrounds, [])).not.toHaveProperty(
       'cameraBackground'
     )
-    expect(cameraBackgroundLayout(withA, undefined, backgrounds)).not.toHaveProperty(
+    expect(cameraBackgroundLayout(withA, undefined, backgrounds, [])).not.toHaveProperty(
       'cameraBackground'
     )
     expect(
@@ -169,10 +175,15 @@ describe('camera background at the output boundary', () => {
 
   it('applies the look and the background together, each per camera', () => {
     const look = { brightness: 0.1, contrast: 1, saturation: 1 }
-    const out = cameraOutputLayout(layout, 'camera-a', {
-      cameraLooks: { 'camera-a': look },
-      cameraBackgrounds: { 'camera-a': fixture.full }
-    })
+    const out = cameraOutputLayout(
+      layout,
+      'camera-a',
+      {
+        cameraLooks: { 'camera-a': look },
+        cameraBackgrounds: { 'camera-a': fixture.full }
+      },
+      []
+    )
     expect(out.cameraLook).toEqual(look)
     expect(out.cameraBackground).toStrictEqual(fixture.full)
     // Before the D4 migration has run, the scene's own key goes out as it was.
@@ -199,7 +210,7 @@ describe('camera background at the output boundary', () => {
     }
     // Blue screen on the camera: the layout keys blue with the camera's tuning,
     // whatever the scene said, and goes out with the background.
-    const keyed = cameraOutputLayout(sceneKeyed, 'camera-a', migrated({ 'camera-a': blue }))
+    const keyed = cameraOutputLayout(sceneKeyed, 'camera-a', migrated({ 'camera-a': blue }), [])
     expect(keyed).toMatchObject({
       cameraChromaKeyEnabled: true,
       cameraChromaKeyColor: '#0000FF',
@@ -211,7 +222,12 @@ describe('camera background at the output boundary', () => {
     })
     // Without its own Hide edges the scene's are dropped, not kept.
     const green = { ...DEFAULT_CAMERA_BACKGROUND, mode: 'green' as const }
-    const plainGreen = cameraOutputLayout(sceneKeyed, 'camera-a', migrated({ 'camera-a': green }))
+    const plainGreen = cameraOutputLayout(
+      sceneKeyed,
+      'camera-a',
+      migrated({ 'camera-a': green }),
+      []
+    )
     expect(plainGreen.cameraChromaKeyColor).toBe('#00FF00')
     expect(plainGreen.cameraChromaKeySimilarityPct).toBe(40)
     expect(plainGreen).not.toHaveProperty('cameraChromaKeyEdges')
@@ -226,7 +242,7 @@ describe('camera background at the output boundary', () => {
       ['camera-b', { 'camera-a': blue }],
       [undefined, { 'camera-a': blue }]
     ] as const) {
-      const out = cameraOutputLayout(sceneKeyed, cameraId, migrated(backgrounds))
+      const out = cameraOutputLayout(sceneKeyed, cameraId, migrated(backgrounds), [])
       expect(out.cameraChromaKeyEnabled, JSON.stringify(backgrounds)).toBe(false)
       // Off touches only the switch: a rollback still reads the last tuning.
       expect(out.cameraChromaKeySimilarityPct).toBe(12)
@@ -235,7 +251,8 @@ describe('camera background at the output boundary', () => {
     const blurred = cameraOutputLayout(
       sceneKeyed,
       'camera-a',
-      migrated({ 'camera-a': { ...DEFAULT_CAMERA_BACKGROUND, mode: 'blur' } })
+      migrated({ 'camera-a': { ...DEFAULT_CAMERA_BACKGROUND, mode: 'blur' } }),
+      []
     )
     const leg = simulcastLegLayout({ layouts: { vertical: sceneKeyed } }, blurred)
     expect(leg.cameraChromaKeyEnabled).toBe(false)
@@ -259,10 +276,12 @@ describe('camera background at the output boundary', () => {
       cameraSize: 'large' as const
     }
     expect(fromScene).not.toHaveProperty('cameraBackground')
-    expect(cameraOutputLayout(fromScene, 'camera-a', stored).cameraBackground).toStrictEqual(strong)
+    expect(cameraOutputLayout(fromScene, 'camera-a', stored, []).cameraBackground).toStrictEqual(
+      strong
+    )
     // A commit that carries a stale or foreign background gets the camera's.
     const stale = { ...fromScene, cameraBackground: { ...strong, mode: 'off' as const } }
-    expect(cameraOutputLayout(stale, 'camera-a', stored).cameraBackground).toStrictEqual(strong)
+    expect(cameraOutputLayout(stale, 'camera-a', stored, []).cameraBackground).toStrictEqual(strong)
     // Session start reads the same settings.
     expect(
       buildStartSessionParams({
@@ -272,7 +291,8 @@ describe('camera background at the output boundary', () => {
           sources: { ...defaultCaptureConfig.sources, cameraId: 'camera-a' }
         },
         scene: null,
-        settings: stored
+        settings: stored,
+        devices: []
       }).layout.cameraBackground
     ).toStrictEqual(strong)
   })
@@ -332,7 +352,8 @@ function migrate(
   onStreamId: string | null,
   options: {
     cameraId?: string
-    cameraBackgrounds?: Record<string, CameraBackground>
+    devices?: readonly Device[]
+    cameraBackgrounds?: Record<string, StoredCameraBackground>
     version?: number
     settle?: boolean
   } = {}
@@ -341,6 +362,7 @@ function migrate(
     cameraBackgrounds: options.cameraBackgrounds,
     cameraBackgroundMigration: options.version,
     cameraId: 'cameraId' in options ? options.cameraId : 'camera-a',
+    devices: options.devices ?? [],
     scenes,
     onStreamId,
     // The tables below pin the rule run by run; the default (it settles, S5)
@@ -458,6 +480,7 @@ describe('D4 migration: the scenes’ key moves to the camera', () => {
       cameraBackgrounds: undefined,
       cameraBackgroundMigration: undefined,
       cameraId: camera,
+      devices: [],
       scenes: keyed,
       onStreamId: 'live'
     })
@@ -483,6 +506,7 @@ describe('D4 migration: the scenes’ key moves to the camera', () => {
           cameraBackgrounds: { [camera]: { ...fixture.minimal, mode: 'blur' } },
           cameraBackgroundMigration: first?.cameraBackgroundMigration,
           cameraId: camera,
+          devices: [],
           scenes,
           onStreamId: 'live'
         })
@@ -494,6 +518,7 @@ describe('D4 migration: the scenes’ key moves to the camera', () => {
         cameraBackgrounds: undefined,
         cameraBackgroundMigration: undefined,
         cameraId: undefined,
+        devices: [],
         scenes: [scene('live')],
         onStreamId: 'live'
       })
@@ -506,6 +531,7 @@ describe('D4 migration: the scenes’ key moves to the camera', () => {
         cameraBackgrounds: undefined,
         cameraBackgroundMigration: undefined,
         cameraId: undefined,
+        devices: [],
         scenes: keyed,
         onStreamId: 'live'
       })
@@ -529,7 +555,7 @@ describe('D4 migration: the scenes’ key moves to the camera', () => {
     expect(
       migrate([scene('live')], 'live', { cameraBackgrounds: { [camera]: green! } })
         ?.cameraBackgrounds
-    ).toStrictEqual({ [camera]: { ...green!, mode: 'off' } })
+    ).toStrictEqual({ [camera]: { ...green!, mode: 'off', coversIds: [camera] } })
     // Settling stores the version; after that nothing moves.
     const settled = migrate([scene('live', keyedLayout('#0000FF'))], 'live', { settle: true })
     expect(settled?.cameraBackgroundMigration).toBe(CAMERA_BACKGROUND_MIGRATION_VERSION)
@@ -546,6 +572,7 @@ describe('D4 migration: the scenes’ key moves to the camera', () => {
     const merged = migratedSettings(
       base,
       'camera-a',
+      [],
       [scene('live', keyedLayout('#0000FF'))],
       'live'
     )
@@ -554,7 +581,7 @@ describe('D4 migration: the scenes’ key moves to the camera', () => {
       cameraBackgroundMigration: CAMERA_BACKGROUND_MIGRATION_VERSION
     })
     expect(merged.cameraBackgrounds?.['camera-a']?.mode).toBe('blue')
-    expect(migratedSettings(merged, 'camera-a', [scene('live')], 'live')).toBe(merged)
+    expect(migratedSettings(merged, 'camera-a', [], [scene('live')], 'live')).toBe(merged)
   })
 })
 
@@ -569,32 +596,111 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
   const off: CameraBackground = { mode: 'off', blurPct: 60, edges: 'balanced' }
   const look = { brightness: 0.2, contrast: 1.1, saturation: 0.9 }
   const layout: LayoutSettings = { ...defaultCaptureConfig.layout, layoutPreset: 'camera-only' }
+  const cam = (id: string, name: string, alternateId?: string): Device => ({
+    id,
+    name,
+    kind: 'camera',
+    status: 'available',
+    ...(alternateId ? { alternateId } : {})
+  })
 
-  it('moves blur and look on reconcile across twin ids, beats stale off, and resolves scene aliases', () => {
+  it('keeps stored metadata only in normalizeStoredCameraBackground and strips it on plain/read/output', () => {
+    const raw = {
+      mode: 'off',
+      blurPct: 70,
+      edges: 'balanced',
+      cameraName: 'USB Camera',
+      coversIds: ['id-b', 'id-a', '', 'id-a']
+    }
+    const plain = normalizeCameraBackground(raw)
+    expect(plain).toStrictEqual({ mode: 'off', blurPct: 70, edges: 'balanced' })
+    expect(plain).not.toHaveProperty('cameraName')
+    expect(plain).not.toHaveProperty('coversIds')
+
+    expect(normalizeStoredCameraBackground(raw)).toStrictEqual({
+      mode: 'off',
+      blurPct: 70,
+      edges: 'balanced',
+      cameraName: 'USB Camera',
+      coversIds: ['id-a', 'id-b']
+    })
+    expect(
+      normalizeStoredCameraBackground({
+        mode: 'off',
+        blurPct: 70,
+        edges: 'balanced',
+        coversIds: []
+      })
+    ).toStrictEqual({
+      mode: 'off',
+      blurPct: 70,
+      edges: 'balanced',
+      coversIds: []
+    })
+    expect(normalizeCameraBackgrounds({ 'cam-1': raw })).toStrictEqual({
+      'cam-1': {
+        mode: 'off',
+        blurPct: 70,
+        edges: 'balanced',
+        cameraName: 'USB Camera',
+        coversIds: ['id-a', 'id-b']
+      }
+    })
+  })
+
+  it('distinguishes effect, covered-off, and nothing-saved, and sends blur on twin switch in an open room', () => {
+    const twinDevices = [cam(T1, 'USB Camera (1)', LEG), cam(T2, 'USB Camera (2)')]
+
+    // Pre-M1 Off under LEG covers only {LEG}, not {T1, LEG}: Read must answer nothing-saved.
+    const legacyOff: Record<string, StoredCameraBackground> = { [LEG]: off }
+    expect(readCameraBackground(T1, twinDevices, legacyOff)).toStrictEqual({
+      kind: 'nothing-saved'
+    })
+
+    // Twin 1 has a blur saved; Twin 2 has nothing saved.
+    const savedBlur = saveCameraBackground(legacyOff, twinDevices, T1, blur)
+    expect(savedBlur).toBeDefined()
+    for (const id of [T1, LEG, T2]) {
+      const resolved = readCameraBackground(id, twinDevices, savedBlur)
+      expect(resolved).toStrictEqual({ kind: 'effect', background: blur })
+      if (resolved.kind === 'effect') {
+        expect(Object.keys(resolved.background).sort()).toEqual(['blurPct', 'edges', 'mode'])
+      }
+    }
+
+    // Open room camera switch: switching to Twin 2 (nothing saved under T2) tells
+    // the room "blur" (plain, stripped of metadata), never null.
+    const forRoom = cameraBackgroundForRoom(T2, twinDevices, savedBlur)
+    expect(forRoom).toStrictEqual(blur)
+    expect(forRoom).not.toHaveProperty('cameraName')
+    expect(forRoom).not.toHaveProperty('coversIds')
+
+    // Turning Off on Twin 2 covers {T2, LEG}; Twin 2 reads covered-off and Twin 1 stays blurred.
+    const savedT2Off = saveCameraBackground(savedBlur, twinDevices, T2, off)
+    expect(readCameraBackground(T2, twinDevices, savedT2Off)).toStrictEqual({
+      kind: 'covered-off',
+      background: off
+    })
+    expect(readCameraBackground(T1, twinDevices, savedT2Off)).toStrictEqual({
+      kind: 'effect',
+      background: blur
+    })
+    expect(cameraBackgroundForRoom(T2, twinDevices, savedT2Off)).toStrictEqual(off)
+  })
+
+  it('keeps blur and look across twin id changes, startup with both twins, and Linux port swaps', () => {
     for (const [saved, now, twin2, nowName] of [
       [LEG, T1, T2, 'USB Camera (1)'],
       [T1, LEG, T2, 'USB Camera'],
       [LIN_BY_ID, LIN_BY_PATH_1, LIN_BY_PATH_2, 'USB Camera (1) · USB 1-2'],
       [LIN_BY_PATH_1, LIN_BY_ID, LIN_BY_PATH_2, 'USB Camera']
     ] as const) {
-      const devices = [
-        {
-          id: now,
-          alternateId: saved,
-          name: nowName,
-          kind: 'camera' as const,
-          status: 'available' as const
-        },
-        {
-          id: twin2,
-          name: 'USB Camera (2)',
-          kind: 'camera' as const,
-          status: 'available' as const
-        }
-      ]
+      const beforeDevices = [cam(saved, 'USB Camera')]
+      const bgs = saveCameraBackground({ [now]: off }, beforeDevices, saved, blur)
+      const devices = [cam(now, nowName, saved), cam(twin2, 'USB Camera (2)')]
       const moved = moveCameraSettingsOnReconcile(
         {
-          cameraBackgrounds: { [saved]: blur, [now]: off },
+          cameraBackgrounds: bgs,
           cameraLooks: { [saved]: look },
           cameraBackgroundMigration: 1
         },
@@ -603,175 +709,379 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
         devices
       )
       expect(moved).not.toBeNull()
-      expect(moved?.cameraBackgrounds?.[saved]).toBeUndefined()
-      expect(cameraOutputLayout(layout, now, moved!).cameraBackground?.mode).toBe('blur')
-      expect(cameraOutputLayout(layout, now, moved!).cameraLook?.brightness).toBe(0.2)
+      const outNow = cameraOutputLayout(layout, now, moved!, devices)
+      expect(outNow.cameraBackground?.mode).toBe('blur')
+      expect(outNow.cameraLook?.brightness).toBe(0.2)
+      expect(() => applyLive(outNow)).not.toThrow()
+      expect(() => previewUpdate(outNow)).not.toThrow()
 
-      // Read-only lookup resolves the old scene id without touching Twin 2.
       const resolved = withCameraAliasesResolved(moved!, devices)
-      expect(cameraOutputLayout(layout, saved, resolved).cameraBackground?.mode).toBe('blur')
-      expect(cameraOutputLayout(layout, twin2, resolved).cameraBackground).toBeUndefined()
+      expect(cameraOutputLayout(layout, saved, resolved, devices).cameraBackground?.mode).toBe(
+        'blur'
+      )
+      // Fail-closed rule: twin 2 starts with the identical camera's blur, but never its look.
+      expect(cameraOutputLayout(layout, twin2, resolved, devices).cameraBackground?.mode).toBe(
+        'blur'
+      )
+      expect(cameraOutputLayout(layout, twin2, resolved, devices).cameraLook).toBeUndefined()
     }
-  })
 
-  it('carries blur on startup when both twins are plugged in with no alternateId (case 4)', () => {
-    const devices = [
-      { id: T1, name: 'USB Camera (1)', kind: 'camera' as const, status: 'available' as const },
-      { id: T2, name: 'USB Camera (2)', kind: 'camera' as const, status: 'available' as const }
-    ]
-    const moved = moveCameraSettingsOnReconcile(
-      {
-        cameraBackgrounds: { [LEG]: blur },
-        cameraLooks: { [LEG]: look },
-        cameraBackgroundMigration: 1
-      },
-      { cameraId: LEG, cameraName: 'USB Camera' },
-      { cameraId: T1, cameraName: 'USB Camera (1)' },
-      devices
-    )
-    expect(moved).not.toBeNull()
-    expect(cameraOutputLayout(layout, T1, moved!).cameraBackground?.mode).toBe('blur')
-    expect(cameraOutputLayout(layout, T1, moved!).cameraLook?.brightness).toBe(0.2)
-    expect(cameraOutputLayout(layout, T2, moved!).cameraBackground).toBeUndefined()
-  })
-
-  it('handles Linux port swaps, stand-in wantedCameraId, scene port lookups, and look isolation', () => {
+    // Linux mid-show: camera runs under port id with blur while by-id holds an
+    // old Off; twin unplugs so camera is listed as by-id with alt = port.
     const c920 = 'camera:linux-v4l2:2f6465762f76346c2f62792d69642f63393230'
     const brio = 'camera:linux-v4l2:2f6465762f76346c2f62792d69642f6272696f'
-    const c920Device = [
-      {
-        id: c920,
-        alternateId: LIN_BY_PATH_1,
-        name: 'Logitech C920',
-        kind: 'camera' as const,
-        status: 'available' as const
-      }
-    ]
-    const brioDevice = [
-      {
-        id: brio,
-        alternateId: LIN_BY_PATH_1,
-        name: 'BRIO',
-        kind: 'camera' as const,
-        status: 'available' as const
-      }
-    ]
-
-    // Blocker 3 (Case C): camera runs under by-id with blur while port holds stale off ->
-    // camera's own blur wins under BOTH c920 and LIN_BY_PATH_1 in the read-only view.
-    const resolvedBlur = withCameraAliasesResolved(
-      {
-        cameraBackgrounds: { [c920]: blur, [LIN_BY_PATH_1]: off },
-        cameraBackgroundMigration: 1
+    const c920Device = [cam(c920, 'Logitech C920', LIN_BY_PATH_1)]
+    const brioDevice = [cam(brio, 'BRIO', LIN_BY_PATH_1)]
+    const midShowSettings = {
+      cameraBackgrounds: {
+        [c920]: { ...off, coversIds: [c920] },
+        [LIN_BY_PATH_1]: { ...blur, cameraName: 'Logitech C920' }
       },
-      c920Device
-    )
-    expect(cameraOutputLayout(layout, c920, resolvedBlur).cameraBackground?.mode).toBe('blur')
-    expect(cameraOutputLayout(layout, LIN_BY_PATH_1, resolvedBlur).cameraBackground?.mode).toBe(
-      'blur'
-    )
-
-    // Turning blur off on lone C920 keeps C920 off and leaves stored port blur untouched.
-    const storedForOff = {
-      cameraBackgrounds: { [c920]: off, [LIN_BY_PATH_1]: blur },
-      cameraBackgroundMigration: 1
-    }
-    const resolvedOff = withCameraAliasesResolved(storedForOff, c920Device)
-    expect(cameraOutputLayout(layout, c920, resolvedOff).cameraBackground).toBeUndefined()
-    expect(storedForOff.cameraBackgrounds[LIN_BY_PATH_1]?.mode).toBe('blur')
-    expect(removableCameraAliasFor(c920, c920Device)).toBeUndefined()
-    // Mid-show Linux twin: camera runs under by-id while listed under port -> port is removable.
-    expect(
-      removableCameraAliasFor(c920, [
-        {
-          id: LIN_BY_PATH_1,
-          alternateId: c920,
-          name: 'Logitech C920 (1) · USB 1-2',
-          kind: 'camera',
-          status: 'available'
-        }
-      ])
-    ).toBe(LIN_BY_PATH_1)
-
-    // Blocker 1 (Case A): different camera (BRIO with blur) in same port as old C920 (off)
-    // must NEVER have C920's off replace BRIO's blur.
-    const caseASettings = {
-      cameraBackgrounds: { [LIN_BY_PATH_1]: off, [brio]: blur },
       cameraBackgroundMigration: 1
     }
     expect(
-      moveCameraSettingsOnReconcile(
-        caseASettings,
-        { cameraId: LIN_BY_PATH_1, cameraName: 'C920 (1) · USB 1-2' },
-        { cameraId: brio, cameraName: 'BRIO' },
-        brioDevice
-      )
-    ).toBeNull()
+      cameraOutputLayout(layout, LIN_BY_PATH_1, midShowSettings, c920Device).cameraBackground?.mode
+    ).toBe('blur')
     expect(
-      cameraOutputLayout(layout, brio, withCameraAliasesResolved(caseASettings, brioDevice))
-        .cameraBackground?.mode
+      cameraOutputLayout(layout, c920, midShowSettings, c920Device).cameraBackground?.mode
     ).toBe('blur')
 
-    // Blocker 2 (Case B): stand-in was active while USB camera was unplugged (wantedCameraId),
-    // now both twins are plugged in with no alternateId -> Twin 1 takes over wanted's blur.
-    const caseBMoved = moveCameraSettingsOnReconcile(
-      {
-        cameraBackgrounds: { [LEG]: blur },
-        cameraLooks: { [LEG]: look },
-        cameraBackgroundMigration: 1
-      },
-      {
-        cameraId: 'camera:gone',
-        cameraName: 'FaceTime',
-        wantedCameraId: LEG,
-        wantedCameraName: 'USB Camera'
-      },
-      { cameraId: T1, cameraName: 'USB Camera (1)' },
-      [
-        { id: T1, name: 'USB Camera (1)', kind: 'camera', status: 'available' },
-        { id: T2, name: 'USB Camera (2)', kind: 'camera', status: 'available' }
-      ]
-    )
-    expect(caseBMoved).not.toBeNull()
-    expect(cameraOutputLayout(layout, T1, caseBMoved!).cameraBackground?.mode).toBe('blur')
-    expect(cameraOutputLayout(layout, T1, caseBMoved!).cameraLook?.brightness).toBe(0.2)
-
-    // Blocker 2 (Case B2): wanted Linux port id returns alone as by-id holding stale off.
-    const caseB2Moved = moveCameraSettingsOnReconcile(
-      { cameraBackgrounds: { [LIN_BY_PATH_1]: blur, [c920]: off }, cameraBackgroundMigration: 1 },
-      {
-        cameraId: 'camera:gone',
-        cameraName: 'FaceTime',
-        wantedCameraId: LIN_BY_PATH_1,
-        wantedCameraName: 'C920 (1) · USB 1-2'
-      },
-      { cameraId: c920, cameraName: 'C920' },
-      [{ id: c920, alternateId: LIN_BY_PATH_1, name: 'C920', kind: 'camera', status: 'available' }]
-    )
-    expect(caseB2Moved).not.toBeNull()
-    expect(cameraOutputLayout(layout, c920, caseB2Moved!).cameraBackground?.mode).toBe('blur')
-
-    // Blocker 2 (Case E): stand-in was the camera itself under its twin/port id with blur;
-    // returns alone under its original id holding stale off -> active twin's blur wins.
-    const caseEMoved = moveCameraSettingsOnReconcile(
-      { cameraBackgrounds: { [T1]: blur, [LEG]: off }, cameraBackgroundMigration: 1 },
-      {
-        cameraId: T1,
-        cameraName: 'USB Camera (1)',
-        wantedCameraId: LEG,
-        wantedCameraName: 'USB Camera'
-      },
-      { cameraId: LEG, cameraName: 'USB Camera' },
-      [{ id: LEG, alternateId: T1, name: 'USB Camera', kind: 'camera', status: 'available' }]
-    )
-    expect(caseEMoved).not.toBeNull()
-    expect(cameraOutputLayout(layout, LEG, caseEMoved!).cameraBackground?.mode).toBe('blur')
-
-    // Note 1 (Case D): BRIO without a look does not inherit a look saved under its Linux USB port.
+    // BRIO without a look does not inherit a look saved under its Linux USB port.
     const resolvedLook = withCameraAliasesResolved(
       { cameraLooks: { [LIN_BY_PATH_1]: look } },
       brioDevice
     )
-    expect(cameraOutputLayout(layout, brio, resolvedLook).cameraLook).toBeUndefined()
+    expect(cameraOutputLayout(layout, brio, resolvedLook, brioDevice).cameraLook).toBeUndefined()
+  })
+
+  it('exhaustive BFS: two identical cameras never go out plain after a blur unless covered by Off', () => {
+    const LIN_BY_ID_X = 'camera:linux-v4l2:2f6465762f76346c2f62792d69642f6272696f'
+    type Os = 'win' | 'lin'
+    type Cam = 'A' | 'B' | 'X'
+    type Mode = 'blur' | 'off'
+    type HistoryEntry = { ids: string[]; mode: Mode; cam: Cam }
+    type State = {
+      at: number[]
+      solo: Cam | null
+      seen: Array<[Cam, string]>
+      useId: string | null
+      useName: string | null
+      show: boolean
+      saved: Record<string, StoredCameraBackground> | undefined
+      hist: HistoryEntry[]
+    }
+
+    const loneId = (os: Os, c: Cam): string =>
+      c === 'X' ? LIN_BY_ID_X : os === 'win' ? LEG : LIN_BY_ID
+    const modelName = (c: Cam): string => (c === 'X' ? 'Logitech BRIO' : 'USB Camera')
+    const portId = (os: Os, p: number): string =>
+      os === 'win' ? (p === 1 ? T1 : T2) : p === 1 ? LIN_BY_PATH_1 : LIN_BY_PATH_2
+
+    const listing = (
+      os: Os,
+      cams: readonly Cam[],
+      at: readonly number[],
+      solo: Cam | null,
+      seen: ReadonlyArray<[Cam, string]>
+    ): Array<{ device: Device; cam: Cam }> => {
+      const twinsPresent = cams.filter((c, i) => at[i] !== 0 && c !== 'X').length
+      const out: Array<{ device: Device; cam: Cam }> = []
+      let twinIdx = 0
+      for (let i = 0; i < cams.length; i++) {
+        const c = cams[i]!
+        const p = at[i]!
+        if (!p) continue
+        const pid = portId(os, p)
+        if (c !== 'X' && twinsPresent === 2) {
+          twinIdx += 1
+          const alt = solo === c ? loneId(os, c) : undefined
+          const name =
+            os === 'lin'
+              ? `${modelName(c)} (${twinIdx}) · USB 1-${p + 1}`
+              : `${modelName(c)} (${twinIdx})`
+          out.push({ device: cam(pid, name, alt), cam: c })
+        } else {
+          const alt =
+            os === 'lin' || seen.some(([sc, sid]) => sc === c && sid === pid) ? pid : undefined
+          out.push({ device: cam(loneId(os, c), modelName(c), alt), cam: c })
+        }
+      }
+      return out
+    }
+
+    const matchCam = (u: string, devs: ReadonlyArray<{ device: Device; cam: Cam }>) => {
+      const exact = devs.find((d) => d.device.id === u)
+      if (exact) return exact
+      const byAlt = devs.filter((d) => d.device.alternateId === u)
+      return byAlt.length === 1 ? byAlt[0] : undefined
+    }
+
+    const idsOf = (
+      os: Os,
+      u: string,
+      devs: ReadonlyArray<{ device: Device; cam: Cam }>
+    ): string[] => {
+      const set = new Set<string>([u])
+      const matched = matchCam(u, devs)
+      if (matched) {
+        set.add(matched.device.id)
+        if (matched.device.alternateId) set.add(matched.device.alternateId)
+      }
+      if (os === 'win') {
+        for (const id of [...set]) {
+          const tilde = id.indexOf('~')
+          if (tilde > 0) set.add(id.slice(0, tilde))
+        }
+      }
+      return [...set].sort()
+    }
+
+    const stateKey = (s: State): string => {
+      const savedEntries = s.saved
+        ? Object.keys(s.saved)
+            .sort()
+            .map((k) => {
+              const e = s.saved![k]!
+              return [k, e.mode, e.cameraName ?? null, e.coversIds ?? null]
+            })
+        : null
+      return JSON.stringify([s.at, s.solo, s.seen, s.useId, s.show, savedEntries, s.hist])
+    }
+
+    const depth = Number(process.env.VIDEORC_BLUR_BFS_DEPTH ?? 6)
+
+    for (const [os, cams] of [
+      ['win', ['A', 'B'] as readonly Cam[]],
+      ['lin', ['A', 'B', 'X'] as readonly Cam[]]
+    ] as const) {
+      const settle = (
+        at: number[],
+        soloIn: Cam | null,
+        seenIn: ReadonlyArray<[Cam, string]>,
+        useIdIn: string | null,
+        useNameIn: string | null,
+        show: boolean,
+        saved: Record<string, StoredCameraBackground> | undefined,
+        hist: HistoryEntry[]
+      ): State => {
+        const devs = listing(os, cams, at, soloIn, seenIn)
+        const seenMap = new Map<string, [Cam, string]>()
+        for (const pair of seenIn) seenMap.set(`${pair[0]}:${pair[1]}`, pair)
+        for (const { device, cam: c } of devs) {
+          if (device.id === portId(os, 1) || device.id === portId(os, 2)) {
+            seenMap.set(`${c}:${device.id}`, [c, device.id])
+          }
+        }
+        const seen = [...seenMap.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, v]) => v)
+        const lone = devs.find((d) => d.device.id === loneId(os, 'A'))
+        let solo = lone ? lone.cam : soloIn
+        if (solo && !at[cams.indexOf(solo)]) solo = null
+
+        let useId = useIdIn
+        let useName = useNameIn
+        if (useId && !show) {
+          const next = reconcileSourceSelection(
+            { cameraId: useId, cameraName: useName ?? undefined, captureOff: true },
+            devs.map((d) => d.device)
+          )
+          useId = next.cameraId || null
+          useName = next.cameraName || null
+        }
+        return { at, solo, seen, useId, useName, show, saved, hist }
+      }
+
+      const start: State = {
+        at: cams.map(() => 0),
+        solo: null,
+        seen: [],
+        useId: null,
+        useName: null,
+        show: false,
+        saved: undefined,
+        hist: []
+      }
+      let frontier: Array<{ state: State; path: string[] }> = [{ state: start, path: [] }]
+      const known = new Set<string>([stateKey(start)])
+      let transitions = 0
+
+      for (let step = 0; step < depth; step++) {
+        const nextFrontier: Array<{ state: State; path: string[] }> = []
+        for (const { state: s, path } of frontier) {
+          const devs = listing(os, cams, s.at, s.solo, s.seen)
+          const devList = devs.map((d) => d.device)
+          const candidates: Array<{ name: string; next: State }> = []
+
+          for (let k = 0; k < cams.length; k++) {
+            const c = cams[k]!
+            if (s.at[k]) {
+              const nextAt = [...s.at]
+              nextAt[k] = 0
+              candidates.push({
+                name: `unplug ${c}`,
+                next: settle(nextAt, s.solo, s.seen, s.useId, s.useName, s.show, s.saved, s.hist)
+              })
+            } else {
+              for (const p of [1, 2]) {
+                if (!s.at.includes(p)) {
+                  const nextAt = [...s.at]
+                  nextAt[k] = p
+                  candidates.push({
+                    name: `plug ${c} in port ${p}`,
+                    next: settle(
+                      nextAt,
+                      s.solo,
+                      s.seen,
+                      s.useId,
+                      s.useName,
+                      s.show,
+                      s.saved,
+                      s.hist
+                    )
+                  })
+                }
+              }
+            }
+          }
+
+          candidates.push({
+            name: 'restart',
+            next: settle([...s.at], null, [], s.useId, s.useName, false, s.saved, s.hist)
+          })
+
+          if (s.useId && matchCam(s.useId, devs)) {
+            candidates.push({
+              name: s.show ? 'end show' : 'start show',
+              next: settle([...s.at], s.solo, s.seen, s.useId, s.useName, !s.show, s.saved, s.hist)
+            })
+          }
+
+          if (!s.show) {
+            for (const { device, cam: c } of devs) {
+              if (s.useId !== device.id) {
+                candidates.push({
+                  name: `pick ${device.id} (${c})`,
+                  next: { ...s, useId: device.id, useName: device.name }
+                })
+              }
+            }
+          }
+
+          if (s.useId) {
+            const matched = matchCam(s.useId, devs)
+            if (matched) {
+              const curIds = idsOf(os, s.useId, devs)
+              for (const [mode, choice] of [
+                ['blur', blur],
+                ['off', off]
+              ] as const) {
+                const nextSaved = saveCameraBackground(s.saved, devList, s.useId, choice)
+                const nextHist = [
+                  ...s.hist.filter(
+                    (h) =>
+                      !(
+                        h.mode === mode &&
+                        h.cam === matched.cam &&
+                        JSON.stringify(h.ids) === JSON.stringify(curIds)
+                      )
+                  ),
+                  { ids: curIds, mode, cam: matched.cam }
+                ]
+                candidates.push({
+                  name: mode,
+                  next: { ...s, saved: nextSaved, hist: nextHist }
+                })
+              }
+            }
+          }
+
+          for (const { name, next: t } of candidates) {
+            transitions += 1
+            if (t.useId) {
+              const tDevs = listing(os, cams, t.at, t.solo, t.seen)
+              const matched = matchCam(t.useId, tDevs)
+              if (matched) {
+                const tDevList = tDevs.map((d) => d.device)
+                const resolved = readCameraBackground(t.useId, tDevList, t.saved)
+
+                if (resolved.kind !== 'nothing-saved') {
+                  expect(resolved.background).not.toHaveProperty('cameraName')
+                  expect(resolved.background).not.toHaveProperty('coversIds')
+                }
+
+                const out = cameraOutputLayout(
+                  layout,
+                  t.useId,
+                  { cameraBackgrounds: t.saved, cameraBackgroundMigration: 1 },
+                  tDevList
+                )
+                const outIsBlur = out.cameraBackground !== undefined
+                expect(outIsBlur).toBe(resolved.kind === 'effect')
+                if (outIsBlur) {
+                  expect(() => applyLive(out)).not.toThrow()
+                }
+
+                if (name === 'off') {
+                  expect(resolved.kind).toBe('covered-off')
+                  expect(outIsBlur).toBe(false)
+                }
+
+                if (!outIsBlur) {
+                  const curS = new Set(idsOf(os, t.useId, tDevs))
+                  const mine = t.hist.filter((h) => h.cam === matched.cam)
+                  const same = t.hist.filter((h) => {
+                    const hs = new Set(h.ids)
+                    return [...curS].every((id) => hs.has(id))
+                  })
+                  const sameLastWasOff = same.at(-1)?.mode === 'off'
+                  const lastMine = mine.at(-1)
+                  if (lastMine?.mode === 'blur' && !sameLastWasOff) {
+                    const bSet = new Set(lastMine.ids)
+                    const idx = t.hist.indexOf(lastMine)
+                    const sharedBs = [...curS].filter((id) => bSet.has(id))
+                    const otherOffSameId =
+                      sharedBs.length > 0 &&
+                      t.hist.slice(idx + 1).some((h) => {
+                        if (h.mode !== 'off') return false
+                        const s2 = new Set(h.ids)
+                        return (
+                          [...curS].some((id) => s2.has(id)) && sharedBs.every((id) => s2.has(id))
+                        )
+                      })
+                    expect(
+                      otherOffSameId,
+                      `${os} privacy violation after blur at ${[...path, name].join(' > ')}`
+                    ).toBe(true)
+                  }
+                  for (let idx = 0; idx < t.hist.length; idx++) {
+                    const h = t.hist[idx]!
+                    if (h.mode !== 'blur' || modelName(h.cam) !== modelName(matched.cam)) continue
+                    const bSet = new Set(h.ids)
+                    const shared = [...curS].filter((id) => bSet.has(id))
+                    if (!shared.length) continue
+                    const coveredByLaterOff = t.hist.slice(idx + 1).some((h2) => {
+                      if (h2.mode !== 'off') return false
+                      const s2 = new Set(h2.ids)
+                      return [...curS].some((id) => s2.has(id)) && shared.every((id) => s2.has(id))
+                    })
+                    expect(
+                      coveredByLaterOff,
+                      `${os} privacy violation on shared twin id at ${[...path, name].join(' > ')}`
+                    ).toBe(true)
+                  }
+                }
+              }
+            }
+
+            const key = stateKey(t)
+            if (!known.has(key)) {
+              known.add(key)
+              nextFrontier.push({ state: t, path: [...path, name] })
+            }
+          }
+        }
+        frontier = nextFrontier
+      }
+      expect(transitions).toBeGreaterThan(100)
+    }
   })
 })

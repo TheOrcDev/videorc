@@ -1461,6 +1461,7 @@ impl TalkShowRoomHost {
         let mut params = studio_scene_params(
             &snapshot.settings.capture,
             &snapshot.settings.studio,
+            &snapshot.sources.devices.devices,
             false,
             &snapshot.capture_exclusion.wanted,
         );

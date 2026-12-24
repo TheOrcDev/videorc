@@ -239,6 +239,7 @@ pub fn camera_background_line(
     let background = background_for(
         snapshot.settings.studio.get("cameraBackgrounds"),
         Some(camera_id),
+        &snapshot.sources.devices.devices,
     );
     Some(CameraBackgroundLineView {
         choice: choice_id(&background),

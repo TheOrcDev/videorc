@@ -5,10 +5,12 @@
 //! ([`super::camera_background::normalize_camera_background`]).
 
 use serde_json::{Value, json};
-use videorc_protocol::{CameraBackgroundMode, CameraBackgroundStageState, CameraBackgroundStatus};
+use videorc_protocol::{
+    CameraBackgroundMode, CameraBackgroundStageState, CameraBackgroundStatus, Device,
+};
 
 use super::camera_background::{
-    STRONG_BLUR_PCT, default_camera_background, normalize_camera_background,
+    ResolvedCameraBackground, STRONG_BLUR_PCT, default_camera_background, read_camera_background,
 };
 use super::js_value::{finite_number, string};
 
@@ -377,11 +379,16 @@ pub fn is_effect(background: Option<&Value>) -> bool {
 
 /// `cameraBackgroundFor`: the selected camera's background, Off with Strong
 /// blur ready when it has none.
-pub fn background_for(backgrounds: Option<&Value>, camera_id: Option<&str>) -> Value {
-    camera_id
-        .filter(|id| !id.is_empty())
-        .and_then(|id| normalize_camera_background(backgrounds.and_then(|all| all.get(id))))
-        .unwrap_or_else(default_camera_background)
+pub fn background_for(
+    backgrounds: Option<&Value>,
+    camera_id: Option<&str>,
+    devices: &[Device],
+) -> Value {
+    match read_camera_background(camera_id, devices, backgrounds) {
+        ResolvedCameraBackground::Effect(background)
+        | ResolvedCameraBackground::CoveredOff(background) => background,
+        ResolvedCameraBackground::NothingSaved => default_camera_background(),
+    }
 }
 
 /// `platformBackgroundReason` (D13): the stage runs on macOS first.
@@ -719,10 +726,15 @@ pub struct BackgroundDraft(Option<(String, Value)>);
 
 impl BackgroundDraft {
     /// The background the control shows for `camera_id`.
-    pub fn shown(&self, backgrounds: Option<&Value>, camera_id: Option<&str>) -> Value {
+    pub fn shown(
+        &self,
+        backgrounds: Option<&Value>,
+        camera_id: Option<&str>,
+        devices: &[Device],
+    ) -> Value {
         match &self.0 {
             Some((camera, value)) if Some(camera.as_str()) == camera_id => value.clone(),
-            _ => background_for(backgrounds, camera_id),
+            _ => background_for(backgrounds, camera_id, devices),
         }
     }
 

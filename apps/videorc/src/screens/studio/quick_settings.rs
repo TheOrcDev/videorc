@@ -418,6 +418,7 @@ impl QuickSettingsSection {
         let current = background_for(
             snapshot.settings.studio.get("cameraBackgrounds"),
             camera_id.as_deref(),
+            &snapshot.sources.devices.devices,
         );
         let next = background_for_choice(&current, &choice);
         let studio = self.studio.clone();

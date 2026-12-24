@@ -192,18 +192,22 @@ describe('the idle commit at the output boundary', () => {
     )
 
   it("puts the selected camera's look on a scene's layout, as every other output does", () => {
-    const out = idleCommitOutput(aligned(), { cameraLooks: { 'camera-1': look } })
+    const out = idleCommitOutput(aligned(), { cameraLooks: { 'camera-1': look } }, [])
     expect(out.params.layout.cameraLook).toEqual(look)
   })
 
   it("puts the look and the background on together, and never another camera's", () => {
-    const out = idleCommitOutput(aligned(), {
-      cameraLooks: {
-        'camera-1': look,
-        'camera-2': { brightness: -0.2, contrast: 1, saturation: 1 }
+    const out = idleCommitOutput(
+      aligned(),
+      {
+        cameraLooks: {
+          'camera-1': look,
+          'camera-2': { brightness: -0.2, contrast: 1, saturation: 1 }
+        },
+        cameraBackgrounds: { 'camera-1': keyed }
       },
-      cameraBackgrounds: { 'camera-1': keyed }
-    })
+      []
+    )
     expect(out.params.layout.cameraLook).toEqual(look)
     expect(out.params.layout.cameraBackground).toEqual(keyed)
   })
@@ -214,12 +218,12 @@ describe('the idle commit at the output boundary', () => {
       ...base,
       params: { ...base.params, layout: { ...base.params.layout, cameraLook: look } }
     }
-    expect(idleCommitOutput(stale, {}).params.layout).not.toHaveProperty('cameraLook')
+    expect(idleCommitOutput(stale, {}, []).params.layout).not.toHaveProperty('cameraLook')
   })
 
   it('leaves everything but the layout as it was', () => {
     const base = aligned()
-    const out = idleCommitOutput(base, { cameraLooks: { 'camera-1': look } })
+    const out = idleCommitOutput(base, { cameraLooks: { 'camera-1': look } }, [])
     expect(out.rest).toBe(base.rest)
     expect(out.params.sources).toBe(base.params.sources)
     expect(out.params.video).toBe(base.params.video)

@@ -41,10 +41,11 @@ import {
 import type { CameraLowLightRequest } from '@/hooks/use-camera-low-light'
 import { cameraLookLayout, normalizeCameraLook, createCameraLookThrottle } from '@/lib/camera-look'
 import {
+  cameraBackgroundForRoom,
   cameraBackgroundMigrated,
   cameraOutputLayout,
   moveCameraSettingsOnReconcile,
-  normalizeCameraBackground,
+  saveCameraBackground,
   withCameraAliasesResolved
 } from '@/lib/camera-background'
 import type { ChatOverlayDriver } from '@/lib/chat-overlay'
@@ -3526,7 +3527,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
             cameraBackgroundMigration: settings.cameraBackgroundMigration
           },
           deviceList.devices
-        )
+        ),
+        deviceList.devices
       )
     }),
     [
@@ -5522,7 +5524,13 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         // A run superseded by a newer camera or scene writes nothing.
         stale ||
         setSettings((settings) =>
-          migratedSettings(settings, migrationCameraId, migrationScenes, activeSavedSceneId)
+          migratedSettings(
+            settings,
+            migrationCameraId,
+            deviceListRef.current.devices,
+            migrationScenes,
+            activeSavedSceneId
+          )
         )
     )
     return () => {
@@ -11252,7 +11260,11 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         // switch.
         const snapshot = await adapter.commitSceneIdle(
           client,
-          adapter.idleCommitOutput(plan(adapter, state), settingsRef.current)
+          adapter.idleCommitOutput(
+            plan(adapter, state),
+            settingsRef.current,
+            deviceListRef.current.devices
+          )
         )
         applyCommittedScene(snapshot)
         applyLayoutTransactionState(snapshot)
@@ -11534,7 +11546,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           layout = cameraOutputLayout(
             layout,
             requestedSources.cameraId,
-            withCameraAliasesResolved(settingsRef.current, deviceListRef.current.devices)
+            withCameraAliasesResolved(settingsRef.current, deviceListRef.current.devices),
+            deviceListRef.current.devices
           )
           const requestedBackground =
             options && 'backgroundOverride' in options
@@ -11967,11 +11980,14 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const applyCameraBackground = useCallback(
     (background: CameraBackground): Promise<boolean> => {
       const cameraId = captureConfigRef.current.sources.cameraId
-      const normalized = normalizeCameraBackground(background)
-      if (!cameraId || !normalized) return Promise.resolve(false)
-      const cameraBackgrounds = { ...settingsRef.current.cameraBackgrounds, [cameraId]: normalized }
-      const aliasId = removableCameraAliasFor(cameraId, deviceListRef.current.devices)
-      if (aliasId) delete cameraBackgrounds[aliasId]
+      if (!cameraId) return Promise.resolve(false)
+      const cameraBackgrounds = saveCameraBackground(
+        settingsRef.current.cameraBackgrounds,
+        deviceListRef.current.devices,
+        cameraId,
+        background
+      )
+      if (!cameraBackgrounds) return Promise.resolve(false)
       // An explicit pick settles the D4 migration, so a run still loading
       // can't replace it with a scene's key.
       const migrated = { cameraBackgrounds, cameraBackgroundMigration: 1 }
@@ -11982,7 +11998,12 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       skipNextConfigSceneReloadRef.current = true
       captureConfigRef.current = {
         ...captureConfigRef.current,
-        layout: cameraOutputLayout(captureConfigRef.current.layout, cameraId, nextSettings)
+        layout: cameraOutputLayout(
+          captureConfigRef.current.layout,
+          cameraId,
+          nextSettings,
+          deviceListRef.current.devices
+        )
       }
       setSettings((current) => ({ ...current, ...migrated }))
       return requestLayoutTransaction(captureConfigRef.current.layout, {
@@ -13209,9 +13230,14 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         await controls.setCameraSelection(
           camera?.name ?? null,
           sources.cameraOff === true || !sources.cameraId,
-          // Plan 258 S5: the new camera's own background, before its
-          // settings reach the room, so an effect camera never goes out raw.
-          settingsRef.current.cameraBackgrounds?.[sources.cameraId ?? ''] ?? null
+          // Plan 258 S5 / 279 M1: the new camera's resolved background (plain,
+          // stripped of stored metadata), before its settings reach the room,
+          // so an effect camera or its twin never goes out raw.
+          cameraBackgroundForRoom(
+            sources.cameraId,
+            deviceListRef.current.devices,
+            settingsRef.current.cameraBackgrounds
+          )
         )
         setCaptureConfig((current) => ({
           ...current,
@@ -17860,6 +17886,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
             sceneOnStream: storedScene(activeSavedSceneIdRef.current),
             sceneEditMode,
             settings,
+            devices: deviceListRef.current.devices,
             suppressCaptionsForSession: suppressCaptions,
             // Plan 181 S7: the ring rides every session while the switch is on.
             replayArmed: replayArmedRef.current,
@@ -19902,7 +19929,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           scene: transformSceneRef.current && {
             ...transformSceneRef.current,
             background: workingBackgroundRef.current ?? undefined
-          }
+          },
+          devices: deviceListRef.current.devices
         }),
         sceneEditMode,
         settings: settingsRef.current
