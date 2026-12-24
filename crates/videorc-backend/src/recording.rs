@@ -5244,6 +5244,14 @@ async fn start_session_with_timeline(
             renamed.in_scene(scene);
         }
     }
+    // The app's word about this session's camera, noted once, as it arrives.
+    // The start takes seconds and opens the camera again on its way: what the
+    // app says meanwhile stays. A performance check records nobody's camera.
+    if !params.purpose.is_performance_check()
+        && let Some(camera_id) = params.sources.camera_id.as_deref()
+    {
+        crate::preview_camera::note_camera_background(&state, camera_id, &params.layout).await;
+    }
     // Held until this start has run or failed, so a Record or Go Live that
     // lands meanwhile waits in `hand_over_replay_only_session`.
     let _replay_start_in_flight =
@@ -5922,14 +5930,11 @@ async fn start_session_with_timeline(
     // Plan 283: FFmpeg's own display grab leaves no window out on macOS.
     let display_grab = (cfg!(target_os = "macos") && !use_encoder_bridge)
         .then(|| crate::compositor::blind_spots::hold_for_display_grab(&state));
-    // Plan 258 S3: the session's layout carries the camera's background; the
-    // live camera's stage takes it before the session reads a frame.
-    crate::preview_camera::apply_camera_background(
-        &state,
-        params.sources.camera_id.as_deref(),
-        &params.layout,
-    )
-    .await;
+    // Plan 258 S3: the live camera's stage takes the camera's background before
+    // the session reads a frame.
+    if let Some(camera_id) = params.sources.camera_id.as_deref() {
+        crate::preview_camera::renew_camera_background(&state, camera_id, &params.layout).await;
+    }
     if legacy_graph_lacks_ffmpeg_devices(use_encoder_bridge, ffmpeg_devices_resolved) {
         // The bridge decision says "legacy" only for a request ruled out
         // above, so this does not run today. It keeps a later change to
@@ -13168,6 +13173,7 @@ async fn reopen_stopped_microphone(
             kind: crate::live_source_switch::SourceKind::Microphone,
             device_id: Some(device_id),
             protected_overlay_window_ids: Vec::new(),
+            camera: None,
         };
         let reopened = crate::live_source_switch::reopen_microphone(&state, request)
             .await
@@ -18371,7 +18377,7 @@ async fn await_recording_camera_cadence_ready(
             let stop = crate::preview_camera::begin_preview_camera_stop(state).await;
             let _ = crate::preview_camera::finish_preview_camera_stop(stop).await;
             restart_status = Some(
-                crate::preview_camera::start_preview_camera(state.clone(), restart_params).await,
+                crate::preview_camera::reopen_preview_camera(state.clone(), restart_params).await,
             );
             reset_preview_camera_capture_timings(state).await;
             // The fresh session earns a fresh clock with a warm-up-sized budget.
@@ -20431,7 +20437,7 @@ async fn prepare_source_iso_selected_capture(
             } else {
                 // #1631: wait for the outcome; on Windows the public start
                 // replies while a DirectShow camera is still opening.
-                crate::preview_camera::start_preview_camera_and_wait(
+                crate::preview_camera::reopen_preview_camera_and_wait(
                     state.clone(),
                     crate::protocol::PreviewCameraStartParams {
                         sources: params.sources.clone(),
@@ -35358,6 +35364,7 @@ mod tests {
                 kind: SourceKind::Camera,
                 device_id: Some(camera.into()),
                 protected_overlay_window_ids: vec![],
+                camera: Some(Default::default()),
             },
         )
         .await
@@ -41560,6 +41567,7 @@ mod tests {
                 expected_source_revision: sources.source_revision,
                 kind: if role == "camera" { crate::live_source_switch::SourceKind::Camera } else { crate::live_source_switch::SourceKind::Capture }, device_id: None,
                 protected_overlay_window_ids: vec![],
+                camera: None,
             }).await.expect("authoritative source Off commits");
             eprintln!("ISO_RUNTIME_STAGE source-off-committed role={role}");
             if std::env::var_os("VIDEORC_SOURCE_ISO_RUNTIME_READD").is_some() {
@@ -41573,6 +41581,7 @@ mod tests {
                     session_id: session_id.into(), request_id: format!("runtime-{role}-readd"), expected_source_revision: sources.source_revision,
                     kind: if role == "camera" { crate::live_source_switch::SourceKind::Camera } else { crate::live_source_switch::SourceKind::Capture },
                     device_id: Some(if role == "camera" { "camera:iso-runtime" } else { screen_fixture_id }.into()), protected_overlay_window_ids: vec![],
+                    camera: Some(Default::default()),
                 }).await.expect("source re-add commits without restarting ended ISO");
             }
         }

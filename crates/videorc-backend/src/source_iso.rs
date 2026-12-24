@@ -561,7 +561,7 @@ pub async fn arm_camera_format(
         .and_then(|source| source.source_key())
         .is_some_and(|key| key.id == selected);
     let live = running
-        || crate::preview_camera::start_preview_camera_and_wait(
+        || crate::preview_camera::reopen_preview_camera_and_wait(
             state.clone(),
             crate::protocol::PreviewCameraStartParams {
                 sources: params.sources.clone(),

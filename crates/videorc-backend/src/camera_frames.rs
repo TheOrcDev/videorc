@@ -395,9 +395,16 @@ impl CameraFrameReader {
 
     fn look_published(&mut self) -> Option<CameraFrameView> {
         let (frame, stage, lag) = {
-            let guard = lock(&self.source.shared);
-            let frame = guard.frame_store.latest()?;
-            let stage = guard.effect.stage_of(frame.storage_identity());
+            let mut guard = lock(&self.source.shared);
+            let stored = guard.frame_store.latest()?;
+            let stage = guard.effect.stage_of(stored.storage_identity());
+            let identity = stored.storage_identity();
+            let frame = guard.last_guard.pass(stored);
+            let stage = if frame.storage_identity() == identity {
+                stage
+            } else {
+                CameraFrameStage::Cover
+            };
             (frame, stage, guard.frame_store.arrival_lag())
         };
         let identity = frame.storage_identity();
