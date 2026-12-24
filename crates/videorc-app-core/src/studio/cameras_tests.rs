@@ -1045,11 +1045,19 @@ async fn a_close_up_removed_without_a_cut_is_not_chosen_any_more() {
     let camera = one_camera_entry("a");
     studio.set_close_up(&camera, Some(close_up::first())).await;
     studio.cut_to_camera("a", true).await.unwrap();
+    // What the next start of the app begins with.
+    let at_the_next_start = || {
+        let inner = studio.lock();
+        let saved = crate::scenes::model::load_json(inner.settings.get(keys::WORKING_SCENE));
+        saved.expect("saved")["visual"]["sources"].clone()
+    };
+    assert!(close_up::is_chosen(&at_the_next_start()));
     *backend.refuse.lock().unwrap() = Some("camera-paused");
     studio.set_close_up(&camera, None).await;
     assert!(!close_up::is_chosen(
         &studio.lock().capture.config["sources"]
     ));
+    assert!(!close_up::is_chosen(&at_the_next_start()));
 }
 
 /// The same camera picked whole after a cut to its close-up is newer than
