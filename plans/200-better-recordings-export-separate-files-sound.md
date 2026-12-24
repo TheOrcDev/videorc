@@ -985,7 +985,9 @@ for the rest of the take, and on all five hosted Mac runs that happened within
 the first 8 pictures. A late member now takes the oldest tick kept and catches
 up. The files shed when a member trails by more than 250 ms, or a separate file
 by more than 1 s in the first 2 s of a take. Combined never gets more than
-250 ms.
+250 ms. A separate file still more than 125 ms late when Stop comes ends at its
+own last tick (outcome `shed`), because the 250 ms Stop drain could not encode
+the rest and would fail the file.
 
 **D2 — the Camera file is the camera's own size.** Shipped, no STOP: the ISO
 legs already render through their own GPU compositors and frame stores; the

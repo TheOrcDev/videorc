@@ -2487,6 +2487,20 @@ impl IsoBatchMember {
     }
 }
 
+/// W135: a separate file still catching up when Stop arrives may owe more than
+/// `ISO_TERMINAL_VIDEO_DRAIN` can encode. It ends at its own last tick, before
+/// anyone reads the Stop boundary, instead of failing the drain.
+fn shed_late_iso_member_at_stop(
+    member: Option<&IsoBatchMember>,
+    stop_at: Option<&IsoVideoStopBoundary>,
+) {
+    if let (Some(member), Some(stop_at)) = (member, stop_at)
+        && stop_at.global.get().is_some()
+    {
+        member.store.shed_if_late_at_stop(member.role);
+    }
+}
+
 /// Only the recording leg (or the shared leg) feeds the session's frame
 /// accounting: a dedicated stream writer must not double-count it, and
 /// neither may the Screen and Camera files' writers (#1631), which encode
@@ -3090,6 +3104,12 @@ impl EncoderBridgeRecordingSession {
         self.iso_member
             .as_ref()
             .and_then(IsoBatchMember::shed_frames)
+    }
+
+    /// W135: once Stop has its boundary, end a separate file that is too far
+    /// behind to reach it ([`shed_late_iso_member_at_stop`]).
+    pub(crate) fn shed_source_iso_if_late_at_stop(&self) {
+        shed_late_iso_member_at_stop(self.iso_member.as_ref(), self.graceful_stop_at.as_deref());
     }
 
     /// Plan 200 D1: true for exactly one caller per take after a shed.
@@ -5136,6 +5156,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 }
             }
         }
+        shed_late_iso_member_at_stop(iso_member.as_ref(), graceful_stop_at.as_deref());
         // Plan 200 D1: a shed separate file drains to its own last tick, even
         // while output pressure keeps it from selecting another frame.
         install_iso_shed_boundary(
@@ -14218,6 +14239,71 @@ mod tests {
         // terminal check completes once that frame was submitted.
         assert_eq!(
             iso_terminal_video_tick(boundary, epoch, 30, 1, 1, Instant::now()),
+            IsoTerminalVideoTick::Complete
+        );
+        // W135: Stop with Camera 20 ticks late, more than the drain can encode.
+        // It ends at its own last tick, and that is a complete file.
+        let store = Arc::new(SourceIsoBatchStore::default());
+        store.set_fps(30);
+        let camera = IsoBatchMember {
+            store: store.clone(),
+            role: source_iso_batch::CAMERA,
+        };
+        for index in 0..=20 {
+            frames.publish_with_metadata(
+                index + 8,
+                2,
+                2,
+                CompositorPixelFormat::yuv420p_cpu_buffer(),
+                CompositorFrameExportHandle::default().with_presentation_time(at),
+                at,
+                vec![0; 6],
+            );
+            let frame = frames.latest();
+            assert!(store.publish(
+                store.membership(),
+                index + 8,
+                [frame.clone(), frame.clone(), frame]
+            ));
+            for role in [
+                source_iso_batch::COMBINED,
+                source_iso_batch::SCREEN,
+                source_iso_batch::CAMERA,
+            ] {
+                if role != source_iso_batch::CAMERA || index == 0 {
+                    store.select(index, role, |_| true).unwrap();
+                }
+            }
+        }
+        let stop_at = IsoVideoStopBoundary {
+            local: StdMutex::new(None),
+            global: Arc::new(OnceLock::new()),
+        };
+        shed_late_iso_member_at_stop(Some(&camera), Some(&stop_at));
+        assert!(camera.active(), "no Stop yet");
+        let stop = epoch + Duration::from_millis(700);
+        stop_at.global.set(stop).unwrap();
+        // Before the fix this was the drain: one frame of 21 after 250 ms.
+        assert_eq!(
+            iso_terminal_video_tick(stop, epoch, 30, 1, 1, stop + ISO_TERMINAL_VIDEO_DRAIN),
+            IsoTerminalVideoTick::TimedOut
+        );
+        shed_late_iso_member_at_stop(Some(&camera), Some(&stop_at));
+        assert!(install_iso_shed_boundary(
+            Some(&camera),
+            Some(&stop_at),
+            Some(epoch),
+            30
+        ));
+        assert_eq!(
+            iso_terminal_video_tick(
+                stop_at.boundary().unwrap(),
+                epoch,
+                30,
+                1,
+                1,
+                stop + ISO_TERMINAL_VIDEO_DRAIN
+            ),
             IsoTerminalVideoTick::Complete
         );
         // Combined never installs a shed boundary.

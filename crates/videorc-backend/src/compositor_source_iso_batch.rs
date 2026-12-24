@@ -29,6 +29,11 @@ const LATE_LIMIT_MS: u64 = 250;
 /// `LATE_LIMIT_MS`: beyond it the other two encoders make way.
 const START_LATE_LIMIT_MS: u64 = 1_000;
 const START_MS: u64 = 2_000;
+/// Stop gives a file 250 ms to encode what it still owes
+/// (`ISO_TERMINAL_VIDEO_DRAIN`), and one that misses that fails and is not
+/// published. A separate file later than half of that ends at its own last
+/// tick instead: a clean, slightly shorter file.
+const STOP_LATE_LIMIT_MS: u64 = 125;
 /// The separate files, which shed before Combined (plan 200 D1).
 const SEPARATE_MEMBERS: [usize; 2] = [SCREEN, CAMERA];
 pub(crate) const FELL_BEHIND: &str = "ISO output fell behind the bounded completed-frame history";
@@ -103,6 +108,8 @@ struct BatchState {
     shed_reported: bool,
     /// The member that fell too far behind and by how many ticks, for the log.
     shed_by: Option<(usize, u64)>,
+    /// Members [`SourceIsoBatchStore::shed_if_late_at_stop`] has judged.
+    judged_at_stop: [bool; MEMBERS],
     /// Turns the late limits into ticks. Zero: nobody may be late.
     fps: u64,
 }
@@ -142,6 +149,21 @@ impl BatchState {
         );
         self.highest_index = self.last_index[COMBINED];
         true
+    }
+
+    /// End one member's part in the batch and let go of its pictures.
+    fn leave(&mut self, role: usize, retired: &mut Vec<Arc<SourceIsoLeasedFrame>>) {
+        self.membership.active[role] = false;
+        self.membership.generation += 1;
+        let generation = self.membership.generation;
+        for batch in self
+            .latest
+            .iter_mut()
+            .chain(self.indexed.iter_mut().map(|(_, batch)| batch))
+        {
+            retired.extend(batch.frames[role].take());
+            batch.generation = generation;
+        }
     }
 
     fn behind(&self, index: u64) -> bool {
@@ -195,6 +217,7 @@ impl Default for SourceIsoBatchStore {
                 shed_frames: [None; MEMBERS],
                 shed_reported: false,
                 shed_by: None,
+                judged_at_stop: [false; MEMBERS],
                 fps: 0,
             }),
         }
@@ -354,6 +377,32 @@ impl SourceIsoBatchStore {
         shed
     }
 
+    /// W135: Stop reached a separate file that is still catching up, further
+    /// behind than the Stop drain can encode. It ends at its own last latched
+    /// tick; the other files are not touched. Judged once, so the file's
+    /// encoder and its supervisor, which both ask, act on the same answer.
+    pub fn shed_if_late_at_stop(&self, role: usize) {
+        let mut retired = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if role == COMBINED || !state.membership.active[role] || state.judged_at_stop[role] {
+                return;
+            }
+            state.judged_at_stop[role] = true;
+            let Some(last) = state.last_index[role] else {
+                return;
+            };
+            let late = state.late_by(last);
+            if late * 1_000 <= STOP_LATE_LIMIT_MS * state.fps {
+                return;
+            }
+            state.shed_frames[role] = Some(last + 1);
+            state.shed_by.get_or_insert((role, late));
+            state.leave(role, &mut retired);
+        }
+        drop(retired);
+    }
+
     /// Frames a shed member's file keeps, or `None` while it records (or
     /// when it left the batch any other way).
     pub fn shed_frames(&self, role: usize) -> Option<u64> {
@@ -406,17 +455,7 @@ impl SourceIsoBatchStore {
                     .max_by_key(|frame| frame.frame.sequence)
                     .cloned()
             });
-            state.membership.active[role] = false;
-            state.membership.generation += 1;
-            let generation = state.membership.generation;
-            if let Some(batch) = state.latest.as_mut() {
-                retired.extend(batch.frames[role].take());
-                batch.generation = generation;
-            }
-            for (_, batch) in &mut state.indexed {
-                retired.extend(batch.frames[role].take());
-                batch.generation = generation;
-            }
+            state.leave(role, &mut retired);
             eligible
         };
         drop(retired);
@@ -607,6 +646,44 @@ mod tests {
             assert!(ends(role, 59, 30));
             assert!(!ends(role, 300, 7));
             assert!(ends(role, 300, 8));
+        }
+    }
+
+    #[test]
+    fn stop_ends_a_file_that_is_still_catching_up_at_its_own_last_tick() {
+        for (fps, fits) in [(30, 3), (60, 7)] {
+            for late in [SCREEN, CAMERA] {
+                let other = SCREEN + CAMERA - late;
+                // Late, but the Stop drain has time for it: it ends with the take.
+                let store = one_member_pauses(fps, late, 5, 5 + fits);
+                store.shed_if_late_at_stop(late);
+                assert_eq!(store.shed_frames(late), None);
+                assert_eq!(store.membership().active, [true; MEMBERS]);
+
+                // One tick more is too late, up to the whole second a start allows.
+                for ticks in [fits + 1, u64::from(fps) - 1] {
+                    let store = one_member_pauses(fps, late, 5, 5 + ticks);
+                    store.shed_if_late_at_stop(late);
+                    store.shed_if_late_at_stop(other);
+                    store.shed_if_late_at_stop(COMBINED);
+                    assert_eq!(store.shed_frames(late), Some(6), "what it encoded");
+                    assert_eq!(store.shed_frames(other), None, "the other file is whole");
+                    let active = store.membership().active;
+                    assert!(active[COMBINED] && active[other] && !active[late]);
+                    assert_eq!(store.select(6, late, |_| true).unwrap_err(), LEFT_BATCH);
+                    assert!(store.claim_shed_report());
+                }
+
+                // Judged once: an answer already acted on never changes.
+                let store = one_member_pauses(fps, late, 5, 5 + fits);
+                store.shed_if_late_at_stop(late);
+                let at = Instant::now();
+                let next = 6 + fits;
+                assert!(store.publish(store.membership(), next + 10, frames(next + 10, at)));
+                store.select(next, COMBINED, |_| true).unwrap();
+                store.shed_if_late_at_stop(late);
+                assert_eq!(store.shed_frames(late), None);
+            }
         }
     }
 
