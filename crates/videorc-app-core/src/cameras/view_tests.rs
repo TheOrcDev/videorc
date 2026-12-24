@@ -450,3 +450,20 @@ fn ready_cameras_show_before_any_camera_is_ready() {
     assert_eq!(shows(&["Face"], None), (false, vec![false]));
     assert_eq!(shows(&[], None), (false, vec![]));
 }
+
+/// Its own problem comes first; a close-up it already has stays.
+#[test]
+fn a_camera_without_a_picture_offers_no_close_up() {
+    let all = held(vec![
+        main("Face"),
+        camera("Desk", "failed"),
+        camera("Wide", "paused"),
+    ]);
+    let can_add = |all: &[CameraEntry]| -> Vec<bool> {
+        let rows = ReadyCamerasView::of(all).rows;
+        rows.iter().map(|row| row.can_add_close_up).collect()
+    };
+    assert_eq!(can_add(&all), [true, false, false]);
+    let row = &ReadyCamerasView::of(&close(all, &["Desk"], false)).rows[1];
+    assert!(row.close_up.is_some());
+}
