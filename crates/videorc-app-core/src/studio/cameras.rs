@@ -1273,6 +1273,8 @@ impl<B: StudioBackend> Studio<B> {
     fn name_whole_camera(&self, camera_id: &str) {
         let mut guard = self.lock();
         let inner = &mut *guard;
+        // The settings may have changed while the cut was refused.
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
         let mut next = inner.capture.config.clone();
         if let Value::Object(sources) = &mut next["sources"] {
             close_up::choose(sources, camera_id, false);
