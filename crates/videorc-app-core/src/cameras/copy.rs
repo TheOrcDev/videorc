@@ -116,18 +116,27 @@ pub fn usb_shared(name: &str, others: &[String], size: &str, suspected: bool) ->
     )
 }
 
-/// `suspected`: it opened but sends nothing, which a capture card without a
-/// signal does too.
+/// `suspected`: it sends nothing and the system doesn't say why.
 pub fn usb_full(name: &str, others: &[String], suspected: bool) -> String {
     if suspected {
-        return format!(
-            "{name} sends no picture. Check that it has a signal, or its USB connection may be full. {USB_ADVICE}"
-        );
+        return no_picture(name, cfg!(target_os = "windows"));
     }
     format!(
         "{name} can't open because the USB connection it shares with {} is full. {USB_ADVICE}",
         self::names(others)
     )
+}
+
+/// A capture card without a signal sends nothing either. Windows gives the
+/// same error when another app has the camera; macOS shares it, and Linux says
+/// so ([`in_use`]).
+fn no_picture(name: &str, may_be_in_use: bool) -> String {
+    let causes = if may_be_in_use {
+        "Another app may be using it, it may have no signal, or its USB connection may be full."
+    } else {
+        "Check that it has a signal, or its USB connection may be full."
+    };
+    format!("{name} sends no picture. {causes} {USB_ADVICE}")
 }
 
 pub fn in_use(name: &str) -> String {
@@ -206,4 +215,25 @@ pub const ROOM_MAY_SHOW: &str = "Your room may still show. Try again in a second
 
 pub fn couldnt_cut(name: &str) -> String {
     format!("Couldn't cut to {name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_camera_without_a_picture_may_be_in_another_app_only_on_windows() {
+        assert_eq!(
+            no_picture("Desk camera", true),
+            "Desk camera sends no picture. Another app may be using it, it may have no signal, or its USB connection may be full. Another USB port may help, or a USB 3 camera."
+        );
+        assert_eq!(
+            no_picture("Desk camera", false),
+            "Desk camera sends no picture. Check that it has a signal, or its USB connection may be full. Another USB port may help, or a USB 3 camera."
+        );
+        assert_eq!(
+            usb_full("Desk camera", &[], true),
+            no_picture("Desk camera", cfg!(target_os = "windows"))
+        );
+    }
 }
