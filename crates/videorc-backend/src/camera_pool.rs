@@ -1579,7 +1579,7 @@ fn bandwidth_full_mode_for_status(
         reason,
         Some(PoolCameraReason::UsbShared { .. } | PoolCameraReason::UsbFull { .. })
     ) {
-        view.and_then(|v| v.bandwidth_full_mode.clone())
+        view.and_then(|v| v.bandwidth_full_mode)
     } else {
         None
     }

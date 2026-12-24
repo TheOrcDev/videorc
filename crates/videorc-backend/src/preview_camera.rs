@@ -2218,10 +2218,7 @@ async fn start_registered_preview_camera(
                 let guard = shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                (
-                    guard.bandwidth_reason.clone(),
-                    guard.bandwidth_full_mode.clone(),
-                )
+                (guard.bandwidth_reason.clone(), guard.bandwidth_full_mode)
             };
             let capture_target = camera_capture_target_dimensions(&params.layout, &params.video);
             let installed = {
@@ -2410,10 +2407,7 @@ async fn start_registered_preview_camera(
                 let guard = shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                (
-                    guard.bandwidth_reason.clone(),
-                    guard.bandwidth_full_mode.clone(),
-                )
+                (guard.bandwidth_reason.clone(), guard.bandwidth_full_mode)
             };
             let status = failed_status(Some(camera_id), Some(unique_id), target_fps, message);
             if set_camera_status_for_start(&state, &start_lease, recovery_epoch, status.clone())
@@ -10830,7 +10824,7 @@ pub(crate) async fn camera_entry_view(camera: &PreviewCameraSlot) -> CameraEntry
         live_for: slot.live_acked_at.map(|at| at.elapsed()),
         lent_to_talk_show: slot.lent_to_talk_show,
         bandwidth_reason: slot.bandwidth_reason.clone(),
-        bandwidth_full_mode: slot.bandwidth_full_mode.clone(),
+        bandwidth_full_mode: slot.bandwidth_full_mode,
         usb_full_revision: slot.usb_full_revision,
         macos_warmup_rung_offset: slot.macos_warmup_rung_offset,
     }
@@ -16512,14 +16506,16 @@ Error opening input file video=HP HD Camera."#;
         };
 
         // Windows shared bucket: ONLY planned Mode rungs, never ExactRate or NegotiatedDefault.
-        let advertised = vec![
-            test_dshow_mode(DshowModeFormat::Mjpeg, 1920, 1080, 5.0, 30.0),
-            test_dshow_mode(DshowModeFormat::Mjpeg, 1280, 720, 5.0, 30.0),
-            test_dshow_mode(DshowModeFormat::Mjpeg, 640, 480, 5.0, 30.0),
-            test_dshow_mode(yuy2(), 640, 360, 5.0, 30.0),
-        ];
+        let advertised = DshowAdvertisedVideoModes {
+            modes: vec![
+                test_dshow_mode(DshowModeFormat::Mjpeg, 1920, 1080, 5.0, 30.0),
+                test_dshow_mode(DshowModeFormat::Mjpeg, 1280, 720, 5.0, 30.0),
+                test_dshow_mode(DshowModeFormat::Mjpeg, 640, 480, 5.0, 30.0),
+                test_dshow_mode(yuy2(), 640, 360, 5.0, 30.0),
+            ],
+        };
         assert_eq!(
-            dshow_mode_to_spec(&advertised[0], 30),
+            dshow_mode_to_spec(&advertised.modes[0], 30),
             CameraModeSpec {
                 width: 1920,
                 height: 1080,
