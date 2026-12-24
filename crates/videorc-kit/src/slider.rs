@@ -310,7 +310,9 @@ impl RenderOnce for Slider {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Bounds, Context, Pixels, Render, TestAppContext, VisualTestContext, size};
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui::{Bounds, Context, Pixels, Render, TestAppContext, VisualTestContext, canvas, size};
 
     use super::*;
 
@@ -396,6 +398,38 @@ mod tests {
             near(range.left(), 0.0);
             near(range.right(), range_right);
         }
+    }
+
+    /// A slider with something after it that reads its width (the player's
+    /// marker pins), each read written down.
+    struct Followed {
+        state: Entity<SliderState>,
+        read: Rc<RefCell<Vec<Pixels>>>,
+    }
+
+    impl Render for Followed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (state, read) = (self.state.clone(), self.read.clone());
+            div().w_full().child(Slider::new(&self.state)).child(canvas(
+                move |_, _, cx| read.borrow_mut().push(state.read(cx).bounds().size.width),
+                |_, _, _, _| {},
+            ))
+        }
+    }
+
+    /// The width is there from the first frame's prepaint, not a frame late.
+    #[gpui::test]
+    fn what_follows_a_slider_reads_its_width_in_the_same_frame(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let read = Rc::new(RefCell::new(Vec::new()));
+        let seen = read.clone();
+        let (_, window) = cx.add_window_view(|_, cx| Followed {
+            state: cx.new(|_| SliderState::new()),
+            read,
+        });
+        window.run_until_parked();
+        let first = *seen.borrow().first().expect("the first frame");
+        assert!(first > px(0.0), "{first:?}");
     }
 
     /// A gain fader: the range runs between 0 dB and the thumb, whichever
