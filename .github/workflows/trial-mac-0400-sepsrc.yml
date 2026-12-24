@@ -9,7 +9,7 @@ jobs:
   smoke:
     name: ${{ matrix.smoke }}
     runs-on: macos-15
-    timeout-minutes: 110
+    timeout-minutes: 125
     strategy:
       fail-fast: false
       matrix:
@@ -54,13 +54,14 @@ jobs:
           done; done
       - name: Backend
         timeout-minutes: 60
-        run: cargo build -p videorc-backend --bin videorc-backend
+        run: cargo test -p videorc-backend --bin videorc-backend --no-run
       - run: pnpm install --frozen-lockfile
       - name: Smoke
-        timeout-minutes: 40
+        timeout-minutes: 50
         env:
           VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/evidence
           # Three cores: no 4K take. Every case runs even after a red one.
+          VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
           VIDEORC_SOURCE_ISO_RUNTIME_SKIP_4K: '1'
           VIDEORC_SOURCE_ISO_RUNTIME_COLLECT_FAILURES: '1'
         run: ${{ matrix.command }}
