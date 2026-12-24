@@ -4048,6 +4048,97 @@ async fn each_scene_goes_on_with_the_camera_it_remembers() {
     assert_eq!(sent["sources"]["cameraId"], "camera:2");
 }
 
+/// The camera and the scene a new start of the app on `backend`'s store has.
+async fn started_again(backend: &Arc<Scripted>) -> (Value, Option<String>) {
+    let studio = new_studio(backend);
+    studio.handle_event(ready()).await;
+    let on_stream = studio.snapshot().scenes.on_stream_id.clone();
+    (camera_in_use(&studio), on_stream)
+}
+
+/// Seen on Windows: the app came back with the camera from before the last
+/// cuts. Nothing here reloads the scene after a cut, as in the app while the
+/// scene editor is open.
+#[tokio::test]
+async fn the_app_starts_with_the_camera_of_the_last_cut() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.set_scene_edit_mode(true);
+    studio.cut_to_camera("camera:3", false).await.unwrap();
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    let (camera, scene) = started_again(&backend).await;
+    assert_eq!(camera, "camera:2");
+    assert_eq!(scene.as_deref(), Some("default-camera-only"));
+}
+
+/// The app that ends in the middle of a recording never had a Stop.
+#[tokio::test]
+async fn a_cut_in_a_recording_without_a_stop_is_there_at_the_next_start() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    assert_eq!(started_again(&backend).await.0, "camera:2");
+}
+
+/// A cut while another scene is going on: until that one is on, the app would
+/// start with the scene from before it, whole, and no scene is changed.
+#[tokio::test]
+async fn a_cut_while_a_scene_is_going_on_saves_no_mix_of_two_scenes() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    let looks = || {
+        ["default-camera-only", "default-screen-camera"].map(|id| {
+            let scene = stored_scene(&backend, id).unwrap();
+            (scene["layouts"].clone(), scene["shows"].clone())
+        })
+    };
+    let saved = || {
+        let saved = stored_json(&backend, keys::WORKING_SCENE).unwrap();
+        (
+            saved["sceneId"].clone(),
+            saved["visual"]["layout"]["layoutPreset"].clone(),
+            saved["visual"]["sources"]["cameraId"].clone(),
+        )
+    };
+    let before = looks();
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.apply_gate = Some(gate.clone()));
+    let switching = {
+        let studio = studio.clone();
+        tokio::spawn(async move { apply(&studio, "default-screen-camera").await })
+    };
+    eventually("the switch is sent", || {
+        studio.snapshot().scenes.transaction_pending
+    })
+    .await;
+    // The backend took the scene and then the cut.
+    let taken = backend.script.lock().unwrap().scene_revision;
+    backend.with(|script| script.scene_revision = taken + 30);
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    assert_eq!(
+        saved(),
+        (
+            json!("default-camera-only"),
+            json!("camera-only"),
+            json!("camera:2")
+        )
+    );
+    assert_eq!(looks(), before);
+    backend.with(|script| script.scene_revision = taken);
+    gate.add_permits(1);
+    assert!(switching.await.unwrap());
+    assert_eq!(
+        saved(),
+        (
+            json!("default-screen-camera"),
+            json!("screen-camera"),
+            json!("camera:2")
+        )
+    );
+    assert_eq!(looks(), before);
+}
+
 /// Plan 231 D9 stands with one camera: a pick changes it in every scene.
 #[tokio::test]
 async fn with_one_ready_camera_every_scene_shares_it() {
