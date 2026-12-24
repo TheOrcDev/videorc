@@ -201,7 +201,7 @@ impl LayoutSettings {
 }
 
 /// One camera the creator keeps ready.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadyCamera {
     pub camera_id: String,
@@ -211,6 +211,19 @@ pub struct ReadyCamera {
     pub background: Option<CameraBackground>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mirror: bool,
+    /// How long after a sound this camera's picture of the same moment arrives,
+    /// as the last Sync check found it. Absent before one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i32>,
+    /// The streamer's own correction, from -250 to 250: more shows the camera
+    /// later. A running session keeps the clock it started with, so a new
+    /// `delayMs` or `trimMs` counts from the next one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub trim_ms: i32,
+}
+
+fn is_zero(value: &i32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -327,6 +340,19 @@ pub struct PoolCameraStatus {
     /// Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_limit: Option<u32>,
+    /// How much later than it arrives its picture is shown, to match the
+    /// slowest ready camera.
+    #[serde(default, skip_serializing_if = "is_no_time")]
+    pub held_ms: u32,
+    /// It is too far behind to be matched: over 250 ms, or slower than every
+    /// camera the running session started with. It is shown as it comes, and
+    /// the others don't wait for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub too_slow: bool,
+}
+
+fn is_no_time(ms: &u32) -> bool {
+    *ms == 0
 }
 
 /// Every camera the backend holds: the ready list in its order, then the main
@@ -508,6 +534,8 @@ mod tests {
                     fps: 30,
                 }),
                 background_limit: Some(2),
+                held_ms: 80,
+                too_slow: true,
             }],
         };
         let wire = serde_json::to_value(&status).unwrap();
@@ -526,6 +554,8 @@ mod tests {
                     "mode": { "width": 1280, "height": 720, "fps": 30 },
                     "fullMode": { "width": 1920, "height": 1080, "fps": 30 },
                     "backgroundLimit": 2,
+                    "heldMs": 80,
+                    "tooSlow": true,
                 }],
             })
         );
@@ -601,5 +631,9 @@ mod tests {
             serde_json::to_value(&camera).unwrap(),
             json!({ "cameraId": "camera:a" })
         );
+        let wire = json!({ "cameraId": "camera:a", "delayMs": 120, "trimMs": -20 });
+        let timed: ReadyCamera = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!((timed.delay_ms, timed.trim_ms), (Some(120), -20));
+        assert_eq!(serde_json::to_value(&timed).unwrap(), wire);
     }
 }
