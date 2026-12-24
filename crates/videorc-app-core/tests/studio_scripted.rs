@@ -12767,6 +12767,35 @@ async fn the_cameras_stay_while_the_recordings_picture_is_fixed() {
     assert_eq!(layout_commits(&backend).len(), commits + 1, "once");
 }
 
+/// The other two ways to more than one whole camera: a saved scene that has
+/// them, and a cut to the close-up.
+#[tokio::test]
+async fn a_scene_with_two_cameras_and_a_close_up_wait_for_the_next_recording() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert!(apply(&studio, "default-screen-only").await);
+    settled(&studio).await;
+    backend.with(|script| {
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")))
+    });
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    let commits = layout_commits(&backend).len();
+    let before = studio.snapshot().scenes.on_stream_id;
+
+    assert!(!studio.apply_saved_scene_by_id("default-camera-only").await);
+    let all = videorc_app_core::cameras::entries(&cameras_status(&["camera:1", "camera:2"]), &[]);
+    studio.press_camera_cut(&all[0], true, &all).await;
+    assert_eq!(said(&mut notices), vec![fixed_picture_notice(); 2]);
+    assert_eq!(layout_commits(&backend).len(), commits);
+    assert_eq!(backend.count("compositor.cameraCut"), 0);
+    assert_eq!(studio.snapshot().scenes.on_stream_id, before);
+}
+
 /// With one camera nothing goes out after such a recording either.
 #[tokio::test]
 async fn one_camera_sends_nothing_after_a_fixed_picture() {

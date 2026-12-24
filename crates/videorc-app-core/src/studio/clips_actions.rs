@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use videorc_protocol::{
-    ClipMarkParams, ClipMarkedEvent, RecordingStatus, ReplayBufferState, ReplayStateEvent,
-    SessionStopParams, StartSessionParams,
+    ArrangementMode, ClipMarkParams, ClipMarkedEvent, LayoutPreset, RecordingStatus,
+    ReplayBufferState, ReplayStateEvent, SessionStopParams, StartSessionParams,
 };
 
 use super::backend::StudioBackend;
@@ -206,10 +206,17 @@ fn sources_keys(sources: &Value) -> (String, String) {
     (all, visual)
 }
 
-/// What a layout draws: its preset, Freeform, and the sources it hides.
-fn picture_key(layout: &Value) -> String {
-    ["layoutPreset", "arrangementMode", "sourceVisibility"]
-        .map(|field| layout[field].to_string())
+/// What a scene draws: its layout's preset, Freeform, the sources it hides,
+/// its other cameras and the close-up.
+fn picture_key(layout: &Value, sources: &Value) -> String {
+    let layout =
+        ["layoutPreset", "arrangementMode", "sourceVisibility"].map(|field| &layout[field]);
+    let sources = ["cameras", "cameraCloseUp"].map(|field| &sources[field]);
+    layout
+        .into_iter()
+        .chain(sources)
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
         .join("|")
 }
 
@@ -252,6 +259,13 @@ impl Inner {
     /// the previews' last status.
     fn clips_wait(&self, camera: Option<&Value>, screen: Option<&Value>) -> Option<ClipsWait> {
         let capture = &self.capture.view.config;
+        if !self.clips.first_run_setup_open
+            && self.clips.own_capture
+            && ring_keeps_its_picture(&capture.video)
+            && self.scene_shows_more_than_one_whole_camera()
+        {
+            return Some(ClipsWait::Reason(clips::copy::RECORDS_ONE_CAMERA));
+        }
         clips::wait(&WaitInput {
             first_run_setup_open: self.clips.first_run_setup_open,
             media: self.clips.media.as_ref(),
@@ -264,6 +278,36 @@ impl Inner {
             preview_screen: screen,
             auto_preview: self.clips.auto_preview,
         })
+    }
+
+    /// Plan 279: a second camera, or the camera in its close-up. The backend
+    /// refuses to record either where FFmpeg opens the camera itself
+    /// (`refuse_legacy_start_with_several_cameras`).
+    fn scene_shows_more_than_one_whole_camera(&self) -> bool {
+        let capture = &self.capture.view.config;
+        let layout = &capture.layout;
+        if layout.layout_preset.shows_two_cameras() {
+            return true;
+        }
+        let freeform = layout.arrangement_mode == ArrangementMode::Freeform;
+        let screen_only = matches!(
+            layout.layout_preset,
+            LayoutPreset::ScreenOnly | LayoutPreset::VerticalScreenOnly
+        );
+        let camera_off = self.capture.config["sources"]["cameraOff"] == Value::Bool(true);
+        if camera_off || !layout.source_visibility.camera || (screen_only && !freeform) {
+            return false;
+        }
+        let main = capture.sources.camera_id.as_deref();
+        let second = freeform
+            && capture
+                .sources
+                .cameras
+                .iter()
+                .any(|camera| Some(camera.as_str()) != main);
+        second
+            || (capture.camera_in_close_up
+                && main.is_some_and(|camera| self.close_up_of(camera).is_some()))
     }
 
     /// What the controller reads at a pass. `start_in_flight` and
@@ -346,7 +390,10 @@ impl Inner {
         let fixed = fixed && reshaped.is_empty();
         commands.extend(reshaped);
         commands.extend(self.clips.ring.note_fixed_picture(
-            &picture_key(&self.capture.config["layout"]),
+            &picture_key(
+                &self.capture.config["layout"],
+                &self.capture.config["sources"],
+            ),
             fixed,
             &facts,
         ));
@@ -1314,6 +1361,97 @@ mod tests {
                 restarts,
                 "own capture {own_capture}, {fps} fps"
             );
+        }
+    }
+
+    /// Plan 279: at 4K 60 on a Mac the ring has one whole camera, as a
+    /// recording does, so a scene with more keeps it off and says why. At
+    /// 30 fps, and where the compositor draws the ring, it starts.
+    #[test]
+    fn a_ring_with_a_fixed_picture_waits_while_the_scene_shows_two_cameras_or_a_close_up() {
+        use serde_json::json;
+        let refused = Some(ClipsWait::Reason(clips::copy::RECORDS_ONE_CAMERA));
+        let wait = |own_capture: bool, fps: u32, layout: Value, more: Value| {
+            let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+            let mut sources = json!({
+                "cameraId": "camera:1", "cameraName": "Desk",
+                "screenId": "screen:screencapturekit:1", "screenName": "Screen",
+            });
+            for (key, value) in more.as_object().unwrap() {
+                sources[key] = value.clone();
+            }
+            let config = json!({
+                "video": { "width": 3840, "height": 2160, "fps": fps, "bitrateKbps": 60000 },
+                "layout": layout,
+                "sources": sources,
+            });
+            let close_ups = json!({ "cameraCloseUps": { "camera:1": { "zoomPct": 160 } } });
+            let mut guard = studio.lock();
+            let inner = &mut *guard;
+            inner.clips.own_capture = own_capture;
+            inner
+                .settings
+                .hydrate(videorc_protocol::ui_settings::UiSettingsSnapshot {
+                    entries: [
+                        (
+                            keys::CAPTURE_CONFIG.to_string(),
+                            Value::String(config.to_string()),
+                        ),
+                        (
+                            keys::SETTINGS.to_string(),
+                            Value::String(close_ups.to_string()),
+                        ),
+                    ]
+                    .into(),
+                    revision: 1,
+                    local_storage_migrated: true,
+                });
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            inner.clips_wait(None, None)
+        };
+
+        let second = json!({ "cameras": ["camera:2"] });
+        let close_up = json!({ "cameraCloseUp": "camera:1" });
+        let freeform = json!({ "layoutPreset": "screen-camera", "arrangementMode": "freeform" });
+        for (layout, sources) in [
+            (json!({ "layoutPreset": "dual-split" }), second.clone()),
+            (json!({ "layoutPreset": "camera-pip" }), second.clone()),
+            (freeform.clone(), second.clone()),
+            (json!({ "layoutPreset": "camera-only" }), close_up.clone()),
+            (json!({ "layoutPreset": "screen-camera" }), close_up.clone()),
+        ] {
+            let ask = |own, fps| wait(own, fps, layout.clone(), sources.clone());
+            assert_eq!(ask(true, 60), refused, "{layout} {sources}");
+            assert_ne!(ask(true, 30), refused, "30 fps: {layout} {sources}");
+            assert_ne!(ask(false, 60), refused, "drawn: {layout} {sources}");
+        }
+        for (layout, sources) in [
+            (json!({ "layoutPreset": "camera-only" }), json!({})),
+            (freeform, json!({})),
+            // Only ready, or in a close-up the scene doesn't show.
+            (json!({ "layoutPreset": "screen-camera" }), second),
+            (json!({ "layoutPreset": "screen-only" }), close_up),
+        ] {
+            assert_ne!(
+                wait(true, 60, layout.clone(), sources.clone()),
+                refused,
+                "{layout} {sources}"
+            );
+        }
+    }
+
+    /// Adding a camera in Freeform or a cut to the close-up changes the
+    /// picture too, so a ring that keeps the old one ends.
+    #[test]
+    fn a_second_camera_and_a_close_up_are_part_of_the_picture() {
+        use serde_json::json;
+        let layout = json!({ "layoutPreset": "screen-camera", "arrangementMode": "freeform" });
+        let plain = picture_key(&layout, &json!({ "cameraId": "a" }));
+        for sources in [
+            json!({ "cameraId": "a", "cameras": ["b"] }),
+            json!({ "cameraId": "a", "cameraCloseUp": "a" }),
+        ] {
+            assert_ne!(picture_key(&layout, &sources), plain, "{sources}");
         }
     }
 

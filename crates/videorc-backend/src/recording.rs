@@ -4071,6 +4071,38 @@ fn refuse_legacy_start_with_srt_camera(
     Ok(())
 }
 
+/// Plan 279: what a session refused for its cameras says. The app's Clips say
+/// the same (`studio::clips::copy::RECORDS_ONE_CAMERA`).
+pub const SEVERAL_CAMERAS_UNAVAILABLE_LEGACY: &str =
+    "Two cameras or a close-up can't be recorded with this setting. Choose 30 fps.";
+
+/// Plan 279: the legacy FFmpeg graph opens one camera and shows it whole, so
+/// a scene with a second one, or with the camera in its close-up, would be
+/// recorded as something else than the Preview shows. Cameras that are only
+/// ready, and boxes the scene hides, don't count.
+fn refuse_legacy_start_with_several_cameras(
+    use_encoder_bridge: bool,
+    params: &StartSessionParams,
+) -> Result<()> {
+    if use_encoder_bridge {
+        return Ok(());
+    }
+    let scene = requested_session_scene(params);
+    let shows = |main: bool| {
+        scene.sources.iter().any(|source| {
+            source.kind == SceneSourceKind::Camera
+                && scene_source_draws_live_frames(source)
+                && crate::compositor::is_main_camera_source(source) == main
+        })
+    };
+    let two_cameras = params.layout.layout_preset.shows_two_cameras() || shows(false);
+    let close_up = params.layout.camera_close_up.is_some() && shows(true);
+    if two_cameras || close_up {
+        bail!(SEVERAL_CAMERAS_UNAVAILABLE_LEGACY);
+    }
+    Ok(())
+}
+
 /// Plan 186 S4: recompose the legacy FFmpeg overlay frame when the banner
 /// set changes mid-session (Show, Hide, a rect or opacity change, a reorder).
 /// The compositor paths read the set on their next tick; only the legacy
@@ -5877,6 +5909,7 @@ async fn start_session_with_timeline(
         &with_kept_camera_background(&state, &params),
     )?;
     refuse_legacy_start_with_srt_camera(use_encoder_bridge, &params)?;
+    refuse_legacy_start_with_several_cameras(use_encoder_bridge, &params)?;
     // Plan 283: FFmpeg's own display grab leaves no window out on macOS.
     let display_grab = (cfg!(target_os = "macos") && !use_encoder_bridge)
         .then(|| crate::compositor::blind_spots::hold_for_display_grab(&state));
@@ -17074,7 +17107,8 @@ fn requested_macos_camera_target(camera_id: Option<&str>) -> Option<OwnedMacCame
 }
 
 /// Whether FFmpeg's own graph captures a camera and no screen for this layout.
-/// That graph opens one camera, so a two-camera layout is its main one alone.
+/// That graph opens one camera, so a two-camera layout never starts on it
+/// ([`refuse_legacy_start_with_several_cameras`]).
 fn ffmpeg_graph_is_camera_only(preset: &LayoutPreset) -> bool {
     preset.shows_two_cameras()
         || matches!(
@@ -17274,7 +17308,7 @@ async fn resolve_capture_inputs(
 
     // Camera-only makes the camera the primary input. No screen is enumerated or
     // captured, so macOS Screen Recording permission is never requested. FFmpeg's
-    // own graph opens one camera, so a two-camera scene is its main one alone.
+    // own graph opens one camera and refuses a two-camera scene once it is chosen.
     if ffmpeg_graph_is_camera_only(&params.layout.layout_preset) {
         let (video, macos_video_binding) = resolve_primary_camera_video_input(
             ffmpeg_path,
@@ -36852,6 +36886,144 @@ mod tests {
         }
     }
 
+    /// Plan 279: FFmpeg's own graph records one whole camera, so a scene with
+    /// more than that is refused. One plain camera starts, with others only
+    /// ready too, and the bridge starts every one of them.
+    #[test]
+    fn a_legacy_start_with_two_cameras_or_a_close_up_is_refused() {
+        let with = |change: &dyn Fn(&mut StartSessionParams)| {
+            let mut params = base_params(true, false);
+            change(&mut params);
+            params
+        };
+        let preset = |preset: LayoutPreset| {
+            with(&|params| {
+                params.layout.layout_preset = preset.clone();
+                params.sources.cameras = vec!["camera:avfoundation:7".to_string()];
+            })
+        };
+        let freeform = |params: &mut StartSessionParams| {
+            params.layout.arrangement_mode = crate::protocol::ArrangementMode::Freeform;
+        };
+        let second = |params: &mut StartSessionParams| {
+            params.sources.cameras = vec!["camera:avfoundation:7".to_string()];
+        };
+        let close_up = |params: &mut StartSessionParams| {
+            params.layout.camera_close_up = Some(videorc_protocol::cameras::CameraCloseUp {
+                zoom_pct: 160,
+                offset_x: 55,
+                offset_y: 0,
+            });
+        };
+
+        let refused = [
+            ("dual split", preset(LayoutPreset::DualSplit)),
+            ("picture in picture", preset(LayoutPreset::CameraPip)),
+            ("vertical dual", preset(LayoutPreset::VerticalDualSplit)),
+            ("vertical pip", preset(LayoutPreset::VerticalCameraPip)),
+            (
+                "a camera added in Freeform",
+                with(&|params| {
+                    freeform(params);
+                    second(params);
+                }),
+            ),
+            ("a close-up", with(&close_up)),
+            (
+                "a close-up alone",
+                with(&|params| {
+                    params.layout.layout_preset = LayoutPreset::CameraOnly;
+                    close_up(params);
+                }),
+            ),
+        ];
+        for (name, params) in &refused {
+            let error = refuse_legacy_start_with_several_cameras(false, params)
+                .expect_err(name)
+                .to_string();
+            assert_eq!(error, SEVERAL_CAMERAS_UNAVAILABLE_LEGACY, "{name}");
+            assert!(
+                refuse_legacy_start_with_several_cameras(true, params).is_ok(),
+                "the bridge draws {name}"
+            );
+        }
+
+        let allowed = [
+            ("one camera", with(&|_| {})),
+            (
+                "one camera alone",
+                with(&|params| {
+                    params.layout.layout_preset = LayoutPreset::CameraOnly;
+                }),
+            ),
+            ("one camera in Freeform", with(&freeform)),
+            ("a camera that is only ready", with(&second)),
+            (
+                "hidden cameras",
+                with(&|params| {
+                    freeform(params);
+                    second(params);
+                    close_up(params);
+                    params.layout.source_visibility.camera = false;
+                }),
+            ),
+            (
+                "a close-up the scene doesn't show",
+                with(&|params| {
+                    params.layout.layout_preset = LayoutPreset::ScreenOnly;
+                    close_up(params);
+                }),
+            ),
+        ];
+        for (name, params) in &allowed {
+            assert!(
+                refuse_legacy_start_with_several_cameras(false, params).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    /// The same through the real start path: Record at 4K 60 on a Mac with
+    /// Dual split says so and leaves no session.
+    /// Same platform gate as `a_legacy_session_start_while_hidden_is_refused_through_the_start_path`.
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[tokio::test]
+    async fn a_legacy_session_start_with_two_cameras_is_refused_through_the_start_path() {
+        let state = test_state();
+        let output_dir = std::env::temp_dir().join(format!(
+            "videorc-two-cameras-legacy-start-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut params = base_params(true, false);
+        // No camera is opened or looked for; the screen in the request's scene
+        // only keeps it from being a voice take.
+        params.sources.camera_id = None;
+        params.sources.microphone_id = None;
+        params.scene = Some(requested_session_scene(&params));
+        params.layout.layout_preset = LayoutPreset::DualSplit;
+        params.output.output_directory = Some(output_dir.to_string_lossy().into_owned());
+        params.output.video = VideoSettings {
+            preset: VideoPreset::Record4k60Experimental,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bitrate_kbps: 50_000,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            start_session(state.clone(), params),
+        )
+        .await
+        .expect("the refusal is immediate");
+        let error = format!("{:#}", result.expect_err("two cameras are refused"));
+        assert!(
+            error.contains(SEVERAL_CAMERAS_UNAVAILABLE_LEGACY),
+            "{error}"
+        );
+        assert!(state.recording.lock().await.is_none());
+        let _ = std::fs::remove_dir_all(&output_dir);
+    }
+
     /// Plan 258 S3, privacy invariant 4: a legacy FFmpeg start (it opens the
     /// camera itself) is refused while the camera's background is an effect,
     /// on the program or the vertical layout; the bridge, a screen key, Off
@@ -47706,10 +47878,10 @@ mod tests {
         assert_eq!(error, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
     }
 
-    /// Plan 279 M5: FFmpeg's own graph opens one camera, so a two-camera layout
-    /// starts like a camera-only one and never looks for a screen.
+    /// Plan 279 M5: a two-camera layout never looks for a screen, and FFmpeg's
+    /// own graph, which opens one camera, refuses it.
     #[tokio::test]
-    async fn ffmpegs_own_graph_starts_a_two_camera_layout_on_its_main_camera() {
+    async fn ffmpegs_own_graph_refuses_a_two_camera_layout_and_looks_for_no_screen() {
         for preset in [
             LayoutPreset::DualSplit,
             LayoutPreset::CameraPip,
@@ -47721,6 +47893,7 @@ mod tests {
             params.layout.layout_preset = preset;
             params.sources.camera_id = None;
             params.sources.test_pattern = false;
+            assert!(refuse_legacy_start_with_several_cameras(false, &params).is_err());
             let resolved = resolve_capture_inputs("ffmpeg-does-not-exist", &params)
                 .await
                 .unwrap();

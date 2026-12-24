@@ -373,7 +373,7 @@ impl Inner {
             .is_some_and(|shown| shown.shows_as(camera))
     }
 
-    fn close_up_of(&self, id: &str) -> Option<CameraCloseUp> {
+    pub(super) fn close_up_of(&self, id: &str) -> Option<CameraCloseUp> {
         close_up::saved(
             &StudioSettings::load(self.settings.get(keys::SETTINGS)),
             &self.sources.devices.devices,
