@@ -5,7 +5,9 @@ import { test } from 'node:test'
 import {
   FIXTURE_COLOURS,
   SCENE_SAMPLE,
+  assessCameraFile,
   assessCutOutput,
+  assessFlashLags,
   assessLayoutRuns,
   assessPoolRecording,
   assessReadyCameras,
@@ -13,8 +15,11 @@ import {
   cameraInColour,
   cameraRuns,
   counterDistance,
+  flashLags,
   layoutRuns,
   numberedFixtureCameraId,
+  readClicks,
+  readFlashes,
   readFrames
 } from './multi-camera-smoke.mjs'
 import { isFixtureDeviceId } from './smoke-fixture-devices.mjs'
@@ -141,4 +146,56 @@ test('a ready camera runs, stays running and keeps its rate', () => {
   )
   assert.match(assessReadyCameras([status('running', 20)], options)[0], /runs at 20 fps/)
   assert.match(assessReadyCameras([status('failed')], options)[0], /never ran/)
+})
+
+test("a camera's own file shows that camera only, and never stands still", () => {
+  const run = (camera, count, from = 0) =>
+    Array.from({ length: count }, (_, index) => frame(camera, from + index))
+  const judge = (frames) => assessCameraFile(frames, { camera: 2, fps: 30 })
+  assert.deepEqual(judge([frame(null, null), ...run(2, 90)]), [])
+  assert.match(judge([...run(2, 40), ...run(1, 1), ...run(2, 40, 41)])[0], /shows \[2,1,2\]/)
+  assert.match(judge([...run(2, 40), frame(null, null)])[0], /shows \[2,null\]/)
+  const stuck = Array.from({ length: 31 }, () => frame(2, 40))
+  assert.match(judge([...run(2, 40), ...stuck])[0], /stands still for 30 frames/)
+})
+
+test('flashes and clicks are read where they begin', () => {
+  const lit = (camera, level) => [...FIXTURE_COLOURS[camera - 1], level, level, level]
+  const fading = [235, 220, 180, 120, 60]
+  const bytes = Buffer.from(
+    [
+      ...[235, 200, 32, 32].map((level) => lit(1, level)),
+      ...fading.map((level) => lit(1, level)),
+      ...[32, 32].map((level) => lit(2, level)),
+      ...fading.map((level) => lit(2, level))
+    ].flat()
+  )
+  // The one that was lit already when the file begins has no beginning.
+  assert.deepEqual(readFlashes(bytes, 10), [
+    { camera: 1, seconds: 0.4 },
+    { camera: 2, seconds: 1.1 }
+  ])
+  const samples = new Float32Array(2000)
+  for (const at of [100, 1100]) samples.set([0.6, -0.4, 0.3, -0.12], at)
+  assert.deepEqual(readClicks(samples, 1000), [0.1, 1.1])
+})
+
+test('a clap more than a frame from its click fails, early or late', () => {
+  const clicks = [1, 2, 3, 4]
+  const lags = (one, two) =>
+    flashLags(
+      [
+        { camera: 1, seconds: 1 + one },
+        { camera: 1, seconds: 2 + one },
+        { camera: 2, seconds: 3 + two },
+        { camera: 2, seconds: 4 + two }
+      ],
+      clicks,
+      [1, 2]
+    )
+  assert.deepEqual(lags(0.04, 0.16), { 1: [40, 40], 2: [160, 160] })
+  assert.deepEqual(assessFlashLags(lags(0.02, -0.03), { fps: 30 }), [])
+  assert.equal(assessFlashLags(lags(0.04, 0.02), { fps: 30 }).length, 1)
+  assert.equal(assessFlashLags(lags(0.02, -0.05), { fps: 30 }).length, 1)
+  assert.equal(assessFlashLags({ 1: [0, 0], 2: [0] }, { fps: 30 }).length, 1)
 })

@@ -3,8 +3,10 @@ use std::ops::Deref;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
-use std::time::Instant;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+use crate::camera_sync::HeldFrames;
 
 static NEXT_FRAME_STORAGE_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
@@ -223,6 +225,8 @@ pub(crate) struct FrameStorage {
     identity: u64,
     surface_backing: Option<SurfaceBackingNode>,
     content: Option<ContentPlace>,
+    /// Set once the frame of a camera on the common clock is on show.
+    due_at: OnceLock<Instant>,
 }
 
 impl FrameStorage {
@@ -239,6 +243,7 @@ impl FrameStorage {
             identity,
             surface_backing,
             content,
+            due_at: OnceLock::new(),
         }
     }
 
@@ -269,6 +274,7 @@ impl FrameStorage {
             identity: next_frame_storage_identity(),
             surface_backing: None,
             content: None,
+            due_at: OnceLock::new(),
         }
     }
 }
@@ -504,6 +510,12 @@ impl<P, M> StoredFrame<P, M> {
         self.storage.identity
     }
 
+    /// The time a picture made of this frame is dated: when the camera
+    /// delivered it, or on the common clock when it was due.
+    pub(crate) fn content_at(&self) -> Instant {
+        *self.storage.due_at.get().unwrap_or(&self.captured_at)
+    }
+
     /// Where the picture sits in this frame, when the capture said so (macOS).
     pub fn content(&self) -> Option<ContentPlace> {
         self.storage.content
@@ -620,6 +632,11 @@ impl FrameStoreStats {
 #[derive(Debug)]
 pub struct FrameStore<P, M = ()> {
     latest: Option<FrameHandle<P, M>>,
+    /// Plan 279 M8: the frames of a camera on the common clock that are not due
+    /// yet. `None`: no clock, and the newest frame is the one on show.
+    held: Option<HeldFrames<FrameHandle<P, M>>>,
+    /// How long after its `captured_at` a frame arrives.
+    arrival_lag: Duration,
     buffer_pool: Arc<StdMutex<FrameBufferPool>>,
     surface_backing_tracker: SurfaceBackingTrackerHandle,
     frames_replaced: u64,
@@ -645,6 +662,8 @@ impl<P, M> FrameStore<P, M> {
     ) -> Self {
         Self {
             latest: None,
+            held: None,
+            arrival_lag: Duration::ZERO,
             buffer_pool: Arc::new(StdMutex::new(FrameBufferPool {
                 spare_buffers: Vec::new(),
                 max_spare_buffers,
@@ -660,8 +679,60 @@ impl<P, M> FrameStore<P, M> {
         self.surface_backing_tracker.clone()
     }
 
+    /// The newest frame, on show or not yet.
     pub fn latest(&self) -> Option<FrameHandle<P, M>> {
         self.latest.clone()
+    }
+
+    /// Plan 279 M8: shows every frame `hold` after it arrived from now on, or
+    /// with no clock as it comes. The frame on show stays there until one is
+    /// due; nothing is copied.
+    pub fn set_hold(&mut self, hold: Option<Duration>) {
+        match (hold, self.held.as_mut()) {
+            (None, _) => self.held = None,
+            (Some(hold), Some(held)) => held.set_hold(hold),
+            (Some(hold), None) => self.held = Some(HeldFrames::new(hold, self.latest.clone())),
+        }
+    }
+
+    /// Whether frames wait here before they are shown.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn is_held(&self) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|held| !held.hold().is_zero())
+    }
+
+    pub fn arrival_lag(&self) -> Duration {
+        self.arrival_lag
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn set_arrival_lag(&mut self, lag: Duration) {
+        self.arrival_lag = lag;
+    }
+
+    /// The frame an output shows now: the newest one, or on a held camera the
+    /// newest that is old enough. `None` while a held camera has just opened.
+    pub fn on_show(&mut self) -> Option<FrameHandle<P, M>> {
+        match self.held.as_mut() {
+            Some(held) => {
+                let frame = held.due(Instant::now()).cloned()?;
+                if let Some(due_at) = held.due_at() {
+                    let _ = frame.storage.due_at.set(due_at);
+                }
+                Some(frame)
+            }
+            None => self.latest.clone(),
+        }
+    }
+
+    /// Puts the newest frame on show at once and forgets those that waited: a
+    /// background effect has just replaced the plain picture (plan 258 D2).
+    pub fn show_latest_now(&mut self) {
+        if let Some(held) = self.held.as_mut() {
+            held.replace(self.latest.clone());
+        }
     }
 
     /// Make an already published frame this store's latest (plan 212 S2):
@@ -678,6 +749,9 @@ impl<P, M> FrameStore<P, M> {
     /// built in a store's format: no frame beats a live one.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn retire(&mut self) -> bool {
+        if let Some(held) = self.held.as_mut() {
+            held.replace(None);
+        }
         if self.latest.take().is_some() {
             self.frames_replaced = self.frames_replaced.saturating_add(1);
             true
@@ -958,15 +1032,26 @@ impl<P, M> FrameStore<P, M> {
             frame.storage.register_surface_backing();
         }
         self.latest = Some(frame.clone());
+        if let Some(held) = self.held.as_mut() {
+            let arrived = captured_at + self.arrival_lag;
+            held.push(arrived, frame.clone(), Instant::now());
+        }
         frame
     }
 
     pub fn stats(&self) -> FrameStoreStats {
-        let latest_bytes = self
+        let newest = self.latest.as_ref().map(|frame| frame.storage_identity());
+        let kept = self
             .latest
-            .as_ref()
+            .iter()
+            .chain(
+                self.held
+                    .iter()
+                    .flat_map(HeldFrames::frames)
+                    .filter(|frame| Some(frame.storage_identity()) != newest),
+            )
             .map(|frame| frame.bytes.capacity() as u64)
-            .unwrap_or(0);
+            .collect::<Vec<_>>();
         let pool = self
             .buffer_pool
             .lock()
@@ -978,8 +1063,8 @@ impl<P, M> FrameStore<P, M> {
             .sum::<u64>();
         let surface_backing = self.surface_backing_tracker.snapshot();
         FrameStoreStats {
-            buffer_count: self.latest.iter().count() as u64 + pool.spare_buffers.len() as u64,
-            bytes_retained: latest_bytes.saturating_add(spare_bytes),
+            buffer_count: kept.len() as u64 + pool.spare_buffers.len() as u64,
+            bytes_retained: kept.iter().sum::<u64>().saturating_add(spare_bytes),
             frames_dropped: self.frames_replaced,
             buffer_allocations: pool.buffer_allocations,
             surface_backing_live_count: surface_backing.live_count,
@@ -1013,6 +1098,96 @@ pub(crate) fn fill_with_pixel(bytes: &mut [u8], pixel: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store whose camera is held back so far that nothing published during
+    /// the test comes due by itself.
+    fn held_store() -> FrameStore<TestPixelFormat> {
+        let mut store = FrameStore::new(1);
+        store.set_hold(Some(Duration::from_secs(3600)));
+        store
+    }
+
+    fn put(store: &mut FrameStore<TestPixelFormat>, sequence: u64) {
+        let bytes = vec![0; 8];
+        store.publish(sequence, 2, 1, TestPixelFormat::Rgba, Instant::now(), bytes);
+    }
+
+    fn sequence_on_show(store: &mut FrameStore<TestPixelFormat>) -> Option<u64> {
+        store.on_show().map(|frame| frame.sequence)
+    }
+
+    #[test]
+    fn a_held_camera_shows_a_frame_once_it_is_old_enough() {
+        let mut store: FrameStore<TestPixelFormat> = FrameStore::new(1);
+        let hold = Duration::from_millis(60);
+        store.set_hold(Some(hold));
+        let before = Instant::now();
+        put(&mut store, 1);
+        let after = Instant::now();
+        assert_eq!(store.latest().unwrap().sequence, 1);
+        loop {
+            let asked_after = Instant::now();
+            let shown = sequence_on_show(&mut store);
+            // Never sooner than the delay allows, always once it does.
+            if shown.is_some() {
+                assert!(before + hold <= Instant::now());
+                break;
+            }
+            assert!(asked_after < after + hold);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The recording takes its audio start from the first picture's time, so a
+    /// held picture must not be dated before it was due: its delay would count
+    /// a second time, on top of the microphone's.
+    #[test]
+    fn a_frame_on_the_clock_is_dated_when_it_was_due() {
+        let captured_at = Instant::now() - Duration::from_millis(300);
+        let publish = |store: &mut FrameStore<TestPixelFormat>| {
+            store.publish(1, 2, 1, TestPixelFormat::Rgba, captured_at, vec![0; 8]);
+            store.on_show().unwrap().content_at()
+        };
+        let mut store = FrameStore::new(1);
+        assert_eq!(publish(&mut store), captured_at);
+        store.set_arrival_lag(Duration::from_millis(30));
+        for hold in [0, 120].map(Duration::from_millis) {
+            store.set_hold(Some(hold));
+            let due = captured_at + Duration::from_millis(30) + hold;
+            assert_eq!(publish(&mut store), due);
+        }
+    }
+
+    #[test]
+    fn a_running_camera_keeps_its_frame_on_show_when_it_is_held_back() {
+        let mut store: FrameStore<TestPixelFormat> = FrameStore::new(1);
+        put(&mut store, 1);
+        store.set_hold(Some(Duration::from_secs(3600)));
+        put(&mut store, 2);
+        put(&mut store, 3);
+        assert_eq!(sequence_on_show(&mut store), Some(1));
+        let stats = store.stats();
+        assert_eq!((stats.buffer_count, stats.bytes_retained), (3, 24));
+        store.set_hold(None);
+        assert_eq!(sequence_on_show(&mut store), Some(3));
+        assert_eq!(store.stats().buffer_count, 2);
+    }
+
+    #[test]
+    fn a_replaced_picture_is_on_show_at_once_and_a_retired_one_is_gone() {
+        let mut store = held_store();
+        put(&mut store, 1);
+        put(&mut store, 2);
+        assert_eq!(sequence_on_show(&mut store), None);
+        put(&mut store, 3);
+        store.show_latest_now();
+        assert_eq!(sequence_on_show(&mut store), Some(3));
+        put(&mut store, 4);
+        assert_eq!(sequence_on_show(&mut store), Some(3));
+        store.retire();
+        assert_eq!(sequence_on_show(&mut store), None);
+        assert_eq!(store.stats().bytes_retained, 8);
+    }
 
     #[test]
     fn a_report_about_another_frame_is_no_place() {

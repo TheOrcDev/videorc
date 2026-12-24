@@ -1169,6 +1169,7 @@ pub struct AppState {
     pub preview_latest_frame: Arc<tokio::sync::RwLock<Option<PreviewFrame>>>,
     pub preview_metrics: Arc<tokio::sync::Mutex<PreviewMetricsState>>,
     pub cameras: CameraPool,
+    pub camera_sync_check: Arc<StdMutex<crate::camera_sync_check::SyncCheck>>,
     /// Plan 279 M4: cached per-camera USB bus topology (populated off the open
     /// path; per-AppState overrides take precedence over the process cache in
     /// tests).
@@ -1611,6 +1612,7 @@ impl AppState {
             preview_latest_frame: Arc::new(tokio::sync::RwLock::new(None)),
             preview_metrics: Arc::new(tokio::sync::Mutex::new(PreviewMetricsState::default())),
             cameras: CameraPool::default(),
+            camera_sync_check: Arc::default(),
             camera_topology: Arc::new(crate::camera_topology::TopologyCache::new()),
             camera_reservations: Arc::new(crate::camera_topology::BucketReservationTable::new()),
             preview_screen: Arc::new(tokio::sync::Mutex::new(initial_preview_screen_state())),

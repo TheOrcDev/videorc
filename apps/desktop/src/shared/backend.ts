@@ -4880,6 +4880,9 @@ export interface SessionListItem {
   takeId?: string
   /** Which file of the take this row is (plan 157); absent on ordinary rows. */
   recordingRole?: RecordingRole
+  /** The camera's name on a camera row, when the take has more than one
+   * (plan 279 M7). */
+  sourceLabel?: string
   /** A take that ended early (a crash, a killed backend, a power loss, or a
    * recording that failed mid-take): `recovered` once its MKV became an MP4,
    * `failed` when that did not work. Absent on every other row. */
@@ -4887,6 +4890,9 @@ export interface SessionListItem {
   /** W135: a take's Screen or Camera file that ended before Stop because the
    * computer couldn't keep up; `durationMs` is where it ended. */
   endedEarly?: SeparateFileEndedEarly
+  /** W50: recorded with the camera and the screen both off. Absent on every
+   * other row. */
+  voiceOnly?: boolean
 }
 
 export interface SeparateFileEndedEarly {

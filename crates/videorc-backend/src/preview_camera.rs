@@ -259,6 +259,10 @@ async fn record_camera_source_stats(
 #[path = "camera_effect_stage.rs"]
 pub(crate) mod effect_stage;
 
+/// Plan 278 F1: reading a camera's newest frame, beside the compositor.
+#[path = "camera_frames.rs"]
+pub(crate) mod camera_frames;
+
 /// One entry of the camera pool (`camera_pool.rs`).
 pub type PreviewCameraSlot = Arc<tokio::sync::Mutex<PreviewCameraRuntime>>;
 
@@ -817,23 +821,22 @@ impl PreviewCameraFrameSource {
         self.generation
     }
 
+    /// The camera's frame for an output, now: its newest one, or a little
+    /// earlier on a camera held back to the slowest one (plan 279 M8). The one
+    /// pick every output shares.
     pub fn try_latest_frame_result(
         &self,
     ) -> Result<Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)>, ()> {
-        match self.shared.try_lock() {
-            Ok(guard) => Ok(guard
-                .frame_store
-                .latest()
-                .map(|frame| (frame, self.layout.clone()))),
-            Err(TryLockError::WouldBlock) => Err(()),
-            Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned
-                .into_inner()
-                .frame_store
-                .latest()
-                .map(|frame| (frame, self.layout.clone()))),
-        }
+        let mut guard = match self.shared.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(()),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        let frame = guard.frame_store.on_show();
+        Ok(frame.map(|frame| (frame, self.layout.clone())))
     }
 
+    /// [`Self::try_latest_frame_result`], waiting for the store's lock.
     pub fn latest_frame_blocking(
         &self,
     ) -> Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)> {
@@ -842,8 +845,18 @@ impl PreviewCameraFrameSource {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .frame_store
-            .latest()?;
+            .on_show()?;
         Some((frame, self.layout.clone()))
+    }
+
+    /// The camera's newest frame, held back or not: for a talk-show room, whose
+    /// microphone is not moved to match.
+    pub fn newest_frame_blocking(&self) -> Option<FrameHandle<PreviewCameraPixelFormat>> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .frame_store
+            .latest()
     }
 }
 
@@ -865,6 +878,9 @@ pub struct PreviewCameraShared {
     /// Plan 258 S3: the camera effect stage. Kept behind this lock, so the
     /// store's lock is the stage's: a raw publish and an arm never race.
     effect: effect_stage::CameraEffectStage,
+    /// Plan 278 D2: small grey copies from before the effect, made only while
+    /// somebody reads them. Never in `frame_store`, so no output can draw one.
+    grey_tap: camera_frames::GreyTap,
     /// Plan 279 M4: bandwidth status written by the native capture thread
     /// before sending `NativeCameraStartup::Live` / `Failed`.
     bandwidth_reason: Option<videorc_protocol::cameras::PoolCameraReason>,
@@ -874,6 +890,9 @@ pub struct PreviewCameraShared {
     /// compensation, preventing backward timestamp jumps across callbacks.
     #[cfg(target_os = "macos")]
     last_captured_at: Option<Instant>,
+    /// Plan 279 M8: where a held camera's zero-copy frames wait.
+    #[cfg(target_os = "macos")]
+    held_pictures: Arc<StdMutex<crate::camera_effect_metal::HeldPictures>>,
     /// Ensures the initial CMIO host-PTS alignment log prints once per session.
     #[cfg(target_os = "macos")]
     logged_host_pts_alignment: bool,
@@ -943,6 +962,14 @@ impl PreviewCameraShared {
             frame_store: FrameStore::new_with_surface_backing_tracker(1, tracker),
             ..Self::default()
         }
+    }
+
+    /// The camera's newest frame, once an output has one to show: a camera held
+    /// back (plan 279 M8) that has just opened has none yet, and a cut or a
+    /// session must not take it for ready.
+    fn newest_of_a_shown_camera(&mut self) -> Option<FrameHandle<PreviewCameraPixelFormat>> {
+        self.frame_store.on_show()?;
+        self.frame_store.latest()
     }
 
     /// A frame read from the capture process pipe (Windows dshow, Linux v4l2)
@@ -2052,6 +2079,11 @@ async fn start_registered_preview_camera(
     let shared = Arc::new(StdMutex::new(
         PreviewCameraShared::with_surface_backing_tracker(surface_backing_tracker),
     ));
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .frame_store
+        .set_hold(state.cameras.hold_for(&camera_id));
     // Plan 258 S3: arm before the first frame, so a camera switch, a session
     // start or a relaunch with an effect on starts on the cover (invariant 2).
     apply_camera_background_to_shared(
@@ -3958,14 +3990,28 @@ pub async fn preview_camera_latest_frame_info(state: &AppState) -> Option<Previe
     let frame = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .frame_store
-        .latest()?;
+        .newest_of_a_shown_camera()?;
     Some(PreviewCameraFrameInfo {
         sequence: frame.sequence,
         width: frame.width,
         height: frame.height,
         frame_age_ms: frame.captured_at.elapsed().as_millis() as u64,
     })
+}
+
+/// Plan 279 M8: holds the camera an entry runs back as the pool says.
+pub(crate) async fn hold_camera(state: &AppState, camera: &PreviewCameraSlot) {
+    let slot = camera.lock().await;
+    let Some(active) = slot.active.as_ref() else {
+        return;
+    };
+    let hold = state.cameras.hold_for(&active.camera_id);
+    active
+        .shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .frame_store
+        .set_hold(hold);
 }
 
 pub(crate) fn source_identity_locked(slot: &PreviewCameraRuntime) -> Option<(SourceKey, u64)> {
@@ -6765,9 +6811,11 @@ fn publish_bgra_frame_at(
 ) -> Vec<u8> {
     let callback_started_at = Instant::now();
     let frame_len = bytes.len();
+    let grey = camera_frames::pre_effect_bgra(shared, captured_at, (width, height), &bytes);
     let mut guard = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.grey_tap.store(captured_at, grey);
     guard.record_pipe_frame_callback(callback_started_at);
     let now = Instant::now();
     guard.frames_captured = guard.frames_captured.saturating_add(1);
@@ -6836,9 +6884,22 @@ fn publish_srt_frame(
     pixel_buffer: Option<crate::frame_store::RetainedPixelBuffer>,
 ) -> bool {
     let started_at = Instant::now();
+    let grey = match (picture, pixel_buffer.as_ref()) {
+        (SrtPicture::Still, _) => None,
+        #[cfg(target_os = "macos")]
+        (SrtPicture::Sender, Some(buffer)) => {
+            camera_frames::pre_effect_grey(shared, started_at, (width, height), |max_side| {
+                macos::grey_of_pixel_buffer(buffer.pixel_buffer(), max_side)
+            })
+        }
+        (SrtPicture::Sender, _) => {
+            camera_frames::pre_effect_bgra(shared, started_at, (width, height), &bytes)
+        }
+    };
     let mut guard = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.grey_tap.store(started_at, grey);
     guard.record_pipe_frame_callback(started_at);
     guard.frames_captured = guard.frames_captured.saturating_add(1);
     guard.frames_in_window = guard.frames_in_window.saturating_add(1);
@@ -6965,6 +7026,14 @@ fn run_numbered_fixture_preview(
 ) {
     let (width, height) = fixture_dimensions(&config);
     let renderer = crate::camera_fixture::NumberedFixtureRenderer::new(number, width, height);
+    if let Some(delay) = crate::camera_fixture::fixture_delay(number) {
+        let every = Duration::from_secs(1) / config.video.fps.clamp(1, 120);
+        std::thread::sleep(crate::camera_fixture::before_first_clapping_frame(
+            Instant::now(),
+            delay,
+            every,
+        ));
+    }
     run_fixture_frames(
         &config,
         &shared,
@@ -6972,7 +7041,15 @@ fn run_numbered_fixture_preview(
         &startup_tx,
         renderer.frame_len(),
         format!("Fixture camera {number} (plan 279 M2b)"),
-        |_, frame, buffer| renderer.render_into(frame, buffer),
+        |_, frame, buffer| {
+            renderer.render_into(frame, buffer);
+            // Plan 279 M8: the hands, as they were `delay` ago.
+            if let Some(delay) = crate::camera_fixture::fixture_delay(number)
+                && let Some(shown) = Instant::now().checked_sub(delay)
+            {
+                renderer.clap_into(crate::camera_fixture::since_clap(shown), buffer);
+            }
+        },
     );
 }
 
@@ -10763,7 +10840,7 @@ mod macos {
         let host_pts_seconds = cm_time_seconds(host_pts);
         // Plan 258 S3: read once here so an armed BGRA frame skips the CPU
         // copy; the publish below checks again under the same lock as arming.
-        let effect_armed = {
+        let (effect_armed, held_pictures) = {
             let mut guard = shared
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -10772,7 +10849,11 @@ mod macos {
                 .record_callback_at(callback_started_at);
             guard.capture_timings.record_sample_pts(sample_pts_seconds);
             guard.capture_callback_count = guard.capture_callback_count.saturating_add(1);
-            guard.effect.is_armed()
+            let held = guard.frame_store.is_held();
+            (
+                guard.effect.is_armed(),
+                held.then(|| Arc::clone(&guard.held_pictures)),
+            )
         };
 
         let Some(pixel_buffer) = (unsafe { sample_buffer.image_buffer() }) else {
@@ -10803,6 +10884,13 @@ mod macos {
             return;
         }
 
+        let grey = camera_frames::pre_effect_grey(
+            shared,
+            callback_started_at,
+            (width, height),
+            |max_side| grey_of_pixel_buffer(&pixel_buffer, max_side),
+        );
+
         let width_usize = width as usize;
         let height_usize = height as usize;
         let row_bytes = width_usize * 4;
@@ -10810,9 +10898,18 @@ mod macos {
         let source_zerocopy_enabled = crate::metal_compositor::source_zerocopy_enabled();
         let source_pixel_buffer =
             if source_zerocopy_enabled && pixel_format == kCVPixelFormatType_32BGRA {
-                Some(crate::frame_store::RetainedPixelBuffer::new(
-                    pixel_buffer.clone(),
-                ))
+                match held_pictures {
+                    // The stage takes this frame; the store never gets it.
+                    Some(_) if effect_armed => None,
+                    // Without a copy the frame goes on as bytes.
+                    Some(pictures) => pictures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .copy(&pixel_buffer),
+                    None => Some(crate::frame_store::RetainedPixelBuffer::new(
+                        pixel_buffer.clone(),
+                    )),
+                }
             } else {
                 None
             };
@@ -10891,6 +10988,9 @@ mod macos {
             guard.last_captured_at,
         );
         guard.last_captured_at = Some(captured_at);
+        let arrival_lag = callback_started_at.saturating_duration_since(captured_at);
+        guard.frame_store.set_arrival_lag(arrival_lag);
+        guard.grey_tap.store(captured_at, grey);
         if !guard.logged_host_pts_alignment {
             guard.logged_host_pts_alignment = true;
             match host_pts_lag {
@@ -11048,6 +11148,66 @@ mod macos {
         true
     }
 
+    /// Plan 278 D2: a capture buffer's grey at most `max_side` on its longer
+    /// side, read in place. Every format this capture delivers carries it:
+    /// BGRA through the shared BGRA reader's weights, Y'CbCr as its luma.
+    pub(super) fn grey_of_pixel_buffer(
+        pixel_buffer: &CVPixelBuffer,
+        max_side: u32,
+    ) -> Option<crate::screen_frames::LumaImage> {
+        use camera_frames::{LumaLayout, downscale_luma};
+        let width = CVPixelBufferGetWidth(pixel_buffer) as u32;
+        let height = CVPixelBufferGetHeight(pixel_buffer) as u32;
+        let pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
+        if height == 0 || !is_supported_capture_format(pixel_format) {
+            return None;
+        }
+        let layout = if pixel_format == kCVPixelFormatType_32BGRA {
+            None
+        } else if pixel_format == kCVPixelFormatType_422YpCbCr8 {
+            Some(LumaLayout::Uyvy)
+        } else if pixel_format == kCVPixelFormatType_422YpCbCr8_yuvs {
+            Some(LumaLayout::Yuy2)
+        } else {
+            Some(LumaLayout::Plane {
+                full_range: pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            })
+        };
+        // SAFETY: a read-only lock around one bounded read: `stride * height`
+        // bytes of the packed buffer, or of the first plane, whose height is
+        // the picture's.
+        unsafe {
+            if CVPixelBufferLockBaseAddress(pixel_buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
+                return None;
+            }
+            let (base, stride) = if matches!(layout, Some(LumaLayout::Plane { .. })) {
+                (
+                    CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0),
+                    CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0),
+                )
+            } else {
+                (
+                    CVPixelBufferGetBaseAddress(pixel_buffer),
+                    CVPixelBufferGetBytesPerRow(pixel_buffer),
+                )
+            };
+            let grey = (!base.is_null()).then(|| {
+                let bytes = slice::from_raw_parts(base.cast::<u8>(), stride * height as usize);
+                match layout {
+                    Some(layout) => {
+                        downscale_luma(bytes, (width, height), stride, layout, max_side)
+                    }
+                    None => {
+                        crate::screen_frames::downscale_bgra(bytes, width, height, stride, max_side)
+                            .map(|image| image.luma())
+                    }
+                }
+            });
+            CVPixelBufferUnlockBaseAddress(pixel_buffer, CVPixelBufferLockFlags::ReadOnly);
+            grey.flatten()
+        }
+    }
+
     fn cm_time_seconds(time: CMTime) -> Option<f64> {
         let seconds = unsafe { time.seconds() };
         seconds.is_finite().then_some(seconds)
@@ -11104,8 +11264,10 @@ pub(crate) struct CameraEntryView {
     /// The session's canvas and FFmpeg, to see whether it still fits.
     pub canvas: Option<(VideoSettings, String)>,
     pub unplugged: bool,
-    /// Age of the newest frame, read now rather than at the last poll.
+    /// Age of the newest frame, read now rather than at the last poll. `None`
+    /// until an output has a frame to show.
     pub frame_age: Option<Duration>,
+    pub frame_size: Option<(u32, u32)>,
     pub live_for: Option<Duration>,
     pub lent_to_talk_show: bool,
     pub bandwidth_reason: Option<videorc_protocol::cameras::PoolCameraReason>,
@@ -11125,14 +11287,13 @@ pub(crate) fn camera_slot_is_busy(slot: &PreviewCameraRuntime) -> bool {
 
 pub(crate) async fn camera_entry_view(camera: &PreviewCameraSlot) -> CameraEntryView {
     let slot = camera.lock().await;
-    let frame_age = slot.active.as_ref().and_then(|active| {
+    let frame = slot.active.as_ref().and_then(|active| {
         active
             .shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .frame_store
-            .latest()
-            .map(|frame| frame.captured_at.elapsed())
+            .newest_of_a_shown_camera()
+            .map(|frame| (frame.captured_at.elapsed(), (frame.width, frame.height)))
     });
     CameraEntryView {
         status: slot.status.clone(),
@@ -11144,7 +11305,8 @@ pub(crate) async fn camera_entry_view(camera: &PreviewCameraSlot) -> CameraEntry
             .as_ref()
             .map(|active| (active.video.clone(), active.ffmpeg_path.clone())),
         unplugged: slot.disconnected.is_some(),
-        frame_age,
+        frame_age: frame.map(|(age, _)| age),
+        frame_size: frame.map(|(_, size)| size),
         live_for: slot.live_acked_at.map(|at| at.elapsed()),
         lent_to_talk_show: slot.lent_to_talk_show,
         bandwidth_reason: slot.bandwidth_reason.clone(),

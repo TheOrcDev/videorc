@@ -1,3 +1,7 @@
+#[cfg(all(target_os = "macos", test))]
+#[allow(dead_code)]
+#[path = "../camera_sync.rs"]
+mod camera_sync;
 #[cfg(target_os = "macos")]
 #[path = "../color.rs"]
 mod color;
