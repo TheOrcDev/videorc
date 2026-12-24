@@ -198,11 +198,14 @@ async fn every_camera_file_shows_its_own_camera_through_cuts_and_a_lost_camera()
             sequence += 1;
             tick(&state, sequence, &mut sources, &mut cache);
             // The tick is complete, so Combined has it. One that finds a camera
-            // taken for a moment is not; the next one is.
+            // taken for a moment is not; the next one is. Before the first
+            // complete tick there is none at all.
             let newest = iso
                 .batches
                 .select(sequence, source_iso_batch::COMBINED, |_| true);
-            let complete = newest.unwrap().unwrap().frame.sequence == sequence;
+            let complete = newest
+                .unwrap()
+                .is_some_and(|newest| newest.frame.sequence == sequence);
             if complete && camera_in(&program) == on_air {
                 return iso
                     .cameras
