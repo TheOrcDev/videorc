@@ -47,6 +47,17 @@ jobs:
           cargo build --locked -p videorc-app --bin Videorc
           mkdir -p "$RUNNER_TEMP/app"
           cp target/debug/Videorc target/debug/videorc-backend target/debug/videorc-mcp "$RUNNER_TEMP/app/"
+      - name: Point's switch, twelve starts
+        timeout-minutes: 15
+        continue-on-error: true
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ runner.temp }}/app/Videorc
+          VIDEORC_PROBE_DIR: ${{ runner.temp }}/switch
+        run: |
+          [ "$GITHUB_ACTIONS" = true ] && [ "$RUNNER_ENVIRONMENT" = github-hosted ] || { echo 'hosted Macs only'; exit 1; }
+          mkdir -p "$RUNNER_TEMP/numbers"
+          node scripts/trial-point-switch.mjs 2>&1 | tee "$RUNNER_TEMP/numbers/point-switch.txt"
       - name: Point, every pass
         timeout-minutes: 40
         env:
