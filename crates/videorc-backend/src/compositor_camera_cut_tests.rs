@@ -412,6 +412,32 @@ fn a_cut_in_picture_in_picture_takes_the_main_box_wherever_it_is_in_the_stack() 
     assert_eq!(scene_camera_id(cut.primary()).as_deref(), Some("camera-3"));
 }
 
+#[test]
+fn a_close_up_narrows_the_main_box_and_no_other() {
+    let config = two_camera_config(LayoutPreset::CameraPip, "camera-1", &["camera-2"]).config;
+    let mut layout = config.layout.clone();
+    layout.camera_close_up = Some(videorc_protocol::cameras::CameraCloseUp {
+        zoom_pct: 160,
+        offset_x: 56,
+        offset_y: 0,
+    });
+    let mut wide = crate::scene::scene_from_capture_config(config);
+    // The other camera first in the stack: it is found by what it is, not by
+    // where it is.
+    wide.sources.reverse();
+    assert_eq!(wide.sources.len(), 2);
+    let mut close = wide.clone();
+    crate::camera_close_up::apply_to_scene(&mut close, &layout);
+    for (wide, close) in wide.sources.iter().zip(&close.sources) {
+        assert_eq!(
+            wide.transform != close.transform,
+            is_main_camera_source(wide),
+            "{}",
+            wide.id
+        );
+    }
+}
+
 fn edit(primary: CompositorSceneSnapshot) -> CompositorSourceEdit {
     CompositorSourceEdit {
         auxiliary: Some(primary.clone()),

@@ -415,6 +415,7 @@ pub(crate) mod tests {
         assert!(cut.changed);
         assert_eq!(framings().await, [Some(close), Some(close)]);
         assert_eq!(state.capture_recovery_camera_mutation_epoch(), recovery);
+        assert!(state.cameras.is_main(&entries[0]));
         let again = cut_to(&state, &first, Some(close)).await.unwrap();
         assert!(!again.changed && again.scene_revision == cut.scene_revision);
 
