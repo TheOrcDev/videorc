@@ -128,6 +128,9 @@ pub fn in_the_room(name: &str) -> String {
     format!("{name} is in the talk show")
 }
 
+/// A switch in Ready cameras the backend never took.
+pub const COULDNT_CHANGE_READY: &str = "Couldn't change the ready cameras";
+
 pub fn couldnt_change_background(name: Option<&str>) -> String {
     match name {
         Some(name) => format!("Couldn't change {name}'s background"),

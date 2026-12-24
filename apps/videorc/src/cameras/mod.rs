@@ -118,11 +118,8 @@ impl CamerasController {
     pub fn set_ready(&self, id: &str, ready: bool) {
         let ids = ready_ids_after(&self.entries, id, ready);
         let studio = self.studio.clone();
-        self.runtime.spawn(async move {
-            if let Err(error) = studio.set_ready_cameras(&ids).await {
-                eprintln!("[videorc-app] Ready cameras: {error}");
-            }
-        });
+        self.runtime
+            .spawn(async move { studio.choose_ready_cameras(&ids).await });
     }
 
     pub fn strip(&self) -> StripView {

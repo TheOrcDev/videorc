@@ -637,7 +637,8 @@ links home.
   there is the camera of every scene (plan 231 D9; a scene decides only
   whether, where and in what shape it shows). With two or more (plan 279,
   owner 2026-12-23) each scene remembers its own camera, Sources → Camera
-  gains the Ready cameras list (a switch and a reason line per camera), the
+  gains the Ready cameras list (a switch and a reason line per camera; it
+  shows once a second camera is connected), the
   Studio gains the Cameras strip under the Preview (small live pictures, a
   bright frame and "On stream" on the one viewers see), and the Scene page
   gains Two cameras and, in Freeform, Add camera. With one camera none of

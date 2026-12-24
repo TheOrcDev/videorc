@@ -122,7 +122,8 @@ fn row(
         .into_any_element()
 }
 
-/// The section, or none while the backend has said nothing about cameras.
+/// The section, or none with fewer than two cameras: there is nothing to cut
+/// to, and nothing about several cameras shows.
 /// `set_keys` opens Settings → Shortcuts from the page it sits on.
 pub fn section(
     set_keys: impl Fn(&mut Window, &mut App) + 'static,
@@ -132,7 +133,7 @@ pub fn section(
     let entity = super::controller(cx)?;
     let controller = entity.read(cx);
     let view = controller.ready();
-    if view.rows.is_empty() {
+    if view.rows.len() < 2 {
         return None;
     }
     let mut list = GroupedList::new();

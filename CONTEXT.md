@@ -360,9 +360,9 @@ _Avoid_: cam, webcam
 
 **Ready camera**:
 A camera Videorc keeps open so the streamer can cut to it at once, up to four
-(plan 279). Sources → Camera → Ready cameras is its home. Its light stays on
-even while viewers don't see it. With one ready camera nothing about several
-cameras shows anywhere.
+(plan 279). Sources → Camera → Ready cameras is its home; the list shows from
+the second camera on. Its light stays on even while viewers don't see it.
+With one ready camera nothing else about several cameras shows anywhere.
 _Avoid_: standby camera, hot camera, camera pool (in copy), input
 
 **Main camera**:

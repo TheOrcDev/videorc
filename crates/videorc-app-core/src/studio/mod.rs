@@ -1966,6 +1966,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.connection = Connection::Connected {
                         pid: connection.pid,
                     };
+                    inner.scenes.switch.follow_backend(connection.pid);
                     inner.bootstrapped = false;
                     // #2786: this backend's bootstrap reconciles again.
                     inner.sources.working_sources_reconciled = false;

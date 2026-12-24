@@ -14,6 +14,7 @@ import {
   layoutPresetNeedsScreen,
   normalizeLayoutSettings,
   normalizeSourceVisibility,
+  storedLayoutPreset,
   wantedSourceSelection
 } from './capture'
 import { BUILTIN_LAYOUTS } from './layout-framing-memory'
@@ -311,7 +312,7 @@ export function normalizeSceneVisual(raw: unknown): SceneVisual {
   const data = raw as SceneVisual
   if (
     !data.layout ||
-    !BUILTIN_LAYOUTS.some(({ id }) => id === data.layout.layoutPreset) ||
+    !BUILTIN_LAYOUTS.some(({ id }) => id === storedLayoutPreset(data.layout.layoutPreset)) ||
     !data.sources ||
     typeof data.sources !== 'object'
   )

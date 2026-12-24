@@ -152,7 +152,7 @@ impl Strip {
         let pressable = camera.can_cut || camera.on_stream;
         let mut card = MediaCard::new(id)
             .selected(camera.on_stream)
-            .accessibility_label(if pressable {
+            .accessibility_label(if camera.can_cut {
                 copy::cut_to(&camera.name)
             } else {
                 camera.name.clone()

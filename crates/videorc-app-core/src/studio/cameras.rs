@@ -56,6 +56,7 @@ const READY_RETRY_WAITS: [Duration; 2] = [Duration::from_millis(250), Duration::
 const READY_RETRY_LIMIT: Duration = Duration::from_secs(5);
 
 const BACKGROUND_TOAST_ID: &str = "camera-background";
+const READY_TOAST_ID: &str = "ready-cameras";
 
 /// A cut that didn't happen.
 #[derive(Debug, Clone, PartialEq)]
@@ -298,12 +299,15 @@ impl Inner {
     /// The cameras kept ready now, the main one among them. Empty with fewer
     /// than two.
     pub(super) fn cameras_ready_now(&self) -> Vec<String> {
+        self.cameras_ready_with(text(&self.capture.config["sources"], "cameraId"))
+    }
+
+    /// [`Self::cameras_ready_now`] with `main` as the main camera.
+    pub(super) fn cameras_ready_with(&self, main: Option<&str>) -> Vec<String> {
         let settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
         list_to_send(
             &ids_of(&saved_ready(&settings)),
-            self.capture.config["sources"]["cameraId"]
-                .as_str()
-                .filter(|id| !id.is_empty()),
+            main.filter(|id| !id.is_empty()),
         )
         .unwrap_or_default()
     }
@@ -320,17 +324,22 @@ impl Inner {
 }
 
 impl Inner {
+    /// A camera as a scene remembers it.
+    fn camera_by_id(&self, id: &str) -> SceneCamera {
+        SceneCamera {
+            id: id.to_string(),
+            name: ids::connected(&self.sources.devices.devices, id)
+                .map(|device| device.name.clone())
+                .or_else(|| self.saved_camera_name(id)),
+        }
+    }
+
     /// The scene on stream remembers `second` beside its main camera.
     fn remember_second_camera(&mut self, second: &str, now: &str) {
         let Some(main) = SceneCamera::of_sources(&self.capture.config["sources"]) else {
             return;
         };
-        let second = SceneCamera {
-            id: second.to_string(),
-            name: ids::connected(&self.sources.devices.devices, second)
-                .map(|device| device.name.clone())
-                .or_else(|| self.saved_camera_name(second)),
-        };
+        let second = self.camera_by_id(second);
         let library = self
             .scenes
             .state
@@ -606,28 +615,55 @@ impl<B: StudioBackend> Studio<B> {
         {
             return Err(error);
         }
-        self.request_ready_cameras().await
+        self.request_ready_cameras_again().await
+    }
+
+    /// The streamer's own change of the list. One that the backend never took
+    /// is said, or the switch would say ready for a camera that isn't.
+    pub async fn choose_ready_cameras(&self, ids: &[String]) {
+        let Err(error) = self.set_ready_cameras(ids).await else {
+            return;
+        };
+        self.config.logger.warn(format!(
+            "Studio: the ready cameras weren't changed: {} ({})",
+            error.message, error.code
+        ));
+        // A backend that is away gets the list when it is back.
+        if matches!(self.lock().connection, super::Connection::Connected { .. }) {
+            self.post(vec![NoticeCommand::Show(
+                ToastRequest::error(copy::COULDNT_CHANGE_READY)
+                    .id(READY_TOAST_ID)
+                    .description(super::live_sources::copy::TRY_AGAIN)
+                    .finish(),
+            )]);
+        }
     }
 
     /// The saved list again: for a backend that has just started, and after a
     /// background changed, which a camera that is only ready hears of nowhere
-    /// else. So a request that fails is tried again before it is given up. A
-    /// backend that is away gets the list when it is back.
+    /// else. Nothing with one camera.
     pub(super) async fn send_ready_cameras(&self) -> Result<(), RpcError> {
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            if inner.cameras_ready_now().is_empty() {
+                return Ok(());
+            }
+        }
+        self.request_ready_cameras_again().await.map(|_| ())
+    }
+
+    /// The list as it is saved. One that fails goes out again before it is
+    /// given up; a backend that is away gets it when it is back.
+    async fn request_ready_cameras_again(&self) -> Result<CamerasStatus, RpcError> {
         let mut waits = READY_RETRY_WAITS.iter();
         let began = tokio::time::Instant::now();
         loop {
-            let connected = {
-                let mut guard = self.lock();
-                let inner = &mut *guard;
-                inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-                if inner.cameras_ready_now().is_empty() {
-                    return Ok(());
-                }
-                matches!(inner.connection, super::Connection::Connected { .. })
-            };
-            let Err(error) = self.request_ready_cameras().await else {
-                return Ok(());
+            let connected = matches!(self.lock().connection, super::Connection::Connected { .. });
+            let error = match self.request_ready_cameras().await {
+                Ok(status) => return Ok(status),
+                Err(error) => error,
             };
             self.config.logger.warn(format!(
                 "Studio: the ready cameras weren't sent: {} ({})",
@@ -805,19 +841,30 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// A camera picked in Sources or the Studio, once it is the camera: the
-    /// scene on stream remembers it, and it joins the ready list, or a cut
-    /// away from it would close it. Nothing with one camera, as always.
-    pub(super) async fn camera_was_picked(&self, previous: Option<SceneCamera>) {
+    /// scene it was picked in remembers it, and it joins the ready list, or a
+    /// cut away from it would close it. Nothing with one camera, as always.
+    pub(super) async fn camera_was_picked(
+        &self,
+        picked: SceneCamera,
+        scene: Option<String>,
+        previous: Option<SceneCamera>,
+    ) {
         let joins = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            let Some(picked) = SceneCamera::of_sources(&inner.capture.config["sources"]) else {
-                return;
-            };
-            let now = (self.config.clock)();
-            inner.remember_scene_camera(previous.as_ref(), &picked, &now);
-            let ready = inner.cameras_ready_now();
+            // A pick made while a scene was going on is that scene's.
+            let shown = inner.scene_shown().or(inner.scenes.on_stream.clone());
+            let scene = scene.or(shown.clone());
+            // A cut or another pick in the same scene since then is newer. A
+            // scene that went on since then has its own camera.
+            let newer = text(&inner.capture.config["sources"], "cameraId") != Some(&picked.id)
+                && shown == scene;
+            if let Some(scene) = scene.filter(|_| !newer) {
+                let now = (self.config.clock)();
+                inner.remember_scene_camera(&scene, previous.as_ref(), &picked, &now);
+            }
+            let ready = inner.cameras_ready_with(Some(&picked.id));
             let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
             (!ready.is_empty() && ready != ids_of(&saved_ready(&settings))).then_some(ready)
         };
@@ -985,22 +1032,29 @@ impl<B: StudioBackend> Studio<B> {
         let now = (self.config.clock)();
         let mut guard = self.lock();
         let inner = &mut *guard;
-        // A scene or layout committed after the cut already named its camera.
-        if inner.scenes.switch.committed_revision() > cut.scene_revision {
-            return;
-        }
         inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        let previous = inner.camera_shown_before(cut.scene_revision);
         let mut next = inner.capture.config.clone();
-        let previous = SceneCamera::of_sources(&next["sources"]);
         let camera = |sources: &Value| SceneCamera {
             id: camera_id.to_string(),
             name: SceneCamera::of_sources(sources).and_then(|camera| camera.name),
         };
+        // A scene or layout committed after the cut already named the camera
+        // the settings go on with. The scene of the cut still remembers it.
+        if inner.scenes.switch.committed_revision() > cut.scene_revision {
+            let camera = inner.camera_by_id(camera_id);
+            inner.remember_cut(cut.scene_revision, camera, previous, &now);
+            return;
+        }
         if next["sources"]["cameraId"] == camera_id {
+            // The settings may lag behind a scene that is going on: that one
+            // named another camera.
+            let camera = camera(&next["sources"]);
             inner.scenes.switch.last_cut = Some(LastCut {
                 revision: cut.scene_revision,
-                camera: camera(&next["sources"]),
+                camera: camera.clone(),
             });
+            inner.remember_cut(cut.scene_revision, camera, previous, &now);
             return;
         }
         let picked = build_camera_sources(
@@ -1031,7 +1085,7 @@ impl<B: StudioBackend> Studio<B> {
             // As a confirmed live switch: this window follows what runs.
             Err(_) => inner.capture.replace_config(next),
         }
-        inner.remember_scene_camera(previous.as_ref(), &camera, &now);
+        inner.remember_cut(cut.scene_revision, camera, previous, &now);
     }
 }
 

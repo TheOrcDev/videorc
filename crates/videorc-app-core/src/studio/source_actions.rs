@@ -177,10 +177,11 @@ impl<B: StudioBackend> Studio<B> {
         kind: SourceKind,
         device_id: Option<&str>,
     ) -> Result<(), String> {
-        let (previous, picked) = {
+        let (scene, previous, picked) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             let current = working_sources(inner);
+            let scene = inner.scene_shown();
             let previous = SceneCamera::of_sources(&current);
             let devices = &inner.sources.devices.devices;
             let picked = match kind {
@@ -203,11 +204,13 @@ impl<B: StudioBackend> Studio<B> {
                     device_id,
                 ),
             };
-            (previous, picked)
+            (scene, previous, picked)
         };
+        let camera = SceneCamera::of_sources(&picked)
+            .filter(|_| kind == SourceKind::Camera && device_id.is_some());
         self.switch_source_device_live(kind, picked).await?;
-        if kind == SourceKind::Camera && device_id.is_some() {
-            self.camera_was_picked(previous).await;
+        if let Some(camera) = camera {
+            self.camera_was_picked(camera, scene, previous).await;
         }
         Ok(())
     }

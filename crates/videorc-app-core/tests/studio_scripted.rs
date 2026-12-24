@@ -4064,6 +4064,98 @@ async fn a_commit_from_after_a_cut_has_the_scenes_camera() {
     assert_eq!(camera_in_use(&studio), "camera:1");
 }
 
+/// A restarted backend counts its scenes from the start again: a cut there is
+/// not older than the last scene of the one before.
+#[tokio::test]
+async fn a_cut_after_the_backend_restarted_is_kept() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    backend.with(|script| script.scene_revision = 40);
+    assert!(apply(&studio, "default-camera-only").await);
+    backend.with(|script| script.scene_revision = 1);
+    let BackendEvent::Ready(mut connection) = ready() else {
+        unreachable!()
+    };
+    connection.pid += 1;
+    studio.handle_event(BackendEvent::Ready(connection)).await;
+    studio.cut_to_camera("camera:2").await.unwrap();
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    assert_eq!(
+        stored_scene(&backend, "default-camera-only").unwrap()["cameras"][0]["id"],
+        "camera:2"
+    );
+    // And a scene there is not older than a cut of the one before.
+    backend.with(|script| script.scene_revision = 80);
+    studio.cut_to_camera("camera:1").await.unwrap();
+    studio.cut_to_camera("camera:2").await.unwrap();
+    backend.with(|script| script.scene_revision = 1);
+    let BackendEvent::Ready(mut connection) = ready() else {
+        unreachable!()
+    };
+    connection.pid += 2;
+    studio.handle_event(BackendEvent::Ready(connection)).await;
+    assert!(apply(&studio, "default-screen-camera").await);
+    assert_eq!(camera_in_use(&studio), "camera:1");
+}
+
+/// The settings name a cut's camera already when the scene that is going on
+/// has another: that scene still remembers the cut.
+#[tokio::test]
+async fn a_cut_in_a_scene_that_is_going_on_is_that_scenes() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.cut_to_camera("camera:2").await.unwrap();
+    let cameras = |id: &str| stored_scene(&backend, id).unwrap()["cameras"][0]["id"].clone();
+    assert_eq!(cameras("default-camera-only"), "camera:2");
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.apply_gate = Some(gate.clone()));
+    let switching = {
+        let studio = studio.clone();
+        tokio::spawn(async move { apply(&studio, "default-screen-camera").await })
+    };
+    eventually("the switch is sent", || {
+        studio.snapshot().scenes.transaction_pending
+    })
+    .await;
+    // The backend took the scene, with camera 1, and then the cut.
+    let taken = backend.script.lock().unwrap().scene_revision;
+    backend.with(|script| script.scene_revision = taken + 30);
+    studio.cut_to_camera("camera:2").await.unwrap();
+    backend.with(|script| script.scene_revision = taken);
+    gate.add_permits(1);
+    assert!(switching.await.unwrap());
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    eventually("the scene remembers it", || {
+        cameras("default-screen-camera") == "camera:2"
+    })
+    .await;
+}
+
+/// A switch in Ready cameras: tried again like the list at a start, and said
+/// when it can't.
+#[tokio::test(start_paused = true)]
+async fn a_change_of_the_ready_cameras_never_fails_without_a_word() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let mut notices = studio.notices();
+    let lists = || backend.script.lock().unwrap().ready_lists.len();
+    let before = lists();
+    let kept = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    backend.with(|script| script.ready_refusals = 1);
+    studio
+        .choose_ready_cameras(&kept(&["camera:1", "camera:2", "camera:3"]))
+        .await;
+    assert_eq!(lists(), before + 2);
+    assert!(said(&mut notices).is_empty());
+    // Down to one camera too: the others would stay open.
+    backend.with(|script| script.ready_refusals = 9);
+    studio.choose_ready_cameras(&kept(&["camera:1"])).await;
+    assert_eq!(lists(), before + 5);
+    let titles: Vec<String> = said(&mut notices)
+        .into_iter()
+        .map(|(title, _)| title)
+        .collect();
+    assert_eq!(titles, ["Couldn't change the ready cameras"]);
+}
+
 /// A picture that is deleted leaves a camera that is only ready too, not just
 /// the main one.
 #[tokio::test]

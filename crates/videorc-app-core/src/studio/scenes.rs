@@ -472,26 +472,20 @@ impl Inner {
             .sources_for(scene, &state.library)
     }
 
-    /// Plan 279: the scene on stream remembers a camera the streamer cut to
-    /// or picked, while two or more are ready.
+    /// Plan 279: a scene remembers a camera the streamer cut to or picked,
+    /// while two or more are ready. True when it was written.
     pub(super) fn remember_scene_camera(
         &mut self,
+        id: &str,
         previous: Option<&SceneCamera>,
         picked: &SceneCamera,
         now: &str,
-    ) {
-        let ready = self.cameras_ready_now();
-        let library = self
-            .scenes
-            .state
-            .as_ref()
-            .zip(self.scenes.on_stream.as_deref())
-            .and_then(|(state, id)| {
-                remember_scene_camera(&state.library, id, previous, picked, &ready, now)
-            });
-        if let Some(library) = library {
-            self.write_library(library, false);
-        }
+    ) -> bool {
+        let ready = self.cameras_ready_with(Some(&picked.id));
+        let library = self.scenes.state.as_ref().and_then(|state| {
+            remember_scene_camera(&state.library, id, previous, picked, &ready, now)
+        });
+        library.is_some_and(|library| self.write_library(library, false))
     }
 
     /// A stored scene, as it is now (`stored(id)`).
