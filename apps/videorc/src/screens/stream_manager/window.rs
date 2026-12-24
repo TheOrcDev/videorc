@@ -52,7 +52,7 @@ use super::layout::{
     right_pane_width, sidekick_dot, sidekick_dot_label, slot, tabs, unseen_badge,
 };
 use super::panes::{PaneKey, Panes, composer_available, key_runs};
-use super::person_card::PersonCardHost;
+use super::person_card::{PersonCardHost, PersonCardTarget};
 use super::rows::OnPerson;
 use videorc_app_core::stream_manager::activity::{
     ActivityItem, StreamFollows, activity_items, chat_per_minute, follows_this_stream,
@@ -230,6 +230,19 @@ pub fn toggle(cx: &mut App) {
 /// Brings the window forward, opening it first when it is closed.
 pub fn show(cx: &mut App) {
     show_at(None, true, cx);
+}
+
+/// About a viewer, from the Studio's chat: the window comes forward with
+/// their card open, on "Same person as…" when `start_in_link`.
+pub fn show_person(target: PersonCardTarget, start_in_link: bool, cx: &mut App) {
+    show(cx);
+    let Some(window) = cx.global::<Open>().window else {
+        return;
+    };
+    let _ = window.update(cx, |sm, window, cx| {
+        sm.person_card
+            .update(cx, |card, cx| card.open(target, start_in_link, window, cx));
+    });
 }
 
 fn show_at(target: Option<gpui::Bounds<gpui::Pixels>>, focus: bool, cx: &mut App) {

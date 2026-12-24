@@ -43,7 +43,7 @@ use videorc_kit::{
 };
 
 use super::person_card::PersonCardTarget;
-use crate::screens::chat_media::{self, Picture};
+use crate::screens::chat_media::{self, BodyExtras, Picture};
 
 /// Person-menu words (Electron `ChatPersonMenu`).
 const SAME_PERSON: &str = "Same person as…";
@@ -77,6 +77,27 @@ pub(super) struct RowCallbacks {
     pub on_select: OnSelectRow,
     pub on_person: OnPerson,
     pub on_mark_as_bot: OnMarkAsBot,
+}
+
+/// What a link's right-click menu runs, in the Stream Manager's chat and in
+/// the Studio's.
+#[derive(Clone)]
+pub(crate) struct LinkMenuCallbacks {
+    pub on_open_link: OnOpenLink,
+    pub on_copy: OnCopy,
+    pub on_person: OnPerson,
+    pub on_mark_as_bot: OnMarkAsBot,
+}
+
+impl RowCallbacks {
+    fn link_menu(&self) -> LinkMenuCallbacks {
+        LinkMenuCallbacks {
+            on_open_link: self.on_open_link.clone(),
+            on_copy: self.on_copy.clone(),
+            on_person: self.on_person.clone(),
+            on_mark_as_bot: self.on_mark_as_bot.clone(),
+        }
+    }
 }
 
 fn menu_icon(name: &'static str) -> IconName {
@@ -117,11 +138,7 @@ pub(super) fn chat_row(
     view.mark = mark;
     let highlightable = view.row.highlightable;
     let person = chat_row_person(message);
-    let person_target = person.as_ref().map(|p| PersonCardTarget {
-        platform: p.platform.clone(),
-        author_id: p.author_id.clone(),
-        name: p.name.clone(),
-    });
+    let person_target = person.as_ref().map(PersonCardTarget::of);
     let blocked = remove_from_chat_blocked_reason(message, providers);
     let eligible_for_removal = live && remove_from_chat_available(message, operation, requesting);
     let available = eligible_for_removal && blocked.is_none();
@@ -251,7 +268,7 @@ pub(super) fn chat_row(
     let Some(target) = person_target else {
         return row.into_any_element();
     };
-    let callbacks = callbacks.clone();
+    let callbacks = callbacks.link_menu();
 
     ContextMenu::new(
         SharedString::from(format!("chat-person-{}", view.row.id)),
@@ -263,7 +280,7 @@ pub(super) fn chat_row(
 
 /// The person's part of a row's right-click menu, added to `menu`: the whole
 /// menu beside a link, and what follows the link's part on one.
-fn person_part(menu: Menu, target: PersonCardTarget, callbacks: &RowCallbacks) -> Menu {
+fn person_part(menu: Menu, target: PersonCardTarget, callbacks: &LinkMenuCallbacks) -> Menu {
     let on_person = callbacks.on_person.clone();
     let on_mark_as_bot = callbacks.on_mark_as_bot.clone();
     let x = target.platform == "x";
@@ -296,7 +313,11 @@ fn person_part(menu: Menu, target: PersonCardTarget, callbacks: &RowCallbacks) -
 /// (`comment-row.tsx`'s `ChatLink`, plan 151 D10), then the person's part
 /// under a line. Electron shows the link's part alone; the owner asked for
 /// both in one menu (2026-12-24). A left click on the link stays the row's.
-fn link_menu(link: &ChatLink, person: Option<&PersonCardTarget>, callbacks: &RowCallbacks) -> Menu {
+fn link_menu(
+    link: &ChatLink,
+    person: Option<&PersonCardTarget>,
+    callbacks: &LinkMenuCallbacks,
+) -> Menu {
     let open = callbacks.on_open_link.clone();
     let copy = callbacks.on_copy.clone();
     let open_href = link.href.clone();
@@ -316,6 +337,24 @@ fn link_menu(link: &ChatLink, person: Option<&PersonCardTarget>, callbacks: &Row
     match person {
         Some(target) => person_part(menu.separator(), target.clone(), callbacks),
         None => menu,
+    }
+}
+
+/// Puts [`link_menu`] around each link of the row `row_id` (`chat_media`'s
+/// [`LinkMenu`](chat_media::LinkMenu)).
+pub(crate) fn with_link_menu(
+    row_id: &str,
+    person: Option<&PersonCardTarget>,
+    callbacks: LinkMenuCallbacks,
+) -> impl Fn(usize, &ChatLink, AnyElement) -> AnyElement + use<> {
+    let row_id = row_id.to_string();
+    let person = person.cloned();
+    move |index, link, words| {
+        let key = format!("chat-link-{row_id}-{index}");
+        let (link, person, callbacks) = (link.clone(), person.clone(), callbacks.clone());
+        ContextMenu::new(SharedString::from(key), words)
+            .menu(move |_, _| link_menu(&link, person.as_ref(), &callbacks))
+            .into_any_element()
     }
 }
 
@@ -368,15 +407,7 @@ fn row_body(
     person: Option<&PersonCardTarget>,
     callbacks: &RowCallbacks,
 ) -> AnyElement {
-    let with_link_menu = |index: usize, link: &ChatLink, words: AnyElement| {
-        let key = format!("chat-link-{}-{index}", view.row.id);
-        let link = link.clone();
-        let person = person.cloned();
-        let callbacks = callbacks.clone();
-        ContextMenu::new(SharedString::from(key), words)
-            .menu(move |_, _| link_menu(&link, person.as_ref(), &callbacks))
-            .into_any_element()
-    };
+    let with_link_menu = with_link_menu(&view.row.id, person, callbacks.link_menu());
     let observe = |url: &str, slot, element| {
         painted_images.observe(&view.row.id, slot, pictures.get(url), element)
     };
@@ -509,8 +540,11 @@ fn row_body(
                     pictures,
                     15.,
                     96.,
-                    Some(&observe),
-                    Some(&with_link_menu),
+                    BodyExtras {
+                        observer: Some(&observe),
+                        link_menu: Some(&with_link_menu),
+                        ..BodyExtras::default()
+                    },
                 )),
         )
         .into_any_element()

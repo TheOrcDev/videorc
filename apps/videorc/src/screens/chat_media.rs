@@ -12,6 +12,7 @@ use videorc_app_core::chat::images::{self, ImageKind};
 use videorc_app_core::stream_manager::links::ChatLink;
 use videorc_app_core::stream_manager::rows::{Gif, Piece};
 use videorc_kit::badge::{Badge, BadgeVariant};
+use videorc_kit::tooltip::tooltip;
 
 /// A cached chat picture: loading, ready, or refused.
 #[derive(Clone)]
@@ -256,8 +257,9 @@ pub fn cache_kind_for_url(url: &str, as_gif: bool) -> &'static str {
     }
 }
 
-/// Emote / GIF / text pieces for a chat row (Electron `CommentMessageBody`).
-pub fn message_body(
+/// [`message_body_observed`] with nothing around the pieces.
+#[cfg(test)]
+fn message_body(
     pieces: &[Piece],
     gifs: &[Gif],
     pictures: &HashMap<String, Picture>,
@@ -265,7 +267,14 @@ pub fn message_body(
     // Studio compact = 64 px GIF slot; Stream Manager comfortable = 96 px.
     gif_height_px: f32,
 ) -> AnyElement {
-    message_body_observed(pieces, gifs, pictures, text_px, gif_height_px, None, None)
+    message_body_observed(
+        pieces,
+        gifs,
+        pictures,
+        text_px,
+        gif_height_px,
+        BodyExtras::default(),
+    )
 }
 
 pub type ImageObserver<'a> = dyn Fn(&str, &'static str, AnyElement) -> AnyElement + 'a;
@@ -274,22 +283,65 @@ pub type ImageObserver<'a> = dyn Fn(&str, &'static str, AnyElement) -> AnyElemen
 /// place in the message.
 pub type LinkMenu<'a> = dyn Fn(usize, &ChatLink, AnyElement) -> AnyElement + 'a;
 
+/// What a row adds to its message's pieces.
+#[derive(Default)]
+pub struct BodyExtras<'a> {
+    /// Drawn before the first piece, in the same wrapping line: the Studio's
+    /// name ([`lead_words`]).
+    pub lead: Vec<AnyElement>,
+    pub observer: Option<&'a ImageObserver<'a>>,
+    pub link_menu: Option<&'a LinkMenu<'a>>,
+}
+
+/// A tooltip never fills the screen with one address.
+const LINK_HINT_CHARS: usize = 300;
+
+/// A link's whole address, for the pointer resting on it (`ChatLink`'s
+/// `title`). The start says where it goes, so a very long one ends in "…".
+fn link_hint(href: &str) -> String {
+    match href.char_indices().nth(LINK_HINT_CHARS) {
+        Some((cut, _)) => format!("{}…", &href[..cut]),
+        None => href.to_string(),
+    }
+}
+
+/// `text` word by word, as the pieces are drawn, each word styled.
+pub fn lead_words(
+    text: &str,
+    text_px: f32,
+    style: impl Fn(gpui::Div) -> gpui::Div,
+) -> Vec<AnyElement> {
+    words(text)
+        .map(|word| style(word_div(word, text_px).line_height(px(text_px + 5.))).into_any_element())
+        .collect()
+}
+
+/// Emote / GIF / text pieces for a chat row (Electron `CommentMessageBody`).
 pub fn message_body_observed(
     pieces: &[Piece],
     gifs: &[Gif],
     pictures: &HashMap<String, Picture>,
     text_px: f32,
     gif_height_px: f32,
-    observer: Option<&ImageObserver<'_>>,
-    link_menu: Option<&LinkMenu<'_>>,
+    extras: BodyExtras<'_>,
 ) -> AnyElement {
+    let BodyExtras {
+        lead,
+        observer,
+        link_menu,
+    } = extras;
     // Text and links go in word by word (#2942): one flex item per piece is
     // laid out at its one-line width and runs off the row, while words wrap
     // the way inline text does, with emotes and links kept in the same line.
     // The 2 px between pieces is a spacer rather than a gap, so a wrapped
     // paragraph keeps its line height and the words of one piece sit as
     // close as they would in a single run.
-    let mut line = div().flex().flex_wrap().items_end().min_w(px(0.));
+    let mut line = div()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .min_w(px(0.))
+        .children(lead);
     for (index, piece) in pieces.iter().enumerate() {
         if index > 0 {
             line = line.child(div().flex_none().w(px(2.)));
@@ -311,8 +363,10 @@ pub fn message_body_observed(
                         // The menu stands beside the underlined word, not in
                         // it, or its own rows would be underlined too.
                         Some(menu) => div()
+                            .id(("chat-link", index))
                             .min_w(px(0.))
                             .debug_selector(|| format!("chat-link-{index}"))
+                            .tooltip(tooltip(link_hint(&link.href)))
                             .child(menu(index, link, word.into_any_element()))
                             .into_any_element(),
                         None => word.into_any_element(),
@@ -893,6 +947,15 @@ mod tests {
             ],
         );
         assert!(bounds.size.height < px(2. * ONE_LINE), "{bounds:?}");
+    }
+
+    #[test]
+    fn a_very_long_address_is_cut_at_its_end() {
+        assert_eq!(link_hint("https://videorc.com"), "https://videorc.com");
+        let long = format!("https://example.com/{}", "ä".repeat(400));
+        let hint = link_hint(&long);
+        assert_eq!(hint.chars().count(), LINK_HINT_CHARS + 1);
+        assert!(hint.starts_with("https://example.com/ä") && hint.ends_with('…'));
     }
 
     #[test]
