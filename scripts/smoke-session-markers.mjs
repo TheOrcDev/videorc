@@ -299,7 +299,17 @@ try {
   // Explicit captions exercise the other actual provider callback.
   await ask('session.marker.voice.configure', { sessionId, consent: false })
   fake.state.realtimeAvailable = true
-  await ask('captions.start', {})
+  // While its own captions setting is off the app turns captions off again,
+  // and with nobody else on it the stream closes. So the setting starts them,
+  // as a person does.
+  if (gpuiApp) {
+    await command('studio-capture-configure', { config: { captions: { enabled: true } } })
+    await waitFor(
+      () => ask('captions.status.get', {}),
+      (status) => status?.desiredEnabled === true,
+      'The captions setting did not start captions'
+    )
+  } else await ask('captions.start', {})
   await ask('session.marker.voice.configure', { sessionId, consent: true })
   console.log('session markers: realtime voice and consent cancellation')
   fake.state.realtimePartialProgress = true
@@ -315,7 +325,13 @@ try {
   await ask('captions.test.inject-audio', { durationMs: 1000 })
   const timingHold = fake.holdNextRealtimeFinal()
   const timedFinal = fake.emitRealtimeFinal('Sidekick make a marker here for Realtime topic')
-  await timingHold.arrived
+  // Nobody on the stream: say so instead of waiting for ever.
+  await Promise.race([
+    timingHold.arrived,
+    timedFinal.then((reached) => {
+      if (reached === 0) throw new Error('No caption stream is open for the realtime sentence')
+    })
+  ])
   // Deliberate transcription latency, after the provider stamped speech time.
   await pause(3500)
   timingHold.release()
@@ -466,6 +482,9 @@ try {
   assert.equal(edited.marker.atSeconds, selected.atSeconds)
   assert.equal(edited.marker.revision, 2)
   console.log('session markers: real Library viewer repeated original-video seek and rename')
+  // The setting off too, or the next session starts captions by itself.
+  if (gpuiApp)
+    await command('studio-capture-configure', { config: { captions: { enabled: false } } })
   await ask('captions.stop')
   // Livestream with Record off: same local command and durable metadata, no media file.
   const port = Number(process.env.VIDEORC_MARKERS_RTMP_PORT ?? 19889)

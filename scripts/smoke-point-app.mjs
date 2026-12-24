@@ -421,9 +421,12 @@ async function piecesPass() {
   const { realtimeConnections } = fake.state
   fake.state.realtimeAvailable = false
   fake.state.realtimeFailureCode = 'captions-realtime-disabled'
+  // With separate files the session draws in a run of its own, as it does
+  // with a vertical stream: "look at this" once marked nothing there.
   const session = await startSession({
     directory,
-    sources: { testPattern: true, microphoneId: MICROPHONE_ID }
+    sources: { testPattern: true, microphoneId: MICROPHONE_ID },
+    separateFiles: true
   })
   const { hearing: said } = await waitFor(
     () => ask('point.get'),
@@ -787,7 +790,18 @@ async function startSession({
     },
     ...(targets.length > 1
       ? {
-          simulcast: { layout: { ...layout, verticalScreenFraming: 'fit' }, video: VERTICAL_VIDEO }
+          // The vertical stream takes a vertical scene, or the start is refused.
+          simulcast: {
+            layout: {
+              ...layout,
+              layoutPreset:
+                layoutPreset === 'screen-camera'
+                  ? 'vertical-camera-bottom'
+                  : 'vertical-screen-only',
+              verticalScreenFraming: 'fit'
+            },
+            video: VERTICAL_VIDEO
+          }
         }
       : {}),
     replay: { seconds: 60 }
