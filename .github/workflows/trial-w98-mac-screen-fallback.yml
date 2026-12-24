@@ -75,7 +75,7 @@ jobs:
             dir="$RUNNER_TEMP/pr3392-stock-try${attempt}"
             mkdir -p "$dir"
             echo "=== PR #3392 Line 1 (stock 1280x720) attempt $attempt/3 ==="
-            pnpm smoke:smart-scenes -- --out "$dir"
+            node scripts/smoke-smart-scenes-app.mjs --out "$dir"
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
@@ -130,8 +130,8 @@ jobs:
             let s = fs.readFileSync(p, 'utf8');
             const before = s;
             s = s.replaceAll('{ ...placement, width: 1280, height: 720 }', '{ ...placement, width: 960, height: 540 }');
-            s = s.replaceAll('{ x: 40, y: 40 }', '{ x: 20, y: 40 }');
-            s = s.replaceAll('{ x: 200, y: 230 }', '{ x: 50, y: 160 }');
+            s = s.replaceAll('{ x: 40, y: 40 }', '{ x: 20, y: 64 }');
+            s = s.replaceAll('{ x: 200, y: 230 }', '{ x: 50, y: 180 }');
             if (s === before) throw new Error('Expected fixture window dimensions not found');
             fs.writeFileSync(p, s);
           "
@@ -143,7 +143,7 @@ jobs:
             dir="$RUNNER_TEMP/pr3392-960x540-try${attempt}"
             mkdir -p "$dir"
             echo "=== PR #3392 Line 2 (960x540) attempt $attempt/3 ==="
-            pnpm smoke:smart-scenes -- --out "$dir"
+            node scripts/smoke-smart-scenes-app.mjs --out "$dir"
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
@@ -252,7 +252,7 @@ jobs:
             dir="$RUNNER_TEMP/control-stock-try${attempt}"
             mkdir -p "$dir"
             echo "=== Control e6f7489fb Line 1 (stock 1280x720) attempt $attempt/3 ==="
-            pnpm smoke:smart-scenes -- --out "$dir"
+            node scripts/smoke-smart-scenes-app.mjs --out "$dir"
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
@@ -307,8 +307,8 @@ jobs:
             let s = fs.readFileSync(p, 'utf8');
             const before = s;
             s = s.replaceAll('{ ...placement, width: 1280, height: 720 }', '{ ...placement, width: 960, height: 540 }');
-            s = s.replaceAll('{ x: 40, y: 40 }', '{ x: 20, y: 40 }');
-            s = s.replaceAll('{ x: 200, y: 230 }', '{ x: 50, y: 160 }');
+            s = s.replaceAll('{ x: 40, y: 40 }', '{ x: 20, y: 64 }');
+            s = s.replaceAll('{ x: 200, y: 230 }', '{ x: 50, y: 180 }');
             if (s === before) throw new Error('Expected fixture window dimensions not found');
             fs.writeFileSync(p, s);
           "
@@ -320,7 +320,7 @@ jobs:
             dir="$RUNNER_TEMP/control-960x540-try${attempt}"
             mkdir -p "$dir"
             echo "=== Control e6f7489fb Line 2 (960x540) attempt $attempt/3 ==="
-            pnpm smoke:smart-scenes -- --out "$dir"
+            node scripts/smoke-smart-scenes-app.mjs --out "$dir"
             last_rc=$?
             if [[ -f "$dir/smart-scenes-summary.json" ]]; then
               cp "$dir/smart-scenes-summary.json" "$OUT_ROOT/try${attempt}-summary.json"
