@@ -350,6 +350,7 @@ impl<B: StudioBackend> Studio<B> {
             self.start_picked_screen_capture().await;
         } else if kind == SourceKind::Camera {
             self.sync_picked_camera_capture().await;
+            self.follow_camera_off().await;
         }
         // Part 5e (`switchSourceDeviceLive`): the scene editor holds the idle
         // reload, so a screen or camera pick made while it is open loads the
@@ -914,6 +915,7 @@ impl<B: StudioBackend> Studio<B> {
             )
         };
         self.note_session_sources_confirmed(selected).await;
+        self.follow_camera_off().await;
     }
 
     fn toast_switch_failure(&self, failure: &SwitchFailure) {

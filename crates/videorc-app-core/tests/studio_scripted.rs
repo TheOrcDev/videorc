@@ -4498,6 +4498,36 @@ async fn the_main_cameras_blur_never_waits_for_the_ready_list() {
     );
 }
 
+/// Camera Off closes the ready cameras too: the backend hears it with the whole
+/// list, so they are still chosen, and hears again when the camera is back on.
+#[tokio::test]
+async fn camera_off_goes_out_with_the_ready_list() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let sent = || {
+        let mut script = backend.script.lock().unwrap();
+        std::mem::take(&mut script.ready_lists)
+    };
+    sent();
+    for (camera, off) in [(None, json!(true)), (Some("camera:1"), Value::Null)] {
+        studio
+            .select_source_device(SourceKind::Camera, camera)
+            .await
+            .unwrap();
+        let lists = sent();
+        assert_eq!(lists.len(), 1, "{camera:?}");
+        assert_eq!(lists[0]["cameraOff"], off);
+        let ids: Vec<_> = lists[0]["cameras"].as_array().unwrap().iter().collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[1]["cameraId"], "camera:2");
+    }
+    // Another pick tells nobody anything new about Off.
+    studio
+        .select_source_device(SourceKind::Camera, Some("camera:2"))
+        .await
+        .unwrap();
+    assert!(sent().iter().all(|list| list["cameraOff"].is_null()));
+}
+
 /// Two changes at once: the older list never arrives after the newer one.
 #[tokio::test]
 async fn ready_lists_arrive_in_the_order_they_were_made() {
