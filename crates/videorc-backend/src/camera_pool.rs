@@ -508,6 +508,8 @@ impl CameraPool {
             layout.camera_background.as_ref(),
             layout.camera_mirror,
         );
+        // An effect that ends makes room for a camera that waits for one.
+        self.wake();
     }
 
     /// The background `layout` puts on `camera_id`, with an effect the camera
@@ -610,17 +612,18 @@ struct EffectTurns {
 }
 
 impl EffectTurns {
-    fn keep_off(&self, key: &SourceKey) -> bool {
+    /// `key` may be the camera's other id: a claim is the camera's.
+    fn keep_off(&self, pool: &PoolState, key: &SourceKey) -> bool {
         self.claims
             .iter()
-            .any(|(claimed, met)| claimed == key && !met)
+            .any(|(claimed, met)| !met && pool.same_camera(&claimed.id, &key.id))
     }
 
     /// The limit, when it leaves no room for an effect on this camera.
-    fn full_for(&self, key: &SourceKey) -> Option<u32> {
+    fn full_for(&self, pool: &PoolState, key: &SourceKey) -> Option<u32> {
         let met = || self.claims.iter().filter(|(_, met)| *met);
-        (met().count() >= self.limit && !met().any(|(claimed, _)| claimed == key))
-            .then_some(self.limit as u32)
+        let has_one = || met().any(|(claimed, _)| pool.same_camera(&claimed.id, &key.id));
+        (met().count() >= self.limit && !has_one()).then_some(self.limit as u32)
     }
 
     /// As things are: `shown` is on air, the pool's main camera is the main
@@ -782,7 +785,7 @@ pub(crate) async fn keep_running_cameras(
         let Ok((key, _)) = state.cameras.running_entry(&asked).await else {
             continue;
         };
-        if turns.keep_off(&key) {
+        if turns.keep_off(&state.cameras.lock(), &key) {
             continue;
         }
         if !running.contains(&key.id) {
@@ -1025,7 +1028,7 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
         if is_main {
             // The app and capture recovery own the camera on air. One the
             // list keeps while no scene shows it is the keeper's.
-            let wanted = !on_air && !main_is_lent && !turns.keep_off(&key);
+            let wanted = !on_air && !main_is_lent && !turns.keep_off(&pool.lock(), &key);
             if wanted && !view.busy && !view.unplugged {
                 open(state, &key, &camera);
             }
@@ -1054,7 +1057,8 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
             }
             continue;
         }
-        if turns.keep_off(&key) {
+        let kept_off = turns.keep_off(&pool.lock(), &key);
+        if kept_off {
             // On air it keeps its effect until it leaves the scene.
             if view.busy && !on_air && left_scene_at.elapsed() >= LEFT_SCENE_GRACE {
                 close_ready_camera(state, &camera).await;
@@ -1285,7 +1289,8 @@ async fn read_cameras(state: &AppState, used: &CamerasInUse) -> Vec<PoolCameraSt
         } else {
             (camera_state, reason)
         };
-        let kept_off = turns.keep_off(&key) && !view.as_ref().is_some_and(|view| view.busy);
+        let kept_off =
+            turns.keep_off(&entries, &key) && !view.as_ref().is_some_and(|view| view.busy);
         let (camera_state, reason) = if kept_off && !opening {
             let limit = turns.limit as u32;
             let reason = PoolCameraReason::BackgroundLimit { limit };
@@ -1310,7 +1315,7 @@ async fn read_cameras(state: &AppState, used: &CamerasInUse) -> Vec<PoolCameraSt
                 .filter(|_| camera_state == PoolCameraState::Running)
                 .and_then(running_mode),
             full_mode: None,
-            background_limit: turns.full_for(&key),
+            background_limit: turns.full_for(&entries, &key),
             state: camera_state,
             reason,
             main: entries.main_is(&key),
@@ -2053,6 +2058,49 @@ mod tests {
             .await
             .unwrap();
         wait_for(&state, "both running again", |s| running(s) == 2).await;
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// A twin plugged in or out gives a camera another id, while its entry
+    /// keeps the one it was opened under.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_limit_knows_a_camera_by_both_its_ids() {
+        let state = test_state();
+        state.cameras.lock().max_effects = 1;
+        start_preview_camera(state.clone(), show_with_blur(1)).await;
+        set_ready_cameras(&state, ready_with_blur(&[1, 2], &[1]))
+            .await
+            .unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let second = entry(&state, 2);
+        state
+            .cameras
+            .lock()
+            .beside
+            .get_mut(&key(2))
+            .unwrap()
+            .left_scene_at = Instant::now();
+        // Cameras 1 and 2 are now listed as 3 and 4, and 4 is given an effect.
+        state.cameras.test_alias(&key(1).id, &key(3).id);
+        state.cameras.test_alias(&key(2).id, &key(4).id);
+        set_ready_cameras(&state, ready_with_blur(&[3, 4], &[3, 4]))
+            .await
+            .unwrap();
+        assert!(camera_entry_view(&second).await.active);
+        assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&second).await);
+        // While it still runs, no scene brings it, by either id.
+        for id in [2, 4] {
+            let mut scene = show_with_blur(3);
+            scene.sources.cameras = vec![numbered_fixture_device_id(id)];
+            let _ = keep_running_cameras(&state, &mut scene.sources, &scene.layout).await;
+            assert!(scene.sources.cameras.is_empty(), "by id {id}");
+        }
+        // The keeper closes it, and the main camera keeps its own effect.
+        let status = wait_for(&state, "camera 4 off", |s| is_kept_off(s, 4, 1)).await;
+        assert!(!camera_entry_view(&second).await.busy);
+        assert_eq!(of(&status, 3).state, PoolCameraState::Running);
+        assert_eq!(of(&status, 3).background_limit, None);
+        assert_eq!(of(&status, 4).background_limit, Some(1));
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
