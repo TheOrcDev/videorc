@@ -13,6 +13,7 @@
 
 pub mod backend_proof;
 pub mod buddy_pet;
+pub mod camera_timing;
 pub mod cameras;
 pub mod captions;
 pub mod cloud_recording_run;
@@ -356,6 +357,12 @@ pub struct Device {
     /// device and from older backends; never parsed out of `detail`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<bool>,
+    /// Windows displays only, and only `true`: this computer has one monitor
+    /// and never had another, so a screen ID saved before 0.39.14 (a graphics
+    /// adapter and an output's position) can only mean this one. The app then
+    /// rewrites that ID to `id`; without it, it asks for the screen again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_known_display: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Deserialize)]
@@ -1701,6 +1708,50 @@ pub struct ScreenFramesProbeResult {
     pub columns: u32,
     pub rows: u32,
     pub luma: Vec<u8>,
+}
+
+/// `test.cameraFrames.probe` (debug builds with the smoke switch only, plan
+/// 278 F1's camera side): read one open camera for `durationMs` (default
+/// 2000, at most 5000) at up to `hz`, as a vision worker does, and answer
+/// counts and sizes only. Never a picture.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CameraFramesProbeParams {
+    pub hz: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Which open camera; the main one without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraFramesProbeResult {
+    /// The camera was open when the read began. Everything else is zero
+    /// without it.
+    pub open: bool,
+    /// The capture stopped or was replaced before the time was over.
+    pub ended: bool,
+    pub elapsed_ms: u64,
+    /// The frames the outputs draw.
+    pub frames: u64,
+    pub fps: f64,
+    /// Frames the camera published in between that the reader never took.
+    pub skipped: u64,
+    pub raw: u64,
+    pub processed: u64,
+    pub cover: u64,
+    /// The newest frame's size and whether it had no CPU bytes (macOS).
+    pub width: u32,
+    pub height: u32,
+    pub zero_copy: bool,
+    /// Frames whose pixels couldn't be read.
+    pub unreadable: u64,
+    /// The small grey copies from before the background effect.
+    pub grey_frames: u64,
+    pub grey_width: u32,
+    pub grey_height: u32,
 }
 
 /// `test.mlRuntime.probe` (debug builds with the smoke switch only, plan 278
@@ -5856,6 +5907,10 @@ pub struct SessionListItem {
     /// `combined`, `screen` or `camera` (plan 157); absent on ordinary rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_role: Option<String>,
+    /// The camera's name on a `camera` row, when the take has more than one
+    /// (plan 279 M7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
     /// A take that ended early (a crash, a killed backend, a power loss, or a
     /// recording that failed mid-take): `recovered` once its MKV was finalized
     /// to an MP4, `failed` when that did not work. Absent on every other row.
@@ -5866,6 +5921,20 @@ pub struct SessionListItem {
     /// still; the Library shows it with a waveform, not a poster.
     #[serde(default, skip_serializing_if = "is_false")]
     pub voice_only: bool,
+    /// W135: a take's Screen or Camera file that ended before Stop because
+    /// the computer couldn't keep up. `duration_ms` is where it ended. Absent
+    /// on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_early: Option<SeparateFileEndedEarly>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SeparateFileEndedEarly {
+    /// The take's Combined recording ran to its Stop and is saved. False
+    /// while it still records or saves, when it was interrupted or failed,
+    /// and when it is no longer in the Library.
+    pub main_recording_complete: bool,
 }
 
 /// Progress of a background recording finalization job.
@@ -8954,5 +9023,90 @@ mod ring_light_capture_fixture {
         let device: Device = serde_json::from_value(screen.clone()).unwrap();
         assert_eq!(device.builtin, None);
         assert_eq!(serde_json::to_value(&device).unwrap(), screen);
+    }
+}
+
+#[cfg(test)]
+mod session_list_fixture {
+    use super::*;
+
+    const FIXTURE: &str = include_str!("../../../protocol-fixtures/session-list.json");
+
+    /// The Electron app refuses the whole Library when a row carries a field
+    /// it doesn't know (W137, `voiceOnly`). This row names every field on
+    /// purpose, with no `..`: a new one doesn't compile until it is here, and
+    /// then the shared file, which the Electron contract test reads, needs it.
+    #[test]
+    fn session_list_row_with_every_field_matches_the_shared_file() {
+        let text = |value: &str| Some(value.to_string());
+        let row = SessionListItem {
+            id: "session-every-field".to_string(),
+            title: "Every field".to_string(),
+            started_at: "2026-12-24T09:00:00Z".to_string(),
+            ended_at: text("2026-12-24T09:01:00Z"),
+            status: "completed".to_string(),
+            mode: "record".to_string(),
+            output_path: text("recordings/every-field.mkv"),
+            mp4_path: text("recordings/every-field.mp4"),
+            stream_preset: text("youtube-1080p30"),
+            container: text("mkv"),
+            duration_ms: Some(60_000),
+            file_size_bytes: Some(1_048_576),
+            scene_label: text("Voice only"),
+            quality_status: Some(GateStatus::NotHundredPercent {
+                path: "recordings/every-field.mp4".to_string(),
+                reasons: vec!["A reason".to_string()],
+                needs_attention: true,
+                sampled: true,
+            }),
+            health_event_count: 1,
+            session_log_count: 2,
+            ai_artifact_count: 3,
+            ready_ai_artifact_kinds: vec![
+                AiArtifactKind::AudioExtract,
+                AiArtifactKind::Transcript,
+                AiArtifactKind::TitleDescription,
+                AiArtifactKind::Summary,
+                AiArtifactKind::Chapters,
+                AiArtifactKind::Highlights,
+                AiArtifactKind::SocialPosts,
+                AiArtifactKind::SmartZoom,
+                AiArtifactKind::NoiseCleanup,
+                AiArtifactKind::SilenceRemoval,
+                AiArtifactKind::HealthAssistant,
+            ],
+            comment_count: 4,
+            derived_from_session_id: text("session-source"),
+            source_title: text("Source"),
+            processing_kind: text("noise-cleanup"),
+            clean_cut_of_session_id: text("session-source"),
+            clean_cut_mode: text("condensed"),
+            finalization_state: Some(RecordingFinalizationState::Finalizing),
+            finalization_progress_percent: Some(42),
+            finalization_error: text("An error"),
+            take_id: text("session-take"),
+            recording_role: text("combined"),
+            source_label: text("Desk camera"),
+            interruption_recovery: text("recovered"),
+            voice_only: true,
+            ended_early: Some(SeparateFileEndedEarly {
+                main_recording_complete: true,
+            }),
+        };
+        let shared: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        assert_eq!(serde_json::to_value(&row).unwrap(), shared["everyField"]);
+        // An empty field is left out of the JSON, so one added here as `None`
+        // would pass above. `Debug` names them all.
+        let debug = format!("{row:#?}");
+        let fields = debug
+            .lines()
+            .filter(|line| line.starts_with("    ") && !line.starts_with("     "))
+            .filter(|line| line.contains(": "))
+            .count();
+        assert_eq!(
+            shared["everyField"].as_object().unwrap().len(),
+            fields,
+            "give the new field a value here and in the shared file"
+        );
     }
 }

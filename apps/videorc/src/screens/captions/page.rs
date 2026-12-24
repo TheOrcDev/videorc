@@ -306,6 +306,7 @@ impl CaptionsPanel {
             platform: feed::platform(),
             microphone_device: microphone.as_deref(),
             placement_bottom: placement,
+            stop_overdue: feed.stop_overdue(),
         });
         let upgrade = match gate {
             EntitlementGate::Locked {
@@ -564,6 +565,18 @@ impl CaptionsPanel {
         switch_row = switch_row.child(trailing);
         fields.push(SettingsGroup::new().row(switch_row).into_any_element());
 
+        if view.still_on {
+            fields.push(
+                Alert::new("captions-still-on")
+                    .variant(AlertVariant::Warning)
+                    .title(c::STILL_ON_TITLE)
+                    .description(static_text_with_id(
+                        "captions-still-on-detail",
+                        c::STILL_ON_DETAIL,
+                    ))
+                    .into_any_element(),
+            );
+        }
         if let Some(error) = start_error {
             fields.push(
                 Alert::new("captions-start-error")

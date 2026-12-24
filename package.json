@@ -336,6 +336,7 @@
     "support-bundle:verify": "node scripts/verify-support-bundle.mjs",
     "smoke:oauth-guards": "node scripts/smoke-oauth-guards-app.mjs",
     "smoke:live-chat-fake-providers": "node scripts/smoke-live-chat-fake-providers.mjs",
+    "smoke:point": "node scripts/smoke-point-app.mjs",
     "smoke:chat-commands": "node scripts/with-build-slot.mjs cargo build -p videorc-backend && node scripts/smoke-chat-commands.mjs",
     "smoke:comment-highlight-stream": "node scripts/smoke-comment-highlight-stream-app.mjs",
     "smoke:studio-chat": "node scripts/run-with-env.mjs VIDEORC_COMMENT_HIGHLIGHT_SURFACE=studio -- node scripts/smoke-comment-highlight-stream-app.mjs",

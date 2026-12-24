@@ -1346,6 +1346,7 @@ mod tests {
             display_uuid: None,
             alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: "window:screencapturekit:77".to_string(),
             name: format!("Keynote — {title}"),
             kind: crate::protocol::DeviceKind::Window,

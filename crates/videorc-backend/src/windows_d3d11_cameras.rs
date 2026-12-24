@@ -94,7 +94,13 @@ impl SessionCameras {
                 None
             }
         };
-        self.main = source.map(|source| OtherLiveCamera { source, last_frame });
+        self.main = source.map(|source| OtherLiveCamera {
+            camera_id: source
+                .source_key()
+                .map_or_else(String::new, |key| key.id.clone()),
+            source,
+            last_frame,
+        });
     }
 
     /// Every camera `scenes` show, read once for this tick, the main one first.
@@ -173,7 +179,7 @@ impl SessionCameras {
 }
 
 fn camera_id(camera: &OtherLiveCamera) -> Option<String> {
-    camera.source.source_key().map(|key| key.id.clone())
+    camera.source.source_key().map(|_| camera.camera_id.clone())
 }
 
 fn frame_is_drawable(frame: &CameraFrame) -> bool {

@@ -46,6 +46,7 @@ import {
   prepareExclusiveJsonArtifact
 } from './lib/exclusive-json-artifact.mjs'
 import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
+import { isWindowsMonitorScreenId, windowsScreenPlace } from './lib/windows-screen-id.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -1580,7 +1581,7 @@ async function preflightVideorc({
         device?.id === displayId &&
         device?.kind === 'screen' &&
         device?.status === 'available' &&
-        /^screen:dxgi:[0-9a-f]{16}:\d+$/i.test(device.id)
+        isWindowsMonitorScreenId(device.id)
     )
     if (!screen) {
       throw new BlockedRunError(
@@ -1596,7 +1597,10 @@ async function preflightVideorc({
         `The required Videorc audio input ${audioId} was unavailable in the installed candidate.`
       )
     }
-    const sourceMatch = /^screen:dxgi:([0-9a-f]{16}):(\d+)$/i.exec(screen.id)
+    const place = windowsScreenPlace(screen)
+    if (!place) {
+      throw new BlockedRunError('Videorc did not say which DXGI output the display is on.')
+    }
     const deviceName = parseWindowsDxgiOutputDeviceName(screen.detail)
     const operatingSystemDisplay = collectWindowsDisplayIdentity(deviceName)
     if (
@@ -1660,8 +1664,8 @@ async function preflightVideorc({
       microphone,
       display: {
         deviceName,
-        adapterLuid: sourceMatch[1],
-        outputIndex: Number(sourceMatch[2]),
+        adapterLuid: place.adapterLuid,
+        outputIndex: place.outputIndex,
         desktopBounds: operatingSystemDisplay.desktopBounds,
         refreshHz: operatingSystemDisplay.refreshHz
       },

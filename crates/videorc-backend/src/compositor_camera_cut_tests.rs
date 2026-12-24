@@ -16,12 +16,13 @@ struct Outputs {
 
 async fn outputs(state: &AppState) -> Outputs {
     let store = || Arc::new(StdMutex::new(FrameStore::new(2)));
-    let iso = CompositorSourceIsoFrameStores {
-        batches: Arc::new(source_iso_batch::SourceIsoBatchStore::default()),
-        screen: store(),
-        camera: store(),
-        camera_size: (WIDTH, HEIGHT),
-    };
+    let iso = CompositorSourceIsoFrameStores::new(
+        true,
+        vec![SourceIsoCameraLeg {
+            camera_id: "camera:test".into(),
+            size: (WIDTH, HEIGHT),
+        }],
+    );
     let mut compositor = state.compositor.lock().await;
     compositor.stream_frame_store = Some(store());
     compositor.source_iso_frame_stores = Some(iso.clone());
@@ -42,7 +43,7 @@ async fn outputs(state: &AppState) -> Outputs {
     Outputs {
         program: compositor.frame_store.clone(),
         vertical: compositor.stream_frame_store.clone().unwrap(),
-        camera_file: iso.camera,
+        camera_file: iso.cameras[0].store.clone(),
     }
 }
 
@@ -72,12 +73,10 @@ fn tick(
         Some(CompositorSourceIsoOutput {
             width: WIDTH,
             height: HEIGHT,
-            camera_width: WIDTH,
-            camera_height: HEIGHT,
             frame_consumer: CompositorFrameConsumer::RawYuvEncoder,
         }),
         None,
-        None,
+        &mut [None],
         false,
         false,
         false,
@@ -162,7 +161,118 @@ async fn a_cut_lands_on_every_output_on_the_same_tick_and_never_shows_black() {
             Some(1),
             "round {round}: the Camera file keeps its camera"
         );
+        // The strip says who viewers see; being recorded is not that.
+        let status = crate::camera_pool::cameras_status(&state).await;
+        let on_stream: Vec<_> = status
+            .cameras
+            .iter()
+            .filter(|camera| camera.on_stream)
+            .map(|camera| &camera.camera_id)
+            .collect();
+        assert_eq!(on_stream, [camera_id], "round {round}");
     }
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+/// Plan 279 M7: each camera's file shows that camera and no other, at its own
+/// size, on air or standing by; and one that goes away never holds up Combined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_camera_file_shows_its_own_camera_through_cuts_and_a_lost_camera() {
+    let (state, first, second) = two_cameras_on_air().await;
+    let program = outputs(&state).await.program;
+    let leg = |camera_id: &str, size| SourceIsoCameraLeg {
+        camera_id: camera_id.to_string(),
+        size,
+    };
+    let small = (WIDTH / 2, HEIGHT / 2);
+    let iso = CompositorSourceIsoFrameStores::new(
+        false,
+        vec![leg(&first, (WIDTH, HEIGHT)), leg(&second, small)],
+    );
+    state.compositor.lock().await.source_iso_frame_stores = Some(iso.clone());
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let mut sequence = 0;
+    let mut next = |on_air: Option<usize>| {
+        for _ in 0..50 {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            // The tick is complete, so Combined has it. One that finds a camera
+            // taken for a moment is not; the next one is.
+            let newest = iso
+                .batches
+                .select(sequence, source_iso_batch::COMBINED, |_| true);
+            let complete = newest.unwrap().unwrap().frame.sequence == sequence;
+            if complete && camera_in(&program) == on_air {
+                return iso
+                    .cameras
+                    .iter()
+                    .map(|file| camera_in(&file.store))
+                    .collect::<Vec<_>>();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("Combined does not show camera {on_air:?}");
+    };
+    assert_eq!(next(Some(1)), [Some(1), Some(2)]);
+    let size = |place: usize| {
+        let frame = iso.cameras[place].store.lock().unwrap().latest().unwrap();
+        (frame.width, frame.height)
+    };
+    assert_eq!((size(0), size(1)), ((WIDTH, HEIGHT), small));
+    for (camera_id, number) in [(&second, 2), (&first, 1), (&second, 2)] {
+        cut_to_camera(&state, camera_id).await.unwrap();
+        assert_eq!(next(Some(number)), [Some(1), Some(2)], "camera {number}");
+    }
+    // The camera off air is recorded, so it is kept, and it is not on stream.
+    let in_use = cameras_in_use(&state).await;
+    assert_eq!(in_use.on_air, std::slice::from_ref(&second));
+    assert_eq!(in_use.all.len(), 2);
+    // It goes away: its file goes dark, and Combined goes on.
+    let lost = state.cameras.entry_showing(Some(&first));
+    crate::preview_camera::close_ready_camera(&state, &lost).await;
+    for _ in 0..100 {
+        if next(Some(2)) == [None, Some(2)] {
+            crate::preview_camera::shutdown_preview_camera(&state).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the lost camera's file still shows it");
+}
+
+/// A camera plugged in elsewhere during the take runs under its other id: its
+/// file goes on, and no other file takes it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_camera_file_goes_on_under_the_cameras_other_id() {
+    let (state, first, second) = two_cameras_on_air().await;
+    let before = "camera:fixture:before-it-moved";
+    let leg = |camera_id: &str| SourceIsoCameraLeg {
+        camera_id: camera_id.to_string(),
+        size: (WIDTH, HEIGHT),
+    };
+    let iso = CompositorSourceIsoFrameStores::new(false, vec![leg(&first), leg(before)]);
+    state.compositor.lock().await.source_iso_frame_stores = Some(iso.clone());
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let mut sequence = 0;
+    let mut shows = |wanted: [Option<usize>; 2]| {
+        (0..50).any(|_| {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            std::thread::sleep(Duration::from_millis(1));
+            [0, 1].map(|place| camera_in(&iso.cameras[place].store)) == wanted
+        })
+    };
+    assert!(shows([Some(1), None]), "an id nobody knows");
+    state.cameras.test_alias(before, &second);
+    assert!(shows([Some(1), Some(2)]));
+    let same = |one: &str, other: &str| state.cameras.same_camera(one, other);
+    let files = |selected: &str| -> Vec<String> {
+        let recorded = iso.cameras_recorded(Some(selected), same);
+        recorded.map(|(_, camera_id)| camera_id.into()).collect()
+    };
+    assert_eq!(files(&second), [first.as_str(), before], "one file each");
     crate::preview_camera::shutdown_preview_camera(&state).await;
 }
 

@@ -292,40 +292,43 @@ fn write_fully(file: &mut std::fs::File, bytes: &[u8], stop: &AtomicBool) -> std
     Ok(())
 }
 
-/// The two taps a separate-source session arms: microphone → Camera file,
-/// system → Screen file. Either may be absent (role not recorded).
+/// The taps a separate-source session arms: the microphone → each Camera file,
+/// system → Screen file. A muxer can't share its FIFO, so every Camera file has
+/// a tap of its own, in the cameras' order, fed the same samples.
 #[derive(Debug, Default)]
 pub struct SourceAudioTaps {
-    pub microphone: Option<SourceAudioTap>,
+    pub microphones: Vec<SourceAudioTap>,
     pub system: Option<SourceAudioTap>,
 }
 
 impl SourceAudioTaps {
-    /// Closes both taps in order: queued chunks drain, then each FIFO closes
+    pub fn iter(&self) -> impl Iterator<Item = &SourceAudioTap> {
+        self.microphones.iter().chain(&self.system)
+    }
+
+    /// Closes the taps in order: queued chunks drain, then each FIFO closes
     /// so the muxer's audio input sees EOF. Returns the counters
-    /// (microphone, system).
+    /// (microphones, system).
     #[cfg(test)]
-    pub fn close_all(&self) -> (Option<SourceAudioTapReport>, Option<SourceAudioTapReport>) {
+    pub fn close_all(&self) -> (Vec<SourceAudioTapReport>, Option<SourceAudioTapReport>) {
         (
-            self.microphone.as_ref().map(SourceAudioTap::close),
+            self.microphones.iter().map(SourceAudioTap::close).collect(),
             self.system.as_ref().map(SourceAudioTap::close),
         )
     }
 
-    /// Stops both writers without draining and returns their counters
-    /// (microphone, system).
-    pub fn abort_all(&self) -> (Option<SourceAudioTapReport>, Option<SourceAudioTapReport>) {
-        (
-            self.microphone.as_ref().map(SourceAudioTap::abort),
-            self.system.as_ref().map(SourceAudioTap::abort),
-        )
+    /// Stops the writers without draining.
+    pub fn abort_all(&self) {
+        for tap in self.iter() {
+            tap.abort();
+        }
     }
 
     /// Offers the bus's written ingredients for one chunk. `system` is `None`
     /// while the bus runs microphone-only; the system tap then receives
     /// silence of the same length so the Screen file's track stays continuous.
     pub fn offer_chunk(&self, microphone: &[f32], system: Option<&[f32]>) {
-        if let Some(tap) = self.microphone.as_ref() {
+        for tap in &self.microphones {
             tap.offer(microphone);
         }
         if let Some(tap) = self.system.as_ref() {
@@ -598,7 +601,7 @@ mod tests {
         ));
         crate::fifo::create_audio(&path).unwrap();
         let taps = SourceAudioTaps {
-            microphone: None,
+            microphones: Vec::new(),
             system: Some(SourceAudioTap::spawn(path.clone(), "test-system")),
         };
         taps.offer_chunk(&[0.3, 0.3, 0.3, 0.3], None);

@@ -414,6 +414,7 @@ mod tests {
             display_uuid: None,
             alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: id.into(),
             name: "Figma — Design".into(),
             kind: DeviceKind::Window,

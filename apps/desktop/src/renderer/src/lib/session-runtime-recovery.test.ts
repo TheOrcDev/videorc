@@ -664,12 +664,22 @@ describe('session health events are notifications (plans 076, 087, 218, 250)', (
     expect(file?.detail).toContain('Your Combined recording keeps going.')
   })
 
-  it('says once per take that the separate files stopped so the main recording keeps up', () => {
-    const event = { ...healthEvent('separate-source-recordings-shed'), sessionId: 'take' }
+  it.each([
+    ['Screen', 'Screen file stopped early'],
+    ['Camera', 'Camera file stopped early'],
+    ['Desk (The left one)', 'Desk (The left one) file stopped early']
+  ])('says once where a separate file ended: %s', (file, title) => {
+    const message = `Your computer couldn't keep up. The ${file} file ends at 0:04. Your main recording keeps going.`
+    const event = {
+      ...healthEvent('separate-source-recordings-shed'),
+      sessionId: 'take',
+      message
+    }
     showSessionHealthEvent(event, false)
     showSessionHealthEvent(event, false)
-    expect(entry('separate-files-shed:take')).toMatchObject({
-      title: 'Separate files stopped so the main recording keeps up',
+    expect(entry(`separate-files-shed:take:${file}`)).toMatchObject({
+      title,
+      detail: message,
       occurrences: 1
     })
     expect(notifications.snapshot()).toHaveLength(1)

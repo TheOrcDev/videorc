@@ -17,6 +17,7 @@ pub mod global_shortcuts;
 pub mod grant_watch;
 pub mod linux;
 pub mod menu;
+pub mod menu_bar_picture;
 pub mod permission_restart;
 pub mod permissions;
 pub mod single_instance;

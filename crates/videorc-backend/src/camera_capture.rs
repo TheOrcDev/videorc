@@ -245,12 +245,30 @@ pub fn list_native_cameras() -> NativeCameraDevices {
 /// Linux (L3): V4L2 capture nodes from sysfs.
 #[cfg(target_os = "linux")]
 pub fn list_native_cameras() -> NativeCameraDevices {
-    use crate::linux_v4l2_camera::{V4l2Roots, list_v4l2_cameras_sticky, node_access};
+    use crate::camera_topology::{
+        SysfsTopologyRoots, global_topology_cache, read_linux_v4l2_topology,
+    };
+    use crate::linux_v4l2_camera::{
+        V4l2Roots, list_v4l2_cameras_sticky, node_access, parse_linux_v4l2_camera_id,
+    };
 
+    let devices = list_v4l2_cameras_sticky(&V4l2Roots::default(), node_access);
+    let roots = SysfsTopologyRoots::default();
+    let mut topologies = std::collections::HashMap::new();
+    for device in &devices {
+        if let Some(path) = parse_linux_v4l2_camera_id(&device.id) {
+            let topo = read_linux_v4l2_topology(&roots, std::path::Path::new(&path));
+            topologies.insert(device.id.clone(), topo.clone());
+            if let Some(alt) = &device.alternate_id {
+                topologies.insert(alt.clone(), topo);
+            }
+        }
+    }
+    global_topology_cache().merge(topologies);
     // No camera found is no warning (see `media_foundation_camera_list`):
     // Sources would say it couldn't check every device.
     NativeCameraDevices {
-        devices: list_v4l2_cameras_sticky(&V4l2Roots::default(), node_access),
+        devices,
         warnings: Vec::new(),
     }
 }
@@ -813,13 +831,43 @@ mod windows_native {
         }
         unsafe { CoTaskMemFree(Some(activates.cast())) };
 
-        let mut sticky = windows_camera_sticky_ids()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(windows_cameras_from_media_foundation_with_state(
-            entries,
-            &mut sticky,
-        ))
+        let mut instance_by_twin_id = std::collections::HashMap::new();
+        for entry in &entries {
+            if let Some(instance) = entry
+                .symbolic_link
+                .as_deref()
+                .and_then(windows_pnp_device_instance_path)
+            {
+                let twin_id = windows_dshow_twin_camera_device_id(&entry.friendly_name, &instance);
+                instance_by_twin_id.insert(twin_id, instance);
+            }
+        }
+
+        let devices = {
+            let mut sticky = windows_camera_sticky_ids()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            windows_cameras_from_media_foundation_with_state(entries, &mut sticky)
+        };
+        let mut topologies = std::collections::HashMap::new();
+        for device in &devices {
+            let instance = instance_by_twin_id.get(&device.id).or_else(|| {
+                device
+                    .alternate_id
+                    .as_deref()
+                    .and_then(|alt| instance_by_twin_id.get(alt))
+            });
+            if let Some(instance) = instance {
+                let topo =
+                    crate::camera_topology::windows_cfgmgr::read_windows_camera_topology(instance);
+                topologies.insert(device.id.clone(), topo.clone());
+                if let Some(alt) = &device.alternate_id {
+                    topologies.insert(alt.clone(), topo);
+                }
+            }
+        }
+        crate::camera_topology::global_topology_cache().merge(topologies);
+        Ok(devices)
     }
 
     fn mf_string(activate: &IMFActivate, key: &GUID) -> Option<String> {
@@ -859,6 +907,7 @@ mod windows_native {
             display_uuid: None,
             alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: id.to_string(),
             name: "Camera".to_string(),
             kind: DeviceKind::Camera,
@@ -1106,6 +1155,7 @@ pub(crate) fn windows_cameras_from_media_foundation_with_state(
                     display_uuid: None,
                     alternate_id,
                     builtin: None,
+                    only_known_display: None,
                     id,
                     name: friendly_name.clone(),
                     kind: DeviceKind::Camera,
@@ -1155,6 +1205,7 @@ pub(crate) fn windows_cameras_from_media_foundation_with_state(
                         display_uuid: None,
                         alternate_id,
                         builtin: None,
+                        only_known_display: None,
                         id: twin_id,
                         name: friendly_name.clone(),
                         kind: DeviceKind::Camera,
@@ -1173,6 +1224,7 @@ pub(crate) fn windows_cameras_from_media_foundation_with_state(
                     display_uuid: None,
                     alternate_id: None,
                     builtin: None,
+                    only_known_display: None,
                     id: format!(
                         "camera:windows-dshow-ambiguous:{}:{}",
                         encode_hex(friendly_name.as_bytes()),
@@ -1338,6 +1390,7 @@ fn media_foundation_camera_list(found: Vec<Device>) -> NativeCameraDevices {
             display_uuid: None,
             alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: "camera:windows-mediafoundation-missing".to_string(),
             name: "Camera".to_string(),
             kind: DeviceKind::Camera,
@@ -1463,6 +1516,7 @@ fn macos_unavailable_camera(id: &str, detail: &str) -> Device {
         display_uuid: None,
         alternate_id: None,
         builtin: None,
+        only_known_display: None,
         id: id.to_string(),
         name: "Camera".to_string(),
         kind: DeviceKind::Camera,
@@ -1539,6 +1593,7 @@ pub(crate) fn macos_cameras_from_avfoundation(
             alternate_id: None,
             // Plan 263 R3: the ring light's default screen reads it.
             builtin: Some(is_builtin),
+            only_known_display: None,
             id: device_id,
             name,
             kind: DeviceKind::Camera,
@@ -1659,6 +1714,20 @@ mod macos {
                 formats: camera_formats(&camera),
             });
         }
+
+        let io_devices = crate::camera_topology::macos_iokit::list_usb_host_devices();
+        let mut topologies = std::collections::HashMap::new();
+        for entry in &entries {
+            let is_builtin = entry.device_type == "AVCaptureDeviceTypeBuiltInWideAngleCamera";
+            let topo = crate::camera_topology::resolve_macos_camera_topology(
+                &entry.unique_id,
+                is_builtin,
+                entry.is_continuity,
+                &io_devices,
+            );
+            topologies.insert(native_camera_device_id(&entry.unique_id), topo);
+        }
+        crate::camera_topology::global_topology_cache().merge(topologies);
 
         macos_cameras_from_avfoundation(entries, permission)
     }

@@ -57,8 +57,8 @@ use crate::protocol::{
 };
 use crate::scene::{scene_from_capture_config, validate_scene_background};
 use crate::screen_capture::{
-    is_windows_gdigrab_desktop_screen_id, parse_screencapturekit_display_id,
-    parse_screencapturekit_window_id, parse_windows_dxgi_output_index,
+    is_windows_gdigrab_desktop_screen_id, is_windows_monitor_screen_id,
+    parse_screencapturekit_display_id, parse_screencapturekit_window_id,
 };
 use crate::state::AppState;
 
@@ -587,7 +587,7 @@ fn screen_source_is_native(screen_id: Option<&str>) -> bool {
     if parse_screencapturekit_display_id(screen_id).is_some() {
         return true;
     }
-    if parse_windows_dxgi_output_index(screen_id).is_some() {
+    if is_windows_monitor_screen_id(screen_id) {
         return true;
     }
     is_windows_gdigrab_desktop_screen_id(screen_id)
@@ -1226,7 +1226,7 @@ async fn apply_scene_transaction(
         return Err(blocker.into());
     }
 
-    crate::camera_pool::keep_running_cameras(state, &mut params.sources)
+    crate::camera_pool::keep_running_cameras(state, &mut params.sources, &params.layout)
         .await
         .in_layout(&mut params.layout);
     let target_sources = target_sources_override.unwrap_or(&params.sources);
@@ -1413,7 +1413,7 @@ async fn apply_simulcast_leg_request(
     {
         bail!("The vertical stream is not live, so there is nothing to change.");
     }
-    crate::camera_pool::keep_running_cameras(state, &mut params.sources)
+    crate::camera_pool::keep_running_cameras(state, &mut params.sources, &params.layout)
         .await
         .in_layout(&mut params.layout);
     let scene = scene_from_capture_config(params.clone());

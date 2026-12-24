@@ -268,6 +268,9 @@ pub(super) struct UnchangedTickKey {
     pub canvas: (u32, u32),
     pub snapshot: Option<CompositorSceneSnapshot>,
     pub camera: Option<SourceFrameIdentity>,
+    /// Every other open camera the scene names (plan 279), by capture: a new
+    /// picture from any of them is a change.
+    pub other_cameras: Vec<(u64, SourceFrameIdentity)>,
     pub screen: Option<SourceFrameIdentity>,
     pub active_image: Option<ImageIdentity>,
     pub background_image: Option<ImageIdentity>,
@@ -497,6 +500,7 @@ mod tests {
                 synthetic_hard_content: false,
             }),
             camera: None,
+            other_cameras: Vec::new(),
             screen: None,
             active_image: None,
             background_image: None,

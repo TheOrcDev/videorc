@@ -8,4 +8,5 @@
 pub mod frame;
 pub mod phone;
 pub mod play;
+mod sliding;
 pub mod window;

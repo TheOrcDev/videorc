@@ -182,6 +182,23 @@ side, S5 for F1's screen side, F3a and F3b.
   on opens the listen-only stream while a session records or is live, and
   turning it off closes it only if no other listener (markers, Sidekick)
   still wants it.
+- **Which way it listens (W97, 2026-12-23).** Up to 0.39.12 a listen-only
+  task always sent 3 s pieces, and no phrase was looked for in a piece: with
+  only Point on, Point said "Listening" and never marked. Now:
+  - While Point wants to hear, the one task uses the fast stream, as with
+    captions on. Captions, Point and Sidekick share that one stream in any
+    order; captions going off leaves it open while Point wants it. It runs
+    only while a session records or is live, and its lease is settled when
+    the last of the two lets go.
+  - The stream uses the account's captions minutes, and Point's popover says
+    so. Sidekick alone keeps the pieces and its own listening minutes.
+  - The server's answer decides. When it gives no stream (its switch, the
+    month's captions minutes, no connection), the pieces mark too: a few
+    seconds later, at the place the pointer had when the words were said, and
+    the popover says that marks come later. A phrase cut in two by a piece's
+    end still marks once.
+  - In a talk-show room the host's words never mark, so Point lets go there
+    and says so.
 - **The time of the word is what matters, not the time the text arrives.**
   Transcript parts arrive 0.3 to 1 s after the words. Each part carries the
   audio offset on the session timeline (the marker path already places
@@ -208,9 +225,10 @@ middle`.
 
 ### 2. Where: the pointer at the spoken moment
 
-- A **pointer history** ring: 4 s of `(session offset, SourcePoint)` sampled
+- A **pointer history** ring: 10 s of `(session offset, SourcePoint)` sampled
   at 30 Hz from `focus_zoom_pointer.rs`, kept only while the feature is on
-  and a session runs. 120 entries, a few kilobytes.
+  and a session runs. 320 entries, a few kilobytes. 10 s, because a piece's
+  words can arrive several seconds after they were said (W97).
 - Lookup at the pointing word's offset, nearest sample within 100 ms; older
   than the ring: the phrase is dropped (it is too late to mean anything).
 - **Platforms:** macOS now; Windows and Linux X11 when plan 269 S6 lands
@@ -642,8 +660,8 @@ on the numbers.
 
 **Goal:** prove the merged S1 to S4 in the real app once.
 **Steps:** build the GPUI app from main; run the S1, S3 and S4 smokes as one
-`pnpm smoke:say-it-see-it` (new, macOS, part of `smoke:recording-studio`
-once stable): debug app, isolated profile, fixture app with known buttons,
+`pnpm smoke:point` (new; the test pattern on every platform, the fixture
+window on macOS; part of `smoke:recording-studio` once stable): debug app, isolated profile, fixture app with known buttons,
 `test.focusZoom.pointer`, scripted utterances, record and stream to a local
 FFmpeg RTMP sink, read the ring from the recording, the sink and a Clips
 save; Hide screen mid-mark leaves no ring in any of them; `pnpm perf:gpui`
