@@ -163,17 +163,19 @@ pub fn may_show_more_cameras(layout: &Value) -> bool {
 }
 
 /// The cameras a scene shows beside its main one, as `sources.cameras` names
-/// them. Dual split and Picture in picture show the one the scene remembers,
-/// else the first other ready camera; Freeform shows each camera it has a box
-/// for; every other layout has one camera.
+/// them. Dual split and Picture in picture show `second`, the scene's own, also
+/// while it is unplugged: its box waits for it. Off the ready list it is off air.
+/// Only a pick puts another camera there; a layout that never had one starts
+/// with the first other ready one. Freeform shows each camera it has a box for;
+/// every other layout has one camera.
 pub fn other_cameras(
     layout: &Value,
     main: Option<&str>,
-    remembered: &[SceneCamera],
+    second: Option<&str>,
     ready: &[String],
     plugged: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    let Some(main) = main.filter(|_| ready.len() >= 2) else {
+    let Some(main) = main else {
         return Vec::new();
     };
     let others: Vec<&String> = ready.iter().filter(|id| *id != main).collect();
@@ -190,17 +192,12 @@ pub fn other_cameras(
     if !TWO_CAMERA_LAYOUT_PRESETS.contains(&preset) {
         return Vec::new();
     }
-    let own = remembered
-        .iter()
-        .find_map(|camera| others.iter().find(|id| **id == &camera.id));
-    // One that is away is still the scene's when no other can stand in: its
-    // box comes back with it.
-    own.filter(|id| plugged(id))
-        .or_else(|| others.iter().find(|id| plugged(id)))
-        .or(own)
-        .or(others.first())
-        .map(|id| vec![(*id).clone()])
-        .unwrap_or_default()
+    if let Some(second) = second.filter(|id| *id != main) {
+        let ready = others.into_iter().filter(|id| *id == second);
+        return ready.cloned().collect();
+    }
+    let first = others.iter().find(|id| plugged(id)).or(others.first());
+    first.map(|id| vec![(*id).clone()]).unwrap_or_default()
 }
 
 /// The library after the scene's second camera was chosen, with `main` as its
