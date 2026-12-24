@@ -6081,7 +6081,7 @@ mod runtime {
                             },
                             acquisition.rotation,
                             acquisition.observation.pointer.shape_revision,
-                            acquisition.pointer_shape.as_ref(),
+                            acquisition.pointer_shape.as_deref(),
                         )
                         .map_err(map_compositor_error)?;
                 }
@@ -6726,6 +6726,10 @@ mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::windows_d3d11_capture::{
+            WindowsD3d11OutputRotation, WindowsD3d11PointerShapeDescriptor,
+            WindowsD3d11PointerShapeKind, WindowsD3d11PointerShapeUpdate,
+        };
         use crate::windows_d3d11_compositor::{
             WindowsD3d11CanvasOrientation, WindowsD3d11Crop, WindowsD3d11LayerEffects,
             WindowsD3d11NormalizedTransform, WindowsD3d11SceneFit, WindowsD3d11SceneLayerInput,
@@ -6767,6 +6771,135 @@ mod runtime {
                 encoded_outputs: Vec::new(),
             })
             .unwrap()
+        }
+
+        /// #3417: the pointer Desktop Duplication hands over beside the
+        /// desktop, drawn on a real device and read back pixel by pixel.
+        #[test]
+        fn duplication_pointer_is_drawn_at_its_corner_and_never_fails_the_capture() {
+            const POINTER: (u32, u32) = (8, 6);
+            const RED: [u8; 4] = [0, 0, 255, 255];
+            let Some(device) = media_device_for_test() else {
+                eprintln!("skipping: this machine makes no D3D11 media device");
+                return;
+            };
+            let mut compositor = match WindowsD3d11Compositor::new(&device, 1) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skipping: no scene compositor: {}", error.detail);
+                    return;
+                }
+            };
+            let descriptor = WindowsD3d11PointerShapeDescriptor {
+                kind: WindowsD3d11PointerShapeKind::Color,
+                width: POINTER.0,
+                height: POINTER.1,
+                pitch: POINTER.0 * 4,
+                // In the middle of the shape, as a text cursor's.
+                hotspot_x: 4,
+                hotspot_y: 3,
+            };
+            let bytes = RED.repeat((POINTER.0 * POINTER.1) as usize);
+            let shape = WindowsD3d11PointerShapeUpdate {
+                blend: descriptor.validate(bytes.len()).unwrap(),
+                descriptor,
+                bytes,
+            };
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: CANVAS.0,
+                Height: CANVAS.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                ..Default::default()
+            };
+            let mut texture = None;
+            // SAFETY: the description and the output live for the call.
+            unsafe {
+                device
+                    .raw_device()
+                    .CreateTexture2D(&desc, None, Some(&mut texture))
+            }
+            .unwrap();
+            let texture = texture.unwrap();
+
+            // `desktop`: the captured desktop's colour number, or `None` for a
+            // pointer-only frame, whose destination holds stale pixels.
+            let mut clean = 0;
+            let mut frame = |desktop: Option<u64>,
+                             visible: bool,
+                             (x, y): (i32, i32),
+                             revision: u64,
+                             shape: Option<&WindowsD3d11PointerShapeUpdate>,
+                             drawn: bool| {
+                let filled = colour(desktop.unwrap_or(12)).repeat((CANVAS.0 * CANVAS.1) as usize);
+                // SAFETY: `filled` holds the whole texture at this pitch.
+                unsafe {
+                    device.immediate_context().UpdateSubresource(
+                        &texture,
+                        0,
+                        None,
+                        filled.as_ptr().cast(),
+                        CANVAS.0 * 4,
+                        0,
+                    );
+                }
+                clean = desktop.unwrap_or(clean);
+                let answer = compositor
+                    .composite_duplication_pointer(
+                        &device,
+                        &texture,
+                        desktop.is_some(),
+                        desktop.is_none(),
+                        visible,
+                        WindowsD3d11Point { x, y },
+                        WindowsD3d11OutputRotation::Identity,
+                        revision,
+                        shape,
+                    )
+                    .expect("a pointer never fails the capture");
+                assert_eq!(answer, drawn, "pointer at {x},{y}, revision {revision}");
+                let read = compositor
+                    .readback_bgra_for_parity_test(&device, &texture)
+                    .unwrap();
+                for (index, pixel) in read.bgra.chunks_exact(4).enumerate() {
+                    let at = (
+                        index as i32 % CANVAS.0 as i32,
+                        index as i32 / CANVAS.0 as i32,
+                    );
+                    let inside = drawn
+                        && (x..x + POINTER.0 as i32).contains(&at.0)
+                        && (y..y + POINTER.1 as i32).contains(&at.1);
+                    let expected = if inside { RED } else { colour(clean) };
+                    assert_eq!(pixel, expected, "pixel {at:?}, pointer at {x},{y}");
+                }
+            };
+
+            // Visible, but its shape never came: the desktop is recorded.
+            frame(Some(1), true, (10, 12), 0, None, false);
+            // The corner is where Windows says, whatever the hot spot.
+            frame(Some(2), true, (10, 12), 7, Some(&shape), true);
+            // The next desktop frames keep it.
+            frame(Some(3), true, (10, 12), 7, Some(&shape), true);
+            // Only the pointer moved: nothing is left behind.
+            frame(None, true, (30, 20), 7, Some(&shape), true);
+            // Over each edge: clipped.
+            frame(None, true, (-3, -2), 7, Some(&shape), true);
+            frame(None, true, (60, 33), 7, Some(&shape), true);
+            // Just outside.
+            frame(None, true, (-8, 5), 7, Some(&shape), false);
+            frame(None, true, (64, 5), 7, Some(&shape), false);
+            // Hidden.
+            frame(None, false, (10, 12), 7, Some(&shape), false);
+            // A new capture's shape is not here yet: the old one is not used.
+            frame(Some(4), true, (10, 12), 8, None, false);
+            frame(Some(5), true, (10, 12), 8, Some(&shape), true);
         }
 
         /// #3113: the Preview's read-back copy has no flush of its own. It is

@@ -654,6 +654,48 @@ impl WindowsD3d11PointerObservation {
     }
 }
 
+/// The pointer Desktop Duplication last reported (#3417). Windows fills in
+/// `PointerPosition` only for a mouse update (`LastMouseUpdateTime` is not
+/// zero). On every other frame it is blank, which reads as a hidden pointer:
+/// a pointer that is not moving must keep its last reported state.
+///
+/// While a Windows Graphics Capture session runs on the display, Windows paints
+/// the pointer into the desktop image instead. It says so with a mouse update
+/// that hides the pointer, and shows it again, with its shape, when the session
+/// ends, so the pointer is never drawn twice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WindowsD3d11PointerTracker {
+    visible: bool,
+    x: i32,
+    y: i32,
+}
+
+impl WindowsD3d11PointerTracker {
+    /// `shape_revision` is 0 until Windows has sent a shape. Such a pointer
+    /// cannot be drawn, so it counts as hidden.
+    pub(crate) fn observe(
+        &mut self,
+        last_mouse_update_qpc: i64,
+        reported_visible: bool,
+        reported_position: WindowsD3d11Point,
+        shape_revision: u64,
+    ) -> WindowsD3d11PointerObservation {
+        if last_mouse_update_qpc != 0 {
+            *self = Self {
+                visible: reported_visible,
+                x: reported_position.x,
+                y: reported_position.y,
+            };
+        }
+        WindowsD3d11PointerObservation {
+            visible: self.visible && shape_revision > 0,
+            x: self.x,
+            y: self.y,
+            shape_revision,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WindowsD3d11DuplicationObservation {
     pub(crate) last_present_qpc: i64,
@@ -1025,94 +1067,6 @@ pub(crate) const fn windows_d3d11_rotation_requires_fallback(
 pub(crate) struct WindowsD3d11Point {
     pub(crate) x: i32,
     pub(crate) y: i32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WindowsD3d11Rect {
-    pub(crate) left: i32,
-    pub(crate) top: i32,
-    pub(crate) right: i32,
-    pub(crate) bottom: i32,
-}
-
-impl WindowsD3d11Rect {
-    fn width(self) -> Option<u32> {
-        self.right
-            .checked_sub(self.left)
-            .and_then(|width| u32::try_from(width).ok())
-            .filter(|width| *width > 0)
-    }
-
-    fn height(self) -> Option<u32> {
-        self.bottom
-            .checked_sub(self.top)
-            .and_then(|height| u32::try_from(height).ok())
-            .filter(|height| *height > 0)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WindowsD3d11PointerTransform {
-    pub(crate) source_width: u32,
-    pub(crate) source_height: u32,
-    pub(crate) rotation: WindowsD3d11OutputRotation,
-    pub(crate) crop: WindowsD3d11Rect,
-    pub(crate) destination_width: u32,
-    pub(crate) destination_height: u32,
-}
-
-pub(crate) fn transform_windows_d3d11_pointer(
-    point: WindowsD3d11Point,
-    hotspot: WindowsD3d11Point,
-    transform: WindowsD3d11PointerTransform,
-) -> Option<WindowsD3d11Point> {
-    if transform.source_width == 0
-        || transform.source_height == 0
-        || transform.destination_width == 0
-        || transform.destination_height == 0
-    {
-        return None;
-    }
-    let local_x = point.x.checked_sub(hotspot.x)?;
-    let local_y = point.y.checked_sub(hotspot.y)?;
-    let source_width_i32 = i32::try_from(transform.source_width).ok()?;
-    let source_height_i32 = i32::try_from(transform.source_height).ok()?;
-    let (rotated_x, rotated_y) = match transform.rotation {
-        WindowsD3d11OutputRotation::Identity => (local_x, local_y),
-        WindowsD3d11OutputRotation::Rotate90 => (
-            source_height_i32.checked_sub(1)?.checked_sub(local_y)?,
-            local_x,
-        ),
-        WindowsD3d11OutputRotation::Rotate180 => (
-            source_width_i32.checked_sub(1)?.checked_sub(local_x)?,
-            source_height_i32.checked_sub(1)?.checked_sub(local_y)?,
-        ),
-        WindowsD3d11OutputRotation::Rotate270 => (
-            local_y,
-            source_width_i32.checked_sub(1)?.checked_sub(local_x)?,
-        ),
-    };
-    let cropped_x = rotated_x.checked_sub(transform.crop.left)?;
-    let cropped_y = rotated_y.checked_sub(transform.crop.top)?;
-    let crop_width = transform.crop.width()?;
-    let crop_height = transform.crop.height()?;
-    if cropped_x < 0
-        || cropped_y < 0
-        || u32::try_from(cropped_x).ok()? >= crop_width
-        || u32::try_from(cropped_y).ok()? >= crop_height
-    {
-        return None;
-    }
-    let scaled_x = i64::from(cropped_x)
-        .checked_mul(i64::from(transform.destination_width))?
-        .checked_div(i64::from(crop_width))?;
-    let scaled_y = i64::from(cropped_y)
-        .checked_mul(i64::from(transform.destination_height))?
-        .checked_div(i64::from(crop_height))?;
-    Some(WindowsD3d11Point {
-        x: i32::try_from(scaled_x).ok()?,
-        y: i32::try_from(scaled_y).ok()?,
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1569,7 +1523,9 @@ mod runtime {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct WindowsD3d11RuntimeAcquisition {
         pub(crate) observation: WindowsD3d11DuplicationObservation,
-        pub(crate) pointer_shape: Option<WindowsD3d11PointerShapeUpdate>,
+        /// The pointer's current shape, on every acquisition and not only the
+        /// one it came with: that one may never be published (#3417).
+        pub(crate) pointer_shape: Option<Arc<WindowsD3d11PointerShapeUpdate>>,
         pub(crate) rotation: WindowsD3d11OutputRotation,
         pub(crate) copied_before_release: bool,
     }
@@ -1580,6 +1536,9 @@ mod runtime {
         duplication: IDXGIOutputDuplication,
         rotation: WindowsD3d11OutputRotation,
         diagnostics: WindowsD3d11CaptureDiagnostics,
+        pointer: WindowsD3d11PointerTracker,
+        /// The last shape Windows sent, kept until it sends another.
+        pointer_shape: Option<Arc<WindowsD3d11PointerShapeUpdate>>,
         pointer_shape_revision: u64,
         // Keep every DXGI/D3D owner confined to the media thread even though
         // windows-rs wrappers themselves implement Send/Sync.
@@ -1639,6 +1598,8 @@ mod runtime {
                 duplication,
                 rotation: binding.rotation,
                 diagnostics: WindowsD3d11CaptureDiagnostics::for_plan(plan),
+                pointer: WindowsD3d11PointerTracker::default(),
+                pointer_shape: None,
                 pointer_shape_revision: 0,
                 _thread_affinity: PhantomData,
             })
@@ -1663,6 +1624,8 @@ mod runtime {
                 .map_err(map_duplication_create_error)?;
             self.watch = binding.watch;
             self.rotation = binding.rotation;
+            self.pointer = WindowsD3d11PointerTracker::default();
+            self.pointer_shape = None;
             self.pointer_shape_revision = 0;
             self.diagnostics.duplication_recreates =
                 self.diagnostics.duplication_recreates.saturating_add(1);
@@ -1756,12 +1719,11 @@ mod runtime {
                 }
                 guard.mark_copied()?;
             }
-            let pointer_shape = read_pointer_shape(
-                &self.duplication,
-                frame_info.PointerShapeBufferSize,
-                &mut self.pointer_shape_revision,
-            )?;
-            if pointer_shape.is_some() {
+            if let Some(shape) =
+                read_pointer_shape(&self.duplication, frame_info.PointerShapeBufferSize)?
+            {
+                self.pointer_shape = Some(Arc::new(shape));
+                self.pointer_shape_revision = next_pointer_shape_revision();
                 self.diagnostics.pointer_shape_uploads =
                     self.diagnostics.pointer_shape_uploads.saturating_add(1);
             }
@@ -1770,18 +1732,21 @@ mod runtime {
                 last_mouse_update_qpc: frame_info.LastMouseUpdateTime,
                 accumulated_frames: frame_info.AccumulatedFrames,
                 desktop_surface_acquired: true,
-                pointer: WindowsD3d11PointerObservation {
-                    visible: frame_info.PointerPosition.Visible.as_bool(),
-                    x: frame_info.PointerPosition.Position.x,
-                    y: frame_info.PointerPosition.Position.y,
-                    shape_revision: self.pointer_shape_revision,
-                },
+                pointer: self.pointer.observe(
+                    frame_info.LastMouseUpdateTime,
+                    frame_info.PointerPosition.Visible.as_bool(),
+                    WindowsD3d11Point {
+                        x: frame_info.PointerPosition.Position.x,
+                        y: frame_info.PointerPosition.Position.y,
+                    },
+                    self.pointer_shape_revision,
+                ),
                 protected_content_masked_out: frame_info.ProtectedContentMaskedOut.as_bool(),
             };
             guard.release()?;
             Ok(Some(WindowsD3d11RuntimeAcquisition {
                 observation,
-                pointer_shape,
+                pointer_shape: self.pointer_shape.clone(),
                 rotation: self.rotation,
                 copied_before_release: desktop_changed,
             }))
@@ -1828,10 +1793,16 @@ mod runtime {
         Ok(())
     }
 
+    /// Unique across capture owners: a compositor outlives them, and must
+    /// never take a new owner's first shape for one it already holds.
+    fn next_pointer_shape_revision() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn read_pointer_shape(
         duplication: &IDXGIOutputDuplication,
         byte_count: u32,
-        shape_revision: &mut u64,
     ) -> Result<Option<WindowsD3d11PointerShapeUpdate>, WindowsD3d11CaptureError> {
         if byte_count == 0 {
             return Ok(None);
@@ -1904,7 +1875,6 @@ mod runtime {
             hotspot_y: info.HotSpot.y,
         };
         let blend = descriptor.validate(bytes.len())?;
-        *shape_revision = shape_revision.saturating_add(1);
         Ok(Some(WindowsD3d11PointerShapeUpdate {
             descriptor,
             bytes,
@@ -2541,6 +2511,72 @@ mod tests {
         assert!(!embedded_frame.composite_pointer);
     }
 
+    /// One frame as Windows reports it, through the tracker the capture uses.
+    /// `mouse` is `None` when the mouse was not updated: Windows then leaves
+    /// the pointer blank.
+    fn reported(
+        tracker: &mut WindowsD3d11PointerTracker,
+        present: i64,
+        mouse: Option<(i64, bool, i32, i32)>,
+        shape_revision: u64,
+    ) -> WindowsD3d11DuplicationObservation {
+        let (qpc, visible, x, y) = mouse.unwrap_or((0, false, 0, 0));
+        let pointer = tracker.observe(qpc, visible, WindowsD3d11Point { x, y }, shape_revision);
+        duplication_observation(present, qpc, pointer)
+    }
+
+    /// #3417: the frames a real duplication starts with. The first brings the
+    /// pointer and its shape but no desktop; desktop frames follow with a
+    /// blank pointer.
+    #[test]
+    fn windows_d3d11_capture_keeps_drawing_a_pointer_that_does_not_move() {
+        let mut state = WindowsD3d11DesktopDuplicationState::new(1, true).expect("valid state");
+        let mut tracker = WindowsD3d11PointerTracker::default();
+        let first = state
+            .observe(reported(&mut tracker, 0, Some((90, true, 20, 30)), 1))
+            .expect("pointer before any desktop");
+        assert!(!first.publish, "there is no desktop to draw it on yet");
+
+        for present in [100, 200, 300] {
+            let observation = reported(&mut tracker, present, None, 1);
+            assert_eq!(observation.pointer, pointer(true, 20, 30, 1));
+            let desktop = state.observe(observation).expect("desktop frame");
+            assert!(desktop.publish);
+            assert!(desktop.composite_pointer, "the pointer is still there");
+            assert!(!desktop.clear_previous_pointer);
+        }
+
+        let idle = state
+            .observe(reported(&mut tracker, 0, None, 1))
+            .expect("nothing changed");
+        assert!(!idle.publish);
+
+        let hidden = state
+            .observe(reported(&mut tracker, 0, Some((400, false, 0, 0)), 1))
+            .expect("Windows hides the pointer");
+        assert!(hidden.publish && hidden.clear_previous_pointer);
+        let after = state
+            .observe(reported(&mut tracker, 500, None, 1))
+            .expect("desktop frame after the hide");
+        assert!(!after.composite_pointer, "a hidden pointer stays hidden");
+    }
+
+    #[test]
+    fn windows_d3d11_capture_draws_no_pointer_before_its_shape_arrives() {
+        let mut state = WindowsD3d11DesktopDuplicationState::new(1, true).expect("valid state");
+        let mut tracker = WindowsD3d11PointerTracker::default();
+        let shapeless = state
+            .observe(reported(&mut tracker, 100, Some((90, true, 20, 30)), 0))
+            .expect("a pointer without a shape never stops the capture");
+        assert!(shapeless.publish);
+        assert!(!shapeless.composite_pointer);
+
+        let shaped = state
+            .observe(reported(&mut tracker, 200, Some((190, true, 20, 30)), 1))
+            .expect("the shape arrived");
+        assert!(shaped.composite_pointer);
+    }
+
     #[test]
     fn windows_d3d11_capture_keeps_recording_when_windows_masks_protected_content() {
         let mut state = WindowsD3d11DesktopDuplicationState::new(1, true).expect("valid state");
@@ -2990,7 +3026,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_d3d11_capture_rotation_crop_scale_is_deterministic() {
+    fn windows_d3d11_capture_refuses_a_rotated_desktop() {
         assert!(!windows_d3d11_rotation_requires_fallback(
             WindowsD3d11OutputRotation::Identity
         ));
@@ -3004,46 +3040,6 @@ mod tests {
                 "production capture must not claim an unnormalized rotated desktop"
             );
         }
-        let crop = WindowsD3d11Rect {
-            left: 0,
-            top: 0,
-            right: 1080,
-            bottom: 1920,
-        };
-        let transformed = transform_windows_d3d11_pointer(
-            WindowsD3d11Point { x: 100, y: 200 },
-            WindowsD3d11Point { x: 10, y: 20 },
-            WindowsD3d11PointerTransform {
-                source_width: 1920,
-                source_height: 1080,
-                rotation: WindowsD3d11OutputRotation::Rotate90,
-                crop,
-                destination_width: 540,
-                destination_height: 960,
-            },
-        )
-        .expect("rotated cursor should remain inside the crop");
-        assert_eq!(transformed, WindowsD3d11Point { x: 449, y: 45 });
-        assert_eq!(
-            transform_windows_d3d11_pointer(
-                WindowsD3d11Point { x: -10, y: -20 },
-                WindowsD3d11Point { x: 0, y: 0 },
-                WindowsD3d11PointerTransform {
-                    source_width: 1920,
-                    source_height: 1080,
-                    rotation: WindowsD3d11OutputRotation::Identity,
-                    crop: WindowsD3d11Rect {
-                        left: 0,
-                        top: 0,
-                        right: 1920,
-                        bottom: 1080,
-                    },
-                    destination_width: 1920,
-                    destination_height: 1080,
-                },
-            ),
-            None
-        );
     }
 
     #[test]
