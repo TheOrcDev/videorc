@@ -281,6 +281,12 @@ impl StripView {
     pub fn shown(&self) -> bool {
         !self.cameras.is_empty()
     }
+
+    /// Two ready cameras for one scene; a camera and its close-up are one.
+    pub fn has_two_cameras(&self) -> bool {
+        let cameras = self.cameras.iter();
+        cameras.filter(|camera| camera.close_up.is_none()).count() > 1
+    }
 }
 
 #[cfg(test)]

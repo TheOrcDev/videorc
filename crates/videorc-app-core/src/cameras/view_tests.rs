@@ -112,6 +112,13 @@ fn one_camera_keeps_todays_studio() {
     assert!(!StripView::of(&alone).shown());
     let two = held(vec![main("Face"), camera("Desk", "running")]);
     assert!(StripView::of(&two).shown());
+    assert!(StripView::of(&two).has_two_cameras());
+
+    // A camera and its close-up have a strip, and no layout for two cameras.
+    let mut close = held(vec![main("Face")]);
+    close[0].close_up = Some(super::super::close_up::first());
+    assert!(StripView::of(&close).shown());
+    assert!(!StripView::of(&close).has_two_cameras());
 }
 
 #[test]
