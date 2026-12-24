@@ -5,7 +5,8 @@
 // a key superseding a pending switch, and both stream orientations (including
 // a screen on the vertical leg while the program is Camera only).
 // Keeps plan 210's relaunch, Follow, Hide screen on every output,
-// password-manager hide, and plan 219's out-of-sight recovery checks.
+// password-manager hide, and plan 219's out-of-sight recovery checks. A titled
+// window resized while it is recorded must fill the picture again (W117).
 //
 // Alpha is red/full-bleed; Beta is blue/shrunk. Encoded frame analysis must
 // see every cut, zero black and zero wrong-layout frames. Switch timing and
@@ -39,6 +40,7 @@ import {
   frontApp,
   launchFixtureApp,
   minimizeFixtureApp,
+  resizeFixtureApp,
   restoreFixtureApp,
   stopFixtureApp,
   stopFixtureApps,
@@ -67,7 +69,8 @@ import {
   relaunchGate,
   smartScenesVerdict,
   switchGate,
-  unwrapContentClockMs
+  unwrapContentClockMs,
+  windowFillsPictureVerdict
 } from './lib/smart-scenes-gate.mjs'
 import { requestSmokeCommand, waitForRendererHook } from './lib/smoke-command-client.mjs'
 import {
@@ -654,6 +657,46 @@ try {
       switchPixels.wrongLayoutFramesTotal > 0)
   )
     fail('STOP: black or wrong-layout frames in the switching recording')
+  // W117: Alpha's titled window changes size while it is recorded: smaller,
+  // smaller again, then back. Each time it must fill the picture again.
+  summary.steps.resize = await step('resize', async () => {
+    const run = await recordWhile('resize', smoke, async (variant) => {
+      variant.resizes = []
+      for (let index = 0; index < 3; index += 1) {
+        const resized = await resizeFixtureApp(alpha)
+        await sleep(1500)
+        const status = await request(ws, timeoutMs, 'preview.screen.status')
+        variant.resizes.push({ ...resized, checkedAtMs: Date.now(), status })
+      }
+    })
+    const failures = []
+    const rows = run.resizes.map(({ width, height, atMs, checkedAtMs, status }) => {
+      const frame = decodeFrameAt(run.recording.file, checkedAtMs - run.analysis.anchor.offsetMs)
+      const verdict = windowFillsPictureVerdict({ ...frame, window: { width, height } })
+      failures.push(...verdict.failures)
+      const shape = status.requestedWidth / status.requestedHeight
+      // A status without a size must fail too, not pass as NaN.
+      if (!Number.isFinite(shape) || Math.abs(shape - width / height) > 0.01)
+        failures.push(
+          `the capture is ${status.requestedWidth}x${status.requestedHeight} for a ${width}x${height} window`
+        )
+      return {
+        window: `${width}x${height}`,
+        capture: `${status.requestedWidth}x${status.requestedHeight}`,
+        atMs,
+        across: verdict.across,
+        down: verdict.down
+      }
+    })
+    return {
+      ok: failures.length === 0,
+      failures,
+      rows,
+      recording: run.recording,
+      detail: rows.map((row) => `${row.window} captured at ${row.capture}`).join(', ')
+    }
+  })
+
   // D18: ten Camera only → app swaps, retaining the native capture owner.
   summary.steps.cameraReturn = await step('camera-return', async () => {
     // The fixture camera, never a real one unless the run opts in.
@@ -2071,6 +2114,22 @@ async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
     `  ${name} recording ${file}: ${analysis.features.length} frames, anchor drift ${fmt(analysis.anchorDriftMs)} ms`
   )
   return variant
+}
+
+/** One frame of `file` at `ptsMs`, as RGB. */
+function decodeFrameAt(file, ptsMs) {
+  const [width, height] = [480, 270]
+  const frame = execFileSync(
+    ffmpegPath,
+    [
+      ...['-v', 'error', '-ss', String(Math.max(0, ptsMs) / 1000), '-i', file],
+      ...['-frames:v', '1', '-vf', `scale=${width}:${height}:flags=area`],
+      ...['-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']
+    ],
+    { maxBuffer: 16 * 1024 * 1024 }
+  )
+  assert.equal(frame.length, width * height * 3, `no frame at ${Math.round(ptsMs)} ms of ${file}`)
+  return { frame, width, height }
 }
 
 /** Decodes one file to per-frame features and anchors it on the flashes. */

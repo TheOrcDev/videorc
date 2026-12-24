@@ -73,7 +73,7 @@ impl<B: StudioBackend> Studio<B> {
         let mut said = Vec::new();
         if !patch.is_empty() {
             if !self.apply_layout_patch(patch.clone()).await {
-                return AgentIntentOutcome::refused(copy::FAILED);
+                return AgentIntentOutcome::refused(self.scene_change_failure(copy::FAILED));
             }
             for (key, value) in &patch {
                 let name = match key.as_str() {
@@ -119,7 +119,7 @@ impl<B: StudioBackend> Studio<B> {
                 sliders.saturation = value;
             }
             if !self.apply_camera_look(look_of_sliders(sliders)).await {
-                return AgentIntentOutcome::refused(copy::FAILED);
+                return AgentIntentOutcome::refused(self.scene_change_failure(copy::FAILED));
             }
             result["look"] = json!({
                 "brightness": sliders.brightness,
@@ -164,7 +164,7 @@ impl<B: StudioBackend> Studio<B> {
         );
         let next = background_for_choice(&current, &choice);
         if !self.apply_camera_background(&next).await {
-            return AgentIntentOutcome::refused(copy::BACKGROUND_FAILED);
+            return AgentIntentOutcome::refused(self.scene_change_failure(copy::BACKGROUND_FAILED));
         }
         AgentIntentOutcome::ok(
             words,

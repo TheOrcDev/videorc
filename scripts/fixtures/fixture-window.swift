@@ -32,6 +32,8 @@
 // and restores it when it is minimized, printing `minimized at_ms=<epoch ms>`
 // or `restored at_ms=<epoch ms>` once AppKit has done it (plan 219: a smoke
 // host without an Accessibility grant cannot click the yellow button).
+// SIGHUP resizes the window to 960x624, then 640x392, then its launch size,
+// and prints `resized frame=<w>x<h> at_ms=<epoch ms>` (W117).
 //
 // stdout, line buffered: `ready pid=<pid> window_number=<CGWindowID>
 // title=<title>` once the window is on screen. The window number is the
@@ -233,6 +235,8 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var timer: Timer?
   var signalSource: DispatchSourceSignal?
   var sightSignalSource: DispatchSourceSignal?
+  var resizeSignalSource: DispatchSourceSignal?
+  var resizes = 0
 
   init(options: FixtureOptions) {
     self.options = options
@@ -294,8 +298,28 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     sight.resume()
     sightSignalSource = sight
 
+    signal(SIGHUP, SIG_IGN)
+    let resize = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
+    resize.setEventHandler { [weak self] in self?.resizeToNext() }
+    resize.resume()
+    resizeSignalSource = resize
+
     print(
       "ready pid=\(ProcessInfo.processInfo.processIdentifier) window_number=\(window.windowNumber) title=\(options.title) color=\(options.colorName) frame=\(Int(window.frame.width))x\(Int(window.frame.height))"
+    )
+  }
+
+  /// The whole window, title bar included, with its top left corner in place.
+  func resizeToNext() {
+    guard let window else { return }
+    let sizes: [(CGFloat, CGFloat)] = [(960, 624), (640, 392), (options.width, options.height)]
+    let (width, height) = sizes[resizes % sizes.count]
+    resizes += 1
+    let top = window.frame.maxY
+    window.setFrame(
+      NSRect(x: window.frame.minX, y: top - height, width: width, height: height), display: true)
+    print(
+      "resized frame=\(Int(window.frame.width))x\(Int(window.frame.height)) at_ms=\(epochMilliseconds())"
     )
   }
 
