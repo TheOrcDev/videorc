@@ -1,0 +1,30 @@
+# Trial, never merged: #3384's zip and latest-mac.yml tests on a real Mac (CI's Node job runs on Linux and skips them)
+name: Trial 3384 Mac zip
+on:
+  push:
+    branches: [trial/3384-mac-zip]
+permissions:
+  contents: read
+jobs:
+  zip:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: The Mac-only release tests, none skipped
+        run: |
+          set -o pipefail
+          node --test scripts/lib/gpui-update-feed.test.mjs scripts/lib/gpui-release-upload.test.mjs | tee "$RUNNER_TEMP/out.txt"
+          grep -E '^(ℹ|#) pass 21$' "$RUNNER_TEMP/out.txt"
+          grep -E '^(ℹ|#) skipped 0$' "$RUNNER_TEMP/out.txt"
