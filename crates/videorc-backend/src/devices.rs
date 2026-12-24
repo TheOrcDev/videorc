@@ -824,6 +824,8 @@ pub enum AvFoundationScreenTarget<'a> {
     ExplicitIndex(usize),
 }
 
+pub use crate::capture_input::{AvFoundationUnsafeCameraNameReason, SafeAvFoundationCameraName};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AvFoundationCameraTarget<'a> {
     /// Native AVFoundation camera matched by localized name inside the same probe.
@@ -832,21 +834,56 @@ pub enum AvFoundationCameraTarget<'a> {
     ExplicitIndex(usize),
 }
 
-/// Unified binding for every macOS FFmpeg `avfoundation` video device index
-/// (screen and/or camera) resolved from a single uncached `ffmpeg -list_devices`
-/// probe under one topology snapshot.
+/// Outcome of resolving a macOS camera inside an uncached `avfoundation` probe.
+///
+/// Legacy FFmpeg sessions open cameras strictly by validated device name
+/// (`-i "<name>:none"`) rather than integer index, so a camera unplugged after
+/// FFmpeg spawns and before FFmpeg opens the camera input fails with
+/// `"Video device not found"` instead of opening `Capture screen 0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedAvFoundationCamera {
+    SafeName {
+        device_name: SafeAvFoundationCameraName,
+    },
+    UnsafeName {
+        device_name: String,
+        reason: AvFoundationUnsafeCameraNameReason,
+    },
+    NotFound,
+}
+
+impl ResolvedAvFoundationCamera {
+    pub fn safe_device_name(&self) -> Option<&SafeAvFoundationCameraName> {
+        match self {
+            Self::SafeName { device_name } => Some(device_name),
+            Self::UnsafeName { .. } | Self::NotFound => None,
+        }
+    }
+}
+
+/// Unified binding for every macOS FFmpeg `avfoundation` video device
+/// (screen index and/or validated camera name) resolved from a single uncached
+/// `ffmpeg -list_devices` probe under one topology snapshot.
 ///
 /// FFmpeg numbers cameras (`0 .. num_video_devices - 1`) ahead of screens
-/// (`num_video_devices ..`), so a camera removal shifts screen indices and can
-/// make a former camera index point at `Capture screen 0`. Binding screen and
-/// camera indices together ensures startup refresh and pre-spawn checks never
-/// open an unintended screen.
+/// (`num_video_devices ..`), so a camera removal shifts screen indices and a
+/// newly plugged camera can create a name/prefix collision. Binding screen and
+/// camera resolution together ensures startup refresh and pre-spawn checks
+/// never open an unintended screen or ambiguous camera.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedAvFoundationVideoBinding {
     pub screen: Option<ResolvedAvFoundationScreen>,
     pub screen_index: Option<usize>,
-    pub camera_index: Option<usize>,
+    pub camera: Option<ResolvedAvFoundationCamera>,
     pub topology: AvFoundationTopologySnapshot,
+}
+
+impl ResolvedAvFoundationVideoBinding {
+    pub fn safe_camera_name(&self) -> Option<&SafeAvFoundationCameraName> {
+        self.camera
+            .as_ref()
+            .and_then(ResolvedAvFoundationCamera::safe_device_name)
+    }
 }
 
 /// Exact match from a macOS `CGDirectDisplayID` (`screen:screencapturekit:<id>`)
@@ -910,10 +947,11 @@ pub(crate) fn current_macos_video_device_uids() -> Option<Vec<String>> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 std::thread_local! {
-    static TEST_MACOS_TOPOLOGY_OVERRIDE: std::cell::RefCell<Option<AvFoundationTopologySnapshot>> =
-        const { std::cell::RefCell::new(None) };
+    static TEST_MACOS_TOPOLOGY_OVERRIDE: std::cell::RefCell<
+        Option<std::collections::VecDeque<AvFoundationTopologySnapshot>>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, unix))]
@@ -932,15 +970,34 @@ impl Drop for TestMacosTopologyGuard {
 pub(crate) fn set_test_macos_avfoundation_topology(
     snapshot: AvFoundationTopologySnapshot,
 ) -> TestMacosTopologyGuard {
+    set_test_macos_avfoundation_topology_sequence(vec![snapshot])
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn set_test_macos_avfoundation_topology_sequence(
+    snapshots: Vec<AvFoundationTopologySnapshot>,
+) -> TestMacosTopologyGuard {
+    assert!(
+        !snapshots.is_empty(),
+        "topology override sequence must contain at least one snapshot"
+    );
     TEST_MACOS_TOPOLOGY_OVERRIDE.with(|slot| {
-        *slot.borrow_mut() = Some(snapshot);
+        *slot.borrow_mut() = Some(snapshots.into());
     });
     TestMacosTopologyGuard
 }
 
 pub(crate) fn current_macos_avfoundation_topology() -> AvFoundationTopologySnapshot {
-    #[cfg(test)]
-    if let Some(snapshot) = TEST_MACOS_TOPOLOGY_OVERRIDE.with(|slot| slot.borrow().clone()) {
+    #[cfg(all(test, unix))]
+    if let Some(snapshot) = TEST_MACOS_TOPOLOGY_OVERRIDE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let queue = borrow.as_mut()?;
+        if queue.len() > 1 {
+            queue.pop_front()
+        } else {
+            queue.front().cloned()
+        }
+    }) {
         return snapshot;
     }
     AvFoundationTopologySnapshot {
@@ -1050,35 +1107,129 @@ pub fn resolve_avfoundation_video_binding_from_probe(
         Some(AvFoundationScreenTarget::ExplicitIndex(index)) => (None, Some(index)),
     };
 
-    let camera_index = match camera_target {
+    let camera = match camera_target {
         None => None,
-        Some(AvFoundationCameraTarget::NativeName(camera_name)) => {
-            let candidate = find_avfoundation_camera_index_in_devices(av_devices, camera_name);
-            if let Some(cam_idx) = candidate
-                && first_capture_screen_index.is_some_and(|base| cam_idx >= base)
-            {
-                return Err(AvFoundationScreenResolveError::FfmpegScreenListMismatch);
-            }
-            candidate
-        }
-        Some(AvFoundationCameraTarget::ExplicitIndex(index)) => {
-            let valid = av_devices.iter().any(|device| {
-                device.kind == AvFoundationDeviceKind::Video
-                    && device.index == index
-                    && parse_avfoundation_capture_screen_number(&device.name).is_none()
-                    && !device.name.to_lowercase().contains("capture screen")
-                    && !crate::virtual_camera::is_videorc_camera_ffmpeg_name(&device.name)
-            }) && first_capture_screen_index.is_none_or(|base| index < base);
-            valid.then_some(index)
-        }
+        Some(target) => Some(resolve_avfoundation_camera_in_devices(
+            av_devices,
+            target,
+            first_capture_screen_index,
+        )?),
     };
 
     Ok(ResolvedAvFoundationVideoBinding {
         screen,
         screen_index,
-        camera_index,
+        camera,
         topology: topology_after.clone(),
     })
+}
+
+/// Validates that `candidate_name` at `candidate_index` can be passed to
+/// FFmpeg `avfoundation` as `-i "<name>:none"` without colliding with any
+/// other video device's prefix or duplicate name in `av_devices`.
+pub fn validate_avfoundation_camera_name_in_devices(
+    av_devices: &[AvFoundationDevice],
+    candidate_index: usize,
+    candidate_name: &str,
+) -> Result<SafeAvFoundationCameraName, AvFoundationUnsafeCameraNameReason> {
+    let safe = SafeAvFoundationCameraName::parse(candidate_name)?;
+    let safe_lower = safe.as_str().to_ascii_lowercase();
+    let has_collision = av_devices.iter().any(|other| {
+        other.kind == AvFoundationDeviceKind::Video
+            && other.index != candidate_index
+            && (other.name.starts_with(safe.as_str())
+                || other.name.to_ascii_lowercase().starts_with(&safe_lower))
+    });
+    if has_collision {
+        return Err(AvFoundationUnsafeCameraNameReason::AmbiguousOrSharedPrefix);
+    }
+    Ok(safe)
+}
+
+fn resolve_avfoundation_camera_in_devices(
+    av_devices: &[AvFoundationDevice],
+    camera_target: AvFoundationCameraTarget<'_>,
+    first_capture_screen_index: Option<usize>,
+) -> Result<ResolvedAvFoundationCamera, AvFoundationScreenResolveError> {
+    let non_screen_cameras = av_devices
+        .iter()
+        .filter(|device| {
+            device.kind == AvFoundationDeviceKind::Video
+                && parse_avfoundation_capture_screen_number(&device.name).is_none()
+                && !device.name.to_lowercase().contains("capture screen")
+                // Plan 214 A5: a saved id naming Videorc Camera resolves to
+                // nothing; never a silent substitute.
+                && !crate::virtual_camera::is_videorc_camera_ffmpeg_name(&device.name)
+        })
+        .collect::<Vec<_>>();
+
+    let candidate = match camera_target {
+        AvFoundationCameraTarget::NativeName(camera_name) => {
+            if crate::virtual_camera::is_videorc_camera_ffmpeg_name(camera_name) {
+                return Ok(ResolvedAvFoundationCamera::NotFound);
+            }
+            let normalized_camera_name = normalize_device_name(camera_name);
+            let exact = non_screen_cameras
+                .iter()
+                .copied()
+                .filter(|device| normalize_device_name(&device.name) == normalized_camera_name)
+                .collect::<Vec<_>>();
+            if exact.len() > 1 {
+                return Ok(ResolvedAvFoundationCamera::UnsafeName {
+                    device_name: exact[0].name.clone(),
+                    reason: AvFoundationUnsafeCameraNameReason::AmbiguousOrSharedPrefix,
+                });
+            }
+            if let Some(device) = exact.first().copied() {
+                device
+            } else {
+                let fuzzy = non_screen_cameras
+                    .iter()
+                    .copied()
+                    .filter(|device| {
+                        let normalized_name = normalize_device_name(&device.name);
+                        normalized_name.contains(&normalized_camera_name)
+                            || normalized_camera_name.contains(&normalized_name)
+                    })
+                    .collect::<Vec<_>>();
+                if fuzzy.len() > 1 {
+                    return Ok(ResolvedAvFoundationCamera::UnsafeName {
+                        device_name: fuzzy[0].name.clone(),
+                        reason: AvFoundationUnsafeCameraNameReason::AmbiguousOrSharedPrefix,
+                    });
+                }
+                let Some(device) = fuzzy.first().copied() else {
+                    return Ok(ResolvedAvFoundationCamera::NotFound);
+                };
+                device
+            }
+        }
+        AvFoundationCameraTarget::ExplicitIndex(index) => {
+            if first_capture_screen_index.is_some_and(|base| index >= base) {
+                return Ok(ResolvedAvFoundationCamera::NotFound);
+            }
+            let Some(device) = non_screen_cameras
+                .into_iter()
+                .find(|device| device.index == index)
+            else {
+                return Ok(ResolvedAvFoundationCamera::NotFound);
+            };
+            device
+        }
+    };
+
+    if first_capture_screen_index.is_some_and(|base| candidate.index >= base) {
+        return Err(AvFoundationScreenResolveError::FfmpegScreenListMismatch);
+    }
+
+    match validate_avfoundation_camera_name_in_devices(av_devices, candidate.index, &candidate.name)
+    {
+        Ok(device_name) => Ok(ResolvedAvFoundationCamera::SafeName { device_name }),
+        Err(reason) => Ok(ResolvedAvFoundationCamera::UnsafeName {
+            device_name: candidate.name.clone(),
+            reason,
+        }),
+    }
 }
 
 /// Pure pre-spawn check for a unified macOS `avfoundation` binding: confirms
@@ -1193,50 +1344,6 @@ pub fn verify_resolved_avfoundation_screen_unchanged(
         });
     }
     Ok(())
-}
-
-/// Matches a macOS camera name inside an already-probed `avfoundation` device
-/// list, excluding every `Capture screen` entry and Videorc's virtual camera.
-pub fn find_avfoundation_camera_index_in_devices(
-    av_devices: &[AvFoundationDevice],
-    camera_name: &str,
-) -> Option<usize> {
-    if crate::virtual_camera::is_videorc_camera_ffmpeg_name(camera_name) {
-        return None;
-    }
-    let normalized_camera_name = normalize_device_name(camera_name);
-    let video_devices = av_devices
-        .iter()
-        .filter(|device| {
-            device.kind == AvFoundationDeviceKind::Video
-                && parse_avfoundation_capture_screen_number(&device.name).is_none()
-                && !device.name.to_lowercase().contains("capture screen")
-                // Plan 214 A5: a saved id naming Videorc Camera resolves to
-                // nothing; never a silent substitute.
-                && !crate::virtual_camera::is_videorc_camera_ffmpeg_name(&device.name)
-        })
-        .collect::<Vec<_>>();
-    let exact_matches: Vec<_> = video_devices
-        .iter()
-        .filter(|device| normalize_device_name(&device.name) == normalized_camera_name)
-        .collect();
-    if exact_matches.len() > 1 {
-        // Two cameras share this exact name; never guess which index to open.
-        return None;
-    }
-    if let Some(device) = exact_matches.first() {
-        return Some(device.index);
-    }
-
-    let partial_matches: Vec<_> = video_devices
-        .iter()
-        .filter(|device| {
-            let normalized_name = normalize_device_name(&device.name);
-            normalized_name.contains(&normalized_camera_name)
-                || normalized_camera_name.contains(&normalized_name)
-        })
-        .collect();
-    (partial_matches.len() == 1).then(|| partial_matches[0].index)
 }
 
 /// Gives identical cameras distinct picker labels (`"USB Camera (1) · USB …"`,
@@ -1942,9 +2049,14 @@ fn parse_indexed_device_line(line: &str) -> Option<(usize, String)> {
     let after_marker = line.split(marker).nth(1)?;
     let closing_bracket = after_marker.find(']')?;
     let index = after_marker[..closing_bracket].parse().ok()?;
-    let name = after_marker[closing_bracket + 1..].trim();
+    // FFmpeg logs `[{index}] {localizedName}` with one separator space after `]`.
+    // Preserve any extra leading whitespace in `{localizedName}` so callers can
+    // reject names that FFmpeg's `avfoundation` `sscanf("%d")` / `strncmp` rules
+    // cannot safely open by name.
+    let after_bracket = after_marker[closing_bracket + 1..].trim_end_matches(['\r', '\n']);
+    let name = after_bracket.strip_prefix(' ').unwrap_or(after_bracket);
 
-    if name.is_empty() {
+    if name.trim().is_empty() {
         None
     } else {
         Some((index, name.to_string()))
@@ -3063,7 +3175,7 @@ mod tests {
         );
 
         // Explicit fallback camera index 1 now points at `Capture screen 0`
-        // and must NOT be returned as a camera index.
+        // and must NOT be returned as a camera.
         let explicit_hit_screen = resolve_avfoundation_video_binding_from_probe(
             &after_camera_removed,
             &after_camera_removed,
@@ -3072,10 +3184,15 @@ mod tests {
             Some(AvFoundationCameraTarget::ExplicitIndex(1)),
         )
         .unwrap();
-        assert_eq!(explicit_hit_screen.camera_index, None);
+        assert_eq!(
+            explicit_hit_screen.camera,
+            Some(ResolvedAvFoundationCamera::NotFound)
+        );
+        assert_eq!(explicit_hit_screen.safe_camera_name(), None);
 
-        // Valid camera binding catches a synchronous `video_device_uids` change
-        // even before `topology_generation` increments.
+        // Valid camera binding resolves to its validated device name (not an
+        // integer index) and still catches a synchronous `video_device_uids`
+        // change before `topology_generation` increments.
         let bound = resolve_avfoundation_video_binding_from_probe(
             &before,
             &before,
@@ -3089,7 +3206,12 @@ mod tests {
             Some(AvFoundationCameraTarget::NativeName("Cam B")),
         )
         .unwrap();
-        assert_eq!(bound.camera_index, Some(1));
+        assert_eq!(
+            bound
+                .safe_camera_name()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B")
+        );
         assert_eq!(
             verify_resolved_avfoundation_video_binding_unchanged(&bound, &before),
             Ok(())
@@ -3097,6 +3219,159 @@ mod tests {
         assert_eq!(
             verify_resolved_avfoundation_video_binding_unchanged(&bound, &after_camera_removed),
             Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe)
+        );
+    }
+
+    /// W98 follow-up: macOS legacy cameras resolve strictly to a validated
+    /// FFmpeg device name; unsafe syntax, leading spaces from `-list_devices`,
+    /// duplicate camera names, and shared prefixes are rejected instead of
+    /// falling back to an integer index.
+    #[test]
+    fn camera_name_resolution_rejects_unsafe_duplicate_and_prefix_colliding_names() {
+        let topology = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111]),
+            video_device_uids: Some(vec!["uid-0".into(), "uid-1".into()]),
+            topology_generation: 1,
+        };
+
+        // Two identical cameras: neither can be opened uniquely by name.
+        let duplicates = vec![
+            video_device(0, "USB Camera"),
+            video_device(1, "USB Camera"),
+            video_device(2, "Capture screen 0"),
+        ];
+        let dup_res = resolve_avfoundation_video_binding_from_probe(
+            &topology,
+            &topology,
+            &duplicates,
+            None,
+            Some(AvFoundationCameraTarget::NativeName("USB Camera")),
+        )
+        .unwrap();
+        assert!(matches!(
+            dup_res.camera,
+            Some(ResolvedAvFoundationCamera::UnsafeName {
+                reason: AvFoundationUnsafeCameraNameReason::AmbiguousOrSharedPrefix,
+                ..
+            })
+        ));
+        assert_eq!(dup_res.safe_camera_name(), None);
+
+        // Shared prefix: "FaceTime HD" is a prefix of "FaceTime HD (Desk)",
+        // so opening "FaceTime HD" by name is unsafe, while opening the longer
+        // "FaceTime HD (Desk)" is unique and safe.
+        let prefixed = vec![
+            video_device(0, "FaceTime HD"),
+            video_device(1, "FaceTime HD (Desk)"),
+            video_device(2, "Capture screen 0"),
+        ];
+        let short_res = resolve_avfoundation_video_binding_from_probe(
+            &topology,
+            &topology,
+            &prefixed,
+            None,
+            Some(AvFoundationCameraTarget::NativeName("FaceTime HD")),
+        )
+        .unwrap();
+        assert!(matches!(
+            short_res.camera,
+            Some(ResolvedAvFoundationCamera::UnsafeName {
+                reason: AvFoundationUnsafeCameraNameReason::AmbiguousOrSharedPrefix,
+                ..
+            })
+        ));
+        let long_res = resolve_avfoundation_video_binding_from_probe(
+            &topology,
+            &topology,
+            &prefixed,
+            None,
+            Some(AvFoundationCameraTarget::NativeName("FaceTime HD (Desk)")),
+        )
+        .unwrap();
+        assert_eq!(
+            long_res
+                .safe_camera_name()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("FaceTime HD (Desk)")
+        );
+
+        // Unsafe syntax parsed directly from ffmpeg `-list_devices` output,
+        // including leading space (two spaces after `]`), leading digit, colon,
+        // `none`, `default`, and `Capture` (a prefix of `Capture screen 0`).
+        let listing = "\
+[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+[AVFoundation indev @ 0x1] [0] 4K Camera\n\
+[AVFoundation indev @ 0x1] [1] USB 2:1 Camera\n\
+[AVFoundation indev @ 0x1] [2]  Leading Space Cam\n\
+[AVFoundation indev @ 0x1] [3] Default Cam\n\
+[AVFoundation indev @ 0x1] [4] Capture\n\
+[AVFoundation indev @ 0x1] [5] Captures\n\
+[AVFoundation indev @ 0x1] [6] Capture  screen 1\n\
+[AVFoundation indev @ 0x1] [7] Sony ZV-E10\n\
+[AVFoundation indev @ 0x1] [8] Capture screen 0\n";
+        let parsed = parse_avfoundation_devices(listing);
+        assert_eq!(parsed[2].name, " Leading Space Cam");
+
+        for (index, expected_reason) in [
+            (
+                0,
+                AvFoundationUnsafeCameraNameReason::LeadingNumericOrWhitespace,
+            ),
+            (1, AvFoundationUnsafeCameraNameReason::ContainsColon),
+            (
+                2,
+                AvFoundationUnsafeCameraNameReason::LeadingNumericOrWhitespace,
+            ),
+            (
+                3,
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                4,
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                5,
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                6,
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+        ] {
+            let res = resolve_avfoundation_video_binding_from_probe(
+                &topology,
+                &topology,
+                &parsed,
+                None,
+                Some(AvFoundationCameraTarget::ExplicitIndex(index)),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    res.camera,
+                    Some(ResolvedAvFoundationCamera::UnsafeName { reason, .. }) if reason == expected_reason
+                ),
+                "index {index} expected {expected_reason:?}, got {:?}",
+                res.camera
+            );
+            assert_eq!(res.safe_camera_name(), None);
+        }
+
+        // Index 7 ("Sony ZV-E10") resolves cleanly by exact device name.
+        let safe_res = resolve_avfoundation_video_binding_from_probe(
+            &topology,
+            &topology,
+            &parsed,
+            None,
+            Some(AvFoundationCameraTarget::ExplicitIndex(7)),
+        )
+        .unwrap();
+        assert_eq!(
+            safe_res
+                .safe_camera_name()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Sony ZV-E10")
         );
     }
 
@@ -3292,7 +3567,7 @@ mod tests {
         assert_eq!(macos_devices[0].name, "USB Camera (1) · USB 00-1");
         assert_eq!(macos_devices[1].name, "USB Camera (2) · USB 14-3.1");
 
-        // Legacy avfoundation camera index lookup never guesses between twins.
+        // Legacy avfoundation camera lookup never guesses between twins.
         let av_twins = vec![
             AvFoundationDevice {
                 uid_hex: None,
@@ -3314,12 +3589,25 @@ mod tests {
             },
         ];
         assert_eq!(
-            find_avfoundation_camera_index_in_devices(&av_twins, "USB Camera"),
-            None
+            resolve_avfoundation_camera_in_devices(
+                &av_twins,
+                AvFoundationCameraTarget::NativeName("USB Camera"),
+                None,
+            ),
+            Ok(ResolvedAvFoundationCamera::UnsafeName {
+                device_name: "USB Camera".to_string(),
+                reason: AvFoundationUnsafeCameraNameReason::AmbiguousOrSharedPrefix,
+            })
         );
         assert_eq!(
-            find_avfoundation_camera_index_in_devices(&av_twins, "FaceTime HD Camera"),
-            Some(2)
+            resolve_avfoundation_camera_in_devices(
+                &av_twins,
+                AvFoundationCameraTarget::NativeName("FaceTime HD Camera"),
+                None,
+            ),
+            Ok(ResolvedAvFoundationCamera::SafeName {
+                device_name: SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            })
         );
     }
 }
