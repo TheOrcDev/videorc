@@ -13,6 +13,7 @@
 
 pub mod backend_proof;
 pub mod buddy_pet;
+pub mod camera_timing;
 pub mod cameras;
 pub mod captions;
 pub mod cloud_recording_run;
