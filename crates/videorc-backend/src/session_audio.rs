@@ -9619,6 +9619,7 @@ mod tests {
                         coordinator.start(
                             "test-session".into(),
                             crate::protocol::SourceSelection {
+                                cameras: Vec::new(),
                                 microphone_id: Some("microphone:coreaudio:7".into()),
                                 screen_id: None,
                                 window_id: None,
@@ -10127,6 +10128,7 @@ mod tests {
         coordinator.start(
             request.session_id.clone(),
             crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -10620,6 +10622,7 @@ mod tests {
         initial.start(
             "test-session".into(),
             crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -10920,6 +10923,7 @@ mod tests {
                 coord.start(
                     "test-session".into(),
                     crate::protocol::SourceSelection {
+                        cameras: Vec::new(),
                         microphone_id: request.device_id.clone(),
                         screen_id: None,
                         window_id: None,
@@ -15192,6 +15196,7 @@ mod mix_tests {
         initial.start(
             "test-session".into(),
             crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -15273,6 +15278,7 @@ mod mix_tests {
         initial.start(
             "test-session".into(),
             crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -16082,6 +16088,7 @@ mod mix_tests {
             coord.start(
                 "test-session".into(),
                 crate::protocol::SourceSelection {
+                    cameras: Vec::new(),
                     microphone_id: request.device_id.clone(),
                     screen_id: None,
                     window_id: None,

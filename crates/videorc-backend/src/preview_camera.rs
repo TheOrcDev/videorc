@@ -3005,6 +3005,7 @@ async fn begin_forced_camera_restart(
 
         let params = PreviewCameraStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some(config.camera_id.clone()),
@@ -3116,6 +3117,7 @@ async fn begin_failed_camera_recovery_retry(
 
         let params = PreviewCameraStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some(config.camera_id.clone()),
@@ -3821,6 +3823,7 @@ fn prepare_camera_reconnect(
         source_key: expected.source_key,
         params: PreviewCameraStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 camera_id: Some(config.camera_id),
                 screen_id: None,
                 window_id: None,
@@ -10442,6 +10445,7 @@ mod tests {
 
     fn test_layout(camera_mirror: bool) -> LayoutSettings {
         LayoutSettings {
+            camera_options: Default::default(),
             layout_preset: LayoutPreset::CameraOnly,
             camera_transform_mode: CameraTransformMode::Preset,
             camera_transform: None,
@@ -10538,6 +10542,7 @@ mod tests {
     ) -> PreviewCameraStartParams {
         PreviewCameraStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: camera_id.map(str::to_string),
@@ -11487,6 +11492,7 @@ mod tests {
                 source_key: source_key.clone(),
                 params: PreviewCameraStartParams {
                     sources: SourceSelection {
+                        cameras: Vec::new(),
                         screen_id: None,
                         window_id: None,
                         camera_id: Some(source_key.id.clone()),
@@ -11814,6 +11820,7 @@ mod tests {
             state.clone(),
             PreviewCameraStartParams {
                 sources: SourceSelection {
+                    cameras: Vec::new(),
                     screen_id: None,
                     window_id: None,
                     camera_id: Some("camera:avfoundation-native:fake-supervisor".to_string()),
@@ -13680,6 +13687,7 @@ mod tests {
     fn camera_start_params_keep_layout_and_video_contract() {
         let params = PreviewCameraStartParams {
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:abc123".to_string()),

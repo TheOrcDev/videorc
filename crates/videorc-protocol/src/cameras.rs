@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CameraAspect, CameraBackground, CameraFit, CameraKeyEdges, CameraLook, CameraShape,
-    LayoutSettings, VideoSettings,
+    LayoutPreset, LayoutSettings, VideoSettings,
 };
 
 /// One open camera's small picture, over HTTP; see the module's text.
@@ -58,6 +58,14 @@ pub const MAIN_CAMERA_SOURCE_ID: &str = "source:camera";
 /// The scene source of one of the scene's other cameras.
 pub fn other_camera_source_id(camera_id: &str) -> String {
     format!("{MAIN_CAMERA_SOURCE_ID}:{camera_id}")
+}
+
+/// Whether a scene source is one of the scene's other cameras. Every other
+/// camera source is the main one.
+pub fn is_other_camera_source_id(source_id: &str) -> bool {
+    source_id
+        .strip_prefix(MAIN_CAMERA_SOURCE_ID)
+        .is_some_and(|rest| rest.starts_with(':'))
 }
 
 /// Cameras a scene shows beside its main one. Any after these are left out,
@@ -138,7 +146,8 @@ impl Default for CameraKey {
 impl LayoutSettings {
     /// This layout as one of the scene's other cameras reads it: the same
     /// fields every renderer reads for the main camera, with that camera's
-    /// [`CameraOptions`] in them.
+    /// [`CameraOptions`] in them. Its preset reads as the one-camera preset
+    /// with the same camera box, so the box's shape and fit follow its rules.
     pub fn for_other_camera(&self, camera_id: &str) -> LayoutSettings {
         let options = self
             .camera_options
@@ -146,6 +155,13 @@ impl LayoutSettings {
             .cloned()
             .unwrap_or_default();
         let mut layout = self.clone();
+        layout.layout_preset = match self.layout_preset {
+            LayoutPreset::DualSplit => LayoutPreset::SideBySide,
+            LayoutPreset::CameraPip => LayoutPreset::ScreenCamera,
+            LayoutPreset::VerticalDualSplit => LayoutPreset::VerticalSplit,
+            LayoutPreset::VerticalCameraPip => LayoutPreset::VerticalScreenCamera,
+            _ => self.layout_preset.clone(),
+        };
         if let Some(shape) = options.shape {
             layout.camera_shape = shape;
         }
@@ -432,25 +448,19 @@ mod tests {
     #[test]
     fn the_two_camera_presets_keep_their_wire_names() {
         for (preset, wire, vertical) in [
-            (crate::LayoutPreset::DualSplit, "dual-split", false),
-            (crate::LayoutPreset::CameraPip, "camera-pip", false),
-            (
-                crate::LayoutPreset::VerticalDualSplit,
-                "vertical-dual-split",
-                true,
-            ),
-            (
-                crate::LayoutPreset::VerticalCameraPip,
-                "vertical-camera-pip",
-                true,
-            ),
+            (LayoutPreset::DualSplit, "dual-split", false),
+            (LayoutPreset::CameraPip, "camera-pip", false),
+            (LayoutPreset::VerticalDualSplit, "vertical-dual-split", true),
+            (LayoutPreset::VerticalCameraPip, "vertical-camera-pip", true),
         ] {
             assert_eq!(serde_json::to_value(&preset).unwrap(), wire);
             assert!(preset.shows_two_cameras());
             assert_eq!(preset.is_vertical(), vertical);
         }
-        assert!(!crate::LayoutPreset::CameraOnly.shows_two_cameras());
+        assert!(!LayoutPreset::CameraOnly.shows_two_cameras());
         assert_eq!(other_camera_source_id("camera:b"), "source:camera:camera:b");
+        assert!(is_other_camera_source_id("source:camera:camera:b"));
+        assert!(!is_other_camera_source_id(MAIN_CAMERA_SOURCE_ID));
     }
 
     #[test]

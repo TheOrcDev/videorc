@@ -937,6 +937,7 @@ mod tests {
     #[test]
     fn a_shared_window_on_linux_has_no_pointer() {
         let selection = |screen: Option<&str>, window: Option<&str>| SourceSelection {
+            cameras: Vec::new(),
             screen_id: screen.map(str::to_string),
             window_id: window.map(str::to_string),
             camera_id: None,

@@ -1776,6 +1776,7 @@ mod tests {
             container: Some("mp4".to_string()),
             stream_preset: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:1".to_string()),
                 window_id: None,
                 camera_id: None,
@@ -3121,6 +3122,7 @@ mod tests {
             container: Some("mp4".to_string()),
             stream_preset: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:1".to_string()),
                 window_id: None,
                 camera_id: None,

@@ -466,7 +466,27 @@ fn vertical_fill_preset(preset: &LayoutPreset) -> bool {
             | LayoutPreset::VerticalScreenCamera
             | LayoutPreset::VerticalScreenOnly
             | LayoutPreset::VerticalCameraOnly
+            | LayoutPreset::VerticalDualSplit
+            | LayoutPreset::VerticalCameraPip
     )
+}
+
+/// The layout a camera box is drawn with (plan 279 M5): the scene's own for
+/// the main camera, that camera's own options for another one. Every renderer
+/// asks this before it reads a camera's fit, mask, mirror, look or key.
+pub fn camera_box_layout<'a>(
+    layout: &'a LayoutSettings,
+    source: &crate::protocol::SceneSource,
+) -> std::borrow::Cow<'a, LayoutSettings> {
+    match source.device_id.as_deref() {
+        Some(camera_id)
+            if source.kind == SceneSourceKind::Camera
+                && videorc_protocol::cameras::is_other_camera_source_id(&source.id) =>
+        {
+            std::borrow::Cow::Owned(layout.for_other_camera(camera_id))
+        }
+        _ => std::borrow::Cow::Borrowed(layout),
+    }
 }
 
 /// True when a vertical-mode scene frames its screen with
@@ -536,6 +556,8 @@ pub fn scene_source_fit(kind: &SceneSourceKind, layout: &LayoutSettings) -> Scen
                     | LayoutPreset::VerticalCameraBottom
                     | LayoutPreset::VerticalSplit
                     | LayoutPreset::VerticalCameraOnly
+                    | LayoutPreset::VerticalDualSplit
+                    | LayoutPreset::VerticalCameraPip
             );
             if vertical_filled_camera {
                 return SceneFit::Cover;

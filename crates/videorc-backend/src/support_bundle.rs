@@ -929,6 +929,7 @@ mod tests {
             final_diagnostics: None,
             layout: crate::protocol::default_layout_settings(),
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,

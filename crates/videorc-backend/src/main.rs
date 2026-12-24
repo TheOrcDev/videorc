@@ -16539,7 +16539,11 @@ async fn handle_text_message_with_role(
                 );
             }
             match serde_json::from_value::<protocol::SceneConfigParams>(command.params) {
-                Ok(params) => ServerResponse::ok(command.id, scene_from_capture_config(params)),
+                Ok(mut params) => {
+                    // A room borrows one camera (plan 279).
+                    params.sources.cameras.clear();
+                    ServerResponse::ok(command.id, scene_from_capture_config(params))
+                }
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }
@@ -16547,7 +16551,8 @@ async fn handle_text_message_with_role(
         }
         "scene.load_from_capture_config" => {
             match serde_json::from_value::<protocol::SceneConfigParams>(command.params) {
-                Ok(params) => {
+                Ok(mut params) => {
+                    camera_pool::keep_running_cameras(state, &mut params.sources).await;
                     let scene = scene_from_capture_config(params.clone());
                     match live_layout::commit_idle_scene_with_layout(
                         state,
@@ -25382,6 +25387,7 @@ mod tests {
         let config = protocol::SceneConfigParams {
             transition_ms: None,
             sources: protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:screencapturekit:1".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:camera-1".to_string()),
@@ -25485,6 +25491,7 @@ mod tests {
         let mut layout = protocol::default_layout_settings();
         layout.layout_preset = protocol::LayoutPreset::ScreenCamera;
         let sources = protocol::SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:screencapturekit:1".to_string()),
             window_id: None,
             camera_id: Some("camera:avfoundation-native:camera-1".to_string()),
@@ -25664,6 +25671,7 @@ mod tests {
         let config = protocol::SceneConfigParams {
             transition_ms: None,
             sources: protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:screencapturekit:1".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:camera-1".to_string()),
@@ -33333,6 +33341,7 @@ mod tests {
         let config = protocol::SceneConfigParams {
             transition_ms: None,
             sources: protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:screencapturekit:1".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:camera-1".to_string()),

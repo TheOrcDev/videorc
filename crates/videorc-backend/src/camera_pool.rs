@@ -319,6 +319,12 @@ impl CameraPool {
         Arc::clone(beside.map_or(&pool.main, |beside| &beside.slot))
     }
 
+    /// How many cameras the creator keeps ready.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn ready_count(&self) -> usize {
+        self.lock().ready.len()
+    }
+
     /// Whether two ids name one physical camera.
     pub fn same_camera(&self, one: &str, other: &str) -> bool {
         self.lock().same_camera(one, other)
@@ -535,6 +541,22 @@ fn move_main(pool: &mut PoolState, camera: &PreviewCameraSlot, key: &SourceKey) 
         }
     }
     pool.main_key = Some(key.clone());
+}
+
+/// A scene shows only cameras that deliver (plan 279 M5): one that does not is
+/// left out, so the scene is built without its box instead of refused or drawn
+/// with a hole. The app sends the scene again once the camera runs.
+pub(crate) async fn keep_running_cameras(
+    state: &AppState,
+    sources: &mut crate::protocol::SourceSelection,
+) {
+    let mut running = Vec::new();
+    for camera_id in std::mem::take(&mut sources.cameras) {
+        if state.cameras.running_entry(&camera_id).await.is_ok() {
+            running.push(camera_id);
+        }
+    }
+    sources.cameras = running;
 }
 
 /// `cameras.ready.set`: the whole list. A refusal is an error code and its
@@ -813,6 +835,7 @@ fn open(state: &AppState, key: &SourceKey, camera: &PreviewCameraSlot) {
         reopen.opening = true;
         PreviewCameraStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some(key.id.clone()),
@@ -1209,6 +1232,7 @@ mod tests {
     fn show(number: usize) -> PreviewCameraStartParams {
         PreviewCameraStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some(numbered_fixture_device_id(number)),
