@@ -9482,6 +9482,7 @@ export const cameraConnectionHistoryEntrySchema = objectSchema({
   deviceType: stringSchema(),
   transport: numberSchema({ integer: true }),
   uniqueId: stringSchema(),
+  alternateUniqueId: optionalSchema(stringSchema()),
   name: stringSchema(),
   connected: booleanSchema,
   timestamp

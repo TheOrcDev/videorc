@@ -3226,6 +3226,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn linux_single_webcam_moved_to_another_port_keeps_by_id_and_updates_by_path_alternate() {
+        let (root, roots) = empty_fake_roots("linux-move-port");
+        let by_id_name = "usb-Logitech_C920_S1-video-index0";
+        let by_path_a = "pci-0000:00:14.0-usb-0:2:1.0-video-index0";
+        let by_path_b = "pci-0000:00:14.0-usb-0:7:1.0-video-index0";
+        let by_id_path = roots.by_id.join(by_id_name).to_string_lossy().into_owned();
+        let path_a = roots.by_path.join(by_path_a).to_string_lossy().into_owned();
+        let path_b = roots.by_path.join(by_path_b).to_string_lossy().into_owned();
+        let by_id_id = linux_v4l2_camera_id(&by_id_path);
+        let path_a_id = linux_v4l2_camera_id(&path_a);
+        let path_b_id = linux_v4l2_camera_id(&path_b);
+        std::fs::write(roots.dev.join("video0"), b"").unwrap();
+
+        let mut state = LinuxCameraStickyIds::default();
+        add_fake_usb_node(
+            &root,
+            &roots,
+            FakeUsbNode {
+                node: "video0",
+                card_name: "C920",
+                usb_port: "1-2",
+                vendor: "046d",
+                product: "082d",
+                serial: Some("S1"),
+                by_id_name: Some(by_id_name),
+                by_path_name: Some(by_path_a),
+            },
+        );
+        let in_port_a = list_v4l2_cameras_with_state(&roots, |_| NodeAccess::Ok, &mut state);
+        assert_eq!(in_port_a[0].id, by_id_id);
+        assert_eq!(
+            in_port_a[0].alternate_id.as_deref(),
+            Some(path_a_id.as_str())
+        );
+        assert_eq!(
+            resolve_linux_v4l2_running_path_with_state(&roots, &by_id_path, &state),
+            path_a
+        );
+
+        // Unplug from port A and plug the same camera into port B.
+        let _ = std::fs::remove_dir_all(roots.sysfs_class.join("video0"));
+        let _ = std::fs::remove_file(roots.by_id.join(by_id_name));
+        let _ = std::fs::remove_file(roots.by_path.join(by_path_a));
+        add_fake_usb_node(
+            &root,
+            &roots,
+            FakeUsbNode {
+                node: "video0",
+                card_name: "C920",
+                usb_port: "1-7",
+                vendor: "046d",
+                product: "082d",
+                serial: Some("S1"),
+                by_id_name: Some(by_id_name),
+                by_path_name: Some(by_path_b),
+            },
+        );
+        let in_port_b = list_v4l2_cameras_with_state(&roots, |_| NodeAccess::Ok, &mut state);
+        assert_eq!(in_port_b[0].id, by_id_id);
+        assert_eq!(
+            in_port_b[0].alternate_id.as_deref(),
+            Some(path_b_id.as_str())
+        );
+        assert_eq!(
+            resolve_linux_v4l2_running_path_with_state(&roots, &by_id_path, &state),
+            path_b
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn mode(code: &[u8; 4], width: u32, height: u32, max_fps: f64) -> V4l2Mode {
         V4l2Mode {
             fourcc: fourcc(code),
