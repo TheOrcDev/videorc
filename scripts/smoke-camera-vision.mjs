@@ -5,14 +5,33 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { devAppSpawnOptions, stopProcess } from './lib/app-launcher.mjs'
+import {
+  READER_READ_MS,
+  assessEffectRead,
+  assessRawRead,
+  readerFailuresOfAnswer
+} from './lib/camera-reader-smoke.mjs'
 import { SMOKE_MODEL, smokeModelBytes, startFakeModelStorage } from './lib/fake-model-storage.mjs'
+import { numberedFixtureCameraId } from './lib/multi-camera-smoke.mjs'
 import { removeProfileDir } from './lib/profile-dir-removal.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
-// Plan 278's gate. One mode so far:
+// Plan 278's gate. The real debug backend with an isolated profile; each mode
+// is one step:
 //
-//   --models   the model store (F3b). The real debug backend, an isolated
-//              profile and a storage on this computer, never the real one:
+//   --reader   the camera frame reader (F1). Two numbered fixture cameras,
+//              read through the debug-only `test.cameraFrames.probe`:
+//                the asked rate within 10 %, at 5, 10 and 30 Hz
+//                the small grey copies at most 10 a second
+//                with Strong blur on, processed frames (macOS; elsewhere the
+//                effect has no engine yet, so the cover) and never a raw one,
+//                while the grey copies keep coming
+//                the cover alone while segmentation is stalled (macOS)
+//                a camera that isn't on air reads at the same time
+//                answers are counts and sizes, never a picture
+//
+//   --models   the model store (F3b), with a storage on this computer, never
+//              the real one:
 //                a download cut half way goes on where it stopped, to ready
 //                a relaunch finds the model with no request
 //                Remove deletes it
@@ -27,12 +46,15 @@ import { connectBackend, request } from './smoke-recording-session.mjs'
 const args = process.argv.slice(2).filter((arg) => arg !== '--')
 const filesFlag = args.indexOf('--model-files')
 const modelFilesDir = filesFlag < 0 ? null : args[filesFlag + 1]
-if (!args.includes('--models') || (filesFlag >= 0 && !modelFilesDir)) {
-  console.error('Usage: pnpm smoke:camera-vision -- --models [--model-files <dir>]')
+const steps = { '--reader': readerStep, '--models': modelsStep }
+const wanted = Object.keys(steps).filter((flag) => args.includes(flag))
+if (wanted.length === 0 || (filesFlag >= 0 && !(modelFilesDir && args.includes('--models')))) {
+  console.error('Usage: pnpm smoke:camera-vision -- [--reader] [--models [--model-files <dir>]]')
   process.exit(2)
 }
 
 const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 60_000)
+const READER_VIDEO = { preset: 'custom', width: 1280, height: 720, fps: 30, bitrateKbps: 6000 }
 const stateRoot = mkdtempSync(join(tmpdir(), 'videorc-camera-vision-'))
 const appDataDir = join(stateRoot, 'app-data')
 const modelsDir = join(appDataDir, 'models')
@@ -62,6 +84,80 @@ try {
   if (!existsSync(backendBinary)) {
     throw new Error(`${backendBinary} is missing; build the debug backend first.`)
   }
+  for (const flag of wanted) {
+    await steps[flag]()
+    await stop()
+  }
+} finally {
+  try {
+    await stop()
+  } finally {
+    await storage.close()
+    await removeProfileDir(stateRoot, { label: 'camera-vision smoke' })
+  }
+}
+
+async function readerStep() {
+  running = await launch({ VIDEORC_FIXTURE_CAMERAS: '2' })
+  const [onAir, beside] = [1, 2].map(numberedFixtureCameraId)
+  const failures = []
+  const read = async (hz, cameraId = onAir) => {
+    const answer = await request(running.socket, timeoutMs, 'test.cameraFrames.probe', {
+      hz,
+      cameraId,
+      durationMs: READER_READ_MS
+    })
+    failures.push(...readerFailuresOfAnswer(answer))
+    return answer
+  }
+  const check = (name, found) => failures.push(...found.map((failure) => `${name}: ${failure}`))
+  const readyCameras = [onAir, beside].map((cameraId) => ({ cameraId }))
+  await showCamera(onAir)
+  await request(running.socket, timeoutMs, 'cameras.ready.set', {
+    cameras: readyCameras,
+    video: READER_VIDEO,
+    ffmpegPath: 'ffmpeg'
+  })
+  await camerasRun(readyCameras.length)
+
+  const rates = []
+  for (const hz of [5, 10, 30]) {
+    const answer = await read(hz)
+    rates.push(answer.fps)
+    check(`${hz} Hz`, assessRawRead(answer, { hz, video: READER_VIDEO }))
+  }
+  const [one, other] = await Promise.all([read(10), read(10, beside)])
+  check('on air beside a second reader', assessRawRead(one, { hz: 10, video: READER_VIDEO }))
+  check('ready, not on air', assessRawRead(other, { hz: 10, video: READER_VIDEO }))
+
+  // Off macOS the effect stage has no engine: it shows the cover (plan 258).
+  const effect = process.platform === 'darwin' ? 'processed' : 'cover'
+  await showCamera(onAir, { mode: 'blur', blurPct: 70, edges: 'balanced' })
+  if (effect === 'processed') {
+    await readUntil(read, (answer) => answer.processed > 0)
+  }
+  check('Strong blur', assessEffectRead(await read(10), { stage: effect, hz: 10 }))
+  if (effect === 'processed') {
+    await stallSegmentation(true)
+    await readUntil(read, (answer) => answer.processed === 0)
+    check('stalled', assessEffectRead(await read(10), { stage: 'cover', hz: 10 }))
+    await stallSegmentation(false)
+    await readUntil(read, (answer) => answer.processed > 0)
+  }
+  await showCamera(onAir)
+  await readUntil(read, (answer) => answer.raw === answer.frames)
+
+  if (failures.length > 0) {
+    throw new Error(`The camera reader:\n${failures.join('\n')}`)
+  }
+  console.log(
+    `Camera vision smoke PASS (--reader): ${rates.map((fps) => fps.toFixed(1)).join(', ')} fps ` +
+      `at 5, 10 and 30 Hz, two cameras at once, ${effect} with Strong blur` +
+      `${effect === 'processed' ? ', the cover while stalled' : ' (no engine here)'}.`
+  )
+}
+
+async function modelsStep() {
   running = await launch()
 
   expectStatus(await status(), 'missing')
@@ -134,12 +230,58 @@ try {
       `tampered, offline and back, ${seen.length} statuses with no path or address` +
       `${real.length > 0 ? `; from ${modelFilesDir}: ${real.join(', ')}` : ''}.`
   )
-} finally {
-  try {
-    await stop()
-  } finally {
-    await storage.close()
-    await removeProfileDir(stateRoot, { label: 'camera-vision smoke' })
+}
+
+/** Puts a fixture camera on air alone, with or without a background effect. */
+function showCamera(cameraId, cameraBackground) {
+  return request(running.socket, timeoutMs, 'preview.camera.start', {
+    sources: { screenId: null, windowId: null, cameraId, microphoneId: null, testPattern: false },
+    layout: {
+      layoutPreset: 'camera-only',
+      cameraTransformMode: 'preset',
+      cameraTransform: null,
+      cameraCorner: 'bottom-right',
+      cameraSize: 'medium',
+      cameraShape: 'rectangle',
+      cameraMargin: 32,
+      cameraFit: 'fill',
+      cameraMirror: false,
+      cameraZoom: 100,
+      cameraOffsetX: 0,
+      cameraOffsetY: 0,
+      sideBySideSplit: '70-30',
+      sideBySideCameraSide: 'right',
+      ...(cameraBackground && { cameraBackground })
+    },
+    video: READER_VIDEO,
+    ffmpegPath: 'ffmpeg'
+  })
+}
+
+function stallSegmentation(stalled) {
+  return request(running.socket, timeoutMs, 'test.cameraBackground.segmentationStall', { stalled })
+}
+
+async function camerasRun(count) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const { cameras } = await request(running.socket, timeoutMs, 'cameras.status', {})
+    if (cameras.filter(({ state }) => state === 'running').length === count) return
+    if (Date.now() > deadline) {
+      throw new Error(`The cameras are not all running: ${JSON.stringify(cameras)}`)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+}
+
+async function readUntil(read, done) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const answer = await read(30)
+    if (answer.frames > 0 && done(answer)) return
+    if (Date.now() > deadline) {
+      throw new Error(`The camera never got there: ${JSON.stringify(answer)}`)
+    }
   }
 }
 
@@ -155,7 +297,7 @@ function manifestModelsHere() {
   return models
 }
 
-async function launch() {
+async function launch(env = {}) {
   const child = spawn(
     backendBinary,
     [],
@@ -171,7 +313,8 @@ async function launch() {
         VIDEORC_MODELS_BASE_URL: storage.origin,
         VIDEORC_SECRETS_PATH: join(appDataDir, 'videorc-secrets.json'),
         VIDEORC_SMOKE_RUN: '1',
-        VIDEORC_SMOKE_STATE_DIR: stateRoot
+        VIDEORC_SMOKE_STATE_DIR: stateRoot,
+        ...env
       }
     })
   )
