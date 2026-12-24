@@ -358,9 +358,11 @@ async function stopSession(app, started) {
   const quality = await analyzeRecording(recording, {
     ffmpegPath,
     ffprobePath,
-    intendedFps: video.fps
+    intendedFps: video.fps,
+    // The session records no microphone: its track is silent by design.
+    microphoneAvailable: false
   })
-  assert.notEqual(quality.verdict, 'fail', `the analyzer: ${JSON.stringify(quality.failures)}`)
+  assert.ok(quality.verdict.pass, `the analyzer: ${quality.verdict.failures.join('; ')}`)
   return recording
 }
 
