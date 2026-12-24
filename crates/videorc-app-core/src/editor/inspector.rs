@@ -1512,7 +1512,10 @@ pub fn layout_section_view(input: &LayoutInput<'_>) -> LayoutSectionView {
     } else {
         None
     };
-    let framing = if vertical {
+    let framing = if is_two_camera_layout(input.layout) {
+        // Two cameras and no screen to frame.
+        None
+    } else if vertical {
         let fit = text(input.layout, "verticalScreenFraming") == "fit";
         Some((
             fit,

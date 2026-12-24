@@ -895,6 +895,7 @@ fn the_layout_section_names_the_presets_and_why_some_are_off() {
         .collect();
     assert_eq!(words, ["Dual split", "Picture in picture"]);
     assert!(two.two_cameras[0].pending && !two.two_cameras[0].disabled);
+    assert_eq!(two.framing, None, "no screen to fill or fit");
     // D19: with no screen chosen, a screen layout stays enabled for a scene
     // that shows none, and asks for its screen (Change screen…).
     let camera_only = json!({"cameraId": "camera:1"});
