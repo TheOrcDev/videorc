@@ -73,7 +73,7 @@ actions!(stream_manager, [ShowSidekick, SearchChat, WriteInChat]);
 
 /// The dashboard with the named follows that arrived after each platform's
 /// last read already in its total (`withLiveFollows`), the Activity rows, and
-/// the followers' "+N" (the named follows and the ones only the total saw).
+/// the followers' "+N".
 fn board_and_activity(
     board: &LiveDashboard,
     studio: &SharedStudio,
@@ -85,12 +85,7 @@ fn board_and_activity(
         board.audience = Some(with_live_follows(audience, &messages));
     }
     let items = activity_items(&messages, &board.destination_events);
-    let follows = follows_this_stream(
-        &items,
-        board.audience.as_ref(),
-        &messages,
-        board.started_at.as_deref(),
-    );
+    let follows = follows_this_stream(&items, board.audience.as_ref(), board.started_at.as_deref());
     (board, items, follows)
 }
 
