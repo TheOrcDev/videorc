@@ -38,7 +38,9 @@ use windows::core::{IInspectable, Interface, factory};
 
 use crate::capture_resize::{PoolFrame, pool_frame_action};
 use crate::frame_store::RetainedD3D11Texture;
-use crate::screen_capture::WindowsDxgiSourceId;
+use crate::windows_displays::{
+    AttachedDisplay, CaptureHold, OpenedBy, ScreenWatch, WindowsScreenId,
+};
 
 const CAPTURE_QUEUE_DEPTH: usize = 2;
 const CALLBACK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -72,11 +74,12 @@ pub(crate) fn turn_off_capture_border(session: &GraphicsCaptureSession) -> Resul
     }
 }
 
-/// The monitor behind a DXGI display source, for the capture outline.
+/// The chosen monitor's handle right now, for the capture outline and the
+/// pointer.
 pub(crate) fn monitor_for_source(
-    source: WindowsDxgiSourceId,
+    source: WindowsScreenId,
 ) -> Result<windows::Win32::Graphics::Gdi::HMONITOR> {
-    find_dxgi_output(source).map(|(_, monitor)| monitor)
+    find_dxgi_output(source).map(|(_, monitor, _)| monitor)
 }
 
 pub fn enabled() -> bool {
@@ -314,6 +317,9 @@ impl Drop for CallbackActivityGuard {
 
 pub struct WindowsGraphicsCapture {
     adapter_luid: u64,
+    /// Asked before every picture is handed out: a display change can leave
+    /// this capture on an output that now shows another monitor.
+    watch: ScreenWatch,
     receiver: Receiver<CaptureEvent>,
     session: GraphicsCaptureSession,
     frame_pool: Direct3D11CaptureFramePool,
@@ -329,14 +335,14 @@ pub struct WindowsGraphicsCapture {
 }
 
 impl WindowsGraphicsCapture {
-    pub fn start(source: WindowsDxgiSourceId, fps: u32, include_cursor: bool) -> Result<Self> {
+    pub fn start(source: WindowsScreenId, fps: u32, include_cursor: bool) -> Result<Self> {
         Self::start_with_pool_size(source, fps, include_cursor, None)
     }
 
     /// `pool_size` stands in for the item's size only in tests: a pool made
     /// smaller than the display is the state a display that grew leaves.
     fn start_with_pool_size(
-        source: WindowsDxgiSourceId,
+        source: WindowsScreenId,
         fps: u32,
         include_cursor: bool,
         pool_size: Option<SizeInt32>,
@@ -346,7 +352,8 @@ impl WindowsGraphicsCapture {
             GraphicsCaptureSession::IsSupported().unwrap_or(false),
             "Windows Graphics Capture is not supported on this device"
         );
-        let (adapter, monitor) = find_dxgi_output(source)?;
+        let (adapter, monitor, bound) = find_dxgi_output(source)?;
+        let adapter_luid = bound.adapter_luid;
         let (device, context) = create_d3d11_device(&adapter)?;
         let item = create_capture_item(monitor)?;
         let size = item
@@ -463,7 +470,8 @@ impl WindowsGraphicsCapture {
             .context("Could not start Windows Graphics Capture")?;
 
         Ok(Self {
-            adapter_luid: source.adapter_luid,
+            adapter_luid,
+            watch: ScreenWatch::new(source, bound, OpenedBy::Monitor),
             receiver,
             session,
             frame_pool,
@@ -487,8 +495,18 @@ impl WindowsGraphicsCapture {
         self.dropped_frames.load(Ordering::Relaxed)
     }
 
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<WindowsCaptureFrame>> {
-        match self.receiver.recv_timeout(timeout) {
+    /// The next picture of the chosen monitor. [`ScreenMoved`] when a new
+    /// capture must take over, [`ScreenGone`] once the monitor is gone.
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<WindowsCaptureFrame>> {
+        let event = self.receiver.recv_timeout(timeout);
+        // Asked after the picture arrived, so one taken before a display
+        // change is judged by what is true now.
+        match self.watch.hold() {
+            CaptureHold::Publish => {}
+            CaptureHold::Moved => return Err(ScreenMoved.into()),
+            CaptureHold::Stop(error) => return Err(ScreenGone(error).into()),
+        }
+        match event {
             Ok(CaptureEvent::Frame(frame)) => Ok(Some(frame)),
             Ok(CaptureEvent::Failed(error)) => Err(anyhow!(
                 "Windows Graphics Capture frame callback failed: {error}"
@@ -498,6 +516,12 @@ impl WindowsGraphicsCapture {
                 bail!("Windows Graphics Capture frame callback disconnected")
             }
         }
+    }
+
+    /// Asked once more after a picture was copied, right before it is
+    /// published: the copy takes a few milliseconds.
+    pub fn still_on_its_monitor(&mut self) -> bool {
+        self.watch.hold() == CaptureHold::Publish
     }
 
     pub fn read_bgra(
@@ -648,9 +672,40 @@ fn capture_next_frame(
     }))
 }
 
+/// The chosen monitor is not attached, or no longer on the output this capture
+/// opened.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScreenGone(pub(crate) crate::windows_displays::ScreenLookupError);
+
+impl std::fmt::Display for ScreenGone {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ScreenGone {}
+
+/// The chosen monitor is attached, but this capture is no longer on it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScreenMoved;
+
+impl std::fmt::Display for ScreenMoved {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the chosen monitor has a new place on the desktop")
+    }
+}
+
+impl std::error::Error for ScreenMoved {}
+
+/// The adapter and handle of the chosen monitor, found by the monitor itself.
 pub(crate) fn find_dxgi_output(
-    source: WindowsDxgiSourceId,
-) -> Result<(IDXGIAdapter1, windows::Win32::Graphics::Gdi::HMONITOR)> {
+    source: WindowsScreenId,
+) -> Result<(
+    IDXGIAdapter1,
+    windows::Win32::Graphics::Gdi::HMONITOR,
+    AttachedDisplay,
+)> {
+    let display = crate::windows_displays::lookup(source).map_err(ScreenGone)?;
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.context("Could not create the DXGI factory")?;
     let mut adapter_index = 0;
@@ -662,29 +717,15 @@ pub(crate) fn find_dxgi_output(
         };
         let descriptor = unsafe { adapter.GetDesc1() }
             .context("Could not read the DXGI capture adapter identity")?;
-        if luid_u64(descriptor.AdapterLuid) == source.adapter_luid {
-            let output =
-                unsafe { adapter.EnumOutputs(source.output_index) }.with_context(|| {
-                    format!(
-                        "DXGI adapter {:016x} does not expose output {}",
-                        source.adapter_luid, source.output_index
-                    )
-                })?;
-            let output_descriptor =
-                unsafe { output.GetDesc() }.context("Could not read the DXGI output descriptor")?;
-            ensure!(
-                !output_descriptor.Monitor.is_invalid(),
-                "DXGI output {} on adapter {:016x} has no monitor handle",
-                source.output_index,
-                source.adapter_luid
-            );
-            return Ok((adapter, output_descriptor.Monitor));
+        if luid_u64(descriptor.AdapterLuid) == display.adapter_luid {
+            let monitor = windows::Win32::Graphics::Gdi::HMONITOR(display.monitor as *mut _);
+            return Ok((adapter, monitor, display));
         }
         adapter_index += 1;
     }
     bail!(
         "DXGI capture adapter {:016x} is no longer available",
-        source.adapter_luid
+        display.adapter_luid
     )
 }
 
@@ -939,21 +980,16 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) fn first_display() -> (WindowsDxgiSourceId, IDXGIAdapter1) {
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.expect("DXGI factory");
-        let mut adapter_index = 0;
-        while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_index) } {
-            if unsafe { adapter.EnumOutputs(0) }.is_ok() {
-                let descriptor = unsafe { adapter.GetDesc1() }.expect("adapter descriptor");
-                let source = WindowsDxgiSourceId {
-                    adapter_luid: luid_u64(descriptor.AdapterLuid),
-                    output_index: 0,
-                };
-                return (source, adapter);
-            }
-            adapter_index += 1;
-        }
-        panic!("no DXGI adapter exposes a display");
+    pub(crate) fn first_display() -> (WindowsScreenId, IDXGIAdapter1) {
+        let snapshot = crate::windows_displays::snapshot().expect("Windows lists its displays");
+        let source = snapshot
+            .displays
+            .iter()
+            .find_map(|display| snapshot.key_of(display))
+            .map(WindowsScreenId::Monitor)
+            .expect("no DXGI adapter exposes a display");
+        let (adapter, _, _) = find_dxgi_output(source).expect("the listed display");
+        (source, adapter)
     }
 
     /// Share of the outer `ring`-pixel band of a BGRA frame that is the
@@ -1079,7 +1115,7 @@ pub(crate) mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (source, _adapter) = first_display();
-        let (_, monitor) = find_dxgi_output(source).expect("display output");
+        let (_, monitor, _) = find_dxgi_output(source).expect("display output");
         let display = create_capture_item(monitor)
             .expect("capture item")
             .Size()

@@ -68,6 +68,12 @@ describe('selectWindowsDshowCamera', () => {
       name: 'Camera 2',
       kind: 'camera',
       status: 'available'
+    },
+    {
+      id: 'camera:windows-dshow:5553422043616d657261~0123456789abcdef',
+      name: 'USB Camera (2) · USB port 3a11c902',
+      kind: 'camera',
+      status: 'available'
     }
   ]
 
@@ -75,6 +81,13 @@ describe('selectWindowsDshowCamera', () => {
     assert.equal(
       selectWindowsDshowCamera(devices, 'camera:windows-dshow:63616d2d32')?.name,
       'Camera 2'
+    )
+    assert.equal(
+      selectWindowsDshowCamera(
+        devices,
+        'camera:windows-dshow:5553422043616d657261~0123456789abcdef'
+      )?.name,
+      'USB Camera (2) · USB port 3a11c902'
     )
     assert.equal(selectWindowsDshowCamera(devices)?.name, 'Camera 1')
   })

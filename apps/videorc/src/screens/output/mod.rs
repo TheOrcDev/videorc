@@ -72,7 +72,7 @@ const SAVE_RECORDING_OFF: &str =
     "Go Live streams without saving a file. Turn this on to save one and choose its quality.";
 const LOCAL_DESCRIPTION: &str =
     "Videorc saves each recording as an MP4. Finished recordings are in Library.";
-const SEPARATE_DESCRIPTION: &str = "Also saves a Screen file with the system audio track at this recording size, and a Camera file with the microphone track at the camera's own size, beside the Combined recording. A source that is off records as silence. Streams and preview stay composed.";
+const SEPARATE_DESCRIPTION: &str = "Also saves a Screen file with the system audio track at this recording size, and a file for each camera with the microphone track at that camera's own size, beside the Combined recording. A source that is off records as silence. Streams and preview stay composed.";
 const SESSION_LOCK: &str =
     "Locked while you're recording or live. Changes apply the next time you record or go live.";
 const KEEP_ORIGINAL_DESCRIPTION: &str =

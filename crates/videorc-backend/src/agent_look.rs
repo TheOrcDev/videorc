@@ -2092,6 +2092,7 @@ mod tests {
             container: Some("mp4".to_string()),
             stream_preset: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,

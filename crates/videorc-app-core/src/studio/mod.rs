@@ -152,6 +152,7 @@ pub mod scheduled;
 pub mod screen_privacy_press;
 pub mod screen_views;
 pub mod session;
+mod session_camera;
 pub mod settings;
 pub mod source_actions;
 pub mod source_selection;
@@ -1216,6 +1217,7 @@ impl Inner {
             ));
         }
         let (_, studio, families) = self.views.clone().expect("set above");
+        let studio = studio.with_camera_aliases_resolved(&self.sources.devices.devices);
         SettingsView {
             hydrated: self.settings.hydrated(),
             revision: self.settings.revision(),
@@ -1227,6 +1229,13 @@ impl Inner {
             families,
             pending: self.journal.keys().into_iter().collect(),
         }
+    }
+
+    /// The Studio's settings with every linked twin camera's `alternate_id`
+    /// pair resolved read-only in `cameraBackgrounds` and `cameraLooks`.
+    pub(super) fn aligned_studio_settings(&self) -> StudioSettings {
+        StudioSettings::load(self.settings.get(keys::SETTINGS))
+            .with_camera_aliases_resolved(&self.sources.devices.devices)
     }
 
     /// The start's vertical leg (`buildSimulcastParams`): the 9:16 layout of
@@ -1246,7 +1255,9 @@ impl Inner {
             camera_background::camera_output_layout(
                 &view.capture_doc["layout"],
                 view.capture.sources.camera_id.as_deref(),
+                view.capture.camera_name.as_deref(),
                 &view.studio,
+                &self.sources.devices.devices,
             ),
         );
         let scene_on_stream = self
@@ -2222,8 +2233,14 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 // The Health page's telemetry (`stream.targets` feeds both it
                 // and the toasts).
+                let generation = self.lock().bootstrap_generation;
                 self.telemetry.send_if_modified(|telemetry| {
-                    telemetry.apply(&event, payload.clone(), Instant::now())
+                    telemetry.apply_for_generation(
+                        &event,
+                        payload.clone(),
+                        Instant::now(),
+                        generation,
+                    )
                 });
                 // S1.6a part 6c: the camera's live edge and first frame, and
                 // Linux's portal share, for the Clips ring.
@@ -2599,7 +2616,7 @@ impl<B: StudioBackend> Studio<B> {
                 .zip([stats, live, surface, camera, screen])
             {
                 if let Ok(payload) = read {
-                    telemetry.apply(name, payload, now);
+                    telemetry.apply_for_generation(name, payload, now, generation);
                 }
             }
         });
@@ -3274,6 +3291,18 @@ impl<B: StudioBackend> Studio<B> {
         };
         // Issue #3322: a backend that just restarted.
         self.reload_stale_start_scene().await;
+        // Issue #3418: a cold camera opens and sends its first frame before
+        // the request is built, so a blur or a mute chosen during that wait
+        // is in it.
+        if still_finishing.is_none()
+            && !self
+                .start_session_camera(intent, streaming.as_ref(), output_video.as_ref())
+                .await
+        {
+            self.lock().session.abandon_start();
+            self.publish();
+            return StartOutcome::Cancelled;
+        }
         let (params, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -3328,26 +3357,31 @@ impl<B: StudioBackend> Studio<B> {
                     },
                 );
             (
-                build_start_params(&view.capture, &view.studio, intent, streaming).map(
-                    |mut params| {
-                        // Go Live's settled output: the recording rides the
-                        // stream's one encode, or the stepped-down profile.
-                        if let Some(video) = output_video {
-                            params.output.video = video;
-                        }
-                        params.requested_at_ms = Some(requested_at_ms);
-                        params.scene = scene;
-                        params.simulcast = simulcast;
-                        // Electron's replayArmed: the replacement session
-                        // carries the ring when Record or Go Live takes over
-                        // from buffer-only capture. The saved switch alone
-                        // must not rearm a ring that failed or was disarmed.
-                        params.replay = inner
-                            .clips
-                            .session_replay_params(view.capture.replay_buffer.explicit);
-                        params
-                    },
-                ),
+                build_start_params(
+                    &view.capture,
+                    &view.studio,
+                    &inner.sources.devices.devices,
+                    intent,
+                    streaming,
+                )
+                .map(|mut params| {
+                    // Go Live's settled output: the recording rides the
+                    // stream's one encode, or the stepped-down profile.
+                    if let Some(video) = output_video {
+                        params.output.video = video;
+                    }
+                    params.requested_at_ms = Some(requested_at_ms);
+                    params.scene = scene;
+                    params.simulcast = simulcast;
+                    // Electron's replayArmed: the replacement session
+                    // carries the ring when Record or Go Live takes over
+                    // from buffer-only capture. The saved switch alone
+                    // must not rearm a ring that failed or was disarmed.
+                    params.replay = inner
+                        .clips
+                        .session_replay_params(view.capture.replay_buffer.explicit);
+                    params
+                }),
                 // `sessionCaptureConfig.sources`: what the window rebind reads.
                 view.capture_doc["sources"].clone(),
             )
@@ -3374,6 +3408,11 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.prepare_session_capture(&params.sources, &params.output.video)
             .await;
+        if self.lock().session.stop_pending() {
+            self.lock().session.abandon_start();
+            self.publish();
+            return StartOutcome::Cancelled;
+        }
         // Plan 255 D15: no await between this check and the request, so
         // what it reads is what goes live. A cloud resume picks up a show
         // already live: no Go Live to ask in. Refused quietly: the caller
@@ -5278,6 +5317,7 @@ fn epoch_ms() -> u64 {
 pub fn build_start_params(
     capture: &CaptureConfig,
     studio: &StudioSettings,
+    devices: &[videorc_protocol::Device],
     intent: SessionStartIntent,
     streaming: Option<StreamingSettings>,
 ) -> Result<StartSessionParams, String> {
@@ -5305,7 +5345,9 @@ pub fn build_start_params(
     let layout = preview_scene::camera_output_layout(
         &capture.layout,
         capture.sources.camera_id.as_deref(),
+        capture.camera_name.as_deref(),
         studio,
+        devices,
     );
     // `buildSimulcastParams` (the vertical leg from the on-stream scene's
     // 9:16 layout, #1543) is `start_once`'s, with the scene on stream.
@@ -5489,7 +5531,7 @@ mod tests {
         let mut studio = StudioSettings::default();
         studio.set("keepOriginalRecording", Value::Bool(true));
         let params =
-            build_start_params(&capture, &studio, SessionStartIntent::RECORD, None).unwrap();
+            build_start_params(&capture, &studio, &[], SessionStartIntent::RECORD, None).unwrap();
         assert!(params.output.record_enabled);
         assert!(!params.output.stream_enabled);
         assert!(params.streaming.is_none());
@@ -5505,12 +5547,14 @@ mod tests {
             json!({"cam-1": {"brightness": 0.2, "contrast": 1.1, "saturation": 0.9}}),
         );
         let looked =
-            build_start_params(&with_camera, &studio, SessionStartIntent::RECORD, None).unwrap();
+            build_start_params(&with_camera, &studio, &[], SessionStartIntent::RECORD, None)
+                .unwrap();
         assert_eq!(looked.layout.camera_look.brightness, 0.2);
         assert_eq!(looked.layout.camera_look.contrast, 1.1);
         with_camera.sources.camera_id = Some("cam-2".to_string());
         let other =
-            build_start_params(&with_camera, &studio, SessionStartIntent::RECORD, None).unwrap();
+            build_start_params(&with_camera, &studio, &[], SessionStartIntent::RECORD, None)
+                .unwrap();
         assert!(
             other.layout.camera_look.is_neutral(),
             "another camera's look stays"
@@ -5537,9 +5581,12 @@ mod tests {
         let capture = CaptureConfig::default();
         let studio = StudioSettings::default();
         let intent = SessionStartIntent::livestream(false);
-        assert!(build_start_params(&capture, &studio, intent, None).is_err());
-        assert!(build_start_params(&capture, &studio, intent, Some(streaming(false))).is_err());
-        let params = build_start_params(&capture, &studio, intent, Some(streaming(true))).unwrap();
+        assert!(build_start_params(&capture, &studio, &[], intent, None).is_err());
+        assert!(
+            build_start_params(&capture, &studio, &[], intent, Some(streaming(false))).is_err()
+        );
+        let params =
+            build_start_params(&capture, &studio, &[], intent, Some(streaming(true))).unwrap();
         assert!(params.output.stream_enabled);
         assert!(!params.output.record_enabled);
         assert!(params.streaming.is_some());
@@ -5550,6 +5597,7 @@ mod tests {
         let both = build_start_params(
             &capture,
             &studio,
+            &[],
             SessionStartIntent::livestream(true),
             Some(streaming(true)),
         )
@@ -5559,6 +5607,7 @@ mod tests {
             build_start_params(
                 &capture,
                 &studio,
+                &[],
                 SessionStartIntent {
                     record: false,
                     stream: false

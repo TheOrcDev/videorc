@@ -929,6 +929,7 @@ mod tests {
             final_diagnostics: None,
             layout: crate::protocol::default_layout_settings(),
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -1343,7 +1344,9 @@ mod tests {
             app: None,
             window_title: Some(title.to_string()),
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: "window:screencapturekit:77".to_string(),
             name: format!("Keynote — {title}"),
             kind: crate::protocol::DeviceKind::Window,

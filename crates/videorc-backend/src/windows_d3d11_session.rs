@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use crate::windows_d3d11_device::{WindowsD3d11MediaRole, WindowsDxgiOutputSelection};
+use crate::windows_d3d11_device::WindowsD3d11MediaRole;
+use crate::windows_displays::WindowsScreenId;
 
 pub(crate) const WINDOWS_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_D3D11_MEDIA";
 pub(crate) const WINDOWS_REQUIRE_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA";
@@ -655,9 +656,13 @@ pub(crate) enum WindowsD3d11SessionSelection {
     NaturalFallback(WindowsD3d11NaturalFallback),
 }
 
+/// The session draws one camera, until plan 279 M10.
+pub(crate) const TWO_CAMERAS_FEATURE: &str = "two-cameras";
+
 /// The visible layers of a requested scene the D3D11 scene plan cannot draw
 /// (#1067). The plan maps the background (picture or live), the image
-/// takeover, and screen and camera sources; a visible test pattern would be
+/// takeover, and screen and camera sources; a second camera would show the
+/// first one's picture, a visible test pattern would be
 /// skipped and a window source would be drawn from the display, so either
 /// keeps the session on the compositor that draws them.
 pub(crate) fn windows_d3d11_unmapped_scene_features(
@@ -676,6 +681,13 @@ pub(crate) fn windows_d3d11_unmapped_scene_features(
     }
     if visible(SceneSourceKind::Window) {
         features.push("window-source");
+    }
+    let cameras = scene
+        .sources
+        .iter()
+        .filter(|source| source.visible && source.kind == SceneSourceKind::Camera);
+    if cameras.count() > 1 {
+        features.push(TWO_CAMERAS_FEATURE);
     }
     features
 }
@@ -764,11 +776,11 @@ pub(crate) fn select_windows_d3d11_session(
             "no DXGI monitor was selected",
         );
     };
-    if let Err(error) = WindowsDxgiOutputSelection::parse(&screen_id) {
+    if WindowsScreenId::parse(&screen_id).is_none() {
         return fallback_or_required(
             mode,
             "windows-d3d11-media-screen-id-invalid",
-            error.to_string(),
+            "the selected screen does not name a Windows monitor",
         );
     }
     if !request.screen_available {
@@ -1170,7 +1182,7 @@ mod runtime {
         build_windows_d3d11_scene_plan,
     };
     use crate::windows_d3d11_device::{
-        WindowsD3d11BgraTextureDescriptor, WindowsD3d11ComposedTextureKind,
+        DxgiAdapterLuid, WindowsD3d11BgraTextureDescriptor, WindowsD3d11ComposedTextureKind,
         WindowsD3d11CompositionConsumers, WindowsD3d11CompositionSource, WindowsD3d11Error,
         WindowsD3d11ErrorCode, WindowsD3d11MediaClient, WindowsD3d11MediaRole,
         WindowsD3d11Nv12TextureDescriptor, WindowsD3d11TextureFormat,
@@ -1271,7 +1283,7 @@ mod runtime {
     pub(crate) struct WindowsLiveSources {
         session_id: String,
         compositor: crate::compositor::CompositorSlot,
-        camera: crate::preview_camera::PreviewCameraSlot,
+        cameras: crate::camera_pool::CameraPool,
         capture: crate::preview_screen::PreviewScreenSlot,
         coordinator: Arc<StdMutex<crate::live_source_switch::SourceSwitchCoordinator>>,
         generation: u64,
@@ -1314,7 +1326,7 @@ mod runtime {
             Self {
                 session_id: session_id.into(),
                 compositor: state.compositor.clone(),
-                camera: state.preview_camera.clone(),
+                cameras: state.cameras.clone(),
                 capture: state.preview_screen.clone(),
                 coordinator: state.live_source_switch.clone(),
                 generation: 0,
@@ -1354,7 +1366,22 @@ mod runtime {
         fn snapshot(&self) -> Option<WindowsLiveSnapshot> {
             // Match the publication lock order and never wait on an async lock
             // from the CFR thread. A busy transaction leaves the last route live.
-            let camera = self.camera.try_lock().ok()?;
+            // The confirmed camera may be open beside the main one (plan 279):
+            // its own entry is read, and the check below drops it if a cut
+            // lands in between.
+            let shown = self
+                .coordinator
+                .try_lock()
+                .ok()?
+                .running_snapshot(&self.session_id)
+                .ok()?
+                .confirmed
+                .camera_id;
+            let camera = self
+                .cameras
+                .entry_showing(shown.as_deref())
+                .try_lock_owned()
+                .ok()?;
             let capture = self.capture.try_lock().ok()?;
             let mut compositor = self.compositor.try_lock().ok()?;
             let coordinator = self.coordinator.try_lock().ok()?;
@@ -1434,7 +1461,11 @@ mod runtime {
             mut self,
             requested: crate::protocol::SourceSelection,
         ) -> Self {
-            let camera = self.camera.lock().await;
+            let camera = self
+                .cameras
+                .entry_showing(requested.camera_id.as_deref())
+                .lock_owned()
+                .await;
             let capture = self.capture.lock().await;
             let mut compositor = self.compositor.lock().await;
             let startup = Self::snapshot_locked(&camera, &capture, &mut compositor, requested, 0);
@@ -2073,6 +2104,9 @@ mod runtime {
                 plan.auxiliary.is_some(),
                 plan.primary.fps,
             );
+            // Once for the whole session, so every role and the capture agree.
+            let selection = WindowsDxgiOutputSelection::resolve(&plan.screen_id)
+                .map_err(|error| error.to_string())?;
             let mut attempt = 0;
             // #3113: a device that cannot allocate the deeper Record pool
             // starts at the depth #1042 shipped instead of leaving the path.
@@ -2082,7 +2116,7 @@ mod runtime {
                 let mut roles = Vec::with_capacity(plan.roles.len());
                 let mut failure = None;
                 for role in &plan.roles {
-                    match acquire_windows_d3d11_media(coordinator, &plan.screen_id, *role, pool) {
+                    match acquire_windows_d3d11_media(coordinator, selection, *role, pool) {
                         Ok(handle) => roles.push(handle),
                         Err(error) => {
                             failure = Some((*role, error));
@@ -2114,8 +2148,6 @@ mod runtime {
                 .ok_or_else(|| "D3D11 session plan acquired no roles".to_string())?
                 .client();
             let status = client.status().map_err(|error| error.to_string())?;
-            let selection = WindowsDxgiOutputSelection::parse(&plan.screen_id)
-                .map_err(|error| error.to_string())?;
             if status.generation == 0
                 || status.adapter_luid != selection.adapter_luid
                 || status.output_index != selection.output_index
@@ -2144,8 +2176,8 @@ mod runtime {
                 }
                 compositor.claim_native_source_output(&live_sources.session_id, status.generation)
             });
-            let capture_plan = WindowsD3d11CapturePlan::resolve(
-                &plan.screen_id,
+            let capture_plan = WindowsD3d11CapturePlan::for_selection(
+                selection,
                 true,
                 status.adapter_luid,
                 status.generation,
@@ -2158,6 +2190,14 @@ mod runtime {
                 // startup display. Current committed BGRA/None supplies frames.
                 authority_adapter_luid
             } else {
+                // Record pressed during a display change: the capture's first
+                // picture must be the chosen monitor's.
+                let asked_at = Instant::now();
+                if !crate::windows_displays::wait_until_still(|| {
+                    asked_at.elapsed() > 2 * crate::windows_displays::STAND_STILL
+                }) {
+                    return Err("the displays keep changing".to_string());
+                }
                 let capture = client
                     .start_capture(capture_plan)
                     .map_err(|error| format!("could not start D3D11 capture: {error}"))?;
@@ -2452,8 +2492,18 @@ mod runtime {
         last_frame: &mut Option<FrameHandle<PreviewCameraPixelFormat>>,
     ) -> Option<FrameHandle<PreviewCameraPixelFormat>> {
         let camera = camera?;
-        if let Ok(Some((frame, _))) = camera.source.try_latest_frame_result() {
-            *last_frame = Some(frame);
+        match camera.source.try_latest_frame_result() {
+            Ok(Some((frame, _))) => *last_frame = Some(frame),
+            // The first read of a camera just cut to: nothing older to draw,
+            // so wait out the capture's copy rather than draw a tick without
+            // the camera (plan 279, rule 2).
+            Err(()) if last_frame.is_none() => {
+                *last_frame = camera
+                    .source
+                    .latest_frame_blocking()
+                    .map(|(frame, _)| frame);
+            }
+            Ok(None) | Err(()) => {}
         }
         last_frame.clone().filter(|frame| {
             frame.captured_at.elapsed() <= Duration::from_millis(1500)
@@ -3386,6 +3436,15 @@ mod runtime {
                         && startup_tx.is_none() =>
                 {
                     native_capture = false;
+                    // The Preview may not have noticed yet that the displays
+                    // changed: its newest picture can be another monitor's.
+                    if crate::windows_displays::displays_are_changing()
+                        && let Some(source) = committed
+                            .as_ref()
+                            .and_then(|current| current.capture.as_ref())
+                    {
+                        source.withdraw_unproven_picture(Instant::now());
+                    }
                     // This iteration already reads the BGRA store below.
                     // Restore its full copy rate before taking that frame.
                     slowed_store_copies = None;
@@ -3592,6 +3651,7 @@ mod runtime {
             };
             let scene = match build_scene_plan(
                 &plan,
+                client.adapter_luid(),
                 tick.output_sequence,
                 live_sources.generation,
                 camera_frame
@@ -4110,12 +4170,14 @@ mod runtime {
     /// the user's scene, camera or overlays.
     pub(super) fn benchmark_scene_plan(
         plan: &WindowsD3d11SessionPlan,
+        adapter_luid: DxgiAdapterLuid,
         sequence: u64,
         generation: u64,
         capture_dimensions: (u32, u32),
     ) -> Result<crate::windows_d3d11_compositor::WindowsD3d11ScenePlan, String> {
         build_scene_plan(
             plan,
+            adapter_luid,
             sequence,
             generation,
             None,
@@ -4131,6 +4193,7 @@ mod runtime {
     #[allow(clippy::too_many_arguments)]
     fn build_scene_plan(
         plan: &WindowsD3d11SessionPlan,
+        adapter_luid: DxgiAdapterLuid,
         sequence: u64,
         generation: u64,
         camera_dimensions: Option<(u32, u32)>,
@@ -4141,8 +4204,6 @@ mod runtime {
         committed: Option<&WindowsLiveSnapshot>,
         capture_dimensions: Option<(u32, u32)>,
     ) -> Result<crate::windows_d3d11_compositor::WindowsD3d11ScenePlan, String> {
-        let selection = WindowsDxgiOutputSelection::parse(&plan.screen_id)
-            .map_err(|error| error.to_string())?;
         let dimensions = WindowsD3d11OutputDimensions::new(plan.primary.width, plan.primary.height)
             .map_err(|error| error.to_string())?;
         let mut encoded_outputs = vec![WindowsD3d11EncodedOutputPlan {
@@ -4465,7 +4526,7 @@ mod runtime {
             });
         }
         build_windows_d3d11_scene_plan(WindowsD3d11ScenePlanRequest {
-            adapter_luid: selection.adapter_luid,
+            adapter_luid,
             generation,
             sequence,
             orientation: if dimensions.width >= dimensions.height {
@@ -4523,6 +4584,7 @@ mod runtime {
         let mut layout = crate::protocol::default_layout_settings();
         layout.camera_fit = crate::protocol::CameraFit::Fill;
         let confirmed = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -4573,6 +4635,7 @@ mod runtime {
         let map = |current: &WindowsLiveSnapshot, camera| {
             build_scene_plan(
                 &plan,
+                crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
                 9,
                 4,
                 camera,
@@ -4708,6 +4771,7 @@ mod runtime {
         });
         let layout = crate::protocol::default_layout_settings();
         let confirmed = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:dxgi:00000000000003f1:2".into()),
             window_id: None,
             camera_id: None,
@@ -4768,6 +4832,7 @@ mod runtime {
         let map = |current: &WindowsLiveSnapshot| {
             build_scene_plan(
                 &plan,
+                crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
                 9,
                 4,
                 None,
@@ -5144,6 +5209,7 @@ mod runtime {
         // The scene plan keeps the stack: z sorts captions, Buddy, card.
         let scene = build_scene_plan(
             &plan,
+            crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
             1,
             1,
             None,
@@ -5370,6 +5436,7 @@ mod runtime {
             let banners = current_banner_frames(plan, input, &set, now).unwrap();
             build_scene_plan(
                 plan,
+                crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
                 1,
                 1,
                 None,
@@ -5525,6 +5592,7 @@ mod runtime {
             camera: None,
             capture: None,
             confirmed: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen-1".into()),
                 window_id: None,
                 camera_id: None,
@@ -5583,6 +5651,7 @@ mod runtime {
 
         let scene = build_scene_plan(
             &plan,
+            crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
             1,
             1,
             None,
@@ -5835,6 +5904,7 @@ mod runtime {
         )
         .await;
         let confirmed = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             camera_id: Some("camera:A".into()),
             screen_id: None,
             window_id: None,
@@ -5941,6 +6011,52 @@ mod runtime {
         crate::preview_camera::stop_preview_camera(&state).await;
     }
 
+    /// Plan 279 M3: a cut on the D3D11 media path. The scene plan's camera and
+    /// both scenes change together, and no camera restarts.
+    #[cfg(test)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_camera_cut_changes_the_camera_the_d3d11_session_draws() {
+        let (state, first, second) = crate::camera_cut::tests::two_cameras_on_air().await;
+        state.live_source_switch.lock().unwrap().start(
+            "session".into(),
+            crate::protocol::SourceSelection {
+                cameras: Vec::new(),
+                camera_id: Some(first.clone()),
+                screen_id: None,
+                window_id: None,
+                microphone_id: None,
+                test_pattern: false,
+            },
+        );
+        let sources = WindowsLiveSources::new(&state, "session");
+        let shown = || async {
+            // The session tries again next tick when a lock is taken.
+            for _ in 0..200 {
+                if let Some(snapshot) = sources.snapshot() {
+                    let camera = snapshot
+                        .camera
+                        .as_ref()
+                        .and_then(|camera| camera.source_key())
+                        .map(|key| key.id.clone());
+                    let scenes = snapshot
+                        .edit
+                        .scenes()
+                        .map(crate::compositor::scene_camera_id)
+                        .collect::<Vec<_>>();
+                    return (camera, scenes);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("the session never read its sources");
+        };
+        assert_eq!(shown().await, (Some(first.clone()), vec![Some(first); 2]));
+        crate::camera_cut::cut_to_camera(&state, &second)
+            .await
+            .unwrap();
+        assert_eq!(shown().await, (Some(second.clone()), vec![Some(second); 2]));
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
     /// #1067: the coordinator lists a session only after its muxer runs, so
     /// the pump's first ticks have no committed snapshot. The startup scene
     /// carries the scene the session committed (its background) and the
@@ -5994,6 +6110,7 @@ mod runtime {
         )
         .await;
         let requested = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             camera_id: Some("camera:A".into()),
             screen_id: None,
             window_id: None,
@@ -7272,6 +7389,14 @@ mod tests {
             .push(source(SceneSourceKind::TestPattern, false));
         scene.sources.push(source(SceneSourceKind::Window, false));
         assert!(windows_d3d11_unmapped_scene_features(&scene).is_empty());
+
+        // The session draws one camera (plan 279 M5, until M10).
+        scene.sources.push(source(SceneSourceKind::Camera, true));
+        assert_eq!(
+            windows_d3d11_unmapped_scene_features(&scene),
+            [TWO_CAMERAS_FEATURE]
+        );
+        scene.sources.pop();
 
         // A visible layer the plan cannot draw is named, never dropped.
         scene

@@ -612,6 +612,7 @@ impl<B: StudioBackend> Studio<B> {
                         build_start_params(
                             &view.capture,
                             &view.studio,
+                            &inner.sources.devices.devices,
                             SessionStartIntent::RECORD,
                             None,
                         )
@@ -898,6 +899,7 @@ impl<B: StudioBackend> Studio<B> {
             let params = preview_scene::studio_scene_params(
                 &view.capture,
                 &view.studio,
+                &inner.sources.devices.devices,
                 false,
                 &inner.exclusion.wanted,
             );
@@ -1387,6 +1389,7 @@ mod tests {
             build_start_params(
                 &view.capture,
                 &view.studio,
+                &inner.sources.devices.devices,
                 SessionStartIntent::RECORD,
                 None,
             )

@@ -430,6 +430,31 @@ impl SourceSwitchCoordinator {
         snapshot.source_revision = snapshot.source_revision.saturating_add(1);
         self.finish(request, SwitchStage::Applied, None)
     }
+    /// A hot cut changed the session's camera (plan 279 M3). A camera change
+    /// still being prepared is over: the creator chose another camera. `None`
+    /// without a session.
+    pub fn camera_cut(&mut self, camera_id: &str) -> Option<SessionSources> {
+        if self
+            .pending_request
+            .as_ref()
+            .is_some_and(|request| request.kind == SourceKind::Camera)
+        {
+            self.supersede_for_layout();
+        }
+        let snapshot = self.snapshot.as_mut()?;
+        snapshot.confirmed.camera_id = Some(camera_id.to_string());
+        if let Some(health) = snapshot
+            .health
+            .iter_mut()
+            .find(|health| health.kind == SourceKind::Camera)
+        {
+            health.device_id = Some(camera_id.to_string());
+            health.health = SourceHealth::Ready;
+        }
+        snapshot.source_revision = snapshot.source_revision.saturating_add(1);
+        self.camera_removed_at = None;
+        self.snapshot.clone()
+    }
     pub fn previous_restored(&mut self, request: &SourceSwitchParams) {
         if self.pending_request.as_ref() == Some(request)
             && let Some(operation) = self
@@ -834,7 +859,7 @@ pub async fn get(state: &AppState, session_id: &str) -> Result<SessionSources, S
             })
             .ok_or(SwitchError::InactiveSession)?
     };
-    let camera_slot = state.preview_camera.lock().await;
+    let camera_slot = state.cameras.lock_main().await;
     let capture_slot = state.preview_screen.lock().await;
     let compositor = state.compositor.lock().await;
     let camera = &camera_slot.status;
@@ -1045,11 +1070,48 @@ async fn switch_with(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_camera_cut_is_the_sessions_camera_and_ends_a_camera_change_in_flight() {
+        let mut coordinator = SourceSwitchCoordinator::default();
+        assert!(coordinator.camera_cut("camera:B").is_none(), "no session");
+        coordinator.start(
+            "session".into(),
+            SourceSelection {
+                cameras: Vec::new(),
+                screen_id: Some("screen:1".into()),
+                window_id: None,
+                camera_id: Some("camera:A".into()),
+                microphone_id: Some("microphone:1".into()),
+                test_pattern: false,
+            },
+        );
+        coordinator.enable_video();
+        let change = SourceSwitchParams {
+            session_id: "session".into(),
+            request_id: "change".into(),
+            expected_source_revision: 0,
+            kind: SourceKind::Camera,
+            device_id: Some("camera:C".into()),
+            protected_overlay_window_ids: Vec::new(),
+        };
+        coordinator.admit(&change).unwrap();
+        let sources = coordinator.camera_cut("camera:B").unwrap();
+        assert_eq!(sources.confirmed.camera_id.as_deref(), Some("camera:B"));
+        assert_eq!(sources.confirmed.screen_id.as_deref(), Some("screen:1"));
+        assert_eq!(sources.source_revision, 1);
+        assert!(sources.pending.is_none());
+        assert!(
+            coordinator.validate_commit(&change).is_err(),
+            "the change can't come back over the cut"
+        );
+    }
+
     fn coordinator() -> SourceSwitchCoordinator {
         let mut coordinator = SourceSwitchCoordinator::default();
         coordinator.start(
             "session".into(),
             SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -1106,6 +1168,7 @@ mod tests {
         owner.start(
             "session".into(),
             SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -1160,6 +1223,7 @@ mod tests {
     fn visual_intent_commits_capture_tuple_and_off_without_reverting_newer_microphone() {
         let mut owner = coordinator();
         let picked = SourceSelection {
+            cameras: Vec::new(),
             camera_id: Some("camera:A".into()),
             screen_id: Some("screen:A".into()),
             window_id: None,
@@ -1179,6 +1243,7 @@ mod tests {
             (None, None, None, false),
         ] {
             let selected = SourceSelection {
+                cameras: Vec::new(),
                 camera_id: camera.map(str::to_owned),
                 screen_id: screen.map(str::to_owned),
                 window_id: window.map(str::to_owned),
@@ -1224,7 +1289,9 @@ mod tests {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: "camera:stable".into(),
             name: "Camera".into(),
             kind: DeviceKind::Camera,

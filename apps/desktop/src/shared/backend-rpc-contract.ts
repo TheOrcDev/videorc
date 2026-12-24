@@ -1457,8 +1457,12 @@ const deviceSchema = objectSchema(
     windowTitle: optionalText,
     // Plan 213 F1: a display's UUID, its identity across reconnects.
     displayUuid: optionalText,
+    // Plan 279 M1: a camera's alternate id across twin plug/unplug.
+    alternateId: optionalText,
     // Plan 263 R3: cameras only, the computer's built-in camera.
     builtin: optionalSchema(booleanSchema),
+    // Windows displays only: what an old position-based screen ID must mean.
+    onlyKnownDisplay: optionalSchema(booleanSchema),
     id: boundedString,
     name: boundedString,
     kind: enumSchema(['screen', 'window', 'camera', 'microphone', 'system-audio']),
@@ -3484,12 +3488,15 @@ const sessionSummarySchema = boundedSemanticValue(
       // Plan 157: separate-source take membership.
       takeId: optionalSchema(boundedString),
       recordingRole: optionalSchema(enumSchema(['combined', 'screen', 'camera'])),
+      sourceLabel: optionalSchema(boundedString),
       // A take that ended early, recovered as MP4 (or not).
       interruptionRecovery: optionalSchema(interruptionRecoverySchema),
       // W135: a separate file the computer couldn't keep up with.
       endedEarly: optionalSchema(
         objectSchema({ mainRecordingComplete: booleanSchema }, { allowUnknown: false })
-      )
+      ),
+      // W50: a voice take.
+      voiceOnly: optionalSchema(booleanSchema)
     },
     { allowUnknown: false }
   )
@@ -9484,6 +9491,7 @@ export const cameraConnectionHistoryEntrySchema = objectSchema({
   deviceType: stringSchema(),
   transport: numberSchema({ integer: true }),
   uniqueId: stringSchema(),
+  alternateUniqueId: optionalSchema(stringSchema()),
   name: stringSchema(),
   connected: booleanSchema,
   timestamp

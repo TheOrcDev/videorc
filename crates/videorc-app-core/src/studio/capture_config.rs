@@ -1668,6 +1668,11 @@ impl Default for ReplayBufferSettings {
 #[serde(rename_all = "camelCase")]
 pub struct CaptureConfig {
     pub sources: SourceSelection,
+    /// `sources.cameraName` as stored in the capture config JSON (never sent
+    /// on the protocol's `SourceSelection`; used by `read_camera_background`
+    /// only when the selected camera is not currently listed in `devices`).
+    #[serde(skip)]
+    pub camera_name: Option<String>,
     pub layout: LayoutSettings,
     pub audio: AudioSettings,
     pub video: VideoSettings,
@@ -1781,11 +1786,17 @@ impl CaptureConfigView {
             serde_json::from_value(video_preset(DEFAULT_VIDEO_PRESET).unwrap_or(Value::Null))
                 .expect("the default preset fits VideoSettings")
         };
+        let camera_name = object
+            .get("sources")
+            .and_then(|sources| string(sources.get("cameraName")))
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
         let config = CaptureConfig {
             sources: section(
                 &object,
                 "sources",
                 || SourceSelection {
+                    cameras: Vec::new(),
                     screen_id: None,
                     window_id: None,
                     camera_id: None,
@@ -1794,6 +1805,7 @@ impl CaptureConfigView {
                 },
                 &mut issues,
             ),
+            camera_name,
             layout: section(&object, "layout", default_layout_settings, &mut issues),
             audio: section(&object, "audio", AudioSettings::default, &mut issues),
             video: section(&object, "video", default_video, &mut issues),

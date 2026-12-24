@@ -963,13 +963,21 @@ impl<B: StudioBackend> Studio<B> {
         if self.refuse_fixed_picture() {
             return false;
         }
-        let camera_id = {
+        let (camera_id, alias_id) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            string(inner.capture.config["sources"].get("cameraId"))
+            let id = string(inner.capture.config["sources"].get("cameraId"))
                 .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            let alias = id.as_deref().and_then(|camera| {
+                crate::scenes::model::removable_camera_alias_for(
+                    camera,
+                    &inner.sources.devices.devices,
+                )
                 .map(str::to_string)
+            });
+            (id, alias)
         };
         let Some(camera_id) = camera_id else {
             return false;
@@ -989,6 +997,9 @@ impl<B: StudioBackend> Studio<B> {
                     None => {
                         looks.remove(&camera_id);
                     }
+                }
+                if let Some(alias) = alias_id {
+                    looks.remove(&alias);
                 }
                 settings.set("cameraLooks", Value::Object(looks));
             })

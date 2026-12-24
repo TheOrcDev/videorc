@@ -12,6 +12,7 @@ import { setRoomFrameEncodeObserver } from './room-frame-test-state'
 import vectors from '../../../shared/chroma-key-vectors.json'
 import type { TalkShowCameraSettings } from './talk-show-camera-effects'
 import { ROOM_CAMERA_OFF_FOR_BACKGROUND } from './camera-background-view'
+import { cameraBackgroundForRoom, saveCameraBackground } from './camera-background'
 import type { CloudOnAir, CloudRoomClientState, CloudRoomTokenAnswer } from '@/lib/backend'
 import { validateBackendRpcParams } from '../../../shared/backend-rpc-contract'
 import {
@@ -352,6 +353,47 @@ describe('the host in the room (C-G4)', () => {
       await room.setCameraSelection('Camera', false, blur)
       expect(latestRoom().localParticipant.publishTrack.mock.calls.length).toBe(publishes)
       expect(room.snapshot.local.cameraOff).toBe(true)
+      expect(room.snapshot.local.problem).toBe(ROOM_CAMERA_OFF_FOR_BACKGROUND)
+      await room.disconnect()
+    })
+
+    it('keeps a twin with nothing saved blocked in an open room when its twin has a blur (plan 279 M1)', async () => {
+      const leg = 'camera:windows-dshow:5553422043616d657261'
+      const t1 = 'camera:windows-dshow:5553422043616d657261~1111111111111111'
+      const t2 = 'camera:windows-dshow:5553422043616d657261~2222222222222222'
+      const devices = [
+        {
+          id: t1,
+          alternateId: leg,
+          name: 'USB Camera (1)',
+          kind: 'camera' as const,
+          status: 'available' as const
+        },
+        {
+          id: t2,
+          name: 'USB Camera (2)',
+          kind: 'camera' as const,
+          status: 'available' as const
+        }
+      ]
+      const saved = saveCameraBackground(undefined, devices, t1, {
+        mode: 'blur',
+        blurPct: 70,
+        edges: 'balanced'
+      })
+      const roomBg = cameraBackgroundForRoom(t2, devices, saved)
+      expect(roomBg).toStrictEqual({ mode: 'blur', blurPct: 70, edges: 'balanced' })
+
+      const first = lk.fakeLocalTrack()
+      lk.video.mockResolvedValueOnce(first)
+      const { room } = client(undefined, () => withBackground())
+      await room.connect()
+      expect(publishedCamera()).toBe(true)
+      const publishes = latestRoom().localParticipant.publishTrack.mock.calls.length
+      await room.setCameraSelection('USB Camera (2)', false, roomBg)
+      expect(latestRoom().localParticipant.publishTrack.mock.calls.length).toBe(publishes)
+      expect(room.snapshot.local.cameraOff).toBe(true)
+      expect(room.snapshot.local.cameraHeld).toBe(true)
       expect(room.snapshot.local.problem).toBe(ROOM_CAMERA_OFF_FOR_BACKGROUND)
       await room.disconnect()
     })

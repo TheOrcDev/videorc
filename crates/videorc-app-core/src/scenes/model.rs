@@ -20,6 +20,9 @@ use crate::studio::capture_config::{
 };
 use crate::studio::js_value::{get, json_parse, list_format, stored_text, string, truthy};
 use crate::studio::preview_scene::{layout_preset_needs_camera, layout_preset_needs_screen};
+use crate::studio::source_selection::{
+    is_old_windows_screen_source_id, is_windows_screen_source_id,
+};
 
 /// `SCENE_LIBRARY_KEY`.
 pub const SCENE_LIBRARY_KEY: &str = "videorc.scene-presets.v1";
@@ -629,13 +632,22 @@ pub fn same_scene_visual(a: &Value, b: &Value) -> bool {
 }
 
 /// `findRememberedSource`: a display's UUID first (it outlives the id macOS
-/// gives it), then the id, then the name (and 0.18.0's iPhone tag).
+/// gives it), then the id, then the name (and 0.18.0's iPhone tag). A Windows
+/// screen is found by its id alone, which is its monitor's: names repeat.
 pub fn find_remembered_source<'a>(
     source_id: Option<&str>,
     source_name: Option<&str>,
     devices: &[&'a Device],
     display_uuid: Option<&str>,
 ) -> Option<&'a Device> {
+    if let Some(id) = source_id.filter(|id| is_windows_screen_source_id(id)) {
+        return devices.iter().copied().find(|device| {
+            device.id == id
+                || (is_old_windows_screen_source_id(id)
+                    && is_windows_screen_source_id(&device.id)
+                    && device.only_known_display == Some(true))
+        });
+    }
     let display_uuid = display_uuid.filter(|uuid| !uuid.is_empty());
     if let Some(uuid) = display_uuid
         && let Some(display) = devices
@@ -653,17 +665,151 @@ pub fn find_remembered_source<'a>(
     {
         return Some(exact);
     }
+    // Plan 279 M1: match a camera's alternate id (`~<hash>` / `by-path` when
+    // alone, or the legacy id it previously owned in this run when a twin
+    // plugged in) only when unique across candidates. Because a Linux `by-path`
+    // id names a USB port rather than a camera, require matching base camera
+    // names when a saved name is present so a different camera in the same port
+    // is not silently substituted.
+    if let Some(id) = source_id.filter(|id| !id.is_empty()) {
+        let by_alt: Vec<&&&Device> = candidates
+            .iter()
+            .filter(|device| camera_alternate_id_matches(device, id, source_name))
+            .collect();
+        if by_alt.len() == 1 {
+            return Some(**by_alt[0]);
+        }
+    }
+    // Plan 279 M1: a Windows twin id (`~<instance-hash>`) is bound to one
+    // physical USB port; if neither `id` nor `alternate_id` matched, never
+    // guess another camera by name.
+    if source_id.is_some_and(is_windows_twin_camera_id) {
+        return None;
+    }
     let name = source_name.map(str::trim).filter(|name| !name.is_empty())?;
-    candidates
+    let by_name: Vec<&&&Device> = candidates
         .iter()
-        .find(|device| device.name.trim() == name)
-        .or_else(|| {
-            candidates.iter().find(|device| {
-                device.kind == DeviceKind::Camera
-                    && format!("{} · iPhone camera", device.name.trim()) == name
-            })
+        .filter(|device| !is_windows_screen_source_id(&device.id) && device.name.trim() == name)
+        .collect();
+    if by_name.len() == 1 {
+        return Some(**by_name[0]);
+    }
+    if by_name.len() > 1 {
+        // Plan 279 M1: never guess between identical cameras sharing a name;
+        // reopened windows, screens and microphones keep their existing
+        // first-match rule so a common window title never falls back to the
+        // whole display.
+        if by_name
+            .iter()
+            .all(|device| device.kind == DeviceKind::Camera)
+        {
+            return None;
+        }
+        return Some(**by_name[0]);
+    }
+    let by_iphone: Vec<&&&Device> = candidates
+        .iter()
+        .filter(|device| {
+            device.kind == DeviceKind::Camera
+                && format!("{} · iPhone camera", device.name.trim()) == name
         })
-        .map(|device| **device)
+        .collect();
+    (by_iphone.len() == 1).then(|| **by_iphone[0])
+}
+
+fn is_windows_twin_camera_id(id: &str) -> bool {
+    id.strip_prefix("camera:windows-dshow:")
+        .is_some_and(|rest| rest.contains('~'))
+}
+
+pub(crate) fn is_linux_by_path_camera_id(id: &str) -> bool {
+    let Some(hex) = id.strip_prefix("camera:linux-v4l2:") else {
+        return false;
+    };
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let Ok(text) = std::str::from_utf8(pair) else {
+            return false;
+        };
+        let Ok(byte) = u8::from_str_radix(text, 16) else {
+            return false;
+        };
+        bytes.push(byte);
+    }
+    String::from_utf8(bytes).is_ok_and(|path| path.contains("/by-path/"))
+}
+
+/// Strips twin label suffixes (`" · USB ..."` and `" (N)"`) so a saved Linux
+/// `by-path` camera name can be compared against the camera currently sitting
+/// in that USB port.
+pub(crate) fn camera_base_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    let without_port = trimmed
+        .split_once(" · USB ")
+        .map_or(trimmed, |(base, _)| base.trim_end());
+    if let Some(before_close) = without_port.strip_suffix(')')
+        && let Some((base, num)) = before_close.rsplit_once(" (")
+        && !num.is_empty()
+        && num.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return base.trim_end();
+    }
+    without_port
+}
+
+pub(crate) fn camera_alternate_id_matches(
+    device: &Device,
+    wanted_id: &str,
+    saved_name: Option<&str>,
+) -> bool {
+    if device.alternate_id.as_deref() != Some(wanted_id) {
+        return false;
+    }
+    if device.kind == DeviceKind::Camera
+        && is_linux_by_path_camera_id(wanted_id)
+        && let Some(saved) = saved_name.map(str::trim).filter(|name| !name.is_empty())
+    {
+        return camera_base_name(&device.name) == camera_base_name(saved);
+    }
+    true
+}
+
+/// The alias entry that belongs to `camera_id` itself and should be removed
+/// when the user edits `camera_id`'s background or look.
+///
+/// - When `camera_id` is listed directly (`device.id == camera_id`), skip a
+///   Linux `by-path` `alternate_id` because that USB port entry may belong to
+///   another camera previously plugged into that port.
+/// - When `camera_id` is the `alternate_id` of a unique listed camera (for
+///   example a Linux camera on air under `by-id` whose twin plugged in mid-show
+///   so it is now listed under `by-path`), the listed `device.id` IS this
+///   camera's own entry and can be removed so turning an effect off works.
+pub(crate) fn removable_camera_alias_for<'a>(
+    camera_id: &str,
+    devices: &'a [Device],
+) -> Option<&'a str> {
+    if camera_id.is_empty() {
+        return None;
+    }
+    if let Some(device) = devices
+        .iter()
+        .find(|device| device.kind == DeviceKind::Camera && device.id == camera_id)
+    {
+        return device.alternate_id.as_deref().filter(|alt| {
+            !alt.is_empty() && *alt != camera_id && !is_linux_by_path_camera_id(alt)
+        });
+    }
+    let mut matches = devices.iter().filter(|device| {
+        device.kind == DeviceKind::Camera
+            && device.alternate_id.as_deref() == Some(camera_id)
+            && !device.id.is_empty()
+            && device.id != camera_id
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.id.as_str())
 }
 
 fn source_str<'a>(sources: &'a Value, key: &str) -> Option<&'a str> {
@@ -720,7 +866,9 @@ pub fn scene_display_refresh(
     let display = scene_display(sources, devices)?;
     let same = match source_str(sources, "screenUuid") {
         Some(uuid) => display.display_uuid.as_deref() == Some(uuid),
-        None => source_str(sources, "screenId") == Some(display.id.as_str()),
+        // An old Windows ID is only ever found as the monitor it must mean.
+        None => source_str(sources, "screenId")
+            .is_some_and(|id| id == display.id || is_old_windows_screen_source_id(id)),
     };
     let unchanged = source_str(sources, "screenId") == Some(display.id.as_str())
         && string(get(Some(sources), "screenName")) == Some(display.name.as_str())
@@ -809,8 +957,41 @@ pub fn scene_source_gaps(visual: &Value, devices: &[Device]) -> Vec<SourceGap> {
             }
         };
     let camera_id = source_str(&sources, "cameraId");
+    let camera_name = source_str(&sources, "cameraName");
     if needs_camera {
-        check(&mut gaps, camera_id, GapSource::Camera, false);
+        match camera_id {
+            None => gaps.push(SourceGap {
+                source: GapSource::Camera,
+                state: GapState::Off,
+            }),
+            Some(id) => {
+                let exact = devices.iter().any(|device| {
+                    device.id == id
+                        && device.kind == DeviceKind::Camera
+                        && device.status == DeviceStatus::Available
+                });
+                // Plan 279 M1: while a show runs, the active/saved camera id
+                // stays fixed even if a twin plugs in and shifts the camera's
+                // listed id to its twin/by-path id; accept a unique matching
+                // alternate_id so scenes stay usable and keep the running id.
+                let unique_alt = !exact
+                    && devices
+                        .iter()
+                        .filter(|device| {
+                            device.kind == DeviceKind::Camera
+                                && device.status == DeviceStatus::Available
+                                && camera_alternate_id_matches(device, id, camera_name)
+                        })
+                        .count()
+                        == 1;
+                if !exact && !unique_alt {
+                    gaps.push(SourceGap {
+                        source: GapSource::Camera,
+                        state: GapState::Unavailable,
+                    });
+                }
+            }
+        }
     }
     let window_id = source_str(&sources, "windowId");
     let base_id = window_id.or_else(|| source_str(&sources, "screenId"));

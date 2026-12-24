@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { Device } from './backend'
+import { reconcileSourceSelection, sourceStandIn } from './capture'
 import { scenesWithFirstRunLook } from './first-run-look'
-import { normalizeSceneVisual, type SavedScene, type SceneVisual } from './scene-presets'
+import {
+  normalizeSceneVisual,
+  usingVisualSources,
+  type SavedScene,
+  type SceneVisual
+} from './scene-presets'
 import {
   cameraSources,
   captureSources,
@@ -110,6 +116,11 @@ describe('a scene as the Studio applies it (plan 231 S2)', () => {
       'screenName',
       'screenUuid',
       'testPattern',
+      'wantedScreenId',
+      'wantedScreenName',
+      'wantedScreenUuid',
+      'wantedWindowId',
+      'wantedWindowName',
       'windowId',
       'windowName'
     ])
@@ -118,6 +129,32 @@ describe('a scene as the Studio applies it (plan 231 S2)', () => {
       cameraName: 'FaceTime',
       cameraOff: false
     })
+  })
+})
+
+describe('a screen a scene brings (VM test of #3415)', () => {
+  it('replaces the one that was waited for, so a refresh keeps it', () => {
+    const monitor = (id: string, name: string): Device => ({
+      id: `screen:dxgi:monitor:${id.repeat(32)}`,
+      name,
+      kind: 'screen',
+      status: 'available'
+    })
+    const devices = [monitor('a', 'Display 1'), monitor('b', 'Display 2')]
+    // An old position nobody can translate: the app asks for the screen again.
+    const asked = reconcileSourceSelection(
+      { screenId: 'screen:dxgi:0000000000012d99:0', screenName: 'Display 1', testPattern: false },
+      devices
+    )
+    expect(asked.wantedScreenId).toBe('screen:dxgi:0000000000012d99:0')
+    const applied = {
+      ...asked,
+      ...captureSources(usingVisualSources({ screenId: devices[1].id, screenName: 'Display 2' }))
+    }
+    expect(sourceStandIn(applied, 'capture', devices)).toBeUndefined()
+    const refreshed = reconcileSourceSelection(applied, devices)
+    expect(refreshed.screenId).toBe(devices[1].id)
+    expect(refreshed.wantedScreenId).toBeUndefined()
   })
 })
 

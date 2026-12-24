@@ -132,5 +132,9 @@ notes, and no camera or microphone.
    theme while it plays, a clicker's Page Up and Page Down move by paragraph.
    With VoiceOver on, the page is named and its paragraphs read in order; Tab
    reaches each control and Space presses it.
+   The pace is a field named "Words a minute": click it, type 180 and press
+   Return while the text moves (it speeds up without a jump), type 999 (300) and
+   a word (the old number), and press Escape in it (the old number, still
+   playing). VoiceOver reads its name and number.
 6. **The display stays awake** while it plays, with nothing recording:
    `pmset -g assertions` lists Videorc's reason, and no longer after a pause.

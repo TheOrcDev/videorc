@@ -958,6 +958,8 @@ impl CommandPalette {
         let background = camera_background_view::background_for(
             s.settings.studio.get("cameraBackgrounds"),
             camera_id,
+            s.settings.capture.camera_name.as_deref(),
+            &s.sources.devices.devices,
         );
         let room_open = talk_show_room(self.studio.cloud_now().status.as_ref()).open;
         let effect_reason =
@@ -1729,6 +1731,8 @@ impl CommandPalette {
                             let current = camera_background_view::background_for(
                                 snapshot.settings.studio.get("cameraBackgrounds"),
                                 snapshot.settings.capture.sources.camera_id.as_deref(),
+                                snapshot.settings.capture.camera_name.as_deref(),
+                                &snapshot.sources.devices.devices,
                             );
                             let next =
                                 camera_background_view::background_for_choice(&current, &choice);

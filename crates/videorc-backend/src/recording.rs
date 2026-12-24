@@ -124,9 +124,11 @@ use crate::scene_geometry::{
     rounded_rect_geometry, scaled_camera_box_size, scaled_camera_margin, scene_crop_from_transform,
     scene_source_fit, scene_source_rect_pixels, scene_source_render_transform, side_by_side_widths,
 };
+#[cfg(any(target_os = "windows", test))]
+use crate::screen_capture::is_windows_monitor_screen_id;
 use crate::screen_capture::{
     is_windows_gdigrab_desktop_screen_id, parse_screencapturekit_display_id,
-    parse_screencapturekit_window_id, parse_windows_dxgi_source_id,
+    parse_screencapturekit_window_id,
 };
 use crate::secrets;
 use crate::state::{AppState, PreviewFrame};
@@ -152,6 +154,7 @@ use crate::windows_d3d11_session::{
     WindowsD3d11SessionRequest, WindowsD3d11SessionSelection, WindowsD3d11VideoPlan,
     select_windows_d3d11_session, validate_windows_d3d11_startup_evidence,
 };
+use crate::windows_displays::WindowsScreenId;
 #[cfg(target_os = "windows")]
 use crate::windows_media_foundation_encoder::{
     MediaFoundationEncoderConfig, probe_hardware_encoder,
@@ -755,7 +758,7 @@ impl Drop for SourceIsoCaptureStartupGuard {
             return;
         };
         if let Some(batches) = self.batches.take() {
-            for role in 0..3 {
+            for role in 0..crate::compositor::source_iso_batch::MEMBERS {
                 batches.retire(role, None);
             }
         }
@@ -3676,6 +3679,16 @@ impl ActiveRecording {
 }
 
 impl ActiveRecording {
+    /// The session's picture is drawn by the Windows D3D11 media path, which
+    /// draws one camera until plan 279 M10.
+    pub(crate) fn draws_one_camera(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        let one = self.windows_d3d11_media.is_some();
+        #[cfg(not(target_os = "windows"))]
+        let one = false;
+        one
+    }
+
     /// See the `accepts_banners` field (plan 186 S4).
     pub(crate) fn accepts_banners(&self) -> bool {
         self.accepts_banners
@@ -3911,6 +3924,27 @@ pub const CAMERA_BACKGROUND_UNAVAILABLE_LEGACY: &str = "Background effects can't
 
 /// What a refused legacy start says after the exact copy.
 pub const CAMERA_BACKGROUND_LEGACY_START_DETAIL: &str = "This profile records through the legacy FFmpeg capture path, which opens the camera itself and never sees the background effect.";
+
+/// `params` with the effect the camera has under its other id (plan 279): the
+/// app leaves the background out for an id it does not know, and the legacy
+/// graph must not take that for Off. For the check only: the session's own
+/// layouts keep what the app sent.
+fn with_kept_camera_background(
+    state: &AppState,
+    params: &StartSessionParams,
+) -> StartSessionParams {
+    let mut params = params.clone();
+    if let Some(camera_id) = params.sources.camera_id.clone() {
+        let kept = |layout: &mut crate::protocol::LayoutSettings| {
+            layout.camera_background = state.cameras.background_for(&camera_id, layout);
+        };
+        kept(&mut params.layout);
+        if let Some(simulcast) = params.simulcast.as_mut() {
+            kept(&mut simulcast.layout);
+        }
+    }
+    params
+}
 
 /// Plan 258 S3 (D8, privacy invariant 4): the legacy FFmpeg graph opens the
 /// camera itself, outside the camera store the effect stage gates, so a
@@ -4979,6 +5013,7 @@ impl VoiceTakeJoin {
         };
         let device = |kind| live(kind).and_then(|source| source.device_id.clone());
         let joined = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             screen_id: device(SceneSourceKind::Screen),
             window_id: device(SceneSourceKind::Window),
             camera_id: device(SceneSourceKind::Camera),
@@ -5136,6 +5171,18 @@ async fn start_session_with_timeline(
     starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
+    let renamed =
+        crate::camera_pool::keep_running_cameras(&state, &mut params.sources, &params.layout).await;
+    renamed.in_layout(&mut params.layout);
+    if let Some(scene) = params.scene.as_mut() {
+        renamed.in_scene(scene);
+    }
+    if let Some(simulcast) = params.simulcast.as_mut() {
+        renamed.in_layout(&mut simulcast.layout);
+        if let Some(scene) = simulcast.scene.as_mut() {
+            renamed.in_scene(scene);
+        }
+    }
     // Held until this start has run or failed, so a Record or Go Live that
     // lands meanwhile waits in `hand_over_replay_only_session`.
     let _replay_start_in_flight =
@@ -5275,6 +5322,9 @@ async fn start_session_with_timeline(
     }
     timeline.mark(RecordingStartPhase::FfmpegWorkPermit);
     validate_outputs(&params)?;
+    // Plan 157: separate source recordings. `Some` means the session must carry
+    // these files or fail to start.
+    let source_iso_plan = crate::source_iso::armed_plan(&state, &params).await?;
     refuse_voice_take(&state, &params, replay_only)?;
     if let Some(scene) = params.scene.as_ref()
         && let Err(message) = validate_scene_background(scene)
@@ -5341,9 +5391,6 @@ async fn start_session_with_timeline(
     // stored `started_at` (RFC3339 UTC) and the output filename stay UTC.
     let output_path = (params.output.record_enabled && !replay_only)
         .then(|| recording_output_path(&output_dir, &started_at, &session_id));
-    // Plan 157: separate source recordings. Validated above; `Some` means the
-    // session must carry Screen + Camera ISO legs or fail to start.
-    let source_iso_plan = crate::source_iso::armed_plan(&params.output);
     let mut source_iso_capture_startup = SourceIsoCaptureStartupGuard {
         state: source_iso_plan.as_ref().map(|_| state.clone()),
         batches: None,
@@ -5428,27 +5475,17 @@ async fn start_session_with_timeline(
             output: params.output.clone(),
         })?;
         if let (Some(plan), Some(path)) = (source_iso_plan.as_ref(), output_path.as_deref()) {
-            let roles = plan
-                .iso_roles()
-                .map(|role| {
-                    (
-                        role.as_str(),
-                        role.title_suffix(),
-                        crate::source_iso::recording_role_mkv_path(path, role)
-                            .display()
-                            .to_string(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            for (_, _, path) in &roles {
+            let files = plan.reservations(path);
+            for file in &files {
                 anyhow::ensure!(
-                    !Path::new(path).exists(),
-                    "Separate recording path already exists: {path}"
+                    !file.path.exists(),
+                    "Separate recording path already exists: {}",
+                    file.path.display()
                 );
             }
             state
                 .database
-                .reserve_source_iso_sessions(&session_id, &roles)?;
+                .reserve_source_iso_sessions(&session_id, &files)?;
         }
         if params.purpose.is_performance_check() {
             // Benchmark rows never reach the Library and must not replace the
@@ -5511,8 +5548,9 @@ async fn start_session_with_timeline(
         (
             output_dir.clone(),
             params.output.video.bitrate_kbps,
-            crate::source_iso::armed_plan(&params.output)
-                .map_or(0, |plan| plan.iso_roles().count()),
+            source_iso_plan
+                .as_ref()
+                .map_or(0, |plan| plan.files().count()),
         )
     });
 
@@ -5803,14 +5841,22 @@ async fn start_session_with_timeline(
     // outside the gated frame store. Starting it while the screen is hidden
     // would record the live screen under a "Screen hidden" chip: refuse.
     refuse_legacy_start_while_hidden(use_encoder_bridge, state.screen_privacy.view().hidden)?;
-    refuse_legacy_start_with_camera_effect(use_encoder_bridge, &params)?;
+    refuse_legacy_start_with_camera_effect(
+        use_encoder_bridge,
+        &with_kept_camera_background(&state, &params),
+    )?;
     refuse_legacy_start_with_srt_camera(use_encoder_bridge, &params)?;
     // Plan 283: FFmpeg's own display grab leaves no window out on macOS.
     let display_grab = (cfg!(target_os = "macos") && !use_encoder_bridge)
         .then(|| crate::compositor::blind_spots::hold_for_display_grab(&state));
     // Plan 258 S3: the session's layout carries the camera's background; the
     // live camera's stage takes it before the session reads a frame.
-    crate::preview_camera::apply_camera_background(&state, &params.layout).await;
+    crate::preview_camera::apply_camera_background(
+        &state,
+        params.sources.camera_id.as_deref(),
+        &params.layout,
+    )
+    .await;
     if legacy_graph_lacks_ffmpeg_devices(use_encoder_bridge, ffmpeg_devices_resolved) {
         // The bridge decision says "legacy" only for a request ruled out
         // above, so this does not run today. It keeps a later change to
@@ -5893,10 +5939,7 @@ async fn start_session_with_timeline(
                 );
             }
             let taps = crate::source_iso::prepare_source_audio_taps(&session_id, plan)?;
-            if let Some(tap) = taps.microphone.as_ref() {
-                startup_resources.track_fifo(tap.path());
-            }
-            if let Some(tap) = taps.system.as_ref() {
+            for tap in taps.iter() {
                 startup_resources.track_fifo(tap.path());
             }
             Some(Arc::new(taps))
@@ -6190,6 +6233,13 @@ async fn start_session_with_timeline(
             // the Screen and Camera files come from the CPU compositor's ISO
             // legs.
             unsupported_scene_features.push("separate-source-recordings".to_string());
+        }
+        // Plan 279 M5: the D3D11 session draws one camera until M10. A second
+        // ready camera could join the picture mid-session, so it starts where
+        // two can be drawn.
+        if state.cameras.ready_count() > 1 || !params.sources.cameras.is_empty() {
+            unsupported_scene_features
+                .push(crate::windows_d3d11_session::TWO_CAMERAS_FEATURE.to_string());
         }
         // #1067: an explicit scene (a background, or a start from the scene
         // editor) is drawn by the D3D11 scene plan; only the layers it cannot
@@ -7079,18 +7129,16 @@ async fn start_session_with_timeline(
                         height: params.output.video.height,
                         frame_consumer: compositor_frame_consumer,
                         stream_output: encoder_bridge_stream_output,
-                        source_iso_output: source_iso_plan.as_ref().map(|_| {
-                            let (camera_width, camera_height) = crate::source_iso::camera_leg_size(
+                        source_iso_output: source_iso_plan.as_ref().map(|plan| {
+                            crate::source_iso::compositor_take(
+                                plan,
+                                crate::compositor::CompositorSourceIsoOutput {
+                                    width: params.output.video.width,
+                                    height: params.output.video.height,
+                                    frame_consumer: compositor_frame_consumer,
+                                },
                                 source_iso_camera_format,
-                                (params.output.video.width, params.output.video.height),
-                            );
-                            crate::compositor::CompositorSourceIsoOutput {
-                                width: params.output.video.width,
-                                height: params.output.video.height,
-                                camera_width,
-                                camera_height,
-                                frame_consumer: compositor_frame_consumer,
-                            }
+                            )
                         }),
                         // Per-leg overlay plan (R1): primary is the clean source
                         // recording (or the stream when stream-only); aux is the
@@ -7551,6 +7599,7 @@ async fn start_session_with_timeline(
     // hotplug between args construction and spawn never opens another screen.
     if !use_encoder_bridge {
         verify_macos_legacy_video_binding_before_spawn(macos_video_binding.as_ref())?;
+        verify_windows_legacy_screen_before_spawn(params.sources.screen_id.as_deref(), &capture)?;
     }
 
     publish_authorized_session_start(
@@ -8116,9 +8165,9 @@ async fn start_session_with_timeline(
     .map_or(params.audio.microphone_sync_offset_ms, |split| {
         split.track_shift_ms
     });
-    let source_iso_start_barrier = source_iso_plan.as_ref().map(|_| {
+    let source_iso_start_barrier = source_iso_plan.as_ref().map(|plan| {
         crate::encoder_bridge::RecordingStartBarrier::new(
-            3 + usize::from(encoder_bridge_stream_profile.is_some()),
+            1 + plan.files().count() + usize::from(encoder_bridge_stream_profile.is_some()),
             encoder_bridge_frame_store.clone(),
             params.output.video.fps,
             source_iso_track_shift_ms,
@@ -8167,7 +8216,7 @@ async fn start_session_with_timeline(
                         Some(&session_id),
                         HealthLevel::Info,
                         crate::source_iso::HEALTH_STARTED,
-                        "Separate source recordings armed: Screen and Camera files record beside the Combined recording.",
+                        "Separate source recordings armed: the separate files record beside the Combined recording.",
                     );
                     // Cleanup-owned until `pending_active` takes it: the
                     // startup-failure and overlay-failure returns below, and
@@ -10855,6 +10904,10 @@ pub async fn create_preview_snapshot(
     capture.microphone = None;
     let args = preview_ffmpeg_args(&capture, &session_params, &output_path)?;
     verify_macos_legacy_video_binding_before_spawn(resolved.macos_video_binding.as_ref())?;
+    verify_windows_legacy_screen_before_spawn(
+        session_params.sources.screen_id.as_deref(),
+        &capture,
+    )?;
     let output = run_preview_command(&ffmpeg_path, &args).await?;
 
     if !output.status.success() {
@@ -11387,6 +11440,12 @@ async fn start_idle_live_preview(
     }
     if let Err(error) =
         verify_macos_legacy_video_binding_before_spawn(resolved.macos_video_binding.as_ref())
+            .and_then(|()| {
+                verify_windows_legacy_screen_before_spawn(
+                    session_params.sources.screen_id.as_deref(),
+                    &capture,
+                )
+            })
     {
         let status = unavailable_live_preview_status(Some(error.to_string()));
         let recording_active = state.recording.lock().await.is_some();
@@ -16985,6 +17044,16 @@ fn requested_macos_camera_target(camera_id: Option<&str>) -> Option<OwnedMacCame
     native_camera_name_for_id(camera_id).map(OwnedMacCameraTarget::NativeName)
 }
 
+/// Whether FFmpeg's own graph captures a camera and no screen for this layout.
+/// That graph opens one camera, so a two-camera layout is its main one alone.
+fn ffmpeg_graph_is_camera_only(preset: &LayoutPreset) -> bool {
+    preset.shows_two_cameras()
+        || matches!(
+            preset,
+            LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
+        )
+}
+
 /// Pure core for refreshing a macOS `avfoundation` binding after a display or
 /// camera topology change during startup. Always updates BOTH screen and camera
 /// indices together from the same fresh probe (or refuses) so a stale camera
@@ -16995,10 +17064,7 @@ fn apply_refreshed_avfoundation_video_binding(
     macos_video_binding: &mut Option<ResolvedAvFoundationVideoBinding>,
     fresh: Result<ResolvedAvFoundationVideoBinding, AvFoundationScreenResolveError>,
 ) -> Result<()> {
-    let camera_only = matches!(
-        layout_preset,
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
-    );
+    let camera_only = ffmpeg_graph_is_camera_only(layout_preset);
     match fresh {
         Ok(binding) => {
             if camera_only {
@@ -17058,10 +17124,7 @@ async fn refresh_macos_legacy_video_binding_before_args(
     if verify_resolved_avfoundation_video_binding_unchanged(existing, &current_topology).is_ok() {
         return Ok(());
     }
-    let camera_only = matches!(
-        params.layout.layout_preset,
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
-    );
+    let camera_only = ffmpeg_graph_is_camera_only(&params.layout.layout_preset);
     let wants_camera = camera_only
         || !matches!(
             params.layout.layout_preset,
@@ -17181,11 +17244,9 @@ async fn resolve_capture_inputs(
     let microphone = resolve_microphone_input(params.sources.microphone_id.as_deref());
 
     // Camera-only makes the camera the primary input. No screen is enumerated or
-    // captured, so macOS Screen Recording permission is never requested.
-    if matches!(
-        params.layout.layout_preset,
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
-    ) {
+    // captured, so macOS Screen Recording permission is never requested. FFmpeg's
+    // own graph opens one camera, so a two-camera scene is its main one alone.
+    if ffmpeg_graph_is_camera_only(&params.layout.layout_preset) {
         let (video, macos_video_binding) = resolve_primary_camera_video_input(
             ffmpeg_path,
             params.sources.camera_id.as_deref(),
@@ -17310,7 +17371,7 @@ async fn duplicate_capture_sources_for_capture(
     capture: &CaptureInputs,
     selected_camera_id: Option<&str>,
 ) -> Vec<String> {
-    let camera_status = state.preview_camera.lock().await.status.clone();
+    let camera_status = state.cameras.lock_main().await.status.clone();
     let screen_status = state.preview_screen.lock().await.status.clone();
     let mut sources = duplicate_capture_sources_for_statuses(
         capture,
@@ -17403,7 +17464,9 @@ fn resolve_microphone_input(microphone_id: Option<&str>) -> Option<MicrophoneInp
 fn test_pattern_fallback_warning(
     params: &StartSessionParams,
 ) -> Option<(&'static str, &'static str)> {
-    if matches!(params.layout.layout_preset, LayoutPreset::CameraOnly) {
+    if params.layout.layout_preset == LayoutPreset::CameraOnly
+        || params.layout.layout_preset.shows_two_cameras()
+    {
         return Some((
             "camera-capture-fallback",
             "Using FFmpeg test pattern because the selected camera was not available for camera-only capture.",
@@ -17431,8 +17494,58 @@ async fn resolve_primary_camera_video_input(
         };
         return Ok((fallback, None));
     };
-    if let Some(device_name) = parse_windows_dshow_camera_id(camera_id) {
-        return Ok((VideoInput::WindowsCamera { device_name }, None));
+    if let Some(identity) = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id) {
+        if identity.instance_hash.is_none() {
+            return Ok((
+                VideoInput::WindowsCamera {
+                    device_name: identity.friendly_name,
+                },
+                None,
+            ));
+        }
+        // Plan 279 M1: a Windows twin id must never become a bare friendly
+        // name (`-i video=USB Camera`), which cannot tell twins apart. Resolve
+        // its exact DirectShow `@device_pnp_...` moniker on Windows, or refuse.
+        #[cfg(target_os = "windows")]
+        {
+            let ffmpeg = ffmpeg_path.to_string();
+            let target = tokio::task::spawn_blocking(move || {
+                let output = crate::process_job::output_owned_std_with_timeout(
+                    std::process::Command::new(ffmpeg).args([
+                        "-hide_banner",
+                        "-list_devices",
+                        "true",
+                        "-f",
+                        "dshow",
+                        "-i",
+                        "dummy",
+                    ]),
+                    Duration::from_secs(5),
+                )
+                .ok()?;
+                crate::audio_capture_adapter::resolve_dshow_video_identity(
+                    &String::from_utf8_lossy(&output.stderr),
+                    &identity,
+                )
+                .ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(target) = target else {
+                bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+            };
+            return Ok((
+                VideoInput::WindowsCamera {
+                    device_name: target,
+                },
+                None,
+            ));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+        }
     }
     if let Some(index) = parse_avfoundation_id(camera_id) {
         #[cfg(all(target_os = "macos", not(test)))]
@@ -17543,25 +17656,11 @@ async fn resolve_primary_screen_video_input(
         }
     }
 
-    if let Some(source) = parse_windows_dxgi_source_id(screen_id) {
-        #[cfg(all(target_os = "windows", not(test)))]
-        {
-            if let Err(error) =
-                crate::screen_capture::verify_windows_dxgi_output_for_ddagrab(source)
-            {
-                tracing::warn!(
-                    screen_id,
-                    ?error,
-                    "Refusing Windows legacy ddagrab screen start because the chosen DXGI output is missing or on a non-default adapter"
-                );
-                bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
-            }
-        }
+    if let Some(screen) = WindowsScreenId::parse(screen_id) {
+        let output_index = windows_legacy_screen_output(screen)?;
         return Ok((
             VideoInput::WindowsScreen {
-                backend: WindowsScreenCaptureBackend::Ddagrab {
-                    output_index: source.output_index,
-                },
+                backend: WindowsScreenCaptureBackend::Ddagrab { output_index },
             },
             None,
             None,
@@ -17623,6 +17722,49 @@ async fn resolve_primary_screen_video_input(
         "Refusing legacy FFmpeg start for unrecognized or unavailable screen source"
     );
     bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+}
+
+/// The chosen monitor's `ddagrab` number right now.
+#[cfg(target_os = "windows")]
+fn windows_legacy_screen_output(screen: WindowsScreenId) -> Result<u32> {
+    crate::windows_displays::ddagrab_display(screen)
+        .map(|display| display.output_index)
+        .map_err(|error| {
+            tracing::warn!(
+                ?screen,
+                ?error,
+                "Refusing Windows legacy ddagrab start because the chosen monitor is missing or on a non-default adapter"
+            );
+            anyhow!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+        })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_legacy_screen_output(_screen: WindowsScreenId) -> Result<u32> {
+    bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+}
+
+/// Windows twin of [`verify_macos_legacy_video_binding_before_spawn`]: the
+/// FFmpeg arguments hold a `ddagrab` number, so the start is refused when that
+/// number is not the chosen monitor's any more.
+fn verify_windows_legacy_screen_before_spawn(
+    screen_id: Option<&str>,
+    capture: &CaptureInputs,
+) -> Result<()> {
+    let VideoInput::WindowsScreen {
+        backend: WindowsScreenCaptureBackend::Ddagrab { output_index },
+    } = &capture.video
+    else {
+        return Ok(());
+    };
+    let now = screen_id
+        .and_then(WindowsScreenId::parse)
+        .ok_or_else(|| anyhow!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE))
+        .and_then(windows_legacy_screen_output)?;
+    if now != *output_index {
+        bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
+    }
+    Ok(())
 }
 
 /// Maximum time to wait for the microphone to warm up before starting the video pipeline.
@@ -20202,7 +20344,12 @@ async fn prepare_source_iso_selected_capture(
                 .await
             }
         },
-        ensure_selected_preview_screen_live(state, params, ffmpeg_path)
+        async {
+            if !crate::source_iso::names_screen(&params.sources) {
+                return None;
+            }
+            Some(ensure_selected_preview_screen_live(state, params, ffmpeg_path).await)
+        }
     );
     // Plan 219 S2: the streamer reads the refusal verbatim, so it carries the
     // capture's own sentence (or a plain fallback) and never a state enum or
@@ -20219,7 +20366,9 @@ async fn prepare_source_iso_selected_capture(
             source_iso_capture_refusal(SourceIsoRefusalRole::Camera, camera.message.as_deref())
         );
     }
-    if !matches!(screen.state, crate::protocol::PreviewScreenState::Live) {
+    if let Some(screen) = screen
+        && !matches!(screen.state, crate::protocol::PreviewScreenState::Live)
+    {
         tracing::warn!(
             state = ?screen.state,
             screen_id = ?params.sources.screen_id,
@@ -20602,7 +20751,7 @@ fn windows_d3d11_screen_preflight_candidate(
             .sources
             .screen_id
             .as_deref()
-            .is_some_and(|screen_id| parse_windows_dxgi_source_id(screen_id).is_some())
+            .is_some_and(is_windows_monitor_screen_id)
         && windows_d3d11_display_camera_layout(&params.layout.layout_preset).is_some()
 }
 
@@ -22806,7 +22955,12 @@ fn windows_d3d11_display_camera_layout(layout: &LayoutPreset) -> Option<bool> {
         | LayoutPreset::VerticalCameraBottom
         | LayoutPreset::VerticalSplit
         | LayoutPreset::VerticalScreenCamera => Some(true),
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly => None,
+        LayoutPreset::CameraOnly
+        | LayoutPreset::VerticalCameraOnly
+        | LayoutPreset::DualSplit
+        | LayoutPreset::CameraPip
+        | LayoutPreset::VerticalDualSplit
+        | LayoutPreset::VerticalCameraPip => None,
     }
 }
 
@@ -27944,13 +28098,18 @@ fn video_filter(
     params: &StartSessionParams,
     preview: bool,
 ) -> String {
-    if matches!(params.layout.layout_preset, LayoutPreset::CameraOnly) {
+    if matches!(
+        params.layout.layout_preset,
+        LayoutPreset::CameraOnly | LayoutPreset::DualSplit | LayoutPreset::CameraPip
+    ) {
         return camera_only_video_filter(params, preview);
     }
 
     if matches!(
         params.layout.layout_preset,
         LayoutPreset::VerticalCameraOnly
+            | LayoutPreset::VerticalDualSplit
+            | LayoutPreset::VerticalCameraPip
     ) {
         // Same full-frame camera as CameraOnly, but the portrait canvas is
         // FILLED (vertical fill law): the landscape `camera_fit` must not
@@ -28097,7 +28256,11 @@ fn vertical_stack_filter_bands(preset: &LayoutPreset) -> Option<VerticalStackFil
         | LayoutPreset::SideBySide
         | LayoutPreset::VerticalScreenCamera
         | LayoutPreset::VerticalScreenOnly
-        | LayoutPreset::VerticalCameraOnly => None,
+        | LayoutPreset::VerticalCameraOnly
+        | LayoutPreset::DualSplit
+        | LayoutPreset::CameraPip
+        | LayoutPreset::VerticalDualSplit
+        | LayoutPreset::VerticalCameraPip => None,
     }
 }
 
@@ -35027,7 +35190,9 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
+                only_known_display: None,
                 id: camera.into(),
                 name: "Fixture camera".into(),
                 kind: crate::protocol::DeviceKind::Camera,
@@ -36608,6 +36773,23 @@ mod tests {
             key: None,
         });
         layout
+    }
+
+    /// Plan 279: the camera got a new id and the app has no background for it.
+    /// The legacy graph would open it plain, so it is refused as before.
+    #[test]
+    fn a_legacy_start_with_a_renamed_blurred_camera_is_refused() {
+        let state = test_state();
+        let mut params = base_params(true, false);
+        let old = params.sources.camera_id.clone().expect("a camera");
+        let new = "camera:avfoundation-native:616264".to_string();
+        state.cameras.test_alias(&old, &new);
+        let blurred = blurred_layout(params.layout.clone());
+        state.cameras.note_background(&old, &blurred);
+        params.sources.camera_id = Some(new);
+        assert!(refuse_legacy_start_with_camera_effect(false, &params).is_ok());
+        let kept = with_kept_camera_background(&state, &params);
+        assert!(refuse_legacy_start_with_camera_effect(false, &kept).is_err());
     }
 
     /// Plan 255: a legacy FFmpeg start would record a test pattern in the SRT
@@ -40425,6 +40607,7 @@ mod tests {
             replay: None,
             captions: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:avfoundation:3".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation:0".to_string()),
@@ -40432,6 +40615,7 @@ mod tests {
                 test_pattern: false,
             },
             layout: LayoutSettings {
+                camera_options: Default::default(),
                 layout_preset: LayoutPreset::ScreenCamera,
                 camera_transform_mode: CameraTransformMode::Preset,
                 camera_transform: None,
@@ -40934,8 +41118,8 @@ mod tests {
             // The same capture producers must admit a subsequent real Start.
         }
         state.live_source_switch.lock().unwrap().observe_devices(&[
-            crate::protocol::Device { app: None, window_title: None, display_uuid: None, builtin: None, id: "camera:iso-runtime".into(), name: "Controlled camera".into(), kind: crate::protocol::DeviceKind::Camera, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
-            crate::protocol::Device { app: None, window_title: None, display_uuid: None, builtin: None, id: screen_fixture_id.into(), name: "Controlled capture".into(), kind: if screen_fixture_id.starts_with("window:") { crate::protocol::DeviceKind::Window } else { crate::protocol::DeviceKind::Screen }, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
+            crate::protocol::Device { app: None, window_title: None, display_uuid: None, alternate_id: None, builtin: None, only_known_display: None, id: "camera:iso-runtime".into(), name: "Controlled camera".into(), kind: crate::protocol::DeviceKind::Camera, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
+            crate::protocol::Device { app: None, window_title: None, display_uuid: None, alternate_id: None, builtin: None, only_known_display: None, id: screen_fixture_id.into(), name: "Controlled capture".into(), kind: if screen_fixture_id.starts_with("window:") { crate::protocol::DeviceKind::Window } else { crate::protocol::DeviceKind::Screen }, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
         ]);
         let failure_case = std::env::var("VIDEORC_SOURCE_ISO_RUNTIME_FAILURE").ok();
         // Plan 198 (owner's 0.11.0 take): a screen latch from an incident long
@@ -45072,6 +45256,7 @@ mod tests {
     fn secret_ref_stream_params(secret_ref: &str, typed_key: &str) -> StartSessionParams {
         let mut params = base_params(false, true);
         params.sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -47444,6 +47629,30 @@ mod tests {
         assert_eq!(error, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
     }
 
+    /// Plan 279 M5: FFmpeg's own graph opens one camera, so a two-camera layout
+    /// starts like a camera-only one and never looks for a screen.
+    #[tokio::test]
+    async fn ffmpegs_own_graph_starts_a_two_camera_layout_on_its_main_camera() {
+        for preset in [
+            LayoutPreset::DualSplit,
+            LayoutPreset::CameraPip,
+            LayoutPreset::VerticalDualSplit,
+            LayoutPreset::VerticalCameraPip,
+        ] {
+            assert!(ffmpeg_graph_is_camera_only(&preset));
+            let mut params = base_params(true, false);
+            params.layout.layout_preset = preset;
+            params.sources.camera_id = None;
+            params.sources.test_pattern = false;
+            let resolved = resolve_capture_inputs("ffmpeg-does-not-exist", &params)
+                .await
+                .unwrap();
+            assert_eq!(resolved.capture.video, VideoInput::BlankCanvas);
+            assert_eq!(resolved.capture.camera_index, None);
+        }
+        assert!(!ffmpeg_graph_is_camera_only(&LayoutPreset::SideBySide));
+    }
+
     /// W98 review test: drives the REAL `resolve_avfoundation_video_binding`,
     /// `refresh_macos_legacy_video_binding_before_args`, and
     /// `verify_macos_legacy_video_binding_before_spawn` start hooks with an
@@ -47811,6 +48020,7 @@ mod tests {
         sources.start(
             "session".into(),
             crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -47832,10 +48042,19 @@ mod tests {
     async fn selected_windows_screen_and_microphone_resolve_to_windows_inputs() {
         let mut params = base_params(true, false);
         params.layout.layout_preset = LayoutPreset::ScreenOnly;
-        params.sources.screen_id = Some("screen:dxgi:00000000000003f1:2".to_string());
         params.sources.microphone_id =
             Some("microphone:windows-dshow:4d6963726f70686f6e65204172726179".to_string());
 
+        // A monitor that is not attached is refused: no number stands for it.
+        params.sources.screen_id =
+            Some("screen:dxgi:monitor:00112233445566778899aabbccddeeff".to_string());
+        let refused = resolve_capture_inputs("ffmpeg", &params).await;
+        assert_eq!(
+            refused.err().map(|error| error.to_string()).as_deref(),
+            Some(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+        );
+
+        params.sources.screen_id = Some("screen:gdigrab:desktop".to_string());
         let capture = resolve_capture_inputs("ffmpeg", &params)
             .await
             .unwrap()
@@ -47844,7 +48063,7 @@ mod tests {
         assert_eq!(
             capture.video,
             VideoInput::WindowsScreen {
-                backend: WindowsScreenCaptureBackend::Ddagrab { output_index: 2 },
+                backend: WindowsScreenCaptureBackend::GdiGrabDesktop,
             }
         );
         assert_eq!(capture.camera_index, None);
@@ -48081,6 +48300,19 @@ mod tests {
         );
         assert!(capture.camera_index.is_none());
         assert!(capture.microphone.is_none());
+
+        // Plan 279 M1: a Windows twin id never resolves to a bare friendly name.
+        let twin_id = crate::camera_capture::windows_dshow_twin_camera_device_id(
+            "USB Camera",
+            r"usb#vid_046d&pid_0892&mi_00#6&2800b706&0&0000",
+        );
+        let twin_resolved =
+            resolve_primary_camera_video_input("ffmpeg-does-not-exist", Some(&twin_id), false)
+                .await;
+        assert!(
+            twin_resolved.is_err(),
+            "Windows twin id must refuse rather than resolving to a bare friendly name: {twin_resolved:?}"
+        );
     }
 
     #[test]
@@ -48396,7 +48628,7 @@ mod tests {
         });
         assert!(normalize_replay_only_params(&mut buffer));
         assert!(buffer.output.record_enabled);
-        assert!(crate::source_iso::armed_plan(&buffer.output).is_none());
+        assert!(!crate::source_iso::is_armed(&buffer.output));
         crate::source_iso::validate_separate_source_recordings(&buffer)
             .expect("a buffer-only start carries no ISO request");
 
@@ -48408,7 +48640,7 @@ mod tests {
         });
         assert!(!normalize_replay_only_params(&mut record));
         assert_eq!(record.output.separate_source_recordings, separate);
-        assert!(crate::source_iso::armed_plan(&record.output).is_some());
+        assert!(crate::source_iso::is_armed(&record.output));
     }
 
     /// Plan 205 D2 (owner): a buffer-only (Clips) session keeps planning
@@ -51823,6 +52055,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         };
         let restart = crate::protocol::PreviewCameraStartParams {
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:test".to_string()),
@@ -51852,6 +52085,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                     container: None,
                     stream_preset: None,
                     sources: crate::protocol::SourceSelection {
+                        cameras: Vec::new(),
                         screen_id: None,
                         window_id: None,
                         camera_id: Some("camera:avfoundation-native:test".to_string()),
@@ -51943,6 +52177,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             require_screen_source: false,
         };
         let sources = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: Some(crate::srt_camera::SRT_CAMERA_ID.to_string()),
@@ -52068,6 +52303,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         // "device missing" without touching a real device.
         let restart = crate::protocol::PreviewCameraStartParams {
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some("camera:not-a-videorc-source".to_string()),
@@ -52395,7 +52631,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 );
             }
             if let Some(stores) = newer_stores {
-                for role in 0..3 {
+                for role in 0..crate::compositor::source_iso_batch::MEMBERS {
                     stores.batches.retire(role, None);
                 }
             }
@@ -52622,6 +52858,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     fn benchmark_like_params() -> StartSessionParams {
         let mut params = base_params(true, false);
         params.sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -52762,6 +52999,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             scene_from_capture_config(SceneConfigParams {
                 transition_ms: None,
                 sources: SourceSelection {
+                    cameras: Vec::new(),
                     screen_id: screen.map(str::to_string),
                     window_id: None,
                     camera_id: None,

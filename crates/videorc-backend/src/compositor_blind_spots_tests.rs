@@ -84,6 +84,7 @@ impl Case {
         layout.camera_shape = CameraShape::Rectangle;
         change(&mut layout);
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: window.is_none().then(|| "screen:test:1".to_string()),
             window_id: window.map(|_| "window:test:1".to_string()),
             camera_id: Some("camera:test:1".to_string()),
@@ -309,6 +310,7 @@ impl Case {
                 active_image_source: None,
                 background_image_source: self.background.then_some(&grey),
                 camera_frame: Some(&camera),
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen),
                 caption_overlay: None,
                 highlight_overlay: None,

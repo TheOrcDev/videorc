@@ -2099,6 +2099,7 @@ impl Database {
         )?;
         if let Some((show, room)) = active {
             let sources = SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -2280,6 +2281,7 @@ impl Database {
             container: None,
             stream_preset: Some("stream-safe-1080p30".to_string()),
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -2333,6 +2335,7 @@ impl Database {
         )?;
         let recorded: SourceSelection = serde_json::from_str(&sources_json)?;
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: recorded.screen_id.or_else(|| joined.screen_id.clone()),
             window_id: recorded.window_id.or_else(|| joined.window_id.clone()),
             camera_id: recorded.camera_id.or_else(|| joined.camera_id.clone()),
@@ -3351,7 +3354,7 @@ impl Database {
     pub fn reserve_source_iso_sessions(
         &self,
         take_id: &str,
-        roles: &[(&str, &str, String)],
+        files: &[crate::source_iso::SourceIsoReservation],
     ) -> Result<()> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction()?;
@@ -3362,18 +3365,38 @@ impl Database {
         if tagged != 1 {
             bail!("No running Combined session for take {take_id}");
         }
-        for (role, suffix, output_path) in roles {
-            let id = format!("{take_id}-{role}");
+        for crate::source_iso::SourceIsoReservation { file, label, path } in files {
+            let id = file.session_id(take_id);
+            let title = label.as_deref().unwrap_or(file.role.title_suffix());
             transaction.execute(
                 "INSERT INTO sessions (id, title, started_at, status, mode, output_path, container,
-                 sources_json, layout_json, output_json, take_id, recording_role)
+                 sources_json, layout_json, output_json, take_id, recording_role, source_label)
                  SELECT ?2, title || ': ' || ?3, started_at, 'running', mode, NULL, 'mkv',
-                 sources_json, layout_json, json_set(output_json, '$.sourceIsoPublicationPath', ?4), ?1, ?5 FROM sessions WHERE id = ?1",
-                params![take_id, id, suffix, output_path, role],
+                 sources_json, layout_json, json_set(output_json, '$.sourceIsoPublicationPath', ?4), ?1, ?5, ?6
+                 FROM sessions WHERE id = ?1",
+                params![take_id, id, title, path.display().to_string(), file.role.as_str(), label],
             )?;
             transaction.execute(
                 "INSERT INTO session_chat_totals (session_id, totals_json) VALUES (?1, ?2)",
                 params![id, serde_json::to_string(&SessionChatTotals::empty(&id))?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The row of a Camera file that never started (plan 279 M7).
+    pub fn drop_refused_source_iso_session(&self, session_id: &str) -> Result<()> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        let dropped = transaction.execute(
+            "DELETE FROM sessions WHERE id = ?1 AND recording_role = 'camera' AND status = 'running'",
+            params![session_id],
+        )?;
+        if dropped == 1 {
+            transaction.execute(
+                "DELETE FROM session_chat_totals WHERE session_id = ?1",
+                params![session_id],
             )?;
         }
         transaction.commit()?;
@@ -5630,7 +5653,7 @@ impl Database {
                            stream_preset, container, duration_ms, layout_json, file_size_bytes,
                            derived_from_session_id, source_title, processing_kind,
                            finalization_state, finalization_error, sources_json,
-                           take_id, recording_role, interruption_recovery
+                           take_id, recording_role, interruption_recovery, source_label
                     FROM sessions
                     WHERE library_hidden = 0
                       AND (
@@ -5785,7 +5808,7 @@ impl Database {
                     clean_cut_outputs.source_session_id, clean_cut_outputs.mode,
                     page_sessions.sources_json,
                     page_sessions.take_id, page_sessions.recording_role,
-                    page_sessions.interruption_recovery,
+                    page_sessions.interruption_recovery, page_sessions.source_label,
                     (
                         SELECT EXISTS (
                             SELECT 1 FROM sessions AS main
@@ -5910,7 +5933,11 @@ impl Database {
                     source_title: row.get(14)?,
                     processing_kind: normalized_processing_kind(row.get(15)?),
                     clean_cut_of_session_id: row.get(24)?,
-                    clean_cut_mode: row.get(25)?,
+                    // Electron knows these as closed sets: a value a newer app
+                    // wrote into the shared profile lists as none.
+                    clean_cut_mode: row
+                        .get::<_, Option<String>>(25)?
+                        .filter(|value| matches!(value.as_str(), "clean" | "condensed")),
                     finalization_state:
                         crate::recording_finalization::finalization_state_from_column(
                             row.get::<_, Option<String>>(22)?.as_deref(),
@@ -5918,13 +5945,16 @@ impl Database {
                     finalization_progress_percent: None,
                     finalization_error: row.get(23)?,
                     take_id: row.get(27)?,
-                    recording_role: row.get(28)?,
+                    recording_role: row
+                        .get::<_, Option<String>>(28)?
+                        .filter(|value| matches!(value.as_str(), "combined" | "screen" | "camera")),
+                    source_label: row.get(30)?,
                     interruption_recovery: row
                         .get::<_, Option<String>>(29)?
                         .filter(|value| matches!(value.as_str(), "recovered" | "failed")),
                     voice_only,
                     ended_early: row
-                        .get::<_, Option<bool>>(30)?
+                        .get::<_, Option<bool>>(31)?
                         .map(
                             |main_recording_complete| crate::protocol::SeparateFileEndedEarly {
                                 main_recording_complete,
@@ -9661,6 +9691,9 @@ impl Database {
             "interruption_recovery TEXT",
         )?;
         ensure_column(&conn, "sessions", "recording_role", "recording_role TEXT")?;
+        // Plan 279 M7: the camera's name, on the Camera files of a take with
+        // more than one. Every one of them has the role `camera`.
+        ensure_column(&conn, "sessions", "source_label", "source_label TEXT")?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_take_id ON sessions(take_id)",
             [],
@@ -11222,10 +11255,14 @@ fn preset_naming_both_sources(
 ) -> crate::protocol::LayoutPreset {
     use crate::protocol::LayoutPreset;
     match preset {
-        LayoutPreset::ScreenOnly | LayoutPreset::CameraOnly => LayoutPreset::ScreenCamera,
-        LayoutPreset::VerticalScreenOnly | LayoutPreset::VerticalCameraOnly => {
-            LayoutPreset::VerticalScreenCamera
-        }
+        LayoutPreset::ScreenOnly
+        | LayoutPreset::CameraOnly
+        | LayoutPreset::DualSplit
+        | LayoutPreset::CameraPip => LayoutPreset::ScreenCamera,
+        LayoutPreset::VerticalScreenOnly
+        | LayoutPreset::VerticalCameraOnly
+        | LayoutPreset::VerticalDualSplit
+        | LayoutPreset::VerticalCameraPip => LayoutPreset::VerticalScreenCamera,
         shows_both => shows_both,
     }
 }
@@ -11288,6 +11325,10 @@ pub fn session_scene_label(
             crate::protocol::LayoutPreset::VerticalScreenCamera => "Vertical · Screen + Camera",
             crate::protocol::LayoutPreset::VerticalScreenOnly => "Vertical · Screen only",
             crate::protocol::LayoutPreset::VerticalCameraOnly => "Vertical · Camera only",
+            crate::protocol::LayoutPreset::DualSplit => "Dual split",
+            crate::protocol::LayoutPreset::CameraPip => "Picture in picture",
+            crate::protocol::LayoutPreset::VerticalDualSplit => "Vertical · Dual split",
+            crate::protocol::LayoutPreset::VerticalCameraPip => "Vertical · Picture in picture",
         }
         .to_string(),
     )
@@ -12250,6 +12291,39 @@ mod tests {
         }
     }
 
+    /// W137: what the engine really lists for a voice take. The Electron
+    /// contract test reads the same page from the shared file.
+    #[test]
+    fn a_voice_take_lists_as_the_shared_page() {
+        let database = Database::open_in_memory_for_tests();
+        let mut take = sample_session("voice-take");
+        take.title = "Voice take".to_string();
+        take.started_at = "2026-12-24T09:00:00Z".to_string();
+        take.output_path = None;
+        take.sources.screen_id = None;
+        database.create_session(&take).unwrap();
+
+        let page = database.list_session_items_page(None, 10).unwrap();
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocol-fixtures/session-list.json"))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(&page).unwrap(),
+            shared["voiceTakePage"]
+        );
+
+        // A role a newer app wrote into the shared profile.
+        let role = |value: &str| {
+            database
+                .set_session_take_role("voice-take", "voice-take", value)
+                .unwrap();
+            let page = database.list_session_items_page(None, 10).unwrap();
+            page.items[0].recording_role.clone()
+        };
+        assert_eq!(role("camera").as_deref(), Some("camera"));
+        assert_eq!(role("from-a-newer-app"), None);
+    }
+
     #[test]
     fn clean_cut_derivative_inserts_then_updates_in_place_and_lists_the_join_fields() {
         // Plan 119 S13 and decision 12: the derived row carries
@@ -12811,6 +12885,7 @@ mod tests {
     fn scene_labels_say_what_was_recorded_when_a_source_was_off() {
         use crate::protocol::{LayoutPreset, SourceSelection};
         let sources = |screen: bool, window: bool, camera: bool| SourceSelection {
+            cameras: Vec::new(),
             screen_id: screen.then(|| "screen:portal:monitor".to_string()),
             window_id: window.then(|| "window:portal:window".to_string()),
             camera_id: camera.then(|| "camera:1".to_string()),
@@ -12859,6 +12934,7 @@ mod tests {
     fn w50_a_voice_take_joined_by_a_camera_then_a_screen_names_both() {
         use crate::protocol::{LayoutPreset, SourceSelection};
         let voice = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -12885,11 +12961,16 @@ mod tests {
         let vertical_screen = (&screen, LayoutPreset::VerticalScreenOnly, "");
         for (first, second, both) in [
             (camera_only.clone(), screen_only.clone(), "Screen + Camera"),
-            (screen_only, camera_only.clone(), "Screen + Camera"),
+            (screen_only.clone(), camera_only.clone(), "Screen + Camera"),
             (
                 vertical_camera,
                 vertical_screen,
                 "Vertical · Screen + Camera",
+            ),
+            (
+                screen_only,
+                (&camera, LayoutPreset::DualSplit, ""),
+                "Screen + Camera",
             ),
             (
                 camera_only,
@@ -12928,6 +13009,7 @@ mod tests {
     fn w50_a_take_with_no_camera_and_no_screen_is_a_voice_take() {
         use crate::protocol::{LayoutPreset, SourceSelection};
         let voice = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -13751,6 +13833,22 @@ mod tests {
         assert!(database.list_clip_marks("s-2").unwrap().is_empty());
     }
 
+    fn reserved(
+        slug: &str,
+        path: impl AsRef<std::path::Path>,
+    ) -> crate::source_iso::SourceIsoReservation {
+        use crate::source_iso::RecordingRole;
+        let role = match slug {
+            "screen" => RecordingRole::Screen,
+            _ => RecordingRole::Camera,
+        };
+        crate::source_iso::SourceIsoReservation {
+            file: role.into(),
+            label: None,
+            path: path.as_ref().to_path_buf(),
+        }
+    }
+
     #[test]
     fn source_iso_sibling_rows_copy_the_take_and_list_their_role() {
         // Plan 157: the ISO rows are born beside the Combined row, inherit its
@@ -13845,6 +13943,82 @@ mod tests {
         );
     }
 
+    /// Plan 279 M7: two Camera files of one take, told apart by their label.
+    #[test]
+    fn every_camera_file_of_a_take_is_listed_recovered_and_cleaned_up() {
+        use crate::source_iso::SourceIsoPlan;
+        let database = Database::open_in_memory_for_tests();
+        let folder = std::env::temp_dir().join(format!("videorc-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let combined = folder.join("show.mkv");
+        let rows = |database: &Database| {
+            let mut rows: Vec<_> = database
+                .list_session_items_page(None, 10)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|row| (row.id, row.title, row.recording_role, row.source_label))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let files = SourceIsoPlan::of_cameras(true, &["Face", "Desk"]).reservations(&combined);
+        database.create_session(&sample_session("take")).unwrap();
+        database
+            .reserve_source_iso_sessions("take", &files)
+            .unwrap();
+        let row = |id: &str, title: &str, role: &str, label: Option<&str>| {
+            let own = |text: &str| text.to_string();
+            (own(id), own(title), Some(own(role)), label.map(own))
+        };
+        assert_eq!(
+            rows(&database),
+            [
+                row("take", "Test session", "combined", None),
+                row("take-camera", "Test session: Face", "camera", Some("Face")),
+                row(
+                    "take-camera-2",
+                    "Test session: Desk",
+                    "camera",
+                    Some("Desk")
+                ),
+                row("take-screen", "Test session: Screen", "screen", None),
+            ]
+        );
+        // One without an encoder leaves; the others stay.
+        database
+            .drop_refused_source_iso_session("take-camera-2")
+            .unwrap();
+        assert_eq!(rows(&database).len(), 3);
+        // A start that fails takes every reservation along.
+        database
+            .fail_uncommitted_source_iso_sessions("take")
+            .unwrap();
+        assert_eq!(rows(&database).len(), 1);
+
+        // A crash in the middle of a take keeps what each camera recorded.
+        database.create_session(&sample_session("lost")).unwrap();
+        database
+            .reserve_source_iso_sessions("lost", &files)
+            .unwrap();
+        for file in &files {
+            let id = file.file.session_id("lost");
+            let capture = folder.join(format!("{id}.mkv"));
+            std::fs::write(&capture, id.as_bytes()).unwrap();
+            database.set_source_iso_capture_path(&id, &capture).unwrap();
+            database.bind_source_iso_capture(&id, &capture).unwrap();
+        }
+        database
+            .fail_uncommitted_source_iso_sessions("lost")
+            .unwrap();
+        for file in &files {
+            let id = file.file.session_id("lost");
+            let owned = database.source_iso_recovery_ownership(&id).unwrap();
+            assert!(owned.flatten().is_some(), "{id}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn a_take_refused_before_any_iso_media_leaves_one_ordinary_failed_row() {
         // Release test 146, plan 0003: a Separate source take refused before
@@ -13860,8 +14034,8 @@ mod tests {
             .reserve_source_iso_sessions(
                 "take-refused",
                 &[
-                    ("screen", "Screen", "/tmp/take-refused-screen.mkv".into()),
-                    ("camera", "Camera", "/tmp/take-refused-camera.mkv".into()),
+                    reserved("screen", "/tmp/take-refused-screen.mkv"),
+                    reserved("camera", "/tmp/take-refused-camera.mkv"),
                 ],
             )
             .unwrap();
@@ -13898,16 +14072,8 @@ mod tests {
             .reserve_source_iso_sessions(
                 "take-bound",
                 &[
-                    (
-                        "screen",
-                        "Screen",
-                        dir.join("screen.mkv").display().to_string(),
-                    ),
-                    (
-                        "camera",
-                        "Camera",
-                        dir.join("camera.mkv").display().to_string(),
-                    ),
+                    reserved("screen", dir.join("screen.mkv")),
+                    reserved("camera", dir.join("camera.mkv")),
                 ],
             )
             .unwrap();
@@ -13956,16 +14122,8 @@ mod tests {
                 .reserve_source_iso_sessions(
                     "take-restart",
                     &[
-                        (
-                            "screen",
-                            "Screen",
-                            dir.join("screen.mkv").display().to_string(),
-                        ),
-                        (
-                            "camera",
-                            "Camera",
-                            dir.join("camera.mkv").display().to_string(),
-                        ),
+                        reserved("screen", dir.join("screen.mkv")),
+                        reserved("camera", dir.join("camera.mkv")),
                     ],
                 )
                 .unwrap();
@@ -14019,10 +14177,7 @@ mod tests {
                 .create_session(&sample_session("take-publish"))
                 .unwrap();
             database
-                .reserve_source_iso_sessions(
-                    "take-publish",
-                    &[("screen", "Screen", public.display().to_string())],
-                )
+                .reserve_source_iso_sessions("take-publish", &[reserved("screen", &public)])
                 .unwrap();
             assert!(
                 database
@@ -14128,8 +14283,8 @@ mod tests {
                 .reserve_source_iso_sessions(
                     "take-rollback",
                     &[
-                        ("screen", "Screen", "/tmp/a.mkv".into()),
-                        ("screen", "Screen", "/tmp/b.mkv".into()),
+                        reserved("screen", "/tmp/a.mkv"),
+                        reserved("screen", "/tmp/b.mkv"),
                     ]
                 )
                 .is_err()
@@ -14659,6 +14814,7 @@ mod tests {
             container: Some("mkv".to_string()),
             stream_preset: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:avfoundation:1".to_string()),
                 window_id: None,
                 camera_id: None,
@@ -14666,6 +14822,7 @@ mod tests {
                 test_pattern: false,
             },
             layout: LayoutSettings {
+                camera_options: Default::default(),
                 layout_preset: LayoutPreset::ScreenCamera,
                 camera_transform_mode: CameraTransformMode::Preset,
                 camera_transform: None,
@@ -15145,6 +15302,7 @@ mod tests {
     #[test]
     fn session_payload_round_trips_through_json() {
         let layout = LayoutSettings {
+            camera_options: Default::default(),
             layout_preset: LayoutPreset::ScreenOnly,
             camera_transform_mode: CameraTransformMode::Preset,
             camera_transform: None,
@@ -15177,6 +15335,7 @@ mod tests {
             camera_chroma_key_edges: Default::default(),
         };
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:avfoundation:1".to_string()),
             window_id: None,
             camera_id: Some("camera:avfoundation:0".to_string()),

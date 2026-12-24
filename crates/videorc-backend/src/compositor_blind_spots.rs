@@ -139,7 +139,7 @@ fn camera_box(scene: &DrawnScene<'_>, source: &SceneSource) -> Option<CameraBox>
     let rect = scene_source_rect_pixels(&transform, width, height)?;
     let options = scene_blit_options(
         &source.kind,
-        &scene.snapshot.layout,
+        &crate::scene_geometry::camera_box_layout(&scene.snapshot.layout, source),
         scene_crop_from_transform(&transform),
     );
     let canvas = Edges {
@@ -148,8 +148,12 @@ fn camera_box(scene: &DrawnScene<'_>, source: &SceneSource) -> Option<CameraBox>
         right: f64::from(width),
         bottom: f64::from(height),
     };
-    let Some((camera_width, camera_height)) = scene.camera.filter(|(w, h)| *w > 0 && *h > 0) else {
-        // No frame: the compositor fills the whole box ("unavailable").
+    let Some((camera_width, camera_height)) = scene
+        .camera
+        .filter(|(w, h)| *w > 0 && *h > 0 && super::is_main_camera_source(source))
+    else {
+        // No frame: the compositor fills the whole box ("unavailable"). The
+        // size known here is the main camera's; another one gets its box too.
         let whole = Edges::of(rect);
         return Some(CameraBox {
             whole,
