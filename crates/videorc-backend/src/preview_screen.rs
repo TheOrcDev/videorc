@@ -2282,7 +2282,7 @@ pub async fn start_preview_screen(
     state: AppState,
     params: PreviewScreenStartParams,
 ) -> PreviewScreenStatus {
-    start_preview_screen_with_restart_signal(state, params, None, None, None)
+    start_preview_screen_with_restart_signal(state, params, None, None, None, false)
         .await
         .status
 }
@@ -2303,6 +2303,7 @@ pub(crate) async fn start_preview_screen_for_live_switch(
         Some(restart_ready),
         Some(layout_intent_id),
         Some(admission_ready),
+        false,
     )
     .await
 }
@@ -2313,6 +2314,7 @@ async fn start_preview_screen_with_restart_signal(
     mut restart_ready: Option<oneshot::Sender<()>>,
     layout_intent_id: Option<u64>,
     mut admission_ready: Option<oneshot::Sender<Option<PreviewScreenStartingIdentity>>>,
+    monitor_returned: bool,
 ) -> PreviewScreenLayoutStart {
     #[cfg(test)]
     if matches!(
@@ -2438,47 +2440,54 @@ async fn start_preview_screen_with_restart_signal(
         message: Some(SCREEN_PREVIEW_STARTING_MESSAGE.to_string()),
         matched_protected_window_ids: None,
     };
-    let start_lease =
-        match begin_screen_start(&state, start_key.clone(), starting, layout_intent_id).await {
-            PreviewScreenStartRegistration::JoinExisting {
+    let start_lease = match begin_screen_start_for(
+        &state,
+        start_key.clone(),
+        starting,
+        layout_intent_id,
+        monitor_returned,
+    )
+    .await
+    {
+        PreviewScreenStartRegistration::JoinExisting {
+            admitted_starting_identity,
+        } => {
+            signal_screen_layout_admission(
+                &mut admission_ready,
+                admitted_starting_identity.clone(),
+            );
+            signal_screen_restart_ready(&mut restart_ready);
+            drop(transition);
+            return PreviewScreenLayoutStart {
+                status: wait_for_screen_start(&state, &start_key).await,
                 admitted_starting_identity,
-            } => {
-                signal_screen_layout_admission(
-                    &mut admission_ready,
-                    admitted_starting_identity.clone(),
-                );
-                signal_screen_restart_ready(&mut restart_ready);
-                drop(transition);
-                return PreviewScreenLayoutStart {
-                    status: wait_for_screen_start(&state, &start_key).await,
-                    admitted_starting_identity,
-                };
-            }
-            PreviewScreenStartRegistration::Reused {
-                status,
-                exclusion_update,
-            } => {
-                signal_screen_layout_admission(&mut admission_ready, None);
-                signal_screen_restart_ready(&mut restart_ready);
-                drop(transition);
-                let status = match exclusion_update {
-                    Some(protected_overlay_window_ids) => {
-                        apply_reused_screen_exclusion(&state, protected_overlay_window_ids, status)
-                            .await
-                    }
-                    None => status,
-                };
-                return PreviewScreenLayoutStart::without_admission(status);
-            }
-            PreviewScreenStartRegistration::RejectedSuperseded(status)
-            | PreviewScreenStartRegistration::RejectedShutdown(status) => {
-                signal_screen_layout_admission(&mut admission_ready, None);
-                signal_screen_restart_ready(&mut restart_ready);
-                drop(transition);
-                return PreviewScreenLayoutStart::without_admission(status);
-            }
-            PreviewScreenStartRegistration::Started { lease, transition } => (lease, transition),
-        };
+            };
+        }
+        PreviewScreenStartRegistration::Reused {
+            status,
+            exclusion_update,
+        } => {
+            signal_screen_layout_admission(&mut admission_ready, None);
+            signal_screen_restart_ready(&mut restart_ready);
+            drop(transition);
+            let status = match exclusion_update {
+                Some(protected_overlay_window_ids) => {
+                    apply_reused_screen_exclusion(&state, protected_overlay_window_ids, status)
+                        .await
+                }
+                None => status,
+            };
+            return PreviewScreenLayoutStart::without_admission(status);
+        }
+        PreviewScreenStartRegistration::RejectedSuperseded(status)
+        | PreviewScreenStartRegistration::RejectedShutdown(status) => {
+            signal_screen_layout_admission(&mut admission_ready, None);
+            signal_screen_restart_ready(&mut restart_ready);
+            drop(transition);
+            return PreviewScreenLayoutStart::without_admission(status);
+        }
+        PreviewScreenStartRegistration::Started { lease, transition } => (lease, transition),
+    };
     let (start_lease, transition_ticket) = start_lease;
 
     log_screen_generation(
@@ -3889,6 +3898,15 @@ fn windows_screen_capture_ended(slot: &PreviewScreenRuntime) -> bool {
         })
 }
 
+/// The slot's capture is over and nothing has started since.
+fn windows_screen_awaits_return(slot: &PreviewScreenRuntime) -> bool {
+    slot.starting.is_none()
+        && (matches!(
+            slot.status.state,
+            PreviewScreenState::Failed | PreviewScreenState::SourceMissing
+        ) || windows_screen_capture_ended(slot))
+}
+
 /// The start to run again when `devices` lists the Windows monitor the slot
 /// still wants and no capture of it runs. A stopped slot wants no source.
 #[cfg(any(target_os = "windows", test))]
@@ -3896,11 +3914,7 @@ fn returned_windows_screen_start(
     slot: &PreviewScreenRuntime,
     devices: &[crate::protocol::Device],
 ) -> Option<PreviewScreenStartParams> {
-    let ended = matches!(
-        slot.status.state,
-        PreviewScreenState::Failed | PreviewScreenState::SourceMissing
-    ) || windows_screen_capture_ended(slot);
-    if slot.starting.is_some() || !ended {
+    if !windows_screen_awaits_return(slot) {
         return None;
     }
     let start = slot.last_start.as_ref()?;
@@ -3949,7 +3963,9 @@ pub(crate) async fn restore_returned_windows_screen(
     );
     let restart_state = state.clone();
     state.spawn_process_task(async move {
-        let _ = start_preview_screen(restart_state, params).await;
+        let _ =
+            start_preview_screen_with_restart_signal(restart_state, params, None, None, None, true)
+                .await;
     });
 }
 
@@ -6377,11 +6393,25 @@ async fn join_screen_capture_thread(
     }
 }
 
+#[cfg(test)]
 async fn begin_screen_start(
     state: &AppState,
     start_key: PreviewScreenStartKey,
     status: PreviewScreenStatus,
     layout_intent_id: Option<u64>,
+) -> PreviewScreenStartRegistration {
+    begin_screen_start_for(state, start_key, status, layout_intent_id, false).await
+}
+
+/// `monitor_returned`: nobody asked for this start, a Windows monitor came
+/// back. It is admitted only while that monitor's ended capture still holds
+/// the slot, so an Off or another pick made meanwhile stands.
+async fn begin_screen_start_for(
+    state: &AppState,
+    start_key: PreviewScreenStartKey,
+    status: PreviewScreenStatus,
+    layout_intent_id: Option<u64>,
+    monitor_returned: bool,
 ) -> PreviewScreenStartRegistration {
     // Lock-order invariant for atomic admission: a preview runtime may acquire
     // the source registry, but code holding the source registry must never wait
@@ -6392,6 +6422,12 @@ async fn begin_screen_start(
         return PreviewScreenStartRegistration::RejectedShutdown(
             screen_start_rejected_for_shutdown(slot.status.clone()),
         );
+    }
+    if monitor_returned
+        && !(slot.source_key.as_ref() == Some(&start_key.source_key)
+            && windows_screen_awaits_return(&slot))
+    {
+        return PreviewScreenStartRegistration::RejectedSuperseded(slot.status.clone());
     }
     {
         let _layout_admission = state.lock_layout_source_admission();
@@ -15576,6 +15612,61 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_returned_monitor_never_starts_over_an_off_or_another_pick() {
+        const CHOSEN: &str = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+        const OTHER: &str = "screen:dxgi:monitor:ffeeddccbbaa99887766554433221100";
+        let video = test_video();
+        let key = PreviewScreenStartKey {
+            source_key: SourceKey::screen(CHOSEN),
+            ffmpeg_path: resolve_ffmpeg_path(None),
+            video: video.clone(),
+            target_fps: video.fps,
+            protected_overlay_window_ids: Vec::new(),
+        };
+        let ended = async || {
+            let state = test_state();
+            test_install_live_screen_generation(&state, CHOSEN, 7, 3, &video).await;
+            let slot = state.preview_screen.lock().await;
+            let active = slot.active.as_ref().unwrap();
+            active.shared.lock().unwrap().last_error =
+                Some(SCREEN_NOT_CONNECTED_MESSAGE.to_string());
+            drop(slot);
+            state
+        };
+        let returned = async |state: &AppState| {
+            let status = state.preview_screen.lock().await.status.clone();
+            begin_screen_start_for(state, key.clone(), status, None, true).await
+        };
+
+        let state = ended().await;
+        assert!(matches!(
+            returned(&state).await,
+            PreviewScreenStartRegistration::Started { .. }
+        ));
+
+        // Screen Off, after the restart was decided and before it began.
+        let state = ended().await;
+        stop_preview_screen(&state).await;
+        assert!(matches!(
+            returned(&state).await,
+            PreviewScreenStartRegistration::RejectedSuperseded(_)
+        ));
+        assert!(state.preview_screen.lock().await.source_key.is_none());
+
+        // Another screen, picked in the same moment.
+        let state = ended().await;
+        test_install_live_screen_generation(&state, OTHER, 8, 1, &video).await;
+        assert!(matches!(
+            returned(&state).await,
+            PreviewScreenStartRegistration::RejectedSuperseded(_)
+        ));
+        assert_eq!(
+            state.preview_screen.lock().await.source_key,
+            Some(SourceKey::screen(OTHER))
+        );
+    }
+
     #[test]
     fn a_lost_windows_monitor_is_looked_for_once_when_its_capture_ends() {
         let mut status = initial_preview_screen_state().status;
@@ -15678,6 +15769,7 @@ mod tests {
                 None,
                 Some(400),
                 None,
+                false,
             )
             .await;
             assert_eq!(result.status.state, PreviewScreenState::SourceMissing);
