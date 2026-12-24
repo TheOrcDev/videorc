@@ -69,6 +69,7 @@ import {
   outOfSightRefusalCopyOk,
   relaunchGate,
   shedBeforeHideSkip,
+  showProofLines,
   smartScenesVerdict,
   switchGate,
   unwrapContentClockMs,
@@ -1541,6 +1542,8 @@ try {
         hideGateAtMs,
         showAtMs
       })
+      const showProof = showProofLines(content)
+      for (const line of showProof) log(`  Show edge, ${name}: ${line}`)
       const shedSkip =
         name === 'screenFile' && shedEvent
           ? shedBeforeHideSkip({
@@ -1593,6 +1596,7 @@ try {
         failures: [...content.failures, ...(shed ? [] : frost.failures)],
         shed,
         content,
+        showProof,
         file,
         frameCount: analysis.features.length,
         anchor: analysis.anchor,
@@ -1642,7 +1646,7 @@ try {
           output.skipped
             ? `${name}: SKIP (${output.reason})`
             : output.content
-              ? `${name}: ${output.content.leaks.length} hidden picture(s) (last live picture drawn ${fmt(output.content.lastBeforeHideMs)} ms before the hide, first ${fmt(output.content.firstAfterShowMs)} ms after the show; clock read on ${output.content.liveReadable}/${output.content.liveFrames} live frames), ${output.shed ? `frost not judged: ${output.shed}` : `frost ${output.hidden.frostedFrames}/${output.hidden.frames} over ${fmt(output.frost?.durationMs)} ms (sharp max ${output.hidden.sharpMax}, live p50 ${output.liveBefore.sharpP50}→${output.liveAfter.sharpP50}), anchored hide ${fmt(output.hideLatencyMs)} ms, show ${fmt(output.showLatencyMs)} ms`}${output.ok ? '' : ' FAIL'}`
+              ? `${name}: ${output.content.leaks.length} hidden picture(s) (last live picture drawn ${fmt(output.content.lastBeforeHideMs)} ms before the hide, first ${fmt(output.content.firstAfterShowMs)} ms after the show; clock read on ${output.content.liveReadable}/${output.content.liveFrames} live frames${output.content.onScreenAtShow.length ? `; ${output.content.onScreenAtShow.length} from before the show, proven still on screen at it` : ''}), ${output.shed ? `frost not judged: ${output.shed}` : `frost ${output.hidden.frostedFrames}/${output.hidden.frames} over ${fmt(output.frost?.durationMs)} ms (sharp max ${output.hidden.sharpMax}, live p50 ${output.liveBefore.sharpP50}→${output.liveAfter.sharpP50}), anchored hide ${fmt(output.hideLatencyMs)} ms, show ${fmt(output.showLatencyMs)} ms`}${output.ok ? '' : ' FAIL'}`
               : `${name}: ${output.failures.join('; ')}`
         )
         .join('; ')

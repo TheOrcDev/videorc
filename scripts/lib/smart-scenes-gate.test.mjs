@@ -3,6 +3,7 @@
 // Run: node --test scripts/lib/smart-scenes-gate.test.mjs
 
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
 import {
@@ -15,7 +16,9 @@ import {
   CONTENT_CLOCK,
   CONTENT_CLOCK_PERIOD_MS,
   HIDE_CONTENT_BUDGET,
+  REDRAW_TICKS,
   decodeContentClock,
+  decodeRedrawTick,
   frostRunVerdict,
   hiddenContentVerdict,
   hideSpanVerdict,
@@ -26,6 +29,7 @@ import {
   relaunchGate,
   sharpFraction,
   shedBeforeHideSkip,
+  showProofLines,
   smartScenesVerdict,
   switchGate,
   windowFillsPictureVerdict,
@@ -232,6 +236,36 @@ describe('content clock (plan 210 D8)', () => {
   })
 })
 
+describe('decodeRedrawTick', () => {
+  const W = 320
+  const H = 180
+  const picture = (blockAt, { width = 0.06, white = 240 } = {}) => {
+    const frame = Buffer.alloc(W * H * 3)
+    for (let y = 0; y < H; y += 1)
+      for (let x = 0; x < W; x += 1) {
+        const inBlock =
+          blockAt != null &&
+          y >= H * 0.92 &&
+          x + 0.5 >= blockAt * W &&
+          x + 0.5 < (blockAt + width) * W
+        frame.set(inBlock ? [white, white, white] : [220, 45, 30], (y * W + x) * 3)
+      }
+    return frame
+  }
+
+  it("reads each of the block's 12 places", () => {
+    for (let tick = 0; tick < 12; tick += 1)
+      assert.equal(decodeRedrawTick(picture((tick / 12) * 0.34), W, H), tick)
+  })
+
+  it('reads nothing where the block is not', () => {
+    assert.equal(decodeRedrawTick(picture(null), W, H), null)
+    assert.equal(decodeRedrawTick(picture(0, { width: 1 }), W, H), null, 'the flash')
+    assert.equal(decodeRedrawTick(picture(0.1, { width: 0.02 }), W, H), null, 'too narrow')
+    assert.equal(decodeRedrawTick(picture((3.5 / 12) * 0.34), W, H), null, 'between two places')
+  })
+})
+
 describe('hiddenContentVerdict', () => {
   const hideGateAtMs = 1_795_365_580_050
   const showAtMs = hideGateAtMs + 4000
@@ -309,6 +343,71 @@ describe('hiddenContentVerdict', () => {
       ...live(showAtMs + 20, showAtMs + 2000)
     ])
     assert.deepEqual(hiddenContentVerdict({ ...input, hideGateAtMs, showAtMs }).failures, [])
+  })
+
+  describe('a picture from before the Show, on a Mac that redraws every 136 ms', () => {
+    // The hosted Mac's own numbers: drawn 76 ms before the Show, the next 60 ms after.
+    const verdict = ({ held = 7, next = 8, heldAtMs = -76, nextAtMs = 60 } = {}) => {
+      const input = features([
+        ...live(hideGateAtMs - 2000, hideGateAtMs - 30),
+        ...frost(120),
+        showAtMs + heldAtMs,
+        showAtMs + heldAtMs,
+        ...live(showAtMs + nextAtMs, showAtMs + 2000, 136)
+      ])
+      const at = input.features.findLastIndex((feature) => feature.sharp === 0) + 1
+      input.features[at].tick = held
+      input.features[at + 1].tick = held
+      input.features[at + 2].tick = next
+      return hiddenContentVerdict({ ...input, hideGateAtMs, showAtMs })
+    }
+
+    it('is no leak when the next redraw came after the Show', () => {
+      for (const ticks of [{}, { held: 11, next: 0 }]) {
+        const result = verdict(ticks)
+        assert.deepEqual(result.failures, [])
+        assert.equal(result.onScreenAtShow.length, 2)
+      }
+      const [line, ...more] = showProofLines(verdict())
+      assert.match(
+        line,
+        /^picture from before the show: place 7 drawn at -(7[6-9]|8[0-4]) ms, next: place 8 drawn at \+(5[3-9]|60) ms; PROVEN/
+      )
+      assert.deepEqual(more, [], 'one line for one picture, however long it stood')
+    })
+
+    it('never takes a full round of the block for one place', () => {
+      // 13 redraws at 33 ms end one place further too.
+      const lapMs = (REDRAW_TICKS * 1000) / 30
+      assert.ok(HIDE_CONTENT_BUDGET.oneRedrawMaxMs + 2 * CONTENT_CLOCK.stepMs < lapMs)
+      for (const redraws of [12, 13]) {
+        const result = verdict({ heldAtMs: 60 - (redraws * 1000) / 30 })
+        assert.equal(result.ok, false)
+        assert.match(showProofLines(result)[0], /not proven, a leak: more than 300 ms apart/)
+      }
+      // Both numbers are the window's own.
+      const swift = readFileSync(
+        new URL('../fixtures/fixture-window.swift', import.meta.url),
+        'utf8'
+      )
+      assert.ok(swift.includes('var fps: Double = 30'))
+      assert.ok(swift.includes(`frameCounter % ${REDRAW_TICKS}) / ${REDRAW_TICKS}`))
+    })
+
+    it('stays a leak without that proof', () => {
+      for (const [why, input] of [
+        ['a redraw in between', { next: 9 }],
+        ['no counter on the picture', { held: null }],
+        ['no counter on the next one', { next: null }],
+        ['the next one is from before the Show too', { heldAtMs: -200, nextAtMs: -60 }],
+        ['the same place, a round or a second draw', { next: 7 }]
+      ]) {
+        const result = verdict(input)
+        assert.equal(result.ok, false, why)
+        assert.ok(result.leaks.length >= 2, why)
+        assert.match(showProofLines(result).join('; '), /not proven, a leak/, why)
+      }
+    })
   })
 
   it('refuses to judge blind, and names an old picture coming back', () => {
