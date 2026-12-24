@@ -5168,7 +5168,17 @@ async fn start_session_with_timeline(
     starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
-    crate::camera_pool::keep_running_cameras(&state, &mut params.sources).await;
+    let renamed = crate::camera_pool::keep_running_cameras(&state, &mut params.sources).await;
+    renamed.in_layout(&mut params.layout);
+    if let Some(scene) = params.scene.as_mut() {
+        renamed.in_scene(scene);
+    }
+    if let Some(simulcast) = params.simulcast.as_mut() {
+        renamed.in_layout(&mut simulcast.layout);
+        if let Some(scene) = simulcast.scene.as_mut() {
+            renamed.in_scene(scene);
+        }
+    }
     // Held until this start has run or failed, so a Record or Go Live that
     // lands meanwhile waits in `hand_over_replay_only_session`.
     let _replay_start_in_flight =
