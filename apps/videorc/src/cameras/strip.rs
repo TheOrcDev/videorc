@@ -338,13 +338,7 @@ impl Strip {
                 ViewerPoll::Unchanged => return,
             };
             for (key, next) in [(camera, whole), (close_key, close)] {
-                let before = match next {
-                    Some(next) => controller.pictures.insert(key, next),
-                    None => controller.pictures.remove(&key),
-                };
-                if let Some(before) = before {
-                    release_render_image(before, cx);
-                }
+                controller.keep_picture(key, next, cx);
             }
             cx.notify();
         });

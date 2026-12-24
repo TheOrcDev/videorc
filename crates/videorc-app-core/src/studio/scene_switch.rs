@@ -2246,7 +2246,7 @@ impl<B: StudioBackend> Studio<B> {
                 .switch
                 .last_cut
                 .take()
-                .filter(|cut| current["sources"]["cameraId"] == cut.camera.id.as_str());
+                .filter(|cut| inner.shows_camera(&cut.camera));
             let (undone, cut) = match cut {
                 Some(cut) if cut.revision <= committed.revision => (true, None),
                 cut => (false, cut),

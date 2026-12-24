@@ -26,6 +26,8 @@ use videorc_app_core::desktop::global_shortcuts::{
 use videorc_app_core::{BackendClient, Studio, StudioSnapshot};
 use videorc_protocol::Device;
 
+use crate::screens::chat_media::release_render_image;
+
 type AppStudio = Studio<BackendClient>;
 
 /// The events this control listens to; `main.rs`'s include list takes them.
@@ -83,10 +85,44 @@ impl CamerasController {
             }
             News::Devices(devices) => self.devices = devices,
             News::Keys(keys) => self.keys = keys,
-            News::CloseUps(close_ups) => self.close_ups = close_ups,
+            News::CloseUps(close_ups) => {
+                self.close_ups = close_ups;
+                self.show(cx);
+                return self.frame_pictures(cx);
+            }
             News::Cut(position) => return self.cut_at(position),
         }
         self.show(cx);
+    }
+
+    /// The close-ups' pictures cut again from the whole ones: a new framing
+    /// shows at once, also while the camera sends no new picture.
+    fn frame_pictures(&mut self, cx: &mut Context<Self>) {
+        let close: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|camera| {
+                let still = self.pictures.get(&camera.id)?;
+                let close = camera
+                    .close_up
+                    .and_then(|close_up| strip::close_picture(still, &close_up));
+                Some((picture_key(&camera.id, true), close))
+            })
+            .collect();
+        for (key, picture) in close {
+            self.keep_picture(key, picture, cx);
+        }
+    }
+
+    /// Puts a picture in the place of the one before it, or takes that away.
+    fn keep_picture(&mut self, key: String, picture: Option<Arc<RenderImage>>, cx: &mut App) {
+        let before = match picture {
+            Some(picture) => self.pictures.insert(key, picture),
+            None => self.pictures.remove(&key),
+        };
+        if let Some(before) = before {
+            release_render_image(before, cx);
+        }
     }
 
     /// The cameras again, for the surfaces and for what reads them without a
@@ -454,15 +490,8 @@ mod seed {
                 chosen: seed.in_close_up,
                 ..self.close_ups.clone()
             };
-            for (id, close_up) in &self.close_ups.saved {
-                let Some(still) = self.pictures.get(id) else {
-                    continue;
-                };
-                if let Some(close) = strip::close_picture(still, close_up) {
-                    self.pictures.insert(picture_key(id, true), close);
-                }
-            }
             self.show(cx);
+            self.frame_pictures(cx);
             Ok(())
         }
     }

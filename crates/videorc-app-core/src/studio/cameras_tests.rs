@@ -883,7 +883,79 @@ async fn a_close_up_puts_the_only_camera_on_the_ready_list_for_good() {
     // The next backend.
     studio.send_ready_cameras().await.unwrap();
     assert_eq!(sent(), [json!(["a"])]);
-    studio.set_close_up(&one_camera_entry("a"), None).await;
+    // Its id moves (an identical camera was plugged in): the backend hears it.
+    {
+        // The camera in use moved first, as the device list does it.
+        let mut inner = studio.lock();
+        inner.sources.devices.devices = vec![listed("a2", Some("a"))];
+        let mut config = inner.capture.config.clone();
+        config["sources"]["cameraId"] = json!("a2");
+        let stored = inner.settings.get(keys::CAPTURE_CONFIG).cloned();
+        inner.capture.set(config, stored);
+    }
+    studio.follow_camera_ids(|_| true).await;
+    assert_eq!(sent(), [json!(["a2"])]);
+
+    // Without the close-up it is one camera again: the backend lets go of it,
+    // or it stayed open with the camera off, and nothing goes to the next one.
+    studio.set_close_up(&one_camera_entry("a2"), None).await;
+    assert_eq!(sent(), [json!([])]);
     studio.send_ready_cameras().await.unwrap();
     assert!(sent().is_empty(), "one camera again");
+    let settings = StudioSettings::load(studio.lock().settings.get(keys::SETTINGS));
+    assert!(saved_ready(&settings).is_empty());
+}
+
+/// With another ready camera the list stays the streamer's own.
+#[tokio::test]
+async fn removing_a_close_up_leaves_the_other_ready_cameras() {
+    let (_, studio) = studio();
+    let studio = Arc::new(studio);
+    studio.cut_to_camera("a", false).await.unwrap();
+    studio.set_ready_cameras(&ids(&["a", "b"])).await.unwrap();
+    let camera = CameraEntry {
+        ready: true,
+        ..one_camera_entry("a")
+    };
+    studio.set_close_up(&camera, Some(close_up::first())).await;
+    studio.set_close_up(&camera, None).await;
+    let settings = StudioSettings::load(studio.lock().settings.get(keys::SETTINGS));
+    assert_eq!(ids_of(&saved_ready(&settings)), ids(&["a", "b"]));
+}
+
+/// A close-up viewers see is taken away while the cut is refused (the camera
+/// is paused, or with a talk show). It must not come back by itself with the
+/// next close-up.
+#[tokio::test]
+async fn a_close_up_removed_without_a_cut_is_not_chosen_any_more() {
+    let (backend, studio) = studio();
+    let studio = Arc::new(studio);
+    let camera = one_camera_entry("a");
+    studio.set_close_up(&camera, Some(close_up::first())).await;
+    studio.cut_to_camera("a", true).await.unwrap();
+    *backend.refuse.lock().unwrap() = Some("camera-paused");
+    studio.set_close_up(&camera, None).await;
+    assert!(!close_up::is_chosen(
+        &studio.lock().capture.config["sources"]
+    ));
+}
+
+/// The same camera picked whole after a cut to its close-up is newer than
+/// that cut.
+#[tokio::test]
+async fn a_pick_is_no_older_cut_to_the_same_camera() {
+    let (_, studio) = studio();
+    let studio = Arc::new(studio);
+    studio
+        .set_close_up(&one_camera_entry("a"), Some(close_up::first()))
+        .await;
+    studio.cut_to_camera("a", true).await.unwrap();
+    let shows = |close_up| SceneCamera {
+        id: "a".into(),
+        name: None,
+        close_up,
+    };
+    let inner = studio.lock();
+    assert!(inner.shows_camera(&shows(true)));
+    assert!(!inner.shows_camera(&shows(false)));
 }
