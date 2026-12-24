@@ -281,7 +281,7 @@ pub fn separate_source_supported(platform: &str) -> bool {
 
 /// Plan 200 D4: the performance check counts the separate files' encoders
 /// when the next take would write them, on every platform that writes them
-/// (macOS and Windows, #1631).
+/// (macOS, Windows and Linux).
 pub fn performance_check_separate_files(
     platform: &str,
     record_enabled: bool,
