@@ -3358,9 +3358,12 @@ pub(crate) async fn stop_abandoned_camera_generation(
 enum CameraStopForce {
     /// A camera in the ready list, or one another consumer uses, keeps running.
     No,
-    /// The device itself is wanted (a talk-show room, a camera taken off the
-    /// ready list): the ready list does not keep it.
+    /// The device itself is wanted (a talk-show room): the ready list does not
+    /// keep it.
     Device,
+    /// Nobody needs a camera beside the main one any more. One that has become
+    /// the main camera by now stays open.
+    Beside,
     /// The app is closing: everything stops.
     Shutdown,
 }
@@ -3391,6 +3394,9 @@ async fn try_begin_preview_camera_stop_supervised(
         // Closing a camera that is not on air is no reason to call off the
         // recovery of the one that is (plan 279, rule 1).
         let is_main = state.cameras.is_main(camera);
+        if is_main && force == CameraStopForce::Beside {
+            return None;
+        }
         let explicit_mutation = (force != CameraStopForce::Shutdown && is_main)
             .then(|| state.begin_capture_recovery_explicit_camera_mutation());
         let kept_ready = (force == CameraStopForce::No && is_main)
@@ -4323,8 +4329,7 @@ async fn begin_camera_start(
     // The camera may already be open beside the main one (plan 279 M2b): then
     // its own entry becomes the main one. Nothing moves until the start is
     // admitted below.
-    let camera = state.cameras.entry_for_start(&start_key.source_key);
-    let mut slot = camera.lock().await;
+    let (camera, mut slot) = state.cameras.lock_for_start(&start_key.source_key).await;
     if state.process_shutdown_requested() {
         return PreviewCameraStartRegistration::RejectedShutdown(
             camera_start_rejected_for_shutdown(slot.status.clone()),
@@ -10094,6 +10099,14 @@ pub(crate) struct CameraEntryView {
     pub lent_to_talk_show: bool,
 }
 
+/// The entry runs a camera, or is opening or closing one.
+pub(crate) fn camera_slot_is_busy(slot: &PreviewCameraRuntime) -> bool {
+    slot.active.is_some()
+        || slot.starting.is_some()
+        || slot.pending_native.is_some()
+        || slot.pending_stop_generation.is_some()
+}
+
 pub(crate) async fn camera_entry_view(camera: &PreviewCameraSlot) -> CameraEntryView {
     let slot = camera.lock().await;
     let frame_age = slot.active.as_ref().and_then(|active| {
@@ -10107,10 +10120,7 @@ pub(crate) async fn camera_entry_view(camera: &PreviewCameraSlot) -> CameraEntry
     });
     CameraEntryView {
         status: slot.status.clone(),
-        busy: slot.active.is_some()
-            || slot.starting.is_some()
-            || slot.pending_native.is_some()
-            || slot.pending_stop_generation.is_some(),
+        busy: camera_slot_is_busy(&slot),
         starting: slot.starting.is_some(),
         active: slot.active.is_some() && slot.pending_stop_generation.is_none(),
         canvas: slot
@@ -10165,6 +10175,8 @@ pub(crate) async fn start_ready_camera(
             || slot.lent_to_talk_show
             || slot.starting.is_some()
             || slot.pending_stop_generation.is_some()
+            // The app's own start went through first: never restart it.
+            || (state.cameras.is_main(camera) && slot.active.is_some())
         {
             return Ok(());
         }
@@ -10229,7 +10241,7 @@ pub(crate) async fn close_ready_camera(state: &AppState, camera: &PreviewCameraS
     let _ = try_begin_preview_camera_stop_supervised(
         state,
         camera,
-        CameraStopForce::Device,
+        CameraStopForce::Beside,
         None,
         None,
     )
@@ -10251,6 +10263,18 @@ pub(crate) async fn apply_ready_camera_background(
 #[cfg(test)]
 pub(crate) async fn test_camera_generation(camera: &PreviewCameraSlot) -> Option<u64> {
     *camera.lock().await.active_generation
+}
+
+/// Whether the camera's store holds raw frames: its effect stage is off.
+#[cfg(test)]
+pub(crate) async fn test_raw_frames_reach_consumers(camera: &PreviewCameraSlot) -> bool {
+    let slot = camera.lock().await;
+    let shared = Arc::clone(&slot.active.as_ref().expect("a running camera").shared);
+    drop(slot);
+    let guard = shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.effect.raw_read_epoch().is_some()
 }
 
 #[cfg(test)]
