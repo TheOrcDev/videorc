@@ -22,7 +22,7 @@ pub mod dialogs;
 pub mod editor;
 mod hide_screen;
 mod inspector;
-mod layout;
+pub(crate) mod layout;
 mod list;
 pub mod model;
 mod stage;

@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use videorc_protocol::cameras::{
     CameraCutRefusal, CameraCutResult, MAX_OTHER_CAMERAS, other_camera_source_id,
 };
@@ -34,6 +34,10 @@ use crate::cameras::{
     STATUS_METHOD, State, close_up, copy, cut_refusal, ids, sync,
 };
 use crate::client::RpcError;
+use crate::editor::inspector::{
+    LayoutInput, PresetOptionView, copy as inspector_copy, has_screen, layout_preset_label,
+    layout_section_view,
+};
 use crate::editor::stage::{
     CameraCorner, PresetCameraLayout, StageRect, preset_camera_corner_rect,
 };
@@ -41,7 +45,7 @@ use crate::notices::{NoticeCommand, ToastRequest};
 use crate::scenes::cameras::{
     SceneCamera, may_show_more_cameras, other_cameras, remember_second_camera,
 };
-use crate::scenes::v2::{Scene, SceneLibrary};
+use crate::scenes::v2::{Scene, SceneLibrary, SceneShows, preset_needs_screen};
 
 /// The ready cameras (id and name) in the strip's order, in the Studio's settings.
 pub const READY_CAMERAS_KEY: &str = "readyCameras";
@@ -64,6 +68,29 @@ pub enum CutError {
     /// The backend said no, and why. Nothing changed on any output.
     Refused(CameraCutRefusal),
     Failed(RpcError),
+}
+
+/// The layouts to press beside the ready cameras in the Studio: the scene's
+/// own, then the ones with two cameras.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StudioLayoutsView {
+    /// The layout the scene has now or, while it shows two cameras, the one
+    /// [`Studio::leave_two_cameras`] brings back.
+    pub own: &'static str,
+    pub own_pending: bool,
+    /// As on the Scene page, for the orientation.
+    pub two_cameras: Vec<PresetOptionView>,
+    /// The one on now; none while it is the scene's own.
+    pub on: Option<usize>,
+}
+
+/// What a layout is called where one is picked.
+fn layout_name(layout: &Value) -> &'static str {
+    if text(layout, "arrangementMode") == Some("freeform") {
+        inspector_copy::FREEFORM
+    } else {
+        layout_preset_label(text(layout, "layoutPreset").unwrap_or_default())
+    }
 }
 
 /// `sources.cameras`, without blanks or repeats.
@@ -425,6 +452,43 @@ impl Inner {
 }
 
 impl Inner {
+    /// The layout the scene on stream had before it showed two cameras; none
+    /// while it shows one. After a start of the app, or with the screen of
+    /// that layout gone, it is the plain one for what the scene shows.
+    fn layout_before_two_cameras(&self) -> Option<Value> {
+        let config = &self.capture.config;
+        if !is_two_camera_layout(&config["layout"]) {
+            return None;
+        }
+        let vertical = |layout: &Value| {
+            text(layout, "layoutPreset").is_some_and(|preset| preset.starts_with("vertical-"))
+        };
+        let vertical_now = vertical(&config["layout"]);
+        let on_stream = self.scenes.on_stream.as_deref();
+        let screen = has_screen(&config["sources"])
+            && on_stream
+                .and_then(|id| self.stored_scene(id))
+                .is_none_or(|scene| scene.shows != SceneShows::None);
+        let known = on_stream.and_then(|id| self.scenes.switch.before_two_cameras.get(id));
+        let known = known.filter(|before| {
+            vertical(before) == vertical_now
+                && (screen
+                    || !preset_needs_screen(text(before, "layoutPreset").unwrap_or_default()))
+        });
+        Some(known.map_or_else(
+            || {
+                let preset = match (vertical_now, screen) {
+                    (false, true) => "screen-camera",
+                    (false, false) => "camera-only",
+                    (true, true) => "vertical-screen-camera",
+                    (true, false) => "vertical-camera-only",
+                };
+                json!({ "layoutPreset": preset })
+            },
+            Value::clone,
+        ))
+    }
+
     /// Every camera id the app saved, moved. The ready cameras after it;
     /// `None` when none of them had moved.
     fn move_camera_ids(
@@ -445,6 +509,10 @@ impl Inner {
                 key: keys::SETTINGS.to_string(),
                 value: settings.stored(),
             });
+        }
+
+        for before in self.scenes.switch.before_two_cameras.values_mut() {
+            ids::move_layout(before, moved);
         }
 
         let mut config = self.capture.config.clone();
@@ -1187,6 +1255,13 @@ impl<B: StudioBackend> Studio<B> {
                 .as_deref()
                 .and_then(|id| inner.stored_scene(id));
             let sources = inner.capture.config["sources"].clone();
+            let now = &inner.capture.config["layout"];
+            if let Some(id) = &inner.scenes.on_stream
+                && !is_two_camera_layout(now)
+            {
+                let before = &mut inner.scenes.switch.before_two_cameras;
+                before.insert(id.clone(), now.clone());
+            }
             let layout = json!({ "layoutPreset": preset });
             let second = inner.other_cameras_of(&layout, &sources, scene.as_ref());
             if let Some(second) = second.first() {
@@ -1194,6 +1269,66 @@ impl<B: StudioBackend> Studio<B> {
             }
         }
         self.apply_layout_preset(preset).await
+    }
+
+    /// Back to the layout the scene had before it showed two cameras: a
+    /// Freeform canvas as it was, any other layout as when it is picked.
+    pub async fn leave_two_cameras(self: &Arc<Self>) -> bool {
+        let before = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            inner.layout_before_two_cameras()
+        };
+        let Some(before) = before else {
+            return false;
+        };
+        let of_canvas = [
+            "arrangementMode",
+            "sourceTransformOverrides",
+            "cameraShape",
+            "cameraAspect",
+            CAMERA_OPTIONS_KEY,
+        ];
+        let freeform = text(&before, "arrangementMode") == Some("freeform");
+        let patch: Map<String, Value> = std::iter::once("layoutPreset")
+            .chain(of_canvas.into_iter().filter(|_| freeform))
+            .filter_map(|key| Some((key.to_string(), before.get(key)?.clone())))
+            .collect();
+        self.apply_camera_preset(patch, false).await
+    }
+
+    /// The layouts to press beside the ready cameras in the Studio, for the
+    /// scene on stream.
+    pub fn studio_layouts(&self) -> StudioLayoutsView {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        let config = &inner.capture.config;
+        let pending = inner.scenes.switch.pending_layout.as_ref();
+        let view = layout_section_view(&LayoutInput {
+            layout: &config["layout"],
+            sources: &config["sources"],
+            session_active: inner.session.is_active(),
+            stage_busy: false,
+            has_scene: inner.scenes.on_stream.is_some(),
+            pending: pending.map(|target| (target.preset.as_str(), target.freeform)),
+            animate: false,
+            on_stream_shows_no_screen: false,
+        });
+        StudioLayoutsView {
+            own: layout_name(
+                inner
+                    .layout_before_two_cameras()
+                    .as_ref()
+                    .unwrap_or(&config["layout"]),
+            ),
+            own_pending: view.two_cameras_index.is_some()
+                && pending.is_some()
+                && !view.two_cameras.iter().any(|option| option.pending),
+            two_cameras: view.two_cameras,
+            on: view.two_cameras_index,
+        }
     }
 
     /// Which ready camera stands beside the main one in the scene on stream.
