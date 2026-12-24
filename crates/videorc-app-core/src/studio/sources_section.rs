@@ -376,8 +376,9 @@ impl<B: StudioBackend> Studio<B> {
         self.apply_captions_status(answer);
     }
 
-    /// `captions.status`: the Captions row reads its state and reason.
-    pub(super) fn apply_captions_status(&self, payload: Value) {
+    /// `captions.status`, or `captions.stop`'s answer: the Captions row
+    /// reads its state and reason.
+    pub fn apply_captions_status(&self, payload: Value) {
         {
             let mut inner = self.lock();
             if inner.captions_status.as_ref() == Some(&payload) {

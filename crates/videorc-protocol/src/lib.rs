@@ -355,6 +355,12 @@ pub struct Device {
     /// device and from older backends; never parsed out of `detail`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<bool>,
+    /// Windows displays only, and only `true`: this computer has one monitor
+    /// and never had another, so a screen ID saved before 0.39.14 (a graphics
+    /// adapter and an output's position) can only mean this one. The app then
+    /// rewrites that ID to `id`; without it, it asks for the screen again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_known_display: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Deserialize)]
@@ -5833,6 +5839,20 @@ pub struct SessionListItem {
     /// still; the Library shows it with a waveform, not a poster.
     #[serde(default, skip_serializing_if = "is_false")]
     pub voice_only: bool,
+    /// W135: a take's Screen or Camera file that ended before Stop because
+    /// the computer couldn't keep up. `duration_ms` is where it ended. Absent
+    /// on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_early: Option<SeparateFileEndedEarly>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SeparateFileEndedEarly {
+    /// The take's Combined recording ran to its Stop and is saved. False
+    /// while it still records or saves, when it was interrupted or failed,
+    /// and when it is no longer in the Library.
+    pub main_recording_complete: bool,
 }
 
 /// Progress of a background recording finalization job.

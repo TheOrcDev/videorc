@@ -10,14 +10,20 @@ import {
   cameraAlternateIdMatches,
   defaultCaptureConfig,
   findRememberedSource,
+  isOldWindowsScreenSourceId,
+  isWindowsScreenSourceId,
+  PICK_SCREEN_AGAIN,
+  sourceStandIn,
   layoutPresetNeedsCamera,
   layoutPresetNeedsScreen,
   normalizeLayoutSettings,
   normalizeSourceVisibility,
+  WINDOWS_SCREEN_GONE,
   wantedSourceSelection
 } from './capture'
 import { BUILTIN_LAYOUTS } from './layout-framing-memory'
 import { canonicalJson } from './scene-visibility-identity'
+import { sceneSourceOffBlockedReason } from './start-blocked-copy'
 import { BUNDLED_BACKGROUND_MANIFEST } from '../../../shared/background-import'
 import { parseLivePosterAssetId } from '../../../shared/live-background-ids'
 
@@ -502,7 +508,8 @@ export function sceneDisplayRefresh(
   if (!display) return null
   const same = sources.screenUuid
     ? display.displayUuid === sources.screenUuid
-    : display.id === sources.screenId
+    : // An old Windows id is only ever found as the monitor it must mean.
+      display.id === sources.screenId || isOldWindowsScreenSourceId(sources.screenId)
   if (
     !same ||
     (display.id === sources.screenId &&
@@ -599,6 +606,42 @@ export function sceneSourcesTurnedOff(
     screen: visual.sources.captureOff === true && off('screen'),
     camera: visual.sources.cameraOff === true && off('camera')
   }
+}
+
+/**
+ * Why a start waits when the chosen Windows screen is not there, or null.
+ * Nothing stands in for it, so the take would have no screen at all. Only where
+ * Screen set to None would wait too: a scene that shows a screen, with nothing
+ * else in its place.
+ */
+export function missingWindowsScreenReason(
+  layout: LayoutSettings,
+  sources: SourceSelection,
+  devices: readonly Device[]
+): string | null {
+  if (!isWindowsScreenSourceId(sources.wantedScreenId) || sources.captureOff === true) return null
+  if (sources.screenId || sources.windowId) return null
+  const gaps = sceneSourceGaps(
+    { layout, sources: usingVisualSources(sources), background: null },
+    devices
+  )
+  if (!gaps.some((gap) => gap.source === 'screen')) return null
+  return sourceStandIn(sources, 'capture', [...devices])?.pickAgain
+    ? PICK_SCREEN_AGAIN
+    : WINDOWS_SCREEN_GONE
+}
+
+/** The scene's own source problem that makes a start wait: the missing Windows
+ * screen first, as the native app says it, then what is turned off. */
+export function sceneSourceBlockedReason(
+  turnedOff: { screen: boolean; camera: boolean },
+  layout: LayoutSettings,
+  sources: SourceSelection,
+  devices: readonly Device[]
+): string | null {
+  return (
+    missingWindowsScreenReason(layout, sources, devices) ?? sceneSourceOffBlockedReason(turnedOff)
+  )
 }
 
 export function sceneSourceProblems(visual: SceneVisual, devices: readonly Device[]): string[] {

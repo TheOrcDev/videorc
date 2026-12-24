@@ -174,12 +174,16 @@ export function applyFinalizationEvent<T extends FinalizationRow & { id: string 
   return changed ? next : sessions
 }
 
-/** Whether the row is missing from a loaded page (a refresh is needed). */
-export function finalizationEventNeedsRefresh<T extends { id: string }>(
+/** Whether a refresh is needed: the row is missing from a loaded page, or it is
+ * one file of a take with separate files, whose other rows speak about it
+ * (`separateFileEndedEarly`). */
+export function finalizationEventNeedsRefresh<T extends { id: string; takeId?: string }>(
   sessions: T[],
   event: RecordingFinalizationEvent
 ): boolean {
-  return event.state === 'finalized' && !sessions.some((session) => session.id === event.sessionId)
+  if (event.state !== 'finalized') return false
+  const row = sessions.find((session) => session.id === event.sessionId)
+  return !row || !!row.takeId || sessions.some((session) => session.takeId === event.sessionId)
 }
 
 /** Replays only events received after a list request began. A late snapshot

@@ -124,9 +124,11 @@ use crate::scene_geometry::{
     rounded_rect_geometry, scaled_camera_box_size, scaled_camera_margin, scene_crop_from_transform,
     scene_source_fit, scene_source_rect_pixels, scene_source_render_transform, side_by_side_widths,
 };
+#[cfg(any(target_os = "windows", test))]
+use crate::screen_capture::is_windows_monitor_screen_id;
 use crate::screen_capture::{
     is_windows_gdigrab_desktop_screen_id, parse_screencapturekit_display_id,
-    parse_screencapturekit_window_id, parse_windows_dxgi_source_id,
+    parse_screencapturekit_window_id,
 };
 use crate::secrets;
 use crate::state::{AppState, PreviewFrame};
@@ -152,6 +154,7 @@ use crate::windows_d3d11_session::{
     WindowsD3d11SessionRequest, WindowsD3d11SessionSelection, WindowsD3d11VideoPlan,
     select_windows_d3d11_session, validate_windows_d3d11_startup_evidence,
 };
+use crate::windows_displays::WindowsScreenId;
 #[cfg(target_os = "windows")]
 use crate::windows_media_foundation_encoder::{
     MediaFoundationEncoderConfig, probe_hardware_encoder,
@@ -7551,6 +7554,7 @@ async fn start_session_with_timeline(
     // hotplug between args construction and spawn never opens another screen.
     if !use_encoder_bridge {
         verify_macos_legacy_video_binding_before_spawn(macos_video_binding.as_ref())?;
+        verify_windows_legacy_screen_before_spawn(params.sources.screen_id.as_deref(), &capture)?;
     }
 
     publish_authorized_session_start(
@@ -10855,6 +10859,10 @@ pub async fn create_preview_snapshot(
     capture.microphone = None;
     let args = preview_ffmpeg_args(&capture, &session_params, &output_path)?;
     verify_macos_legacy_video_binding_before_spawn(resolved.macos_video_binding.as_ref())?;
+    verify_windows_legacy_screen_before_spawn(
+        session_params.sources.screen_id.as_deref(),
+        &capture,
+    )?;
     let output = run_preview_command(&ffmpeg_path, &args).await?;
 
     if !output.status.success() {
@@ -11387,6 +11395,12 @@ async fn start_idle_live_preview(
     }
     if let Err(error) =
         verify_macos_legacy_video_binding_before_spawn(resolved.macos_video_binding.as_ref())
+            .and_then(|()| {
+                verify_windows_legacy_screen_before_spawn(
+                    session_params.sources.screen_id.as_deref(),
+                    &capture,
+                )
+            })
     {
         let status = unavailable_live_preview_status(Some(error.to_string()));
         let recording_active = state.recording.lock().await.is_some();
@@ -17593,25 +17607,11 @@ async fn resolve_primary_screen_video_input(
         }
     }
 
-    if let Some(source) = parse_windows_dxgi_source_id(screen_id) {
-        #[cfg(all(target_os = "windows", not(test)))]
-        {
-            if let Err(error) =
-                crate::screen_capture::verify_windows_dxgi_output_for_ddagrab(source)
-            {
-                tracing::warn!(
-                    screen_id,
-                    ?error,
-                    "Refusing Windows legacy ddagrab screen start because the chosen DXGI output is missing or on a non-default adapter"
-                );
-                bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
-            }
-        }
+    if let Some(screen) = WindowsScreenId::parse(screen_id) {
+        let output_index = windows_legacy_screen_output(screen)?;
         return Ok((
             VideoInput::WindowsScreen {
-                backend: WindowsScreenCaptureBackend::Ddagrab {
-                    output_index: source.output_index,
-                },
+                backend: WindowsScreenCaptureBackend::Ddagrab { output_index },
             },
             None,
             None,
@@ -17673,6 +17673,49 @@ async fn resolve_primary_screen_video_input(
         "Refusing legacy FFmpeg start for unrecognized or unavailable screen source"
     );
     bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+}
+
+/// The chosen monitor's `ddagrab` number right now.
+#[cfg(target_os = "windows")]
+fn windows_legacy_screen_output(screen: WindowsScreenId) -> Result<u32> {
+    crate::windows_displays::ddagrab_display(screen)
+        .map(|display| display.output_index)
+        .map_err(|error| {
+            tracing::warn!(
+                ?screen,
+                ?error,
+                "Refusing Windows legacy ddagrab start because the chosen monitor is missing or on a non-default adapter"
+            );
+            anyhow!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+        })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_legacy_screen_output(_screen: WindowsScreenId) -> Result<u32> {
+    bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+}
+
+/// Windows twin of [`verify_macos_legacy_video_binding_before_spawn`]: the
+/// FFmpeg arguments hold a `ddagrab` number, so the start is refused when that
+/// number is not the chosen monitor's any more.
+fn verify_windows_legacy_screen_before_spawn(
+    screen_id: Option<&str>,
+    capture: &CaptureInputs,
+) -> Result<()> {
+    let VideoInput::WindowsScreen {
+        backend: WindowsScreenCaptureBackend::Ddagrab { output_index },
+    } = &capture.video
+    else {
+        return Ok(());
+    };
+    let now = screen_id
+        .and_then(WindowsScreenId::parse)
+        .ok_or_else(|| anyhow!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE))
+        .and_then(windows_legacy_screen_output)?;
+    if now != *output_index {
+        bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
+    }
+    Ok(())
 }
 
 /// Maximum time to wait for the microphone to warm up before starting the video pipeline.
@@ -20652,7 +20695,7 @@ fn windows_d3d11_screen_preflight_candidate(
             .sources
             .screen_id
             .as_deref()
-            .is_some_and(|screen_id| parse_windows_dxgi_source_id(screen_id).is_some())
+            .is_some_and(is_windows_monitor_screen_id)
         && windows_d3d11_display_camera_layout(&params.layout.layout_preset).is_some()
 }
 
@@ -35079,6 +35122,7 @@ mod tests {
                 display_uuid: None,
                 alternate_id: None,
                 builtin: None,
+                only_known_display: None,
                 id: camera.into(),
                 name: "Fixture camera".into(),
                 kind: crate::protocol::DeviceKind::Camera,
@@ -40985,8 +41029,8 @@ mod tests {
             // The same capture producers must admit a subsequent real Start.
         }
         state.live_source_switch.lock().unwrap().observe_devices(&[
-            crate::protocol::Device { app: None, window_title: None, display_uuid: None, alternate_id: None, builtin: None, id: "camera:iso-runtime".into(), name: "Controlled camera".into(), kind: crate::protocol::DeviceKind::Camera, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
-            crate::protocol::Device { app: None, window_title: None, display_uuid: None, alternate_id: None, builtin: None, id: screen_fixture_id.into(), name: "Controlled capture".into(), kind: if screen_fixture_id.starts_with("window:") { crate::protocol::DeviceKind::Window } else { crate::protocol::DeviceKind::Screen }, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
+            crate::protocol::Device { app: None, window_title: None, display_uuid: None, alternate_id: None, builtin: None, only_known_display: None, id: "camera:iso-runtime".into(), name: "Controlled camera".into(), kind: crate::protocol::DeviceKind::Camera, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
+            crate::protocol::Device { app: None, window_title: None, display_uuid: None, alternate_id: None, builtin: None, only_known_display: None, id: screen_fixture_id.into(), name: "Controlled capture".into(), kind: if screen_fixture_id.starts_with("window:") { crate::protocol::DeviceKind::Window } else { crate::protocol::DeviceKind::Screen }, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
         ]);
         let failure_case = std::env::var("VIDEORC_SOURCE_ISO_RUNTIME_FAILURE").ok();
         // Plan 198 (owner's 0.11.0 take): a screen latch from an incident long
@@ -47883,10 +47927,19 @@ mod tests {
     async fn selected_windows_screen_and_microphone_resolve_to_windows_inputs() {
         let mut params = base_params(true, false);
         params.layout.layout_preset = LayoutPreset::ScreenOnly;
-        params.sources.screen_id = Some("screen:dxgi:00000000000003f1:2".to_string());
         params.sources.microphone_id =
             Some("microphone:windows-dshow:4d6963726f70686f6e65204172726179".to_string());
 
+        // A monitor that is not attached is refused: no number stands for it.
+        params.sources.screen_id =
+            Some("screen:dxgi:monitor:00112233445566778899aabbccddeeff".to_string());
+        let refused = resolve_capture_inputs("ffmpeg", &params).await;
+        assert_eq!(
+            refused.err().map(|error| error.to_string()).as_deref(),
+            Some(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+        );
+
+        params.sources.screen_id = Some("screen:gdigrab:desktop".to_string());
         let capture = resolve_capture_inputs("ffmpeg", &params)
             .await
             .unwrap()
@@ -47895,7 +47948,7 @@ mod tests {
         assert_eq!(
             capture.video,
             VideoInput::WindowsScreen {
-                backend: WindowsScreenCaptureBackend::Ddagrab { output_index: 2 },
+                backend: WindowsScreenCaptureBackend::GdiGrabDesktop,
             }
         );
         assert_eq!(capture.camera_index, None);

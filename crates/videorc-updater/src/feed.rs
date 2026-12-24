@@ -14,6 +14,9 @@
 //! releaseDate: '2026-11-13T21:54:02.984Z'
 //! ```
 //!
+//! macOS adds `minimumSystemVersion`, the oldest system the release starts on
+//! (`system_version.rs` says in which numbers).
+//!
 //! This reads exactly that shape and nothing wider. A feed it cannot read is
 //! an error, never a guess: the file decides what the app installs.
 
@@ -50,6 +53,8 @@ pub struct UpdateInfo {
     /// The file an updater takes (`path` in the feed).
     pub path: String,
     pub release_date: Option<String>,
+    /// The oldest system kernel the release starts on, when the feed names one.
+    pub minimum_system: Option<Version>,
 }
 
 /// Why a feed file could not be read.
@@ -61,6 +66,8 @@ pub enum FeedError {
     MissingVersion,
     /// The version is not `major.minor.patch` with an optional pre-release.
     Version(String),
+    /// The oldest system is not a version.
+    MinimumSystem(String),
     NoFiles,
     /// A file with no name, no hash or no size, or with one that is not what
     /// it should be. The number is the file's place in the list, from 1.
@@ -80,6 +87,10 @@ impl fmt::Display for FeedError {
                     "the update feed's version {version:?} is not a version"
                 )
             }
+            Self::MinimumSystem(version) => write!(
+                formatter,
+                "the update feed's oldest system {version:?} is not a version"
+            ),
             Self::NoFiles => formatter.write_str("the update feed lists no files"),
             Self::File(index) => write!(formatter, "the update feed's file {index} is incomplete"),
             Self::Path(path) => {
@@ -106,6 +117,7 @@ pub fn parse_update_info(text: &str) -> Result<UpdateInfo, FeedError> {
     let mut version = None;
     let mut path = None;
     let mut release_date = None;
+    let mut minimum_system = None;
     let mut files: Vec<PartialFile> = Vec::new();
     // Inside `files:`. Any other key's indented lines (release notes, say)
     // are that key's own and are skipped.
@@ -132,6 +144,7 @@ pub fn parse_update_info(text: &str) -> Result<UpdateInfo, FeedError> {
                 "version" => version = Some(value),
                 "path" => path = Some(value),
                 "releaseDate" => release_date = Some(value),
+                "minimumSystemVersion" => minimum_system = Some(value),
                 _ => {}
             }
             continue;
@@ -160,6 +173,9 @@ pub fn parse_update_info(text: &str) -> Result<UpdateInfo, FeedError> {
 
     let version = version.ok_or(FeedError::MissingVersion)?;
     let version = Version::parse(&version).map_err(|_| FeedError::Version(version))?;
+    let minimum_system = minimum_system
+        .map(|minimum| Version::parse(&minimum).map_err(|_| FeedError::MinimumSystem(minimum)))
+        .transpose()?;
     if files.is_empty() {
         return Err(FeedError::NoFiles);
     }
@@ -182,6 +198,7 @@ pub fn parse_update_info(text: &str) -> Result<UpdateInfo, FeedError> {
         files,
         path,
         release_date,
+        minimum_system,
     })
 }
 
@@ -242,6 +259,14 @@ impl UpdateInfo {
     /// comes before its release.
     pub fn is_newer_than(&self, current: &Version) -> bool {
         self.version > *current
+    }
+
+    /// The oldest system this release needs, when `kernel` is older. A system
+    /// that does not say what it is gets the update, as electron-updater does.
+    pub fn needs_newer_than(&self, kernel: Option<&Version>) -> Option<&Version> {
+        self.minimum_system
+            .as_ref()
+            .filter(|minimum| kernel.is_some_and(|kernel| kernel < *minimum))
     }
 }
 
@@ -375,6 +400,27 @@ releaseDate: '2026-11-13T22:09:54.560Z'
     /// parses them with the updater's reader: the feed the release script makes
     /// is a feed the app reads, and its digest and size check the bytes.
     #[test]
+    fn an_update_is_held_back_only_on_a_system_known_to_be_older() {
+        let named = |line: &str| parse_update_info(&format!("{MACOS_FEED}\n{line}\n"));
+        let info = named("minimumSystemVersion: 22.0.0").unwrap();
+        let oldest = version("22.0.0");
+        assert_eq!(
+            info.needs_newer_than(Some(&version("21.6.0"))),
+            Some(&oldest)
+        );
+        for runs_on in [Some(version("22.0.0")), Some(version("25.1.0")), None] {
+            assert_eq!(info.needs_newer_than(runs_on.as_ref()), None);
+        }
+        let any = parse_update_info(MACOS_FEED).unwrap();
+        assert_eq!(any.needs_newer_than(Some(&version("20.0.0"))), None);
+        // Never a guess: a line that cannot be read refuses the feed.
+        assert_eq!(
+            named("minimumSystemVersion: '13'"),
+            Err(FeedError::MinimumSystem("13".to_string()))
+        );
+    }
+
+    #[test]
     fn reads_what_the_release_generator_writes() {
         const MACOS: &str =
             include_str!("../../../protocol-fixtures/gpui-update-feed/latest-mac.yml");
@@ -395,6 +441,8 @@ releaseDate: '2026-11-13T22:09:54.560Z'
             let info = parse_update_info(feed).expect("the generator's feed parses");
             assert_eq!(info.version, version("9.9.9"));
             assert_eq!(info.path, name);
+            let oldest = (name.contains("-mac-")).then(|| version("22.0.0"));
+            assert_eq!(info.minimum_system, oldest);
             assert_eq!(info.files.len(), 1);
             let package = info.package();
             assert_eq!(package.url, name);

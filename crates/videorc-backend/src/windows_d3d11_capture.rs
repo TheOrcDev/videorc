@@ -237,8 +237,9 @@ pub(crate) fn open_capture_for_plan<D, W>(
         return Err(error);
     };
     tracing::warn!(
-        "Desktop Duplication could not open {}: {error}; capturing it through Windows Graphics Capture with the cursor drawn by Windows",
-        plan.selection.screen_id()
+        "Desktop Duplication could not open output {} on adapter {}: {error}; capturing it through Windows Graphics Capture with the cursor drawn by Windows",
+        plan.selection.output_index,
+        plan.selection.adapter_luid
     );
     open_wgc(fallback_plan)
         .map(|capture| {
@@ -318,8 +319,31 @@ impl WindowsD3d11CapturePlan {
             && self.cursor_mode == Some(WindowsD3d11CursorMode::ExcludedWgc)
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve(
         screen_id: &str,
+        capture_cursor: bool,
+        session_adapter_luid: DxgiAdapterLuid,
+        generation: u64,
+        wgc_probe: WindowsD3d11WgcCursorExclusionProbe,
+    ) -> Result<Self, WindowsD3d11CaptureError> {
+        let selection = WindowsDxgiOutputSelection::resolve(screen_id).map_err(|error| {
+            WindowsD3d11CaptureError::new(
+                WindowsD3d11CaptureFallbackReason::InvalidScreenId,
+                error.to_string(),
+            )
+        })?;
+        Self::for_selection(
+            selection,
+            capture_cursor,
+            session_adapter_luid,
+            generation,
+            wgc_probe,
+        )
+    }
+
+    pub(crate) fn for_selection(
+        selection: WindowsDxgiOutputSelection,
         capture_cursor: bool,
         session_adapter_luid: DxgiAdapterLuid,
         generation: u64,
@@ -331,12 +355,6 @@ impl WindowsD3d11CapturePlan {
                 "capture generation zero is reserved",
             ));
         }
-        let selection = WindowsDxgiOutputSelection::parse(screen_id).map_err(|error| {
-            WindowsD3d11CaptureError::new(
-                WindowsD3d11CaptureFallbackReason::InvalidScreenId,
-                error.to_string(),
-            )
-        })?;
         if selection.adapter_luid != session_adapter_luid {
             return Err(WindowsD3d11CaptureError::new(
                 WindowsD3d11CaptureFallbackReason::AdapterMismatch,
@@ -1290,6 +1308,7 @@ mod runtime {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::windows_d3d11_device::WindowsD3d11Device;
+    use crate::windows_displays::{CaptureHold, OpenedBy, ScreenLookupError, ScreenWatch};
     use windows::Foundation::{IClosable, TypedEventHandler};
     use windows::Graphics::Capture::{
         Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -1319,10 +1338,11 @@ mod runtime {
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::core::{IInspectable, Interface, factory};
 
-    #[derive(Debug)]
     struct WindowsD3d11OutputBinding {
         output: IDXGIOutput1,
         monitor: HMONITOR,
+        /// Keeps the capture on the chosen monitor from here on.
+        watch: ScreenWatch,
         rotation: WindowsD3d11OutputRotation,
         width: u32,
         height: u32,
@@ -1377,9 +1397,16 @@ mod runtime {
                 "the D3D11 device's DXGI adapter LUID changed during capture binding",
             ));
         }
-        // SAFETY: the stable output index is enumerated on the selected
+        let display = crate::windows_displays::lookup(selection.screen).map_err(screen_gone)?;
+        if display.adapter_luid != selection.adapter_luid.as_u64() {
+            return Err(WindowsD3d11CaptureError::new(
+                WindowsD3d11CaptureFallbackReason::AdapterMismatch,
+                "the chosen monitor is on another graphics adapter now",
+            ));
+        }
+        // SAFETY: the monitor's output index is enumerated on the selected
         // adapter; not-found remains a named capability failure.
-        let output = unsafe { adapter.EnumOutputs(selection.output_index) }.map_err(|error| {
+        let output = unsafe { adapter.EnumOutputs(display.output_index) }.map_err(|error| {
             let reason = if error.code() == DXGI_ERROR_NOT_FOUND {
                 WindowsD3d11CaptureFallbackReason::OutputUnavailable
             } else {
@@ -1389,7 +1416,7 @@ mod runtime {
                 reason,
                 format!(
                     "DXGI output {} was unavailable: {error}",
-                    selection.output_index
+                    display.output_index
                 ),
             )
         })?;
@@ -1400,6 +1427,17 @@ mod runtime {
                 format!("IDXGIOutput::GetDesc failed: {error}"),
             )
         })?;
+        // This adapter was opened with the session and can list its outputs in
+        // an older order: the output must be the monitor's own.
+        if output_descriptor.Monitor.0 as isize != display.monitor
+            || crate::screen_capture::utf16_z(&output_descriptor.DeviceName).as_deref()
+                != Some(display.gdi_name.as_str())
+        {
+            return Err(WindowsD3d11CaptureError::new(
+                WindowsD3d11CaptureFallbackReason::OutputUnavailable,
+                "the adapter's output is not the chosen monitor's",
+            ));
+        }
         if !output_descriptor.AttachedToDesktop.as_bool() {
             return Err(WindowsD3d11CaptureError::new(
                 WindowsD3d11CaptureFallbackReason::OutputUnavailable,
@@ -1438,10 +1476,37 @@ mod runtime {
                 )
             })?,
             monitor: output_descriptor.Monitor,
+            watch: ScreenWatch::new(selection.screen, display, OpenedBy::Monitor),
             rotation,
             width,
             height,
         })
+    }
+
+    /// Ends this capture for good: the session then draws the Preview's
+    /// pictures, whose capture opens again on the chosen monitor.
+    fn screen_moved() -> WindowsD3d11CaptureError {
+        WindowsD3d11CaptureError::new(
+            WindowsD3d11CaptureFallbackReason::OutputUnavailable,
+            crate::windows_graphics_capture::ScreenMoved.to_string(),
+        )
+    }
+
+    /// An error ends this capture for the whole session, so none of its
+    /// pictures can stand while nobody knows whose they are.
+    fn on_the_chosen_monitor(hold: CaptureHold) -> Result<(), WindowsD3d11CaptureError> {
+        match hold {
+            CaptureHold::Publish => Ok(()),
+            CaptureHold::Moved => Err(screen_moved()),
+            CaptureHold::Stop(error) => Err(screen_gone(error)),
+        }
+    }
+
+    fn screen_gone(error: ScreenLookupError) -> WindowsD3d11CaptureError {
+        WindowsD3d11CaptureError::new(
+            WindowsD3d11CaptureFallbackReason::OutputUnavailable,
+            error.to_string(),
+        )
     }
 
     struct AcquiredDuplicationFrame<'a> {
@@ -1511,6 +1576,7 @@ mod runtime {
 
     pub(crate) struct WindowsD3d11DesktopDuplicationCapture {
         selection: WindowsDxgiOutputSelection,
+        watch: ScreenWatch,
         duplication: IDXGIOutputDuplication,
         rotation: WindowsD3d11OutputRotation,
         diagnostics: WindowsD3d11CaptureDiagnostics,
@@ -1569,6 +1635,7 @@ mod runtime {
                 })?;
             Ok(Self {
                 selection: plan.selection,
+                watch: binding.watch,
                 duplication,
                 rotation: binding.rotation,
                 diagnostics: WindowsD3d11CaptureDiagnostics::for_plan(plan),
@@ -1594,6 +1661,7 @@ mod runtime {
             // SAFETY: same-adapter recreation stays on the media thread.
             self.duplication = unsafe { binding.output.DuplicateOutput(device.raw_device()) }
                 .map_err(map_duplication_create_error)?;
+            self.watch = binding.watch;
             self.rotation = binding.rotation;
             self.pointer_shape_revision = 0;
             self.diagnostics.duplication_recreates =
@@ -1624,11 +1692,13 @@ mod runtime {
                 Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     self.diagnostics.acquisition_timeouts =
                         self.diagnostics.acquisition_timeouts.saturating_add(1);
-                    return Ok(None);
+                    // No picture: a pulled monitor sends none, so ask anyway.
+                    return on_the_chosen_monitor(self.watch.hold()).map(|()| None);
                 }
                 Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
                     self.diagnostics.access_lost_events =
                         self.diagnostics.access_lost_events.saturating_add(1);
+                    on_the_chosen_monitor(self.watch.hold())?;
                     return Err(WindowsD3d11CaptureError::new(
                         WindowsD3d11CaptureFallbackReason::DesktopDuplicationAccessLost,
                         format!("Desktop Duplication access was lost: {error}"),
@@ -1654,7 +1724,14 @@ mod runtime {
             }
             self.diagnostics.acquired_frames = self.diagnostics.acquired_frames.saturating_add(1);
             let desktop_changed = frame_info.LastPresentTime > 0;
-            let mut guard = AcquiredDuplicationFrame::new(&self.duplication, desktop_changed)?;
+            // Judged before a pixel is copied: the output can be another
+            // monitor's after a display change.
+            let hold = self.watch.hold();
+            let mut guard = AcquiredDuplicationFrame::new(
+                &self.duplication,
+                desktop_changed && hold == CaptureHold::Publish,
+            )?;
+            on_the_chosen_monitor(hold)?;
             if desktop_changed {
                 let resource = resource.ok_or_else(|| {
                     WindowsD3d11CaptureError::new(
@@ -1961,6 +2038,7 @@ mod runtime {
 
     pub(crate) struct WindowsD3d11WgcMonitorCapture {
         selection: WindowsDxgiOutputSelection,
+        watch: ScreenWatch,
         rotation: WindowsD3d11OutputRotation,
         item: GraphicsCaptureItem,
         frame_pool: Direct3D11CaptureFramePool,
@@ -2159,6 +2237,7 @@ mod runtime {
             })?;
             Ok(Self {
                 selection: plan.selection,
+                watch: binding.watch,
                 rotation: binding.rotation,
                 item,
                 frame_pool,
@@ -2186,7 +2265,8 @@ mod runtime {
             let callback_count = self.callback_count.load(Ordering::Acquire);
             self.diagnostics.wgc_frame_callbacks = callback_count;
             if callback_count == self.drained_callback_count {
-                return Ok(None);
+                // No picture: a pulled monitor sends none, so ask anyway.
+                return on_the_chosen_monitor(self.watch.hold()).map(|()| None);
             }
             let mut latest: Option<Direct3D11CaptureFrame> = None;
             let pending_callbacks = callback_count.saturating_sub(self.drained_callback_count);
@@ -2207,6 +2287,10 @@ mod runtime {
             let Some(frame) = latest else {
                 return Ok(None);
             };
+            if let Err(error) = on_the_chosen_monitor(self.watch.hold()) {
+                let _ = frame.Close();
+                return Err(error);
+            }
             let timestamp = frame.SystemRelativeTime().map_err(|error| {
                 WindowsD3d11CaptureError::new(
                     WindowsD3d11CaptureFallbackReason::WgcUnavailable,

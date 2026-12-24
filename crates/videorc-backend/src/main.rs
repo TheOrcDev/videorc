@@ -372,6 +372,7 @@ mod windows_d3d11_session;
 mod windows_d3d11_stage_timing;
 #[allow(dead_code)]
 mod windows_d3d11_test_pattern;
+mod windows_displays;
 #[cfg(target_os = "windows")]
 mod windows_graphics_capture;
 #[cfg(target_os = "windows")]
@@ -21148,6 +21149,7 @@ fn cloud_hooks(state: &AppState) -> cloud_show::CloudHooks {
                             .take();
                         room_camera_source::set_kept_for_room(false);
                         preview_camera::return_camera_from_talk_show(&state).await;
+                        captions::sync_point_after_room(&state).await;
                         Ok(())
                     }
                 }

@@ -623,6 +623,7 @@ fn screen(id: &str, display_uuid: &str) -> Device {
         display_uuid: Some(display_uuid.into()),
         alternate_id: None,
         builtin: None,
+        only_known_display: None,
         id: id.into(),
         name: "Display 1".into(),
         kind: DeviceKind::Screen,

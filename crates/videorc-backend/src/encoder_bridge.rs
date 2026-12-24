@@ -2468,6 +2468,14 @@ impl IsoVideoStopBoundary {
     }
 }
 
+/// Frames each separate file keeps after a shed, `None` for one that did not
+/// end with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceIsoShedFrames {
+    pub screen: Option<u64>,
+    pub camera: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 struct IsoBatchMember {
     store: Arc<SourceIsoBatchStore>,
@@ -2484,6 +2492,20 @@ impl IsoBatchMember {
     /// were shed, or `None` while it records.
     fn shed_frames(&self) -> Option<u64> {
         self.store.shed_frames(self.role)
+    }
+}
+
+/// W135: a separate file still catching up when Stop arrives may owe more than
+/// `ISO_TERMINAL_VIDEO_DRAIN` can encode. Such a file ends at its own last tick, before
+/// anyone reads the Stop boundary, instead of failing the drain.
+fn shed_late_iso_member_at_stop(
+    member: Option<&IsoBatchMember>,
+    stop_at: Option<&IsoVideoStopBoundary>,
+) {
+    if let (Some(member), Some(stop_at)) = (member, stop_at)
+        && stop_at.global.get().is_some()
+    {
+        member.store.shed_late_files_at_stop();
     }
 }
 
@@ -3092,11 +3114,20 @@ impl EncoderBridgeRecordingSession {
             .and_then(IsoBatchMember::shed_frames)
     }
 
-    /// Plan 200 D1: true for exactly one caller per take after a shed.
-    pub(crate) fn claim_source_iso_shed_report(&self) -> bool {
-        self.iso_member
-            .as_ref()
-            .is_some_and(|member| member.store.claim_shed_report())
+    /// W135: once Stop has its boundary, end a separate file that is too far
+    /// behind to reach it ([`shed_late_iso_member_at_stop`]).
+    pub(crate) fn shed_source_iso_if_late_at_stop(&self) {
+        shed_late_iso_member_at_stop(self.iso_member.as_ref(), self.graceful_stop_at.as_deref());
+    }
+
+    /// Plan 200 D1: `Some` for exactly one caller per take after a shed, with
+    /// the frames the Screen and the Camera file keep.
+    pub(crate) fn claim_source_iso_shed_report(&self) -> Option<SourceIsoShedFrames> {
+        let kept = self.iso_member.as_ref()?.store.claim_shed_report()?;
+        Some(SourceIsoShedFrames {
+            screen: kept[source_iso_batch::SCREEN],
+            camera: kept[source_iso_batch::CAMERA],
+        })
     }
 
     /// ISO local output closes on the shared content-clock boundary. Abort and
@@ -3727,6 +3758,9 @@ impl RecordingStartBarrier {
         track_shift_ms: i32,
         iso_stores: Option<CompositorSourceIsoFrameStores>,
     ) -> Arc<Self> {
+        if let Some(iso) = iso_stores.as_ref() {
+            iso.batches.set_fps(fps);
+        }
         Arc::new(Self {
             participants,
             origin_store,
@@ -5133,6 +5167,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 }
             }
         }
+        shed_late_iso_member_at_stop(iso_member.as_ref(), graceful_stop_at.as_deref());
         // Plan 200 D1: a shed separate file drains to its own last tick, even
         // while output pressure keeps it from selecting another frame.
         install_iso_shed_boundary(
@@ -14217,6 +14252,71 @@ mod tests {
             iso_terminal_video_tick(boundary, epoch, 30, 1, 1, Instant::now()),
             IsoTerminalVideoTick::Complete
         );
+        // W135: Stop with Camera 20 ticks late, more than the drain can encode.
+        // It ends at its own last tick, and that is a complete file.
+        let store = Arc::new(SourceIsoBatchStore::default());
+        store.set_fps(30);
+        let camera = IsoBatchMember {
+            store: store.clone(),
+            role: source_iso_batch::CAMERA,
+        };
+        for index in 0..=20 {
+            frames.publish_with_metadata(
+                index + 8,
+                2,
+                2,
+                CompositorPixelFormat::yuv420p_cpu_buffer(),
+                CompositorFrameExportHandle::default().with_presentation_time(at),
+                at,
+                vec![0; 6],
+            );
+            let frame = frames.latest();
+            assert!(store.publish(
+                store.membership(),
+                index + 8,
+                [frame.clone(), frame.clone(), frame]
+            ));
+            for role in [
+                source_iso_batch::COMBINED,
+                source_iso_batch::SCREEN,
+                source_iso_batch::CAMERA,
+            ] {
+                if role != source_iso_batch::CAMERA || index == 0 {
+                    store.select(index, role, |_| true).unwrap();
+                }
+            }
+        }
+        let stop_at = IsoVideoStopBoundary {
+            local: StdMutex::new(None),
+            global: Arc::new(OnceLock::new()),
+        };
+        shed_late_iso_member_at_stop(Some(&camera), Some(&stop_at));
+        assert!(camera.active(), "no Stop yet");
+        let stop = epoch + Duration::from_millis(700);
+        stop_at.global.set(stop).unwrap();
+        // Before the fix this was the drain: one frame of 21 after 250 ms.
+        assert_eq!(
+            iso_terminal_video_tick(stop, epoch, 30, 1, 1, stop + ISO_TERMINAL_VIDEO_DRAIN),
+            IsoTerminalVideoTick::TimedOut
+        );
+        shed_late_iso_member_at_stop(Some(&camera), Some(&stop_at));
+        assert!(install_iso_shed_boundary(
+            Some(&camera),
+            Some(&stop_at),
+            Some(epoch),
+            30
+        ));
+        assert_eq!(
+            iso_terminal_video_tick(
+                stop_at.boundary().unwrap(),
+                epoch,
+                30,
+                1,
+                1,
+                stop + ISO_TERMINAL_VIDEO_DRAIN
+            ),
+            IsoTerminalVideoTick::Complete
+        );
         // Combined never installs a shed boundary.
         let combined = IsoBatchMember {
             store,
@@ -15651,6 +15751,74 @@ mod tests {
         publish_test_compositor_frame(&camera, 8, 4, 4, &[99; 24]);
         assert_eq!(camera_frame.unwrap().sequence, 7);
         assert_eq!(primary_frame.unwrap().sequence, 7);
+    }
+
+    /// W135: on every busy Mac the Screen and Camera files ended after 1 to 8
+    /// pictures, because one encoder paused for about 100 ms at the start. The
+    /// take's own start barrier must let it catch up.
+    #[test]
+    fn source_iso_take_survives_one_encoder_pausing_at_its_start() {
+        let make_store = || Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
+        let (primary, screen, camera) = (make_store(), make_store(), make_store());
+        let batches = Arc::new(SourceIsoBatchStore::default());
+        let _barrier = RecordingStartBarrier::new(
+            3,
+            Some(primary.clone()),
+            30,
+            0,
+            Some(CompositorSourceIsoFrameStores {
+                screen: screen.clone(),
+                camera: camera.clone(),
+                camera_size: (4, 4),
+                batches: batches.clone(),
+            }),
+        );
+        let at = Instant::now();
+        let clock = |index: u64, now: Instant| {
+            IsoCompositorContentClock::for_tick(at, index + 1, 30, now, true, now)
+        };
+        let read = |role: usize, index: u64| {
+            let now = Instant::now();
+            let member = IsoBatchMember {
+                store: batches.clone(),
+                role,
+            };
+            poll_iso_completed_batch(
+                &member,
+                index,
+                clock(index, now),
+                &AtomicBool::new(false),
+                |_| now,
+            )
+            .map(|frame| frame.map(|frame| frame.sequence))
+        };
+        let roles = [
+            source_iso_batch::COMBINED,
+            source_iso_batch::SCREEN,
+            source_iso_batch::CAMERA,
+        ];
+        for index in 0..=4 {
+            let frames = [&primary, &screen, &camera].map(|store| {
+                publish_test_compositor_frame(store, index + 1, 4, 4, &[0; 24]);
+                store.lock().unwrap().latest()
+            });
+            assert!(batches.publish(batches.membership(), index + 1, frames));
+            for role in roles {
+                // The Camera encoder stands still after its first picture.
+                if role != source_iso_batch::CAMERA || index == 0 {
+                    assert_eq!(read(role, index), Ok(Some(index + 1)));
+                }
+            }
+        }
+        for index in 1..=4 {
+            let sequence = read(source_iso_batch::CAMERA, index);
+            assert!(
+                matches!(sequence, Ok(Some(4 | 5))),
+                "the Camera file ended at picture {index}: {sequence:?}"
+            );
+        }
+        assert_eq!(batches.membership().active, [true; 3]);
+        assert_eq!(batches.shed_frames(source_iso_batch::SCREEN), None);
     }
 
     #[test]

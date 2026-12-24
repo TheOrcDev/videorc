@@ -50,6 +50,7 @@ function fakeApp(dir, version) {
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Videorc</string>
 <key>CFBundleShortVersionString</key><string>${version}</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>CFBundleVersion</key><string>${version}</string>
 </dict></plist>
 `

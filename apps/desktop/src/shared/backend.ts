@@ -477,6 +477,11 @@ export interface Device {
   height?: number
   /** Plan 263 R3: cameras only, the computer's built-in camera. */
   builtin?: boolean
+  /**
+   * Windows displays only: the one monitor this computer ever had, so a screen
+   * ID saved before 0.39.14 (by position) can only mean this one.
+   */
+  onlyKnownDisplay?: boolean
 }
 
 export interface DeviceList {
@@ -4879,6 +4884,14 @@ export interface SessionListItem {
    * recording that failed mid-take): `recovered` once its MKV became an MP4,
    * `failed` when that did not work. Absent on every other row. */
   interruptionRecovery?: InterruptionRecovery
+  /** W135: a take's Screen or Camera file that ended before Stop because the
+   * computer couldn't keep up; `durationMs` is where it ended. */
+  endedEarly?: SeparateFileEndedEarly
+}
+
+export interface SeparateFileEndedEarly {
+  /** The take's Combined recording ran to its Stop and is saved. */
+  mainRecordingComplete: boolean
 }
 
 export type InterruptionRecovery = 'recovered' | 'failed'

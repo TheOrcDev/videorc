@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { isWindowsMonitorScreenId } from './windows-screen-id.mjs'
 
 export const WINDOWS_D3D11_MEDIA_SCHEMA = 'videorc.windows-d3d11-media-stage'
 export const WINDOWS_D3D11_MEDIA_SCHEMA_VERSION = 1
@@ -94,7 +95,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_device::tests::a_hold_keeps_the_media_thread_across_a_session_hand_over',
     'windows_d3d11_device::tests::a_private_read_back_never_feeds_the_preview_ring',
     'windows_d3d11_device::tests::cancelled_capture_and_pointer_failure_wait_for_gpu_completion_before_reuse',
-    'windows_d3d11_device::tests::canonical_dxgi_screen_id_round_trips_adapter_and_output',
+    'windows_d3d11_device::tests::a_screen_id_that_names_no_monitor_is_refused',
     'windows_d3d11_device::tests::cloned_export_ticket_releases_role_exactly_once_on_last_drop',
     'windows_d3d11_device::tests::device_loss_retires_each_generation_once_without_touching_replacement',
     'windows_d3d11_device::tests::exhaustion_names_the_bucket_holders_and_role_holds',
@@ -106,7 +107,6 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_device::tests::retire_held_closes_only_a_thread_that_holds_alone_keep',
     'windows_d3d11_device::tests::retired_encoder_counters_preserve_final_drain_and_flush_timeouts',
     'windows_d3d11_device::tests::the_last_hold_retires_an_unused_thread_and_stale_holds_are_no_ops',
-    'windows_d3d11_device::tests::windows_d3d11_adapter_selection_rejects_invalid_screen_ids',
     'windows_d3d11_device::tests::windows_d3d11_coordinator_rejects_cross_adapter_reuse',
     'windows_d3d11_device::tests::windows_d3d11_latency_samples_are_bounded_and_report_p95_and_max',
     'windows_d3d11_device::tests::windows_d3d11_media_authority_orders_capture_and_compositor_commands',
@@ -1499,7 +1499,7 @@ function validatePathHost(value, failures) {
     ) {
       failures.push('host canonical Windows OS identity was invalid')
     }
-    if (!/^screen:dxgi:[a-f0-9]{16}:\d+$/.test(value.canonicalInputs.selectedScreenId ?? '')) {
+    if (!isWindowsMonitorScreenId(value.canonicalInputs.selectedScreenId ?? '')) {
       failures.push('host canonical selectedScreenId was invalid')
     }
     if (!/^[a-f0-9]{16}$/.test(value.canonicalInputs.adapterLuid ?? '')) {

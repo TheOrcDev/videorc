@@ -459,6 +459,7 @@ pub fn list_v4l2_cameras_with_state(
                     display_uuid: None,
                     alternate_id: None,
                     builtin: None,
+                    only_known_display: None,
                     id: format!(
                         "camera:linux-v4l2-ambiguous:{}",
                         crate::audio::encode_hex(entry.node.as_bytes())
@@ -535,6 +536,7 @@ pub fn list_v4l2_cameras_with_state(
                 display_uuid: None,
                 alternate_id,
                 builtin: None,
+                only_known_display: None,
                 id,
                 name: entry.name,
                 kind: DeviceKind::Camera,

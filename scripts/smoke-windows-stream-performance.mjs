@@ -62,6 +62,7 @@ import {
   windowsStreamCaptureProtectionPlacement
 } from './lib/windows-stream-performance.mjs'
 import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
+import { isWindowsMonitorScreenId, windowsScreenPlace } from './lib/windows-screen-id.mjs'
 
 class BlockedRunError extends Error {
   constructor(message) {
@@ -661,7 +662,7 @@ async function runScenario({
     })
     const dxgiCandidates = runtime
       .nativeWindowsScreenCandidates(deviceList?.devices ?? [])
-      .filter((device) => /^screen:dxgi:[0-9a-f]{16}:\d+$/i.test(device.id))
+      .filter((device) => isWindowsMonitorScreenId(device.id))
     const requestedDisplayId = process.env.VIDEORC_WINDOWS_ACCEPTANCE_DISPLAY_ID?.trim()
     if (!requestedDisplayId) {
       throw new BlockedRunError(
@@ -1247,7 +1248,7 @@ async function runScenario({
       samples: gpuAttribution.samples,
       expectedSamples: expectedGpuSamples,
       processIds: gpuAttribution.processIds,
-      adapterLuid: adapterLuidFromDxgiId(selectedScreen.id)
+      adapterLuid: adapterLuidOfScreen(selectedScreen)
     })
     const gpuCollectionBlockers =
       gpuCollection?.exitCode === 0 && !gpuCollection?.error
@@ -3118,10 +3119,10 @@ async function collectGpuSamples({ runtime, warmupMs, intervalMs, expectedSample
   })
 }
 
-function adapterLuidFromDxgiId(sourceId) {
-  const match = /^screen:dxgi:([0-9a-f]{16}):\d+$/i.exec(sourceId ?? '')
-  if (!match) return null
-  return `0x${match[1].slice(0, 8)}:0x${match[1].slice(8)}`
+function adapterLuidOfScreen(screen) {
+  const luid = windowsScreenPlace(screen)?.adapterLuid
+  if (!luid) return null
+  return `0x${luid.slice(0, 8)}:0x${luid.slice(8)}`
 }
 
 async function waitForPreviewFrame(runtime, ws, sourceId) {

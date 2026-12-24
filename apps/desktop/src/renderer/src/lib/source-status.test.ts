@@ -6,9 +6,9 @@ import {
   selectedDeviceStatus,
   systemAudioStatus,
   unknownDeviceWarnings,
-  SCREEN_SHARE_DIALOG_PENDING_MESSAGE,
   videoSourceStatus
 } from '@/lib/source-status'
+import { SCREEN_SHARE_DIALOG_PENDING_MESSAGE } from '@/lib/state-labels'
 import { takeoverMicrophoneStatus } from '@/lib/takeover-microphone'
 
 // Plan 173: one status vocabulary for the four Sources rows.
@@ -136,6 +136,14 @@ describe('videoSourceStatus', () => {
       label: 'Not found',
       tone: 'warn',
       hint: 'That screen or window is gone. Choose another.'
+    })
+    // A Windows monitor reads as it does on Studio.
+    expect(
+      videoSourceStatus({ ...base, kind: 'screen', device: 'missing', windowsScreen: true })
+    ).toEqual({
+      label: 'Not found',
+      tone: 'warn',
+      hint: "Your screen isn't connected. Reconnect it or choose another."
     })
     expect(videoSourceStatus({ ...base, device: 'unavailable' })?.label).toBe('Not found')
   })

@@ -270,6 +270,7 @@ mod tests {
             display_uuid: None,
             alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: id.to_string(),
             name: format!("{id} name"),
             kind,

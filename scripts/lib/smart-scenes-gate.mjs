@@ -216,6 +216,34 @@ export function unwrapContentClockMs(moduloMs, referenceMs, periodMs = CONTENT_C
   return best
 }
 
+/** The sweeping block of the fixture windows: one step per redraw, 12 steps. */
+export const REDRAW_TICKS = 12
+const REDRAW_BLOCK = Object.freeze({ y: 0.96, width: 0.06, travel: 0.34, minWhite: 180 })
+
+/**
+ * Which of its 12 places the fixture's sweeping block stands at, or null when
+ * no block of its size is there (the still, a flash, another picture). The
+ * window moves it one place per redraw, so two pictures one place apart have
+ * no redraw between them. Keep in step with scripts/fixtures/fixture-window.swift.
+ */
+export function decodeRedrawTick(frame, width, height) {
+  const row = Math.floor(height * REDRAW_BLOCK.y) * width * 3
+  const white = (x) =>
+    [0, 1, 2].every((channel) => frame[row + x * 3 + channel] >= REDRAW_BLOCK.minWhite)
+  const until = Math.ceil(width * (REDRAW_BLOCK.travel + REDRAW_BLOCK.width)) + 1
+  const places = []
+  for (let x = 0; x < until; x += 1) if (white(x)) places.push(x)
+  if (places.length === 0) return null
+  const first = places[0]
+  const last = places.at(-1)
+  const run = (last - first + 1) / width
+  if (places.length !== last - first + 1 || Math.abs(run - REDRAW_BLOCK.width) > 0.015) return null
+  const left = (first + last + 1) / 2 / width - REDRAW_BLOCK.width / 2
+  const place = (left / REDRAW_BLOCK.travel) * REDRAW_TICKS
+  const tick = Math.round(place)
+  return tick >= 0 && tick < REDRAW_TICKS && Math.abs(place - tick) <= 0.35 ? Math.abs(tick) : null
+}
+
 /**
  * The probe's per-frame features plus `sharp` (the hard-edge share) and
  * `contentMs` (the fixture's content clock, wrapped, or null) for one rgb24
@@ -228,6 +256,7 @@ export function frostFeaturesFromRawFrames(buffer, { width, height, repeatThresh
     const frame = buffer.subarray(feature.index * frameBytes, (feature.index + 1) * frameBytes)
     feature.sharp = Number(sharpFraction(frame, width, height).toFixed(5))
     feature.contentMs = decodeContentClock(frame, width, height)
+    feature.tick = decodeRedrawTick(frame, width, height)
   }
   return features
 }
@@ -378,6 +407,12 @@ export const HIDE_CONTENT_BUDGET = Object.freeze({
    * a picture drawn after the gate closed is taken after it and held.
    */
   showDisplaySlackMs: 34,
+  /**
+   * The block's 12 places repeat, so "one place further" may also be 13
+   * redraws. At 30 redraws a second a full round takes 400 ms, however busy
+   * the Mac is; two pictures at most this far apart can't be a round apart.
+   */
+  oneRedrawMaxMs: 300,
   /** Share of live frames that must carry a readable clock, or the judge is blind. */
   minReadableShare: 0.8,
   /** A clock read this far behind the newest one before it is out of order. */
@@ -396,6 +431,10 @@ export const HIDE_CONTENT_BUDGET = Object.freeze({
  * drawn at its content clock; one drawn at or after the gate closed
  * (`hideGateAtMs`, the backend's `since`) and before the Show press, less the
  * display slack, is a leak, wherever it sits in the file's timeline.
+ *
+ * One picture is no leak: the window's last one before the Show, when the file
+ * proves nothing was drawn between it and the Show. The screen still shows it
+ * then, and the capture puts it back once macOS says nothing changed.
  *
  * Also: enough live frames carry a readable clock (else the judge is blind),
  * and the clock never runs backwards (a picture from before the hide shown
@@ -423,6 +462,8 @@ export function hiddenContentVerdict({
     liveFrames: 0,
     liveReadable: 0,
     leaks: [],
+    /** Drawn while hidden, but proven to be what the screen showed at the Show. */
+    onScreenAtShow: [],
     backwards: [],
     /** The newest picture drawn before the gate closed, and how long before. */
     lastBeforeHideMs: null,
@@ -433,6 +474,34 @@ export function hiddenContentVerdict({
   }
   const leakFromMs = hideGateAtMs
   const leakUntilMs = showAtMs - budget.showDisplaySlackMs
+  /**
+   * Proof from the pictures alone: the next one in the file was drawn no
+   * earlier than the Show and is the window's very next redraw. `why` says
+   * what is missing when it isn't proven.
+   */
+  const screenAtShowProof = (index) => {
+    const at = features.findIndex((feature) => feature.index === index)
+    const picture = features[at]
+    const next = features
+      .slice(at + 1)
+      .find((feature) => feature.contentMs !== picture.contentMs || feature.tick !== picture.tick)
+    const drawnMs = Math.round(unwrapContentClockMs(picture.contentMs, hideGateAtMs) - showAtMs)
+    const nextDrawnMs =
+      next?.contentMs == null
+        ? null
+        : Math.round(unwrapContentClockMs(next.contentMs, hideGateAtMs) - showAtMs)
+    const place = picture.tick ?? null
+    const nextPlace = next?.tick ?? null
+    let why = null
+    if (place == null || nextPlace == null || nextDrawnMs == null)
+      why = 'a place or a draw time is unreadable'
+    else if (nextDrawnMs < 0) why = 'the next picture is from before the show too'
+    else if (nextDrawnMs - drawnMs > budget.oneRedrawMaxMs)
+      why = `more than ${budget.oneRedrawMaxMs} ms apart, the block may have gone a full round`
+    else if (nextPlace !== (place + 1) % REDRAW_TICKS)
+      why = 'not one place further, the window drew something in between'
+    return { proven: why == null, why, place, nextPlace, drawnMs, nextDrawnMs }
+  }
   let newest = null
   for (const feature of features) {
     const live = feature.sharp >= sharpLiveMin && feature.centre !== 'white'
@@ -467,6 +536,14 @@ export function hiddenContentVerdict({
       })
     newest = newest == null ? drawnAtMs : Math.max(newest, drawnAtMs)
   }
+  // The window's last picture before the Show is still the screen after it: a
+  // busy Mac redraws it only every 100 ms or so.
+  verdict.leaks = verdict.leaks.filter((leak) => {
+    leak.proof = screenAtShowProof(leak.index)
+    if (!leak.proof.proven) return true
+    verdict.onScreenAtShow.push(leak)
+    return false
+  })
   const failures = verdict.failures
   if (verdict.liveFrames === 0) failures.push('no live frames to read the content clock from')
   else if (verdict.liveReadable < verdict.liveFrames * budget.minReadableShare)
@@ -486,6 +563,47 @@ export function hiddenContentVerdict({
     )
   verdict.ok = failures.length === 0
   return verdict
+}
+
+/**
+ * One line per picture from before the Show that the proof was asked about:
+ * both places and draw times, also when it passed. A green run without such a
+ * line says nothing about the proof.
+ */
+export function showProofLines({ leaks, onScreenAtShow }) {
+  const signed = (ms) => (ms == null ? 'unreadable' : `${ms > 0 ? '+' : ''}${ms} ms`)
+  const lines = [...onScreenAtShow, ...leaks].map(
+    ({ proof }) =>
+      `picture from before the show: place ${proof.place ?? 'unreadable'} drawn at ${signed(proof.drawnMs)}, next: place ${proof.nextPlace ?? 'unreadable'} drawn at ${signed(proof.nextDrawnMs)}; ` +
+      (proof.proven ? 'PROVEN still on screen at the show' : `not proven, a leak: ${proof.why}`)
+  )
+  return [...new Set(lines)]
+}
+
+/**
+ * Plan 200 D1: a Screen file shed under load ends early. One that ended
+ * before the hide can't show how the hide looks in it, so it is a named SKIP,
+ * never a pass. Every picture must prove it: the shed was reported before the
+ * hide, each live picture's clock is from before it, and there is no hidden
+ * still in the file. Null when that isn't so: then the file is judged as ever.
+ *
+ * @param {object} input
+ * @param {Array<{sharp:number,centre:string}>} input.features
+ * @param {ReturnType<typeof hiddenContentVerdict>} input.content
+ * @param {number | null} input.shedAtMs wall time the shed was reported
+ */
+export function shedBeforeHideSkip({
+  features,
+  content,
+  shedAtMs,
+  sharpHiddenMax = SHARP_HIDDEN_MAX
+}) {
+  if (shedAtMs == null || shedAtMs >= content.hideGateAtMs) return null
+  if (!content.ok || content.liveReadable < content.liveFrames) return null
+  if (content.firstAfterShowMs != null) return null
+  if (features.some((feature) => feature.centre !== 'white' && feature.sharp <= sharpHiddenMax))
+    return null
+  return `separate files shed under load (plan 200 D1) ${Math.round(content.hideGateAtMs - shedAtMs)} ms before the hide; the file ends there after ${features.length} pictures, so Hide screen in the Screen file is not judged`
 }
 
 /**
@@ -848,11 +966,27 @@ export function windowFillsPictureVerdict({ frame, width, height, window, tolera
 }
 
 /**
+ * A start that could only record a whole display while a window is shared: it
+ * must be refused in the wanted words, with nothing running and no file left,
+ * not even an empty one.
+ */
+export function windowRefusalVerdict({ name, wanted, refusal, state, files }) {
+  const failures = []
+  if (refusal == null) failures.push(`${name}: a shared window was not refused`)
+  else if (!wanted.test(refusal)) failures.push(`${name}: refused for another reason: ${refusal}`)
+  if (!['idle', 'failed'].includes(state))
+    failures.push(`${name}: the session is ${state} after it`)
+  if (files.length > 0) failures.push(`${name}: left ${files.join(', ')}`)
+  return { ok: failures.length === 0, failures, refusal, files }
+}
+
+/**
  * The whole run: every step's verdict in one list, in step order, so the
  * summary's last lines name what failed.
  */
 export function smartScenesVerdict(steps) {
   const failures = []
+  const notJudged = []
   for (const [name, step] of Object.entries(steps ?? {})) {
     if (!step) {
       failures.push(`${name}: not run`)
@@ -867,10 +1001,11 @@ export function smartScenesVerdict(steps) {
           continue
         }
         for (const failure of verdict.failures ?? []) failures.push(`${name}/${output}: ${failure}`)
+        if (verdict.skipped) notJudged.push(`${name}/${output}: ${verdict.reason}`)
       }
     }
   }
-  return { ok: failures.length === 0, failures }
+  return { ok: failures.length === 0, failures, notJudged }
 }
 
 function median(values) {

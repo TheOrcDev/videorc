@@ -155,11 +155,42 @@ test('selectMainRendererProcess requires --videorc-renderer-role=main and refuse
   assert.equal(picked.rendererCount, 2)
 
   assert.deepEqual(summarizeChildProcesses(children, 1000), [
-    { pid: 2000, name: 'Videorc.exe', type: 'gpu-process', role: null },
-    { pid: 2001, name: 'Videorc.exe', type: 'renderer', role: 'main' },
-    { pid: 2002, name: 'Videorc.exe', type: 'renderer', role: 'comments' },
-    { pid: 2003, name: 'videorc-backend.exe', type: null, role: null }
+    {
+      pid: 2000,
+      name: 'Videorc.exe',
+      type: 'gpu-process',
+      role: null,
+      createdAtMs: 1766390000000
+    },
+    {
+      pid: 2001,
+      name: 'Videorc.exe',
+      type: 'renderer',
+      role: 'main',
+      createdAtMs: 1766390000000
+    },
+    {
+      pid: 2002,
+      name: 'Videorc.exe',
+      type: 'renderer',
+      role: 'comments',
+      createdAtMs: 1766390000000
+    },
+    {
+      pid: 2003,
+      name: 'videorc-backend.exe',
+      type: null,
+      role: null,
+      createdAtMs: 1766390000000
+    }
   ])
+  assert.deepEqual(
+    summarizeChildProcesses(
+      [{ pid: 2004, ppid: 1000, name: 'Videorc.exe', commandLine: '--type=utility' }],
+      1000
+    ),
+    [{ pid: 2004, name: 'Videorc.exe', type: 'utility', role: null, createdAtMs: null }]
+  )
 
   const duplicateMain = [
     ...children,

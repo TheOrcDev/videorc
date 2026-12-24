@@ -148,6 +148,30 @@ impl CaptureRecoveryAdmissionGuard<'_> {
 
 pub(crate) type WindowsD3d11MediaCoordinatorSlot = Arc<StdMutex<WindowsD3d11MediaCoordinator>>;
 
+/// The output a D3D11 media thread was opened for, and the display topology
+/// it saw. Its DXGI adapter lists the outputs of that moment.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MediaThreadDisplay {
+    output_index: u32,
+    topology: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl MediaThreadDisplay {
+    /// Why a thread kept from the last session can't serve the next one: an
+    /// unplugged monitor gives the chosen one another output number.
+    fn unfit_for(self, output_index: u32, topology: u64) -> Option<&'static str> {
+        if self.output_index != output_index {
+            Some("another display output")
+        } else if self.topology != topology {
+            Some("the displays as they are now")
+        } else {
+            None
+        }
+    }
+}
+
 /// Process-local owner for the one Windows D3D11 media authority.
 ///
 /// The state machine is compiled and tested on every platform. The COM/D3D
@@ -162,6 +186,8 @@ pub(crate) struct WindowsD3d11MediaCoordinator {
     #[cfg(target_os = "windows")]
     active_pool_config: Option<WindowsD3d11TexturePoolConfig>,
     #[cfg(target_os = "windows")]
+    active_display: Option<MediaThreadDisplay>,
+    #[cfg(target_os = "windows")]
     media_thread: Option<WindowsD3d11MediaThread>,
     #[cfg(target_os = "windows")]
     client: Option<WindowsD3d11MediaClient>,
@@ -175,6 +201,8 @@ impl WindowsD3d11MediaCoordinator {
             active_adapter_luid: None,
             #[cfg(target_os = "windows")]
             active_pool_config: None,
+            #[cfg(target_os = "windows")]
+            active_display: None,
             #[cfg(target_os = "windows")]
             media_thread: None,
             #[cfg(target_os = "windows")]
@@ -212,6 +240,7 @@ impl WindowsD3d11MediaCoordinator {
                 #[cfg(target_os = "windows")]
                 {
                     self.active_pool_config = None;
+                    self.active_display = None;
                 }
                 let finish_result = self.state.finish_shutdown(retired_generation);
                 #[cfg(target_os = "windows")]
@@ -252,6 +281,13 @@ impl WindowsD3d11MediaCoordinator {
         }
         let reason = if self.active_adapter_luid != Some(selection.adapter_luid) {
             "another adapter"
+        } else if let Some(reason) = self.active_display.and_then(|display| {
+            display.unfit_for(
+                selection.output_index,
+                crate::device_watch::topology_generation(),
+            )
+        }) {
+            reason
         } else if self.active_pool_config != Some(pool_config) {
             "another texture pool"
         } else if self
@@ -352,11 +388,10 @@ impl Drop for WindowsD3d11MediaRoleHandle {
 #[cfg(target_os = "windows")]
 pub(crate) fn acquire_windows_d3d11_media(
     coordinator: &WindowsD3d11MediaCoordinatorSlot,
-    screen_id: &str,
+    selection: WindowsDxgiOutputSelection,
     role: WindowsD3d11MediaRole,
     pool_config: WindowsD3d11TexturePoolConfig,
 ) -> Result<WindowsD3d11MediaRoleHandle, WindowsD3d11Error> {
-    let selection = WindowsDxgiOutputSelection::parse(screen_id)?;
     let mut owner = coordinator
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -365,6 +400,10 @@ pub(crate) fn acquire_windows_d3d11_media(
     match action {
         crate::windows_d3d11_device::WindowsD3d11CoordinatorAcquireAction::StartMediaThread => {
             let started = Instant::now();
+            let display = MediaThreadDisplay {
+                output_index: selection.output_index,
+                topology: crate::device_watch::topology_generation(),
+            };
             let spawned = WindowsD3d11MediaThread::spawn(selection, lease.generation, pool_config);
             tracing::info!(
                 generation = lease.generation,
@@ -378,6 +417,7 @@ pub(crate) fn acquire_windows_d3d11_media(
                     owner.media_thread = Some(media_thread);
                     owner.active_adapter_luid = Some(selection.adapter_luid);
                     owner.active_pool_config = Some(pool_config);
+                    owner.active_display = Some(display);
                 }
                 Err(error) => {
                     let rollback = owner.state.release(lease)?;
@@ -1971,6 +2011,18 @@ mod tests {
     /// its roles, a Record joined its thread beside the rung's Record
     /// encoder). On a coordinator of its own, the Studio's stays idle and the
     /// take starts its own media thread.
+    #[test]
+    fn a_kept_media_thread_serves_only_the_same_output_and_displays() {
+        let opened = MediaThreadDisplay {
+            output_index: 1,
+            topology: 4,
+        };
+        assert_eq!(opened.unfit_for(1, 4), None);
+        // Another monitor's unplug moved the chosen one to output 0.
+        assert!(opened.unfit_for(0, 5).is_some());
+        assert!(opened.unfit_for(1, 5).is_some());
+    }
+
     #[test]
     fn a_record_starts_while_the_checks_d3d11_rung_winds_down() {
         use crate::windows_d3d11_device::{

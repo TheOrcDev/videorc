@@ -445,9 +445,8 @@ mod windows_pointer {
     use super::{PointerRect, WINDOW_BOUNDS_REFRESH, normalize_pointer};
     use crate::focus_zoom::SourcePoint;
     use crate::protocol::SourceSelection;
-    use crate::screen_capture::{
-        is_windows_gdigrab_desktop_screen_id, parse_windows_dxgi_source_id,
-    };
+    use crate::screen_capture::is_windows_gdigrab_desktop_screen_id;
+    use crate::windows_displays::WindowsScreenId;
 
     /// A screen's monitor handle, found through DXGI at most
     /// [`MONITOR_REFIND`] apart (a display change can hand a handle to
@@ -456,6 +455,9 @@ mod windows_pointer {
     struct Monitor {
         screen_id: String,
         handle: Option<HMONITOR>,
+        /// The display change count the handle was found at: after a change
+        /// it can be another monitor's.
+        generation: u64,
         found_at: Instant,
         read_at: Instant,
         rect: Option<PointerRect>,
@@ -519,10 +521,8 @@ mod windows_pointer {
     }
 
     fn find_monitor(screen_id: &str) -> Option<HMONITOR> {
-        let source = parse_windows_dxgi_source_id(screen_id)?;
-        crate::windows_graphics_capture::find_dxgi_output(source)
-            .ok()
-            .map(|(_, monitor)| monitor)
+        let source = WindowsScreenId::parse(screen_id)?;
+        crate::windows_graphics_capture::monitor_for_source(source).ok()
     }
 
     fn monitor_rect(monitor: HMONITOR) -> Option<PointerRect> {
@@ -545,9 +545,11 @@ mod windows_pointer {
             return Some(desktop_rect());
         }
         let now = Instant::now();
+        let generation = crate::device_watch::topology_generation();
         MONITOR.with_borrow_mut(|cache| {
             let fresh = cache.as_ref().is_some_and(|monitor| {
                 monitor.screen_id == screen_id
+                    && monitor.generation == generation
                     && now.saturating_duration_since(monitor.read_at) < WINDOW_BOUNDS_REFRESH
             });
             if fresh {
@@ -557,6 +559,7 @@ mod windows_pointer {
                 .as_ref()
                 .filter(|monitor| {
                     monitor.screen_id == screen_id
+                        && monitor.generation == generation
                         && now.saturating_duration_since(monitor.found_at) < MONITOR_REFIND
                 })
                 .and_then(|monitor| Some((monitor.handle?, monitor.found_at)));
@@ -572,6 +575,7 @@ mod windows_pointer {
             *cache = Some(Monitor {
                 screen_id: screen_id.to_string(),
                 handle,
+                generation,
                 found_at,
                 read_at: now,
                 rect,

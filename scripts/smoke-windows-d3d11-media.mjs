@@ -41,6 +41,7 @@ import {
 } from './lib/windows-performance-budget.mjs'
 import { validateSupportBundle } from './lib/support-bundle-verifier.mjs'
 import { verifyInstalledWindowsCandidate } from './lib/windows-local-gates.mjs'
+import { windowsScreenPlace } from './lib/windows-screen-id.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const options = parseWindowsD3d11MediaArgs(process.argv.slice(2))
@@ -597,7 +598,7 @@ async function buildPathManifestFromPerformanceEvidence({
     )
     trackedArtifacts.push(settingsArtifact, diagnosticsArtifact)
     const selectedScreen = settingsArtifact.document?.source?.screen
-    const selectedScreenAdapterLuid = selectedAdapterLuid(selectedScreen?.id)
+    const selectedScreenAdapterLuid = selectedAdapterLuid(selectedScreen)
     const runHostProjection = {
       operatingSystem: aggregate.operatingSystem,
       selectedScreenId: selectedScreen?.id,
@@ -1443,10 +1444,10 @@ function assertCandidateMatchesBudget(candidate, budgetCandidate) {
   }
 }
 
-function selectedAdapterLuid(screenId) {
-  const match = /^screen:dxgi:([a-f0-9]{16}):\d+$/.exec(screenId ?? '')
-  if (!match) throw new Error('Selected screen did not retain a canonical DXGI adapter LUID.')
-  return match[1]
+function selectedAdapterLuid(screen) {
+  const place = windowsScreenPlace(screen)
+  if (!place) throw new Error('Selected screen did not retain a canonical DXGI adapter LUID.')
+  return place.adapterLuid
 }
 
 function nullableIdentity(value, length) {
