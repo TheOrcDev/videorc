@@ -15,11 +15,14 @@ use videorc_protocol::{Device, DeviceKind, DeviceStatus};
 
 use super::background::{Invalid, normalize_saved_background};
 use crate::studio::capture_config::{
-    HORIZONTAL_LAYOUT_PRESETS, VERTICAL_LAYOUT_PRESETS, default_layout, normalize_layout_settings,
-    parse_preset, wanted_source_selection,
+    default_layout, is_layout_preset, normalize_layout_settings, parse_preset,
+    wanted_source_selection,
 };
 use crate::studio::js_value::{get, json_parse, list_format, stored_text, string, truthy};
 use crate::studio::preview_scene::{layout_preset_needs_camera, layout_preset_needs_screen};
+use crate::studio::source_selection::{
+    is_old_windows_screen_source_id, is_windows_screen_source_id,
+};
 
 /// `SCENE_LIBRARY_KEY`.
 pub const SCENE_LIBRARY_KEY: &str = "videorc.scene-presets.v1";
@@ -199,6 +202,9 @@ pub fn using_visual_sources(sources: &Value) -> Value {
     let mut out = Map::new();
     copy_key(&mut out, sources, "cameraId");
     copy_key(&mut out, sources, "cameraName");
+    if crate::cameras::close_up::is_chosen(sources) {
+        copy_key(&mut out, sources, "cameraCloseUp");
+    }
     out.insert(
         "cameraOff".into(),
         json!(field("cameraOff") == Some(&Value::Bool(true)) && !truthy(field("cameraId"))),
@@ -233,10 +239,11 @@ pub fn using_visual_sources(sources: &Value) -> Value {
 
 /// The keys `usingVisualSources` always writes (an absent one is an
 /// explicit `undefined` in the renderer's object).
-pub const VISUAL_SOURCE_KEYS: [&str; 10] = [
+pub const VISUAL_SOURCE_KEYS: [&str; 11] = [
     "cameraId",
     "cameraName",
     "cameraOff",
+    "cameraCloseUp",
     "captureOff",
     "screenId",
     "screenName",
@@ -371,14 +378,15 @@ pub fn scene_microphone(audio: &SceneAudio, devices: &[Device]) -> Option<SceneM
 
 /// Every built-in layout's id (`BUILTIN_LAYOUTS`).
 pub fn is_builtin_layout(id: &str) -> bool {
-    HORIZONTAL_LAYOUT_PRESETS.contains(&id) || VERTICAL_LAYOUT_PRESETS.contains(&id)
+    is_layout_preset(Some(&json!(id)))
 }
 
 /// `SCENE_LAYOUT_OPTIONAL_KEYS`: a scene's layout keys that a default layout
 /// leaves out while they are at their default, so the known-keys filter
 /// would drop them: the vertical camera-only scene's Framing, kept while Fit
-/// (portrait camera plan, Slice 2).
-pub const SCENE_LAYOUT_OPTIONAL_KEYS: [&str; 1] = ["verticalCameraFraming"];
+/// (portrait camera plan, Slice 2), and how the scene shows its other cameras
+/// (plan 279 M5).
+pub const SCENE_LAYOUT_OPTIONAL_KEYS: [&str; 2] = ["verticalCameraFraming", "cameraOptions"];
 
 /// `normalizeSceneVisual`: the layout's known fields normalized (a field
 /// the renderer's normalizer passes through stays absent when the scene
@@ -629,13 +637,22 @@ pub fn same_scene_visual(a: &Value, b: &Value) -> bool {
 }
 
 /// `findRememberedSource`: a display's UUID first (it outlives the id macOS
-/// gives it), then the id, then the name (and 0.18.0's iPhone tag).
+/// gives it), then the id, then the name (and 0.18.0's iPhone tag). A Windows
+/// screen is found by its id alone, which is its monitor's: names repeat.
 pub fn find_remembered_source<'a>(
     source_id: Option<&str>,
     source_name: Option<&str>,
     devices: &[&'a Device],
     display_uuid: Option<&str>,
 ) -> Option<&'a Device> {
+    if let Some(id) = source_id.filter(|id| is_windows_screen_source_id(id)) {
+        return devices.iter().copied().find(|device| {
+            device.id == id
+                || (is_old_windows_screen_source_id(id)
+                    && is_windows_screen_source_id(&device.id)
+                    && device.only_known_display == Some(true))
+        });
+    }
     let display_uuid = display_uuid.filter(|uuid| !uuid.is_empty());
     if let Some(uuid) = display_uuid
         && let Some(display) = devices
@@ -677,7 +694,7 @@ pub fn find_remembered_source<'a>(
     let name = source_name.map(str::trim).filter(|name| !name.is_empty())?;
     let by_name: Vec<&&&Device> = candidates
         .iter()
-        .filter(|device| device.name.trim() == name)
+        .filter(|device| !is_windows_screen_source_id(&device.id) && device.name.trim() == name)
         .collect();
     if by_name.len() == 1 {
         return Some(**by_name[0]);
@@ -765,41 +782,6 @@ pub(crate) fn camera_alternate_id_matches(
     true
 }
 
-/// The alias entry that belongs to `camera_id` itself and should be removed
-/// when the user edits `camera_id`'s background or look.
-///
-/// - When `camera_id` is listed directly (`device.id == camera_id`), skip a
-///   Linux `by-path` `alternate_id` because that USB port entry may belong to
-///   another camera previously plugged into that port.
-/// - When `camera_id` is the `alternate_id` of a unique listed camera (for
-///   example a Linux camera on air under `by-id` whose twin plugged in mid-show
-///   so it is now listed under `by-path`), the listed `device.id` IS this
-///   camera's own entry and can be removed so turning an effect off works.
-pub(crate) fn removable_camera_alias_for<'a>(
-    camera_id: &str,
-    devices: &'a [Device],
-) -> Option<&'a str> {
-    if camera_id.is_empty() {
-        return None;
-    }
-    if let Some(device) = devices
-        .iter()
-        .find(|device| device.kind == DeviceKind::Camera && device.id == camera_id)
-    {
-        return device.alternate_id.as_deref().filter(|alt| {
-            !alt.is_empty() && *alt != camera_id && !is_linux_by_path_camera_id(alt)
-        });
-    }
-    let mut matches = devices.iter().filter(|device| {
-        device.kind == DeviceKind::Camera
-            && device.alternate_id.as_deref() == Some(camera_id)
-            && !device.id.is_empty()
-            && device.id != camera_id
-    });
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first.id.as_str())
-}
-
 fn source_str<'a>(sources: &'a Value, key: &str) -> Option<&'a str> {
     string(get(Some(sources), key)).filter(|text| !text.is_empty())
 }
@@ -854,7 +836,9 @@ pub fn scene_display_refresh(
     let display = scene_display(sources, devices)?;
     let same = match source_str(sources, "screenUuid") {
         Some(uuid) => display.display_uuid.as_deref() == Some(uuid),
-        None => source_str(sources, "screenId") == Some(display.id.as_str()),
+        // An old Windows ID is only ever found as the monitor it must mean.
+        None => source_str(sources, "screenId")
+            .is_some_and(|id| id == display.id || is_old_windows_screen_source_id(id)),
     };
     let unchanged = source_str(sources, "screenId") == Some(display.id.as_str())
         && string(get(Some(sources), "screenName")) == Some(display.name.as_str())

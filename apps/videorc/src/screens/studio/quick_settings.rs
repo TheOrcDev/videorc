@@ -24,7 +24,7 @@ use videorc_app_core::studio::camera_background_frames::{
 use videorc_app_core::studio::camera_background_view::{
     CHOOSE_IMAGE_DESCRIPTION, CHOOSE_IMAGE_EMPTY, CHOOSE_IMAGE_TITLE, ChoiceId, ChoicesInput,
     DONE_LABEL, LABEL as BACKGROUND_LABEL, OPEN_IMAGES_LABEL, POPOVER_IMAGES, background_for,
-    background_for_choice, choices, images_picked_first,
+    background_for_choice, choices, effects_lock, images_picked_first,
 };
 use videorc_app_core::studio::live_sources::{SwitchStatusLine, copy as live_copy};
 use videorc_app_core::studio::room_frames::{FrameCursor, FramePoll};
@@ -172,7 +172,7 @@ struct ViewerFeed {
 }
 
 /// One poll, read off the main thread: a new frame is decoded there.
-pub(super) enum ViewerPoll {
+pub(crate) enum ViewerPoll {
     Frame(FrameCursor, Arc<RenderImage>),
     /// No camera frame: back to the pick's picture.
     Empty,
@@ -180,7 +180,7 @@ pub(super) enum ViewerPoll {
 }
 
 /// The poll's BMP as a picture GPUI draws (BGRA, mirrored like the outputs).
-pub(super) fn viewer_poll(poll: FramePoll, mirror: bool) -> ViewerPoll {
+pub(crate) fn viewer_poll(poll: FramePoll, mirror: bool) -> ViewerPoll {
     match poll {
         FramePoll::Frame { cursor, bmp } => bgra_from_bmp(&bmp, mirror)
             .and_then(|frame| image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels))
@@ -231,6 +231,7 @@ impl QuickSettingsSection {
         };
         let snap = snapshot.borrow().clone();
         let view = section_view(&snap, &health, &chat, door_cursor);
+        crate::cameras::on_background_limits(cx, |_, cx| cx.notify());
         cx.spawn(async move |this, cx| {
             loop {
                 let (open, chat_changed) = tokio::select! {
@@ -649,29 +650,17 @@ impl QuickSettingsSection {
             .as_ref()
             .and_then(|feed| feed.frame.as_ref())
             .map(|(_, frame)| frame.clone());
-        let camera_selected = self
-            .studio
-            .watch()
-            .borrow()
-            .settings
-            .capture
-            .sources
-            .camera_id
-            .is_some();
+        let (camera_selected, effects_lock) = self.background_state();
         let images = camera_images(&self.studio.background_registry());
         let picked = match selected {
             Some(ChoiceId::Image(id)) => Some(id.as_str()),
             _ => None,
         };
         let shown = images_picked_first(&images, picked);
-        let room_open = videorc_app_core::studio::screen_views::talk_show_room(
-            self.studio.cloud_now().status.as_ref(),
-        )
-        .open;
         let tiles = choices(&ChoicesInput {
             images: &shown,
             camera_selected,
-            room_open,
+            effects_lock,
             platform: Some(runtime_platform()),
             image_limit: Some(POPOVER_IMAGES),
         });
@@ -710,12 +699,9 @@ impl QuickSettingsSection {
         )
     }
 
-    fn choose_image_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if !self.choose_image.is_open() {
-            return div().into_any_element();
-        }
-        let t = theme::resolve(None, window, cx);
-        let camera_selected = self
+    /// Whether a camera is selected, and why it can't get an effect now.
+    fn background_state(&self) -> (bool, Option<&'static str>) {
+        let camera = self
             .studio
             .watch()
             .borrow()
@@ -723,15 +709,24 @@ impl QuickSettingsSection {
             .capture
             .sources
             .camera_id
-            .is_some();
-        let room_open = videorc_app_core::studio::screen_views::talk_show_room(
+            .clone();
+        let room = videorc_app_core::studio::screen_views::talk_show_room(
             self.studio.cloud_now().status.as_ref(),
-        )
-        .open;
+        );
+        let limit = crate::cameras::background_limit(camera.as_deref());
+        (camera.is_some(), effects_lock(room.open, limit))
+    }
+
+    fn choose_image_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if !self.choose_image.is_open() {
+            return div().into_any_element();
+        }
+        let t = theme::resolve(None, window, cx);
+        let (camera_selected, effects_lock) = self.background_state();
         let image_choices = choices(&ChoicesInput {
             images: &camera_images(&self.studio.background_registry()),
             camera_selected,
-            room_open,
+            effects_lock,
             platform: Some(runtime_platform()),
             image_limit: None,
         })

@@ -1,5 +1,5 @@
-import type { Device, LayoutSettings } from './backend'
-import { layoutPresetOrientation } from './capture'
+import type { Device, LayoutSettings, SourceSelection } from './backend'
+import { layoutPresetOrientation, SOURCE_KIND_FIELDS } from './capture'
 import {
   sceneDisplayRefresh,
   usingVisualSources,
@@ -29,34 +29,27 @@ import {
 /** The camera every scene shares: `captureConfig.sources` only (D9). */
 export type SceneCamera = Pick<VisualSources, 'cameraId' | 'cameraName' | 'cameraOff'>
 
-const CAPTURE_KEYS = [
-  'screenId',
-  'screenName',
-  'screenUuid',
-  'windowId',
-  'windowName',
-  'captureOff',
-  'testPattern'
-] as const
-const CAMERA_KEYS = ['cameraId', 'cameraName', 'cameraOff'] as const
-
-type CaptureSources = Pick<VisualSources, (typeof CAPTURE_KEYS)[number]>
-
-function pick<K extends keyof VisualSources>(
-  sources: VisualSources,
+function pick<K extends keyof SourceSelection>(
+  sources: SourceSelection,
   keys: readonly K[]
-): Pick<VisualSources, K> {
-  return Object.fromEntries(keys.map((key) => [key, sources[key]])) as Pick<VisualSources, K>
+): Pick<SourceSelection, K> {
+  return Object.fromEntries(keys.map((key) => [key, sources[key]])) as Pick<SourceSelection, K>
 }
 
-/** The screen part of a snapshot's sources: every key, so a spread clears the previous screen. */
-export function captureSources(sources: VisualSources): CaptureSources {
-  return pick(sources, CAPTURE_KEYS)
+/**
+ * The screen part of a snapshot's sources: every key, so a spread clears the
+ * previous screen, and the pick a stand-in was holding for, which the next
+ * refresh would bring back.
+ */
+export function captureSources(
+  sources: VisualSources
+): Pick<SourceSelection, (typeof SOURCE_KIND_FIELDS.capture)[number]> {
+  return pick(sources, SOURCE_KIND_FIELDS.capture)
 }
 
 /** The camera part of a snapshot's sources. */
 export function cameraSources(sources: VisualSources): SceneCamera {
-  return pick(sources, CAMERA_KEYS)
+  return pick(sources, SOURCE_KIND_FIELDS.camera)
 }
 
 /** A scene as the Studio applies and lists it, in one orientation, with the shared camera. */

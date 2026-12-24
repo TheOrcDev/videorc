@@ -1321,7 +1321,10 @@ pub fn start_source_iso_writers(
     };
     match result {
         Ok(()) => {
+            #[cfg(target_os = "linux")]
             let left_out = |file| runtime.left_out.iter().any(|(left, ..)| *left == file);
+            #[cfg(not(target_os = "linux"))]
+            let left_out = |_: SourceIsoFile| false;
             let files = writers
                 .iter()
                 .filter(|writer| !left_out(writer.file))

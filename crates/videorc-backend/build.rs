@@ -49,6 +49,7 @@ fn main() {
     // it the first PeerConnectionFactory throws an NSException on macOS.
     if target_os == "macos" {
         println!("cargo:rustc-link-arg=-ObjC");
+        println!("cargo:rustc-link-lib=framework=IOKit");
     }
     // Linux: libwebrtc's PipeWire stubs would take the backend's own PipeWire
     // calls (the Sounds monitor, the portal stream) and jump through null

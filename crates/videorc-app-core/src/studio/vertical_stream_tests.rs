@@ -18,6 +18,7 @@ fn scene(vertical: Value, shows: SceneShows) -> Scene {
         background: Value::Null,
         audio: None,
         cloud: None,
+        cameras: Vec::new(),
     }
 }
 

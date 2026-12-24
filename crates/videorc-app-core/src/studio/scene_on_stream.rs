@@ -561,7 +561,7 @@ impl SceneOnStreamView {
         let freeform = layout.get("arrangementMode").and_then(Value::as_str) == Some("freeform");
         let preset = layout_preset(layout).to_string();
         let (screen_words, screen_note) = screen_field_words(&scene.shows, layout);
-        let core_choices = scene_layout_choices(orientation, has_camera(sources));
+        let core_choices = scene_layout_choices(orientation, has_camera(sources), &preset);
         let camera_line = scene_layout_camera_line(&core_choices);
         let choices = core_choices
             .into_iter()

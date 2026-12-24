@@ -569,7 +569,7 @@ impl StudioSettings {
             .is_some_and(|version| version >= CAMERA_BACKGROUND_MIGRATION_VERSION)
     }
 
-    /// Plan 279 M1: carries `cameraLooks` across a reconciled `cameraId`
+    /// Plan 279 M1: carries [`PER_CAMERA_SETTINGS`] across a reconciled `cameraId`
     /// change. (`cameraBackgrounds` resolves directly through
     /// [`read_camera_background`] / [`save_camera_background`] without moving
     /// entries on reconcile.)
@@ -624,35 +624,32 @@ impl StudioSettings {
         let is_linked_move =
             crate::scenes::model::camera_alternate_id_matches(next_device, before_id, before_name);
 
-        if is_linked_move {
-            if let Some(existing) = self.doc.get("cameraLooks").and_then(Value::as_object)
-                && let Some(moved) = normalize_camera_look(existing.get(before_id))
-            {
-                let mut map = existing.clone();
-                map.remove(before_id);
-                map.insert(next_id.to_string(), moved);
-                self.doc
-                    .insert("cameraLooks".to_string(), Value::Object(map));
-                return true;
-            }
-            return false;
-        }
-
-        if !camera_base_name_matches_missing_pick(before_id, before_name, next_device) {
-            return false;
-        }
-
-        if let Some(existing) = self.doc.get("cameraLooks").and_then(Value::as_object)
-            && let Some(before_look) = normalize_camera_look(existing.get(before_id))
-            && normalize_camera_look(existing.get(next_id)).is_none()
+        // A linked move takes the value along; the next camera of the same name
+        // borrows it, unless it has its own.
+        if !is_linked_move
+            && !camera_base_name_matches_missing_pick(before_id, before_name, next_device)
         {
-            let mut map = existing.clone();
-            map.insert(next_id.to_string(), before_look);
-            self.doc
-                .insert("cameraLooks".to_string(), Value::Object(map));
-            return true;
+            return false;
         }
-        false
+        let mut moved = false;
+        for (key, normalize) in PER_CAMERA_SETTINGS {
+            let Some(existing) = self.doc.get(key).and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(value) = normalize(existing.get(before_id)) else {
+                continue;
+            };
+            let mut map = existing.clone();
+            if is_linked_move {
+                map.remove(before_id);
+            } else if normalize(existing.get(next_id)).is_some() {
+                continue;
+            }
+            map.insert(next_id.to_string(), value);
+            self.doc.insert(key.to_string(), Value::Object(map));
+            moved = true;
+        }
+        moved
     }
 
     /// Plan 279 M1: returns a read-only view of `StudioSettings` where every
@@ -708,6 +705,22 @@ impl StudioSettings {
         resolved
     }
 }
+
+/// How a stored value reads: in range, or none.
+type Normalize = fn(Option<&Value>) -> Option<Value>;
+
+/// The settings kept by camera id that move with a camera.
+pub(crate) const PER_CAMERA_SETTINGS: [(&str, Normalize); 3] = [
+    ("cameraLooks", normalize_camera_look),
+    (
+        crate::cameras::close_up::CLOSE_UPS_KEY,
+        crate::cameras::close_up::normalize,
+    ),
+    (
+        crate::cameras::sync::SYNC_KEY,
+        crate::cameras::sync::normalize,
+    ),
+];
 
 /// The menu bar item's switch in the Studio's settings
 /// ([`StudioSettings::show_menu_bar_item`]).

@@ -424,6 +424,17 @@ fn native_translation_copies_frames_and_skips_diagnostics() {
     );
     assert_eq!(out.scene.guests, default_scene_guests(SceneOrientation::H));
 
+    // Plan 279: the room has the host's main camera; another one is named,
+    // not sent as a second host.
+    let mut two = scene.clone();
+    let mut other = two.sources[1].clone();
+    other.id = "source:camera:camera:2".into();
+    other.device_id = Some("camera:2".into());
+    two.sources.push(other);
+    let two = cloud_scene_from_native(&two, &layout, None, SceneOrientation::H, None);
+    assert_eq!(two.scene.items, out.scene.items);
+    assert_eq!(two.skipped[0].reason, CloudSceneSkipReason::OtherCamera);
+
     let mut diagnostic = scene;
     diagnostic.sources[0].kind = SceneSourceKind::TestPattern;
     diagnostic.sources[0].id = "source:test-pattern".into();

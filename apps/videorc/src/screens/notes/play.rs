@@ -16,18 +16,21 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Role, ScrollEvent, SharedString, StyleRefinement,
-    Task, WeakEntity, Window, WindowVisibility, actions, div, prelude::*, px,
+    Subscription, Task, WeakEntity, Window, WindowVisibility, actions, div, prelude::*, px,
 };
+use gpui_base::input::{Escape, InputEvent};
 use videorc_app_core::notes::{
     self, BACK_LINE, EDIT, FASTER, FontScale, MOTION, MOTION_LINES, MOTION_SMOOTH, NOTES_CHANGED,
-    PACE, PAUSE, PLAY, PLAY_AGAIN, PLAY_ANYWAY, PLAY_EXPOSED_BODY, PLAY_EXPOSED_TITLE, PLAY_NAME,
-    SLOWER, TEXT_SIZE, WINDOW_NAME,
+    PACE, PACE_FIELD, PACE_UNIT, PAUSE, PLAY, PLAY_AGAIN, PLAY_ANYWAY, PLAY_EXPOSED_BODY,
+    PLAY_EXPOSED_TITLE, PLAY_NAME, SLOWER, TEXT_SIZE, WINDOW_NAME,
     prompter::{Motion, Move, Page, PlayState, Player, Settings},
 };
 use videorc_kit::{
     alert::Alert,
     button::{Button, ButtonSize, ButtonVariant},
     icon::IconName,
+    input::InputState,
+    input_group::{InputGroup, InputGroupAddon},
     label::static_text_with_id,
     pin_window_button::PinWindowButton,
     prompter::{Moved, PrompterState},
@@ -59,6 +62,9 @@ actions!(
     ]
 );
 
+/// The play view's plain keys, off while a field in it (the pace) has the
+/// focus: a minus or an arrow is the field's there.
+const PLAY_KEYS: &str = "NotesPlayer && !Input";
 /// The play view's key context. The theme's plain D is off in it
 /// (`app::menus`): mid-take it would light up the reader's face.
 pub const PLAY_CONTEXT: &str = "NotesPlayer";
@@ -71,7 +77,7 @@ const ASK_CONTEXT: &str = "NotesPlayAsk";
 pub const EDIT_CONTEXT: &str = "NotesEditor";
 
 pub fn bind_keys(cx: &mut App) {
-    let play = Some(PLAY_CONTEXT);
+    let play = Some(PLAY_KEYS);
     cx.bind_keys([
         KeyBinding::new(secondary!("enter"), PlayNotes, Some("NotesEditor > Input")),
         KeyBinding::new(secondary!("enter"), PlayNotes, Some(EDIT_CONTEXT)),
@@ -94,10 +100,12 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Under this width the controls take two rows.
-const WIDE: f32 = 600.0;
+/// Under this width the controls take two rows: "Play again" needs most of it.
+const WIDE: f32 = 640.0;
 const CONTROLS_ROW: f32 = 44.0;
 const PROGRESS: f32 = 2.0;
+/// Three digits, the caret after them, and their unit.
+const PACE_FIELD_WIDTH: f32 = 92.0;
 /// A press that moved less is a click.
 const CLICK: f32 = 4.0;
 /// A new pace is kept once the reader let go of the key.
@@ -113,6 +121,9 @@ pub struct Play {
     header: Entity<Header>,
     progress: Entity<Progress>,
     controls: Entity<Controls>,
+    /// What the pace field holds: the pace, or what is being typed.
+    pace: Entity<InputState>,
+    _pace_events: Subscription,
     status: Entity<Status>,
     script: Entity<Script>,
     focus: FocusHandle,
@@ -237,6 +248,8 @@ impl Play {
         let focus = cx.focus_handle().tab_stop(true);
         window.focus(&focus, cx);
         let notes = cx.entity().downgrade();
+        let pace = cx.new(|cx| InputState::new(window, cx).default_value(settings.wpm.to_string()));
+        let pace_events = cx.subscribe_in(&pace, window, Notes::pace_field_event);
         Self {
             page,
             player: Player::new(settings),
@@ -248,7 +261,10 @@ impl Play {
             controls: cx.new(|_| Controls {
                 notes: notes.clone(),
                 shown: None,
+                pace: pace.clone(),
             }),
+            pace,
+            _pace_events: pace_events,
             status: cx.new(|_| Status { notes, told: None }),
             script,
             focus,
@@ -340,6 +356,7 @@ impl Notes {
 
     /// Back to the editor, with the caret on the line that was being read.
     pub(super) fn stop_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_typed_pace(window, cx);
         self.flush_play_settings();
         let Some(play) = self.play.take() else {
             return;
@@ -617,11 +634,73 @@ impl Notes {
     }
 
     pub(super) fn change_pace(&mut self, steps: i32, window: &mut Window, cx: &mut Context<Self>) {
+        // From the number on screen, if one was typed just now.
+        self.apply_typed_pace(window, cx);
         self.reader(window, cx, |_, player, _| {
             player.change_pace(steps, Instant::now());
             Moved::default()
         });
         self.save_play_settings(cx);
+        self.show_pace(window, cx);
+    }
+
+    /// What the pace field holds becomes the pace, and the field shows what
+    /// that came to: the nearest pace allowed, or the old one again when it
+    /// isn't a number.
+    pub(super) fn apply_typed_pace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(play) = &self.play else {
+            return;
+        };
+        let typed = notes::prompter::typed_pace(&play.pace.read(cx).value());
+        if let Some(wpm) = typed.filter(|wpm| *wpm != play.player.wpm()) {
+            self.reader(window, cx, |_, player, _| {
+                player.set_pace(wpm, Instant::now());
+                Moved::default()
+            });
+            self.save_play_settings(cx);
+        }
+        self.show_pace(window, cx);
+    }
+
+    /// The pace field shows the pace, whatever was being typed.
+    fn show_pace(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(play) = &self.play {
+            let wpm = play.player.wpm().to_string();
+            play.pace.update(cx, |pace, cx| {
+                if *pace.value() != *wpm {
+                    pace.set_value(wpm, window, cx);
+                }
+            });
+        }
+    }
+
+    fn pace_field_event(
+        &mut self,
+        pace: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter { .. } => {
+                self.apply_typed_pace(window, cx);
+                self.focus_page(window, cx);
+            }
+            InputEvent::Blur => self.apply_typed_pace(window, cx),
+            // VoiceOver can set the number without going into the field.
+            InputEvent::Change if !pace.focus_handle(cx).is_focused(window) => {
+                self.apply_typed_pace(window, cx);
+            }
+            // Tab, or VoiceOver: the first digit replaces the old number.
+            InputEvent::Focus => pace.update(cx, |pace, cx| pace.select_all(window, cx)),
+            _ => {}
+        }
+    }
+
+    /// Escape in the pace field: the old number, and the keys back.
+    fn leave_pace_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_pace(window, cx);
+        self.focus_page(window, cx);
     }
 
     fn set_motion(&mut self, motion: Motion, window: &mut Window, cx: &mut Context<Self>) {
@@ -808,7 +887,7 @@ impl Notes {
                         this.stop_playing(window, cx)
                     }),
                 )
-                .child(play.header.clone().cached(full().h(px(size::TOOLBAR))))
+                .child(kept(&play.header, full().h(px(size::TOOLBAR)), window))
                 .child(self.asks_first(cx));
         }
         let on = |act: fn(&mut Self, &mut Window, &mut Context<Self>)| {
@@ -847,7 +926,7 @@ impl Notes {
             .on_action(key!(ToTheTop, |this, window, cx| this.back_to_top(window, cx)))
             .on_action(key!(BackToEditing, |this, window, cx| this
                 .stop_playing(window, cx)))
-            .child(play.header.clone().cached(full().h(px(size::TOOLBAR))))
+            .child(kept(&play.header, full().h(px(size::TOOLBAR)), window))
             .child(
                 div()
                     .id("notes-page")
@@ -864,15 +943,15 @@ impl Notes {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::page_pressed))
                     .on_mouse_move(cx.listener(Self::page_dragged))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::page_released))
-                    .child(
-                        play.script.clone().cached(
-                            StyleRefinement::default()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full(),
-                        ),
-                    )
+                    .child(kept(
+                        &play.script,
+                        StyleRefinement::default()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        window,
+                    ))
                     .child(play.page.clone())
                     .children(count.map(|count| {
                         div()
@@ -895,13 +974,13 @@ impl Notes {
                 (self.is_exposed() && !self.exposure_accepted)
                     .then(|| self.exposed_alert("notes-play-lost", hsla(t.border))),
             )
-            .child(play.progress.clone().cached(full().h(px(PROGRESS))))
-            .child(
-                play.controls
-                    .clone()
-                    .cached(full().h(px(CONTROLS_ROW * rows))),
-            )
-            .child(play.status.clone().cached(full().h(px(size::STATUS_BAR))))
+            .child(kept(&play.progress, full().h(px(PROGRESS)), window))
+            .child(kept(
+                &play.controls,
+                full().h(px(CONTROLS_ROW * rows)),
+                window,
+            ))
+            .child(kept(&play.status, full().h(px(size::STATUS_BAR)), window))
     }
 
     /// Where the system can't hide the window: said once, before the text
@@ -980,6 +1059,18 @@ impl Notes {
     }
 }
 
+/// A view drawn again only when it changed. Not while a screen reader looks:
+/// GPUI leaves a view it draws from its cache out of the accessibility tree,
+/// and the buttons and the script would be gone from it while the text moves.
+fn kept<V: Render>(view: &Entity<V>, style: StyleRefinement, window: &Window) -> gpui::AnyElement {
+    if window.is_a11y_active() {
+        let mut place = div();
+        *place.style() = style;
+        return place.child(view.clone()).into_any_element();
+    }
+    view.clone().cached(style).into_any_element()
+}
+
 /// How far the text is, in thousandths, so a step of it is no change.
 struct Progress(u32);
 
@@ -987,6 +1078,7 @@ struct Progress(u32);
 struct Controls {
     notes: WeakEntity<Notes>,
     shown: Option<Shown>,
+    pace: Entity<InputState>,
 }
 
 /// The status bar.
@@ -1015,8 +1107,7 @@ impl Controls {
 }
 
 impl Render for Controls {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme::resolve(None, window, cx);
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let Some(shown) = self.shown.clone() else {
             return div().size_full();
         };
@@ -1056,16 +1147,48 @@ impl Render for Controls {
                 notes.change_pace(1, window, cx);
             }));
         let pace = div()
-            .id("notes-pace")
-            .role(Role::Status)
-            .aria_label(format!("{PACE}: {} words a minute", shown.wpm))
-            .w(px(64.))
+            .id("notes-pace-field")
+            .debug_selector(|| "notes-pace-field".into())
+            .w(px(PACE_FIELD_WIDTH))
             .flex_none()
-            .text_center()
-            .text_size(px(13.))
-            .text_color(hsla(t.foreground))
             .tabular_nums()
-            .child(format!("{} wpm", shown.wpm));
+            // The first click takes the whole number, so typing replaces it.
+            // The next one puts the caret where it lands.
+            .capture_any_mouse_down({
+                let pace = self.pace.clone();
+                move |event, window, cx| {
+                    let focus = pace.focus_handle(cx);
+                    if event.button == MouseButton::Left && !focus.is_focused(window) {
+                        focus.focus(window, cx);
+                        pace.update(cx, |pace, cx| pace.select_all(window, cx));
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .on_action({
+                let notes = self.notes.clone();
+                move |_: &Escape, window, cx| {
+                    let _ = notes.update(cx, |notes, cx| notes.leave_pace_field(window, cx));
+                }
+            })
+            .child(
+                InputGroup::new("notes-pace-input", &self.pace)
+                    .accessibility_label(PACE_FIELD)
+                    .end(
+                        InputGroupAddon::end().child(
+                            div()
+                                .id("notes-pace")
+                                .role(Role::Status)
+                                .aria_label(format!("{PACE}: {} words a minute", shown.wpm))
+                                // On the digits' baseline: a group's field is as
+                                // tall as the group with its rim, so 1 px low.
+                                .relative()
+                                .top(px(1.))
+                                .child(PACE_UNIT),
+                        ),
+                    ),
+            );
         let mut sizes = SegmentedControl::new("notes-play-size")
             .small(true)
             .manual(true)
@@ -1121,6 +1244,7 @@ impl Render for Controls {
                 .flex_none()
                 .items_center()
                 .ml(px(8.))
+                .gap(px(4.))
                 .child(slower)
                 .child(pace)
                 .child(faster),
@@ -1444,6 +1568,190 @@ mod tests {
                 "Other words.".to_string()
             )
         );
+    }
+
+    /// Paused at the first line, with the pace field focused.
+    fn in_the_pace_field<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &Path,
+    ) -> (WindowHandle<Notes>, &'a mut VisualTestContext) {
+        let (handle, window) = open(cx, dir, TEXT);
+        handle
+            .update(window, |notes, window, cx| notes.play(window, cx))
+            .unwrap();
+        window.run_until_parked();
+        // Fields hear of the focus only in an active window.
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        // Paused; then Play, Back a line, Slower and the field.
+        window.simulate_keystrokes("space tab tab tab tab");
+        window.run_until_parked();
+        assert!(pace(&handle, window).2, "Tab reaches the field");
+        (handle, window)
+    }
+
+    /// The pace, what the field shows, and whether it has the focus.
+    fn pace(handle: &WindowHandle<Notes>, window: &mut VisualTestContext) -> (u32, String, bool) {
+        window.run_until_parked();
+        handle
+            .update(window, |notes, window, cx| {
+                let play = notes.play.as_ref().unwrap();
+                let field = play.pace.read(cx);
+                (
+                    play.player.wpm(),
+                    field.value().to_string(),
+                    field.focus_handle(cx).is_focused(window),
+                )
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn a_typed_pace_applies_on_return_and_the_keys_come_back(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = in_the_pace_field(cx, &dir.0);
+        for (typed, wpm) in [("1 8 3", 183), ("9 9 9", 300), ("2 0", 60), ("f a s t", 60)] {
+            let before = pace(&handle, window).0;
+            window.simulate_keystrokes(typed);
+            assert_eq!(pace(&handle, window).0, before, "not before Return");
+            window.simulate_keystrokes("enter");
+            assert_eq!(pace(&handle, window), (wpm, wpm.to_string(), false));
+            // The page has the keys: Space plays and pauses, = is faster.
+            window.simulate_keystrokes("space");
+            assert_eq!(state(&handle, window), Some(PlayState::Playing), "{typed}");
+            window.simulate_keystrokes("space = -");
+            assert_eq!(state(&handle, window), Some(PlayState::Paused), "{typed}");
+            window.simulate_keystrokes("tab tab tab tab");
+        }
+    }
+
+    #[gpui::test]
+    fn escape_puts_the_old_pace_back_and_stays_in_the_play_view(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = in_the_pace_field(cx, &dir.0);
+        window.simulate_keystrokes("2 0 0 escape");
+        assert_eq!(pace(&handle, window), (150, "150".into(), false));
+        window.simulate_keystrokes("space");
+        assert_eq!(state(&handle, window), Some(PlayState::Playing));
+        window.simulate_keystrokes("escape");
+        assert_eq!(state(&handle, window), None, "the next one is Edit");
+    }
+
+    #[gpui::test]
+    fn the_play_keys_and_the_text_are_left_alone_while_typing(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = in_the_pace_field(cx, &dir.0);
+        let place = |window: &mut VisualTestContext| {
+            handle
+                .update(window, |notes, window, cx| notes.played_place(window, cx))
+                .unwrap()
+        };
+        let before = place(window);
+        window.simulate_keystrokes("1 - = + space d up down left right pageup pagedown home end");
+        window.simulate_keystrokes(secondary!("up"));
+        let (wpm, typed, focused) = pace(&handle, window);
+        assert_eq!((wpm, focused), (150, true));
+        assert_eq!(typed, "1-=+ d");
+        assert_eq!(state(&handle, window), Some(PlayState::Paused));
+        assert_eq!(place(window), before);
+        handle
+            .read_with(window, |notes, cx| {
+                assert_eq!(notes.text.read(cx).value().to_string(), TEXT);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn leaving_the_field_applies_the_pace_and_it_is_remembered(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = in_the_pace_field(cx, &dir.0);
+        let phone = window.update(|_, cx| super::super::phone::install_test_recorder(cx));
+        window.simulate_keystrokes("1 8 0 tab");
+        assert_eq!(pace(&handle, window), (180, "180".into(), false));
+        assert_eq!(
+            phone.lock().unwrap().last().unwrap()["prompter"]["wordsPerMinute"],
+            180
+        );
+        // Minus right after typing starts from what was typed, and Edit or
+        // closing the window right after keeps it.
+        window.simulate_keystrokes("shift-tab 2 0 0");
+        handle
+            .update(window, |notes, window, cx| {
+                notes.change_pace(-1, window, cx)
+            })
+            .unwrap();
+        assert_eq!(pace(&handle, window).0, 195);
+        window.simulate_keystrokes(secondary!("a"));
+        window.simulate_keystrokes("2 1 0");
+        let saved = |window: &mut VisualTestContext| {
+            handle
+                .read_with(window, |notes, _| {
+                    notes::prompter::load_settings(&notes.frame.prefs(), false).wpm
+                })
+                .unwrap()
+        };
+        handle
+            .update(window, |notes, window, cx| notes.closing(window, cx))
+            .unwrap();
+        assert_eq!(saved(window), 210);
+        window.simulate_keystrokes(secondary!("a"));
+        window.simulate_keystrokes("2 2 0");
+        handle
+            .update(window, |notes, window, cx| notes.stop_playing(window, cx))
+            .unwrap();
+        assert_eq!(saved(window), 220);
+        handle
+            .update(window, |notes, window, cx| notes.play(window, cx))
+            .unwrap();
+        assert_eq!(pace(&handle, window), (220, "220".into(), false));
+    }
+
+    #[gpui::test]
+    fn a_screen_reader_keeps_the_buttons_and_the_script_while_it_plays(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = open(cx, &dir.0, TEXT);
+        window.update(|window, _| window.activate_a11y_in_process());
+        handle
+            .update(window, |notes, window, cx| notes.play(window, cx))
+            .unwrap();
+        window.run_until_parked();
+        // Drawn again with nothing new in the buttons, as while it plays.
+        for _ in 0..3 {
+            handle.update(window, |_, _, cx| cx.notify()).unwrap();
+            window.run_until_parked();
+            let tree = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+            for name in [EDIT, PAUSE, SLOWER, PACE_FIELD, FASTER, "The end."] {
+                assert!(
+                    tree.contains(&format!("\"{name}\"")),
+                    "{name} is gone: {tree}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_click_takes_the_whole_number_and_a_screen_reader_can_set_it(cx: &mut TestAppContext) {
+        let dir = Folder::new();
+        let (handle, window) = open(cx, &dir.0, TEXT);
+        handle
+            .update(window, |notes, window, cx| notes.play(window, cx))
+            .unwrap();
+        window.run_until_parked();
+        let field = window
+            .debug_bounds("notes-pace-field")
+            .expect("the field is drawn");
+        window.simulate_click(field.center(), gpui::Modifiers::default());
+        window.run_until_parked();
+        window.simulate_keystrokes("1 7 0 enter");
+        assert_eq!(pace(&handle, window), (170, "170".into(), false));
+        // Set from outside, with the focus elsewhere.
+        handle
+            .update(window, |notes, window, cx| {
+                let field = notes.play.as_ref().unwrap().pace.clone();
+                field.update(cx, |field, cx| field.replace_all("1000", window, cx));
+            })
+            .unwrap();
+        assert_eq!(pace(&handle, window), (300, "300".into(), false));
     }
 
     /// The play view's plain keys reach no one else's action, and the app's

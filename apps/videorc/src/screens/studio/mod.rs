@@ -19,7 +19,7 @@ pub mod layout;
 pub mod preview_empty;
 pub mod quick_settings;
 pub mod room_picture;
-mod room_tile_http;
+pub(crate) mod room_tile_http;
 pub mod scenes;
 pub mod session;
 pub mod show_stage;
@@ -1425,6 +1425,12 @@ impl Render for StudioPage {
             .min_w_0()
             .children(title)
             .child(stage)
+            // Plan 279 M3: the cameras to cut between, right under the picture.
+            .children(
+                (!preview_replaced)
+                    .then(|| crate::cameras::studio_strip(cx))
+                    .flatten(),
+            )
             .child(self.stage_foot(preview_replaced, window, cx))
             .children(health);
         // "Session inspector" (P114): cloud resume, the session section,

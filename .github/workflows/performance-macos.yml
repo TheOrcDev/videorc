@@ -163,7 +163,7 @@ jobs:
           cache: pnpm
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 

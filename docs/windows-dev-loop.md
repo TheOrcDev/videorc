@@ -13,7 +13,8 @@ evidence in a dated acceptance record.
 ## One-time setup
 
 Prerequisites: Node 24.x (the `.node-version` and `engines` line used by CI),
-Rust stable with the MSVC toolchain (Visual Studio Build Tools), and git.
+`rustup` with the MSVC toolchain (Visual Studio Build Tools; `rustup` installs
+the Rust version `rust-toolchain.toml` names), and git.
 Corepack installs the repository's pinned pnpm 11 version.
 
 ```powershell

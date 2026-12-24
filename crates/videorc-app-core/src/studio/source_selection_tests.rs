@@ -13,6 +13,7 @@ fn device(id: &str, name: &str, kind: DeviceKind) -> Device {
         display_uuid: None,
         alternate_id: None,
         builtin: None,
+        only_known_display: None,
         id: id.to_string(),
         name: name.to_string(),
         kind,
@@ -938,6 +939,7 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             &layout,
             next["cameraId"].as_str(),
             None,
+            false,
             &settings,
             &devices,
         );
@@ -947,7 +949,7 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         // Under the fail-closed rule, twin 2 without its own Off starts with
         // the blur of its identical camera, and never inherits twin 1's look.
         let resolved = settings.with_camera_aliases_resolved(&devices);
-        let out_t2 = camera_output_layout(&layout, Some(twin2), None, &resolved, &devices);
+        let out_t2 = camera_output_layout(&layout, Some(twin2), None, false, &resolved, &devices);
         assert_eq!(out_t2["cameraBackground"]["mode"], json!("blur"));
         assert!(out_t2.get("cameraLook").is_none());
 
@@ -971,7 +973,8 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
 
         // Case 3 (read-only lookup): a saved scene referencing `saved` still
         // finds `now`'s blur and look.
-        let out_saved = camera_output_layout(&layout, Some(saved), None, &resolved, &devices);
+        let out_saved =
+            camera_output_layout(&layout, Some(saved), None, false, &resolved, &devices);
         assert_eq!(out_saved["cameraBackground"]["mode"], json!("blur"));
         assert_eq!(out_saved["cameraLook"]["brightness"], json!(0.2));
     }
@@ -987,12 +990,12 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             "cameraBackgroundMigration": 1
         }));
         assert!(
-            camera_output_layout(&layout, Some(now), None, &settings, &devices)
+            camera_output_layout(&layout, Some(now), None, false, &settings, &devices)
                 .get("cameraBackground")
                 .is_none()
         );
         assert!(
-            camera_output_layout(&layout, Some(saved), None, &settings, &devices)
+            camera_output_layout(&layout, Some(saved), None, false, &settings, &devices)
                 .get("cameraBackground")
                 .is_none()
         );
@@ -1027,13 +1030,14 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             &layout,
             next["cameraId"].as_str(),
             None,
+            false,
             &settings,
             &devices,
         );
         assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
         assert_eq!(out["cameraLook"]["brightness"], json!(0.2));
         // Picking twin 2 by hand keeps the blur too.
-        let out_t2 = camera_output_layout(&layout, Some(t2), None, &settings, &devices);
+        let out_t2 = camera_output_layout(&layout, Some(t2), None, false, &settings, &devices);
         assert_eq!(out_t2["cameraBackground"]["mode"], json!("blur"));
         assert!(out_t2.get("cameraLook").is_none());
     }
@@ -1052,13 +1056,25 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         "cameraBackgroundMigration": 1
     }));
     assert_eq!(
-        camera_output_layout(&layout, Some(c920_by_id), None, &settings, &c920_devices)["cameraBackground"]
-            ["mode"],
+        camera_output_layout(
+            &layout,
+            Some(c920_by_id),
+            None,
+            false,
+            &settings,
+            &c920_devices
+        )["cameraBackground"]["mode"],
         json!("blur")
     );
     assert_eq!(
-        camera_output_layout(&layout, Some(LIN_BY_PATH_1), None, &settings, &c920_devices)["cameraBackground"]
-            ["mode"],
+        camera_output_layout(
+            &layout,
+            Some(LIN_BY_PATH_1),
+            None,
+            false,
+            &settings,
+            &c920_devices
+        )["cameraBackground"]["mode"],
         json!("blur")
     );
 
@@ -1080,14 +1096,21 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
                 &layout,
                 Some(LIN_BY_PATH_1),
                 None,
+                false,
                 &settings,
                 &on_air_devices
             )["cameraBackground"]["mode"],
             json!("blur")
         );
         assert_eq!(
-            camera_output_layout(&layout, Some(c920_by_id), None, &settings, &on_air_devices)["cameraBackground"]
-                ["mode"],
+            camera_output_layout(
+                &layout,
+                Some(c920_by_id),
+                None,
+                false,
+                &settings,
+                &on_air_devices
+            )["cameraBackground"]["mode"],
             json!("blur")
         );
     }
@@ -1102,7 +1125,7 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         let devices = vec![cam(brio_by_id, "BRIO", Some(LIN_BY_PATH_1))];
         let resolved = settings.with_camera_aliases_resolved(&devices);
         assert!(
-            camera_output_layout(&layout, Some(brio_by_id), None, &resolved, &devices)
+            camera_output_layout(&layout, Some(brio_by_id), None, false, &resolved, &devices)
                 .get("cameraLook")
                 .is_none()
         );
@@ -1608,6 +1631,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                                 &layout,
                                 Some(u),
                                 t.use_name.as_deref(),
+                                false,
                                 &settings,
                                 &t_dev_vec,
                             );
@@ -1728,6 +1752,127 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
         assert!(
             transitions > 100,
             "{os:?} BFS must explore a meaningful state space (got {transitions})"
+        );
+    }
+}
+
+// ── a Windows screen is one monitor, never a position (0.39.14) ──────────
+
+const LEFT: &str = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+const RIGHT: &str = "screen:dxgi:monitor:ffeeddccbbaa99887766554433221100";
+const OLD_FIRST: &str = "screen:dxgi:0000000000012d99:0";
+
+fn picked(id: &str, name: &str) -> Value {
+    json!({ "screenId": id, "screenName": name })
+}
+
+fn screen_only() -> Value {
+    json!({ "layoutPreset": "screen-only" })
+}
+
+#[test]
+fn an_unplugged_windows_monitor_is_missing_and_no_other_screen_stands_in() {
+    // The monitor left is listed first now, under the name the other one had.
+    let left_only_name = vec![device(RIGHT, "Display 1", DeviceKind::Screen)];
+    let next = reconcile(picked(LEFT, "Display 1"), &left_only_name);
+    assert_eq!(next.get("screenId"), None);
+    assert_eq!(next["wantedScreenId"], json!(LEFT));
+    let stand_in = source_stand_in(&next, SourceKind::Capture, &left_only_name).unwrap();
+    assert_eq!(stand_in_line(&stand_in), "Display 1 isn't connected");
+    // No take without the screen it should show.
+    assert_eq!(
+        missing_windows_screen_reason(&screen_only(), &next, &left_only_name),
+        Some("Your screen isn't connected. Reconnect it or choose another.")
+    );
+
+    // A scene switch during a recording changes nothing about that.
+    let held = reconcile_source_selection(
+        &next,
+        &left_only_name,
+        &ReconcileOptions {
+            hold_stand_ins: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    assert_eq!(held.get("screenId"), None);
+    assert_eq!(held["wantedScreenId"], json!(LEFT));
+
+    // Back: it is used again, in a recording too, for nothing stood in for it.
+    let both = vec![
+        device(LEFT, "Display 1", DeviceKind::Screen),
+        device(RIGHT, "Display 2", DeviceKind::Screen),
+    ];
+    for hold_stand_ins in [false, true] {
+        let back = reconcile_source_selection(
+            &next,
+            &both,
+            &ReconcileOptions {
+                hold_stand_ins,
+                ..ReconcileOptions::default()
+            },
+        );
+        assert_eq!(back["screenId"], json!(LEFT));
+        assert_eq!(back.get("wantedScreenId"), None);
+        assert_eq!(
+            missing_windows_screen_reason(&screen_only(), &back, &both),
+            None
+        );
+    }
+    // The Mac's stand-in is unchanged, and so is its start.
+    let mac = reconcile(picked("gone", "Gone"), &devices());
+    assert!(mac.get("screenId").is_some());
+    assert_eq!(
+        missing_windows_screen_reason(&screen_only(), &mac, &devices()),
+        None
+    );
+}
+
+#[test]
+fn reordered_and_identical_windows_monitors_keep_the_chosen_one() {
+    let reordered = vec![
+        device(RIGHT, "Acme 27", DeviceKind::Screen),
+        device(LEFT, "Acme 27", DeviceKind::Screen),
+    ];
+    let next = reconcile(picked(LEFT, "Acme 27"), &reordered);
+    assert_eq!(next["screenId"], json!(LEFT));
+    // The twin has the same name. A name is no monitor.
+    let twin = reconcile(picked(LEFT, "Acme 27"), &reordered[..1]);
+    assert_eq!(twin.get("screenId"), None);
+    let name_only = reconcile(json!({ "screenName": "Acme 27" }), &reordered);
+    assert_eq!(name_only["wantedScreenName"], json!("Acme 27"));
+}
+
+#[test]
+fn an_old_windows_screen_is_translated_once_or_asked_for_again() {
+    let mut only = device(RIGHT, "Acme 27", DeviceKind::Screen);
+    only.only_known_display = Some(true);
+    let next = reconcile(picked(OLD_FIRST, "Display 1"), std::slice::from_ref(&only));
+    assert_eq!(next["screenId"], json!(RIGHT));
+    assert_eq!(next["screenName"], json!("Acme 27"));
+    assert_eq!(next.get("wantedScreenId"), None);
+    // A new ID is one monitor: never translated to the only one here.
+    let new_id = reconcile(picked(LEFT, "Acme 27"), &[only]);
+    assert_eq!(new_id.get("screenId"), None);
+
+    // Another monitor is or was here: the old position could be either.
+    for list in [
+        vec![device(RIGHT, "Display 1", DeviceKind::Screen)],
+        vec![
+            device(LEFT, "Display 1", DeviceKind::Screen),
+            device(RIGHT, "Display 2", DeviceKind::Screen),
+        ],
+    ] {
+        let next = reconcile(picked(OLD_FIRST, "Display 1"), &list);
+        assert_eq!(next.get("screenId"), None);
+        assert_eq!(next["wantedScreenId"], json!(OLD_FIRST));
+        let stand_in = source_stand_in(&next, SourceKind::Capture, &list).unwrap();
+        assert_eq!(
+            stand_in_line(&stand_in),
+            "Choose your screen again. Videorc can't tell which one you used before."
+        );
+        assert_eq!(
+            missing_windows_screen_reason(&screen_only(), &next, &list),
+            Some(PICK_SCREEN_AGAIN)
         );
     }
 }
@@ -1909,6 +2054,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         },
     ];
     let saved_scene = crate::scenes::v2::Scene {
+        cameras: Vec::new(),
         id: "scene-leg".into(),
         name: "Camera Scene".into(),
         created_at: "2026-12-23T00:00:00Z".into(),
@@ -1948,6 +2094,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         ),
     );
     let library = crate::scenes::v2::SceneLibrary {
+        camera: None,
         scenes: vec![saved_scene],
         on_stream_id: "scene-leg".into(),
         pending_shortcuts: None,
@@ -2084,8 +2231,10 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
     let sent_off = backend
         .last_layout_request()
         .expect("scene switch after turning blur off sends scene.layout.apply_live");
-    assert!(
-        sent_off.get("cameraBackground").is_none(),
+    // Said out loud for a camera with two ids: the engine keeps an effect
+    // until it hears Off under the new one (`cameras::ids::say_off`).
+    assert_eq!(
+        sent_off["cameraBackground"]["mode"], "off",
         "turning blur off must stay off on the other id: {sent_off}"
     );
 
@@ -2167,4 +2316,29 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         json!("blur"),
         "Linux USB port entry must stay intact when another camera in that port turns blur off"
     );
+}
+
+/// VM test of #3415: the screen chosen in "Resolve scene sources" was lost at
+/// the next Refresh, because the old pick stayed behind it as a wish.
+#[test]
+fn a_screen_a_scene_brings_replaces_the_one_that_was_waited_for() {
+    use crate::scenes::view::apply_capture_sources;
+    let devices = vec![
+        device(LEFT, "Display 1", DeviceKind::Screen),
+        device(RIGHT, "Display 2", DeviceKind::Screen),
+    ];
+    // An old position nobody can translate: the app asks for the screen again.
+    let asked = reconcile(picked(OLD_FIRST, "Display 1"), &devices);
+    assert_eq!(asked["wantedScreenId"], json!(OLD_FIRST));
+
+    let mut sources = asked.as_object().unwrap().clone();
+    apply_capture_sources(&mut sources, &picked(RIGHT, "Display 2"));
+    let applied = Value::Object(sources);
+    assert_eq!(
+        source_stand_in(&applied, SourceKind::Capture, &devices),
+        None
+    );
+    let refreshed = reconcile(applied, &devices);
+    assert_eq!(refreshed["screenId"], json!(RIGHT));
+    assert_eq!(refreshed.get("wantedScreenId"), None);
 }

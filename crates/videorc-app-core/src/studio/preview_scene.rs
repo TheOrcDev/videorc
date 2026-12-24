@@ -21,6 +21,8 @@ use videorc_protocol::{
 
 use super::settings::{CaptureConfig, StudioSettings};
 use super::{Connection, StudioSnapshot};
+use crate::cameras::ids::say_off_at_start;
+use crate::cameras::options::with_camera_looks;
 
 /// The renderer's 250 ms between a change and the reload it runs.
 pub const SCENE_RELOAD_DELAY: Duration = Duration::from_millis(250);
@@ -72,7 +74,7 @@ pub fn layout_preset_needs_camera(preset: &LayoutPreset) -> bool {
             | LayoutPreset::VerticalSplit
             | LayoutPreset::VerticalScreenCamera
             | LayoutPreset::VerticalCameraOnly
-    )
+    ) || preset.shows_two_cameras()
 }
 
 /// `layoutPresetNeedsScreen`.
@@ -132,11 +134,13 @@ pub fn camera_look_layout(
 /// and the Preview's idle reload both send this.
 pub fn camera_output_layout(
     layout: &LayoutSettings,
-    camera_id: Option<&str>,
+    sources: &SourceSelection,
     camera_name: Option<&str>,
+    in_close_up: bool,
     studio: &StudioSettings,
     devices: &[videorc_protocol::Device],
 ) -> LayoutSettings {
+    let camera_id = sources.camera_id.as_deref();
     let looked = camera_look_layout(layout, camera_id, studio);
     serde_json::to_value(&looked)
         .ok()
@@ -145,10 +149,12 @@ pub fn camera_output_layout(
                 &layout,
                 camera_id,
                 camera_name,
+                in_close_up,
                 studio,
                 devices,
             )
         })
+        .map(|layout| with_camera_looks(&layout, &sources.cameras, studio, devices))
         .and_then(|layout| serde_json::from_value(layout).ok())
         .unwrap_or(looked)
 }
@@ -170,8 +176,9 @@ pub fn studio_scene_params(
 ) -> SceneConfigParams {
     let layout = camera_output_layout(
         &capture.layout,
-        capture.sources.camera_id.as_deref(),
+        &capture.sources,
         capture.camera_name.as_deref(),
+        capture.camera_in_close_up,
         studio,
         devices,
     );
@@ -222,6 +229,12 @@ pub fn preview_scene_request(
             &snapshot.sources.devices.devices,
             smoke_preview,
             &snapshot.capture_exclusion.wanted,
+        );
+        say_off_at_start(
+            &mut params.layout,
+            &snapshot.settings.capture.sources,
+            &snapshot.sources.devices.devices,
+            &snapshot.settings.studio,
         );
         params.background = snapshot
             .scenes

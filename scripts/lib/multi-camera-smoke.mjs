@@ -89,6 +89,79 @@ export function assessLayoutRuns(runs, order) {
     : [`it shows ${JSON.stringify(shown)}, expected ${JSON.stringify(order)}`]
 }
 
+/** Bytes per frame of `flashReaderFilter`'s output: two RGB pixels. */
+const FLASH_SAMPLE_BYTES = 6
+
+/**
+ * Two pixels per frame at a steady rate from time 0: the camera's plain
+ * colour, and the box that lights up at each clap (plan 279 M8,
+ * `clap_into` in `camera_fixture.rs`).
+ */
+export function flashReaderFilter(fps) {
+  return (
+    `[0:v]fps=${fps}:start_time=0,split[a][b];` +
+    '[a]crop=iw/8:ih/8:iw*0.4375:ih/4,scale=1:1:flags=area,setsar=1[c];' +
+    '[b]crop=iw/25:ih/50:iw*0.48:ih*0.045,scale=1:1:flags=area,setsar=1[f];' +
+    '[c][f]vstack,format=rgb24[out]'
+  )
+}
+
+/** Every clap `flashReaderFilter`'s bytes show: `{ camera, seconds }`. */
+export function readFlashes(bytes, fps) {
+  if (bytes.length % FLASH_SAMPLE_BYTES !== 0) {
+    throw new Error(`${bytes.length} bytes is not a whole number of flash samples.`)
+  }
+  const flashes = []
+  let wasLit = true
+  for (let at = 0; at < bytes.length; at += FLASH_SAMPLE_BYTES) {
+    const camera = cameraInColour([bytes[at], bytes[at + 1], bytes[at + 2]])
+    // No fixture's plain colour has all three channels high.
+    const lit = Math.min(bytes[at + 3], bytes[at + 4], bytes[at + 5]) > 130
+    if (lit && !wasLit) flashes.push({ camera, seconds: at / FLASH_SAMPLE_BYTES / fps })
+    wasLit = lit
+  }
+  return flashes
+}
+
+/** When each click in one channel of float samples begins, in seconds. */
+export function readClicks(samples, sampleRate) {
+  const clicks = []
+  for (let index = 0; index < samples.length; index += 1) {
+    const seconds = index / sampleRate
+    if (Math.abs(samples[index]) >= 0.1 && !(seconds - clicks.at(-1) < 0.5)) clicks.push(seconds)
+  }
+  return clicks
+}
+
+/**
+ * How late each camera shows the claps after their click, in ms, one entry per
+ * clap. Each flash belongs to the last click before it, or to one that comes
+ * up to a tenth of a second after it.
+ */
+export function flashLags(flashes, clicks, cameraIds) {
+  const lags = Object.fromEntries(cameraIds.map((camera) => [camera, []]))
+  for (const { camera, seconds } of flashes) {
+    const click = clicks.findLast((at) => at <= seconds + 0.1)
+    if (click !== undefined && seconds - click < 0.9) {
+      lags[camera]?.push(Math.round((seconds - click) * 1000))
+    }
+  }
+  return lags
+}
+
+/** Every clap within one frame of its click, on every camera. */
+export function assessFlashLags(lags, { fps, least = 2 }) {
+  // Opus and AAC move an edge by a few samples.
+  const frameMs = 1000 / fps + 3
+  return Object.entries(lags).flatMap(([camera, ms]) => {
+    if (ms.length < least) return [`camera ${camera} shows ${ms.length} claps, expected ${least}`]
+    const off = ms.filter((lag) => Math.abs(lag) > frameMs)
+    return off.length === 0
+      ? []
+      : [`camera ${camera} shows claps ${off.join(', ')} ms after their click, more than a frame`]
+  })
+}
+
 /** Every frame of `frameReaderFilter`'s bytes: `{ camera, counter }`. */
 export function readFrames(bytes) {
   if (bytes.length % FRAME_SAMPLE_BYTES !== 0) {
@@ -113,6 +186,61 @@ export function readFrames(bytes) {
     })
   }
   return frames
+}
+
+/** The close-up the cut step uses: the middle of the picture, at 160%. */
+export const CLOSE_UP = Object.freeze({ zoomPct: 160, offsetX: 0, offsetY: 0 })
+/** What `readFramings` calls a camera in that close-up. */
+export const CLOSE = 'close'
+
+/**
+ * `frameReaderFilter` with a third row: the code strip where `CLOSE_UP` puts
+ * it. The two places never overlap, so a frame shows which framing it is.
+ */
+export function framingReaderFilter() {
+  return (
+    '[0:v]split=3[a][b][c];' +
+    `[a]crop=iw/2:ih/4:iw/4:ih/8,scale=${CODE_CELLS}:1:flags=area,setsar=1[p];` +
+    `[b]crop=iw/2:ih/40:iw/4:ih*0.6125,scale=${CODE_CELLS}:1:flags=area,setsar=1[w];` +
+    `[c]crop=iw*0.8:ih/25:iw*0.1:ih*0.68,scale=${CODE_CELLS}:1:flags=area,setsar=1[z];` +
+    '[p][w][z]vstack=inputs=3,format=rgb24[out]'
+  )
+}
+
+/**
+ * Every frame of `framingReaderFilter`'s bytes, as `readFrames` has them, with
+ * `CLOSE` as the camera of a frame in the close-up.
+ */
+export function readFramings(bytes) {
+  const row = CODE_CELLS * 3
+  if (bytes.length % (row * 3) !== 0) {
+    throw new Error(`${bytes.length} bytes is not a whole number of framing samples.`)
+  }
+  const frames = []
+  for (let at = 0; at < bytes.length; at += row * 3) {
+    const rows = [0, 1, 2].map((index) => bytes.subarray(at + index * row, at + (index + 1) * row))
+    const [whole] = readFrames(Buffer.concat([rows[0], rows[1]]))
+    const [close] = readFrames(Buffer.concat([rows[0], rows[2]]))
+    if (whole.counter !== null) frames.push(whole)
+    else if (close.counter !== null) frames.push({ camera: CLOSE, counter: close.counter })
+    else frames.push({ camera: null, counter: null })
+  }
+  return frames
+}
+
+/**
+ * A camera that was never opened again: between two cuts it moved as many of
+ * its own frames as the file did.
+ */
+export function assessOneCapture(cuts, slack = 3) {
+  return cuts.slice(1).flatMap((cut, index) => {
+    const before = cuts[index]
+    const moved = counterDistance(before.counter, cut.counter)
+    const passed = cut.frame - before.frame
+    return Math.abs(moved - passed) <= slack
+      ? []
+      : [`the camera moved ${moved} frames over ${passed} frames of the file: it was opened again`]
+  })
 }
 
 /** Runs of equal cameras: `{ camera, start, frames }`. */

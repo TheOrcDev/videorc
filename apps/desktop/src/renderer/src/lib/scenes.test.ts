@@ -1067,6 +1067,34 @@ describe('hydrateScenes and normalizeScene', () => {
       expect(hydrateScenes(raw)).toMatchObject({ library: null, readOnly: true })
   })
 
+  it('keeps a scene with two cameras from the GPUI app, with its first one', () => {
+    const { layouts } = scene()
+    const result = hydrateScenes({
+      ...library(),
+      camera: { id: 'camera:1' },
+      scenes: [
+        {
+          ...scene(),
+          cameras: [{ id: 'camera:1' }, { id: 'camera:2' }],
+          layouts: {
+            horizontal: {
+              ...layouts.horizontal,
+              layoutPreset: 'dual-split',
+              cameraOptions: { 'camera:2': { zoom: 120 } }
+            },
+            vertical: { ...layouts.vertical, layoutPreset: 'vertical-camera-pip' }
+          }
+        }
+      ]
+    })
+    expect(result.error).toBeNull()
+    const read = result.library!.scenes[0]!
+    expect(read.layouts.horizontal.layoutPreset).toBe('camera-only')
+    expect(read.layouts.vertical.layoutPreset).toBe('vertical-camera-only')
+    expect(read.layouts.horizontal).not.toHaveProperty('cameraOptions')
+    expect(read).not.toHaveProperty('cameras')
+  })
+
   it('rejects only the malformed entries, and says so', () => {
     const good = library()
     const result = hydrateScenes({

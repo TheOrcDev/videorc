@@ -23,6 +23,13 @@
   on two cameras on Mac and one elsewhere, fold B-cam's B1 in, and build
   Linux ISO files last (see [Owner decisions](#owner-decisions)). The
   slices are written for these answers.
+- **The look, answered 2026-12-23** on its own Live page (W125, Q488 to
+  Q491): small live pictures in the Cameras strip; **Ready cameras lives in
+  Sources → Camera, not in a Cameras tab in Settings** (read "Settings →
+  Cameras" below as Sources); **each scene remembers its camera**, so a cut
+  saves into the scene on stream and the scene keys switch cameras too; the
+  rest as shown. A scene that never had a cut shows the camera picked in
+  Sources, and with one ready camera nothing changes.
 - **Base:** `origin/main` `d19eb914e` (2026-12-21).
 - **Starting point:** Neon's multi-camera audit on main `d19eb914e`
   (Live page `170a6125…`, thread S4z:P7998:G15sa). Every claim it made
@@ -252,11 +259,23 @@ Re-verified on `d19eb914e`.
   far less than 1080p), never above `camera_capture_box`'s cap. A camera
   with a crop angle (M11) is sized for the angle's crop, so a close-up
   keeps its headroom.
-- **Catch what the plan missed.** A start that fails the way a full bus
+- **Catch what the plan missed.** Until W148 measures real cameras, every
+  camera (on air or ready) opens with today's normal first try so
+  calculated numbers alone never lower or close a working camera and hot
+  cuts stay instant and full-size. A start that fails the way a full bus
   fails (Linux `VIDIOC_STREAMON` `ENOSPC`; a Windows dshow or Media
   Foundation start error; a macOS session that delivers nothing within its
-  warm-up) is retried one tier down, then two; the existing step-down
-  (`capture_health.rs:543`) covers a camera that slows later.
+  warm-up) is retried one tier down, then two, with the smallest useful
+  compressed size (e.g. 640×360) guaranteed as the last try; any
+  non-refusal failure continues with today's normal tries within the
+  single start time limit. The existing step-down (`capture_health.rs:543`)
+  covers a camera that slows later. On macOS, a main or on-air camera that
+  gets no pictures on a full port is left alone with today's capture
+  recovery; the warm-up step-down and pause apply only to ready off-air
+  cameras on shared USB 1/2 ports. Making a ready camera give way when the
+  camera on air is refused on a full port is a later engine follow-up in
+  `camera_pool.rs` (post-0.40.0); until then, the camera on air steps down
+  on a real refusal and then falls back to today's capture recovery.
 - **Say so.** Studio status and Settings → Cameras: "Camera 3 shares a USB
   port's bandwidth with Camera 1, so it runs at 720p. Plug it into another
   port for full quality." Never a toast per retry; one line per camera.
@@ -902,12 +921,19 @@ path.
 **Depends on:** M5.
 **Touches:** `windows_d3d11_session.rs` (N camera inputs in the scene
 plan; "multi-camera" leaves the unmapped list).
+**Decided (2026-12-24):** a session that starts in a scene without a screen
+(Camera only, Dual split, Picture in picture) stays on the CPU path. The
+D3D11 session starts from a display capture, and Videorc never captures a
+screen nobody shows. A session that starts with a screen stays on the D3D11
+path when it switches to those layouts.
 **Done when:** Windows CI tests draw two and four cameras through the
 D3D11 plan; per `AGENTS.md`, process tests 25 times and the full Windows
 suite three times.
 **Prove it:** `pnpm smoke:multi-camera -- --layouts` on a Windows box
-reports the D3D11 media path; `pnpm perf:gpui` better than M5's CPU
-bridge numbers.
+reports the D3D11 media path; there it starts in Screen + Camera, not in
+Dual split, and then goes through the same layouts. `pnpm perf:gpui`
+better than M5's CPU bridge numbers. Both need a PC whose graphics card
+runs the D3D11 path.
 **Out of scope:** ISO on the D3D11 path (#1631).
 
 ## Slice M11 — Crop angles (plan 277 B1)

@@ -19,14 +19,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use videorc_protocol::cameras::is_other_camera_source_id;
 use videorc_protocol::{Scene, SceneSource, SceneSourceKind};
 
+use super::cameras::camera_ids;
 use super::capture_config;
 use super::families::{PrivacySettings, save_privacy_settings};
 use super::js_value::string;
 use super::scene_switch::{ApplyOptions, PresetOptions, SwitchRefusal, TransactionOptions};
 use super::settings::{SettingWrite, keys};
 use super::{Connection, Inner, Studio, StudioBackend};
+use crate::cameras::options::{box_id, camera_reset_patch, patch_for_camera, patch_for_main};
 use crate::client::RpcError;
 use crate::editor::inspector::normalize_camera_look;
 use crate::editor::stage::{CommitOutcome, StageRect};
@@ -230,12 +233,20 @@ pub fn freeform_entry_overrides(
     sources
         .iter()
         .map(|source| {
+            let id = box_id(source);
             let value = remembered
-                .and_then(|overrides| overrides.get(&source.id))
+                .and_then(|overrides| overrides.get(&id))
                 .cloned()
                 .unwrap_or_else(|| seed(source));
-            (source.id.clone(), value)
+            (id, value)
         })
+        .chain(remembered.into_iter().flatten().filter_map(|(id, value)| {
+            // Cameras that were added to the canvas (plan 279 M6) come back
+            // with it.
+            let added = is_other_camera_source_id(id)
+                && !sources.iter().any(|source| &box_id(source) == id);
+            added.then(|| (id.clone(), value.clone()))
+        }))
         .collect()
 }
 
@@ -366,15 +377,32 @@ pub fn layout_patch_for(
         let overrides: Map<String, Value> = scene
             .sources
             .iter()
-            .map(|source| (source.id.clone(), source_override(source)))
+            .map(|source| (box_id(source), source_override(source)))
             .collect();
+        // A camera that isn't running has no box in the scene, but keeps its
+        // place for when it is back.
+        let away = layout
+            .get("sourceTransformOverrides")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| is_other_camera_source_id(id) && !overrides.contains_key(*id))
+            .map(|(id, place)| (id.clone(), place.clone()))
+            .collect::<Vec<_>>();
+        let overrides = overrides.into_iter().chain(away).collect();
         patch.insert("sourceTransformOverrides".into(), Value::Object(overrides));
         return Some(patch);
     }
-    let camera = scene
-        .sources
-        .iter()
-        .find(|source| source.kind == SceneSourceKind::Camera)?;
+    // The layout's camera box: the main camera's, and in Picture in picture
+    // the small one's (plan 279 M5). Dual split has none.
+    let preset = string(layout.get("layoutPreset")).unwrap_or_default();
+    let small = matches!(preset, "camera-pip" | "vertical-camera-pip");
+    if matches!(preset, "dual-split" | "vertical-dual-split") {
+        return None;
+    }
+    let camera = scene.sources.iter().find(|source| {
+        source.kind == SceneSourceKind::Camera && is_other_camera_source_id(&source.id) == small
+    })?;
     if changed.is_some_and(|id| id != camera.id) {
         return None;
     }
@@ -417,6 +445,8 @@ pub fn source_visibility_from_scene(scene: &Scene, current: Option<&Value>) -> V
     }
     for source in &scene.sources {
         match source.kind {
+            // The switch is for every camera; the main one says which way.
+            SceneSourceKind::Camera if is_other_camera_source_id(&source.id) => {}
             SceneSourceKind::Camera => visibility["camera"] = json!(source.visible),
             SceneSourceKind::Screen | SceneSourceKind::Window | SceneSourceKind::TestPattern => {
                 visibility["capture"] = json!(source.visible);
@@ -561,8 +591,9 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let scene = inner.with_own_ids(scene);
             let patch = layout_patch_for(&inner.capture.config["layout"], &scene, changed);
-            inner.sources.set_scene(scene);
+            inner.land_scene(scene);
             patch.map(|patch| {
                 let now = (self.config.clock)();
                 inner.commit_editor_layout(patch, &now, &self.config.logger)
@@ -956,33 +987,66 @@ impl<B: StudioBackend> Studio<B> {
             .await
     }
 
+    /// [`Self::apply_layout_patch`] for one camera of the scene on stream
+    /// (plan 279 M5): the main one (`None`) or another by its id. The patch
+    /// is written as the main camera's; the other cameras keep what they show.
+    pub async fn apply_camera_patch(
+        self: &Arc<Self>,
+        camera_id: Option<&str>,
+        patch: Map<String, Value>,
+    ) -> bool {
+        let others = self.other_cameras_shown();
+        if camera_id.is_some() || !others.is_empty() {
+            // The cameras' options are written as one, on the last that landed.
+            self.wait_for_layout_proof().await;
+        }
+        let layout = self.current_layout();
+        let patch = match camera_id {
+            Some(id) => patch_for_camera(&layout, id, patch),
+            None => patch_for_main(&layout, &others, patch),
+        };
+        self.apply_layout_patch(patch).await
+    }
+
+    /// The cameras the scene on stream shows beside the main one.
+    fn other_cameras_shown(&self) -> Vec<String> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        camera_ids(inner.capture.config["sources"].get("cameras"))
+    }
+
+    /// Reset camera settings for one camera of the scene on stream.
+    pub async fn reset_camera(self: &Arc<Self>, camera_id: Option<&str>) -> bool {
+        let patch = camera_reset_patch(&self.current_layout(), camera_id);
+        self.apply_camera_patch(camera_id, patch).await
+    }
+
     /// `applyCameraLook`: the chosen camera's look into `settings.cameraLooks`
     /// (gone when neutral), then a quiet look-only transaction, so a drag
-    /// never reopens the camera.
-    pub async fn apply_camera_look(self: &Arc<Self>, look: Value) -> bool {
-        if self.refuse_fixed_picture() {
-            return false;
-        }
-        let (camera_id, alias_id) = {
+    /// never reopens the camera. `camera_id` is another camera than the main
+    /// one.
+    pub async fn apply_camera_look(self: &Arc<Self>, camera_id: Option<&str>, look: Value) -> bool {
+        let other = camera_id.is_some();
+        let camera_id = camera_id.map(str::to_string).or_else(|| {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            let id = string(inner.capture.config["sources"].get("cameraId"))
+            string(inner.capture.config["sources"].get("cameraId"))
                 .filter(|id| !id.is_empty())
-                .map(str::to_string);
-            let alias = id.as_deref().and_then(|camera| {
-                crate::scenes::model::removable_camera_alias_for(
-                    camera,
-                    &inner.sources.devices.devices,
-                )
                 .map(str::to_string)
-            });
-            (id, alias)
-        };
+        });
         let Some(camera_id) = camera_id else {
             return false;
         };
+        if other {
+            self.wait_for_layout_proof().await;
+        }
+        if self.refuse_fixed_picture() {
+            return false;
+        }
         let normalized = normalize_camera_look(&look);
+        let devices = self.lock().sources.devices.devices.clone();
         let written = self
             .update_studio_settings(|settings| {
                 let mut looks = settings
@@ -990,17 +1054,7 @@ impl<B: StudioBackend> Studio<B> {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                match normalized {
-                    Some(look) => {
-                        looks.insert(camera_id, look);
-                    }
-                    None => {
-                        looks.remove(&camera_id);
-                    }
-                }
-                if let Some(alias) = alias_id {
-                    looks.remove(&alias);
-                }
+                crate::cameras::ids::put_setting(&mut looks, &devices, &camera_id, normalized);
                 settings.set("cameraLooks", Value::Object(looks));
             })
             .await;
@@ -1073,7 +1127,9 @@ impl<B: StudioBackend> Studio<B> {
             }
         }
         let applied = status.get("applied").and_then(Value::as_bool) == Some(true);
-        let scene = serde_json::from_value::<Scene>(status["scene"].clone()).ok();
+        let scene = serde_json::from_value::<Scene>(status["scene"].clone())
+            .ok()
+            .map(|scene| self.lock().with_own_ids(scene));
         let Some(scene) = scene.filter(|scene| {
             applied
                 && scene_visibility_identity(Some(scene), source_id) == before.scene
@@ -1097,7 +1153,7 @@ impl<B: StudioBackend> Studio<B> {
                 &scene,
                 inner.capture.config["layout"].get("sourceVisibility"),
             );
-            inner.sources.set_scene(scene);
+            inner.land_scene(scene);
             let mut patch = Map::new();
             patch.insert("sourceVisibility".into(), visibility);
             let now = (self.config.clock)();
@@ -1131,6 +1187,7 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let scene = inner.with_own_ids(scene);
             let freeform =
                 string(inner.capture.config["layout"].get("arrangementMode")) == Some("freeform");
             let camera = scene
@@ -1148,7 +1205,7 @@ impl<B: StudioBackend> Studio<B> {
             } else {
                 None
             };
-            inner.sources.set_scene(scene);
+            inner.land_scene(scene);
             patch.map(|patch| {
                 let now = (self.config.clock)();
                 inner.commit_editor_layout(patch, &now, &self.config.logger)

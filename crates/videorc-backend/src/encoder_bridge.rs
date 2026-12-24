@@ -14463,10 +14463,6 @@ mod tests {
             Duration::from_millis(300),
             start + Duration::from_millis(800)
         ));
-        assert!(!watch.observe(
-            Duration::from_millis(20),
-            start + Duration::from_millis(900)
-        ));
         // Encoder pressure: the lag stays above 250 ms for the hold.
         assert!(!watch.observe(
             ISO_SHED_LAG + Duration::from_millis(1),

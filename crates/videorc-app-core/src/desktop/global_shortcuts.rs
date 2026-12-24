@@ -52,11 +52,24 @@ pub const FIXED_ACTIONS: [&str; 9] = [
 /// light has no Electron twin, unset by default; plan 269: Focus zoom, on
 /// ⌃⌥Z by default; plan 274: Point here, unset by default; plan 283: Show
 /// blind spots, unset by default).
-pub const GPUI_ACTIONS: [&str; 4] = [
+pub const GPUI_ACTIONS: [&str; 8] = [
     FOCUS_ZOOM_TOGGLE,
     RING_LIGHT_TOGGLE,
     POINT_HERE,
     BLIND_SPOTS_PEEK,
+    CAMERA_CUT_ACTIONS[0],
+    CAMERA_CUT_ACTIONS[1],
+    CAMERA_CUT_ACTIONS[2],
+    CAMERA_CUT_ACTIONS[3],
+];
+
+/// Plan 279 M3: a cut to the ready camera at that place on the strip. Unset
+/// by default: Control-Option-1 to 9 are the scenes'.
+pub const CAMERA_CUT_ACTIONS: [&str; 4] = [
+    "camera-cut-1",
+    "camera-cut-2",
+    "camera-cut-3",
+    "camera-cut-4",
 ];
 
 /// Plan 269 S1: Focus zoom in or out.
@@ -135,6 +148,18 @@ pub struct GlobalShortcutsConfig {
     /// Plan 283: unset by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blind_spots_peek: Option<String>,
+    /// Plan 279 M3: unset by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_cut_1: Option<String>,
+    /// Plan 279 M3: unset by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_cut_2: Option<String>,
+    /// Plan 279 M3: unset by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_cut_3: Option<String>,
+    /// Plan 279 M3: unset by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_cut_4: Option<String>,
     #[serde(flatten)]
     pub rest: BTreeMap<String, Value>,
 }
@@ -164,6 +189,10 @@ impl GlobalShortcutsConfig {
             FOCUS_ZOOM_TOGGLE => &mut self.focus_zoom_toggle,
             POINT_HERE => &mut self.point_here,
             BLIND_SPOTS_PEEK => &mut self.blind_spots_peek,
+            "camera-cut-1" => &mut self.camera_cut_1,
+            "camera-cut-2" => &mut self.camera_cut_2,
+            "camera-cut-3" => &mut self.camera_cut_3,
+            "camera-cut-4" => &mut self.camera_cut_4,
             _ => return None,
         })
     }
@@ -187,6 +216,10 @@ impl GlobalShortcutsConfig {
             ),
             POINT_HERE => self.point_here.clone(),
             BLIND_SPOTS_PEEK => self.blind_spots_peek.clone(),
+            "camera-cut-1" => self.camera_cut_1.clone(),
+            "camera-cut-2" => self.camera_cut_2.clone(),
+            "camera-cut-3" => self.camera_cut_3.clone(),
+            "camera-cut-4" => self.camera_cut_4.clone(),
             _ => None,
         }
     }
@@ -196,6 +229,14 @@ impl GlobalShortcutsConfig {
 pub fn scene_slot_position(action: &str) -> Option<u8> {
     let position: u8 = action.strip_prefix("scene-slot-")?.parse().ok()?;
     (1..=9).contains(&position).then_some(position)
+}
+
+/// 1 to 4 for a camera-cut action (plan 279).
+pub fn camera_cut_position(action: &str) -> Option<usize> {
+    CAMERA_CUT_ACTIONS
+        .iter()
+        .position(|known| *known == action)
+        .map(|index| index + 1)
 }
 
 /// The scene a scene key puts on stream: `scene:<id>`, a position key
@@ -538,6 +579,9 @@ pub fn global_shortcut_label(action: &str) -> String {
     }
     if let Some(position) = scene_slot_position(action) {
         return format!("Scene {position}");
+    }
+    if let Some(position) = camera_cut_position(action) {
+        return crate::cameras::copy::cut_key(position);
     }
     match action {
         "screen-hide-toggle" => "Hide screen",

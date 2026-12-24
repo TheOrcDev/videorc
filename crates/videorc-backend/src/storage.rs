@@ -5933,7 +5933,11 @@ impl Database {
                     source_title: row.get(14)?,
                     processing_kind: normalized_processing_kind(row.get(15)?),
                     clean_cut_of_session_id: row.get(24)?,
-                    clean_cut_mode: row.get(25)?,
+                    // Electron knows these as closed sets: a value a newer app
+                    // wrote into the shared profile lists as none.
+                    clean_cut_mode: row
+                        .get::<_, Option<String>>(25)?
+                        .filter(|value| matches!(value.as_str(), "clean" | "condensed")),
                     finalization_state:
                         crate::recording_finalization::finalization_state_from_column(
                             row.get::<_, Option<String>>(22)?.as_deref(),
@@ -5941,7 +5945,9 @@ impl Database {
                     finalization_progress_percent: None,
                     finalization_error: row.get(23)?,
                     take_id: row.get(27)?,
-                    recording_role: row.get(28)?,
+                    recording_role: row
+                        .get::<_, Option<String>>(28)?
+                        .filter(|value| matches!(value.as_str(), "combined" | "screen" | "camera")),
                     source_label: row.get(30)?,
                     interruption_recovery: row
                         .get::<_, Option<String>>(29)?
@@ -12285,6 +12291,39 @@ mod tests {
         }
     }
 
+    /// W137: what the engine really lists for a voice take. The Electron
+    /// contract test reads the same page from the shared file.
+    #[test]
+    fn a_voice_take_lists_as_the_shared_page() {
+        let database = Database::open_in_memory_for_tests();
+        let mut take = sample_session("voice-take");
+        take.title = "Voice take".to_string();
+        take.started_at = "2026-12-24T09:00:00Z".to_string();
+        take.output_path = None;
+        take.sources.screen_id = None;
+        database.create_session(&take).unwrap();
+
+        let page = database.list_session_items_page(None, 10).unwrap();
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocol-fixtures/session-list.json"))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(&page).unwrap(),
+            shared["voiceTakePage"]
+        );
+
+        // A role a newer app wrote into the shared profile.
+        let role = |value: &str| {
+            database
+                .set_session_take_role("voice-take", "voice-take", value)
+                .unwrap();
+            let page = database.list_session_items_page(None, 10).unwrap();
+            page.items[0].recording_role.clone()
+        };
+        assert_eq!(role("camera").as_deref(), Some("camera"));
+        assert_eq!(role("from-a-newer-app"), None);
+    }
+
     #[test]
     fn clean_cut_derivative_inserts_then_updates_in_place_and_lists_the_join_fields() {
         // Plan 119 S13 and decision 12: the derived row carries
@@ -14808,6 +14847,7 @@ mod tests {
                 source_visibility: Default::default(),
                 camera_look: Default::default(),
                 camera_background: None,
+                camera_close_up: None,
                 camera_chroma_key_enabled: false,
                 camera_chroma_key_color: "#00FF00".to_string(),
                 camera_chroma_key_similarity_pct: 40,
@@ -15288,6 +15328,7 @@ mod tests {
             source_visibility: Default::default(),
             camera_look: Default::default(),
             camera_background: None,
+            camera_close_up: None,
             camera_chroma_key_enabled: false,
             camera_chroma_key_color: "#00FF00".to_string(),
             camera_chroma_key_similarity_pct: 40,

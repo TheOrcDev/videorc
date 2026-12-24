@@ -79,7 +79,7 @@ jobs:
             libglib2.0-dev
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 

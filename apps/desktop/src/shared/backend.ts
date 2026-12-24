@@ -477,6 +477,11 @@ export interface Device {
   height?: number
   /** Plan 263 R3: cameras only, the computer's built-in camera. */
   builtin?: boolean
+  /**
+   * Windows displays only: the one monitor this computer ever had, so a screen
+   * ID saved before 0.39.14 (by position) can only mean this one.
+   */
+  onlyKnownDisplay?: boolean
 }
 
 export interface DeviceList {
@@ -4885,6 +4890,9 @@ export interface SessionListItem {
   /** W135: a take's Screen or Camera file that ended before Stop because the
    * computer couldn't keep up; `durationMs` is where it ended. */
   endedEarly?: SeparateFileEndedEarly
+  /** W50: recorded with the camera and the screen both off. Absent on every
+   * other row. */
+  voiceOnly?: boolean
 }
 
 export interface SeparateFileEndedEarly {

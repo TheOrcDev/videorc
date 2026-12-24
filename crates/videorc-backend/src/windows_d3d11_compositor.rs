@@ -1717,6 +1717,29 @@ mod runtime {
             Ok(true)
         }
 
+        /// The Preview picture of a plan without encoded outputs, as BGRA.
+        #[cfg(test)]
+        pub(crate) fn preview_pixels_for_test(
+            &mut self,
+            device: &WindowsD3d11Device,
+            plan: &WindowsD3d11ScenePlan,
+            sources: &[WindowsD3d11GpuSource<'_>],
+        ) -> Result<Vec<u8>, WindowsD3d11CompositorError> {
+            let texture = create_encoded_scene_texture(
+                device,
+                WindowsD3d11EncodedOutputPlan {
+                    role: WindowsD3d11EncodedOutputRole::Primary,
+                    dimensions: plan.canvas_dimensions,
+                },
+            )?;
+            let targets = WindowsD3d11GpuTargets {
+                preview_bgra: Some(&texture),
+                encoded_nv12: &[],
+            };
+            self.compose(device, plan, sources, targets)?;
+            Ok(self.readback_bgra_for_parity_test(device, &texture)?.bgra)
+        }
+
         /// Deterministic staging readback exists only in test binaries. Its
         /// dedicated counters can never be confused with production traffic.
         #[cfg(test)]

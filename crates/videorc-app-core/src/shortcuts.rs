@@ -790,11 +790,13 @@ mod tests {
         // System audio is not here and nothing is bound to it.
         // Electron's eight here, then the GPUI app's own: Focus zoom (plan
         // 269), the ring light (plan 263 R5), Point here (plan 274 S1) and,
-        // where the outline is drawn, Show blind spots (plan 283).
-        assert_eq!(view.action_rows.len(), 12);
+        // where the outline is drawn, Show blind spots (plan 283), and the
+        // four camera cuts (plan 279).
+        assert_eq!(view.action_rows.len(), 16);
+        assert_eq!(view.action_rows[11].label, "Show blind spots for 3 seconds");
         assert_eq!(
             view.action_rows.last().map(|row| row.label.as_str()),
-            Some("Show blind spots for 3 seconds")
+            Some("Cut to camera 4")
         );
         let record = &view.action_rows[1];
         assert_eq!(record.label, "Record / stop recording");
@@ -827,11 +829,12 @@ mod tests {
         });
         assert_eq!(wayland.global_description, GLOBAL_DESCRIPTION_UNAVAILABLE);
         assert_eq!(wayland.unavailable.as_deref(), Some("No key grab here."));
-        // System audio is here this time, and Linux draws no blind spots.
-        assert_eq!(wayland.action_rows.len(), 12);
+        // System audio is here this time, and Linux draws no blind spots; the
+        // camera cuts (plan 279) come last everywhere.
+        assert_eq!(wayland.action_rows.len(), 16);
         assert_eq!(
             wayland.action_rows.last().map(|row| row.label.as_str()),
-            Some("Point here")
+            Some("Cut to camera 4")
         );
         assert_eq!(
             wayland.scene_rows[0].value.as_deref(),

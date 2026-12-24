@@ -42,12 +42,10 @@ use crate::protocol::{
     PreviewScreenFrameStatusStats, PreviewScreenSourceKind, PreviewScreenStartParams,
     PreviewScreenState, PreviewScreenStatus, SourceSelection, VideoSettings,
 };
-#[cfg(target_os = "windows")]
-use crate::screen_capture::parse_windows_dxgi_source_id;
 use crate::screen_capture::{
     ScreenCaptureCallbackCadence, is_windows_gdigrab_desktop_screen_id,
-    parse_screencapturekit_display_id, parse_screencapturekit_window_id,
-    parse_windows_dxgi_output_index,
+    is_windows_monitor_screen_id, parse_screencapturekit_display_id,
+    parse_screencapturekit_window_id,
 };
 use crate::screen_privacy::{
     ScreenFrameAdmission, ScreenFrameTime, ScreenPrivacyCursor, ScreenPrivacyGate,
@@ -281,7 +279,12 @@ pub struct PreviewScreenRuntime {
     startup_phase: Option<(u64, ScreenStartupPhase)>,
     /// Trips the current start's share-dialog wait (plan 0010); taken by the
     /// next transition ticket.
+    /// Trips the current start's share-dialog wait (plan 0010); taken by the
+    /// next transition ticket.
     consent_cancel: Option<Arc<AtomicBool>>,
+    /// What the last admitted start asked for. A Windows monitor that comes
+    /// back is started with it again while the slot still wants that source.
+    last_start: Option<PreviewScreenStartKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -930,6 +933,19 @@ impl PreviewScreenFrameSource {
         )
     }
 
+    /// [`withdraw_unproven_picture`], asked for by a reader. Its capture then
+    /// opens again: on a still screen no other picture would come.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn withdraw_unproven_picture(&self, noticed_at: Instant) {
+        let mut guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if withdraw_unproven_picture(&mut guard, noticed_at) {
+            guard.reopen_wanted = true;
+        }
+    }
+
     #[cfg(target_os = "windows")]
     pub fn begin_direct_d3d11_recording(&self) -> Option<PreviewScreenD3D11FrameSource> {
         {
@@ -1327,6 +1343,10 @@ pub struct PreviewScreenShared {
     /// the lease's once-only release is unit-tested on every platform.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     direct_d3d11_consumers: usize,
+    /// A reader withdrew the newest picture (W141): the Windows Graphics
+    /// Capture behind this store opens again.
+    #[cfg(any(target_os = "windows", test))]
+    reopen_wanted: bool,
     capture_callback_count: u64,
     /// When the capture last vouched for the picture in `frame_store`
     /// ([`note_picture_current`]).
@@ -2002,6 +2022,76 @@ fn frost_d3d11_texture_into_store(
     }
 }
 
+/// The chosen monitor changed its place on the desktop (W141). A picture
+/// published shortly before that was noticed can already be another
+/// monitor's, and every reader keeps the last picture it got until the new
+/// capture's first one, so no screen (black) takes its place. An older
+/// picture stays: it is from before the change. Whether one was withdrawn.
+#[cfg(any(target_os = "windows", test))]
+fn withdraw_unproven_picture(guard: &mut PreviewScreenShared, noticed_at: Instant) -> bool {
+    let unproven = |frame: &FrameHandle<PreviewScreenPixelFormat>| {
+        noticed_at.saturating_duration_since(frame.captured_at)
+            < crate::windows_displays::STAND_STILL
+    };
+    let mut withdrawn = false;
+    #[cfg(target_os = "windows")]
+    if !guard.privacy.view().hidden
+        && let Some(frame) = guard.d3d11_frame_store.latest().filter(unproven)
+    {
+        withdrawn = true;
+        let (width, height) = (frame.width, frame.height);
+        let texture = frame.source_d3d11_texture.as_ref().and_then(|texture| {
+            crate::screen_privacy::d3d11::create_bgra_texture(
+                texture,
+                width,
+                height,
+                &black_bgra(vec![0; width as usize * height as usize * 4]),
+            )
+            .ok()
+        });
+        if let Some(texture) = texture {
+            guard.frames_captured = guard.frames_captured.saturating_add(1);
+            guard.d3d11_frame_store.publish_with_d3d11_texture(
+                guard.frames_captured,
+                width,
+                height,
+                PreviewScreenPixelFormat::Bgra8,
+                noticed_at,
+                Vec::new(),
+                texture,
+            );
+        } else {
+            guard.d3d11_frame_store.retire();
+        }
+    }
+    if let Some(frame) = guard.frame_store.latest().filter(unproven) {
+        withdrawn = true;
+        let (width, height, len) = (frame.width, frame.height, frame.bytes.len());
+        drop(frame);
+        guard.frames_captured = guard.frames_captured.saturating_add(1);
+        let sequence = guard.frames_captured;
+        let bytes = black_bgra(guard.frame_store.checkout_overwrite_buffer(len));
+        publish_gated_bgra_frame_at(
+            guard,
+            sequence,
+            width,
+            height,
+            bytes,
+            noticed_at,
+            ScreenFrameTime::Captured(noticed_at),
+        );
+    }
+    withdrawn
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn black_bgra(mut bytes: Vec<u8>) -> Vec<u8> {
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[0, 0, 0, 255]);
+    }
+    bytes
+}
+
 /// [`frost_d3d11_store_now`] right after [`frost_cpu_store_now`], which
 /// answered `cpu`. The texture still reuses the CPU still's pixels when the
 /// sizes match, so the lock is held for one frost, not two.
@@ -2271,6 +2361,7 @@ pub fn initial_preview_screen_state() -> PreviewScreenRuntime {
         poll_task: None,
         startup_phase: None,
         consent_cancel: None,
+        last_start: None,
     }
 }
 
@@ -2278,7 +2369,7 @@ pub async fn start_preview_screen(
     state: AppState,
     params: PreviewScreenStartParams,
 ) -> PreviewScreenStatus {
-    start_preview_screen_with_restart_signal(state, params, None, None, None)
+    start_preview_screen_with_restart_signal(state, params, None, None, None, false)
         .await
         .status
 }
@@ -2299,6 +2390,7 @@ pub(crate) async fn start_preview_screen_for_live_switch(
         Some(restart_ready),
         Some(layout_intent_id),
         Some(admission_ready),
+        false,
     )
     .await
 }
@@ -2309,6 +2401,7 @@ async fn start_preview_screen_with_restart_signal(
     mut restart_ready: Option<oneshot::Sender<()>>,
     layout_intent_id: Option<u64>,
     mut admission_ready: Option<oneshot::Sender<Option<PreviewScreenStartingIdentity>>>,
+    monitor_returned: bool,
 ) -> PreviewScreenLayoutStart {
     #[cfg(test)]
     if matches!(
@@ -2434,47 +2527,54 @@ async fn start_preview_screen_with_restart_signal(
         message: Some(SCREEN_PREVIEW_STARTING_MESSAGE.to_string()),
         matched_protected_window_ids: None,
     };
-    let start_lease =
-        match begin_screen_start(&state, start_key.clone(), starting, layout_intent_id).await {
-            PreviewScreenStartRegistration::JoinExisting {
+    let start_lease = match begin_screen_start_for(
+        &state,
+        start_key.clone(),
+        starting,
+        layout_intent_id,
+        monitor_returned,
+    )
+    .await
+    {
+        PreviewScreenStartRegistration::JoinExisting {
+            admitted_starting_identity,
+        } => {
+            signal_screen_layout_admission(
+                &mut admission_ready,
+                admitted_starting_identity.clone(),
+            );
+            signal_screen_restart_ready(&mut restart_ready);
+            drop(transition);
+            return PreviewScreenLayoutStart {
+                status: wait_for_screen_start(&state, &start_key).await,
                 admitted_starting_identity,
-            } => {
-                signal_screen_layout_admission(
-                    &mut admission_ready,
-                    admitted_starting_identity.clone(),
-                );
-                signal_screen_restart_ready(&mut restart_ready);
-                drop(transition);
-                return PreviewScreenLayoutStart {
-                    status: wait_for_screen_start(&state, &start_key).await,
-                    admitted_starting_identity,
-                };
-            }
-            PreviewScreenStartRegistration::Reused {
-                status,
-                exclusion_update,
-            } => {
-                signal_screen_layout_admission(&mut admission_ready, None);
-                signal_screen_restart_ready(&mut restart_ready);
-                drop(transition);
-                let status = match exclusion_update {
-                    Some(protected_overlay_window_ids) => {
-                        apply_reused_screen_exclusion(&state, protected_overlay_window_ids, status)
-                            .await
-                    }
-                    None => status,
-                };
-                return PreviewScreenLayoutStart::without_admission(status);
-            }
-            PreviewScreenStartRegistration::RejectedSuperseded(status)
-            | PreviewScreenStartRegistration::RejectedShutdown(status) => {
-                signal_screen_layout_admission(&mut admission_ready, None);
-                signal_screen_restart_ready(&mut restart_ready);
-                drop(transition);
-                return PreviewScreenLayoutStart::without_admission(status);
-            }
-            PreviewScreenStartRegistration::Started { lease, transition } => (lease, transition),
-        };
+            };
+        }
+        PreviewScreenStartRegistration::Reused {
+            status,
+            exclusion_update,
+        } => {
+            signal_screen_layout_admission(&mut admission_ready, None);
+            signal_screen_restart_ready(&mut restart_ready);
+            drop(transition);
+            let status = match exclusion_update {
+                Some(protected_overlay_window_ids) => {
+                    apply_reused_screen_exclusion(&state, protected_overlay_window_ids, status)
+                        .await
+                }
+                None => status,
+            };
+            return PreviewScreenLayoutStart::without_admission(status);
+        }
+        PreviewScreenStartRegistration::RejectedSuperseded(status)
+        | PreviewScreenStartRegistration::RejectedShutdown(status) => {
+            signal_screen_layout_admission(&mut admission_ready, None);
+            signal_screen_restart_ready(&mut restart_ready);
+            drop(transition);
+            return PreviewScreenLayoutStart::without_admission(status);
+        }
+        PreviewScreenStartRegistration::Started { lease, transition } => (lease, transition),
+    };
     let (start_lease, transition_ticket) = start_lease;
 
     log_screen_generation(
@@ -3748,7 +3848,9 @@ fn windows_display_follow(
     after: &[crate::protocol::Device],
     in_session: bool,
 ) -> WindowsDisplayFollow {
-    if source.source_kind != PreviewScreenSourceKind::Screen || source.display_id.is_none() {
+    if source.source_kind != PreviewScreenSourceKind::Screen
+        || !is_windows_monitor_screen_id(&source.source_id)
+    {
         return WindowsDisplayFollow::Unchanged;
     }
     // A display that left the list (or lists no size) is the capture's own
@@ -3859,6 +3961,132 @@ async fn restart_followed_windows_display(
         let _ = complete_force_restart_preview_screen(state, attempt).await;
     }
     false
+}
+
+/// The captured Windows monitor was unplugged, or moved to another output.
+/// Nothing else is captured; the monitor's own return starts it again.
+#[cfg(any(target_os = "windows", test))]
+const SCREEN_NOT_CONNECTED_MESSAGE: &str =
+    "Your screen isn't connected. Reconnect it or choose another.";
+
+/// A Windows monitor's capture has ended, though the status says so only at
+/// the next metrics tick. Until then it is neither running nor reusable.
+fn windows_screen_capture_ended(slot: &PreviewScreenRuntime) -> bool {
+    slot.source_key
+        .as_ref()
+        .is_some_and(|key| is_windows_monitor_screen_id(&key.id))
+        && slot.active.as_ref().is_some_and(|active| {
+            active
+                .shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .last_error
+                .is_some()
+        })
+}
+
+/// The slot's capture is over and nothing has started since.
+fn windows_screen_awaits_return(slot: &PreviewScreenRuntime) -> bool {
+    slot.starting.is_none()
+        && (matches!(
+            slot.status.state,
+            PreviewScreenState::Failed | PreviewScreenState::SourceMissing
+        ) || windows_screen_capture_ended(slot))
+}
+
+/// The start to run again when `devices` lists the Windows monitor the slot
+/// still wants and no capture of it runs. A stopped slot wants no source.
+#[cfg(any(target_os = "windows", test))]
+fn returned_windows_screen_start(
+    slot: &PreviewScreenRuntime,
+    devices: &[crate::protocol::Device],
+) -> Option<PreviewScreenStartParams> {
+    if !windows_screen_awaits_return(slot) {
+        return None;
+    }
+    let start = slot.last_start.as_ref()?;
+    let screen_id = &start.source_key.id;
+    if slot.source_key.as_ref() != Some(&start.source_key)
+        || !is_windows_monitor_screen_id(screen_id)
+        || !devices.iter().any(|device| {
+            device.kind == crate::protocol::DeviceKind::Screen
+                && device.status == crate::protocol::DeviceStatus::Available
+                && device.id == *screen_id
+        })
+    {
+        return None;
+    }
+    Some(PreviewScreenStartParams {
+        sources: SourceSelection {
+            screen_id: Some(screen_id.clone()),
+            window_id: None,
+            camera_id: None,
+            cameras: Vec::new(),
+            microphone_id: None,
+            test_pattern: false,
+        },
+        video: start.video.clone(),
+        protected_overlay_window_ids: start.protected_overlay_window_ids.clone(),
+        ffmpeg_path: Some(start.ffmpeg_path.clone()),
+    })
+}
+
+/// The chosen monitor is back: its capture starts again, in a recording or
+/// stream too, where no app action would.
+#[cfg(target_os = "windows")]
+pub(crate) async fn restore_returned_windows_screen(
+    state: &AppState,
+    devices: &[crate::protocol::Device],
+) {
+    let params = {
+        let slot = state.preview_screen.lock().await;
+        returned_windows_screen_start(&slot, devices)
+    };
+    let Some(params) = params else {
+        return;
+    };
+    tracing::info!(
+        source_id = params.sources.screen_id.as_deref(),
+        "[device-watch] the chosen Windows monitor is back; starting its capture again"
+    );
+    let restart_state = state.clone();
+    state.spawn_process_task(async move {
+        let _ =
+            start_preview_screen_with_restart_signal(restart_state, params, None, None, None, true)
+                .await;
+    });
+}
+
+/// Whether this tick is the one that says the monitor's capture ended.
+#[cfg(any(target_os = "windows", test))]
+fn windows_screen_just_left(before: &PreviewScreenState, after: &PreviewScreenStatus) -> bool {
+    *before != PreviewScreenState::Failed
+        && after.state == PreviewScreenState::Failed
+        && after.message.as_deref() == Some(SCREEN_NOT_CONNECTED_MESSAGE)
+}
+
+/// The capture can end after the device watch has already looked: `ddagrab`
+/// does when another monitor's unplug moves the chosen one to a new output.
+/// No further change follows then, so the end itself asks once whether the
+/// monitor is here. If it isn't, its return is the device watch's.
+#[cfg(target_os = "windows")]
+fn restore_windows_screen_that_moved(state: &AppState) {
+    // Its own task: a start ends the metrics task that calls this.
+    let restore_state = state.clone();
+    state.spawn_process_task(async move {
+        let listed = tokio::task::spawn_blocking(|| {
+            // During a change Windows may not name its monitors yet.
+            let asked_at = Instant::now();
+            crate::windows_displays::wait_until_still(|| {
+                asked_at.elapsed() > 2 * crate::windows_displays::STAND_STILL
+            });
+            crate::screen_capture::list_native_capture_sources().devices
+        })
+        .await;
+        if let Ok(devices) = listed {
+            restore_returned_windows_screen(&restore_state, &devices).await;
+        }
+    });
 }
 
 /// Admits the resize on the FIFO like any screen transition, so no start,
@@ -6028,18 +6256,12 @@ fn selected_screen_source(params: &PreviewScreenStartParams) -> Option<SelectedS
                 window_id: None,
             });
         }
-        if let Some(output_index) = parse_windows_dxgi_output_index(&screen_id) {
-            return Some(SelectedScreenSource {
-                source_id: screen_id,
-                source_kind: PreviewScreenSourceKind::Screen,
-                callback_cadence: ScreenCaptureCallbackCadence::DamageDriven,
-                display_id: Some(output_index),
-                window_id: None,
-            });
-        }
-        // Linux portal monitor (Plan 0006). PipeWire only delivers buffers on
-        // damage, so its cadence cannot prove a capture-rate collapse.
-        if is_windows_gdigrab_desktop_screen_id(&screen_id)
+        // Windows: a monitor, looked up by its ID each time a capture opens,
+        // so there is no number to keep. Linux portal monitor (Plan 0006):
+        // PipeWire only delivers buffers on damage. Neither one's cadence can
+        // prove a capture-rate collapse.
+        if is_windows_monitor_screen_id(&screen_id)
+            || is_windows_gdigrab_desktop_screen_id(&screen_id)
             || parse_portal_source_id(&screen_id).is_some()
         {
             return Some(SelectedScreenSource {
@@ -6065,13 +6287,14 @@ fn source_key_for_source(source: &SelectedScreenSource) -> SourceKey {
 #[cfg(any(target_os = "windows", test))]
 fn windows_screen_preview_backend(
     config: &NativeScreenPreviewConfig,
+    ddagrab_output: Option<u32>,
 ) -> Result<crate::capture_input::WindowsScreenCaptureBackend, String> {
     if config.source_kind != PreviewScreenSourceKind::Screen {
         return Err(
             "Windows FFmpeg screen preview does not support window sources yet.".to_string(),
         );
     }
-    if let Some(output_index) = config.display_id {
+    if let Some(output_index) = ddagrab_output {
         return Ok(crate::capture_input::WindowsScreenCaptureBackend::Ddagrab { output_index });
     }
     if is_windows_gdigrab_desktop_screen_id(&config.source_id) {
@@ -6265,11 +6488,25 @@ async fn join_screen_capture_thread(
     }
 }
 
+#[cfg(test)]
 async fn begin_screen_start(
     state: &AppState,
     start_key: PreviewScreenStartKey,
     status: PreviewScreenStatus,
     layout_intent_id: Option<u64>,
+) -> PreviewScreenStartRegistration {
+    begin_screen_start_for(state, start_key, status, layout_intent_id, false).await
+}
+
+/// `monitor_returned`: nobody asked for this start, a Windows monitor came
+/// back. It is admitted only while that monitor's ended capture still holds
+/// the slot, so an Off or another pick made meanwhile stands.
+async fn begin_screen_start_for(
+    state: &AppState,
+    start_key: PreviewScreenStartKey,
+    status: PreviewScreenStatus,
+    layout_intent_id: Option<u64>,
+    monitor_returned: bool,
 ) -> PreviewScreenStartRegistration {
     // Lock-order invariant for atomic admission: a preview runtime may acquire
     // the source registry, but code holding the source registry must never wait
@@ -6280,6 +6517,12 @@ async fn begin_screen_start(
         return PreviewScreenStartRegistration::RejectedShutdown(
             screen_start_rejected_for_shutdown(slot.status.clone()),
         );
+    }
+    if monitor_returned
+        && !(slot.source_key.as_ref() == Some(&start_key.source_key)
+            && windows_screen_awaits_return(&slot))
+    {
+        return PreviewScreenStartRegistration::RejectedSuperseded(slot.status.clone());
     }
     {
         let _layout_admission = state.lock_layout_source_admission();
@@ -6361,6 +6604,7 @@ async fn begin_screen_start(
     slot.status = status.clone();
     slot.run_id = None;
     slot.source_key = Some(start_key.source_key.clone());
+    slot.last_start = Some(start_key.clone());
     slot.starting = Some(start_key);
     slot.starting_layout_intent_id = layout_intent_id;
     drop(registry);
@@ -6463,6 +6707,7 @@ fn reuse_current_screen_source_locked(
     if slot.source_key.as_ref() != Some(&start_key.source_key)
         || slot.starting.is_some()
         || slot.status.state != PreviewScreenState::Live
+        || windows_screen_capture_ended(slot)
     {
         return None;
     }
@@ -7012,7 +7257,13 @@ async fn poll_screen_metrics(
             if slot.run_id.as_deref() != Some(run_id.as_str()) {
                 break;
             }
+            #[cfg(target_os = "windows")]
+            let before = slot.status.state.clone();
             apply_screen_snapshot_to_status(&mut slot.status, &snapshot, target_fps);
+            #[cfg(target_os = "windows")]
+            if windows_screen_just_left(&before, &slot.status) {
+                restore_windows_screen_that_moved(&state);
+            }
             slot.status.clone()
         };
         {
@@ -7177,8 +7428,8 @@ struct NativeScreenPreviewConfig {
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     // the Linux portal picks its own source
     source_kind: PreviewScreenSourceKind,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-    // the Linux portal picks its own source
+    // Windows captures a monitor by its ID (`windows_displays`), no number.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only ScreenCaptureKit reads it
     display_id: Option<u32>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only ScreenCaptureKit reads it
     window_id: Option<u32>,
@@ -7602,6 +7853,7 @@ mod windows {
     use super::*;
     use crate::capture_input::WindowsScreenCaptureBackend;
     use crate::process_job::spawn_owned_std;
+    use crate::windows_displays::{CaptureHold, OpenedBy, ScreenWatch, WindowsScreenId};
 
     pub fn run_native_screen_preview(
         config: NativeScreenPreviewConfig,
@@ -7611,13 +7863,21 @@ mod windows {
     ) {
         // The streamer's cue for the captured display, kept out of every
         // capture, for as long as this display is captured (WGC or FFmpeg).
-        let _capture_outline = parse_windows_dxgi_source_id(&config.source_id)
-            .and_then(crate::windows_capture_outline::CaptureOutline::show_for_source);
+        let screen = WindowsScreenId::parse(&config.source_id);
+        let _capture_outline =
+            screen.and_then(crate::windows_capture_outline::CaptureOutline::show_for_source);
+        // Also when a monitor came back or moved a moment ago: until the
+        // displays stand still, its place can show another one's desktop.
+        if screen.is_some()
+            && !crate::windows_displays::wait_until_still(|| capture_stop_asked(&stop_rx))
+        {
+            return;
+        }
         let mut graphics_capture_fallback_reason = None;
         if crate::windows_graphics_capture::enabled()
-            && parse_windows_dxgi_source_id(&config.source_id).is_some()
+            && let Some(screen) = screen
         {
-            match run_graphics_capture_preview(&config, &shared, &stop_rx, &startup_tx) {
+            match run_graphics_capture_preview(screen, &config, &shared, &stop_rx, &startup_tx) {
                 Ok(()) => return,
                 Err(error) => {
                     tracing::warn!(
@@ -7630,23 +7890,32 @@ mod windows {
             }
         }
 
-        if let Some(source) = parse_windows_dxgi_source_id(&config.source_id)
-            && let Err(error) =
-                crate::screen_capture::verify_windows_dxgi_output_for_ddagrab(source)
+        let ddagrab_display = match screen
+            .map(crate::windows_displays::ddagrab_display)
+            .transpose()
         {
-            tracing::warn!(
-                source_id = %config.source_id,
-                ?error,
-                wgc_error = ?graphics_capture_fallback_reason,
-                "Refusing Windows FFmpeg ddagrab fallback because the chosen DXGI output is missing or on a non-default adapter"
-            );
-            let _ = startup_tx.send(NativeScreenStartup::SourceMissing(
-                crate::recording::CHOSEN_SCREEN_NOT_FOUND_MESSAGE.to_string(),
-            ));
-            return;
-        }
+            Ok(display) => display,
+            Err(error) => {
+                tracing::warn!(
+                    source_id = %config.source_id,
+                    ?error,
+                    wgc_error = ?graphics_capture_fallback_reason,
+                    "Refusing Windows FFmpeg ddagrab fallback because the chosen monitor is missing or on a non-default adapter"
+                );
+                let _ = startup_tx.send(NativeScreenStartup::SourceMissing(
+                    crate::recording::CHOSEN_SCREEN_NOT_FOUND_MESSAGE.to_string(),
+                ));
+                return;
+            }
+        };
+        let ddagrab_output = ddagrab_display.as_ref().map(|display| display.output_index);
+        // FFmpeg opened a number. Whose it is gets asked again before the
+        // first picture, and after every display change.
+        let mut watch = screen
+            .zip(ddagrab_display)
+            .map(|(screen, display)| ScreenWatch::new(screen, display, OpenedBy::OutputNumber));
 
-        let backend = match windows_screen_preview_backend(&config) {
+        let backend = match windows_screen_preview_backend(&config, ddagrab_output) {
             Ok(backend) => backend,
             Err(message) => {
                 let _ = startup_tx.send(NativeScreenStartup::SourceMissing(message));
@@ -7704,6 +7973,37 @@ mod windows {
             let read_started_at = Instant::now();
             match stdout.read_exact(&mut buffer) {
                 Ok(()) => {
+                    match watch
+                        .as_mut()
+                        .map_or(CaptureHold::Publish, ScreenWatch::hold)
+                    {
+                        CaptureHold::Publish => {}
+                        // Its end asks for a new one when the monitor is
+                        // here (`restore_windows_screen_that_moved`).
+                        hold @ (CaptureHold::Moved | CaptureHold::Stop(_)) => {
+                            tracing::warn!(
+                                source_id = %config.source_id,
+                                ?hold,
+                                "Windows FFmpeg screen preview stopped: its output is not the chosen monitor's"
+                            );
+                            withdraw_now(&shared);
+                            if startup_sent {
+                                set_capture_error(
+                                    &shared,
+                                    SCREEN_NOT_CONNECTED_MESSAGE.to_string(),
+                                );
+                            } else {
+                                let _ = startup_tx.send(NativeScreenStartup::SourceMissing(
+                                    crate::recording::CHOSEN_SCREEN_NOT_FOUND_MESSAGE.to_string(),
+                                ));
+                            }
+                            let _ = child
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .kill();
+                            break;
+                        }
+                    }
                     buffer = publish_bgra_frame(&shared, width, height, buffer, read_started_at);
                     if !startup_sent {
                         let _ = startup_tx.send(NativeScreenStartup::Live {
@@ -7734,6 +8034,14 @@ mod windows {
                             "Windows FFmpeg screen preview ended before the first frame: {error}{}",
                             stderr_suffix(&stderr)
                         )));
+                    } else if watch
+                        .as_mut()
+                        .is_some_and(|watch| watch.hold() != CaptureHold::Publish)
+                    {
+                        // `ddagrab` ends when the displays change. Said only
+                        // when the monitor is gone, so its return restarts it.
+                        withdraw_now(&shared);
+                        set_capture_error(&shared, SCREEN_NOT_CONNECTED_MESSAGE.to_string());
                     }
                     break;
                 }
@@ -7749,37 +8057,73 @@ mod windows {
     }
 
     fn run_graphics_capture_preview(
+        screen: WindowsScreenId,
         config: &NativeScreenPreviewConfig,
         shared: &Arc<StdMutex<PreviewScreenShared>>,
         stop_rx: &std_mpsc::Receiver<NativeScreenCommand>,
         startup_tx: &std_mpsc::Sender<NativeScreenStartup>,
     ) -> Result<(), String> {
-        let source = parse_windows_dxgi_source_id(&config.source_id).ok_or_else(|| {
-            format!(
-                "Windows Graphics Capture does not recognize source {}",
-                config.source_id
-            )
-        })?;
         let fps = config.video.fps.clamp(1, 120);
         let mut capture = crate::windows_graphics_capture::WindowsGraphicsCapture::start(
-            source,
+            screen,
             fps,
             config.include_cursor,
         )
         .map_err(|error| error.to_string())?;
         let mut cadence_gate = WindowsCaptureCadenceGate::new(fps);
-        let first_frame_deadline = Instant::now() + Duration::from_secs(8);
+        let mut first_frame_deadline = Instant::now() + Duration::from_secs(8);
         let mut startup_sent = false;
         let mut last_capture_drops = 0_u64;
         let mut buffer = Vec::new();
         let mut last_cpu_readback_at: Option<Instant> = None;
+        let mut last_picture_at = Instant::now();
+        let mut moved = false;
 
         loop {
-            match stop_rx.try_recv() {
-                Ok(_) | Err(std_mpsc::TryRecvError::Disconnected) => return Ok(()),
-                Err(std_mpsc::TryRecvError::Empty) => {}
+            if capture_stop_asked(stop_rx) {
+                return Ok(());
             }
-            let frame = match capture.recv_timeout(Duration::from_millis(50)) {
+            if moved || reopen_wanted(shared) {
+                let moved_at = Instant::now();
+                withdraw_now(shared);
+                crate::diagnostics::mark_session_capture_disturbed();
+                drop(capture);
+                if !crate::windows_displays::wait_until_still(|| capture_stop_asked(stop_rx)) {
+                    return Ok(());
+                }
+                // Asked for during the wait: this new capture answers it too.
+                reopen_wanted(shared);
+                capture = match crate::windows_graphics_capture::WindowsGraphicsCapture::start(
+                    screen,
+                    fps,
+                    config.include_cursor,
+                ) {
+                    Ok(capture) => capture,
+                    Err(error) if !startup_sent => return Err(error.to_string()),
+                    Err(error) => {
+                        say_graphics_capture_ended(shared, &error);
+                        return Ok(());
+                    }
+                };
+                tracing::info!(
+                    source_id = %config.source_id,
+                    after_ms = moved_at.elapsed().as_millis() as u64,
+                    "the chosen Windows monitor has a new place on the desktop; its capture was opened again"
+                );
+                cadence_gate = WindowsCaptureCadenceGate::new(fps);
+                first_frame_deadline = Instant::now() + Duration::from_secs(8);
+                last_capture_drops = 0;
+                moved = false;
+            }
+            // Right after a picture the monitor is asked for more often: a
+            // capture that goes silent at a display change leaves its last
+            // one standing until then.
+            let patience = if last_picture_at.elapsed() < Duration::from_millis(100) {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_millis(50)
+            };
+            let frame = match capture.recv_timeout(patience) {
                 Ok(Some(frame)) => frame,
                 Ok(None) if !startup_sent && Instant::now() >= first_frame_deadline => {
                     return Err(
@@ -7788,16 +8132,13 @@ mod windows {
                     );
                 }
                 Ok(None) => continue,
+                Err(error) if error.is::<crate::windows_graphics_capture::ScreenMoved>() => {
+                    moved = true;
+                    continue;
+                }
                 Err(error) if !startup_sent => return Err(error.to_string()),
                 Err(error) => {
-                    tracing::error!(
-                        error = %error,
-                        "Windows Graphics Capture stopped after becoming live"
-                    );
-                    set_capture_error(
-                        shared,
-                        format!("Windows Graphics Capture stopped after becoming live: {error}"),
-                    );
+                    say_graphics_capture_ended(shared, &error);
                     return Ok(());
                 }
             };
@@ -7819,6 +8160,7 @@ mod windows {
             }
             let retained_texture = frame.retained_texture(capture.adapter_luid());
             let frame_time = wgc_frame_time(frame.timestamp_100ns, Instant::now());
+            last_picture_at = Instant::now();
             let sequence = publish_d3d11_texture_frame(
                 shared,
                 frame.width,
@@ -7865,6 +8207,10 @@ mod windows {
                     return Ok(());
                 }
             };
+            if !capture.still_on_its_monitor() {
+                moved = true;
+                continue;
+            }
             last_cpu_readback_at = Some(Instant::now());
             buffer = publish_bgra_readback_frame(
                 shared,
@@ -7897,6 +8243,47 @@ mod windows {
                 startup_sent = true;
             }
         }
+    }
+
+    fn withdraw_now(shared: &Arc<StdMutex<PreviewScreenShared>>) {
+        withdraw_unproven_picture(
+            &mut shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Instant::now(),
+        );
+    }
+
+    /// A reader withdrew this capture's newest picture. Says so once.
+    fn reopen_wanted(shared: &Arc<StdMutex<PreviewScreenShared>>) -> bool {
+        std::mem::take(
+            &mut shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .reopen_wanted,
+        )
+    }
+
+    /// A stop was asked for, or nobody holds this capture any more.
+    fn capture_stop_asked(stop_rx: &std_mpsc::Receiver<NativeScreenCommand>) -> bool {
+        !matches!(stop_rx.try_recv(), Err(std_mpsc::TryRecvError::Empty))
+    }
+
+    fn say_graphics_capture_ended(
+        shared: &Arc<StdMutex<PreviewScreenShared>>,
+        error: &anyhow::Error,
+    ) {
+        tracing::error!(
+            error = %error,
+            "Windows Graphics Capture stopped after becoming live"
+        );
+        let message = if error.is::<crate::windows_graphics_capture::ScreenGone>() {
+            withdraw_now(shared);
+            SCREEN_NOT_CONNECTED_MESSAGE.to_string()
+        } else {
+            format!("Windows Graphics Capture stopped after becoming live: {error}")
+        };
+        set_capture_error(shared, message);
     }
 
     fn set_capture_error(shared: &Arc<StdMutex<PreviewScreenShared>>, error: String) {
@@ -11520,6 +11907,72 @@ mod tests {
         assert_eq!(back.content(), place);
     }
 
+    /// W141: the chosen monitor became the main display. The other
+    /// monitor's picture may have been published a moment before Videorc
+    /// noticed, and must not stand until the new capture's first picture.
+    #[test]
+    fn a_picture_from_just_before_a_display_change_does_not_stay() {
+        let gate = Arc::new(ScreenPrivacyGate::default());
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::with_privacy(
+            Arc::clone(&gate),
+        )));
+        shared.lock().unwrap().capture_generation = 1;
+        let source = PreviewScreenFrameSource {
+            shared: Arc::clone(&shared),
+            source_key: None,
+            generation: 1,
+        };
+        let published_at = Instant::now();
+        let publish = || {
+            let mut guard = shared.lock().unwrap();
+            guard.frames_captured += 1;
+            let sequence = guard.frames_captured;
+            publish_gated_bgra_frame(
+                &mut guard,
+                sequence,
+                PRIVACY_W,
+                PRIVACY_H,
+                privacy_stripes(0),
+                published_at,
+            );
+            sequence
+        };
+        let noticed = |after: Duration| {
+            source.withdraw_unproven_picture(published_at + after);
+            std::mem::take(&mut shared.lock().unwrap().reopen_wanted)
+        };
+        let latest = || source.try_latest_frame_result().unwrap().unwrap();
+
+        // Nothing changed on the screen for a while: the picture is from
+        // before the change and stays.
+        publish();
+        assert!(!noticed(crate::windows_displays::STAND_STILL));
+        assert_eq!(latest().bytes, privacy_stripes(0));
+
+        // A new picture just before: whose it is, nobody knows.
+        let sequence = publish();
+        // On a still screen only a new capture brings a picture again.
+        assert!(noticed(Duration::from_millis(40)));
+        let withdrawn = latest();
+        assert!(
+            withdrawn.sequence > sequence,
+            "readers take it as a new one"
+        );
+        assert_eq!((withdrawn.width, withdrawn.height), (PRIVACY_W, PRIVACY_H));
+        assert!(
+            withdrawn
+                .bytes
+                .chunks_exact(4)
+                .all(|pixel| pixel == [0, 0, 0, 255])
+        );
+
+        // While the screen is hidden, the still is what is there.
+        publish();
+        gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+        assert!(noticed(Duration::from_millis(40)));
+        assert!(source.try_latest_still_frame_result().unwrap().is_some());
+    }
+
     /// The Windows D3D11 session composes from this store while hidden. Its
     /// read answers only the still: never the live frame from before the
     /// hide edge (the gate closes before `screen.hide` covers the store),
@@ -12387,6 +12840,7 @@ mod tests {
             display_uuid: None,
             alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: id.to_string(),
             name: "Generic PnP Monitor".to_string(),
             kind: DeviceKind::Screen,
@@ -12395,13 +12849,13 @@ mod tests {
             width: size.map(|(width, _)| width),
             height: size.map(|(_, height)| height),
         };
-        let captured = "screen:windows-dxgi:0000000000012345:0";
-        let other = "screen:windows-dxgi:0000000000012345:1";
+        let captured = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+        let other = "screen:dxgi:monitor:ffeeddccbbaa99887766554433221100";
         let display = SelectedScreenSource {
             source_id: captured.to_string(),
             source_kind: PreviewScreenSourceKind::Screen,
             callback_cadence: ScreenCaptureCallbackCadence::DamageDriven,
-            display_id: Some(0),
+            display_id: None,
             window_id: None,
         };
         let before = [
@@ -12458,10 +12912,9 @@ mod tests {
             windows_display_follow(&display, &[], &resized, false),
             Unchanged
         );
-        // A window capture or a display with no output index never restarts.
+        // A window capture or the whole desktop never restarts.
         let window = SelectedScreenSource {
             source_kind: PreviewScreenSourceKind::Window,
-            display_id: None,
             ..display.clone()
         };
         assert_eq!(
@@ -12469,7 +12922,7 @@ mod tests {
             Unchanged
         );
         let desktop = SelectedScreenSource {
-            display_id: None,
+            source_id: "screen:gdigrab:desktop".to_string(),
             ..display.clone()
         };
         assert_eq!(
@@ -12503,6 +12956,7 @@ mod tests {
                 display_uuid: None,
                 alternate_id: None,
                 builtin: None,
+                only_known_display: None,
                 id: "screen:screencapturekit:5".to_string(),
                 name: "LG ULTRAWIDE".to_string(),
                 kind: DeviceKind::Screen,
@@ -15223,7 +15677,8 @@ mod tests {
             ScreenCaptureCallbackCadence::DamageDriven
         );
         assert_eq!(selected.source_id, "screen:dxgi:00000000000003f1:2");
-        assert_eq!(selected.display_id, Some(2));
+        // No number to capture by: the monitor is looked up at each open.
+        assert_eq!(selected.display_id, None);
         assert_eq!(
             source_key_for_source(&selected),
             SourceKey::screen(selected.source_id.clone())
@@ -15254,7 +15709,7 @@ mod tests {
         let config = NativeScreenPreviewConfig {
             source_id: "screen:dxgi:00000000000003f1:2".to_string(),
             source_kind: PreviewScreenSourceKind::Screen,
-            display_id: Some(2),
+            display_id: None,
             window_id: None,
             ffmpeg_path: "C:\\ffmpeg\\bin\\ffmpeg.exe".to_string(),
             video: test_video(),
@@ -15263,7 +15718,9 @@ mod tests {
             protected_overlay_window_ids: Vec::new(),
             consent_cancel: Arc::new(AtomicBool::new(false)),
         };
-        let backend = windows_screen_preview_backend(&config).unwrap();
+        // The number comes only from a look-up of the monitor.
+        assert!(windows_screen_preview_backend(&config, None).is_err());
+        let backend = windows_screen_preview_backend(&config, Some(2)).unwrap();
         let (width, height) = windows_screen_preview_output_dimensions(&config);
         let args = windows_screen_preview_ffmpeg_args(&backend, width, height, 30, true);
 
@@ -15300,7 +15757,7 @@ mod tests {
             protected_overlay_window_ids: Vec::new(),
             consent_cancel: Arc::new(AtomicBool::new(false)),
         };
-        let backend = windows_screen_preview_backend(&config).unwrap();
+        let backend = windows_screen_preview_backend(&config, None).unwrap();
         let args = windows_screen_preview_ffmpeg_args(&backend, 1280, 720, 30, false);
 
         assert_eq!(
@@ -15310,6 +15767,186 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-f", "gdigrab"]));
         assert!(args.windows(2).any(|pair| pair == ["-i", "desktop"]));
         assert!(args.windows(2).any(|pair| pair == ["-draw_mouse", "0"]));
+    }
+
+    #[test]
+    fn a_returned_windows_monitor_starts_again_and_another_one_never_does() {
+        const CHOSEN: &str = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+        const OTHER: &str = "screen:dxgi:monitor:ffeeddccbbaa99887766554433221100";
+        let listed = |id: &str| crate::protocol::Device {
+            app: None,
+            window_title: None,
+            display_uuid: None,
+            alternate_id: None,
+            builtin: None,
+            only_known_display: None,
+            id: id.to_string(),
+            name: "Acme 27".to_string(),
+            kind: crate::protocol::DeviceKind::Screen,
+            status: crate::protocol::DeviceStatus::Available,
+            detail: None,
+            width: Some(1920),
+            height: Some(1080),
+        };
+        let mut slot = initial_preview_screen_state();
+        slot.source_key = Some(SourceKey::screen(CHOSEN));
+        slot.last_start = Some(PreviewScreenStartKey {
+            source_key: SourceKey::screen(CHOSEN),
+            ffmpeg_path: "ffmpeg".to_string(),
+            video: test_video(),
+            target_fps: 30,
+            protected_overlay_window_ids: vec![7],
+        });
+        let again = |slot: &PreviewScreenRuntime, ids: &[&str]| {
+            let devices: Vec<_> = ids.iter().map(|id| listed(id)).collect();
+            returned_windows_screen_start(slot, &devices)
+        };
+        for state in [
+            PreviewScreenState::Failed,
+            PreviewScreenState::SourceMissing,
+        ] {
+            slot.status.state = state;
+            // Unplugged: the monitor still here is no replacement.
+            assert!(again(&slot, &[OTHER]).is_none());
+            let params = again(&slot, &[OTHER, CHOSEN]).expect("the monitor is back");
+            assert_eq!(params.sources.screen_id.as_deref(), Some(CHOSEN));
+            assert_eq!(params.protected_overlay_window_ids, [7]);
+        }
+        slot.status.state = PreviewScreenState::Live;
+        assert!(again(&slot, &[CHOSEN]).is_none(), "a running capture stays");
+        slot.status.state = PreviewScreenState::SourceMissing;
+        slot.source_key = None;
+        assert!(again(&slot, &[CHOSEN]).is_none(), "a stopped one stays off");
+    }
+
+    #[tokio::test]
+    async fn a_windows_capture_that_just_ended_is_not_reused_and_can_return_at_once() {
+        const CHOSEN: &str = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+        const MAC: &str = "screen:screencapturekit:5";
+        let video = test_video();
+        for (id, reusable_after_error) in [(CHOSEN, false), (MAC, true)] {
+            let state = test_state();
+            test_install_live_screen_generation(&state, id, 7, 3, &video).await;
+            let key = PreviewScreenStartKey {
+                source_key: SourceKey::screen(id),
+                ffmpeg_path: resolve_ffmpeg_path(None),
+                video: video.clone(),
+                target_fps: video.fps,
+                protected_overlay_window_ids: Vec::new(),
+            };
+            let devices = [crate::protocol::Device {
+                app: None,
+                window_title: None,
+                display_uuid: None,
+                alternate_id: None,
+                builtin: None,
+                only_known_display: None,
+                id: id.to_string(),
+                name: "Acme 27".to_string(),
+                kind: crate::protocol::DeviceKind::Screen,
+                status: crate::protocol::DeviceStatus::Available,
+                detail: None,
+                width: Some(1920),
+                height: Some(1080),
+            }];
+            let mut slot = state.preview_screen.lock().await;
+            slot.last_start = Some(key.clone());
+            assert!(reuse_current_screen_source_locked(&mut slot, &key).is_some());
+            assert!(returned_windows_screen_start(&slot, &devices).is_none());
+
+            // The capture thread ended; the status still says live.
+            slot.active
+                .as_ref()
+                .unwrap()
+                .shared
+                .lock()
+                .unwrap()
+                .last_error = Some(SCREEN_NOT_CONNECTED_MESSAGE.to_string());
+            assert_eq!(slot.status.state, PreviewScreenState::Live);
+            assert_eq!(
+                reuse_current_screen_source_locked(&mut slot, &key).is_some(),
+                reusable_after_error,
+                "{id}"
+            );
+            assert_eq!(
+                returned_windows_screen_start(&slot, &devices).is_none(),
+                reusable_after_error,
+                "{id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_returned_monitor_never_starts_over_an_off_or_another_pick() {
+        const CHOSEN: &str = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+        const OTHER: &str = "screen:dxgi:monitor:ffeeddccbbaa99887766554433221100";
+        let video = test_video();
+        let key = PreviewScreenStartKey {
+            source_key: SourceKey::screen(CHOSEN),
+            ffmpeg_path: resolve_ffmpeg_path(None),
+            video: video.clone(),
+            target_fps: video.fps,
+            protected_overlay_window_ids: Vec::new(),
+        };
+        let ended = async || {
+            let state = test_state();
+            test_install_live_screen_generation(&state, CHOSEN, 7, 3, &video).await;
+            let slot = state.preview_screen.lock().await;
+            let active = slot.active.as_ref().unwrap();
+            active.shared.lock().unwrap().last_error =
+                Some(SCREEN_NOT_CONNECTED_MESSAGE.to_string());
+            drop(slot);
+            state
+        };
+        let returned = async |state: &AppState| {
+            let status = state.preview_screen.lock().await.status.clone();
+            begin_screen_start_for(state, key.clone(), status, None, true).await
+        };
+
+        let state = ended().await;
+        assert!(matches!(
+            returned(&state).await,
+            PreviewScreenStartRegistration::Started { .. }
+        ));
+
+        // Screen Off, after the restart was decided and before it began.
+        let state = ended().await;
+        stop_preview_screen(&state).await;
+        assert!(matches!(
+            returned(&state).await,
+            PreviewScreenStartRegistration::RejectedSuperseded(_)
+        ));
+        assert!(state.preview_screen.lock().await.source_key.is_none());
+
+        // Another screen, picked in the same moment.
+        let state = ended().await;
+        test_install_live_screen_generation(&state, OTHER, 8, 1, &video).await;
+        assert!(matches!(
+            returned(&state).await,
+            PreviewScreenStartRegistration::RejectedSuperseded(_)
+        ));
+        assert_eq!(
+            state.preview_screen.lock().await.source_key,
+            Some(SourceKey::screen(OTHER))
+        );
+    }
+
+    #[test]
+    fn a_lost_windows_monitor_is_looked_for_once_when_its_capture_ends() {
+        let mut status = initial_preview_screen_state().status;
+        status.state = PreviewScreenState::Failed;
+        status.message = Some(SCREEN_NOT_CONNECTED_MESSAGE.to_string());
+        assert!(windows_screen_just_left(&PreviewScreenState::Live, &status));
+        assert!(!windows_screen_just_left(
+            &PreviewScreenState::Failed,
+            &status
+        ));
+        // Another failure is not a lost monitor: no restart loop.
+        status.message = Some("readback failed".to_string());
+        assert!(!windows_screen_just_left(
+            &PreviewScreenState::Live,
+            &status
+        ));
     }
 
     #[test]
@@ -15396,6 +16033,7 @@ mod tests {
                 None,
                 Some(400),
                 None,
+                false,
             )
             .await;
             assert_eq!(result.status.state, PreviewScreenState::SourceMissing);

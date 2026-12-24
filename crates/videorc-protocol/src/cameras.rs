@@ -6,6 +6,10 @@
 //!   The list is the whole truth: a camera that leaves it is closed unless it
 //!   is the main camera. Its order is the strip's order.
 //! - `cameras.status` (no params) answers [`CamerasStatus`].
+//! - `cameras.syncCheck.start` ([`CameraSyncCheckParams`]),
+//!   `cameras.syncCheck.cancel` and `cameras.syncCheck.get` (no params) answer
+//!   [`CameraSyncCheckStatus`]. The check keeps nothing: send what it found as
+//!   `delayMs` with the next `cameras.ready.set`.
 //! - `compositor.cameraCut` ([`CameraCutParams`]) answers [`CameraCutResult`],
 //!   or an error whose code is a [`CameraCutRefusal`].
 //!
@@ -27,6 +31,10 @@
 //! [`other_camera_source_id`]. A cut changes what the main box shows and
 //! renames nothing.
 //!
+//! A close-up is a closer framing of a camera that is open anyway: a cut takes
+//! it as `closeUp` beside `cameraId`, and a scene as `layout.cameraCloseUp`. It
+//! opens nothing, and the Camera file of the take stays the whole picture.
+//!
 //! Background effects run on two open cameras at a time on a Mac, the only
 //! system that has them so far; elsewhere there is no limit to report. The main
 //! camera comes first, then the ones on air, then the ones that have one
@@ -36,6 +44,7 @@
 //!
 //! Event: `cameras.status.changed` carries a whole [`CamerasStatus`], sent when
 //! something in it changed and at most about once a second for rates.
+//! `cameras.syncCheck.changed` carries a whole [`CameraSyncCheckStatus`].
 //!
 //! The backend keeps no list on disk: no camera opens until the app asks, so
 //! the app sends `cameras.ready.set` again after every backend start.
@@ -79,11 +88,6 @@ pub fn is_other_camera_source_id(source_id: &str) -> bool {
 /// and so is the main camera when the list names it too.
 pub const MAX_OTHER_CAMERAS: usize = 3;
 
-/// A switch into a scene with more than one camera while a Windows session
-/// runs on the media path that draws one. Nothing changes; the session has to
-/// be restarted.
-pub const TWO_CAMERAS_NEED_RESTART_CODE: &str = "two-cameras-need-restart";
-
 /// How one of the scene's other cameras is shown. Its box takes the layout's
 /// value where a field is absent; its picture never does, because a zoom, a
 /// look or a green screen set for the main camera is wrong for another one.
@@ -124,6 +128,23 @@ impl Default for CameraOptions {
             key: None,
         }
     }
+}
+
+/// A closer framing of the main camera's own picture. It only ever narrows
+/// what the box shows already, so it never brings back what the Lens, a cut
+/// edge or a portrait box leaves out.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraCloseUp {
+    /// How much closer than the box without it, 125 to 200.
+    pub zoom_pct: u32,
+    /// Where it looks, as viewers see the picture (a mirrored one too): -100
+    /// is as far left, 100 as far right as it can, 0 the middle.
+    #[serde(default)]
+    pub offset_x: i32,
+    /// -100 is the top, 100 the bottom.
+    #[serde(default)]
+    pub offset_y: i32,
 }
 
 /// The layout's `cameraChromaKey*` fields for another camera, in their units.
@@ -189,6 +210,7 @@ impl LayoutSettings {
         // The main camera's. Another camera's effect runs in its own session,
         // from the ready list.
         layout.camera_background = None;
+        layout.camera_close_up = None;
         layout.camera_chroma_key_enabled = options.key.is_some();
         let key = options.key.unwrap_or_default();
         layout.camera_chroma_key_color = key.color;
@@ -201,7 +223,7 @@ impl LayoutSettings {
 }
 
 /// One camera the creator keeps ready.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadyCamera {
     pub camera_id: String,
@@ -211,6 +233,19 @@ pub struct ReadyCamera {
     pub background: Option<CameraBackground>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mirror: bool,
+    /// How long after a sound this camera's picture of the same moment arrives,
+    /// as the last Sync check found it. Absent before one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i32>,
+    /// The streamer's own correction, from -250 to 250: more shows the camera
+    /// later. A running session keeps the clock it started with, so a new
+    /// `delayMs` or `trimMs` counts from the next one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub trim_ms: i32,
+}
+
+fn is_zero(value: &i32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -327,6 +362,19 @@ pub struct PoolCameraStatus {
     /// Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_limit: Option<u32>,
+    /// How much later than it arrives its picture is shown, to match the
+    /// slowest ready camera.
+    #[serde(default, skip_serializing_if = "is_no_time")]
+    pub held_ms: u32,
+    /// It is too far behind to be matched: over 250 ms, or slower than every
+    /// camera the running session started with. It is shown as it comes, and
+    /// the others don't wait for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub too_slow: bool,
+}
+
+fn is_no_time(ms: &u32) -> bool {
+    *ms == 0
 }
 
 /// Every camera the backend holds: the ready list in its order, then the main
@@ -339,10 +387,107 @@ pub struct CamerasStatus {
     pub cameras: Vec<PoolCameraStatus>,
 }
 
+/// `cameras.syncCheck.start` while something records or streams, or a room is
+/// open.
+pub const SYNC_CHECK_BUSY_CODE: &str = "sync-check-busy";
+/// `cameras.syncCheck.start` with fewer than two ready cameras running.
+pub const SYNC_CHECK_TOO_FEW_CAMERAS_CODE: &str = "sync-check-too-few-cameras";
+
+/// The Sync check: the creator claps three times where every camera sees it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraSyncCheckParams {
+    /// The microphone the creator records with, by its device id.
+    pub microphone_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraSyncPhase {
+    /// No check since the backend started.
+    #[default]
+    Idle,
+    /// Waiting for the claps; `claps` counts them.
+    Listening,
+    /// All three were heard.
+    Measuring,
+    Done,
+    Failed,
+}
+
+impl CameraSyncPhase {
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Listening | Self::Measuring)
+    }
+}
+
+/// Why a check found nothing. A code and its data: the app writes the words.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "code",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum CameraSyncFailure {
+    Cancelled,
+    /// A recording, a livestream or a room took the microphone.
+    SessionStarted,
+    /// Fewer than three claps in 20 seconds.
+    TooFewClaps,
+    /// No camera's picture showed them.
+    Unseen,
+    /// The three claps gave no camera one delay.
+    Unclear,
+    /// The microphone didn't open, or stopped.
+    Microphone {
+        /// The system's own words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}
+
+/// Why one camera has no delay after a check that found another one's.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraSyncMiss {
+    Unseen,
+    Unclear,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraSyncResult {
+    pub camera_id: String,
+    /// For [`ReadyCamera::delay_ms`]. Absent when `miss` says why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss: Option<CameraSyncMiss>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraSyncCheckStatus {
+    /// Counts the checks since the backend started: which one this is about.
+    pub check: u64,
+    pub phase: CameraSyncPhase,
+    /// Claps heard so far.
+    pub claps: u32,
+    /// In the ready list's order, once `phase` is `done`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cameras: Vec<CameraSyncResult>,
+    /// Once `phase` is `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<CameraSyncFailure>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CameraCutParams {
     pub camera_id: String,
+    /// The camera's close-up instead of its whole framing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_up: Option<CameraCloseUp>,
 }
 
 /// The cut is committed: every output shows the camera from the same tick on.
@@ -352,7 +497,8 @@ pub struct CameraCutParams {
 #[serde(rename_all = "camelCase")]
 pub struct CameraCutResult {
     pub camera_id: String,
-    /// `false` when it already was the main camera: nothing was done.
+    /// `false` when it already was the main camera, framed like this: nothing
+    /// was done.
     pub changed: bool,
     /// The compositor's scene revision after the cut.
     pub scene_revision: u64,
@@ -436,6 +582,36 @@ mod tests {
     }
 
     #[test]
+    fn a_close_up_travels_with_the_cut_and_the_layout_and_only_when_asked() {
+        let plain: CameraCutParams =
+            serde_json::from_value(json!({ "cameraId": "camera:a" })).unwrap();
+        assert_eq!(plain.close_up, None);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({ "cameraId": "camera:a" })
+        );
+        let close: CameraCutParams = serde_json::from_value(json!({
+            "cameraId": "camera:a", "closeUp": { "zoomPct": 160, "offsetX": 55 },
+        }))
+        .unwrap();
+        let framing = close.close_up.unwrap();
+        assert_eq!(
+            (framing.zoom_pct, framing.offset_x, framing.offset_y),
+            (160, 55, 0)
+        );
+        assert!(
+            serde_json::to_value(layout())
+                .unwrap()
+                .get("cameraCloseUp")
+                .is_none()
+        );
+        // It frames the main camera, never the one beside it.
+        let mut both = layout();
+        both.camera_close_up = Some(framing);
+        assert_eq!(both.for_other_camera("camera:b").camera_close_up, None);
+    }
+
+    #[test]
     fn another_camera_takes_the_box_of_the_layout_and_never_its_picture() {
         let plain = layout().for_other_camera("camera:b");
         assert_eq!(plain.camera_shape, CameraShape::Circle);
@@ -508,6 +684,8 @@ mod tests {
                     fps: 30,
                 }),
                 background_limit: Some(2),
+                held_ms: 80,
+                too_slow: true,
             }],
         };
         let wire = serde_json::to_value(&status).unwrap();
@@ -526,6 +704,8 @@ mod tests {
                     "mode": { "width": 1280, "height": 720, "fps": 30 },
                     "fullMode": { "width": 1920, "height": 1080, "fps": 30 },
                     "backgroundLimit": 2,
+                    "heldMs": 80,
+                    "tooSlow": true,
                 }],
             })
         );
@@ -592,6 +772,54 @@ mod tests {
     }
 
     #[test]
+    fn a_sync_check_keeps_its_wire_names() {
+        let done = CameraSyncCheckStatus {
+            check: 2,
+            phase: CameraSyncPhase::Done,
+            claps: 3,
+            cameras: vec![
+                CameraSyncResult {
+                    camera_id: "camera:a".to_string(),
+                    delay_ms: Some(-4),
+                    miss: None,
+                },
+                CameraSyncResult {
+                    camera_id: "camera:b".to_string(),
+                    delay_ms: None,
+                    miss: Some(CameraSyncMiss::Unseen),
+                },
+            ],
+            failure: None,
+        };
+        let failed = CameraSyncCheckStatus {
+            check: 3,
+            phase: CameraSyncPhase::Failed,
+            failure: Some(CameraSyncFailure::TooFewClaps),
+            ..CameraSyncCheckStatus::default()
+        };
+        for (status, wire) in [
+            (
+                done,
+                json!({ "check": 2, "phase": "done", "claps": 3, "cameras": [
+                    { "cameraId": "camera:a", "delayMs": -4 },
+                    { "cameraId": "camera:b", "miss": "unseen" },
+                ] }),
+            ),
+            (
+                failed,
+                json!({
+                    "check": 3, "phase": "failed", "claps": 0,
+                    "failure": { "code": "too-few-claps" },
+                }),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&status).unwrap(), wire);
+            let read: CameraSyncCheckStatus = serde_json::from_value(wire).unwrap();
+            assert_eq!(read, status);
+        }
+    }
+
+    #[test]
     fn a_ready_camera_needs_only_its_id() {
         let camera: ReadyCamera =
             serde_json::from_value(json!({ "cameraId": "camera:a" })).unwrap();
@@ -601,5 +829,9 @@ mod tests {
             serde_json::to_value(&camera).unwrap(),
             json!({ "cameraId": "camera:a" })
         );
+        let wire = json!({ "cameraId": "camera:a", "delayMs": 120, "trimMs": -20 });
+        let timed: ReadyCamera = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!((timed.delay_ms, timed.trim_ms), (Some(120), -20));
+        assert_eq!(serde_json::to_value(&timed).unwrap(), wire);
     }
 }

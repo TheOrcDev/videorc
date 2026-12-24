@@ -165,6 +165,7 @@ fn a_failed_switch_toasts_once_and_says_why_on_its_row() {
         display_uuid: None,
         alternate_id: None,
         builtin: None,
+        only_known_display: None,
         id: "mic:b".into(),
         name: "Mic B".into(),
         kind: DeviceKind::Microphone,
@@ -235,11 +236,13 @@ fn the_backend_confirmation_merges_ids_and_keeps_names() {
     let current = json!({
         "screenId": "screen:1", "screenName": "Built-in",
         "cameraOff": true, "wantedCameraId": "cam:2", "wantedCameraName": "Desk",
-        "microphoneId": "mic:a", "microphoneName": "Mic A"
+        "microphoneId": "mic:a", "microphoneName": "Mic A",
+        "cameras": ["cam:3"]
     });
     let mut snapshot = sources(1, None, None);
     snapshot.confirmed = json!({
         "screenId": "screen:1", "windowId": null, "cameraId": "cam:2",
+        "cameras": ["cam:4"],
         "microphoneId": "mic:a", "testPattern": false
     });
     let merged = confirmed_source_selection(&current, &snapshot, &[]);
@@ -249,6 +252,7 @@ fn the_backend_confirmation_merges_ids_and_keeps_names() {
             "screenId": "screen:1", "screenName": "Built-in",
             "cameraId": "cam:2",
             "microphoneId": "mic:a", "microphoneName": "Mic A",
+            "cameras": ["cam:3"],
             "testPattern": false
         })
     );

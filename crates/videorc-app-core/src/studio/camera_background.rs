@@ -587,17 +587,20 @@ pub fn camera_background_layout(
 }
 
 /// `cameraOutputLayout`: the output boundary. The selected camera's look and
-/// background go on the layout, from the settings that keep them per camera.
+/// background go on the layout, from the settings that keep them per camera,
+/// and its close-up while it is the framing in use (`in_close_up`).
 /// Every session start, live layout change and Preview update goes through
 /// here.
 pub fn camera_output_layout(
     layout: &Value,
     camera_id: Option<&str>,
     camera_name: Option<&str>,
+    in_close_up: bool,
     studio: &super::settings::StudioSettings,
     devices: &[Device],
 ) -> Value {
     let mut looked = layout.as_object().cloned().unwrap_or_default();
+    crate::cameras::close_up::put_on_layout(&mut looked, camera_id, in_close_up, studio, devices);
     looked.remove("cameraLook");
     if let Some(look) = studio.camera_look(camera_id) {
         looked.insert("cameraLook".into(), look);
@@ -722,6 +725,7 @@ mod tests {
             &layout(),
             Some("camera-a"),
             None,
+            false,
             &studio(json!({"cameraLooks": {"camera-a": look},
                            "cameraBackgrounds": {"camera-a": full}})),
             &[],
@@ -753,6 +757,7 @@ mod tests {
             &keyed,
             Some("camera-a"),
             None,
+            false,
             &migrated(json!({"camera-a": blue})),
             &[],
         );
@@ -769,6 +774,7 @@ mod tests {
             &keyed,
             Some("camera-a"),
             None,
+            false,
             &migrated(json!({"camera-a": green})),
             &[],
         );
@@ -788,8 +794,14 @@ mod tests {
             (Some("camera-b"), json!({"camera-a": blue})),
             (None, json!({"camera-a": blue})),
         ] {
-            let out =
-                camera_output_layout(&keyed, camera, None, &migrated(backgrounds.clone()), &[]);
+            let out = camera_output_layout(
+                &keyed,
+                camera,
+                None,
+                false,
+                &migrated(backgrounds.clone()),
+                &[],
+            );
             assert_eq!(out["cameraChromaKeyEnabled"], false, "{backgrounds}");
             // Off touches only the switch: a rollback still reads the tuning.
             assert_eq!(out["cameraChromaKeySimilarityPct"], 12);
@@ -805,13 +817,13 @@ mod tests {
         from_scene["layoutPreset"] = json!("camera-only");
         assert!(from_scene.get("cameraBackground").is_none());
         assert_eq!(
-            camera_output_layout(&from_scene, Some("camera-a"), None, &stored, &[])["cameraBackground"],
+            camera_output_layout(&from_scene, Some("camera-a"), None, false, &stored, &[])["cameraBackground"],
             strong
         );
         let mut stale = from_scene.clone();
         stale["cameraBackground"] = json!({"mode": "off", "blurPct": 70, "edges": "balanced"});
         assert_eq!(
-            camera_output_layout(&stale, Some("camera-a"), None, &stored, &[])["cameraBackground"],
+            camera_output_layout(&stale, Some("camera-a"), None, false, &stored, &[])["cameraBackground"],
             strong
         );
     }
@@ -867,6 +879,7 @@ mod tests {
             window_title: None,
             display_uuid: None,
             builtin: None,
+            only_known_display: None,
             detail: None,
             width: None,
             height: None,
@@ -932,6 +945,7 @@ mod tests {
             window_title: None,
             display_uuid: None,
             builtin: None,
+            only_known_display: None,
             detail: None,
             width: None,
             height: None,
@@ -954,6 +968,7 @@ mod tests {
                 &layout(),
                 Some(port_b),
                 Some("USB Camera"),
+                false,
                 &stored,
                 &listed_b
             )["cameraBackground"],
@@ -962,15 +977,29 @@ mod tests {
         // 3. Unplugged during a show: not in devices, layout changes ->
         //    saved sources.cameraName keeps the blur on the output layout.
         assert_eq!(
-            camera_output_layout(&layout(), Some(port_b), Some("USB Camera"), &stored, &[])["cameraBackground"],
+            camera_output_layout(
+                &layout(),
+                Some(port_b),
+                Some("USB Camera"),
+                false,
+                &stored,
+                &[]
+            )["cameraBackground"],
             blur
         );
         // 4. Listed device's own name always overrides a stale selection name.
         let other = [dev(port_b, "Logitech BRIO")];
         assert!(
-            camera_output_layout(&layout(), Some(port_b), Some("USB Camera"), &stored, &other)
-                .get("cameraBackground")
-                .is_none()
+            camera_output_layout(
+                &layout(),
+                Some(port_b),
+                Some("USB Camera"),
+                false,
+                &stored,
+                &other
+            )
+            .get("cameraBackground")
+            .is_none()
         );
     }
 
@@ -986,6 +1015,7 @@ mod tests {
             window_title: None,
             display_uuid: None,
             builtin: None,
+            only_known_display: None,
             detail: None,
             width: None,
             height: None,

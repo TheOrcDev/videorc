@@ -14,6 +14,7 @@ use super::v2::{
     same_shows, shows_from_sources, shows_sources,
 };
 use crate::studio::js_value::truthy;
+use crate::studio::source_selection::{SourceKind, source_kind_fields};
 
 /// `CAPTURE_KEYS`: the screen part of a snapshot's sources.
 pub const CAPTURE_KEYS: [&str; 7] = [
@@ -26,7 +27,12 @@ pub const CAPTURE_KEYS: [&str; 7] = [
     "testPattern",
 ];
 /// `CAMERA_KEYS`: the camera every scene shares.
-pub const CAMERA_KEYS: [&str; 3] = ["cameraId", "cameraName", "cameraOff"];
+pub const CAMERA_KEYS: [&str; 4] = [
+    "cameraId",
+    "cameraName",
+    "cameraOff",
+    crate::cameras::close_up::SOURCE_KEY,
+];
 
 fn pick(sources: &Value, keys: &[&str]) -> Map<String, Value> {
     keys.iter()
@@ -42,9 +48,19 @@ pub fn capture_sources(sources: &Value) -> Map<String, Value> {
 }
 
 /// `{...sources, ...captureSources(from)}`: every capture key is written,
-/// an absent one removed.
+/// an absent one removed. The scene's screen is the pick now, so the one a
+/// stand-in was holding for goes too, or the next refresh would bring it back.
 pub fn apply_capture_sources(sources: &mut Map<String, Value>, from: &Value) {
-    for key in CAPTURE_KEYS {
+    apply_source_kind(sources, from, SourceKind::Capture);
+}
+
+/// `{...sources, ...cameraSources(from)}`: the same for the camera.
+pub fn apply_camera_sources(sources: &mut Map<String, Value>, from: &Value) {
+    apply_source_kind(sources, from, SourceKind::Camera);
+}
+
+fn apply_source_kind(sources: &mut Map<String, Value>, from: &Value, kind: SourceKind) {
+    for key in source_kind_fields(kind).iter().copied() {
         match from.get(key) {
             Some(value) => sources.insert(key.into(), value.clone()),
             None => sources.remove(key),
@@ -81,7 +97,8 @@ pub fn saved_scene_view(scene: &Scene, orientation: Orientation, camera: &Value)
 /// layout in the snapshot's orientation, its background and audio. The
 /// other orientation's layout comes from `template` (the scene itself on an
 /// edit, its original on a duplicate, the scene on stream for a new one,
-/// D6). The snapshot's camera is dropped (D9).
+/// D6), and so do the cameras it remembers. The snapshot's camera is dropped
+/// (D9).
 pub fn scene_from_saved(saved: &SavedScene, template: &Scene) -> Scene {
     let layout = saved.visual.get("layout").cloned().unwrap_or(Value::Null);
     let mut scene = Scene {
@@ -99,6 +116,7 @@ pub fn scene_from_saved(saved: &SavedScene, template: &Scene) -> Scene {
             .unwrap_or(Value::Null),
         audio: saved.audio.clone(),
         cloud: saved.cloud.clone(),
+        cameras: template.cameras.clone(),
     };
     scene.set_layout(Orientation::of_layout(&layout), layout);
     scene

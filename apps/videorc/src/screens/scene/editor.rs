@@ -13,11 +13,13 @@
 //! snapshot yet, so a picture is its frame on the background's stage and a
 //! Freeform screen's box is never its picture (plan 216 D2 waits for them).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::app::bundled_backgrounds::camera_images;
 use serde_json::Value;
 use videorc_app_core::StudioSnapshot;
+use videorc_app_core::cameras::options::{layout_for_source, other_camera_of, with_camera_looks};
 use videorc_app_core::editor::inspector::{
     BannersSectionView, InspectorInput, InspectorKind, InspectorSelection, InspectorView,
     banners_section_view, inspector_view, overlay_layout_for_display,
@@ -33,8 +35,9 @@ use videorc_app_core::studio::Connection;
 #[cfg(debug_assertions)]
 use videorc_app_core::studio::SmokeSceneBannersParitySeed;
 use videorc_app_core::studio::camera_background_view::{
-    BackgroundDraft, BackgroundSectionView, background_section_view,
+    BackgroundDraft, BackgroundSectionView, background_section_view, effects_lock,
 };
+use videorc_app_core::studio::cameras::{camera_ids, saved_camera_name, sources_with_camera_names};
 use videorc_app_core::studio::capture_config::simulcast_armed;
 use videorc_app_core::studio::transport::transport_active;
 #[cfg(debug_assertions)]
@@ -255,7 +258,11 @@ pub struct EditorModel {
     pub background: Option<BackgroundSectionView>,
     /// The background that section shows (a draft mid-drag, else stored).
     pub camera_background: Value,
+    /// The camera the inspector's camera sections are for.
     pub camera_id: Option<String>,
+    /// That camera, when it isn't the main one (plan 279 M5): what is
+    /// written for it goes to its own options.
+    pub other_camera: Option<String>,
     pub banners: BannersSectionView,
     pub edit: Option<EditTarget>,
     /// The overlay and banner rects a snap writes: the vertical stream's in
@@ -384,10 +391,22 @@ impl EditorModel {
         snapshot: &StudioSnapshot,
         state: &EditorState,
         room_open: bool,
+        background_limit: impl Fn(Option<&str>) -> Option<u32>,
         platform: Option<&'static str>,
     ) -> Self {
         let capture = &snapshot.settings.capture_doc;
-        let layout = &capture["layout"];
+        // Each other camera's look with it, as the outputs get it.
+        let shown = camera_ids(capture["sources"].get("cameras"));
+        let layout = &if shown.is_empty() {
+            Cow::Borrowed(&capture["layout"])
+        } else {
+            Cow::Owned(with_camera_looks(
+                &capture["layout"],
+                &shown,
+                &snapshot.settings.studio,
+                &snapshot.sources.devices.devices,
+            ))
+        };
         #[cfg(debug_assertions)]
         let smoke_seed = state.smoke_seed.as_ref();
         #[cfg(debug_assertions)]
@@ -423,6 +442,8 @@ impl EditorModel {
         #[cfg(debug_assertions)]
         let injected_sources: Option<Vec<SceneSource>> = if empty_scene {
             Some(Vec::new())
+        } else if let Some(sources) = smoke_seed.and_then(|s| s.sources.clone()) {
+            Some(sources)
         } else {
             (smoke_seed.and_then(|s| s.screen_source) == Some(true)).then(|| {
                 let mut list: Vec<SceneSource> =
@@ -470,6 +491,13 @@ impl EditorModel {
         #[cfg(not(debug_assertions))]
         let scene_sources: &[SceneSource] =
             scene.map(|scene| scene.sources.as_slice()).unwrap_or(&[]);
+        let named = sources_with_camera_names(
+            scene_sources,
+            capture_sources,
+            &snapshot.settings.studio,
+            &snapshot.sources.devices.devices,
+        );
+        let scene_sources: &[SceneSource] = &named;
         let background = scene
             .and_then(|scene| scene.background.as_ref())
             .and_then(|background| serde_json::to_value(background).ok());
@@ -541,7 +569,7 @@ impl EditorModel {
                 .iter()
                 .find(|source| &source.id == id)
                 .map(|source| {
-                    let fit = layer_fit(&source.kind, layout);
+                    let fit = layer_fit(&source.kind, &layout_for_source(layout, source));
                     #[cfg(debug_assertions)]
                     let picture_size = (source.id == "smoke-screen-1").then_some(PixelSize {
                         width: 1920.0,
@@ -604,19 +632,24 @@ impl EditorModel {
         // The camera's Background (plan 258 S5): the shown background is
         // the draft mid-drag, else the one stored for this camera.
         // Share the Images library with Studio's Background picker.
-        let camera_id = capture_sources
-            .get("cameraId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
+        let other_camera = edit
+            .as_ref()
+            .and_then(|edit| other_camera_of(&edit.source))
             .map(str::to_string);
-        let camera_name = capture_sources
-            .get("cameraName")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty());
+        let camera_id = other_camera.clone().or_else(|| {
+            capture_sources
+                .get("cameraId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        });
+        let camera_name = camera_id
+            .as_deref()
+            .and_then(|id| saved_camera_name(id, capture_sources, &snapshot.settings.studio, None));
         let camera_background = state.background_draft.shown(
             snapshot.settings.studio.get("cameraBackgrounds"),
             camera_id.as_deref(),
-            camera_name,
+            camera_name.as_deref(),
             &snapshot.sources.devices.devices,
         );
         let background_view = (inspector.kind == InspectorKind::Camera).then(|| {
@@ -624,7 +657,7 @@ impl EditorModel {
                 &camera_background,
                 &camera_images(&snapshot.background_registry),
                 camera_id.is_some(),
-                room_open,
+                effects_lock(room_open, background_limit(camera_id.as_deref())),
                 platform,
             )
         });
@@ -682,6 +715,7 @@ impl EditorModel {
             background: background_view,
             camera_background,
             camera_id,
+            other_camera,
             banners,
             edit,
             vertical_overlays: vertical_view || video.1 > video.0,

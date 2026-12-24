@@ -217,6 +217,7 @@ pub fn migrate_to_scenes(
                 audio: scene.audio.clone(),
                 // Plan 249 S12: the room's guest roles survive the move to v2.
                 cloud: scene.cloud.clone(),
+                cameras: Vec::new(),
             }
         })
         .collect();
@@ -259,6 +260,7 @@ pub fn migrate_to_scenes(
             background: working_background.clone(),
             audio: None,
             cloud: None,
+            cameras: Vec::new(),
         });
     }
 
@@ -375,6 +377,7 @@ pub fn migrate_to_scenes(
                 background: working_background.clone(),
                 audio: None,
                 cloud: None,
+                cameras: Vec::new(),
             };
             let id = scene.id.clone();
             scenes.push(scene);
@@ -420,6 +423,7 @@ pub fn migrate_to_scenes(
                     background: working_background.clone(),
                     audio: None,
                     cloud: None,
+                    cameras: Vec::new(),
                 };
                 let id = scene.id.clone();
                 scenes.push(scene);
@@ -447,6 +451,7 @@ pub fn migrate_to_scenes(
             on_stream_id,
             pending_shortcuts: None,
             vertical_layouts_repaired: true,
+            camera: None,
         },
         global_shortcuts: Value::Object(shortcuts),
     })
