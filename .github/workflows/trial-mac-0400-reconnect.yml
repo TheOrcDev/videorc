@@ -1,0 +1,62 @@
+# Trial (0.40.0), never merged: the two Mac smokes that need no real camera or screen, on the tree that is about to be released.
+name: Trial Mac 0.40.0 reconnect
+on:
+  push:
+    branches: ['trial/0400-mac-reconnect*']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    name: ${{ matrix.smoke }}
+    runs-on: macos-15
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - smoke: camera-reconnect
+            command: pnpm smoke:camera-background -- --effect reconnect-record
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<'TOML'
+          [profile.dev]
+          debug = "line-tables-only"
+          TOML
+          echo "RUST_MIN_STACK=8388608" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: FFmpeg with an H.264 encoder and RTMP
+        run: brew install ffmpeg && ffmpeg -version | head -1
+      - name: Backend
+        timeout-minutes: 60
+        run: cargo build -p videorc-backend --bin videorc-backend
+      - run: pnpm install --frozen-lockfile
+      - name: Smoke
+        timeout-minutes: 40
+        env:
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/evidence
+        run: ${{ matrix.command }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-${{ matrix.smoke }}
+          # Reports and pictures of the made-up fixture camera only.
+          path: |
+            ${{ runner.temp }}/evidence/**/*.json
+            ${{ runner.temp }}/evidence/**/*.png
+          if-no-files-found: warn
+          retention-days: 14
