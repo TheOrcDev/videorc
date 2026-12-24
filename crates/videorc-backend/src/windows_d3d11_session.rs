@@ -271,6 +271,7 @@ fn windows_d3d11_takeover_layer(
         transform: WindowsD3d11NormalizedTransform::full_canvas(),
         crop: WindowsD3d11Crop::none(),
         fit: WindowsD3d11SceneFit::Cover,
+        pan: [0.0; 2],
         mirror_x: false,
         mask: WindowsD3d11SceneMask::None,
         effects: WindowsD3d11LayerEffects::default(),
@@ -333,6 +334,7 @@ fn windows_d3d11_buddy_sprite_layer(
             bottom: (atlas.height - cell_y - cell_height) as f32 / atlas_height,
         },
         fit: WindowsD3d11SceneFit::Cover,
+        pan: [0.0; 2],
         mirror_x: false,
         mask: WindowsD3d11SceneMask::None,
         effects: WindowsD3d11LayerEffects {
@@ -4189,6 +4191,7 @@ mod runtime {
             transform: WindowsD3d11NormalizedTransform::full_canvas(),
             crop: WindowsD3d11Crop::none(),
             fit: display_fit,
+            pan: [0.0; 2],
             mirror_x: false,
             mask: WindowsD3d11SceneMask::None,
             effects: WindowsD3d11LayerEffects::default(),
@@ -4219,6 +4222,7 @@ mod runtime {
                     bottom: crop.bottom as f32,
                 },
                 fit: windows_scene_fit(scene_source_fit(&SceneSourceKind::Camera, layout)),
+                pan: windows_cover_pan(&SceneSourceKind::Camera, layout),
                 mirror_x: layout.camera_mirror,
                 mask: windows_scene_mask(camera_mask(layout)),
                 effects: WindowsD3d11LayerEffects {
@@ -4298,6 +4302,7 @@ mod runtime {
                         } else {
                             WindowsD3d11SceneFit::Cover
                         },
+                        pan: [0.0; 2],
                         mirror_x: false,
                         mask: WindowsD3d11SceneMask::None,
                         effects: WindowsD3d11LayerEffects::default(),
@@ -4357,7 +4362,6 @@ mod runtime {
                         layout,
                         (width, height),
                         (plan.primary.width, plan.primary.height),
-                        crate::compositor::CropPath::D3d11,
                     )
                     .unwrap_or(transform);
                     let crop = scene_crop_from_transform(&transform);
@@ -4383,6 +4387,7 @@ mod runtime {
                             bottom: crop.bottom as f32,
                         },
                         fit: windows_scene_fit(scene_source_fit(&source.kind, layout)),
+                        pan: windows_cover_pan(&source.kind, layout),
                         mirror_x: is_camera && layout.camera_mirror,
                         mask: if is_camera {
                             windows_scene_mask(camera_mask(layout))
@@ -4450,6 +4455,7 @@ mod runtime {
                 ),
                 crop: WindowsD3d11Crop::none(),
                 fit: WindowsD3d11SceneFit::Contain,
+                pan: [0.0; 2],
                 mirror_x: false,
                 mask: WindowsD3d11SceneMask::None,
                 effects: WindowsD3d11LayerEffects {
@@ -4494,6 +4500,7 @@ mod runtime {
                 transform,
                 crop,
                 fit: WindowsD3d11SceneFit::Contain,
+                pan: [0.0; 2],
                 mirror_x: false,
                 mask: WindowsD3d11SceneMask::None,
                 effects: WindowsD3d11LayerEffects::default(),
@@ -4522,6 +4529,11 @@ mod runtime {
             SceneFit::Contain => WindowsD3d11SceneFit::Contain,
             SceneFit::Cover => WindowsD3d11SceneFit::Cover,
         }
+    }
+
+    fn windows_cover_pan(kind: &SceneSourceKind, layout: &LayoutSettings) -> [f32; 2] {
+        let (x, y) = crate::compositor::source_cover_pan(kind, layout);
+        [x as f32, y as f32]
     }
 
     const fn windows_scene_mask(mask: SceneMask) -> WindowsD3d11SceneMask {
@@ -6032,6 +6044,21 @@ mod runtime {
         assert_colour(&pixels, (0.4, 0.5), WHITE, "main, right half");
         assert_colour(&pixels, (0.6, 0.5), WHITE, "second, mirrored");
         assert_colour(&pixels, (0.9, 0.5), COLOURS[1], "second, mirrored");
+
+        // Position at the right end: Fill keeps each camera's right half, and
+        // the second one is turned after the cut, not before it.
+        let mut positioned = layout.clone();
+        positioned.camera_offset_x = 100;
+        positioned
+            .camera_options
+            .get_mut(&camera_id(1))
+            .unwrap()
+            .offset_x = 100;
+        let right = scene_of(&positioned, &two);
+        let pixels = draw(&right, &positioned, &two, &uploads(&[0, 1]));
+        for x in [0.1, 0.4, 0.6, 0.9] {
+            assert_colour(&pixels, (x, 0.5), WHITE, "the right half of each");
+        }
 
         // A cut: the main box alone changes, on the very next picture.
         let cut_sources = sources(&[4, 1]);
