@@ -4081,6 +4081,83 @@ async fn a_cut_in_a_recording_without_a_stop_is_there_at_the_next_start() {
     assert_eq!(started_again(&backend).await.0, "camera:2");
 }
 
+/// The ready list as the backend last got it.
+fn last_ready_list(backend: &Scripted) -> Vec<Value> {
+    let script = backend.script.lock().unwrap();
+    let list = script.ready_lists.last().expect("a ready list was sent");
+    let cameras = list["cameras"].as_array().unwrap().iter();
+    cameras.map(|camera| camera["cameraId"].clone()).collect()
+}
+
+/// Seen on Windows with two cameras: a cut to one, another scene and back, and
+/// the other one showed. The first switch in Sources names the switched camera
+/// alone, so the list was that one, and nothing to choose once it was in use.
+async fn a_scene_comes_back_with_its_cut(recording: bool) {
+    let (backend, studio) = cameras_studio(&[]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.choose_ready_cameras(&["camera:2".to_string()]).await;
+    assert_eq!(last_ready_list(&backend), ["camera:1", "camera:2"]);
+    if recording {
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    }
+    assert!(apply(&studio, "default-screen-camera").await);
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.cut_to_camera("camera:1", false).await.unwrap();
+    // With the scene editor open too, which holds the Preview's reload.
+    for editing in [false, true] {
+        studio.set_scene_edit_mode(editing);
+        assert!(apply(&studio, "default-screen-camera").await);
+        assert_eq!(camera_in_use(&studio), "camera:2");
+        assert!(apply(&studio, "default-camera-only").await);
+        assert_eq!(camera_in_use(&studio), "camera:1");
+    }
+}
+
+#[tokio::test]
+async fn a_scene_comes_back_with_its_cut_while_idle() {
+    a_scene_comes_back_with_its_cut(false).await;
+}
+
+#[tokio::test]
+async fn a_scene_comes_back_with_its_cut_in_a_recording() {
+    a_scene_comes_back_with_its_cut(true).await;
+}
+
+/// The same list at a start: the ready cameras were off after a cut to the one
+/// that was switched on.
+#[tokio::test]
+async fn the_ready_cameras_stay_on_after_a_cut_and_a_restart() {
+    let (backend, studio) = cameras_studio(&[]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.choose_ready_cameras(&["camera:2".to_string()]).await;
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    backend.with(|script| script.ready_lists.clear());
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.start_scene_captures().await;
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    assert_eq!(last_ready_list(&backend), ["camera:1", "camera:2"]);
+}
+
+/// The camera in use brings no other one back that was switched off.
+#[tokio::test]
+async fn a_camera_switched_off_leaves_the_ready_list() {
+    let (backend, studio) = cameras_studio(&[]).await;
+    let saved = || {
+        let settings = stored_json(&backend, keys::SETTINGS).unwrap();
+        let cameras = settings["readyCameras"].as_array().unwrap().clone();
+        let ids = cameras.iter().map(|camera| camera["id"].clone());
+        ids.collect::<Vec<_>>()
+    };
+    studio.choose_ready_cameras(&["camera:2".to_string()]).await;
+    assert_eq!(saved(), ["camera:1", "camera:2"]);
+    studio.choose_ready_cameras(&["camera:1".to_string()]).await;
+    assert_eq!(saved(), ["camera:1"]);
+    studio.choose_ready_cameras(&[]).await;
+    assert!(saved().is_empty());
+}
+
 /// A cut while another scene is going on: until that one is on, the app would
 /// start with the scene from before it, whole, and no scene is changed.
 #[tokio::test]

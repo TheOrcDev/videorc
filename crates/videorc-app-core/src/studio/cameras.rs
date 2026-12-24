@@ -922,6 +922,10 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            // With the main camera, which the switches don't name while it is
+            // alone: a cut away from it would leave a list of one camera.
+            let main = inner.main_camera_id().filter(|id| !id.is_empty());
+            let ids = list_to_send(ids, main).unwrap_or_else(|| ids.to_vec());
             let named = |id: &String| SceneCamera {
                 id: id.clone(),
                 name: ids::connected(&inner.sources.devices.devices, id)
