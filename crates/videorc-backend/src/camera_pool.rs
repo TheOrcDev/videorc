@@ -319,12 +319,6 @@ impl CameraPool {
         Arc::clone(beside.map_or(&pool.main, |beside| &beside.slot))
     }
 
-    /// How many cameras the creator keeps ready.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn ready_count(&self) -> usize {
-        self.lock().ready.len()
-    }
-
     /// Whether two ids name one physical camera.
     pub fn same_camera(&self, one: &str, other: &str) -> bool {
         self.lock().same_camera(one, other)

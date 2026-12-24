@@ -6704,6 +6704,36 @@ mod runtime {
         })
     }
 
+    /// A media device on the hardware adapter, else on WARP (Windows CI
+    /// runners have no GPU).
+    #[cfg(test)]
+    pub(crate) fn media_device_for_test() -> Option<WindowsD3d11Device> {
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+        };
+        let create = |driver: D3D_DRIVER_TYPE| {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            // SAFETY: the outputs live for the call.
+            unsafe {
+                D3D11CreateDevice(
+                    None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
+                    driver,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            }
+            .ok()?;
+            WindowsD3d11Device::from_raw_for_test(device?.cast().ok()?, context?.cast().ok()?).ok()
+        };
+        create(D3D_DRIVER_TYPE_HARDWARE).or_else(|| create(D3D_DRIVER_TYPE_WARP))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -6714,38 +6744,8 @@ mod runtime {
             WindowsD3d11SceneSourceKind, build_windows_d3d11_scene_plan,
         };
         use crate::windows_d3d11_cpu_readback::FrameMetadata;
-        use windows::Win32::Graphics::Direct3D::{
-            D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
-        };
 
         const CANVAS: (u32, u32) = (64, 36);
-
-        /// A media device on the hardware adapter, else on WARP (Windows CI
-        /// runners have no GPU).
-        fn media_device() -> Option<WindowsD3d11Device> {
-            let create = |driver: D3D_DRIVER_TYPE| {
-                let mut device: Option<ID3D11Device> = None;
-                let mut context: Option<ID3D11DeviceContext> = None;
-                // SAFETY: the outputs live for the call.
-                unsafe {
-                    D3D11CreateDevice(
-                        None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
-                        driver,
-                        HMODULE::default(),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        Some(&[D3D_FEATURE_LEVEL_11_0]),
-                        D3D11_SDK_VERSION,
-                        Some(&mut device),
-                        None,
-                        Some(&mut context),
-                    )
-                }
-                .ok()?;
-                WindowsD3d11Device::from_raw_for_test(device?.cast().ok()?, context?.cast().ok()?)
-                    .ok()
-            };
-            create(D3D_DRIVER_TYPE_HARDWARE).or_else(|| create(D3D_DRIVER_TYPE_WARP))
-        }
 
         /// The colour frame `number` is filled with, as BGRA.
         fn colour(number: u64) -> [u8; 4] {
@@ -6802,7 +6802,7 @@ mod runtime {
         /// signal needs the GPU instead: 30 to 950 tries in 30 of 30 frames.
         #[test]
         fn a_composes_fence_signal_hands_the_previews_read_back_copy_to_the_gpu() {
-            let Some(mut device) = media_device() else {
+            let Some(mut device) = media_device_for_test() else {
                 eprintln!("skipping: no D3D11 media device in this environment");
                 return;
             };
@@ -6951,6 +6951,8 @@ mod runtime {
     }
 }
 
+#[cfg(all(target_os = "windows", test))]
+pub(crate) use runtime::media_device_for_test;
 #[cfg(target_os = "windows")]
 #[allow(unused_imports)]
 pub(crate) use runtime::{

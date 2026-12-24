@@ -3676,16 +3676,6 @@ impl ActiveRecording {
 }
 
 impl ActiveRecording {
-    /// The session's picture is drawn by the Windows D3D11 media path, which
-    /// draws one camera until plan 279 M10.
-    pub(crate) fn draws_one_camera(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        let one = self.windows_d3d11_media.is_some();
-        #[cfg(not(target_os = "windows"))]
-        let one = false;
-        one
-    }
-
     /// See the `accepts_banners` field (plan 186 S4).
     pub(crate) fn accepts_banners(&self) -> bool {
         self.accepts_banners
@@ -6242,13 +6232,6 @@ async fn start_session_with_timeline(
             // legs.
             unsupported_scene_features.push("separate-source-recordings".to_string());
         }
-        // Plan 279 M5: the D3D11 session draws one camera until M10. A second
-        // ready camera could join the picture mid-session, so it starts where
-        // two can be drawn.
-        if state.cameras.ready_count() > 1 || !params.sources.cameras.is_empty() {
-            unsupported_scene_features
-                .push(crate::windows_d3d11_session::TWO_CAMERAS_FEATURE.to_string());
-        }
         // #1067: an explicit scene (a background, or a start from the scene
         // editor) is drawn by the D3D11 scene plan; only the layers it cannot
         // draw keep the session on the synthetic compositor.
@@ -6440,6 +6423,14 @@ async fn start_session_with_timeline(
                             )
                             .await,
                         ),
+                        live_sources
+                            .with_startup_scene(params.sources.clone())
+                            .await,
+                    ),
+                    // Plan 279 M10: the compositor's own scene from the first
+                    // tick, which alone knows its other cameras.
+                    None if !params.sources.cameras.is_empty() => (
+                        None,
                         live_sources
                             .with_startup_scene(params.sources.clone())
                             .await,

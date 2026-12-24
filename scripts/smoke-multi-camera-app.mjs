@@ -17,6 +17,10 @@
 //           Picture in picture and to a Freeform scene with three cameras.
 //           Every frame shows each camera's colour in its own box, and
 //           nothing else in between.
+//           (M10) On Windows with a display it starts in Screen + Camera
+//           instead, the start the D3D11 media path takes, and says which
+//           path drew the layouts; no switch may change it. Add
+//           VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA=1 to refuse any other path.
 //
 // Without a flag it runs every step. Fixture cameras only: it never opens a
 // real one, and nothing goes live.
@@ -42,6 +46,7 @@ import {
   readFrames,
   scenePointFilter
 } from './lib/multi-camera-smoke.mjs'
+import { windowsMediaPathFrom } from './lib/record-latency-media-path.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
@@ -186,16 +191,35 @@ async function cutStep(app) {
 async function layoutsStep(app) {
   const [main, second, third] = cameraIds
   await readyCameras(app, [main, second, third])
+  const { devices } = await app.call('devices.list')
+  const display = devices.find(
+    (device) => device.id.startsWith('screen:dxgi:') && device.status === 'available'
+  )
   const session = await startSession(
     app,
     main,
     {},
-    { cameras: [second], layoutPreset: 'dual-split' }
+    display
+      ? { screenId: display.id, layoutPreset: 'screen-camera' }
+      : { cameras: [second], layoutPreset: 'dual-split' }
   )
+  const mediaPaths = []
+  const notePath = async () => {
+    if (!display) return
+    const { path } = windowsMediaPathFrom(await app.call('diagnostics.stats'))
+    mediaPaths.push(path)
+  }
+  if (display) {
+    await sleep(2000)
+    await notePath()
+    await showCameras(app, main, [second], { layoutPreset: 'dual-split' })
+  }
   await sleep(3000)
+  await notePath()
   const inset = await showCameras(app, main, [second], { layoutPreset: 'camera-pip' })
   await sleep(3000)
   const box = (x) => ({ x, y: 0.55, width: 0.4, height: 0.4 })
+  await notePath()
   await showCameras(app, main, [second, third], {
     layoutPreset: 'dual-split',
     arrangementMode: 'freeform',
@@ -206,6 +230,7 @@ async function layoutsStep(app) {
     }
   })
   await sleep(3000)
+  await notePath()
   const recording = await stopSession(app, session)
   // The plain colour of an inset is above its middle; the fixtures' code
   // strip is just under it.
@@ -237,8 +262,11 @@ async function layoutsStep(app) {
     runs,
     layouts.map((layout) => layout.name)
   )
+  if (new Set(mediaPaths).size > 1) {
+    failures.push(`the media path changed with the layout: ${mediaPaths.join(', ')}`)
+  }
   assert.deepEqual(failures, [], failures.join('\n'))
-  return { recording, runs }
+  return { recording, runs, ...(display ? { windowsMediaPath: mediaPaths[0] } : {}) }
 }
 
 /** FFmpeg as the ingest: it takes one publisher on this machine only. */
@@ -319,7 +347,7 @@ async function startSession(
   app,
   cameraId,
   output = {},
-  { cameras = [], layoutPreset = 'camera-only' } = {}
+  { cameras = [], screenId = null, layoutPreset = 'camera-only' } = {}
 ) {
   await app.call('preview.camera.start', {
     sources: sourcesFor(cameraId),
@@ -334,7 +362,7 @@ async function startSession(
     { timeoutMs }
   )
   const started = await app.call('session.start', {
-    sources: { ...sourcesFor(cameraId), cameras },
+    sources: { ...sourcesFor(cameraId), cameras, screenId },
     layout: layoutFor(layoutPreset),
     output: {
       recordEnabled: true,

@@ -1598,10 +1598,73 @@ struct CompositorLiveSources {
     unchanged: unchanged_tick::UnchangedTicks,
 }
 
+/// One camera and the newest frame read from it.
 #[derive(Debug, Clone)]
-struct OtherLiveCamera {
-    source: PreviewCameraFrameSource,
-    last_frame: Option<FrameHandle<PreviewCameraPixelFormat>>,
+pub(crate) struct OtherLiveCamera {
+    pub(crate) source: PreviewCameraFrameSource,
+    pub(crate) last_frame: Option<FrameHandle<PreviewCameraPixelFormat>>,
+}
+
+impl OtherLiveCamera {
+    fn is(&self, camera_id: &str) -> bool {
+        source_is_camera(&self.source, camera_id)
+    }
+
+    /// Read the newest frame. The one held stays when the camera has none, or
+    /// while the next is being put in; only the very first read waits for that,
+    /// so no box, and no Camera file, is drawn without a picture.
+    pub(crate) fn read_frame(&mut self) {
+        match self.source.try_latest_frame_result() {
+            Ok(Some((frame, _))) => self.last_frame = Some(frame),
+            Err(()) if self.last_frame.is_none() => {
+                self.last_frame = self.source.latest_frame_blocking().map(|(frame, _)| frame);
+            }
+            Ok(None) | Err(()) => {}
+        }
+    }
+}
+
+fn source_is_camera(source: &PreviewCameraFrameSource, camera_id: &str) -> bool {
+    source.source_key().is_some_and(|key| key.id == camera_id)
+}
+
+/// The cameras `named` beside `main`, each once and read for this tick. One
+/// that is not running is left out. `held` is what the last tick had, and
+/// `left_main` the main camera it had: one a cut has just taken off the main
+/// box keeps its handle and its frame in the box it moved to.
+pub(crate) fn bind_other_cameras<'a>(
+    state: &AppState,
+    named: impl Iterator<Item = &'a str>,
+    main: Option<&str>,
+    held: &[OtherLiveCamera],
+    left_main: impl Fn() -> Option<OtherLiveCamera>,
+) -> Vec<OtherLiveCamera> {
+    let mut others: Vec<OtherLiveCamera> = Vec::new();
+    for camera_id in named {
+        if Some(camera_id) == main || others.iter().any(|other| other.is(camera_id)) {
+            continue;
+        }
+        let held = held
+            .iter()
+            .find(|other| other.is(camera_id))
+            .cloned()
+            .or_else(|| left_main().filter(|left| left.is(camera_id)));
+        let source = match try_camera_frame_source_showing(state, Some(camera_id)) {
+            Ok(source) => source.filter(|source| source_is_camera(source, camera_id)),
+            Err(()) => held
+                .as_ref()
+                .map(|held| held.source.clone())
+                .filter(PreviewCameraFrameSource::publication_unchanged),
+        };
+        let Some(source) = source else { continue };
+        let last_frame = held
+            .filter(|held| held.source.generation() == source.generation())
+            .and_then(|held| held.last_frame);
+        let mut other = OtherLiveCamera { source, last_frame };
+        other.read_frame();
+        others.push(other);
+    }
+    others
 }
 
 /// One camera's frame for this tick, and which camera it is.
@@ -2185,49 +2248,12 @@ impl CompositorLiveSources {
             self.adopted_scene_revisions = None;
             self.camera_after_another = replaces;
         }
-        let mut others: Vec<OtherLiveCamera> = Vec::new();
-        for camera_id in named {
-            let bound = |source: &PreviewCameraFrameSource| {
-                source.source_key().is_some_and(|key| key.id == camera_id)
-            };
-            if Some(camera_id) == main || others.iter().any(|other| bound(&other.source)) {
-                continue;
-            }
-            // A camera a cut has just taken off the main box is still this
-            // struct's main one: its handle and frame go with it.
-            let held = self
-                .other_cameras
-                .iter()
-                .find(|other| bound(&other.source))
-                .cloned()
-                .or_else(|| {
-                    let source = self.camera.clone().filter(bound)?;
-                    let last_frame = self.last_camera_frame.as_ref();
-                    Some(OtherLiveCamera {
-                        source,
-                        last_frame: last_frame.map(|(frame, _)| frame.clone()),
-                    })
-                });
-            let source = match try_camera_frame_source_showing(state, Some(camera_id)) {
-                Ok(source) => source.filter(bound),
-                Err(()) => held
-                    .as_ref()
-                    .map(|held| held.source.clone())
-                    .filter(PreviewCameraFrameSource::publication_unchanged),
-            };
-            let Some(source) = source else { continue };
-            let held_frame = held
-                .filter(|held| held.source.generation() == source.generation())
-                .and_then(|held| held.last_frame);
-            let last_frame = match source.try_latest_frame_result() {
-                Ok(Some((frame, _))) => Some(frame),
-                Ok(None) => held_frame,
-                // Its first tick, while a frame is being put in: wait for that
-                // rather than draw the box, or the Camera file, without one.
-                Err(()) => held_frame.or_else(|| Some(source.latest_frame_blocking()?.0)),
-            };
-            others.push(OtherLiveCamera { source, last_frame });
-        }
+        let others = bind_other_cameras(state, named, main, &self.other_cameras, || {
+            Some(OtherLiveCamera {
+                source: self.camera.clone()?,
+                last_frame: (self.last_camera_frame.as_ref()).map(|(frame, _)| frame.clone()),
+            })
+        });
         self.other_cameras = others;
         self.cut_camera = cache.cut_camera.clone();
     }
