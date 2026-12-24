@@ -72,7 +72,7 @@ pub struct PlatformAudience {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bits_points_scopes: Option<bool>,
     /// S3.2c: followers gained this stream, one per read that set a new
-    /// high, oldest first (the "+N" beside the total, never Activity rows).
+    /// high, oldest first. Kept as sent; nothing here counts them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follower_gains: Vec<FollowerGain>,
     /// S3.2c: since when a follow event subscription names each new

@@ -105,8 +105,8 @@ pub struct PlatformAudience {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bits_points_scopes: Option<bool>,
     /// Followers gained this stream, one entry per read that rose above the
-    /// session's highest total, oldest first. They only feed the "+N" beside
-    /// the total: Activity lists named follows and nothing else.
+    /// session's highest total, oldest first. Only the Electron app's
+    /// Activity reads them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follower_gains: Vec<FollowerGain>,
     /// Since when a follow event subscription has been naming each new
@@ -1227,6 +1227,70 @@ pub fn session_audience(
         .and_then(|message| serde_json::from_str(message).ok()))
 }
 
+/// How one platform's audience changed over a whole session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudienceChange {
+    pub platform: StreamPlatform,
+    pub metric: AudienceMetric,
+    /// The last reading minus the first. For a platform without a total, its
+    /// counted follows.
+    pub change: i64,
+}
+
+/// Reads every saved snapshot of a session, not only the last one: a restart
+/// starts a new first reading, and a platform whose sign-in lapses before the
+/// end loses its total.
+pub fn session_audience_change(
+    database: &crate::storage::Database,
+    session_id: &str,
+) -> anyhow::Result<Vec<AudienceChange>> {
+    let snapshots: Vec<AudienceSnapshot> = database
+        .list_session_log_messages(session_id, AUDIENCE_LOG_CODE, usize::MAX)?
+        .iter()
+        .filter_map(|message| serde_json::from_str(message).ok())
+        .collect();
+    Ok(audience_change(&snapshots))
+}
+
+/// [`session_audience_change`] over `snapshots`, oldest first.
+pub fn audience_change(snapshots: &[AudienceSnapshot]) -> Vec<AudienceChange> {
+    // Each platform with its first reading (0 for one without a total).
+    let mut seen: Vec<(u64, AudienceChange)> = Vec::new();
+    for entry in snapshots.iter().flat_map(|snapshot| &snapshot.platforms) {
+        // A channel that hides its count hides its change, too.
+        if entry.capability == AudienceCapability::Hidden {
+            seen.retain(|(_, held)| held.platform != entry.platform);
+            continue;
+        }
+        let counted = entry
+            .delta
+            .filter(|_| entry.capability == AudienceCapability::DeltaOnly);
+        if entry.total.is_none() && counted.is_none() {
+            continue;
+        }
+        let index = seen
+            .iter()
+            .position(|(_, held)| held.platform == entry.platform)
+            .unwrap_or_else(|| {
+                seen.push((
+                    entry.baseline.or(entry.total).unwrap_or(0),
+                    AudienceChange {
+                        platform: entry.platform,
+                        metric: entry.metric,
+                        change: 0,
+                    },
+                ));
+                seen.len() - 1
+            });
+        let (first, held) = &mut seen[index];
+        held.change = match entry.total {
+            Some(total) => signed_difference(total, *first),
+            None => held.change.max(counted.unwrap_or(0)),
+        };
+    }
+    seen.into_iter().map(|(_, change)| change).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1608,6 +1672,58 @@ mod tests {
         // Re-registering the same session keeps its baselines.
         let again = hub.begin("s", &[StreamPlatform::Twitch], "t7");
         assert_eq!(again.platforms[0].baseline, Some(100));
+    }
+
+    #[test]
+    fn the_change_reads_every_snapshot_and_a_restart_never_counts_twice() {
+        use StreamPlatform::{Kick, Twitch, X, Youtube};
+        let count = AudienceReading::Count;
+        let refused = AudienceReading::NeedsReconnect("Reconnect.".to_string());
+        let mut saved = Vec::new();
+        // Two backend runs of one session: the second starts over.
+        for (run, reads) in [
+            vec![
+                (Twitch, count(85)),
+                (X, count(11_378)),
+                (Youtube, count(990)),
+                (Twitch, count(88)),
+                (X, count(11_380)),
+                (X, count(11_378)),
+                (X, refused),
+            ],
+            vec![
+                (Twitch, count(87)),
+                (Twitch, count(90)),
+                (Youtube, count(987)),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut hub = AudienceHub::default();
+            hub.begin("s", &[Twitch, X, Youtube, Kick], "t0");
+            for (index, (platform, reading)) in reads.into_iter().enumerate() {
+                saved.extend(hub.apply("s", platform, &reading, &format!("t{run}{index}")));
+            }
+            saved.extend(hub.record_follow("s", Kick, "t9"));
+        }
+        let changes = audience_change(&saved);
+        let of = |platform| {
+            let entry = changes.iter().find(|entry| entry.platform == platform);
+            entry.map(|entry| entry.change)
+        };
+        assert_eq!(of(Twitch), Some(5), "from the first run's first reading");
+        assert_eq!(of(X), Some(0), "up and down again, then the sign-in lapsed");
+        assert_eq!(of(Youtube), Some(-3));
+        assert_eq!(of(Kick), Some(1));
+
+        let mut hub = AudienceHub::default();
+        hub.begin("s", &[Youtube], "t0");
+        let hidden = [count(10), count(12), AudienceReading::Hidden]
+            .iter()
+            .filter_map(|reading| hub.apply("s", Youtube, reading, "t1"))
+            .collect::<Vec<_>>();
+        assert!(audience_change(&hidden).is_empty());
     }
 
     #[test]
