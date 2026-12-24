@@ -421,7 +421,7 @@ describe('get_settings and update_settings (plan 209 S14, D16)', () => {
     expect(
       await executeAgentIntent(
         call('update_settings', { separateSourceRecordings: true }),
-        context({ settings: settingsAccess({ platform: 'linux' }) })
+        context({ settings: settingsAccess({ platform: 'freebsd' }) })
       )
     ).toEqual({
       ok: false,

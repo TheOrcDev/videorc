@@ -271,12 +271,12 @@ pub mod encoder {
 
 // ── Separate source recordings (plan 157) ─────────────────────────────────
 
-/// `separateSourceRecordingsSupported` (`lib/capture.ts`): release test 146,
-/// plan 0001. macOS (VideoToolbox) and Windows (Media Foundation, #1631)
-/// write the Screen and Camera files, so on Linux the row shows with its
-/// switch off and locked, and says why.
+/// `separateSourceRecordingsSupported` (`lib/capture.ts`): macOS
+/// (VideoToolbox), Windows (Media Foundation, #1631), and Linux (FFmpeg per
+/// ISO leg, plan 279 M12) write the Screen and Camera files; any other
+/// platform shows the row with its switch off and locked, and says why.
 pub fn separate_source_supported(platform: &str) -> bool {
-    matches!(platform, "darwin" | "win32")
+    matches!(platform, "darwin" | "win32" | "linux")
 }
 
 /// Plan 200 D4: the performance check counts the separate files' encoders
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn performance_check_counts_separate_files_on_mac_and_windows() {
-        for platform in ["darwin", "win32"] {
+        for platform in ["darwin", "win32", "linux"] {
             assert!(
                 performance_check_separate_files(platform, true, true),
                 "{platform}"
@@ -347,21 +347,22 @@ mod tests {
                 "{platform}"
             );
         }
-        assert!(!performance_check_separate_files("linux", true, true));
+        assert!(!performance_check_separate_files("freebsd", true, true));
     }
 
     #[test]
-    fn separate_source_recordings_show_off_and_locked_on_linux() {
+    fn separate_source_recordings_show_off_and_locked_on_unsupported_platforms() {
         assert_eq!(
-            separate_source_switch("linux", true, false),
+            separate_source_switch("freebsd", true, false),
             SeparateSourceSwitch {
                 checked: false,
                 disabled: true,
                 note: Some(SEPARATE_SOURCE_UNSUPPORTED),
             }
         );
-        // macOS and Windows (#1631) follow the setting and the Save lock.
-        for platform in ["darwin", "win32"] {
+        // macOS, Windows (#1631), and Linux (plan 279 M12) follow the setting
+        // and the Save lock.
+        for platform in ["darwin", "win32", "linux"] {
             assert_eq!(
                 separate_source_switch(platform, true, false),
                 SeparateSourceSwitch {

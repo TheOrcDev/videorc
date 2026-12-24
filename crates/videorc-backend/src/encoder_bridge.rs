@@ -3262,7 +3262,7 @@ impl EncoderBridgeRecordingSession {
         read_encoder_bridge_terminal_failure(&self.terminal_failure)
     }
 
-    pub fn startup_trace(&self) -> &BridgeStartupTrace {
+    pub fn startup_trace(&self) -> &Arc<BridgeStartupTrace> {
         &self.startup_trace
     }
 
@@ -5254,14 +5254,15 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         // counts back by how old the pictures are when FFmpeg takes them.
         let accepted_at = Instant::now();
         let stamped_at = clock.stamped_at.get().copied().unwrap_or(accepted_at);
-        let (epoch, first_tick_at, repeats) = raw_prime_timing(
-            prime_frame.as_ref().map(|frame| {
-                let presented_at = frame.frame.metadata.presentation_at();
-                (frame.captured_at, presented_at.unwrap_or(submitted_at))
-            }),
-            stamped_at,
-            frame_interval,
-        );
+        let content = prime_frame.as_ref().map(|frame| {
+            let presented_at = frame.frame.metadata.presentation_at();
+            (frame.captured_at, presented_at.unwrap_or(submitted_at))
+        });
+        if let Some((captured_at, presented_at)) = content {
+            let starts = recording_epoch(captured_at, presented_at, frame_interval);
+            startup_trace.set_first_picture_age(presented_at.saturating_duration_since(starts));
+        }
+        let (epoch, first_tick_at, repeats) = raw_prime_timing(content, stamped_at, frame_interval);
         if video_epoch.set(epoch).is_ok() {
             tracing::info!(
                 accept_ms = accepted_at.duration_since(submitted_at).as_millis() as u64,
@@ -5672,6 +5673,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 output_pressure_active = true;
                 output_queue_capacity_pressure_events =
                     output_queue_capacity_pressure_events.saturating_add(1);
+                startup_trace.miss_tick();
                 if recording_pause {
                     output_pre_encode_skipped_frames =
                         output_pre_encode_skipped_frames.saturating_add(1);
@@ -6041,6 +6043,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 if consecutive_repeated_frames == 0 {
                     repeated_frame_bursts = repeated_frame_bursts.saturating_add(1);
                 }
+                startup_trace.miss_tick();
                 repeated_fed_frames = repeated_fed_frames.saturating_add(1);
                 consecutive_repeated_frames = consecutive_repeated_frames.saturating_add(1);
                 max_repeated_frame_run = max_repeated_frame_run.max(consecutive_repeated_frames);
