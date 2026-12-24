@@ -164,7 +164,8 @@ try {
     timeoutMs,
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
     onLine: (line) => {
-      if (/panicked|ERROR/.test(line)) console.log(line)
+      // Point's own lines say what came of a phrase, never its words.
+      if (/panicked|ERROR|Point (heard a phrase|looked for a name)/.test(line)) console.log(line)
     },
     env: {
       VIDEORC_APP_DATA_DIR: userDataDir,
@@ -188,6 +189,7 @@ try {
   ws.addEventListener('message', (event) => {
     const message = JSON.parse(event.data)
     if (message.event) events.push(message)
+    if (message.event === 'point.notFound') log(`  not found: ${JSON.stringify(message.payload)}`)
   })
 
   await turnPointOn()
