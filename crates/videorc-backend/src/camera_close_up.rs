@@ -2,28 +2,31 @@
 //!
 //! It narrows the main camera box's crop once per tick, after the separate
 //! source recordings took their full pictures, on the program and the vertical
-//! scene alike. The scene itself keeps the box's own crop, so a cut back needs
-//! no memory and the editor's boxes never move. Nothing here opens a camera.
+//! scene alike (`compositor::main_camera_close_up`). The scene itself keeps the
+//! box's own crop, so a cut back needs no memory and the editor's boxes never
+//! move. Nothing here opens a camera.
 use videorc_protocol::cameras::CameraCloseUp;
 
 use crate::focus_zoom::{SourcePoint, VisibleArea, zoomed_transform};
-use crate::protocol::{LayoutSettings, Scene, SceneTransform};
+use crate::protocol::SceneTransform;
 
 const MIN_ZOOM: f64 = 1.25;
 const MAX_ZOOM: f64 = 2.0;
 /// With the Lens: closer than this, a camera has no detail left.
 const MAX_TOTAL_ZOOM: f64 = 3.0;
 
-/// The box's crop, narrowed to the close-up. `mirrored`: the picture is drawn
-/// mirrored, so its left is the camera's right.
+/// The box's crop, narrowed to the close-up of `shown`: the part of the crop
+/// the box has room for, which in a portrait or a square box is a slice of it.
+/// `from_the_right`: the crop's left is what viewers see on the right.
 pub fn close_up_transform(
     transform: &SceneTransform,
+    shown: VisibleArea,
     close_up: &CameraCloseUp,
-    mirrored: bool,
+    from_the_right: bool,
 ) -> SceneTransform {
-    let area = VisibleArea::of(transform);
-    // The longer side: a portrait box's slice is no zoom of the camera.
-    let lens = 1.0 / area.width.max(area.height);
+    let crop = VisibleArea::of(transform);
+    // The longer side of the crop: a slice is no zoom of the camera.
+    let lens = 1.0 / crop.width.max(crop.height);
     let zoom = (f64::from(close_up.zoom_pct) / 100.0)
         .clamp(MIN_ZOOM, MAX_ZOOM)
         .min(MAX_TOTAL_ZOOM / lens);
@@ -32,30 +35,23 @@ pub fn close_up_transform(
         let room = span - span / zoom;
         start + span / 2.0 + room / 2.0 * f64::from(offset.clamp(-100, 100)) / 100.0
     };
-    let offset_x = if mirrored {
+    let offset_x = if from_the_right {
         -close_up.offset_x
     } else {
         close_up.offset_x
     };
     let centre = SourcePoint {
-        x: centre(area.left, area.width, offset_x),
-        y: centre(area.top, area.height, close_up.offset_y),
+        x: centre(shown.left, shown.width, offset_x),
+        y: centre(shown.top, shown.height, close_up.offset_y),
     };
-    zoomed_transform(transform, centre, zoom)
-}
-
-/// The scene as a tick draws it: its main camera box in the layout's close-up.
-pub fn apply_to_scene(scene: &mut Scene, layout: &LayoutSettings) {
-    let Some(close_up) = layout.camera_close_up.as_ref() else {
-        return;
+    let box_as_shown = SceneTransform {
+        crop_left: shown.left,
+        crop_top: shown.top,
+        crop_right: (1.0 - shown.left - shown.width).max(0.0),
+        crop_bottom: (1.0 - shown.top - shown.height).max(0.0),
+        ..transform.clone()
     };
-    if let Some(source) = scene
-        .sources
-        .iter_mut()
-        .find(|source| source.visible && crate::compositor::is_main_camera_source(source))
-    {
-        source.transform = close_up_transform(&source.transform, close_up, layout.camera_mirror);
-    }
+    zoomed_transform(&box_as_shown, centre, zoom)
 }
 
 #[cfg(test)]
@@ -73,6 +69,20 @@ mod tests {
             crop_right: crop[2],
             crop_bottom: crop[3],
         }
+    }
+
+    /// [`close_up_transform`] in a box with room for its whole crop.
+    fn close_up_transform(
+        transform: &SceneTransform,
+        close_up: &CameraCloseUp,
+        from_the_right: bool,
+    ) -> SceneTransform {
+        super::close_up_transform(
+            transform,
+            VisibleArea::of(transform),
+            close_up,
+            from_the_right,
+        )
     }
 
     fn at(zoom_pct: u32, offset_x: i32, offset_y: i32) -> CameraCloseUp {

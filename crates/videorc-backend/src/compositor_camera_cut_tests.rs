@@ -252,36 +252,119 @@ async fn a_close_up_reaches_every_output_on_one_tick_but_never_the_camera_file()
     crate::preview_camera::shutdown_preview_camera(&state).await;
 }
 
-/// The Windows D3D11 session draws `source_render_edit`, not the tick's scene.
-#[tokio::test]
-async fn the_windows_session_draws_the_close_up_in_both_scenes() {
-    let (state, first, _) = two_cameras_on_air().await;
-    let close = videorc_protocol::cameras::CameraCloseUp {
-        zoom_pct: 200,
-        offset_x: 0,
-        offset_y: 0,
+/// Plan 279 M11: the part of the camera a layout's main box shows, as viewers
+/// see it (0 at their left), by the rule each draw path has for a mirrored
+/// camera.
+fn viewers_see(
+    layout: &LayoutSettings,
+    crop: [f64; 2],
+    canvas: (u32, u32),
+    path: CropPath,
+) -> crate::focus_zoom::VisibleArea {
+    const CAMERA: (u32, u32) = (1920, 1080);
+    let config = two_camera_config(LayoutPreset::CameraOnly, "camera-1", &[]).config;
+    let mut source = crate::scene::scene_from_capture_config(config)
+        .sources
+        .remove(0);
+    source.transform = SceneTransform {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+        crop_left: crop[0],
+        crop_top: 0.0,
+        crop_right: crop[1],
+        crop_bottom: 0.0,
     };
-    crate::camera_cut::cut_to(&state, &first, Some(close))
-        .await
-        .unwrap();
-    let compositor = state.compositor.lock().await;
-    let edit = compositor.source_edit_snapshot().unwrap();
-    let main_width = |scene: &Scene| {
-        let main = scene
-            .sources
-            .iter()
-            .find(|source| is_main_camera_source(source));
-        crate::focus_zoom::VisibleArea::of(&main.unwrap().transform).width
-    };
-    let wide: Vec<f64> = edit.scenes().map(main_width).collect();
-    let (drawn, _) = compositor.focus_zoomed_render_edit(&state, edit);
-    let drawn: Vec<f64> = drawn.scenes().map(main_width).collect();
-    assert_eq!(wide.len(), 2);
-    for (wide, drawn) in wide.iter().zip(&drawn) {
-        assert!((drawn - wide / 2.0).abs() < 1e-9, "{wide} {drawn}");
+    let transform = main_camera_close_up(&source, &source.transform, layout, CAMERA, canvas, path)
+        .unwrap_or_else(|| source.transform.clone());
+    let fit = source_fit(
+        CAMERA.0,
+        CAMERA.1,
+        scene_source_rect_pixels(&transform, canvas.0, canvas.1).unwrap(),
+        false,
+        scene_crop_from_transform(&transform),
+        match path {
+            CropPath::D3d11 => (0.0, 0.0),
+            _ => source_cover_pan(&source.kind, layout),
+        },
+    )
+    .unwrap();
+    let width = fit.source_width / f64::from(CAMERA.0);
+    let left = fit.source_x / f64::from(CAMERA.0);
+    crate::focus_zoom::VisibleArea {
+        // Mirrored inside the crop, viewers' left is the crop's right edge. The
+        // CPU's flip of the whole picture keeps the crop's side.
+        left: if layout.camera_mirror && path != CropPath::Cpu {
+            1.0 - left - width
+        } else {
+            left
+        },
+        top: fit.source_y / f64::from(CAMERA.1),
+        width,
+        height: fit.source_height / f64::from(CAMERA.1),
     }
-    drop(compositor);
-    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+#[test]
+fn a_close_up_is_of_what_viewers_see_on_every_path() {
+    let mut layout = crate::protocol::default_layout_settings();
+    layout.camera_fit = crate::protocol::CameraFit::Fill;
+    // A close-up is of the slice the Position sliders picked, too.
+    layout.camera_offset_x = 40;
+    for path in [CropPath::Metal, CropPath::Cpu, CropPath::D3d11] {
+        for canvas in [(1920, 1080), (1080, 1920), (1000, 1000)] {
+            for crop in [[0.0, 0.0], [0.3, 0.0], [0.1, 0.25]] {
+                for mirror in [false, true] {
+                    for offset_x in [-100, -56, 0, 56, 100] {
+                        let at = format!("{path:?} {canvas:?} {crop:?} {mirror} {offset_x}");
+                        layout.camera_mirror = mirror;
+                        layout.camera_close_up = None;
+                        let wide = viewers_see(&layout, crop, canvas, path);
+                        layout.camera_close_up = Some(videorc_protocol::cameras::CameraCloseUp {
+                            zoom_pct: 160,
+                            offset_x,
+                            offset_y: 0,
+                        });
+                        let close = viewers_see(&layout, crop, canvas, path);
+                        // The same picture, 1.6 times as close, moved by the
+                        // offset's share of the room towards viewers' right.
+                        let room = wide.width - wide.width / 1.6;
+                        let left = wide.left + room / 2.0 * (1.0 + f64::from(offset_x) / 100.0);
+                        assert!((close.width - wide.width / 1.6).abs() < 1e-3, "{at}");
+                        assert!((close.height - wide.height / 1.6).abs() < 1e-3, "{at}");
+                        assert!((close.left - left).abs() < 1e-3, "{at}: {close:?} {wide:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The two rules `viewers_see` goes by, from the CPU's own column mapping.
+#[test]
+fn the_cpu_flips_a_mirrored_camera_across_the_whole_picture() {
+    let source = RgbaSource {
+        bytes: &[],
+        width: 1920,
+        height: 1080,
+        format: SourcePixelFormat::Bgra,
+    };
+    let rect = PixelRect {
+        x: 0,
+        y: 0,
+        width: 960,
+        height: 1080,
+    };
+    let crop = SceneCrop {
+        left: 0.5,
+        ..SceneCrop::none()
+    };
+    let fit = source_fit(1920, 1080, rect, false, crop, (0.0, 0.0)).unwrap();
+    // The right half, mirrored: the left half of the camera, from its middle
+    // out. Viewers see the right half of the mirrored whole.
+    assert_eq!(map_source_column(0, &source, &fit, true), Some(959));
+    assert_eq!(map_source_column(959, &source, &fit, true), Some(0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -426,14 +509,20 @@ fn a_close_up_narrows_the_main_box_and_no_other() {
     // where it is.
     wide.sources.reverse();
     assert_eq!(wide.sources.len(), 2);
-    let mut close = wide.clone();
-    crate::camera_close_up::apply_to_scene(&mut close, &layout);
-    for (wide, close) in wide.sources.iter().zip(&close.sources) {
+    for source in &wide.sources {
+        let close = main_camera_close_up(
+            source,
+            &source.transform,
+            &layout,
+            (1920, 1080),
+            (1920, 1080),
+            CropPath::Metal,
+        );
         assert_eq!(
-            wide.transform != close.transform,
-            is_main_camera_source(wide),
+            close.is_some_and(|close| close != source.transform),
+            is_main_camera_source(source),
             "{}",
-            wide.id
+            source.id
         );
     }
 }

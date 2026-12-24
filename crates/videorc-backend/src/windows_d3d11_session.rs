@@ -4366,6 +4366,17 @@ mod runtime {
                             stage_margin,
                         ),
                     );
+                    // Plan 279 M11: here, because the close-up needs the canvas
+                    // the planner fits every layer to.
+                    let transform = crate::compositor::main_camera_close_up(
+                        source,
+                        &transform,
+                        layout,
+                        (width, height),
+                        (plan.primary.width, plan.primary.height),
+                        crate::compositor::CropPath::D3d11,
+                    )
+                    .unwrap_or(transform);
                     let crop = scene_crop_from_transform(&transform);
                     let is_camera = source.kind == SceneSourceKind::Camera;
                     layers.push(WindowsD3d11SceneLayerInput {
@@ -5529,6 +5540,113 @@ mod runtime {
         overlay_ids.sort_unstable();
         overlay_ids.dedup();
         assert_eq!(overlay_ids.len(), 4);
+    }
+
+    /// Plan 279 M11: both legs' camera is narrowed where the layers are built,
+    /// to the canvas they are fitted to.
+    #[cfg(test)]
+    #[test]
+    fn windows_camera_close_up_narrows_the_camera_on_each_leg() {
+        use crate::windows_d3d11_compositor::WindowsD3d11SceneOutputTarget;
+
+        let shown = |(width, height), close_up| {
+            let video = super::WindowsD3d11VideoPlan {
+                width,
+                height,
+                fps: 30,
+                bitrate_kbps: 4500,
+            };
+            let plan = WindowsD3d11SessionPlan {
+                screen_id: "screen:dxgi:00000000000003f1:2".into(),
+                source_width: 1920,
+                source_height: 1080,
+                primary: video,
+                auxiliary: Some(video),
+                camera_required: true,
+                preview_required_at_startup: false,
+                primary_role: WindowsD3d11MediaRole::Record,
+                roles: [WindowsD3d11MediaRole::Record, WindowsD3d11MediaRole::Stream]
+                    .into_iter()
+                    .collect(),
+            };
+            let edit = crate::compositor::CompositorSourceEdit::test_camera_close_up(close_up);
+            let committed = WindowsLiveSnapshot {
+                render_edit: edit.clone(),
+                edit,
+                camera: None,
+                capture: None,
+                confirmed: crate::protocol::SourceSelection {
+                    cameras: Vec::new(),
+                    screen_id: None,
+                    window_id: None,
+                    camera_id: Some("camera-1".into()),
+                    microphone_id: None,
+                    test_pattern: false,
+                },
+                source_revision: 1,
+                takeover: None,
+                takeover_active: false,
+                backgrounds: vec![None, None],
+                banners: Arc::new(crate::banners::BannerSet::default()),
+                live_background: None,
+                live_background_budget_notice: false,
+                point: None,
+                blind_spots_paused: false,
+            };
+            let scene = build_scene_plan(
+                &plan,
+                1,
+                1,
+                Some((1920, 1080)),
+                None,
+                &[],
+                &[],
+                &[],
+                Some(&committed),
+                None,
+            )
+            .unwrap();
+            [
+                WindowsD3d11EncodedOutputRole::Primary,
+                WindowsD3d11EncodedOutputRole::Auxiliary,
+            ]
+            .map(|role| {
+                let layer = scene
+                    .layers
+                    .iter()
+                    .find(|layer| {
+                        layer.source_id == CAMERA_SOURCE_ID
+                            && layer.applies_to(WindowsD3d11SceneOutputTarget::Encoded(role))
+                    })
+                    .unwrap_or_else(|| panic!("no camera on {role:?}"));
+                layer.source_uv
+            })
+        };
+        // The whole camera, and its 9:16 slice: 81/256 of its width.
+        for (canvas, slice) in [((1280, 720), 1.0), ((720, 1280), 81.0 / 256.0)] {
+            for (zoom, close_up) in [
+                (1.0, None),
+                (
+                    2.0,
+                    Some(videorc_protocol::cameras::CameraCloseUp {
+                        zoom_pct: 200,
+                        offset_x: 0,
+                        offset_y: 0,
+                    }),
+                ),
+            ] {
+                let (width, height) = (slice / zoom, 1.0 / zoom);
+                let expected = [(1.0 - width) / 2.0, (1.0 - height) / 2.0, width, height];
+                for uv in shown(canvas, close_up) {
+                    assert!(
+                        uv.iter()
+                            .zip(expected)
+                            .all(|(one, other): (&f32, f32)| (one - other).abs() < 2e-3),
+                        "{canvas:?} {close_up:?}: {uv:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Plan 274 S5: Point's mark draws on the D3D11 session where the CPU

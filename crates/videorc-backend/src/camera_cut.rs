@@ -47,16 +47,21 @@ pub async fn cut_to(
     let committed = match check_cut(state, camera_id, close_up).await? {
         Change::Nothing(unchanged) => return Ok(unchanged),
         // The same camera goes on, and so does what repairs it.
-        Change::Framing => commit_cut(state, camera_id, close_up).await?,
-        Change::Camera => {
+        Change::Framing => commit_cut(state, camera_id, close_up, Change::Framing).await?,
+        Change::Camera => None,
+    };
+    let committed = match committed {
+        Some(committed) => committed,
+        // Also when another camera came on air since the look above.
+        None => {
             let mutation =
                 begin_capture_recovery_explicit_camera_configuration_mutation(state).await;
-            let result = commit_cut(state, camera_id, close_up).await;
+            let result = commit_cut(state, camera_id, close_up, Change::Camera).await;
             // The camera on air changed by the creator's hand: a recovery of the
             // one before it no longer has anything to repair.
             mutation.finish();
             reconcile_explicit_camera_configuration_change(state).await;
-            result?
+            result?.expect("a cut that may change the camera is made or refused")
         }
     };
     let Committed { result, announce } = committed;
@@ -123,11 +128,14 @@ struct Announce {
     camera: crate::protocol::PreviewCameraStatus,
 }
 
+/// `None`, with nothing changed, when only the framing `may` change and the
+/// camera would have to as well.
 async fn commit_cut(
     state: &AppState,
     camera_id: &str,
     close_up: Option<CameraCloseUp>,
-) -> Result<Committed, CameraCutRefusal> {
+    may: Change,
+) -> Result<Option<Committed>, CameraCutRefusal> {
     // The same order as a source transaction: intents, commit, scene, camera,
     // compositor, coordinator.
     let mut intents = state.layout_intents.lock().await;
@@ -153,16 +161,19 @@ async fn commit_cut(
     let Some(mut edit) = compositor.source_edit_snapshot() else {
         return Err(CameraCutRefusal::SceneHasNoCamera);
     };
-    let changed = edit.cut_main_camera(camera_id)? | edit.set_close_up(close_up);
-    if !changed && state.cameras.is_main(&camera) {
-        return Ok(Committed {
+    let other_camera = edit.cut_main_camera(camera_id)? || !state.cameras.is_main(&camera);
+    if other_camera && matches!(may, Change::Framing) {
+        return Ok(None);
+    }
+    if !edit.set_close_up(close_up) && !other_camera {
+        return Ok(Some(Committed {
             result: CameraCutResult {
                 camera_id: camera_id.to_string(),
                 changed: false,
                 scene_revision: compositor.status.scene_revision.unwrap_or(0),
             },
             announce: None,
-        });
+        }));
     }
     let revision = next_scene_revision(
         compositor.status.scene_revision,
@@ -186,7 +197,7 @@ async fn commit_cut(
     // The camera's entry is free before a tick can look for it.
     drop(slot);
     drop(compositor);
-    Ok(Committed {
+    Ok(Some(Committed {
         result: CameraCutResult {
             camera_id: camera_id.to_string(),
             changed: true,
@@ -199,7 +210,7 @@ async fn commit_cut(
             sources,
             camera: camera_status,
         }),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -438,6 +449,19 @@ pub(crate) mod tests {
 
         assert_eq!(generations().await, before, "no camera was opened again");
         assert_eq!(cameras_status(&state).await.cameras.len(), 2);
+
+        // Another camera came on air between the look and the commit: that is
+        // no framing any more, and nothing is touched until it goes the long
+        // way round.
+        let revision = state.compositor.lock().await.status.scene_revision;
+        let late = commit_cut(&state, &second, Some(close), Change::Framing).await;
+        assert!(late.unwrap().is_none());
+        assert_eq!(framings().await, [None, None]);
+        assert_eq!(
+            state.compositor.lock().await.status.scene_revision,
+            revision
+        );
+        assert!(state.cameras.is_main(&entries[0]));
         shutdown_preview_camera(&state).await;
     }
 
