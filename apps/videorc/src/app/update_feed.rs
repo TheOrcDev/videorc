@@ -162,6 +162,12 @@ pub fn running_version() -> String {
 /// `scripts/package-gpui-windows.mjs`, falling back to [`crate::APP_VERSION`].
 #[cfg(target_os = "windows")]
 pub fn running_version() -> String {
+    installed_version().unwrap_or_else(|| crate::APP_VERSION.to_string())
+}
+
+/// `version.txt`'s version; `None` for a build that no installer put here.
+#[cfg(target_os = "windows")]
+pub fn installed_version() -> Option<String> {
     use videorc_app_core::updater::rules::windows_install::read_packaged_version;
     std::env::current_exe()
         .ok()
@@ -169,7 +175,6 @@ pub fn running_version() -> String {
             videorc_app_core::bundled::packaged_resources_dir(&exe, |name| std::env::var(name).ok())
         })
         .and_then(|resources| read_packaged_version(&resources))
-        .unwrap_or_else(|| crate::APP_VERSION.to_string())
 }
 
 /// The version this build is released as (apps/desktop/package.json's,

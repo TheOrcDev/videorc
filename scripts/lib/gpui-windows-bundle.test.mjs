@@ -38,6 +38,8 @@ import {
   isWindowsPe,
   isWindowsVersion,
   UPDATE_EXIT_CODES,
+  UPDATE_FAILURE_CODE_VALUE,
+  UPDATE_FAILURE_VERSION_VALUE,
   UPDATE_SWAP_ITEMS,
   UPDATE_WORK_DIR,
   renameWhenFree,
@@ -353,6 +355,40 @@ test('WC-4.3: a failed update reopens the installed version on Restart & install
     restored: 4,
     restoreIncomplete: 5
   })
+  // W118: the app has quit, so the code and the version wait in the registry,
+  // written before that version opens again, only for an update.
+  const forTheApp = macro.indexOf(
+    `WriteRegDWORD HKCU "\${INSTALL_REG_KEY}" "${UPDATE_FAILURE_CODE_VALUE}" "\${CODE}"`
+  )
+  assert.ok(forTheApp > macro.indexOf('${If} $IsUpdatedRun == "1"'))
+  assert.ok(
+    macro.includes(
+      `WriteRegStr HKCU "\${INSTALL_REG_KEY}" "${UPDATE_FAILURE_VERSION_VALUE}" "\${APP_VERSION}"`
+    )
+  )
+  assert.ok(forTheApp < macro.indexOf('Exec '))
+  // An update that installs takes both back before the new version opens.
+  const installed = nsi.slice(nsi.indexOf('"DisplayVersion"') - 600)
+  for (const value of [UPDATE_FAILURE_CODE_VALUE, UPDATE_FAILURE_VERSION_VALUE]) {
+    const gone = installed.indexOf(`DeleteRegValue HKCU "\${INSTALL_REG_KEY}" "${value}"`)
+    assert.ok(gone >= 0 && gone < installed.indexOf('Exec '), value)
+  }
+  assert.deepEqual(checkNsisScriptTokens(nsi), [])
+  // The app reads the same key, names and codes.
+  const reader = fs.readFileSync(
+    path.join(root, 'crates/videorc-updater/src/windows_install.rs'),
+    'utf8'
+  )
+  for (const text of [
+    `r"${INSTALL_REG_KEY}"`,
+    `"${UPDATE_FAILURE_CODE_VALUE}"`,
+    `"${UPDATE_FAILURE_VERSION_VALUE}"`,
+    `${UPDATE_EXIT_CODES.stagingFailed} => KeptBecause::NotCopied`,
+    `${UPDATE_EXIT_CODES.restored} => KeptBecause::NotReplaced`,
+    `${UPDATE_EXIT_CODES.restoreIncomplete} => KeptBecause::NotPutBack`
+  ]) {
+    assert.ok(reader.includes(text), text)
+  }
   // The generator compiles no install section, so none of the swap code.
   const generator = renderMode({ mode: 'generate', outFile: UNINSTALLER_OUT })
   assert.equal(generator.includes('VideorcSwapIn'), false)
