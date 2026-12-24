@@ -1,4 +1,4 @@
-//! Plan 279 M8: the pool's one clock. [`crate::camera_sync`] has the rules; this
+//! Plan 279 M8: the pool's one clock. [`CommonClock`] has the rules; this
 //! keeps each camera's delay, tells its store how far to hold it back, and
 //! fixes all of it for a session, whose microphone can't move while it runs.
 
@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use videorc_protocol::camera_timing::{CameraTiming, CommonClock};
 use videorc_protocol::cameras::ReadyCamera;
 
 use super::{CameraPool, PoolState};
-use crate::camera_sync::{CameraTiming, CommonClock};
 use crate::protocol::AudioSettings;
 use crate::state::AppState;
 
@@ -29,11 +29,10 @@ pub(crate) struct SessionClock {
 }
 
 impl SessionClock {
-    /// The microphone goes as late as the cameras. That takes the place of the
-    /// streamer's own Microphone sync, which would count the delay twice.
+    /// The microphone goes as late as the cameras.
     pub(crate) fn move_microphone(&self, audio: &mut AudioSettings) {
         if let Some(common) = self.common {
-            audio.microphone_sync_offset_ms = common.delay_ms;
+            audio.microphone_sync_offset_ms = common.microphone_ms(audio.microphone_sync_offset_ms);
         }
     }
 }
