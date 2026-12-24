@@ -1374,7 +1374,9 @@ impl<B: StudioBackend> Studio<B> {
                         return AgentIntentOutcome::refused(copy::SHAPE_NOT_HERE);
                     }
                     if !self.apply_layout_patch(camera_shape_patch(shape)).await {
-                        return AgentIntentOutcome::refused(copy::FAILED);
+                        return AgentIntentOutcome::refused(
+                            self.scene_change_failure(copy::FAILED),
+                        );
                     }
                     result["shape"] = json!(shape);
                     let word = if shape == "rounded" {
