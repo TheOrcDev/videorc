@@ -249,7 +249,7 @@ pub struct ReconcileInput {
     pub stop_pending: bool,
     /// The ring's own start has not answered, or something holds the ring:
     /// a scene change awaiting its proof (#1640), a scene reload, an
-    /// orientation change's stop, a performance check.
+    /// orientation change's stop, a performance check, a Sync check.
     pub start_in_flight: bool,
     pub failed_starts: u32,
     /// The backend refused the last start as `replay-sources-not-ready`.

@@ -199,7 +199,7 @@ fn tag_badge(label: impl Into<SharedString>) -> Badge {
 
 /// `SourceItem`'s body indent (`pl-10.5`): the row's 12 px padding, the
 /// 20 px icon tile and the 10 px gap, so the body starts under the title.
-const ITEM_INDENT: f32 = 42.0;
+pub(crate) const ITEM_INDENT: f32 = 42.0;
 
 /// `SourceItem`'s header: the ListRow at `h-auto min-h-10 py-1.5`, so the
 /// row (and its hover) is the whole 40 px header.
@@ -213,9 +213,9 @@ fn item_header(row: ListRow) -> gpui::Div {
 /// no Tab stop and no node of its own; the More button stays the named
 /// control. Its controls sit in [`header_control`], which keeps their
 /// clicks to themselves.
-fn item_header_more(
+pub(crate) fn item_header_more(
     row: ListRow,
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Div {
     div()
@@ -235,7 +235,10 @@ fn item_header_more(
 
 /// A control in an [`item_header_more`] header: on top of the header's
 /// click, which never hears it (Electron's `relative` control slot).
-fn header_control(id: &'static str, control: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn header_control(
+    id: impl Into<gpui::ElementId>,
+    control: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
     div().id(id).flex().items_center().occlude().child(control)
 }
 
@@ -267,7 +270,7 @@ fn item_body() -> gpui::Div {
 }
 
 /// `source-item-more`: `flex min-w-0 flex-col gap-3 border-t py-3 pr-3 pl-10.5`.
-fn item_more(t: &Theme) -> gpui::Div {
+pub(crate) fn item_more(t: &Theme) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -331,7 +334,7 @@ fn labelled_switch(
 
 /// A control row's readout: `font-mono text-xs text-muted-foreground
 /// tabular-nums`.
-fn value_text(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
+pub(crate) fn value_text(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .font_family(videorc_kit::FONT_MONO)
         .type_scale(text::META)
@@ -429,7 +432,7 @@ fn mute_button(
 
 /// A strip's More toggle. Its name stays the same open or shut, as
 /// Electron's `aria-label={moreLabel}` (P438, P447); the tooltip says which.
-fn more_button(
+pub(crate) fn more_button(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
     open: bool,
@@ -734,6 +737,11 @@ impl SourcesPanel {
         })
         .detach();
         cx.subscribe(&sync_ms, |this, state, event: &SliderEvent, cx| {
+            // The Sync check set it while it was still under the finger.
+            if this.model.audio.microphone.sync_locked {
+                this.ui.sync_live = false;
+                return;
+            }
             let value = match event {
                 SliderEvent::Change(v) | SliderEvent::Release(v) => v.end() as i32,
             };
@@ -1139,7 +1147,9 @@ impl SourcesPanel {
         let sync = self.model.audio.microphone.sync_ms as f32;
         if !self.ui.sync_live {
             self.sync_ms.update(cx, |state, cx| {
-                if (state.value().end() - sync).abs() >= 5.0 {
+                // A measured one lies between the slider's steps, up to half
+                // a step from where the slider puts it.
+                if (state.value().end() - sync).abs() > 5.0 {
                     state.set_value(sync, window, cx);
                 }
             });
@@ -1728,7 +1738,7 @@ impl SourcesPanel {
         let more_area = more.then(|| {
             let sync = mic.sync_ms;
             let mut readout = div().flex().items_center().gap(px(4.));
-            if sync != 0 {
+            if sync != 0 && !mic.sync_locked {
                 let entity = cx.entity();
                 readout = readout.child(
                     Button::new("sync-reset")
@@ -1745,7 +1755,12 @@ impl SourcesPanel {
                         }),
                 );
             }
-            readout = readout.child(value_text(t, format!("{sync:+} ms")));
+            let value = if mic.sync_locked {
+                videorc_app_core::cameras::sync_copy::signed_ms(sync)
+            } else {
+                format!("{sync:+} ms")
+            };
+            readout = readout.child(value_text(t, value));
             let mut area = item_more(t).child(
                 div()
                     .flex()
@@ -1767,7 +1782,9 @@ impl SourcesPanel {
                             .child(readout),
                     )
                     .child(
-                        Slider::new(&self.sync_ms).accessibility_label(audio_copy::MICROPHONE_SYNC),
+                        Slider::new(&self.sync_ms)
+                            .accessibility_label(audio_copy::MICROPHONE_SYNC)
+                            .disabled(mic.sync_locked),
                     )
                     .child(facts_line(t, mic.sync_description.clone())),
             );
@@ -2179,6 +2196,9 @@ impl Render for SourcesPanel {
             cx,
         );
 
+        // Plan 279 M8: one clock for two or more of them, right under them.
+        let camera_sync = crate::cameras::sync::section(t, window, cx);
+
         // The Audio column: Microphone, System audio, then Sounds, one
         // grouped list inside the mixer's key map.
         let mut channels =
@@ -2246,13 +2266,15 @@ impl Render for SourcesPanel {
                                         .border_r_1()
                                         .border_color(hsla(t.border))
                                         .child(video)
-                                        .children(ready_cameras),
+                                        .children(ready_cameras)
+                                        .children(camera_sync),
                                 )
                                 .child(div().flex_1().min_w(px(0.)).child(audio_mixer)),
                         ),
                 ),
             )
             .child(self.render_srt_renew_dialog(cx))
+            .children(crate::cameras::sync::dialog(t, cx))
     }
 }
 

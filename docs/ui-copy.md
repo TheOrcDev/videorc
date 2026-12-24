@@ -205,6 +205,10 @@ setting's in `settings_page/mod.rs`.
     close". The button is "Add close-up", and its choices are "Framing"
     (Medium, Close, Closer), "Place you" (Left third, Center, Right third) and
     "Height" (Higher, Middle, Lower). Never "crop angle", "crop" or "angle".
+  - "Camera sync" lines the cameras up: "120 ms late", "held back 80 ms", "not
+    lined up". The check is "Check sync…" and asks for claps; a trim by hand is
+    "Fine-tune". Never "latency", "offset", "calibrate" or "genlock". The words
+    live in `crates/videorc-app-core/src/cameras/sync_copy.rs`.
   - On the Scene page: "Two cameras" (Dual split, Picture in picture), "Second
     camera", "Add camera" and "Remove camera". Never "PiP", "multicam",
     "B-cam" or "input".
