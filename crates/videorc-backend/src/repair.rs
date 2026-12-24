@@ -838,69 +838,64 @@ pub fn long_freezes(segments: &[FreezeSegment], min_freeze_seconds: f64) -> Vec<
         .collect()
 }
 
-/// Runs FFmpeg `freezedetect` over a file's video stream and returns the freeze
-/// segments it reports (printed to stderr at info level).
-pub fn detect_freezes(
-    ffmpeg_path: &str,
-    file_path: &str,
-    noise_db: f64,
-    min_freeze_seconds: f64,
-) -> Result<Vec<FreezeSegment>, String> {
-    detect_freezes_cancellable(
-        ffmpeg_path,
-        file_path,
-        noise_db,
-        min_freeze_seconds,
-        &never_cancelled,
-    )
-}
-
-pub fn detect_freezes_cancellable(
-    ffmpeg_path: &str,
-    file_path: &str,
-    noise_db: f64,
-    min_freeze_seconds: f64,
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<FreezeSegment>, String> {
-    detect_freezes_in(
-        ffmpeg_path,
-        file_path,
-        noise_db,
-        min_freeze_seconds,
-        None,
-        is_cancelled,
-    )
-}
-
-fn detect_freezes_in(
+/// The one pass behind [`read_picture_in`]: the hashes go to a pipe the engine
+/// holds. On macOS and Linux nothing else ends this FFmpeg when the engine is
+/// killed, and it would go on decoding on a full core beside the next
+/// recording. With the pipe gone its next frame cannot be written, and it stops.
+fn read_picture_command(
     ffmpeg_path: &str,
     file_path: &str,
     noise_db: f64,
     min_freeze_seconds: f64,
     window: Option<AnalysisWindow>,
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<FreezeSegment>, String> {
+) -> Command {
     let filter = format!("freezedetect=n={noise_db}dB:d={min_freeze_seconds}");
     let mut command = background_media_command(ffmpeg_path);
-    command.args(["-hide_banner", "-threads", "1", "-filter_threads", "1"]);
-    command.args(["-progress", "pipe:1"]);
+    command.args(["-hide_banner", "-nostats", "-threads", "1"]);
+    command.args(["-filter_threads", "1", "-progress", "pipe:2"]);
     command.args(ffmpeg_window_input_args(window));
     command.args([
         "-i",
         &ffmpeg_file_path(Path::new(file_path)),
+        "-an",
         "-map",
         "0:v:0",
         "-vf",
         &filter,
         "-f",
-        "null",
+        "framemd5",
         "-",
     ]);
+    command
+}
+
+/// Reads a file's video stream once, or one window of it: the freeze segments
+/// FFmpeg's `freezedetect` reports (on stderr at info level, with the
+/// `-progress` lines beside them) and the exact repeats among the decoded
+/// frames' hashes (`framemd5` on stdout).
+fn read_picture_in(
+    ffmpeg_path: &str,
+    file_path: &str,
+    noise_db: f64,
+    min_freeze_seconds: f64,
+    max_repeated_frame_run: usize,
+    window: Option<AnalysisWindow>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(Vec<FreezeSegment>, RepeatedFrameSummary), String> {
+    let mut command =
+        read_picture_command(ffmpeg_path, file_path, noise_db, min_freeze_seconds, window);
     let output = run_output_cancellable(&mut command, is_cancelled)
-        .map_err(|error| format!("could not run freezedetect: {error}"))?;
-    Ok(parse_freezedetect(
-        &String::from_utf8_lossy(&output.stderr),
-        parse_progress_end(&String::from_utf8_lossy(&output.stdout)),
+        .map_err(|error| format!("could not read the picture: {error}"))?;
+    let report = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && output.stdout.is_empty() {
+        return Err(format!("reading the picture failed: {}", report.trim()));
+    }
+    Ok((
+        parse_freezedetect(&report, parse_progress_end(&report)),
+        repeated_frame_summary(
+            &parse_framemd5_hashes(&String::from_utf8_lossy(&output.stdout)),
+            max_repeated_frame_run,
+        ),
     ))
 }
 
@@ -1037,49 +1032,6 @@ pub fn corroborated_freezes(
         }
     }
     (corroborated, similarity_only)
-}
-
-pub fn detect_repeated_frames_cancellable(
-    ffmpeg_path: &str,
-    file_path: &str,
-    threshold: usize,
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<RepeatedFrameSummary, String> {
-    detect_repeated_frames_in(ffmpeg_path, file_path, threshold, None, is_cancelled)
-}
-
-fn detect_repeated_frames_in(
-    ffmpeg_path: &str,
-    file_path: &str,
-    threshold: usize,
-    window: Option<AnalysisWindow>,
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<RepeatedFrameSummary, String> {
-    let mut command = background_media_command(ffmpeg_path);
-    command.args(["-hide_banner", "-nostats", "-threads", "1"]);
-    command.args(ffmpeg_window_input_args(window));
-    command.args([
-        "-i",
-        &ffmpeg_file_path(Path::new(file_path)),
-        "-an",
-        "-map",
-        "0:v:0",
-        "-f",
-        "framemd5",
-        "-",
-    ]);
-    let output = run_output_cancellable(&mut command, is_cancelled)
-        .map_err(|error| format!("could not run framemd5: {error}"))?;
-    if !output.status.success() && output.stdout.is_empty() {
-        return Err(format!(
-            "framemd5 failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(repeated_frame_summary(
-        &parse_framemd5_hashes(&String::from_utf8_lossy(&output.stdout)),
-        threshold,
-    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2006,22 +1958,16 @@ fn analyze_probed_recording(
             });
         }
         if probe.video.is_some() {
-            let segments = detect_freezes_in(
+            let (segments, repeats) = read_picture_in(
                 ffmpeg_path,
                 file_path,
                 -60.0,
                 thresholds.min_freeze_seconds,
-                window,
-                is_cancelled,
-            )?;
-            let freezes = long_freezes(&segments, thresholds.min_freeze_seconds);
-            let repeats = detect_repeated_frames_in(
-                ffmpeg_path,
-                file_path,
                 thresholds.max_repeated_frame_run,
                 window,
                 is_cancelled,
             )?;
+            let freezes = long_freezes(&segments, thresholds.min_freeze_seconds);
             // W50: a freeze the pipeline reported itself always wins.
             let still_opening_ms = expectations
                 .still_source
@@ -3260,6 +3206,49 @@ mod tests {
         [freezedetect] lavfi.freezedetect.freeze_duration: 1.0\n\
         [freezedetect] lavfi.freezedetect.freeze_end: 21.0\n";
 
+    /// The freezes [`read_picture_in`] finds with the check's own limits.
+    fn freezes_in(ffmpeg: &str, file: &str, window: Option<AnalysisWindow>) -> Vec<FreezeSegment> {
+        read_picture_in(ffmpeg, file, -60.0, 0.1, 2, window, &never_cancelled)
+            .unwrap()
+            .0
+    }
+
+    /// W162: when the engine is killed nothing else ends the check's FFmpeg on
+    /// macOS and Linux. The engine's end of the pipe closes then, and FFmpeg
+    /// stops instead of decoding the rest beside the next recording.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_whose_engine_is_gone_stops() {
+        let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
+        let temp = crate::test_temp_dir::TestTempDir::new("check-without-engine");
+        let file = temp.join("take.mkv").display().to_string();
+        let made = Command::new(&ffmpeg)
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=320x180:r=30:d=20", "-c:v", "ffv1", &file])
+            .output();
+        if !made.is_ok_and(|made| made.status.success()) {
+            eprintln!("skipping: no FFmpeg at {ffmpeg} that can make the file");
+            return;
+        }
+        let mut command = read_picture_command(&ffmpeg, &file, -60.0, 0.1, None);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = spawn_owned_std(&mut command).unwrap();
+        drop((child.stdout.take(), child.stderr.take()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the check outlived its engine");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!status.success(), "it read the whole file: {status}");
+    }
+
     #[test]
     fn parses_freeze_segments() {
         let segments = parse_freezedetect(FREEZEDETECT_OUTPUT, Some(60.0));
@@ -3358,7 +3347,7 @@ mod tests {
                 (segment.start - start).abs() < 0.05
                     && (segment.start + segment.duration - end).abs() < 0.05
             };
-            let whole = detect_freezes(&ffmpeg, &file, -60.0, 0.1).unwrap();
+            let whole = freezes_in(&ffmpeg, &file, None);
             assert!(
                 whole.last().is_some_and(|last| near(last, freeze)),
                 "{name}: {whole:?}"
@@ -3371,8 +3360,7 @@ mod tests {
                 start: 1.0,
                 duration: 3.0,
             });
-            let part =
-                detect_freezes_in(&ffmpeg, &file, -60.0, 0.1, window, &never_cancelled).unwrap();
+            let part = freezes_in(&ffmpeg, &file, window);
             assert!(
                 part.last().is_some_and(|last| near(last, (0.97, 3.0))),
                 "{name} window: {part:?}"
@@ -3380,7 +3368,7 @@ mod tests {
             // Cut off: the header still states the whole length.
             let bytes = std::fs::read(&file).unwrap();
             std::fs::write(&file, &bytes[..bytes.len() * 3 / 5]).unwrap();
-            let cut = detect_freezes(&ffmpeg, &file, -60.0, 0.1).unwrap();
+            let cut = freezes_in(&ffmpeg, &file, None);
             let end = cut.last().map(|last| last.start + last.duration);
             assert!(
                 end.is_some_and(|end| (2.1..4.9).contains(&end)),
