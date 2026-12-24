@@ -56,8 +56,11 @@ pub fn height(height: Height) -> &'static str {
 
 /// A camera's close-up, everywhere a camera is named.
 pub fn close_up_name(name: &str) -> String {
-    format!("{name}, close")
+    format!("{name}{CLOSE_UP_SUFFIX}")
 }
+
+/// What tells a close-up from its camera: a long name is cut before it.
+pub const CLOSE_UP_SUFFIX: &str = ", close";
 
 /// The button that adds it, for a screen reader.
 pub fn add_close_up(name: &str) -> String {

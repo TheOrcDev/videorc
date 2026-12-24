@@ -852,3 +852,38 @@ async fn a_picked_camera_comes_whole() {
         &studio.lock().capture.config["sources"]
     ));
 }
+
+/// The only camera isn't on the backend's list until it has a close-up. Then
+/// it is, also after a restart, or the strip would lose the close-up.
+#[tokio::test]
+async fn a_close_up_puts_the_only_camera_on_the_ready_list_for_good() {
+    let (backend, studio) = studio();
+    let studio = Arc::new(studio);
+    studio.cut_to_camera("a", false).await.unwrap();
+    studio.lock().sources.devices.devices = vec![listed("a", None)];
+    let sent = || -> Vec<Value> {
+        std::mem::take(&mut *backend.asked.lock().unwrap())
+            .into_iter()
+            .filter(|(method, _)| *method == SET_READY_METHOD)
+            .map(|(_, params)| {
+                let cameras = params["cameras"].as_array().unwrap().iter();
+                cameras.map(|camera| camera["cameraId"].clone()).collect()
+            })
+            .collect()
+    };
+    sent();
+    studio.send_ready_cameras().await.unwrap();
+    assert!(sent().is_empty(), "one camera, as always");
+
+    let nothing = serde_json::from_value(json!({ "revision": 1, "cameras": [] })).unwrap();
+    let camera = crate::cameras::entries(&nothing, &[listed("a", None)]).remove(0);
+    assert!(!camera.ready);
+    studio.set_close_up(&camera, Some(close_up::first())).await;
+    assert_eq!(sent(), [json!(["a"])]);
+    // The next backend.
+    studio.send_ready_cameras().await.unwrap();
+    assert_eq!(sent(), [json!(["a"])]);
+    studio.set_close_up(&one_camera_entry("a"), None).await;
+    studio.send_ready_cameras().await.unwrap();
+    assert!(sent().is_empty(), "one camera again");
+}

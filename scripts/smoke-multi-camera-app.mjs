@@ -12,6 +12,8 @@
 //           nothing in between, as far apart as the cuts were, and each cut
 //           starts on the same camera frame in both. A cut to a camera that
 //           is not ready is refused with its code.
+//           Then (M11) the same with one camera and its close-up, which opens
+//           nothing: the camera's own frame counter runs on through the cuts.
 //
 //   --layouts  (M5) one recording that starts in Dual split and goes to
 //           Picture in picture and to a Freeform scene with three cameras.
@@ -31,15 +33,20 @@ import { parseArgs } from 'node:util'
 import { launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import {
+  CLOSE,
+  CLOSE_UP,
   assessCutOutput,
   assessLayoutRuns,
+  assessOneCapture,
   assessPoolRecording,
   assessReadyCameras,
   assessSameFrameCuts,
   frameReaderFilter,
+  framingReaderFilter,
   layoutRuns,
   numberedFixtureCameraId,
   readFrames,
+  readFramings,
   scenePointFilter
 } from './lib/multi-camera-smoke.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
@@ -135,48 +142,76 @@ async function poolStep(app) {
 }
 
 async function cutStep(app) {
-  const pair = cameraIds.slice(0, 2)
-  await readyCameras(app, pair)
-  const streamed = join(outputDirectory, 'cut-stream.flv')
+  const [first, second, notReady] = cameraIds
+  const cameras = await recordedCuts(app, 'cut', {
+    ready: [first, second],
+    cuts: [{ cameraId: second }, { cameraId: first }, { cameraId: second }],
+    order: [1, 2, 1, 2],
+    read: readVideo,
+    async whileOn(status) {
+      assert.deepEqual(
+        status.cameras.map((camera) => [camera.main, camera.onStream]),
+        [
+          [false, false],
+          [true, true]
+        ]
+      )
+      await assert.rejects(
+        app.call('compositor.cameraCut', { cameraId: notReady }),
+        /camera-not-ready/
+      )
+    }
+  })
+  const close = { cameraId: first, closeUp: CLOSE_UP }
+  const closeUp = await recordedCuts(app, 'close-up', {
+    ready: [first],
+    cuts: [close, { cameraId: first }, close],
+    order: [1, CLOSE, 1, CLOSE],
+    read: (path) => readFramings(decodeVideo(path, framingReaderFilter())),
+    async whileOn(status) {
+      assert.deepEqual(
+        status.cameras.map((camera) => [camera.cameraId, camera.state, camera.onStream]),
+        [[first, 'running', true]]
+      )
+    }
+  })
+  const failures = assessOneCapture(closeUp.cuts)
+  assert.deepEqual(failures, [], failures.join('\n'))
+  return { ...cameras, closeUp }
+}
+
+/** One session that records and streams, with `cuts` two seconds apart. */
+async function recordedCuts(app, name, { ready, cuts, order, read, whileOn }) {
+  await readyCameras(app, ready)
+  const streamed = join(outputDirectory, `${name}-stream.flv`)
   const port = await freeTcpPort()
   const url = `rtmp://127.0.0.1:${port}/live`
   const receiver = startReceiver(`${url}/smoke`, streamed)
   try {
-    const session = await startSession(app, pair[0], {
+    const session = await startSession(app, ready[0], {
       streamEnabled: true,
       rtmp: { preset: 'custom', serverUrl: url, streamKey: 'smoke' }
     })
     await sleep(3000)
     const cutSeconds = []
-    for (const cameraId of [pair[1], pair[0], pair[1]]) {
-      const cut = await app.call('compositor.cameraCut', { cameraId })
+    for (const params of cuts) {
+      const cut = await app.call('compositor.cameraCut', params)
       cutSeconds.push(performance.now() / 1000)
-      assert.deepEqual([cut.cameraId, cut.changed], [cameraId, true])
+      assert.deepEqual([cut.cameraId, cut.changed], [params.cameraId, true])
       await sleep(2000)
     }
-    const status = await app.call('cameras.status')
-    assert.deepEqual(
-      status.cameras.map((camera) => [camera.main, camera.onStream]),
-      [
-        [false, false],
-        [true, true]
-      ]
-    )
-    await assert.rejects(
-      app.call('compositor.cameraCut', { cameraId: cameraIds[2] }),
-      /camera-not-ready/
-    )
+    await whileOn(await app.call('cameras.status'))
     const recording = await stopSession(app, session)
     await receiver.finished(20_000)
-    const options = { order: [1, 2, 1, 2], cutSeconds, fps: video.fps }
-    const recorded = assessCutOutput(readVideo(recording), options)
-    const sent = assessCutOutput(readVideo(streamed), options)
+    const options = { order, cutSeconds, fps: video.fps }
+    const recorded = assessCutOutput(read(recording), options)
+    const sent = assessCutOutput(read(streamed), options)
     const failures = [
       ...recorded.failures.map((failure) => `recording: ${failure}`),
       ...sent.failures.map((failure) => `stream: ${failure}`),
       ...assessSameFrameCuts(recorded.cuts, sent.cuts)
     ]
-    assert.deepEqual(failures, [], failures.join('\n'))
+    assert.deepEqual(failures, [], `${name}: ${failures.join('\n')}`)
     return { recording, streamed, cuts: recorded.cuts }
   } finally {
     receiver.stop()

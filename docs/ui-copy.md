@@ -201,6 +201,10 @@ setting's in `settings_page/mod.rs`.
     promises that another port fixes it: "Overhead camera shares USB bandwidth
     with Desk camera, so it runs at 720p. Another USB port may help, or a
     USB 3 camera."
+  - A camera's closer framing is its "close-up", named after it: "Desk camera,
+    close". The button is "Add close-up", and its choices are "Framing"
+    (Medium, Close, Closer), "Place you" (Left third, Center, Right third) and
+    "Height" (Higher, Middle, Lower). Never "crop angle", "crop" or "angle".
   - On the Scene page: "Two cameras" (Dual split, Picture in picture), "Second
     camera", "Add camera" and "Remove camera". Never "PiP", "multicam",
     "B-cam" or "input".

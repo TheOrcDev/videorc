@@ -152,6 +152,12 @@ impl Strip {
     }
 
     fn card(&self, camera: &StripCamera, width: f32, t: &Theme, cx: &App) -> AnyElement {
+        // A name that is cut short still says it is the close-up.
+        let suffix = match camera.close_up {
+            Some(_) => copy::CLOSE_UP_SUFFIX,
+            None => "",
+        };
+        let name = camera.name.strip_suffix(suffix).unwrap_or(&camera.name);
         let body = div()
             .flex()
             .items_center()
@@ -167,12 +173,13 @@ impl Strip {
                     .min_w_0()
                     .child(
                         div()
-                            .truncate()
+                            .flex()
                             .text_size(px(14.))
                             .line_height(px(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(hsla(t.foreground))
-                            .child(camera.name.clone()),
+                            .child(div().min_w_0().truncate().child(name.to_string()))
+                            .child(div().flex_none().child(suffix)),
                     )
                     .child(self.note(camera, t, cx)),
             );

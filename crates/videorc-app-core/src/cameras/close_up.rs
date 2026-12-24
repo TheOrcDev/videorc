@@ -237,10 +237,11 @@ pub fn put_on_layout(
     };
 }
 
-/// Every saved close-up, and whether the main camera shows in its own.
+/// Every saved close-up, the camera in use, and whether it shows in its own.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CloseUps {
     pub saved: BTreeMap<String, CameraCloseUp>,
+    pub in_use: Option<String>,
     pub chosen: bool,
 }
 
@@ -253,6 +254,9 @@ impl CloseUps {
                 .flatten()
                 .filter_map(|(id, value)| Some((id.clone(), read(Some(value))?)))
                 .collect(),
+            in_use: string(get(Some(sources), "cameraId"))
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
             chosen: is_chosen(sources),
         }
     }
@@ -260,6 +264,9 @@ impl CloseUps {
     /// The cameras with their close-ups.
     pub fn put_on(&self, cameras: &mut [CameraEntry], devices: &[Device]) {
         for camera in cameras {
+            camera.in_use |= self.in_use.as_deref().is_some_and(|used| {
+                used == camera.id || ids::other_id(devices, &camera.id) == Some(used)
+            });
             camera.close_up = self
                 .saved
                 .get(&camera.id)

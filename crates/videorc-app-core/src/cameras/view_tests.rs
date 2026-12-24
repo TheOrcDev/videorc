@@ -334,6 +334,7 @@ fn close(mut all: Vec<CameraEntry>, names: &[&str], chosen: bool) -> Vec<CameraE
             .map(|name| (format!("camera:{name}"), close_up::first()))
             .collect(),
         chosen,
+        ..Default::default()
     };
     close_ups.put_on(&mut all, &[]);
     all
@@ -420,4 +421,32 @@ fn a_camera_that_is_not_ready_has_no_close_up_to_cut_to() {
     assert_eq!(StripView::of(&all).cameras.len(), 2);
     let row = &ReadyCamerasView::of(&all).rows[2];
     assert!(row.close_up.is_none() && !row.can_add_close_up);
+}
+
+/// Seen in the real app: the backend names no camera until one is kept ready,
+/// so the whole section went away and nothing could be made ready.
+#[test]
+fn ready_cameras_show_before_any_camera_is_ready() {
+    let shows = |devices: &[&str], in_use: Option<&str>| {
+        let devices: Vec<_> = devices.iter().map(|name| device(name)).collect();
+        let mut all = entries(&status(vec![]), &devices);
+        CloseUps {
+            in_use: in_use.map(|name| format!("camera:{name}")),
+            ..Default::default()
+        }
+        .put_on(&mut all, &devices);
+        let view = ReadyCamerasView::of(&all);
+        let can_add: Vec<bool> = view.rows.iter().map(|row| row.can_add_close_up).collect();
+        (view.shows(), can_add)
+    };
+    // Two cameras to choose from; the one in use can get a close-up at once.
+    assert_eq!(
+        shows(&["Face", "Desk"], Some("Face")),
+        (true, vec![true, false])
+    );
+    assert_eq!(shows(&["Face", "Desk"], None), (true, vec![false, false]));
+    // One camera: only its close-up is there to add.
+    assert_eq!(shows(&["Face"], Some("Face")), (true, vec![true]));
+    assert_eq!(shows(&["Face"], None), (false, vec![false]));
+    assert_eq!(shows(&[], None), (false, vec![]));
 }

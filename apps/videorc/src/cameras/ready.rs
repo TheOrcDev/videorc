@@ -20,7 +20,7 @@ use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::status_dot::{StatusDot, StatusTone};
 use videorc_kit::switch::Switch;
 use videorc_kit::theme::{TypeScale, hsla, with_alpha};
-use videorc_kit::tokens::{Theme, radius, text};
+use videorc_kit::tokens::{DARK, Theme, radius, text};
 
 use super::{CamerasController, CamerasGlobal};
 
@@ -69,6 +69,19 @@ fn row(
             hsla(t.muted_foreground),
         ))
         .children(key.map(|key| ShortcutKeys::accelerator(key.to_string())))
+        .children(row.can_add_close_up.then(|| {
+            let (entity, camera) = (entity.clone(), row.id.clone());
+            Button::new(id("add-close-up"))
+                .label(copy::ADD_CLOSE_UP)
+                .accessibility_label(copy::add_close_up(&row.name))
+                .size(ButtonSize::Xs)
+                .variant(ButtonVariant::Outline)
+                .on_click(move |_, _, cx| {
+                    entity
+                        .read(cx)
+                        .set_close_up(&camera, Some(close_up::first()));
+                })
+        }))
         .child(switch);
     // What it is doing and at what size, on one quiet line under the name, so
     // a narrow column never cuts the name for them.
@@ -90,21 +103,6 @@ fn row(
                     .min_w_0()
                     .child(static_text_with_id(id("status"), words)),
             )
-            .children(row.can_add_close_up.then(|| {
-                let (entity, camera) = (entity.clone(), row.id.clone());
-                div().flex_none().child(
-                    Button::new(id("add-close-up"))
-                        .label(copy::ADD_CLOSE_UP)
-                        .accessibility_label(copy::add_close_up(&row.name))
-                        .size(ButtonSize::Xs)
-                        .variant(ButtonVariant::Outline)
-                        .on_click(move |_, _, cx| {
-                            entity
-                                .read(cx)
-                                .set_close_up(&camera, Some(close_up::first()));
-                        }),
-                )
-            }))
     });
     let why = row.line.clone().map(|line| {
         div()
@@ -158,7 +156,6 @@ fn framing_picture(
     controller: &CamerasController,
     row: &ReadyRow,
     close: &CameraCloseUp,
-    t: &Theme,
 ) -> AnyElement {
     let (left, top, part) = close_up::view(close);
     let (x, y) = (left * FRAMING_WIDTH, top * FRAMING_HEIGHT);
@@ -171,7 +168,7 @@ fn framing_picture(
             .top(px(y))
             .w(px(width))
             .h(px(height))
-            .bg(hsla(with_alpha(t.video_ground, 0.6)))
+            .bg(hsla(with_alpha(DARK.video_ground, 0.6)))
     };
     div()
         .relative()
@@ -179,7 +176,7 @@ fn framing_picture(
         .w(px(FRAMING_WIDTH))
         .h(px(FRAMING_HEIGHT))
         .overflow_hidden()
-        .bg(hsla(t.video_ground))
+        .bg(hsla(DARK.video_ground))
         .children(
             still
                 .cloned()
@@ -203,7 +200,8 @@ fn framing_picture(
                 .h(px(height))
                 .rounded(px(radius::CHIP))
                 .border_2()
-                .border_color(hsla(t.foreground)),
+                // Over a camera's picture in either theme.
+                .border_color(hsla(DARK.foreground)),
         )
         .into_any_element()
 }
@@ -323,13 +321,13 @@ fn close_up_row(
                 .pl(px(BODY_INDENT))
                 .pr(px(12.))
                 .pb(px(12.))
-                .child(framing_picture(controller, row, &framed, t))
+                .child(framing_picture(controller, row, &framed))
                 .child(choices),
         )
         .into_any_element()
 }
 
-/// The section, or none without a camera to keep ready.
+/// The section, or none with nothing to choose in it.
 /// `set_keys` opens Settings → Shortcuts from the page it sits on.
 pub fn section(
     set_keys: impl Fn(&mut Window, &mut App) + 'static,
@@ -338,7 +336,7 @@ pub fn section(
 ) -> Option<AnyElement> {
     let entity = super::controller(cx)?;
     let view = entity.read(cx).ready();
-    if !view.rows.iter().any(|camera| camera.ready) {
+    if !view.shows() {
         return None;
     }
     if view.rows.iter().any(|camera| camera.close_up.is_some()) {

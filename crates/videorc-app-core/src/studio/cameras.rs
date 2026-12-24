@@ -732,13 +732,13 @@ impl<B: StudioBackend> Studio<B> {
 
     /// The saved list again: for a backend that has just started, and after a
     /// background changed, which a camera that is only ready hears of nowhere
-    /// else. Nothing with one camera.
+    /// else. Nothing with one camera and no close-up.
     pub(super) async fn send_ready_cameras(&self) -> Result<(), RpcError> {
         {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            if inner.cameras_ready_now().is_empty() {
+            if inner.cameras_to_choose(inner.main_camera_id()).is_empty() {
                 return Ok(());
             }
         }
@@ -948,7 +948,8 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// Adds a close-up to a camera, changes it, or (`None`) takes it away.
-    /// Viewers who see it follow at once, with a cut to what it is now.
+    /// Viewers who see it follow at once, with a cut to what it is now. A
+    /// camera with a close-up is kept ready, also when it is the only one.
     pub async fn set_close_up(self: &Arc<Self>, camera: &CameraEntry, next: Option<CameraCloseUp>) {
         let devices = self.lock().sources.devices.devices.clone();
         let saved = self
@@ -964,6 +965,14 @@ impl<B: StudioBackend> Studio<B> {
                 error.message, error.code
             ));
             return;
+        }
+        if next.is_some() && !camera.ready {
+            let ready = {
+                let inner = self.lock();
+                let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+                ready_list(&ids_of(&saved_ready(&settings)), Some(&camera.id))
+            };
+            self.choose_ready_cameras(&ready).await;
         }
         let shows = {
             let mut guard = self.lock();
@@ -1002,7 +1011,7 @@ impl<B: StudioBackend> Studio<B> {
                 let now = (self.config.clock)();
                 inner.remember_scene_camera(&scene, previous.as_ref(), &picked, &now);
             }
-            let ready = inner.cameras_ready_with(Some(&picked.id));
+            let ready = inner.cameras_to_choose(Some(&picked.id));
             let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
             (!ready.is_empty() && ready != ids_of(&saved_ready(&settings))).then_some(ready)
         };

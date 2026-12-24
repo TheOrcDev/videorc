@@ -44,6 +44,9 @@ pub struct CameraEntry {
     /// How many cameras can have a background effect, while this one can't
     /// be given one.
     pub background_limit: Option<u32>,
+    /// The Studio's camera, ready or not: the backend names none until one
+    /// is kept ready.
+    pub in_use: bool,
     /// Its close-up, a second framing to cut to.
     pub close_up: Option<CameraCloseUp>,
     /// The main camera shows in its close-up now.
@@ -90,6 +93,7 @@ pub fn entries(status: &CamerasStatus, devices: &[Device]) -> Vec<CameraEntry> {
         mode: camera.mode,
         reason: camera.reason.clone(),
         background_limit: camera.background_limit,
+        in_use: camera.main,
         close_up: None,
         in_close_up: false,
     });
@@ -112,6 +116,7 @@ pub fn entries(status: &CamerasStatus, devices: &[Device]) -> Vec<CameraEntry> {
             mode: None,
             reason: None,
             background_limit: None,
+            in_use: false,
             close_up: None,
             in_close_up: false,
         });

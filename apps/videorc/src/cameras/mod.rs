@@ -452,6 +452,7 @@ mod seed {
             self.close_ups = CloseUps {
                 saved: seed.close_ups,
                 chosen: seed.in_close_up,
+                ..self.close_ups.clone()
             };
             for (id, close_up) in &self.close_ups.saved {
                 let Some(still) = self.pictures.get(id) else {

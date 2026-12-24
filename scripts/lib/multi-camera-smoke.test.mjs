@@ -3,10 +3,12 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import {
+  CLOSE,
   FIXTURE_COLOURS,
   SCENE_SAMPLE,
   assessCutOutput,
   assessLayoutRuns,
+  assessOneCapture,
   assessPoolRecording,
   assessReadyCameras,
   assessSameFrameCuts,
@@ -15,7 +17,8 @@ import {
   counterDistance,
   layoutRuns,
   numberedFixtureCameraId,
-  readFrames
+  readFrames,
+  readFramings
 } from './multi-camera-smoke.mjs'
 import { isFixtureDeviceId } from './smoke-fixture-devices.mjs'
 
@@ -54,6 +57,28 @@ test('a frame says which camera it is and which of its frames', () => {
   assert.deepEqual(cameraRuns(frames.slice(0, 1).concat(frames.slice(0, 1))), [
     { camera: 1, start: 0, frames: 2 }
   ])
+})
+
+test('a frame says whether it is the whole camera or its close-up', () => {
+  const plain = Buffer.from(Array.from({ length: 20 }, () => FIXTURE_COLOURS[0]).flat())
+  const whole = Buffer.concat([sample(1, 5), plain])
+  const code = sample(1, 6)
+  const close = Buffer.concat([code.subarray(0, 60), plain, code.subarray(60)])
+  const other = Buffer.concat([plain, plain, plain])
+  assert.deepEqual(readFramings(Buffer.concat([whole, close, other])), [
+    frame(1, 5),
+    frame(CLOSE, 6),
+    frame(null, null)
+  ])
+})
+
+test('cuts to a close-up leave the camera open', () => {
+  const cuts = [
+    { frame: 90, counter: 100 },
+    { frame: 150, counter: 161 }
+  ]
+  assert.deepEqual(assessOneCapture(cuts), [])
+  assert.match(assessOneCapture([cuts[0], { frame: 150, counter: 12 }])[0], /opened again/)
 })
 
 test('the pool recording: one camera only, and it kept running while off air', () => {

@@ -32,7 +32,7 @@ pub struct ReadyRow {
     pub running: bool,
     /// Its close-up, while the camera is ready.
     pub close_up: Option<ReadyCloseUp>,
-    /// It is ready and has no close-up yet.
+    /// It is ready or in use, and has no close-up yet.
     pub can_add_close_up: bool,
 }
 
@@ -188,12 +188,24 @@ impl ReadyCamerasView {
                     can_retry: camera.ready && camera.state == State::Failed,
                     position: camera.ready.then_some(position),
                     running: camera.state == State::Running,
-                    can_add_close_up: camera.ready && close_up.is_none(),
+                    can_add_close_up: (camera.ready || camera.in_use) && camera.close_up.is_none(),
                     close_up,
                 }
             })
             .collect();
         Self { rows }
+    }
+}
+
+impl ReadyCamerasView {
+    /// Something to choose: a camera to keep ready beside another, or a
+    /// close-up of the only one.
+    pub fn shows(&self) -> bool {
+        self.rows.len() > 1
+            || self
+                .rows
+                .iter()
+                .any(|camera| camera.can_add_close_up || camera.close_up.is_some())
     }
 }
 
