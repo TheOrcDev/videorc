@@ -18,6 +18,12 @@
 //           Every frame shows each camera's colour in its own box, and
 //           nothing else in between.
 //
+//   --sync  (M8) two cameras that show the same clapping hands 40 and 160 ms
+//           late, and the synthetic microphone clicking at the claps. The
+//           Sync check finds both delays. A recording without them shows each
+//           camera late; one with them shows every clap within one frame of
+//           its click, on both sides of a cut.
+//
 // Without a flag it runs every step. Fixture cameras only: it never opens a
 // real one, and nothing goes live.
 import assert from 'node:assert/strict'
@@ -32,13 +38,18 @@ import { launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import {
   assessCutOutput,
+  assessFlashLags,
   assessLayoutRuns,
   assessPoolRecording,
   assessReadyCameras,
   assessSameFrameCuts,
+  flashLags,
+  flashReaderFilter,
   frameReaderFilter,
   layoutRuns,
   numberedFixtureCameraId,
+  readClicks,
+  readFlashes,
   readFrames,
   scenePointFilter
 } from './lib/multi-camera-smoke.mjs'
@@ -46,7 +57,7 @@ import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
-const STEPS = { pool: poolStep, cut: cutStep, layouts: layoutsStep }
+const STEPS = { pool: poolStep, cut: cutStep, layouts: layoutsStep, sync: syncStep }
 const { values: flags } = parseArgs({
   options: Object.fromEntries(Object.keys(STEPS).map((name) => [name, { type: 'boolean' }]))
 })
@@ -58,14 +69,33 @@ const ffprobePath = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
 const outputDirectory = resolve(
   process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? join(tmpdir(), `videorc-multi-camera-smoke-${Date.now()}`)
 )
-const userDataDir = mkdtempSync(join(tmpdir(), 'videorc-multi-camera-smoke-user-data-'))
+/** How late the sync step's cameras are, and its microphone. */
+const LATE_MS = [40, 160]
+const SYNTHETIC_MICROPHONE_ID = 'microphone:coreaudio:4294967295'
 const video = { preset: 'custom', width: 1280, height: 720, fps: 30, bitrateKbps: 6000 }
 const cameraIds = [1, 2, 3, 4].map(numberedFixtureCameraId)
 const evidence = { platform: process.platform, video, steps: {} }
 mkdirSync(outputDirectory, { recursive: true })
 
-let stopApp = async () => {}
 try {
+  await runSteps(
+    steps.filter((name) => name !== 'sync'),
+    {}
+  )
+  // The hands would be in the other steps' pictures.
+  await runSteps(
+    steps.filter((name) => name === 'sync'),
+    { VIDEORC_FIXTURE_CAMERA_DELAYS: LATE_MS.join(','), VIDEORC_CAPTION_CONTRACT_TEST: '1' }
+  )
+} finally {
+  writeFileSync(join(outputDirectory, 'evidence.json'), `${JSON.stringify(evidence, null, 2)}\n`)
+}
+console.log(`Multi-camera smoke PASS (${steps.join(', ')}). Evidence: ${outputDirectory}`)
+
+/** Runs `names` in one app with an isolated profile. */
+async function runSteps(names, env) {
+  if (names.length === 0) return
+  const userDataDir = mkdtempSync(join(tmpdir(), 'videorc-multi-camera-smoke-user-data-'))
   const launch = await launchDevApp({
     env: {
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
@@ -77,36 +107,36 @@ try {
       VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
       VIDEORC_USER_DATA_DIR: userDataDir,
       VIDEORC_DATABASE_PATH: join(userDataDir, 'videorc.sqlite3'),
-      VIDEORC_SECRETS_PATH: join(userDataDir, 'videorc-secrets.json')
+      VIDEORC_SECRETS_PATH: join(userDataDir, 'videorc-secrets.json'),
+      ...env
     },
     timeoutMs,
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
     onLine: (line) => console.log(line)
   })
-  stopApp = launch.stop
-  const ws = await connectBackend(launch.connections['backend-ready'], timeoutMs)
-  const app = {
-    ws,
-    smoke: launch.connections['preview-motion-ready'],
-    call: (method, params) => request(ws, timeoutMs, method, params)
+  try {
+    const ws = await connectBackend(launch.connections['backend-ready'], timeoutMs)
+    const app = {
+      ws,
+      smoke: launch.connections['preview-motion-ready'],
+      call: (method, params) => request(ws, timeoutMs, method, params)
+    }
+    const { devices } = await app.call('devices.list')
+    for (const cameraId of cameraIds) {
+      assert(
+        devices.some((device) => device.id === cameraId && device.status === 'available'),
+        `${cameraId} is not listed: this needs a debug build with VIDEORC_FIXTURE_CAMERAS`
+      )
+    }
+    for (const name of names) {
+      console.log(`[multi-camera] ${name}`)
+      evidence.steps[name] = await STEPS[name](app)
+      console.log(`[multi-camera] ${name} PASS ${JSON.stringify(evidence.steps[name])}`)
+    }
+  } finally {
+    await launch.stop()
   }
-  const { devices } = await app.call('devices.list')
-  for (const cameraId of cameraIds) {
-    assert(
-      devices.some((device) => device.id === cameraId && device.status === 'available'),
-      `${cameraId} is not listed: this needs a debug build with VIDEORC_FIXTURE_CAMERAS`
-    )
-  }
-  for (const name of steps) {
-    console.log(`[multi-camera] ${name}`)
-    evidence.steps[name] = await STEPS[name](app)
-    console.log(`[multi-camera] ${name} PASS ${JSON.stringify(evidence.steps[name])}`)
-  }
-} finally {
-  writeFileSync(join(outputDirectory, 'evidence.json'), `${JSON.stringify(evidence, null, 2)}\n`)
-  await stopApp()
 }
-console.log(`Multi-camera smoke PASS (${steps.join(', ')}). Evidence: ${outputDirectory}`)
 
 async function poolStep(app) {
   const statuses = watchCameras(app.ws)
@@ -241,6 +271,90 @@ async function layoutsStep(app) {
   return { recording, runs }
 }
 
+async function syncStep(app) {
+  const pair = cameraIds.slice(0, 2)
+  const sources = { microphoneId: SYNTHETIC_MICROPHONE_ID }
+  await readyCameras(app, pair)
+
+  // Nothing corrected: this also proves that the reading can tell.
+  const before = await recordClaps(app, pair, sources)
+  LATE_MS.forEach((late, index) => {
+    const lags = before.lags[index + 1]
+    const middle = [...lags].sort((a, b) => a - b)[Math.floor(lags.length / 2)]
+    assert(
+      Math.abs(middle - late) <= 1000 / video.fps + 20,
+      `without delays camera ${index + 1} is ${middle} ms late, expected about ${late}`
+    )
+  })
+
+  const checked = watchSyncCheck(app.ws)
+  const started = await app.call('cameras.syncCheck.start', {
+    microphoneId: SYNTHETIC_MICROPHONE_ID
+  })
+  assert.equal(started.phase, 'listening')
+  const check = await checked.finished(30_000)
+  assert.equal(check.phase, 'done', `the Sync check: ${JSON.stringify(check)}`)
+  assert.deepEqual(
+    check.cameras.map((camera) => camera.cameraId),
+    pair
+  )
+  // A camera shows a clap in the frame after it, so up to a frame later.
+  check.cameras.forEach(({ delayMs }, index) => {
+    const off = delayMs - LATE_MS[index]
+    assert(off >= -5 && off <= 1000 / video.fps + 5, `camera ${index + 1}: ${delayMs} ms`)
+  })
+
+  await readyCameras(
+    app,
+    pair,
+    check.cameras.map(({ delayMs }) => ({ delayMs }))
+  )
+  const after = await recordClaps(app, pair, sources, async () => {
+    await assert.rejects(
+      app.call('cameras.syncCheck.start', { microphoneId: SYNTHETIC_MICROPHONE_ID }),
+      /sync-check-busy/
+    )
+  })
+  const failures = assessFlashLags(after.lags, { fps: video.fps })
+  assert.deepEqual(failures, [], failures.join('\n'))
+  return { found: check.cameras.map((camera) => camera.delayMs), before, after }
+}
+
+/** Records the claps on one camera, cuts, and records them on the other. */
+async function recordClaps(app, pair, sources, during = async () => {}) {
+  const session = await startSession(app, pair[0], {}, { sources })
+  await sleep(4000)
+  await during()
+  await app.call('compositor.cameraCut', { cameraId: pair[1] })
+  await sleep(4000)
+  const recording = await stopSession(app, session)
+  const flashes = readFlashes(decodeVideo(recording, flashReaderFilter(video.fps)), video.fps)
+  const clicks = readClicks(decodeSound(recording), 48_000)
+  return { recording, lags: flashLags(flashes, clicks, [1, 2]) }
+}
+
+/** The status of the check that ends next. */
+function watchSyncCheck(ws) {
+  let settle
+  const ended = new Promise((resolveEnd) => {
+    settle = resolveEnd
+  })
+  ws.addEventListener('message', (message) => {
+    const event = JSON.parse(message.data)
+    if (event.event !== 'cameras.syncCheck.changed') return
+    if (['done', 'failed'].includes(event.payload.phase)) settle(event.payload)
+  })
+  return {
+    async finished(limitMs) {
+      let timer
+      const late = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('The Sync check never ended.')), limitMs)
+      })
+      return Promise.race([ended, late]).finally(() => clearTimeout(timer))
+    }
+  }
+}
+
 /** FFmpeg as the ingest: it takes one publisher on this machine only. */
 function startReceiver(url, path) {
   const child = spawn(
@@ -297,9 +411,9 @@ function watchCameras(ws) {
   return statuses
 }
 
-async function readyCameras(app, ids) {
+async function readyCameras(app, ids, timings = []) {
   await app.call('cameras.ready.set', {
-    cameras: ids.map((cameraId) => ({ cameraId })),
+    cameras: ids.map((cameraId, index) => ({ cameraId, ...timings[index] })),
     video,
     ffmpegPath
   })
@@ -319,7 +433,7 @@ async function startSession(
   app,
   cameraId,
   output = {},
-  { cameras = [], layoutPreset = 'camera-only' } = {}
+  { cameras = [], layoutPreset = 'camera-only', sources = {} } = {}
 ) {
   await app.call('preview.camera.start', {
     sources: sourcesFor(cameraId),
@@ -334,7 +448,7 @@ async function startSession(
     { timeoutMs }
   )
   const started = await app.call('session.start', {
-    sources: { ...sourcesFor(cameraId), cameras },
+    sources: { ...sourcesFor(cameraId), cameras, ...sources },
     layout: layoutFor(layoutPreset),
     output: {
       recordEnabled: true,
@@ -397,6 +511,21 @@ function decodeVideo(path, filter) {
   )
   assert.equal(decoded.status, 0, `ffmpeg could not read ${path}: ${decoded.stderr}`)
   return decoded.stdout
+}
+
+/** The recording's sound from time 0, one channel of float samples. */
+function decodeSound(path) {
+  const decoded = spawnSync(
+    ffmpegPath,
+    ['-hide_banner', '-loglevel', 'error', '-i', path, '-map', '0:a:0'].concat(
+      ['-af', 'aresample=48000:async=1:first_pts=0', '-ac', '1'],
+      ['-f', 'f32le', 'pipe:1']
+    ),
+    { maxBuffer: 256 * 1024 * 1024 }
+  )
+  assert.equal(decoded.status, 0, `ffmpeg could not read ${path}: ${decoded.stderr}`)
+  const bytes = decoded.stdout
+  return new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length))
 }
 
 function sourcesFor(cameraId) {

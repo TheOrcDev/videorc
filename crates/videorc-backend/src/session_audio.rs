@@ -2061,6 +2061,14 @@ impl InitialAudioSource {
             source: InitialInput::Warm(source),
         }
     }
+    /// The microphone's frames as they are captured, once. It stays open while
+    /// `self` does.
+    pub(crate) fn take_frames(&mut self) -> Option<mpsc::Receiver<AudioFrame>> {
+        match &mut self.source {
+            InitialInput::Warm(source) => source.receiver.take(),
+            InitialInput::Owned { producer, .. } => producer.receiver.take(),
+        }
+    }
     pub fn owned_producer_count(&self) -> u64 {
         match &self.source {
             InitialInput::Owned { .. } => 1,

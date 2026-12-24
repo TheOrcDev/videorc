@@ -6675,6 +6675,14 @@ fn run_numbered_fixture_preview(
 ) {
     let (width, height) = fixture_dimensions(&config);
     let renderer = crate::camera_fixture::NumberedFixtureRenderer::new(number, width, height);
+    if let Some(delay) = crate::camera_fixture::fixture_delay(number) {
+        let every = Duration::from_secs(1) / config.video.fps.clamp(1, 120);
+        std::thread::sleep(crate::camera_fixture::before_first_clapping_frame(
+            Instant::now(),
+            delay,
+            every,
+        ));
+    }
     run_fixture_frames(
         &config,
         &shared,
@@ -6682,7 +6690,15 @@ fn run_numbered_fixture_preview(
         &startup_tx,
         renderer.frame_len(),
         format!("Fixture camera {number} (plan 279 M2b)"),
-        |_, frame, buffer| renderer.render_into(frame, buffer),
+        |_, frame, buffer| {
+            renderer.render_into(frame, buffer);
+            // Plan 279 M8: the hands, as they were `delay` ago.
+            if let Some(delay) = crate::camera_fixture::fixture_delay(number)
+                && let Some(shown) = Instant::now().checked_sub(delay)
+            {
+                renderer.clap_into(crate::camera_fixture::since_clap(shown), buffer);
+            }
+        },
     );
 }
 
