@@ -256,7 +256,10 @@ Re-verified on `d19eb914e`.
   fails (Linux `VIDIOC_STREAMON` `ENOSPC`; a Windows dshow or Media
   Foundation start error; a macOS session that delivers nothing within its
   warm-up) is retried one tier down, then two; the existing step-down
-  (`capture_health.rs:543`) covers a camera that slows later.
+  (`capture_health.rs:543`) covers a camera that slows later. On macOS, a
+  main or on-air camera that gets no pictures on a full port is left alone
+  with today's capture recovery; the warm-up step-down and pause apply
+  only to ready off-air cameras on shared USB 1/2 ports.
 - **Say so.** Studio status and Settings → Cameras: "Camera 3 shares a USB
   port's bandwidth with Camera 1, so it runs at 720p. Plug it into another
   port for full quality." Never a toast per retry; one line per camera.
