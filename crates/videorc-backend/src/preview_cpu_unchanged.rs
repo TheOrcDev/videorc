@@ -29,8 +29,10 @@ use crate::preview_cpu_readback::ReadbackFrame;
 use crate::preview_cpu_ring::CompositorFrame;
 
 /// The longest the app goes without a picture. Under the compositor's own
-/// heartbeat (1 s), so that each of those is written and the two never add up
-/// to a gap the presenting watch would count twice.
+/// heartbeat (1 s), so that each of those is written. When the compositor goes
+/// quiet right after a picture that was held here, the writer writes that one
+/// at this deadline ([`UnchangedPictures::rewrite_at`]), so the two never add
+/// up to a gap the presenting watch would count twice.
 const UNCHANGED_REFRESH: Duration = Duration::from_millis(900);
 
 /// The most one held picture may account for: a longer wait for the next one
@@ -141,6 +143,20 @@ impl UnchangedPictures {
             at: now,
         });
         self.last_seen = Some((now, self.held_total.get()));
+    }
+
+    /// When the last picture written has to be followed by another, changed or
+    /// not.
+    pub(crate) fn rewrite_at(&self) -> Option<Instant> {
+        self.last.as_ref().map(|last| last.at + UNCHANGED_REFRESH)
+    }
+
+    /// Until when the last picture seen is known to be what the program looks
+    /// like: when it was seen, plus the time the compositor has held it on
+    /// purpose since. A compositor that stalls adds nothing.
+    pub(crate) fn known_current_until(&self, now: Instant) -> Option<Instant> {
+        let (at, total) = self.last_seen?;
+        Some(now.min(at + self.held_total.get().saturating_sub(total)))
     }
 
     /// What the app may take off its gap between two pictures, in all; `None`
@@ -274,6 +290,22 @@ mod tests {
             unchanged.written(compositor(7), 1, SCENE, now);
         }
         assert_eq!(written, 10);
+    }
+
+    #[test]
+    fn only_the_compositors_own_hold_keeps_a_picture_current() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let total = HeldTotal::default();
+        let mut unchanged = UnchangedPictures::enabled_for_test(total.clone());
+        assert_eq!(unchanged.rewrite_at(), None);
+        unchanged.written(compositor(7), 1, SCENE, t0);
+        assert!(unchanged.hold(&compositor(7), 1, || SCENE, at(33)));
+        assert_eq!(unchanged.rewrite_at(), Some(at(900)), "from the last write");
+        assert_eq!(unchanged.known_current_until(at(900)), Some(at(33)));
+        total.add(Duration::from_millis(800));
+        assert_eq!(unchanged.known_current_until(at(900)), Some(at(833)));
+        assert_eq!(unchanged.known_current_until(at(500)), Some(at(500)));
     }
 
     #[test]

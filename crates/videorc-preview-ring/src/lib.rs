@@ -209,6 +209,9 @@ const AT_TOTAL_BYTES: usize = 112;
 /// before `wl_buffer.release` or X11 server before `ShmCompletion`). Bit `s`
 /// set means `RingWriter::begin` must not overwrite slot `s`.
 const AT_PINNED_SLOTS: usize = 120;
+/// The newest source sequence whose picture is the latest frame's, and so was
+/// not written again; 0 for none, as an older writer leaves it.
+const AT_HELD_SEQUENCE: usize = 128;
 // Slot descriptor offsets (bytes, from the descriptor's start).
 const SLOT_STATE: usize = 0;
 const SLOT_FRAME_ID: usize = 8;
@@ -437,6 +440,14 @@ impl RingWriter {
         self.layout.u64_at(AT_PINNED_SLOTS).load(Ordering::SeqCst)
     }
 
+    /// The source drew `source_sequence` and it looks like the latest frame,
+    /// so it is not written: the reader already shows it.
+    pub fn note_held(&self, source_sequence: u64) {
+        self.layout
+            .u64_at(AT_HELD_SEQUENCE)
+            .store(source_sequence, Ordering::SeqCst);
+    }
+
     /// Picks a slot that is neither the latest, leased, nor display-pinned and
     /// marks it writing. `None` when every other slot is busy (counted as
     /// skipped); with three slots (or four when a zero-copy presenter pins up
@@ -582,6 +593,8 @@ impl SlotWrite<'_> {
         layout
             .slot_u32(self.slot, SLOT_STATE)
             .store(SLOT_STATE_READY, Ordering::SeqCst);
+        // Before the new latest frame, which nothing was held for yet.
+        layout.u64_at(AT_HELD_SEQUENCE).store(0, Ordering::SeqCst);
         layout
             .u32_at(AT_LATEST_SLOT)
             .store(self.slot, Ordering::SeqCst);
@@ -638,6 +651,16 @@ impl RingReader {
         self.layout
             .u64_at(AT_FRAMES_WRITTEN)
             .load(Ordering::Relaxed)
+    }
+
+    /// The newest source sequence that frame `frame_id` still stands for: the
+    /// writer left out every one since, as they looked the same. `None` when
+    /// it left out none, or when a newer frame is there to show.
+    pub fn held_sequence(&self, frame_id: u64) -> Option<u64> {
+        // Read before the latest frame's id: a value of the next frame's then
+        // comes with its id too, and is refused.
+        let held = self.layout.u64_at(AT_HELD_SEQUENCE).load(Ordering::SeqCst);
+        (held != 0 && self.latest_frame_id() == frame_id).then_some(held)
     }
 
     /// Linux: the memory file's descriptor, for a consumer that hands the
@@ -1034,6 +1057,22 @@ mod tests {
             drop(leased);
             assert_eq!(writer.reader_lease(), 0);
             assert_eq!(writer.frames_written(), 1);
+        }
+
+        #[test]
+        fn a_held_sequence_belongs_to_the_latest_frame_only() {
+            let mut writer = RingWriter::create(41, 4, 4, 3).unwrap();
+            let reader = RingReader::open(writer.handle()).unwrap();
+            let first = writer.begin().unwrap().publish(900, 0);
+            assert_eq!(reader.held_sequence(first), None);
+            writer.note_held(927);
+            assert_eq!(reader.held_sequence(first), Some(927));
+            let second = writer.begin().unwrap().publish(928, 0);
+            assert_eq!(reader.held_sequence(first), None, "a newer one is there");
+            assert_eq!(reader.held_sequence(second), None);
+            writer.note_held(929);
+            assert_eq!(reader.held_sequence(first), None);
+            assert_eq!(reader.held_sequence(second), Some(929));
         }
 
         #[test]

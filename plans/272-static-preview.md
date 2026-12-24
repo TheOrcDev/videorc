@@ -91,7 +91,9 @@ Backend alone (no app), same PC and release build, Clips on, an empty 1080p30 sc
 
 What is left of the thread is mostly the comparison, about 1% of a core for 1080p. A moving picture pays at most that, and less the earlier in the frame it differs.
 
-`previewCompositorFrameLag` counts the pictures left out, so it can read up to about 27 on a still screen. Nothing judges it on this route.
+A picture left out is no lag. The writer notes in the ring's header the newest frame its latest picture still stands for, and the app measures `previewCompositorFrameLag` from there. Without it the CPU compositor's route read up to 27 on a still screen, and Health says "App busy" from 3.
+
+The two holds never add up. When the compositor goes quiet right after a picture the writer left out, the writer writes that one at its own 900 ms, dated by the time the compositor has held it on purpose; without that the app could wait 1.85 s.
 
 ## Proposed acceptance and rollback
 

@@ -589,6 +589,8 @@ struct Writer {
     last_readback: Option<FramePublication>,
     /// The last picture written: the same one again is not (plan 272).
     unchanged: UnchangedPictures,
+    /// `last_frame` was not written: it looks like the picture before it.
+    last_frame_held: bool,
     #[cfg(test)]
     fail_replace: bool,
 }
@@ -732,6 +734,7 @@ impl Writer {
             generation: 0,
             readback,
             last_readback: None,
+            last_frame_held: false,
             unchanged: options.unchanged,
             #[cfg(test)]
             fail_replace: false,
@@ -860,11 +863,22 @@ impl Writer {
 
     fn run(mut self) {
         while !self.shared.stop.load(Ordering::Acquire) {
-            self.tick(Instant::now());
-            let timeout = self.resize_settle_at.map_or(IDLE_WAIT, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
-            self.shared.wait_tick(timeout);
+            let now = Instant::now();
+            self.tick(now);
+            // A deadline that passed was tried by this tick.
+            let rewrite_at = self
+                .unchanged
+                .rewrite_at()
+                .filter(|deadline| self.last_frame_held && *deadline > now);
+            let timeout = self
+                .resize_settle_at
+                .into_iter()
+                .chain(rewrite_at)
+                .min()
+                .map_or(IDLE_WAIT, |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+            self.shared.wait_tick(timeout.min(IDLE_WAIT));
         }
         // The drop of the ring retires it, which wakes a waiting reader.
     }
@@ -962,7 +976,15 @@ impl Writer {
         };
         let (width, height) = (ring.info().width, ring.info().height);
         let generation = ring.info().generation;
-        if previous.is_some_and(|last| last.ring_generation == Some(generation)) {
+        // The compositor may have gone quiet on a picture that was held here:
+        // the app then gets that one, so the two waits don't add up.
+        let rewrite = previous.is_some()
+            && self.last_frame_held
+            && self
+                .unchanged
+                .rewrite_at()
+                .is_some_and(|deadline| now >= deadline);
+        if !rewrite && previous.is_some_and(|last| last.ring_generation == Some(generation)) {
             self.shared
                 .counters
                 .frames_idle
@@ -970,7 +992,7 @@ impl Writer {
             return;
         }
         let previous_evidence = previous.and_then(|last| last.evidence);
-        let captured_at_micros = previous_evidence.map_or_else(
+        let mut frame_captured_at = previous_evidence.map_or_else(
             || {
                 captured_at_micros(
                     frame
@@ -981,6 +1003,11 @@ impl Writer {
             },
             |evidence| evidence.captured_at_micros,
         );
+        if rewrite && let Some(at) = self.unchanged.known_current_until(now) {
+            frame_captured_at = frame_captured_at.max(captured_at_micros(at));
+        }
+        let captured_at_micros = frame_captured_at;
+        let mut scene_asked = previous_evidence.is_some();
         let mut scene_revision = previous_evidence.and_then(|evidence| evidence.scene_revision);
         // Only a CPU frame's bytes can be compared here.
         let picture = can_scale.then(|| Picture::Compositor(frame.clone()));
@@ -990,7 +1017,8 @@ impl Writer {
                 picture,
                 generation,
                 || {
-                    if previous_evidence.is_none() {
+                    if !scene_asked {
+                        scene_asked = true;
                         scene_revision = scene_of
                             .as_mut()
                             .and_then(|scene_of| scene_of(frame.sequence));
@@ -1000,6 +1028,8 @@ impl Writer {
                 now,
             );
             if held {
+                ring.note_held(frame.sequence);
+                self.last_frame_held = true;
                 self.last_frame = Some(FramePublication {
                     id: frame.sequence,
                     ring_generation: Some(generation),
@@ -1044,7 +1074,7 @@ impl Writer {
             return;
         }
         let convert_us = started.elapsed().as_micros() as u64;
-        if previous_evidence.is_none() && scene_revision.is_none() {
+        if !scene_asked {
             scene_revision = self
                 .scene_of
                 .as_mut()
@@ -1057,6 +1087,7 @@ impl Writer {
             .max(self.unchanged.held_total_ms().unwrap_or(0));
         slot.set_held_total_ms(held_total_ms);
         slot.publish_with_scene(frame.sequence, captured_at_micros, scene_revision);
+        self.last_frame_held = false;
         if let Some(picture) = picture {
             self.unchanged
                 .written(picture, generation, scene_revision, now);
@@ -2560,6 +2591,82 @@ mod tests {
         read_back(42, true);
         wait_until("live sources", &|status| status.frames_written == 5);
         assert_eq!(reader.lease_latest().unwrap().source_live, Some(true));
+    }
+
+    /// The compositor goes quiet right after a picture that was held here: the
+    /// app gets that one 900 ms after the last, not at the compositor's next
+    /// heartbeat up to 1.9 s later. Ticked by hand, so no clock decides.
+    #[test]
+    fn a_picture_held_before_the_compositor_went_quiet_is_written_in_time() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The ring's clock starts with its first use on Windows.
+        videorc_preview_ring::now_micros();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
+        let publish = |sequence, ms| {
+            store.lock().unwrap().publish(
+                sequence,
+                8,
+                4,
+                CompositorPixelFormat::yuv420p_cpu_buffer(),
+                at(ms),
+                vec![128; i420_len(8, 4)],
+            );
+        };
+        let held_total = HeldTotal::default();
+        let picker_store = store.clone();
+        let mut writer = Writer::new(
+            Arc::new(Shared::default()),
+            Box::new(move || Some(picker_store.clone())),
+            Some(Box::new(|_| Some(5000))),
+            None,
+            WriterOptions {
+                viewport_scaling: false,
+                unchanged: UnchangedPictures::enabled_for_test(held_total.clone()),
+            },
+        );
+        writer.generation = 700;
+        publish(1, 0);
+        writer.tick(at(0));
+        let reader = videorc_preview_ring::RingReader::open(writer.ring.as_ref().unwrap().handle())
+            .expect("the ring");
+        assert_eq!(reader.latest_frame_id(), 1);
+        assert_eq!(reader.held_sequence(1), None);
+
+        publish(2, 100);
+        writer.tick(at(100));
+        assert_eq!(reader.latest_frame_id(), 1, "the app has it already");
+        assert_eq!(reader.held_sequence(1), Some(2));
+        writer.tick(at(899));
+        assert_eq!(reader.latest_frame_id(), 1);
+
+        // The compositor holds frame 2 from here on, and counts it.
+        held_total.add(Duration::from_millis(800));
+        // Its stamp is an age, so 900 ms has to be in the past.
+        std::thread::sleep(at(900).saturating_duration_since(Instant::now()));
+        writer.tick(at(900));
+        assert_eq!(reader.latest_frame_id(), 2);
+        let lease = reader.lease_latest().unwrap();
+        assert_eq!(lease.source_sequence, 2);
+        assert_eq!(lease.scene_revision, Some(5000));
+        let age_ms = (videorc_preview_ring::now_micros() - lease.captured_at_micros) / 1000;
+        let since = at(900).elapsed().as_millis() as u64;
+        assert!(
+            age_ms.abs_diff(since) < 400,
+            "right until 900 ms, so aged from there: {age_ms} ms, not {since}"
+        );
+        drop(lease);
+
+        // Written once; the compositor's own heartbeat is next.
+        writer.tick(at(1_800));
+        writer.tick(at(1_849));
+        assert_eq!(reader.latest_frame_id(), 2);
+        publish(3, 1_850);
+        writer.tick(at(1_850));
+        assert_eq!(reader.latest_frame_id(), 3);
     }
 
     /// Plan 260 D17/R2: during a Windows D3D11 session the compositor's
