@@ -3198,6 +3198,107 @@ echo "videorc-iso-in=0" >&2"#;
         }
     }
 
+    /// The sound a file waits for comes only after a Stop. When Combined's FFmpeg
+    /// ended by itself, the audio bus is gone and the file is kept without it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_waits_for_sound_only_after_a_stop() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = SourceIsoFile::camera(0);
+        for stopped in [false, true] {
+            let state = test_state();
+            let params = base_params();
+            let id = format!("iso-end-{}", uuid::Uuid::new_v4());
+            let directory = std::env::temp_dir().join(&id);
+            std::fs::create_dir(&directory).unwrap();
+            let captured = directory.join("captured.mkv");
+            let kept = directory.join("kept.mkv");
+            std::fs::write(&captured, b"media").unwrap();
+            let ffprobe = directory.join("ffprobe");
+            let answer = r#"{"format":{"duration":"9.0"}}"#;
+            std::fs::write(&ffprobe, format!("#!/bin/sh\necho '{answer}'\n")).unwrap();
+            std::fs::set_permissions(&ffprobe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let row = file.session_id(&id);
+            state
+                .database
+                .create_session(&crate::storage::NewSession {
+                    id: row.clone(),
+                    title: "Camera".into(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    mode: "record".into(),
+                    output_path: Some(captured.display().to_string()),
+                    container: Some("mkv".into()),
+                    stream_preset: None,
+                    sources: params.sources.clone(),
+                    layout: params.layout.clone(),
+                    output: params.output.clone(),
+                })
+                .unwrap();
+            state
+                .database
+                .set_session_take_role(&row, &id, "camera")
+                .unwrap();
+            let sound = iso_audio_fifo_path(&id, file);
+            crate::fifo::create_audio_new(&sound).unwrap();
+            // The bus has ended: nobody offers this tap a sample.
+            let taps = Arc::new(SourceAudioTaps {
+                microphones: vec![SourceAudioTap::spawn(sound.clone(), file.slug())],
+                system: None,
+            });
+            let muxer = tokio::process::Command::new("cat")
+                .arg(&sound)
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let writer = SourceIsoWriter {
+                file,
+                subject: "Camera".into(),
+                name: "Camera".into(),
+                own_camera: None,
+                mkv_path: captured.clone(),
+                intended_mkv_path: kept.clone(),
+                video_fifo: directory.join("video"),
+                video_fifo_owned: false,
+                audio_fifo: Some(sound),
+                bridge: None,
+                #[cfg(target_os = "linux")]
+                linux: None,
+                pid: muxer.id().unwrap(),
+                child: Some(muxer),
+                stderr_task: None,
+                reader_resume_task: None,
+            };
+            let origin = Instant::now();
+            let set = |at: Instant| Arc::new(std::sync::OnceLock::from(at));
+            let role = supervise_role(
+                writer,
+                &state,
+                &id,
+                taps,
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                match stopped {
+                    true => set(origin + Duration::from_secs(1)),
+                    false => Arc::default(),
+                },
+                set(origin),
+                30,
+                0,
+                &directory.join("ffmpeg").display().to_string(),
+            )
+            .await
+            .unwrap();
+            if stopped {
+                let failure = role.outcome.unwrap_err();
+                assert!(failure.starts_with("Audio bus ended"), "{failure}");
+            } else {
+                assert_eq!(role.outcome, Ok(()));
+            }
+            assert_eq!((captured.exists(), kept.exists()), (stopped, !stopped));
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn source_iso_second_tap_creation_failure_retires_first_without_deleting_collision() {
