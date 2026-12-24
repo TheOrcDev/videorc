@@ -14568,7 +14568,7 @@ mod mix_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn source_iso_audio_artifact_fixture() {
         use crate::source_iso::{
-            RecordingRole, SourceIsoPlan, prepare_source_audio_taps, role_audio_fifo,
+            RecordingRole, SourceIsoFile, SourceIsoPlan, prepare_source_audio_taps, role_audio_fifo,
         };
         // Mirrored in scripts/smoke-separate-source-fixture.mjs.
         const MICROPHONE_HZ: f64 = 440.0;
@@ -14602,12 +14602,7 @@ mod mix_tests {
             Some(evidence.clone()),
         )
         .await;
-        let plan =
-            SourceIsoPlan::from_settings(&crate::protocol::SeparateSourceRecordingsSettings {
-                enabled: true,
-                keep_combined: true,
-            })
-            .unwrap();
+        let plan = SourceIsoPlan::of_cameras(true, &["Face", "Desk"]);
         let session_id = format!("audio-fixture-{}", uuid::Uuid::new_v4());
         let taps = Arc::new(prepare_source_audio_taps(&session_id, &plan).unwrap());
         assert_eq!(
@@ -14616,9 +14611,10 @@ mod mix_tests {
             "the Combined muxer reads the bus FIFO, never a tap"
         );
         // Read exactly where each ISO muxer reads.
-        let readers = [RecordingRole::Screen, RecordingRole::Camera].map(|role| {
-            let path = role_audio_fifo(&taps, role)
-                .unwrap_or_else(|| panic!("the {role:?} muxer has no audio input"));
+        let files: [SourceIsoFile; 3] = plan.files().collect::<Vec<_>>().try_into().unwrap();
+        let readers = files.map(|file| {
+            let path = role_audio_fifo(&taps, file)
+                .unwrap_or_else(|| panic!("the {file:?} muxer has no audio input"));
             (path.clone(), spawn_fifo_reader(path).0)
         });
         // Armed before the epoch, as the start path does: the taps see every
@@ -14637,11 +14633,12 @@ mod mix_tests {
         bus.session.attach_system(producer).await.unwrap();
         bus.wait_for_frames(FRAMES).await;
         let (combined, status) = bus.finish();
-        let (microphone_report, system_report) = taps.close_all();
-        let [(screen_path, screen), (camera_path, camera)] =
-            readers.map(|(path, reader)| (path, reader.join().unwrap()));
-        let _ = crate::fifo::cleanup(&screen_path);
-        let _ = crate::fifo::cleanup(&camera_path);
+        let (microphone_reports, system_report) = taps.close_all();
+        let [screen, camera, second_camera] = readers.map(|(path, reader)| {
+            let bytes = reader.join().unwrap();
+            let _ = crate::fifo::cleanup(&path);
+            bytes
+        });
         if let Some(directory) =
             std::env::var_os("VIDEORC_SOURCE_ISO_ARTIFACT_DIR").map(PathBuf::from)
         {
@@ -14650,10 +14647,13 @@ mod mix_tests {
                 ("combined", &combined),
                 ("screen", &screen),
                 ("camera", &camera),
+                ("camera-2", &second_camera),
             ] {
                 std::fs::write(directory.join(format!("audio-{role}.f32le")), bytes).unwrap();
             }
         }
+        // Plan 279 M7: every Camera file carries the same microphone.
+        assert!(camera == second_camera, "the second Camera file's sound");
         let (combined, screen, camera) = (decode(&combined), decode(&screen), decode(&camera));
         struct FailureTrace<'a> {
             observation: &'a Arc<std::sync::Mutex<MixTestObservation>>,
@@ -14698,10 +14698,10 @@ mod mix_tests {
                 })).unwrap()).unwrap();
             }
         }
-        assert_eq!(
-            microphone_report.map(|report| report.dropped_chunks),
-            Some(0)
-        );
+        assert_eq!(microphone_reports.len(), 2);
+        for report in &microphone_reports {
+            assert_eq!(report.dropped_chunks, 0);
+        }
         assert_eq!(system_report.map(|report| report.dropped_chunks), Some(0));
         assert!(
             combined.len() >= FRAMES * 2,
@@ -14861,12 +14861,7 @@ mod mix_tests {
             system_options(),
         )
         .await;
-        let plan =
-            SourceIsoPlan::from_settings(&crate::protocol::SeparateSourceRecordingsSettings {
-                enabled: true,
-                keep_combined: true,
-            })
-            .unwrap();
+        let plan = SourceIsoPlan::of_cameras(true, &["Face", "Desk"]);
         let session_id = format!("soundboard-fixture-{}", uuid::Uuid::new_v4());
         let taps = Arc::new(prepare_source_audio_taps(&session_id, &plan).unwrap());
         let readers = [RecordingRole::Screen, RecordingRole::Camera].map(|role| {
@@ -14941,7 +14936,8 @@ mod mix_tests {
                 .await,
             SoundPlacement::MonitorOnly
         );
-        let (microphone_report, system_report) = taps.close_all();
+        let (microphone_reports, system_report) = taps.close_all();
+        let microphone_report = Some(microphone_reports[0]);
         let [(screen_path, screen), (camera_path, camera)] =
             readers.map(|(path, reader)| (path, reader.join().unwrap()));
         let _ = crate::fifo::cleanup(&screen_path);

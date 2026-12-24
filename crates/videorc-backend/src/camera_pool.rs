@@ -523,6 +523,78 @@ impl CameraPool {
             .background(camera_id, layout.camera_background.as_ref())
     }
 
+    pub(crate) fn ready_ids(&self) -> Vec<String> {
+        let pool = self.lock();
+        pool.ready.iter().map(|key| key.id.clone()).collect()
+    }
+
+    pub(crate) fn name_of(&self, camera_id: &str) -> Option<String> {
+        self.lock()
+            .names
+            .get(camera_id)
+            .filter(|name| !name.is_empty())
+            .cloned()
+    }
+
+    /// The id a camera's frames carry and their size, while it delivers.
+    pub(crate) async fn delivering(&self, camera_id: &str) -> Option<(String, (u32, u32))> {
+        let (key, camera) = self.running_entry(camera_id).await.ok()?;
+        let size = crate::preview_camera::camera_entry_view(&camera)
+            .await
+            .frame_size?;
+        Some((key.id, size))
+    }
+
+    pub(crate) fn is_ready(&self, camera_id: &str) -> bool {
+        self.lock().ready.iter().any(|key| key.id == camera_id)
+    }
+
+    /// Whether the camera's own setting mirrors it, for a picture no layout
+    /// describes.
+    pub(crate) fn mirror_of(&self, camera_id: &str) -> bool {
+        self.lock().layout_for(camera_id).camera_mirror
+    }
+
+    #[cfg(test)]
+    /// The numbered fixture cameras `numbers` as the ready list, once they all
+    /// deliver.
+    pub(crate) async fn test_run_fixtures(state: &AppState, numbers: &[usize]) {
+        use crate::camera_fixture::numbered_fixture_device_id;
+        let cameras = numbers
+            .iter()
+            .map(|&number| ReadyCamera {
+                camera_id: numbered_fixture_device_id(number),
+                background: None,
+                mirror: false,
+            })
+            .collect();
+        let video = VideoSettings {
+            preset: crate::protocol::VideoPreset::Custom,
+            width: 320,
+            height: 180,
+            fps: 30,
+            bitrate_kbps: 1000,
+        };
+        let params = CamerasReadySetParams {
+            cameras,
+            video,
+            ffmpeg_path: Some("ffmpeg".to_string()),
+        };
+        set_ready_cameras(state, params).await.unwrap();
+        for _ in 0..200 {
+            let mut waiting = false;
+            for &number in numbers {
+                let camera_id = numbered_fixture_device_id(number);
+                waiting |= state.cameras.delivering(&camera_id).await.is_none();
+            }
+            if !waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the fixture cameras {numbers:?} did not start");
+    }
+
     #[cfg(test)]
     pub(crate) fn test_alias(&self, one: &str, other: &str) {
         self.lock()
@@ -2419,6 +2491,7 @@ mod tests {
             canvas: None,
             unplugged: false,
             frame_age,
+            frame_size: None,
             live_for: Some(Duration::from_secs(60)),
             lent_to_talk_show: false,
         }
