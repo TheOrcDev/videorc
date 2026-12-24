@@ -345,6 +345,20 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
   const takes = []
   let clipEnds = null
   let light = null
+  let backend = null
+  // Clips is on by default, keeps the backend drawing on every page and starts
+  // by itself some seconds after the first picture: a test window's run says
+  // which way it is. The ring's few seconds go with the profile.
+  const clips = async (armed) => {
+    await command('studio-replay-buffer', { armed, seconds: 10 })
+    const wanted = armed ? 'on' : 'off'
+    await until(
+      `Clips to be ${wanted}`,
+      async () => (await request(backend, 20000, 'replay.status', {})).state === wanted,
+      30000
+    )
+    await sleep(3000)
+  }
   try {
     await onlyShares(null)
     const place = testWindow ? TEST_WINDOW : stimulusWindowOptionsFromDisplayBounds(display)
@@ -382,16 +396,12 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     // The test window opened after the app: it lists its windows again only when
     // someone asks, a person by opening the Screen picker.
     if (testWindow) {
-      const ws = await connectBackend(app.connections['backend-ready'], 20000)
-      try {
-        await until('the test window to be listed', async () =>
-          (await request(ws, 20000, 'devices.list', {})).devices.some(
-            ({ id, status }) => id === sourceId && status === 'available'
-          )
+      backend = await connectBackend(app.connections['backend-ready'], 20000)
+      await until('the test window to be listed', async () =>
+        (await request(backend, 20000, 'devices.list', {})).devices.some(
+          ({ id, status }) => id === sourceId && status === 'available'
         )
-      } finally {
-        ws.close()
-      }
+      )
     }
     // The source before anything else: only then may a scene show something.
     await command('select-screen-device', { sourceId, settleMs: 0 })
@@ -420,11 +430,11 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
         skip: 'the dev app has no Screen Recording grant (System Settings, Privacy & Security, Screen & System Audio Recording)'
       }
     await onlyShares(sourceId)
-    if (way === 'cost') return await cost({ app, command, set, lights, state })
+    if (way === 'cost') return await cost({ app, command, clips, set, lights, state })
     if (way === 'look')
       return await look({
         command,
-        configure,
+        clips,
         set,
         lights,
         state,
@@ -439,7 +449,7 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       await set({ on: true })
       idle = await lights(15000)
     }
-    if (way === 'on') await followsAtRest({ command, configure, state, idle })
+    if (way === 'on') await followsElsewhere({ command, state, idle })
     if (!before && (await state()).lit)
       throw new Error(`${way}: the outline is lit before its turn`)
 
@@ -552,6 +562,7 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     }
   } finally {
     clearTimeout(clipEnds)
+    backend?.close()
     await light?.()
     await app.stop().catch((error) => console.error(`stopping the app: ${error?.message}`))
     // The test picture goes last: it covers the screen until nothing captures.
@@ -562,10 +573,11 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
 }
 
 /**
- * On another page the Preview rests and no compositor runs. The outline stays,
- * and still follows a changed layout.
+ * On another page the Preview rests, and without Clips no compositor runs. The
+ * outline stays, and still follows a changed layout. The layout changes the way
+ * a streamer changes it: a stored setup alone is not taken while Clips runs.
  */
-async function followsAtRest({ command, configure, state, idle }) {
+async function followsElsewhere({ command, state, idle }) {
   const spotOf = (now) => now?.status?.spots?.[0]?.covered
   const seen = (now) => `${now?.lit ? 'lit' : 'dark'} at ${JSON.stringify(spotOf(now) ?? null)}`
   await command('open-tab', { tab: 'library' })
@@ -575,7 +587,7 @@ async function followsAtRest({ command, configure, state, idle }) {
   if (!resting.lit || !samePlace(spotOf(resting), spotOf(idle)))
     throw new Error(`on: on another page the outline is ${seen(resting)}, it was ${seen(idle)}`)
   const corner = async (cameraCorner) => {
-    await configure({ layout: { cameraCorner } })
+    await command('studio-scene-layout', { patch: { cameraCorner } })
     let last = null
     return until('the outline to follow the camera', async () => {
       last = await state()
@@ -593,9 +605,12 @@ async function followsAtRest({ command, configure, state, idle }) {
   await sleep(1500)
 }
 
-/** A still window shared, outline off and on, in the Studio and elsewhere. */
-async function cost({ app, command, set, lights, state }) {
-  const PHASE_MS = 12000
+/**
+ * A still window shared, outline off and on, twice in turn: what a second "off"
+ * costs beside the first says how much of a difference is only noise.
+ */
+async function cost({ app, command, clips, set, lights, state }) {
+  const PHASE_MS = 10000
   const names = spawnSync('ps', ['-axo', 'pid=,comm='], { encoding: 'utf8' }).stdout.split('\n')
   const server = names.find((line) => line.endsWith('/WindowServer'))
   const pids = {
@@ -606,12 +621,15 @@ async function cost({ app, command, set, lights, state }) {
   const known = Object.entries(pids).filter(([, pid]) => Number.isSafeInteger(pid) && pid > 1)
   const rows = []
   let sharing = null
-  for (const [tab, on] of [
-    ['studio', false],
-    ['studio', true],
-    ['library', false],
-    ['library', true]
-  ]) {
+  const turns = [
+    [false, 'studio'],
+    [false, 'library'],
+    [true, 'studio']
+  ].flatMap(([armed, tab]) => [false, true, false, true].map((on) => [armed, tab, on]))
+  let running = null
+  for (const [armed, tab, on] of turns) {
+    if (armed !== running) await clips(armed)
+    running = armed
     await command('open-tab', { tab })
     await set({ on })
     if (on) await lights(15000)
@@ -624,7 +642,7 @@ async function cost({ app, command, set, lights, state }) {
       name,
       Number((((end[pid] - start[pid]) / (PHASE_MS / 1000)) * 100).toFixed(1))
     ])
-    rows.push({ tab, on, ...Object.fromEntries(share) })
+    rows.push({ clips: armed, tab, on, ...Object.fromEntries(share) })
   }
   const failures =
     sharing === 'none' ? [] : [`the outline's window says it can be shared: ${sharing}`]
@@ -637,7 +655,7 @@ async function cost({ app, command, set, lights, state }) {
  * other. Never a piece of the screen.
  */
 async function look(tools) {
-  const { command, set, lights, state, picture, outputDirectory, ffmpeg, ffprobe } = tools
+  const { command, clips, set, lights, state, picture, outputDirectory, ffmpeg, ffprobe } = tools
   const page = async (name) => {
     const { file } = await command('capture-page', { name })
     copyFileSync(file, join(outputDirectory, `${name}.png`))
@@ -699,7 +717,11 @@ async function look(tools) {
   await sleep(4500)
   const idle = await state()
   if (!idle.lit) failures.push('a look turned it off')
-  else await followsAtRest({ ...tools, idle })
+  else
+    for (const armed of [false, true]) {
+      await clips(armed)
+      await followsElsewhere({ ...tools, idle })
+    }
   await set({ on: false })
   await dark()
   await set({ look3: true })
@@ -766,7 +788,7 @@ async function main() {
   const dry = !testWindow && process.env.VIDEORC_BLIND_SPOTS_CAPTURE_DRY === '1'
   console.log(
     testWindow
-      ? 'nothing is recorded: a test window is shared'
+      ? 'no screen is captured and no file is kept: a test window is shared'
       : `${dry ? 'nothing is recorded' : `at most ${ways.length} clips of ${SLOW ? 'up to 30' : 'about six'} seconds, deleted once read`}: ${agreed} is ${screenId}, ${display.width}x${display.height}`
   )
   await buildWindowLister(outputDirectory)
@@ -781,7 +803,7 @@ async function main() {
       ffmpeg: process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg',
       ffprobe: process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
     }).catch((error) => {
-      if (!SLOW) throw error
+      if (!SLOW && !testWindow) throw error
       return { way, dry, pass: false, failures: [String(error?.message ?? error)] }
     })
     if (result.skip) {
