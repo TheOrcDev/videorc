@@ -4569,10 +4569,7 @@ async fn a_running_recording_keeps_its_screen_capture_to_itself() {
         });
         let studio = new_studio(&backend);
         studio.handle_event(ready()).await;
-        assert!(matches!(
-            studio.start_recording().await,
-            StartOutcome::Started { .. }
-        ));
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
         if off {
             studio
                 .update_capture_config(|config| {
