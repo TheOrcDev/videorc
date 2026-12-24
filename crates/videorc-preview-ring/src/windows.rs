@@ -12,6 +12,7 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
 };
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
     WaitForSingleObject,
@@ -209,10 +210,18 @@ pub(crate) fn open(handle: &RingHandle) -> Result<(Mapping, Wake), RingError> {
     ))
 }
 
+/// The performance counter: one clock for every process, where an `Instant`
+/// of this process's own start says nothing to the other side.
 pub(crate) fn now_micros() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_micros() as u64
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let frequency = *FREQUENCY.get_or_init(|| {
+        let mut frequency = 0;
+        // SAFETY: a valid out pointer. It never fails since Windows XP.
+        unsafe { QueryPerformanceFrequency(&mut frequency) };
+        frequency.max(1)
+    });
+    let mut ticks = 0;
+    // SAFETY: as above.
+    unsafe { QueryPerformanceCounter(&mut ticks) };
+    (i128::from(ticks) * 1_000_000 / i128::from(frequency)) as u64
 }
