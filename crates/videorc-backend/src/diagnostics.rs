@@ -3783,6 +3783,16 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_process_rows_read_own_working_set_and_count_an_ffmpeg_exe_child() {
+        fn windows_build() -> u32 {
+            let mut version = windows::Win32::System::SystemInformation::OSVERSIONINFOW::default();
+            version.dwOSVersionInfoSize = size_of_val(&version) as u32;
+            // SAFETY: a live local of the size it names.
+            let status =
+                unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+            assert!(status.is_ok());
+            version.dwBuildNumber
+        }
+
         let scratch_dir =
             std::env::temp_dir().join(format!("videorc-windows-sampler-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&scratch_dir).unwrap();
@@ -3812,7 +3822,13 @@ mod tests {
         // The light list, where this Windows has it, names both processes as
         // Toolhelp does.
         let toolhelp = list_windows_processes_toolhelp().expect("Toolhelp lists processes");
-        for listed in list_windows_processes_basic().iter().chain([&toolhelp]) {
+        let basic = list_windows_processes_basic();
+        // 24H2 got the list in an update; every later Windows has it.
+        assert!(
+            basic.is_some() || windows_build() <= 26_100,
+            "this Windows has the light list"
+        );
+        for listed in basic.iter().chain([&toolhelp]) {
             let entry = |pid| {
                 let found = listed.iter().find(|(listed, ..)| *listed == pid);
                 found.cloned().expect("listed")
