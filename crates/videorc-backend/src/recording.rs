@@ -15913,6 +15913,28 @@ async fn run_quality_check_when_idle(
     loop {
         sleep(idle_delay).await;
         let maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
+        // A check was once seen starting five minutes into what looked like a
+        // take (0.39.16), and nothing in the gate explains it. So the running
+        // session itself is asked too, and the log says which it was.
+        let (take_runs, clips_run) = {
+            let recording = state.recording.lock().await;
+            let replay_only = recording.as_ref().map(|active| active.replay_only);
+            (replay_only == Some(false), replay_only == Some(true))
+        };
+        if take_runs {
+            drop(maintenance);
+            state.emit_log(
+                "warn",
+                "The quality check's turn came while a recording or stream runs; it waits.",
+            );
+            continue;
+        }
+        if clips_run {
+            state.emit_log(
+                "info",
+                "The quality check runs beside the Clips buffer; nothing is recording or live.",
+            );
+        }
         let turn = run_quality_check_turn(
             &state,
             session_id.as_deref(),
@@ -41864,6 +41886,8 @@ mod tests {
         }
 
         let state = test_state();
+        // A take that holds no permit still keeps the check away.
+        *state.recording.lock().await = Some(test_active_recording_stub("take"));
         let job = RepairJob::pending(
             "quality-check-waits".to_string(),
             recording.display().to_string(),
@@ -41879,6 +41903,12 @@ mod tests {
             None,
             Duration::from_millis(10),
         ));
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(), 0, "a take runs");
+        // The Clips buffer alone does not.
+        let mut clips = test_active_recording_stub("clips");
+        clips.replay_only = true;
+        *state.recording.lock().await = Some(clips);
         until("the check runs", || count() == 1).await;
 
         let capture = timeout(
