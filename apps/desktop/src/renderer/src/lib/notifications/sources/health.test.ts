@@ -149,7 +149,13 @@ describe('health events as notifications (plan 250 S5)', () => {
       'warning',
       'open'
     ],
-    ['separate-source-recordings-shed', 'warn', 'separate-files-shed:live:file', 'warning', 'happened'],
+    [
+      'separate-source-recordings-shed',
+      'warn',
+      'separate-files-shed:live:file',
+      'warning',
+      'happened'
+    ],
     ['mic-silent', 'warn', 'microphone', 'warning', 'open'],
     ['mic-silent', 'error', 'microphone', 'urgent', 'open'],
     ['microphone-noise-reduction-silenced', 'warn', 'microphone-blip', 'news', 'happened'],
