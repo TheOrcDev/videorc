@@ -504,6 +504,9 @@ pub(crate) struct WindowsD3d11SceneLayerInput {
     pub(crate) transform: WindowsD3d11NormalizedTransform,
     pub(crate) crop: WindowsD3d11Crop,
     pub(crate) fit: WindowsD3d11SceneFit,
+    /// Which part of what Cover cuts stays in view, -1 to 1 on each axis
+    /// (`compositor::source_cover_pan`).
+    pub(crate) pan: [f32; 2],
     pub(crate) mirror_x: bool,
     pub(crate) mask: WindowsD3d11SceneMask,
     pub(crate) effects: WindowsD3d11LayerEffects,
@@ -675,7 +678,13 @@ pub(crate) fn build_windows_d3d11_scene_plan(
             planned_layers.push((input_order, plan_sprite_layer(layer, rect)));
             continue;
         }
-        let fit = source_fit(layer.source_dimensions, rect, layer.fit, layer.crop)?;
+        let fit = source_fit(
+            layer.source_dimensions,
+            rect,
+            layer.fit,
+            layer.crop,
+            layer.pan,
+        )?;
         planned_layers.push((
             input_order,
             WindowsD3d11PlannedLayer {
@@ -992,8 +1001,11 @@ fn source_fit(
     rect: WindowsD3d11PixelRect,
     fit: WindowsD3d11SceneFit,
     crop: WindowsD3d11Crop,
+    pan: [f32; 2],
 ) -> Result<SourceFit, WindowsD3d11CompositorError> {
     let crop = crop.normalized();
+    // The CPU and Metal paths' rule (`compositor::source_fit`).
+    let [pan_x, pan_y] = pan.map(|pan| (1.0 + finite_or_zero(pan).clamp(-1.0, 1.0)) / 2.0);
     let source_x = crop.left * source.width as f32;
     let source_y = crop.top * source.height as f32;
     let source_width = source.width as f32 * crop.kept_width();
@@ -1031,7 +1043,7 @@ fn source_fit(
             let (source_x, source_y, source_width, source_height) = if source_aspect > rect_aspect {
                 let fitted_width = source_height * rect_aspect;
                 (
-                    source_x + (source_width - fitted_width) / 2.0,
+                    source_x + (source_width - fitted_width) * pan_x,
                     source_y,
                     fitted_width,
                     source_height,
@@ -1040,7 +1052,7 @@ fn source_fit(
                 let fitted_height = source_width / rect_aspect;
                 (
                     source_x,
-                    source_y + (source_height - fitted_height) / 2.0,
+                    source_y + (source_height - fitted_height) * pan_y,
                     source_width,
                     fitted_height,
                 )
@@ -1064,6 +1076,7 @@ pub(crate) fn fit_for_parity_test(
     rect: crate::scene_geometry::SignedPixelRect,
     contain: bool,
     [left, top, right, bottom]: [f64; 4],
+    pan: (f64, f64),
 ) -> [f64; 8] {
     let fit = source_fit(
         WindowsD3d11OutputDimensions {
@@ -1087,6 +1100,7 @@ pub(crate) fn fit_for_parity_test(
             right: right as f32,
             bottom: bottom as f32,
         },
+        [pan.0 as f32, pan.1 as f32],
     )
     .expect("a fit");
     [
@@ -3655,6 +3669,7 @@ mod tests {
             transform: WindowsD3d11NormalizedTransform::full_canvas(),
             crop: WindowsD3d11Crop::none(),
             fit: WindowsD3d11SceneFit::Contain,
+            pan: [0.0; 2],
             mirror_x: false,
             mask: WindowsD3d11SceneMask::None,
             effects: WindowsD3d11LayerEffects::default(),

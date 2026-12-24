@@ -768,6 +768,7 @@ mod gpu_tests {
                 transform: WindowsD3d11NormalizedTransform::full_canvas(),
                 crop: WindowsD3d11Crop::none(),
                 fit: WindowsD3d11SceneFit::Cover,
+                pan: [0.0; 2],
                 mirror_x: false,
                 mask: WindowsD3d11SceneMask::None,
                 effects: WindowsD3d11LayerEffects::default(),
