@@ -384,6 +384,11 @@ fn names_source(id: &Option<String>) -> bool {
     id.as_deref().is_some_and(|id| !id.trim().is_empty())
 }
 
+/// The take has a Screen file.
+pub(crate) fn names_screen(sources: &crate::protocol::SourceSelection) -> bool {
+    names_source(&sources.screen_id) || names_source(&sources.window_id)
+}
+
 pub fn separate_settings(output: &OutputSettings) -> SeparateSourceRecordingsSettings {
     output.separate_source_recordings.unwrap_or_default()
 }
@@ -432,7 +437,7 @@ pub async fn armed_plan(
             });
         }
     }
-    let screen = names_source(&params.sources.screen_id) || names_source(&params.sources.window_id);
+    let screen = names_screen(&params.sources);
     if !screen && cameras.len() < 2 {
         bail!("{REFUSAL_MISSING_SCREEN}: {ELIGIBLE_SOURCES}");
     }

@@ -2535,15 +2535,17 @@ const ISO_SHED_LAG_HOLD: Duration = Duration::from_millis(500);
 struct IsoShedLagWatch {
     /// Since when the lag is over the line, and how long it was then.
     over: Option<(Instant, Duration)>,
+    /// A file went for this lag already.
+    asked: bool,
 }
 
 impl IsoShedLagWatch {
     /// True once the lag stayed above `ISO_SHED_LAG` for `ISO_SHED_LAG_HOLD`,
-    /// and again after each further hold. A lag that shrinks is an encoder that
-    /// is catching up: the file just shed was enough.
+    /// and again after each further hold. A lag that shrinks after a shed is an
+    /// encoder that is catching up: that file was enough.
     fn observe(&mut self, lag: Duration, now: Instant) -> bool {
         if lag <= ISO_SHED_LAG {
-            self.over = None;
+            *self = Self::default();
             return false;
         }
         let (since, before) = *self.over.get_or_insert((now, lag));
@@ -2551,7 +2553,9 @@ impl IsoShedLagWatch {
             return false;
         }
         self.over = Some((now, lag));
-        lag > before.mul_f64(0.9)
+        let enough = self.asked && lag <= before.mul_f64(0.9);
+        self.asked |= !enough;
+        !enough
     }
 }
 
@@ -3751,8 +3755,20 @@ struct RecordingStartBarrierState {
     released_at: Option<Instant>,
     /// Further cameras' files the computer has no encoder for.
     withdrawn: usize,
+    /// Why a leg could not start. The take has no start then, so the others
+    /// stop waiting and say the same.
+    failed: Option<String>,
     /// The take's epoch, set when the last leg is ready.
     epoch: Option<Arc<OnceLock<Instant>>>,
+}
+
+impl RecordingStartBarrierState {
+    fn ensure_none_failed(&self) -> Result<()> {
+        match &self.failed {
+            Some(error) => bail!("{error}"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Preparing the take's encoders, and what each further camera's adds: they
@@ -3846,13 +3862,14 @@ impl RecordingStartBarrier {
             .and_then(|member| member.role.checked_sub(source_iso_batch::CAMERA + 1))
             .zip(member);
         let Some((place, member)) = further else {
-            return open();
+            return open().inspect_err(|error| self.fail(error));
         };
         let first = self.participants - self.further_cameras() + place;
         let deadline = Instant::now() + self.preparation_deadline();
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             while state.stores.len() + state.withdrawn < first {
+                state.ensure_none_failed()?;
                 anyhow::ensure!(
                     !stop.load(Ordering::Acquire),
                     "Recording start barrier was cancelled"
@@ -3875,9 +3892,20 @@ impl RecordingStartBarrier {
                 self.changed.notify_all();
                 if let Err(error) = self.release_when_complete(&mut state) {
                     tracing::warn!(%error, "the take's other encoders could not start");
+                    state.failed.get_or_insert(format!("{error:#}"));
                 }
+            } else {
+                self.fail(error);
             }
         })
+    }
+
+    /// A leg can't start: the others must not wait for it.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    fn fail(&self, error: &anyhow::Error) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.failed.get_or_insert(format!("{error:#}"));
+        self.changed.notify_all();
     }
 
     /// Hands every leg its first frame once all of them are ready.
@@ -3960,11 +3988,16 @@ impl RecordingStartBarrier {
         state.stores.push(store);
         state.epoch.get_or_insert_with(|| epoch.clone());
         self.changed.notify_all();
-        self.release_when_complete(&mut state)?;
+        if let Err(error) = self.release_when_complete(&mut state) {
+            state.failed.get_or_insert(format!("{error:#}"));
+            self.changed.notify_all();
+            return Err(error);
+        }
         loop {
             if let Some(at) = state.released_at {
                 return Ok((at, state.frames[index].take()));
             }
+            state.ensure_none_failed()?;
             anyhow::ensure!(
                 !stop.load(Ordering::Acquire),
                 "Recording start barrier was cancelled"
@@ -14295,6 +14328,10 @@ mod tests {
         assert!(!watch.observe(Duration::from_millis(600), shed_at + ISO_SHED_LAG_HOLD));
         // It was not: the lag stays where it is.
         assert!(watch.observe(Duration::from_millis(600), shed_at + ISO_SHED_LAG_HOLD * 2));
+        // A spike that settles above the line is pressure from the start.
+        let mut settles = IsoShedLagWatch::default();
+        assert!(!settles.observe(Duration::from_millis(500), start));
+        assert!(settles.observe(Duration::from_millis(440), start + ISO_SHED_LAG_HOLD));
         // Exactly 250 ms is not over the line.
         let mut edge = IsoShedLagWatch::default();
         assert!(!edge.observe(ISO_SHED_LAG, start));
@@ -16003,6 +16040,47 @@ mod tests {
         assert!(!iso.batches.refused(source_iso_batch::CAMERA));
         // It never recorded, so it is no shed.
         assert_eq!(iso.batches.shed_frames(source_iso_batch::CAMERA + 1), None);
+    }
+
+    /// A leg that can't start ends the wait of the others at once, with its own
+    /// words, wherever it is in the order.
+    #[test]
+    fn a_leg_that_cannot_start_ends_the_wait_of_the_others() {
+        let make_store = || Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
+        let leg = |number| crate::compositor::SourceIsoCameraLeg {
+            camera_id: format!("camera:{number}"),
+            size: (4, 4),
+        };
+        for failing in 0..4 {
+            let combined = make_store();
+            let iso = CompositorSourceIsoFrameStores::new(true, vec![leg(1), leg(2)]);
+            let stores = [combined.clone(), iso.screen.clone()]
+                .into_iter()
+                .chain(iso.cameras.iter().map(|camera| camera.store.clone()));
+            let barrier = RecordingStartBarrier::new(4, Some(combined), 30, 0, Some(iso.clone()));
+            let started_at = Instant::now();
+            let workers: Vec<_> = stores
+                .enumerate()
+                .map(|(place, store)| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || -> Result<()> {
+                        let stop = AtomicBool::new(false);
+                        let member = barrier.member_for(Some(&store));
+                        barrier.open_encoder(member.as_ref(), &stop, || {
+                            anyhow::ensure!(place != failing, "the driver is gone");
+                            Ok(())
+                        })?;
+                        barrier.prepared(Some(store), &Arc::new(OnceLock::new()), &stop)?;
+                        Ok(())
+                    })
+                })
+                .collect();
+            for worker in workers {
+                let error = worker.join().unwrap().expect_err("the take cannot start");
+                assert_eq!(error.to_string(), "the driver is gone");
+            }
+            assert!(started_at.elapsed() < Duration::from_secs(2));
+        }
     }
 
     #[test]

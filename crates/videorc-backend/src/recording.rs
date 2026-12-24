@@ -20345,8 +20345,7 @@ async fn prepare_source_iso_selected_capture(
             }
         },
         async {
-            let named = params.sources.screen_id.is_some() || params.sources.window_id.is_some();
-            if !named {
+            if !crate::source_iso::names_screen(&params.sources) {
                 return None;
             }
             Some(ensure_selected_preview_screen_live(state, params, ffmpeg_path).await)

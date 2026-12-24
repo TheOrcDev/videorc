@@ -358,7 +358,7 @@ impl CameraPool {
 
     /// Whether two ids name one physical camera.
     pub fn same_camera(&self, one: &str, other: &str) -> bool {
-        self.lock().same_camera(one, other)
+        one == other || self.lock().same_camera(one, other)
     }
 
     /// The entry a start of `key` runs on: its own when it is open, the main
@@ -529,11 +529,17 @@ impl CameraPool {
     }
 
     pub(crate) fn name_of(&self, camera_id: &str) -> Option<String> {
-        self.lock()
-            .names
-            .get(camera_id)
-            .filter(|name| !name.is_empty())
-            .cloned()
+        let pool = self.lock();
+        let known = |name: &&String| !name.is_empty();
+        let own = pool.names.get(camera_id).filter(known);
+        // A camera plugged in elsewhere may be listed by its other id.
+        let other = || {
+            let mut names = pool.names.iter();
+            names.find_map(|(id, name)| {
+                Some(name).filter(|name| known(name) && pool.same_camera(id, camera_id))
+            })
+        };
+        own.or_else(other).cloned()
     }
 
     /// The id a camera's frames carry and their size, while it delivers.
@@ -546,7 +552,7 @@ impl CameraPool {
     }
 
     pub(crate) fn is_ready(&self, camera_id: &str) -> bool {
-        self.lock().ready.iter().any(|key| key.id == camera_id)
+        self.lock().is_ready(&SourceKey::camera(camera_id))
     }
 
     /// Whether the camera's own setting mirrors it, for a picture no layout
@@ -2406,6 +2412,11 @@ mod tests {
             entries.main_key = Some(key(1));
             entries.ready = vec![key(1)];
         }
+        assert!(pool.is_ready(&key(3).id) && !pool.is_ready(&key(2).id));
+        pool.lock().names.insert(key(1).id, "Desk".into());
+        pool.lock().names.insert(key(3).id, String::new());
+        assert_eq!(pool.name_of(&key(3).id).as_deref(), Some("Desk"));
+        assert_eq!(pool.name_of(&key(2).id), None);
         assert!(Arc::ptr_eq(&main, &pool.entry_for_start(&key(3))));
         assert!(!Arc::ptr_eq(&main, &pool.entry_for_start(&key(2))));
         // Beside another camera, a start under the new id takes its entry.
