@@ -1414,6 +1414,13 @@ async fn supervise_role(
             ));
             break;
         }
+        // W135: Stop reached a file that is still catching up. Its encoder asks
+        // the same question; the first answer counts for both.
+        if stop.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(bridge) = writer.bridge.as_ref()
+        {
+            bridge.shed_source_iso_if_late_at_stop();
+        }
         // Plan 200 D1: the separate files were shed so Combined keeps up.
         // Checked before the muxer and the tap: a shed writer closes its
         // FIFO at its own last tick, and that clean end is not a failure.
