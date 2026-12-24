@@ -17324,7 +17324,7 @@ async fn duplicate_capture_sources_for_capture(
     capture: &CaptureInputs,
     selected_camera_id: Option<&str>,
 ) -> Vec<String> {
-    let camera_status = state.preview_camera.lock().await.status.clone();
+    let camera_status = state.cameras.lock_main().await.status.clone();
     let screen_status = state.preview_screen.lock().await.status.clone();
     let mut sources = duplicate_capture_sources_for_statuses(
         capture,

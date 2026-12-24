@@ -1272,7 +1272,7 @@ mod runtime {
     pub(crate) struct WindowsLiveSources {
         session_id: String,
         compositor: crate::compositor::CompositorSlot,
-        camera: crate::preview_camera::PreviewCameraSlot,
+        cameras: crate::camera_pool::CameraPool,
         capture: crate::preview_screen::PreviewScreenSlot,
         coordinator: Arc<StdMutex<crate::live_source_switch::SourceSwitchCoordinator>>,
         generation: u64,
@@ -1315,7 +1315,7 @@ mod runtime {
             Self {
                 session_id: session_id.into(),
                 compositor: state.compositor.clone(),
-                camera: state.preview_camera.clone(),
+                cameras: state.cameras.clone(),
                 capture: state.preview_screen.clone(),
                 coordinator: state.live_source_switch.clone(),
                 generation: 0,
@@ -1355,7 +1355,7 @@ mod runtime {
         fn snapshot(&self) -> Option<WindowsLiveSnapshot> {
             // Match the publication lock order and never wait on an async lock
             // from the CFR thread. A busy transaction leaves the last route live.
-            let camera = self.camera.try_lock().ok()?;
+            let camera = self.cameras.try_lock_main().ok()?;
             let capture = self.capture.try_lock().ok()?;
             let mut compositor = self.compositor.try_lock().ok()?;
             let coordinator = self.coordinator.try_lock().ok()?;
@@ -1435,7 +1435,7 @@ mod runtime {
             mut self,
             requested: crate::protocol::SourceSelection,
         ) -> Self {
-            let camera = self.camera.lock().await;
+            let camera = self.cameras.lock_main().await;
             let capture = self.capture.lock().await;
             let mut compositor = self.compositor.lock().await;
             let startup = Self::snapshot_locked(&camera, &capture, &mut compositor, requested, 0);

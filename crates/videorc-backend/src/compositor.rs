@@ -15556,7 +15556,7 @@ fn try_compositor_source_statuses(
     state: &AppState,
     live_sources: &CompositorLiveSources,
 ) -> Option<Vec<CompositorSourceStatus>> {
-    let camera = state.preview_camera.try_lock().ok()?.status.clone();
+    let camera = state.cameras.try_lock_main().ok()?.status.clone();
     let camera_frame = live_sources
         .last_camera_frame
         .as_ref()
@@ -33118,7 +33118,7 @@ mod tests {
             installed_camera_publication_fixture().await;
         let pending_change = sources.pending_camera_change.clone();
         // A status/cadence reader holds the runtime across the ticks.
-        let slot = state.preview_camera.lock().await;
+        let slot = state.cameras.lock_main().await;
         let mut published = Vec::new();
         for sequence in 2..5 {
             published.push(
@@ -33152,7 +33152,7 @@ mod tests {
         // Match the existing preview-camera -> admission lock order. A changed
         // owner is unverified while its runtime authority cannot be read: a
         // stop admission clears the key while the runtime stays held.
-        let mut slot = state.preview_camera.lock().await;
+        let mut slot = state.cameras.lock_main().await;
         let mutation = state.begin_capture_recovery_explicit_camera_mutation();
         let admitted_key = slot.take_source_key_for_test();
         let published = tokio::time::timeout(

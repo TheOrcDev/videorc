@@ -913,10 +913,10 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct TestMacosTopologyGuard;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for TestMacosTopologyGuard {
     fn drop(&mut self) {
         TEST_MACOS_TOPOLOGY_OVERRIDE.with(|slot| {
@@ -925,7 +925,7 @@ impl Drop for TestMacosTopologyGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn set_test_macos_avfoundation_topology(
     snapshot: AvFoundationTopologySnapshot,
 ) -> TestMacosTopologyGuard {

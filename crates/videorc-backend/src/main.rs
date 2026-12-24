@@ -48,6 +48,7 @@ mod camera_capture;
 mod camera_effect_metal;
 mod camera_fixture;
 mod camera_low_light;
+mod camera_pool;
 mod camera_system_effect;
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 mod camera_yuyv;
@@ -33351,7 +33352,7 @@ mod tests {
     async fn websocket_newer_preview_layout_supersedes_older_warmup_promptly() {
         let state = test_state();
         {
-            let mut camera = state.preview_camera.lock().await;
+            let mut camera = state.cameras.lock_main().await;
             camera.status.state = protocol::PreviewCameraState::Live;
             camera.status.camera_id = Some("camera:avfoundation-native:camera-1".to_string());
             camera.status.frame_age_ms = Some(0);
@@ -33467,7 +33468,7 @@ mod tests {
     async fn preview_layout_public_api_is_zero_settle_last_intent_wins_with_one_revision_truth() {
         let state = test_state();
         {
-            let mut camera = state.preview_camera.lock().await;
+            let mut camera = state.cameras.lock_main().await;
             camera.status.state = protocol::PreviewCameraState::Live;
             camera.status.camera_id = Some("camera:avfoundation-native:camera-1".to_string());
             camera.status.frame_age_ms = Some(0);
@@ -33552,7 +33553,7 @@ mod tests {
     async fn preview_layout_public_api_keeps_previous_scene_until_required_source_is_ready() {
         let state = test_state();
         {
-            let mut camera = state.preview_camera.lock().await;
+            let mut camera = state.cameras.lock_main().await;
             camera.status.state = protocol::PreviewCameraState::Live;
             camera.status.camera_id = Some("camera:avfoundation-native:camera-1".to_string());
             camera.status.frame_age_ms = Some(0);
@@ -33623,7 +33624,7 @@ mod tests {
     async fn preview_layout_public_api_cancels_an_older_in_flight_warmup() {
         let state = test_state();
         {
-            let mut camera = state.preview_camera.lock().await;
+            let mut camera = state.cameras.lock_main().await;
             camera.status.state = protocol::PreviewCameraState::Live;
             camera.status.camera_id = Some("camera:avfoundation-native:camera-1".to_string());
             camera.status.frame_age_ms = Some(0);
