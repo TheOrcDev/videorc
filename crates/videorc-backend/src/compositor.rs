@@ -12684,6 +12684,7 @@ struct UnchangedTickInputs<'a> {
     canvas: (u32, u32),
     snapshot: Option<&'a CompositorSceneSnapshot>,
     camera: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    other_cameras: &'a [LiveCameraFrame],
     screen: Option<&'a FrameHandle<PreviewScreenPixelFormat>>,
     active_image: Option<&'a CompositorImageSource>,
     background_image: Option<&'a CompositorImageSource>,
@@ -12728,14 +12729,20 @@ fn unchanged_tick_key(inputs: UnchangedTickInputs<'_>) -> unchanged_tick::Unchan
         // change.
         banners.push(draws.banners.iter().map(BannerIdentity::of).collect());
     }
+    let camera_frame = |frame: &FrameHandle<PreviewCameraPixelFormat>| SourceFrameIdentity {
+        sequence: frame.sequence,
+        captured_at: frame.captured_at,
+        stale: source_frame_is_too_stale(frame.captured_at),
+    };
     UnchangedTickKey {
         canvas: inputs.canvas,
         snapshot: inputs.snapshot.cloned(),
-        camera: inputs.camera.map(|frame| SourceFrameIdentity {
-            sequence: frame.sequence,
-            captured_at: frame.captured_at,
-            stale: source_frame_is_too_stale(frame.captured_at),
-        }),
+        camera: inputs.camera.map(camera_frame),
+        other_cameras: inputs
+            .other_cameras
+            .iter()
+            .map(|other| (other.identity, camera_frame(&other.frame)))
+            .collect(),
         // A screen frame draws at any age (`evidence_fingerprint`).
         screen: inputs.screen.map(|frame| SourceFrameIdentity {
             sequence: frame.sequence,
@@ -13358,6 +13365,7 @@ fn publish_compositor_frame(
                         canvas: (width, height),
                         snapshot: snapshot.as_ref(),
                         camera: primary_camera_frame,
+                        other_cameras: &other_camera_frames,
                         screen: primary_screen_frame,
                         active_image: active_image_source.as_ref(),
                         background_image: background_image_source.as_ref(),
@@ -25657,6 +25665,96 @@ mod tests {
             LiveBackgroundLeg::unmeasured(&mut None),
             ProgramLeg::off(&mut ProgramLegState::default()),
         )
+    }
+
+    /// Two cameras in the picture (plan 279) and only the second one moves:
+    /// the Preview shows its every picture, and holds only while neither has a
+    /// new one. The whole tick can't show this off macOS, where a scene with a
+    /// camera is never held, so the test asks for macOS's answer by name.
+    #[test]
+    fn a_new_picture_from_the_second_camera_alone_is_never_held_back() {
+        use unchanged_tick::{HoldEligibility, HoldPlatform, PublishedEcho, TickMotion, tick_key};
+        let at = Instant::now();
+        let picture = |sequence: u64, captured_at: Instant| {
+            FrameStore::new(0).publish(
+                sequence,
+                2,
+                2,
+                PreviewCameraPixelFormat::Bgra8,
+                captured_at,
+                vec![0; 16],
+            )
+        };
+        let main = picture(1, at);
+        let second = |identity: u64, sequence: u64, captured_at: Instant| {
+            [LiveCameraFrame {
+                key: SourceKey::camera("camera-2"),
+                identity,
+                frame: picture(sequence, captured_at),
+            }]
+        };
+        let key = |others: &[LiveCameraFrame]| {
+            let eligibility = HoldEligibility {
+                native_preview_only: true,
+                capture_leased: false,
+                benchmark: false,
+                pixel_demanded: false,
+                picture_waiters: false,
+                display_demanded: false,
+                live_source: true,
+            };
+            tick_key(
+                HoldPlatform::MacOs,
+                eligibility,
+                TickMotion::default(),
+                || {
+                    unchanged_tick_key(UnchangedTickInputs {
+                        canvas: (16, 8),
+                        snapshot: None,
+                        camera: Some(&main),
+                        other_cameras: others,
+                        screen: None,
+                        active_image: None,
+                        background_image: None,
+                        primary: LegOverlayDraws {
+                            caption: None,
+                            highlight: None,
+                            chat: None,
+                            bubble: None,
+                            pet: None,
+                            banners: &[],
+                        },
+                        program: None,
+                        program_leg_planned: false,
+                        presenting: true,
+                        display_opens: 0,
+                        screen_privacy: (false, 0),
+                    })
+                },
+            )
+        };
+        let mut ticks = unchanged_tick::UnchangedTicks::enabled_for_test();
+        ticks.published(
+            key(&second(7, 1, at)),
+            at,
+            PublishedEcho {
+                compositor_backend: CompositorBackend::Metal,
+                compositor_fallback_reason: None,
+                metal_target_handoff: None,
+                program_leg_published: false,
+                program_leg_source: ProgramLegSource::Off,
+            },
+        );
+        let next = Duration::from_millis(33);
+        let mut held =
+            |others: &[LiveCameraFrame]| ticks.hold(key(others).as_ref(), at + next).is_some();
+        assert!(held(&second(7, 1, at)), "neither camera has a new picture");
+        assert!(!held(&second(7, 2, at + next)), "the second one moved");
+        // A restarted camera counts its pictures from the start again, and
+        // another camera can be at the same number.
+        assert!(!held(&second(7, 1, at + next)), "it restarted");
+        assert!(!held(&second(8, 1, at)), "another camera took its place");
+        assert!(!held(&[]), "it is gone");
     }
 
     /// A live source that hangs sends the same picture for ever, just like a
