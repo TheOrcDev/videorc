@@ -83,8 +83,8 @@ pub(crate) fn birth_and_executable(pid: u32) -> Option<(String, String)> {
     }
     let filetime = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
     Some((
-        (filetime + FILETIME_EPOCH_TICKS).to_string(),
-        String::from_utf16_lossy(&path[..units as usize]),
+        filetime.checked_add(FILETIME_EPOCH_TICKS)?.to_string(),
+        String::from_utf16_lossy(path.get(..units as usize)?),
     ))
 }
 
@@ -101,10 +101,12 @@ mod tests {
             .unwrap()
     }
 
+    fn system32() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")
+    }
+
     fn ping() -> std::path::PathBuf {
-        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32")
-            .join("ping.exe")
+        system32().join("ping.exe")
     }
 
     #[test]
@@ -148,7 +150,7 @@ mod tests {
             "$target = Get-Process -Id {}; $target.StartTime.ToUniversalTime().Ticks.ToString() + '|' + $target.Path",
             child.id()
         );
-        let output = Command::new("powershell.exe")
+        let output = Command::new(system32().join(r"WindowsPowerShell\v1.0\powershell.exe"))
             .args([
                 "-NoLogo",
                 "-NoProfile",
