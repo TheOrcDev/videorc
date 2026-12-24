@@ -27,6 +27,7 @@ use videorc_app_core::client::BackendEvent;
 use videorc_app_core::desktop::global_shortcuts::{
     CAMERA_CUT_ACTIONS, GlobalShortcutsConfig, SETTINGS_FIELD, global_shortcut_entries,
 };
+use videorc_app_core::studio::cameras::StudioLayoutsView;
 use videorc_app_core::{BackendClient, Studio, StudioSnapshot};
 use videorc_protocol::Device;
 
@@ -49,6 +50,8 @@ enum News {
     /// What the Sync check needs, and how it goes.
     SyncNeeds(CheckNeeds),
     SyncCheck(CameraSyncCheckStatus),
+    /// The layouts beside the cameras, for the scene on stream.
+    Layouts(StudioLayoutsView),
     /// A camera-cut key, by its place on the strip.
     Cut(usize),
 }
@@ -79,6 +82,7 @@ pub struct CamerasController {
     pictures: HashMap<String, Arc<RenderImage>>,
     /// The cut keys, by the camera's place on the strip (from 1).
     keys: HashMap<usize, String>,
+    layouts: StudioLayoutsView,
 }
 
 impl CamerasController {
@@ -101,6 +105,7 @@ impl CamerasController {
             }
             News::Devices(devices) => self.devices = devices,
             News::Keys(keys) => self.keys = keys,
+            News::Layouts(layouts) => self.layouts = layouts,
             News::CloseUps(close_ups) => {
                 self.close_ups = close_ups;
                 self.show(cx);
@@ -203,6 +208,17 @@ impl CamerasController {
         let studio = self.studio.clone();
         self.runtime
             .spawn(async move { studio.choose_ready_cameras(&ids).await });
+    }
+
+    /// The scene's own layout (none), or one with two cameras.
+    fn choose_layout(&self, two_cameras: Option<String>) {
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            match two_cameras {
+                Some(preset) => studio.show_two_cameras(&preset).await,
+                None => studio.leave_two_cameras().await,
+            }
+        });
     }
 
     pub fn strip(&self) -> StripView {
@@ -326,6 +342,7 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         sync_check: None,
         pictures: HashMap::new(),
         keys: HashMap::new(),
+        layouts: StudioLayoutsView::default(),
     });
     let strip = cx.new(|cx| strip::Strip::new(controller.clone(), cx));
     let sync = cx.new(|cx| sync::SyncPanel::new(controller.clone(), cx));
@@ -421,6 +438,7 @@ async fn follow_studio(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
     let (mut last_syncs, mut last_needs) = (CameraSyncs::default(), CheckNeeds::default());
     let (mut last_devices, mut last_keys) = (Vec::new(), HashMap::new());
     let mut last_close_ups = CloseUps::default();
+    let mut last_layouts = StudioLayoutsView::default();
     loop {
         let (devices, keys, close_ups, syncs) = {
             let snapshot = snapshots.borrow_and_update();
@@ -452,6 +470,11 @@ async fn follow_studio(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
         if syncs != last_syncs {
             last_syncs.clone_from(&syncs);
             let _ = news.send(News::Syncs(syncs));
+        }
+        let layouts = studio.studio_layouts();
+        if layouts != last_layouts {
+            last_layouts.clone_from(&layouts);
+            let _ = news.send(News::Layouts(layouts));
         }
         let needs = studio.sync_check_needs();
         if needs != last_needs {
@@ -496,15 +519,14 @@ pub fn ready_names(cx: &App) -> Vec<(String, String)> {
         return Vec::new();
     };
     let strip = controller.read(cx).strip();
-    let cameras = strip.cameras.into_iter();
-    let names: Vec<_> = cameras
-        .filter(|camera| camera.close_up.is_none())
-        .map(|camera| (camera.id, camera.name))
-        .collect();
-    if names.len() < 2 {
+    if !strip.has_two_cameras() {
         return Vec::new();
     }
-    names
+    let cameras = strip.cameras.into_iter();
+    cameras
+        .filter(|camera| camera.close_up.is_none())
+        .map(|camera| (camera.id, camera.name))
+        .collect()
 }
 
 #[cfg(debug_assertions)]

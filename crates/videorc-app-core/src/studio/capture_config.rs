@@ -92,7 +92,7 @@ pub const TWO_CAMERA_LAYOUT_PRESETS: [&str; 4] = [
 
 /// The two-camera layouts to list beside the others in a scene that has one,
 /// for its orientation. A scene without one doesn't list them: Scene's Two
-/// cameras is where they are put on.
+/// cameras and the Studio's camera strip are where they are put on.
 pub fn two_camera_layouts_beside(preset: &str) -> impl Iterator<Item = &'static str> {
     let listed = TWO_CAMERA_LAYOUT_PRESETS.contains(&preset);
     let vertical = preset.starts_with("vertical-");
