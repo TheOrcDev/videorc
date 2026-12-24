@@ -341,8 +341,9 @@ async function readyCameras(app, ids) {
   const deadline = Date.now() + 20_000
   for (;;) {
     const status = await app.call('cameras.status')
+    // The camera an earlier step left in the scene may be open as well.
     const running = status.cameras.filter((camera) => camera.state === 'running')
-    if (running.length === ids.length) return status
+    if (ids.every((id) => running.some((camera) => camera.cameraId === id))) return status
     if (Date.now() > deadline) {
       throw new Error(`The cameras are not all running: ${JSON.stringify(status)}`)
     }
