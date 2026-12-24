@@ -12670,7 +12670,11 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         const result = await applySceneInRoom(
           {
             layout: visual.layout,
-            sources: { ...captureConfigRef.current.sources, ...visual.sources },
+            sources: {
+              ...captureConfigRef.current.sources,
+              ...captureSources(visual.sources),
+              ...visual.sources
+            },
             background: resolveSavedBackground(visual.background),
             extension: stored.cloud
           },

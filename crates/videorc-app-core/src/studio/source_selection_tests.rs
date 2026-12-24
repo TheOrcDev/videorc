@@ -751,3 +751,28 @@ fn an_old_windows_screen_is_translated_once_or_asked_for_again() {
         );
     }
 }
+
+/// VM test of #3415: the screen chosen in "Resolve scene sources" was lost at
+/// the next Refresh, because the old pick stayed behind it as a wish.
+#[test]
+fn a_screen_a_scene_brings_replaces_the_one_that_was_waited_for() {
+    use crate::scenes::view::apply_capture_sources;
+    let devices = vec![
+        device(LEFT, "Display 1", DeviceKind::Screen),
+        device(RIGHT, "Display 2", DeviceKind::Screen),
+    ];
+    // An old position nobody can translate: the app asks for the screen again.
+    let asked = reconcile(picked(OLD_FIRST, "Display 1"), &devices);
+    assert_eq!(asked["wantedScreenId"], json!(OLD_FIRST));
+
+    let mut sources = asked.as_object().unwrap().clone();
+    apply_capture_sources(&mut sources, &picked(RIGHT, "Display 2"));
+    let applied = Value::Object(sources);
+    assert_eq!(
+        source_stand_in(&applied, SourceKind::Capture, &devices),
+        None
+    );
+    let refreshed = reconcile(applied, &devices);
+    assert_eq!(refreshed["screenId"], json!(RIGHT));
+    assert_eq!(refreshed.get("wantedScreenId"), None);
+}

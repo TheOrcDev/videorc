@@ -2974,7 +2974,8 @@ export function buildMicrophoneSources(
     : { ...current, microphoneId: undefined, microphoneName: undefined, microphoneOff: true }
 }
 
-const SOURCE_KIND_FIELDS = {
+/** The fields one picker owns, with the pick a stand-in is holding for. */
+export const SOURCE_KIND_FIELDS = {
   capture: [
     'screenId',
     'screenName',
