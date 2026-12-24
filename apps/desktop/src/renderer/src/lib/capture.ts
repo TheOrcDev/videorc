@@ -2733,14 +2733,18 @@ export function cameraAlternateIdMatches(
   return true
 }
 
-export function cameraAliasFor(
+export function removableCameraAliasFor(
   cameraId: string | undefined,
   devices: readonly Device[]
 ): string | undefined {
   if (!cameraId) return undefined
   const direct = devices.find((device) => device.kind === 'camera' && device.id === cameraId)
   if (direct) {
-    return direct.alternateId && direct.alternateId !== cameraId ? direct.alternateId : undefined
+    return direct.alternateId &&
+      direct.alternateId !== cameraId &&
+      !isLinuxByPathCameraId(direct.alternateId)
+      ? direct.alternateId
+      : undefined
   }
   const byAlt = devices.filter(
     (device) =>

@@ -320,8 +320,7 @@ import {
   preparedYouTubeCompletionTargets,
   providerStreamOutputPlanOptions,
   readyStreamTargetLabels,
-  cameraAliasFor,
-  isLinuxByPathCameraId,
+  removableCameraAliasFor,
   reconcileSourceSelectionForLayoutTransaction,
   deviceDefaultsWithheld,
   resolveProviderStreamOutputPlan,
@@ -11939,8 +11938,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     const look = normalizeCameraLook(value)
     if (look) cameraLooks[cameraId] = look
     else delete cameraLooks[cameraId]
-    const aliasId = cameraAliasFor(cameraId, deviceListRef.current.devices)
-    if (aliasId && !isLinuxByPathCameraId(aliasId)) delete cameraLooks[aliasId]
+    const aliasId = removableCameraAliasFor(cameraId, deviceListRef.current.devices)
+    if (aliasId) delete cameraLooks[aliasId]
     settingsRef.current = { ...settingsRef.current, cameraLooks }
     // The live transaction updates the existing source. Suppress the idle
     // reload so dragging never tears down and reopens the camera.
@@ -11971,8 +11970,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       const normalized = normalizeCameraBackground(background)
       if (!cameraId || !normalized) return Promise.resolve(false)
       const cameraBackgrounds = { ...settingsRef.current.cameraBackgrounds, [cameraId]: normalized }
-      const aliasId = cameraAliasFor(cameraId, deviceListRef.current.devices)
-      if (aliasId && !isLinuxByPathCameraId(aliasId)) delete cameraBackgrounds[aliasId]
+      const aliasId = removableCameraAliasFor(cameraId, deviceListRef.current.devices)
+      if (aliasId) delete cameraBackgrounds[aliasId]
       // An explicit pick settles the D4 migration, so a run still loading
       // can't replace it with a scene's key.
       const migrated = { cameraBackgrounds, cameraBackgroundMigration: 1 }

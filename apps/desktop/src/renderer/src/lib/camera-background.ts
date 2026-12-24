@@ -14,12 +14,7 @@ import {
   type SourceSelection
 } from '../../../shared/backend'
 import { cameraLookLayout, normalizeCameraLook } from './camera-look'
-import {
-  cameraAliasFor,
-  cameraAlternateIdMatches,
-  cameraBaseName,
-  isLinuxByPathCameraId
-} from './capture'
+import { cameraAlternateIdMatches, cameraBaseName, isLinuxByPathCameraId } from './capture'
 
 // Plan 258 S1: one background per camera, kept in every scene (D3), stored
 // in the settings beside `cameraLooks` and put on the layout at the output
@@ -245,20 +240,27 @@ export function moveCameraSettingsOnReconcile<
   }
 >(
   settings: T,
-  beforeSources: Pick<SourceSelection, 'cameraId' | 'cameraName'>,
+  beforeSources: Pick<
+    SourceSelection,
+    'cameraId' | 'cameraName' | 'wantedCameraId' | 'wantedCameraName'
+  >,
   nextSources: Pick<SourceSelection, 'cameraId' | 'cameraName'>,
   devices: readonly Device[]
 ): T | null {
-  const beforeId = beforeSources.cameraId?.trim()
+  const activeBeforeId = beforeSources.cameraId?.trim()
   const nextId = nextSources.cameraId?.trim()
-  if (!beforeId || !nextId || beforeId === nextId) return null
+  if (!activeBeforeId || !nextId || activeBeforeId === nextId) return null
   const nextDevice = devices.find((device) => device.kind === 'camera' && device.id === nextId)
   if (!nextDevice) return null
-  const beforeName = beforeSources.cameraName?.trim() || undefined
+  const inUseName = beforeSources.cameraName?.trim() || undefined
+  const wantedId = beforeSources.wantedCameraId?.trim() || undefined
+  const useWanted =
+    Boolean(wantedId) && !cameraAlternateIdMatches(nextDevice, activeBeforeId, inUseName)
+  const beforeId = useWanted ? wantedId! : activeBeforeId
+  const beforeName = useWanted ? beforeSources.wantedCameraName?.trim() || undefined : inUseName
+  if (beforeId === nextId) return null
 
-  const isLinkedMove =
-    cameraAlternateIdMatches(nextDevice, beforeId, beforeName) ||
-    cameraAliasFor(nextId, devices) === beforeId
+  const isLinkedMove = cameraAlternateIdMatches(nextDevice, beforeId, beforeName)
 
   if (isLinkedMove) {
     let changed = false
@@ -351,7 +353,9 @@ export function withCameraAliasesResolved<
       } else if (!bgA && bgB) {
         winner = bgB
       } else if (bgA && bgB) {
-        if (!isLinuxByPathCameraId(idB)) {
+        if (isLinuxByPathCameraId(idB)) {
+          winner = bgA
+        } else {
           const aActive = bgA.mode !== 'off'
           const bActive = bgB.mode !== 'off'
           if (aActive && !bActive) winner = bgA
@@ -375,7 +379,7 @@ export function withCameraAliasesResolved<
       if (lookA && !lookB) {
         nextLooks ??= { ...existing }
         nextLooks[idB] = lookA
-      } else if (!lookA && lookB) {
+      } else if (!lookA && lookB && !isLinuxByPathCameraId(idB)) {
         nextLooks ??= { ...existing }
         nextLooks[idA] = lookB
       }

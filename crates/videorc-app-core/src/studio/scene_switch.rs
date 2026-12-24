@@ -2174,10 +2174,10 @@ impl<B: StudioBackend> Studio<B> {
                 .cloned()
                 .unwrap_or_default();
             backgrounds.insert(camera.clone(), normalized);
-            if let Some(alias) =
-                crate::scenes::model::camera_alias_for(&camera, &inner.sources.devices.devices)
-                && !crate::scenes::model::is_linux_by_path_camera_id(alias)
-            {
+            if let Some(alias) = crate::scenes::model::removable_camera_alias_for(
+                &camera,
+                &inner.sources.devices.devices,
+            ) {
                 backgrounds.remove(alias);
             }
             settings.set("cameraBackgrounds", Value::Object(backgrounds));
@@ -2239,12 +2239,11 @@ impl<B: StudioBackend> Studio<B> {
                 return false;
             };
             if let Some(alias) = camera.and_then(|id| {
-                crate::scenes::model::camera_alias_for(id, &inner.sources.devices.devices)
-            }) && !crate::scenes::model::is_linux_by_path_camera_id(alias)
-                && let Some(mut backgrounds) = next
-                    .get("cameraBackgrounds")
-                    .and_then(Value::as_object)
-                    .cloned()
+                crate::scenes::model::removable_camera_alias_for(id, &inner.sources.devices.devices)
+            }) && let Some(mut backgrounds) = next
+                .get("cameraBackgrounds")
+                .and_then(Value::as_object)
+                .cloned()
                 && backgrounds.remove(alias).is_some()
             {
                 next.set("cameraBackgrounds", Value::Object(backgrounds));

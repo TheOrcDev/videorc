@@ -592,12 +592,30 @@ impl StudioSettings {
         }) else {
             return false;
         };
-        let before_name = super::js_value::string(before_sources.get("cameraName"))
-            .filter(|name| !name.is_empty());
+        // The camera in use when it is this one under its other id, else the
+        // pick behind a stand-in.
+        let text = |key: &str| {
+            super::js_value::string(before_sources.get(key)).filter(|text| !text.is_empty())
+        };
+        let in_use = text("cameraName");
+        let (before_id, before_name) = match text("wantedCameraId") {
+            Some(wanted)
+                if !crate::scenes::model::camera_alternate_id_matches(
+                    next_device,
+                    before_id,
+                    in_use,
+                ) =>
+            {
+                (wanted, text("wantedCameraName"))
+            }
+            _ => (before_id, in_use),
+        };
+        if before_id == next_id {
+            return false;
+        }
 
         let is_linked_move =
-            crate::scenes::model::camera_alternate_id_matches(next_device, before_id, before_name)
-                || crate::scenes::model::camera_alias_for(next_id, devices) == Some(before_id);
+            crate::scenes::model::camera_alternate_id_matches(next_device, before_id, before_name);
 
         if is_linked_move {
             let mut changed = false;
@@ -705,8 +723,8 @@ impl StudioSettings {
                         if crate::scenes::model::is_linux_by_path_camera_id(id_b) {
                             // On Linux, `id_b` is a USB port that may hold another
                             // camera's own entry: let `id_a` (this camera's own
-                            // `by-id` entry) win for `id_a` and leave `id_b` alone.
-                            None
+                            // `by-id` entry) win under both ids of this view.
+                            Some((Some(a.clone()), Some(a)))
                         } else {
                             let a_active = a.get("mode").and_then(Value::as_str) != Some("off");
                             let b_active = b.get("mode").and_then(Value::as_str) != Some("off");
@@ -740,7 +758,9 @@ impl StudioSettings {
                 let look_b = normalize_camera_look(existing.get(id_b));
                 let fill = match (look_a, look_b) {
                     (Some(a), None) => Some((id_b, a)),
-                    (None, Some(b)) => Some((id_a, b)),
+                    (None, Some(b)) if !crate::scenes::model::is_linux_by_path_camera_id(id_b) => {
+                        Some((id_a, b))
+                    }
                     _ => None,
                 };
                 if let Some((target_id, look)) = fill {

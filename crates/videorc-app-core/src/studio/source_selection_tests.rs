@@ -1004,6 +1004,7 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
     // camera never removes the blur of a different camera now sitting in that
     // port (`by-id` with `alternate_id = by-path`).
     let c920_by_id = "camera:linux-v4l2:2f6465762f76346c2f62792d69642f63393230";
+    let brio_by_id = "camera:linux-v4l2:2f6465762f76346c2f62792d69642f6272696f";
     let settings = load(json!({
         "cameraBackgrounds": {
             c920_by_id: blur,
@@ -1013,8 +1014,150 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
     }));
     let c920_devices = vec![cam(c920_by_id, "Logitech C920", Some(LIN_BY_PATH_1))];
     let resolved = settings.with_camera_aliases_resolved(&c920_devices);
-    let out = camera_output_layout(&layout, Some(c920_by_id), &resolved);
-    assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
+    assert_eq!(
+        camera_output_layout(&layout, Some(c920_by_id), &resolved)["cameraBackground"]["mode"],
+        json!("blur")
+    );
+    // Blocker 3 (Case C): a scene saved under the port id while C920 runs under
+    // `by-id` with blur also resolves to C920's blur (not the port's stale off).
+    assert_eq!(
+        camera_output_layout(&layout, Some(LIN_BY_PATH_1), &resolved)["cameraBackground"]["mode"],
+        json!("blur")
+    );
+
+    // Blocker 1 (Case A): Linux C920 (known by its port, Off) is replaced by a
+    // BRIO that has blur in the same port. Reconcile picks BRIO, and C920's
+    // port-level Off must NEVER replace BRIO's blur.
+    {
+        let mut settings = load(json!({
+            "cameraBackgrounds": { LIN_BY_PATH_1: off, brio_by_id: blur },
+            "cameraBackgroundMigration": 1
+        }));
+        let devices = vec![cam(brio_by_id, "BRIO", Some(LIN_BY_PATH_1))];
+        let before = json!({"cameraId": LIN_BY_PATH_1, "cameraName": "C920 (1) · USB 1-2"});
+        let next = reconcile(before.clone(), &devices);
+        assert_eq!(next["cameraId"], json!(brio_by_id));
+        assert!(!settings.move_camera_settings_on_reconcile(&before, &next, &devices));
+        let resolved = settings.with_camera_aliases_resolved(&devices);
+        assert_eq!(
+            camera_output_layout(&layout, Some(brio_by_id), &resolved)["cameraBackground"]["mode"],
+            json!("blur")
+        );
+        assert_eq!(
+            settings.get("cameraBackgrounds").unwrap()[LIN_BY_PATH_1]["mode"],
+            json!("off"),
+            "previous camera's port entry stays untouched"
+        );
+    }
+
+    // Blocker 2 (Case B): last run used a stand-in while the USB camera was
+    // unplugged (saved in wantedCameraId); now both identical twins are in.
+    // Reconcile picks Twin 1 and carries over wantedCameraId's blur.
+    {
+        let mut settings = load(json!({
+            "cameraBackgrounds": { WIN_LEG: blur },
+            "cameraLooks": { WIN_LEG: look },
+            "cameraBackgroundMigration": 1
+        }));
+        let devices = vec![
+            cam(WIN_T1, "USB Camera (1)", None),
+            cam(WIN_T2, "USB Camera (2)", None),
+        ];
+        let before = json!({
+            "cameraId": "camera:gone",
+            "cameraName": "FaceTime",
+            "wantedCameraId": WIN_LEG,
+            "wantedCameraName": "USB Camera"
+        });
+        let next = reconcile(before.clone(), &devices);
+        assert_eq!(next["cameraId"], json!(WIN_T1));
+        assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
+        let out = camera_output_layout(&layout, next["cameraId"].as_str(), &settings);
+        assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
+        assert_eq!(out["cameraLook"]["brightness"], json!(0.2));
+    }
+
+    // Blocker 2 (Case B2): Linux, wanted port id returns alone as `by-id` which
+    // holds an old Off: wanted port's blur beats the old Off.
+    {
+        let mut settings = load(json!({
+            "cameraBackgrounds": { LIN_BY_PATH_1: blur, c920_by_id: off },
+            "cameraBackgroundMigration": 1
+        }));
+        let devices = vec![cam(c920_by_id, "C920", Some(LIN_BY_PATH_1))];
+        let before = json!({
+            "cameraId": "camera:gone",
+            "cameraName": "FaceTime",
+            "wantedCameraId": LIN_BY_PATH_1,
+            "wantedCameraName": "C920 (1) · USB 1-2"
+        });
+        let next = reconcile(before.clone(), &devices);
+        assert_eq!(next["cameraId"], json!(c920_by_id));
+        assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
+        let resolved = settings.with_camera_aliases_resolved(&devices);
+        assert_eq!(
+            camera_output_layout(&layout, Some(c920_by_id), &resolved)["cameraBackground"]["mode"],
+            json!("blur")
+        );
+    }
+
+    // Blocker 2 (Case E): a twin picked as stand-in for the camera itself got a
+    // blur; next start it is alone under its original id which holds an old Off.
+    // The camera in use (`used`) matches `wanted` via alternate_id, so `used`'s
+    // blur wins over `wanted`'s stale Off.
+    for (used, wanted, name) in [
+        (WIN_T1, WIN_LEG, "USB Camera"),
+        (LIN_BY_PATH_1, c920_by_id, "C920"),
+    ] {
+        let mut settings = load(json!({
+            "cameraBackgrounds": { used: blur, wanted: off },
+            "cameraBackgroundMigration": 1
+        }));
+        let devices = vec![cam(wanted, name, Some(used))];
+        let before = json!({
+            "cameraId": used,
+            "cameraName": format!("{name} (1) · USB 1-2"),
+            "wantedCameraId": wanted,
+            "wantedCameraName": name
+        });
+        let next = reconcile(before.clone(), &devices);
+        assert_eq!(next["cameraId"], json!(wanted));
+        assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
+        let resolved = settings.with_camera_aliases_resolved(&devices);
+        assert_eq!(
+            camera_output_layout(&layout, Some(wanted), &resolved)["cameraBackground"]["mode"],
+            json!("blur")
+        );
+    }
+
+    // Note 1 (Case D): BRIO without a look of its own sitting in a Linux port
+    // that holds another camera's look does not inherit the port's look.
+    {
+        let settings = load(json!({
+            "cameraLooks": { LIN_BY_PATH_1: look },
+            "cameraBackgroundMigration": 1
+        }));
+        let devices = vec![cam(brio_by_id, "BRIO", Some(LIN_BY_PATH_1))];
+        let resolved = settings.with_camera_aliases_resolved(&devices);
+        assert!(
+            camera_output_layout(&layout, Some(brio_by_id), &resolved)
+                .get("cameraLook")
+                .is_none()
+        );
+    }
+
+    // Note 2: Linux mid-show — camera runs under `by-id` while listed under its
+    // port (`id = by-path`, `alternate_id = Some(by-id)`). Turning blur Off
+    // removes its own port entry (`removable_camera_alias_for` returns `Some(port)`).
+    let mid_show_linux = vec![cam(LIN_BY_PATH_1, "C920 (1) · USB 1-2", Some(c920_by_id))];
+    assert_eq!(
+        crate::scenes::model::removable_camera_alias_for(c920_by_id, &mid_show_linux),
+        Some(LIN_BY_PATH_1)
+    );
+    assert_eq!(
+        crate::scenes::model::removable_camera_alias_for(c920_by_id, &c920_devices),
+        None
+    );
 }
 
 #[tokio::test]

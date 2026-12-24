@@ -965,8 +965,11 @@ impl<B: StudioBackend> Studio<B> {
                 .filter(|id| !id.is_empty())
                 .map(str::to_string);
             let alias = id.as_deref().and_then(|camera| {
-                crate::scenes::model::camera_alias_for(camera, &inner.sources.devices.devices)
-                    .map(str::to_string)
+                crate::scenes::model::removable_camera_alias_for(
+                    camera,
+                    &inner.sources.devices.devices,
+                )
+                .map(str::to_string)
             });
             (id, alias)
         };
@@ -989,9 +992,7 @@ impl<B: StudioBackend> Studio<B> {
                         looks.remove(&camera_id);
                     }
                 }
-                if let Some(alias) = alias_id
-                    && !crate::scenes::model::is_linux_by_path_camera_id(&alias)
-                {
+                if let Some(alias) = alias_id {
                     looks.remove(&alias);
                 }
                 settings.set("cameraLooks", Value::Object(looks));

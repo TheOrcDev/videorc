@@ -767,6 +767,7 @@ pub(crate) fn camera_alternate_id_matches(
 
 /// The other id that names the same physical camera in `devices` (legacy
 /// id <-> twin id on Windows, `by-id` <-> `by-path` on Linux), if unique.
+#[cfg(test)]
 pub(crate) fn camera_alias_for<'a>(camera_id: &str, devices: &'a [Device]) -> Option<&'a str> {
     if camera_id.is_empty() {
         return None;
@@ -779,6 +780,41 @@ pub(crate) fn camera_alias_for<'a>(camera_id: &str, devices: &'a [Device]) -> Op
             .alternate_id
             .as_deref()
             .filter(|alt| !alt.is_empty() && *alt != camera_id);
+    }
+    let mut matches = devices.iter().filter(|device| {
+        device.kind == DeviceKind::Camera
+            && device.alternate_id.as_deref() == Some(camera_id)
+            && !device.id.is_empty()
+            && device.id != camera_id
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.id.as_str())
+}
+
+/// The alias entry that belongs to `camera_id` itself and should be removed
+/// when the user edits `camera_id`'s background or look.
+///
+/// - When `camera_id` is listed directly (`device.id == camera_id`), skip a
+///   Linux `by-path` `alternate_id` because that USB port entry may belong to
+///   another camera previously plugged into that port.
+/// - When `camera_id` is the `alternate_id` of a unique listed camera (for
+///   example a Linux camera on air under `by-id` whose twin plugged in mid-show
+///   so it is now listed under `by-path`), the listed `device.id` IS this
+///   camera's own entry and can be removed so turning an effect off works.
+pub(crate) fn removable_camera_alias_for<'a>(
+    camera_id: &str,
+    devices: &'a [Device],
+) -> Option<&'a str> {
+    if camera_id.is_empty() {
+        return None;
+    }
+    if let Some(device) = devices
+        .iter()
+        .find(|device| device.kind == DeviceKind::Camera && device.id == camera_id)
+    {
+        return device.alternate_id.as_deref().filter(|alt| {
+            !alt.is_empty() && *alt != camera_id && !is_linux_by_path_camera_id(alt)
+        });
     }
     let mut matches = devices.iter().filter(|device| {
         device.kind == DeviceKind::Camera

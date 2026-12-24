@@ -23,6 +23,7 @@ import {
   defaultCaptureConfig,
   normalizeLayoutSettings,
   persistableCaptureConfig,
+  removableCameraAliasFor,
   simulcastLegLayout,
   type SettingsState
 } from './capture'
@@ -634,8 +635,9 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
     expect(cameraOutputLayout(layout, T2, moved!).cameraBackground).toBeUndefined()
   })
 
-  it('keeps blur when an old Linux USB port holds off, and keeps off on C920 while preserving port blur', () => {
+  it('handles Linux port swaps, stand-in wantedCameraId, scene port lookups, and look isolation', () => {
     const c920 = 'camera:linux-v4l2:2f6465762f76346c2f62792d69642f63393230'
+    const brio = 'camera:linux-v4l2:2f6465762f76346c2f62792d69642f6272696f'
     const c920Device = [
       {
         id: c920,
@@ -645,6 +647,18 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
         status: 'available' as const
       }
     ]
+    const brioDevice = [
+      {
+        id: brio,
+        alternateId: LIN_BY_PATH_1,
+        name: 'BRIO',
+        kind: 'camera' as const,
+        status: 'available' as const
+      }
+    ]
+
+    // Blocker 3 (Case C): camera runs under by-id with blur while port holds stale off ->
+    // camera's own blur wins under BOTH c920 and LIN_BY_PATH_1 in the read-only view.
     const resolvedBlur = withCameraAliasesResolved(
       {
         cameraBackgrounds: { [c920]: blur, [LIN_BY_PATH_1]: off },
@@ -653,15 +667,111 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
       c920Device
     )
     expect(cameraOutputLayout(layout, c920, resolvedBlur).cameraBackground?.mode).toBe('blur')
+    expect(cameraOutputLayout(layout, LIN_BY_PATH_1, resolvedBlur).cameraBackground?.mode).toBe(
+      'blur'
+    )
 
-    const resolvedOff = withCameraAliasesResolved(
+    // Turning blur off on lone C920 keeps C920 off and leaves stored port blur untouched.
+    const storedForOff = {
+      cameraBackgrounds: { [c920]: off, [LIN_BY_PATH_1]: blur },
+      cameraBackgroundMigration: 1
+    }
+    const resolvedOff = withCameraAliasesResolved(storedForOff, c920Device)
+    expect(cameraOutputLayout(layout, c920, resolvedOff).cameraBackground).toBeUndefined()
+    expect(storedForOff.cameraBackgrounds[LIN_BY_PATH_1]?.mode).toBe('blur')
+    expect(removableCameraAliasFor(c920, c920Device)).toBeUndefined()
+    // Mid-show Linux twin: camera runs under by-id while listed under port -> port is removable.
+    expect(
+      removableCameraAliasFor(c920, [
+        {
+          id: LIN_BY_PATH_1,
+          alternateId: c920,
+          name: 'Logitech C920 (1) · USB 1-2',
+          kind: 'camera',
+          status: 'available'
+        }
+      ])
+    ).toBe(LIN_BY_PATH_1)
+
+    // Blocker 1 (Case A): different camera (BRIO with blur) in same port as old C920 (off)
+    // must NEVER have C920's off replace BRIO's blur.
+    const caseASettings = {
+      cameraBackgrounds: { [LIN_BY_PATH_1]: off, [brio]: blur },
+      cameraBackgroundMigration: 1
+    }
+    expect(
+      moveCameraSettingsOnReconcile(
+        caseASettings,
+        { cameraId: LIN_BY_PATH_1, cameraName: 'C920 (1) · USB 1-2' },
+        { cameraId: brio, cameraName: 'BRIO' },
+        brioDevice
+      )
+    ).toBeNull()
+    expect(
+      cameraOutputLayout(layout, brio, withCameraAliasesResolved(caseASettings, brioDevice))
+        .cameraBackground?.mode
+    ).toBe('blur')
+
+    // Blocker 2 (Case B): stand-in was active while USB camera was unplugged (wantedCameraId),
+    // now both twins are plugged in with no alternateId -> Twin 1 takes over wanted's blur.
+    const caseBMoved = moveCameraSettingsOnReconcile(
       {
-        cameraBackgrounds: { [c920]: off, [LIN_BY_PATH_1]: blur },
+        cameraBackgrounds: { [LEG]: blur },
+        cameraLooks: { [LEG]: look },
         cameraBackgroundMigration: 1
       },
-      c920Device
+      {
+        cameraId: 'camera:gone',
+        cameraName: 'FaceTime',
+        wantedCameraId: LEG,
+        wantedCameraName: 'USB Camera'
+      },
+      { cameraId: T1, cameraName: 'USB Camera (1)' },
+      [
+        { id: T1, name: 'USB Camera (1)', kind: 'camera', status: 'available' },
+        { id: T2, name: 'USB Camera (2)', kind: 'camera', status: 'available' }
+      ]
     )
-    expect(cameraOutputLayout(layout, c920, resolvedOff).cameraBackground).toBeUndefined()
-    expect(resolvedOff.cameraBackgrounds?.[LIN_BY_PATH_1]?.mode).toBe('blur')
+    expect(caseBMoved).not.toBeNull()
+    expect(cameraOutputLayout(layout, T1, caseBMoved!).cameraBackground?.mode).toBe('blur')
+    expect(cameraOutputLayout(layout, T1, caseBMoved!).cameraLook?.brightness).toBe(0.2)
+
+    // Blocker 2 (Case B2): wanted Linux port id returns alone as by-id holding stale off.
+    const caseB2Moved = moveCameraSettingsOnReconcile(
+      { cameraBackgrounds: { [LIN_BY_PATH_1]: blur, [c920]: off }, cameraBackgroundMigration: 1 },
+      {
+        cameraId: 'camera:gone',
+        cameraName: 'FaceTime',
+        wantedCameraId: LIN_BY_PATH_1,
+        wantedCameraName: 'C920 (1) · USB 1-2'
+      },
+      { cameraId: c920, cameraName: 'C920' },
+      [{ id: c920, alternateId: LIN_BY_PATH_1, name: 'C920', kind: 'camera', status: 'available' }]
+    )
+    expect(caseB2Moved).not.toBeNull()
+    expect(cameraOutputLayout(layout, c920, caseB2Moved!).cameraBackground?.mode).toBe('blur')
+
+    // Blocker 2 (Case E): stand-in was the camera itself under its twin/port id with blur;
+    // returns alone under its original id holding stale off -> active twin's blur wins.
+    const caseEMoved = moveCameraSettingsOnReconcile(
+      { cameraBackgrounds: { [T1]: blur, [LEG]: off }, cameraBackgroundMigration: 1 },
+      {
+        cameraId: T1,
+        cameraName: 'USB Camera (1)',
+        wantedCameraId: LEG,
+        wantedCameraName: 'USB Camera'
+      },
+      { cameraId: LEG, cameraName: 'USB Camera' },
+      [{ id: LEG, alternateId: T1, name: 'USB Camera', kind: 'camera', status: 'available' }]
+    )
+    expect(caseEMoved).not.toBeNull()
+    expect(cameraOutputLayout(layout, LEG, caseEMoved!).cameraBackground?.mode).toBe('blur')
+
+    // Note 1 (Case D): BRIO without a look does not inherit a look saved under its Linux USB port.
+    const resolvedLook = withCameraAliasesResolved(
+      { cameraLooks: { [LIN_BY_PATH_1]: look } },
+      brioDevice
+    )
+    expect(cameraOutputLayout(layout, brio, resolvedLook).cameraLook).toBeUndefined()
   })
 })
