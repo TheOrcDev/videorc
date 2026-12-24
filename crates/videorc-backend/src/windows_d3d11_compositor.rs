@@ -1117,7 +1117,6 @@ mod runtime {
     use crate::windows_d3d11_capture::{
         WindowsD3d11OutputRotation, WindowsD3d11Point, WindowsD3d11PointerBlendOperation,
         WindowsD3d11PointerShapeDescriptor, WindowsD3d11PointerShapeUpdate,
-        WindowsD3d11PointerTransform, WindowsD3d11Rect, transform_windows_d3d11_pointer,
     };
     use crate::windows_d3d11_device::WindowsD3d11Device;
     use crate::windows_d3d11_nv12_converter::{
@@ -1583,7 +1582,7 @@ mod runtime {
             pointer_position: WindowsD3d11Point,
             rotation: WindowsD3d11OutputRotation,
             pointer_shape_revision: u64,
-            pointer_shape_update: Option<&WindowsD3d11PointerShapeUpdate>,
+            pointer_shape: Option<&WindowsD3d11PointerShapeUpdate>,
         ) -> Result<bool, WindowsD3d11CompositorError> {
             if device.adapter_luid() != self.adapter_luid {
                 return Err(WindowsD3d11CompositorError::new(
@@ -1630,50 +1629,43 @@ mod runtime {
                 ));
             }
 
-            if let Some(update) = pointer_shape_update {
-                self.pointer_shape = Some(upload_pointer_shape(
-                    device,
-                    self.pointer_shape.take(),
-                    pointer_shape_revision,
-                    update,
-                )?);
+            if let Some(shape) = pointer_shape
+                && self
+                    .pointer_shape
+                    .as_ref()
+                    .is_none_or(|cache| cache.revision != pointer_shape_revision)
+            {
+                self.pointer_shape =
+                    Some(upload_pointer_shape(device, pointer_shape_revision, shape)?);
             }
-            if !pointer_visible {
+            if !desktop_changed {
                 unsafe {
                     device
                         .immediate_context()
                         .CopyResource(destination, &clean_desktop.texture);
                 }
+            }
+            // #3417: a pointer whose shape is not here is not drawn. It never
+            // stops the capture.
+            let Some(pointer_shape) = self
+                .pointer_shape
+                .as_ref()
+                .filter(|cache| pointer_visible && cache.revision == pointer_shape_revision)
+            else {
                 return Ok(false);
-            }
-            let pointer_shape = self.pointer_shape.as_ref().ok_or_else(|| {
-                WindowsD3d11CompositorError::new(
-                    WindowsD3d11CompositorErrorCode::SourceContractViolation,
-                    "visible Desktop Duplication pointer has no uploaded shape",
-                )
-            })?;
-            if pointer_shape.revision != pointer_shape_revision {
-                return Err(WindowsD3d11CompositorError::new(
-                    WindowsD3d11CompositorErrorCode::SourceContractViolation,
-                    format!(
-                        "pointer shape cache revision {} does not match observation {pointer_shape_revision}",
-                        pointer_shape.revision
-                    ),
-                ));
-            }
+            };
             let geometry = pointer_geometry(
                 pointer_position,
                 pointer_shape.descriptor,
                 pointer_shape.blend,
                 rotation,
                 dimensions,
-            )
-            .ok_or_else(|| {
-                WindowsD3d11CompositorError::new(
-                    WindowsD3d11CompositorErrorCode::SourceContractViolation,
-                    "visible pointer geometry fell outside the Desktop Duplication surface",
-                )
-            })?;
+            );
+            // Only the pointer's own pixels are drawn; the rest of the
+            // destination already holds the clean desktop.
+            let Some(viewport) = geometry.visible_viewport(dimensions) else {
+                return Ok(false);
+            };
             let constants = pointer_constants(
                 geometry,
                 pointer_shape.descriptor,
@@ -1692,8 +1684,8 @@ mod runtime {
                 "Desktop Duplication pointer",
             )?;
             let context = device.immediate_context();
-            set_viewport(context, dimensions.width, dimensions.height);
             unsafe {
+                context.RSSetViewports(Some(&[viewport]));
                 context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 context.VSSetShader(&self.shaders.full_screen_vertex, None);
                 context.VSSetConstantBuffers(0, Some(&[Some(self.constant_buffer.clone())]));
@@ -3023,6 +3015,32 @@ mod runtime {
         height: u32,
     }
 
+    impl PointerGeometry {
+        /// The part of the pointer that lies on the desktop, or `None` when
+        /// all of it is outside.
+        fn visible_viewport(
+            self,
+            dimensions: WindowsD3d11OutputDimensions,
+        ) -> Option<D3D11_VIEWPORT> {
+            let span = |start: i32, extent: u32, limit: u32| {
+                let start = i64::from(start);
+                let end = (start + i64::from(extent)).min(i64::from(limit));
+                let start = start.max(0);
+                (start < end).then_some((start as f32, (end - start) as f32))
+            };
+            let (left, width) = span(self.x, self.width, dimensions.width)?;
+            let (top, height) = span(self.y, self.height, dimensions.height)?;
+            Some(D3D11_VIEWPORT {
+                TopLeftX: left,
+                TopLeftY: top,
+                Width: width,
+                Height: height,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            })
+        }
+    }
+
     fn create_pointer_desktop_cache(
         device: &WindowsD3d11Device,
         dimensions: WindowsD3d11OutputDimensions,
@@ -3065,7 +3083,6 @@ mod runtime {
 
     fn upload_pointer_shape(
         device: &WindowsD3d11Device,
-        _existing: Option<PointerShapeCache>,
         revision: u64,
         update: &WindowsD3d11PointerShapeUpdate,
     ) -> Result<PointerShapeCache, WindowsD3d11CompositorError> {
@@ -3226,76 +3243,46 @@ mod runtime {
         (descriptor.width, height)
     }
 
+    /// Where the pointer's shape is drawn. Windows reports the shape's
+    /// top-left corner, so the hot spot plays no part (#3417), and the corner
+    /// may lie outside the desktop: a text cursor at the left edge does.
     fn pointer_geometry(
-        pointer_position: WindowsD3d11Point,
+        position: WindowsD3d11Point,
         descriptor: WindowsD3d11PointerShapeDescriptor,
         blend: WindowsD3d11PointerBlendOperation,
         rotation: WindowsD3d11OutputRotation,
         dimensions: WindowsD3d11OutputDimensions,
-    ) -> Option<PointerGeometry> {
-        let (source_width, source_height) = pointer_source_dimensions(descriptor, blend);
-        let hotspot = WindowsD3d11Point {
-            x: descriptor.hotspot_x,
-            y: descriptor.hotspot_y,
+    ) -> PointerGeometry {
+        let (width, height) = pointer_source_dimensions(descriptor, blend);
+        let from_far_edge = |side: u32, position: i32, extent: u32| {
+            let far = i64::from(side) - i64::from(position) - i64::from(extent);
+            i32::try_from(far).unwrap_or(if far < 0 { i32::MIN } else { i32::MAX })
         };
-        let transformed_hotspot = transform_windows_d3d11_pointer(
-            pointer_position,
-            WindowsD3d11Point { x: 0, y: 0 },
-            WindowsD3d11PointerTransform {
-                source_width: dimensions.width,
-                source_height: dimensions.height,
-                rotation,
-                crop: WindowsD3d11Rect {
-                    left: 0,
-                    top: 0,
-                    right: i32::try_from(dimensions.width).ok()?,
-                    bottom: i32::try_from(dimensions.height).ok()?,
-                },
-                destination_width: dimensions.width,
-                destination_height: dimensions.height,
-            },
-        )?;
-        let (rotated_hotspot_x, rotated_hotspot_y, width, height) = match rotation {
-            WindowsD3d11OutputRotation::Identity => {
-                (hotspot.x, hotspot.y, source_width, source_height)
-            }
+        let (x, y) = (position.x, position.y);
+        let (x, y, width, height) = match rotation {
+            WindowsD3d11OutputRotation::Identity => (x, y, width, height),
             WindowsD3d11OutputRotation::Rotate90 => (
-                i32::try_from(source_height)
-                    .ok()?
-                    .checked_sub(1)?
-                    .checked_sub(hotspot.y)?,
-                hotspot.x,
-                source_height,
-                source_width,
+                from_far_edge(dimensions.height, y, height),
+                x,
+                height,
+                width,
             ),
             WindowsD3d11OutputRotation::Rotate180 => (
-                i32::try_from(source_width)
-                    .ok()?
-                    .checked_sub(1)?
-                    .checked_sub(hotspot.x)?,
-                i32::try_from(source_height)
-                    .ok()?
-                    .checked_sub(1)?
-                    .checked_sub(hotspot.y)?,
-                source_width,
-                source_height,
+                from_far_edge(dimensions.width, x, width),
+                from_far_edge(dimensions.height, y, height),
+                width,
+                height,
             ),
-            WindowsD3d11OutputRotation::Rotate270 => (
-                hotspot.y,
-                i32::try_from(source_width)
-                    .ok()?
-                    .checked_sub(1)?
-                    .checked_sub(hotspot.x)?,
-                source_height,
-                source_width,
-            ),
+            WindowsD3d11OutputRotation::Rotate270 => {
+                (y, from_far_edge(dimensions.width, x, width), height, width)
+            }
         };
-        Some(PointerGeometry {
-            x: transformed_hotspot.x.checked_sub(rotated_hotspot_x)?,
-            y: transformed_hotspot.y.checked_sub(rotated_hotspot_y)?,
+        PointerGeometry {
+            x,
+            y,
             width,
             height,
-        })
+        }
     }
 
     fn pointer_constants(
