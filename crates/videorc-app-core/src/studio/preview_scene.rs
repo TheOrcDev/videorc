@@ -305,7 +305,7 @@ pub struct LayoutCommit {
 
 impl LayoutCommit {
     /// The preview smoke mode requests its own sources for the same scene.
-    pub fn for_preview(mut self, smoke_preview: bool) -> Self {
+    fn for_preview(mut self, smoke_preview: bool) -> Self {
         if smoke_preview {
             self.scene.sources = smoke_preview_compositor_sources(
                 &self.scene.sources,
@@ -349,8 +349,13 @@ pub struct SceneFollow {
 }
 
 impl SceneFollow {
-    /// Starts after commit `seen`, with `sent` already on its way.
-    pub fn new(seen: u64, sent: Option<SceneConfigParams>) -> Self {
+    /// Starts at `snapshot`, with its scene `sent` already on its way.
+    pub fn new(snapshot: &StudioSnapshot, sent: Option<SceneConfigParams>) -> Self {
+        let commit = snapshot.scenes.layout_commit.as_ref();
+        Self::after(commit.map_or(0, |commit| commit.revision), sent)
+    }
+
+    fn after(seen: u64, sent: Option<SceneConfigParams>) -> Self {
         Self {
             sent,
             seen,
@@ -358,20 +363,33 @@ impl SceneFollow {
         }
     }
 
-    /// The newest transaction commit this follower knows.
-    pub fn seen(&self) -> u64 {
-        self.seen
-    }
-
     /// The scene sent last didn't land: it goes out again.
     pub fn forget(&mut self) {
         self.sent = None;
     }
 
-    /// `commit`: a transaction commit newer than [`Self::seen`], read before
-    /// the snapshot `request` and `pending` (`transaction_pending`) are from,
-    /// so a transaction that is no longer pending has written its settings.
+    /// What to do about `request`, the scene made from `snapshot`. The
+    /// transaction's commit, whether it is still pending and the scene come
+    /// from that one snapshot: a commit read apart from it can miss the
+    /// transaction whose settings it already carries, and a scene change
+    /// would be committed twice (its glide cut short).
     pub fn next(
+        &mut self,
+        snapshot: &StudioSnapshot,
+        smoke_preview: bool,
+        request: Option<&SceneConfigParams>,
+    ) -> FollowStep {
+        let scenes = &snapshot.scenes;
+        let commit = scenes
+            .layout_commit
+            .as_ref()
+            .filter(|commit| commit.revision > self.seen)
+            .map(|commit| (**commit).clone().for_preview(smoke_preview));
+        self.step(commit, request, scenes.transaction_pending)
+    }
+
+    /// `commit`: a transaction commit this follower has not seen.
+    fn step(
         &mut self,
         commit: Option<LayoutCommit>,
         request: Option<&SceneConfigParams>,
@@ -739,33 +757,33 @@ mod tests {
 
     #[test]
     fn a_new_scene_is_sent_once_and_again_after_a_session() {
-        let mut follow = SceneFollow::new(0, None);
-        assert_eq!(follow.next(None, None, false), FollowStep::Nothing);
-        assert!(sent(&follow.next(None, Some(&both()), false)));
-        assert_eq!(follow.next(None, Some(&both()), false), FollowStep::Nothing);
-        assert_eq!(follow.next(None, None, false), FollowStep::Hold);
-        assert!(sent(&follow.next(None, Some(&both()), false)));
+        let mut follow = SceneFollow::after(0, None);
+        assert_eq!(follow.step(None, None, false), FollowStep::Nothing);
+        assert!(sent(&follow.step(None, Some(&both()), false)));
+        assert_eq!(follow.step(None, Some(&both()), false), FollowStep::Nothing);
+        assert_eq!(follow.step(None, None, false), FollowStep::Hold);
+        assert!(sent(&follow.step(None, Some(&both()), false)));
         follow.forget();
-        assert!(sent(&follow.next(None, Some(&both()), false)));
+        assert!(sent(&follow.step(None, Some(&both()), false)));
     }
 
     #[test]
     fn a_layout_transactions_own_scene_is_adopted_not_sent() {
-        let mut follow = SceneFollow::new(0, Some(both()));
+        let mut follow = SceneFollow::after(0, Some(both()));
         let mut after = both();
         after.layout.layout_preset = LayoutPreset::CameraOnly;
         // Committed, not in the settings yet.
         assert_eq!(
-            follow.next(commit(1, &after), Some(&both()), true),
+            follow.step(commit(1, &after), Some(&both()), true),
             FollowStep::Nothing
         );
         assert_eq!(
-            follow.next(None, Some(&after), true),
+            follow.step(None, Some(&after), true),
             FollowStep::Adopt(commit(1, &after).unwrap())
         );
         // Once: back and forth again is sent.
-        assert!(sent(&follow.next(None, Some(&both()), false)));
-        assert!(sent(&follow.next(None, Some(&after), false)));
+        assert!(sent(&follow.step(None, Some(&both()), false)));
+        assert!(sent(&follow.step(None, Some(&after), false)));
     }
 
     /// W128: these stayed in the Preview and Videorc Camera.
@@ -780,26 +798,26 @@ mod tests {
         for (what, after) in changes {
             // The layout change changed nothing; it settled or not.
             for pending in [true, false] {
-                let mut follow = SceneFollow::new(0, Some(both()));
-                follow.next(commit(1, &both()), Some(&both()), true);
+                let mut follow = SceneFollow::after(0, Some(both()));
+                follow.step(commit(1, &both()), Some(&both()), true);
                 assert!(
-                    sent(&follow.next(None, Some(&after), pending)),
+                    sent(&follow.step(None, Some(&after), pending)),
                     "{what}, pending {pending}"
                 );
             }
             // Seen in one look with the commit.
-            let mut follow = SceneFollow::new(0, Some(both()));
+            let mut follow = SceneFollow::after(0, Some(both()));
             assert!(
-                sent(&follow.next(commit(1, &both()), Some(&after), true)),
+                sent(&follow.step(commit(1, &both()), Some(&after), true)),
                 "{what} with the commit"
             );
             // The layout change is still settling.
             let mut moved = both();
             moved.layout.layout_preset = LayoutPreset::CameraOnly;
-            let mut follow = SceneFollow::new(0, Some(both()));
-            follow.next(commit(1, &moved), Some(&both()), true);
+            let mut follow = SceneFollow::after(0, Some(both()));
+            follow.step(commit(1, &moved), Some(&both()), true);
             assert!(
-                sent(&follow.next(None, Some(&after), true)),
+                sent(&follow.step(None, Some(&after), true)),
                 "{what} before the settle"
             );
         }
@@ -811,28 +829,28 @@ mod tests {
     #[test]
     fn an_off_back_to_the_scene_sent_last_is_sent() {
         let off = picks(Some("screen:1"), None);
-        let mut follow = SceneFollow::new(0, Some(off.clone()));
+        let mut follow = SceneFollow::after(0, Some(off.clone()));
         assert_eq!(
-            follow.next(commit(1, &both()), Some(&off), true),
+            follow.step(commit(1, &both()), Some(&off), true),
             FollowStep::Nothing
         );
         assert_eq!(
-            follow.next(None, Some(&off), false),
+            follow.step(None, Some(&off), false),
             FollowStep::Send {
                 over: commit(1, &both())
             }
         );
-        assert_eq!(follow.next(None, Some(&off), false), FollowStep::Nothing);
+        assert_eq!(follow.step(None, Some(&off), false), FollowStep::Nothing);
     }
 
     #[test]
     fn a_commit_made_during_a_session_does_not_outlive_it() {
-        let mut follow = SceneFollow::new(0, Some(both()));
-        assert_eq!(follow.next(None, None, false), FollowStep::Hold);
-        follow.next(commit(1, &both()), None, true);
-        follow.next(None, None, false);
+        let mut follow = SceneFollow::after(0, Some(both()));
+        assert_eq!(follow.step(None, None, false), FollowStep::Hold);
+        follow.step(commit(1, &both()), None, true);
+        follow.step(None, None, false);
         assert_eq!(
-            follow.next(None, Some(&both()), false),
+            follow.step(None, Some(&both()), false),
             FollowStep::Send { over: None }
         );
     }

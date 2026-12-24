@@ -56,7 +56,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
-use videorc_protocol::SceneConfigParams;
 
 use super::capture_config::{self, CaptureConfigView, simulcast_armed};
 use super::js_value::{get, string, truthy};
@@ -320,7 +319,7 @@ struct Committed {
     sources_before: Value,
     /// The scene the settings ask for once they have taken this commit
     /// (`None`: read back from the backend, not sent by the Studio).
-    follow: Option<Arc<SceneConfigParams>>,
+    follow: Option<Arc<LayoutCommit>>,
     scene_app: Option<Value>,
     saved_id: Option<String>,
     origin: Origin,
@@ -435,6 +434,11 @@ impl SwitchCore {
         self.last_commit
             .as_ref()
             .map_or(0, |commit| commit.revision)
+    }
+
+    /// The newest commit in the words a follower of the scene compares.
+    pub(super) fn layout_commit(&self) -> Option<Arc<LayoutCommit>> {
+        self.last_commit.as_ref()?.follow.clone()
     }
 
     /// `layoutIntentAwaitingProofRef !== null`: a commit waits for its
@@ -691,9 +695,16 @@ fn sources_with_newer_picks(committed: &Value, before: &Value, now: &Value) -> (
         SourceKind::Camera,
         SourceKind::Microphone,
     ] {
+        // An absent key, `null` and `false` say the same.
+        let said = |sources: &Value, field: &str| {
+            sources
+                .get(field)
+                .filter(|value| !value.is_null() && **value != Value::Bool(false))
+                .cloned()
+        };
         let picked = source_kind_fields(kind)
             .iter()
-            .any(|field| before.get(*field) != now.get(*field));
+            .any(|field| said(before, field) != said(now, field));
         if picked {
             sources = merge_source_kind(&sources, now, kind);
             capture |= kind == SourceKind::Capture;
@@ -1449,7 +1460,10 @@ impl<B: StudioBackend> Studio<B> {
             );
             scene.background = get(status.get("scene"), "background")
                 .and_then(|background| serde_json::from_value(background.clone()).ok());
-            Arc::new(scene)
+            Arc::new(LayoutCommit {
+                revision: revision.unwrap_or(0),
+                scene,
+            })
         };
         let committed = {
             let mut guard = self.lock();
@@ -2983,20 +2997,6 @@ impl<B: StudioBackend> Studio<B> {
         self.lock().scenes.switch.committed_revision()
     }
 
-    /// The newest layout transaction's commit when it is newer than `seen`:
-    /// what a follower of the Studio's scene holds the next scene against
-    /// ([`super::preview_scene::SceneFollow`]). `None` too for a scene read
-    /// back from the backend after a failed switch.
-    pub fn layout_commit_after(&self, seen: u64) -> Option<LayoutCommit> {
-        let inner = self.lock();
-        let commit = inner.scenes.switch.last_commit.as_ref()?;
-        let scene = commit.follow.as_ref()?;
-        (commit.revision > seen).then(|| LayoutCommit {
-            revision: commit.revision,
-            scene: (**scene).clone(),
-        })
-    }
-
     /// `loadScene`'s `persistWorkingVisual`: the reload committed the
     /// capture config's scene (`layout` and `sources` as sent, the
     /// committed `background`), which is the confirmed working setup. A
@@ -3053,6 +3053,26 @@ impl<B: StudioBackend> Studio<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key written as `null` or `false` where none stood is no pick: the
+    /// commit's camera stays. An Off is one.
+    #[test]
+    fn only_a_real_pick_is_newer_than_the_commit() {
+        let committed = json!({"cameraId": "camera:2", "screenId": "screen:1"});
+        let before = json!({"cameraId": "camera:1", "screenId": "screen:1"});
+        let same = json!({
+            "cameraId": "camera:1", "cameraName": null, "cameraOff": false,
+            "screenId": "screen:1", "windowId": null, "testPattern": false
+        });
+        assert_eq!(
+            sources_with_newer_picks(&committed, &before, &same),
+            (committed.clone(), false)
+        );
+        let off = json!({"cameraOff": true, "screenId": "screen:1"});
+        let (sources, capture) = sources_with_newer_picks(&committed, &before, &off);
+        assert_eq!(sources, json!({"cameraOff": true, "screenId": "screen:1"}));
+        assert!(!capture);
+    }
 
     #[test]
     fn deleting_a_scene_releases_only_its_key() {

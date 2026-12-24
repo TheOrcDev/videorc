@@ -120,12 +120,12 @@ fn follow_studio(
     smoke_preview: bool,
 ) -> SceneFeed {
     let mut snapshots = studio.watch();
-    let (first, first_mark) = {
+    let (first, first_mark, mut follow) = {
         let snapshot = snapshots.borrow();
-        (
-            preview_scene_reload(&snapshot, smoke_preview),
-            snapshot.scenes.reload_mark.clone(),
-        )
+        let first = preview_scene_reload(&snapshot, smoke_preview);
+        let sent = first.as_ref().map(|reload| reload.request.clone());
+        let follow = SceneFollow::new(&snapshot, sent);
+        (first, snapshot.scenes.reload_mark.clone(), follow)
     };
     // The capture config each request was made from: what its commit
     // confirms (`loadScene(config, config.sources)`), never the request's
@@ -138,7 +138,6 @@ fn follow_studio(
     // going on.
     let held = Arc::new(Mutex::new(SentReload::new(first_mark, first.clone())));
     let (requests, request_rx) = watch::channel(first.map(|reload| reload.request));
-    let sent = requests.borrow().clone();
     let (adopt, adopt_rx) = watch::channel::<Option<(u64, SceneConfigParams)>>(None);
 
     // The request the backend shows now (committed or adopted).
@@ -168,24 +167,17 @@ fn follow_studio(
     let studio = studio.clone();
     let confirm_runtime = runtime.clone();
     runtime.spawn(async move {
-        let mut follow = SceneFollow::new(studio.layout_commit_revision(), sent);
         loop {
-            // Before the snapshot (`SceneFollow::next`).
-            let commit = studio
-                .layout_commit_after(follow.seen())
-                .map(|commit| commit.for_preview(smoke_preview));
-            let (reload, now_mark, pending) = {
+            let (reload, now_mark, request, step) = {
                 let snapshot = snapshots.borrow_and_update();
-                (
-                    preview_scene_reload(&snapshot, smoke_preview),
-                    snapshot.scenes.reload_mark.clone(),
-                    snapshot.scenes.transaction_pending,
-                )
+                let reload = preview_scene_reload(&snapshot, smoke_preview);
+                let request = reload.as_ref().map(|reload| reload.request.clone());
+                let step = follow.next(&snapshot, smoke_preview, request.as_ref());
+                (reload, snapshot.scenes.reload_mark.clone(), request, step)
             };
-            let request = reload.as_ref().map(|reload| reload.request.clone());
             // The feed reads `adopt` once the request's wait runs out, so it
             // is set before the request.
-            let resend = match follow.next(commit, request.as_ref(), pending) {
+            let resend = match step {
                 FollowStep::Nothing => false,
                 FollowStep::Hold => {
                     adopt.send_replace(None);

@@ -3789,7 +3789,7 @@ async fn the_library_edits_write_the_whole_library_and_a_taken_name_is_said() {
 
 use videorc_app_core::scenes::v2::SceneShows;
 use videorc_app_core::scenes::view::no_screen_layout_reason;
-use videorc_app_core::studio::preview_scene::preview_scene_request;
+use videorc_app_core::studio::preview_scene::{FollowStep, SceneFollow, preview_scene_request};
 use videorc_app_core::studio::scene_switch::{ApplyOptions, TransactionOptions};
 use videorc_app_core::studio::source_selection::SourceKind;
 
@@ -3925,8 +3925,8 @@ async fn the_settings_scene_after_a_layout_change_is_the_one_committed() {
     config["layout"] = json!({"layoutPreset": "screen-camera", "cameraShape": "circle"});
     let (_, studio) = scenes_studio(config).await;
     let committed = |seen: u64| {
-        let commit = studio.layout_commit_after(seen).expect("a commit");
-        assert_eq!(studio.layout_commit_after(commit.revision), None);
+        let commit = studio.snapshot().scenes.layout_commit.expect("a commit");
+        assert!(commit.revision > seen);
         assert_eq!(
             preview_scene_request(&studio.snapshot(), false),
             Some(commit.scene.clone())
@@ -3948,6 +3948,25 @@ async fn the_settings_scene_after_a_layout_change_is_the_one_committed() {
     assert!(studio.apply_camera_background(&background).await);
     settled(&studio).await;
     assert!(committed(seen).scene.layout.camera_background.is_some());
+}
+
+/// A follower that looks only before and after a layout change still sees
+/// the settled scene and its commit together, so it isn't committed twice.
+#[tokio::test]
+async fn a_layout_change_seen_only_once_settled_is_adopted() {
+    let (_, studio) = scenes_studio(capture_config_with_camera()).await;
+    let before = studio.snapshot();
+    let mut follow = SceneFollow::new(&before, preview_scene_request(&before, false));
+    assert!(studio.apply_layout_preset("side-by-side").await);
+    settled(&studio).await;
+    let after = studio.snapshot();
+    let request = preview_scene_request(&after, false);
+    let step = follow.next(&after, false, request.as_ref());
+    assert!(matches!(step, FollowStep::Adopt(_)), "{step:?}");
+    assert_eq!(
+        follow.next(&after, false, request.as_ref()),
+        FollowStep::Nothing
+    );
 }
 
 /// A switch that fails reads the scene back; one that still shows a source

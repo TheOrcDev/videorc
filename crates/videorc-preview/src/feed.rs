@@ -2300,6 +2300,9 @@ impl ScenePolicy {
         {
             self.adopted = Some(*commit);
             if *params != request {
+                // What this feed sent last is off the backend, so a refused
+                // try goes out again too.
+                self.committed = None;
                 return Some(request);
             }
             self.committed(request);
@@ -4863,9 +4866,20 @@ mod tests {
         policy.committed(only.clone());
         policy.changed(Some(&only));
         assert_eq!(
-            policy.due(Some(only.clone()), Some(&(3, camera))),
-            Some(only)
+            policy.due(Some(only.clone()), Some(&(3, camera.clone()))),
+            Some(only.clone())
         );
+        // The backend refuses it for now: every try sends it again, until it
+        // lands.
+        for _ in 0..2 {
+            policy.superseded();
+            assert_eq!(
+                policy.due(Some(only.clone()), Some(&(3, camera.clone()))),
+                Some(only.clone())
+            );
+        }
+        policy.committed(only.clone());
+        assert_eq!(policy.due(Some(only), Some(&(3, camera))), None);
     }
 
     /// S3.1b: a scene the backend commits on its own is the app's when it is

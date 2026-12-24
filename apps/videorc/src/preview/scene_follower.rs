@@ -39,23 +39,18 @@ pub(crate) fn follow(
     let studio = studio.clone();
     runtime.spawn(async move {
         let mut snapshots = studio.watch();
-        let mut follower = SceneFollow::new(studio.layout_commit_revision(), None);
+        let mut follower = SceneFollow::new(&snapshots.borrow(), None);
         let mut superseded = 0u32;
         let mut committed = false;
         // A smoke that drives the preview itself starts no capture here.
         let mut captures_started =
             !super::auto_preview_captures_enabled(|name| std::env::var(name).ok());
         loop {
-            // Before the snapshot (`SceneFollow::next`).
-            let commit = studio.layout_commit_after(follower.seen());
-            let (request, pending) = {
+            let step = {
                 let snapshot = snapshots.borrow_and_update();
-                (
-                    preview_scene_request(&snapshot, false),
-                    snapshot.scenes.transaction_pending,
-                )
+                let request = preview_scene_request(&snapshot, false);
+                follower.next(&snapshot, false, request.as_ref())
             };
-            let step = follower.next(commit, request.as_ref(), pending);
             if matches!(step, FollowStep::Send { .. }) {
                 tokio::time::sleep(SETTLE).await;
                 if snapshots.has_changed().unwrap_or(false) {
