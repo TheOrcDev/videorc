@@ -36,7 +36,9 @@ import { prepareSmokeLaunch } from './app-launcher.mjs'
 const WINDOWS_ADMISSION_OFF =
   process.platform === 'win32' &&
   'host admission is off on Windows by design: acquirePortLock, acquireHostSmokeLock and withBuildSlot admit every caller'
-const portTest = (name, fn) => test(name, { skip: WINDOWS_ADMISSION_OFF, timeout: 10000 }, fn)
+// The timeout only ends a deadlock. These tests start several Node processes,
+// and on a busy runner one of them passed the old 10 s (2026-12-20).
+const portTest = (name, fn) => test(name, { skip: WINDOWS_ADMISSION_OFF, timeout: 30000 }, fn)
 async function freePort() {
   const server = net.createServer()
   server.listen(0, '127.0.0.1')
