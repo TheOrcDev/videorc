@@ -3915,6 +3915,27 @@ pub const CAMERA_BACKGROUND_UNAVAILABLE_LEGACY: &str = "Background effects can't
 /// What a refused legacy start says after the exact copy.
 pub const CAMERA_BACKGROUND_LEGACY_START_DETAIL: &str = "This profile records through the legacy FFmpeg capture path, which opens the camera itself and never sees the background effect.";
 
+/// `params` with the effect the camera has under its other id (plan 279): the
+/// app leaves the background out for an id it does not know, and the legacy
+/// graph must not take that for Off. For the check only: the session's own
+/// layouts keep what the app sent.
+fn with_kept_camera_background(
+    state: &AppState,
+    params: &StartSessionParams,
+) -> StartSessionParams {
+    let mut params = params.clone();
+    if let Some(camera_id) = params.sources.camera_id.clone() {
+        let kept = |layout: &mut crate::protocol::LayoutSettings| {
+            layout.camera_background = state.cameras.background_for(&camera_id, layout);
+        };
+        kept(&mut params.layout);
+        if let Some(simulcast) = params.simulcast.as_mut() {
+            kept(&mut simulcast.layout);
+        }
+    }
+    params
+}
+
 /// Plan 258 S3 (D8, privacy invariant 4): the legacy FFmpeg graph opens the
 /// camera itself, outside the camera store the effect stage gates, so a
 /// session that would take it while a camera's background is an effect is
@@ -5806,7 +5827,10 @@ async fn start_session_with_timeline(
     // outside the gated frame store. Starting it while the screen is hidden
     // would record the live screen under a "Screen hidden" chip: refuse.
     refuse_legacy_start_while_hidden(use_encoder_bridge, state.screen_privacy.view().hidden)?;
-    refuse_legacy_start_with_camera_effect(use_encoder_bridge, &params)?;
+    refuse_legacy_start_with_camera_effect(
+        use_encoder_bridge,
+        &with_kept_camera_background(&state, &params),
+    )?;
     refuse_legacy_start_with_srt_camera(use_encoder_bridge, &params)?;
     // Plan 283: FFmpeg's own display grab leaves no window out on macOS.
     let display_grab = (cfg!(target_os = "macos") && !use_encoder_bridge)
@@ -36708,6 +36732,23 @@ mod tests {
             key: None,
         });
         layout
+    }
+
+    /// Plan 279: the camera got a new id and the app has no background for it.
+    /// The legacy graph would open it plain, so it is refused as before.
+    #[test]
+    fn a_legacy_start_with_a_renamed_blurred_camera_is_refused() {
+        let state = test_state();
+        let mut params = base_params(true, false);
+        let old = params.sources.camera_id.clone().expect("a camera");
+        let new = "camera:avfoundation-native:616264".to_string();
+        state.cameras.test_alias(&old, &new);
+        let blurred = blurred_layout(params.layout.clone());
+        state.cameras.note_background(&old, &blurred);
+        params.sources.camera_id = Some(new);
+        assert!(refuse_legacy_start_with_camera_effect(false, &params).is_ok());
+        let kept = with_kept_camera_background(&state, &params);
+        assert!(refuse_legacy_start_with_camera_effect(false, &kept).is_err());
     }
 
     /// Plan 255: a legacy FFmpeg start would record a test pattern in the SRT

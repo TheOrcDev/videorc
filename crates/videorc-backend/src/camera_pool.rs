@@ -35,8 +35,8 @@ use crate::preview_camera::{
     initial_preview_camera_state, start_ready_camera,
 };
 use crate::protocol::{
-    LayoutSettings, PreviewCameraStartParams, PreviewCameraState, SourceSelection, VideoSettings,
-    default_layout_settings,
+    CameraBackground, CameraBackgroundMode, LayoutSettings, PreviewCameraStartParams,
+    PreviewCameraState, SourceSelection, VideoSettings, default_layout_settings,
 };
 use crate::source_registry::{SourceConsumerReason, SourceKey};
 use crate::state::AppState;
@@ -86,7 +86,11 @@ impl BesideCamera {
 /// ready list, or a layout that showed the camera.
 #[derive(Debug, Clone, PartialEq)]
 struct CameraLook {
-    background: Option<crate::protocol::CameraBackground>,
+    /// The id the background was given under. An app looks its settings up by
+    /// id and leaves the field out both for Off and for an id it does not know,
+    /// so "no background" counts only under this id ([`PoolState::background`]).
+    named: String,
+    background: Option<CameraBackground>,
     mirror: bool,
 }
 
@@ -165,6 +169,44 @@ impl PoolState {
             .find(|known| self.same_camera(known, camera_id))
             .cloned()
             .unwrap_or_else(|| camera_id.to_string())
+    }
+
+    /// The background `camera_id` gets when a layout or the ready list asks for
+    /// `asked`. A camera whose id changed (a twin was plugged in, plan 279 M1)
+    /// keeps the effect it had until one is given, or Off is said out loud,
+    /// under the new id: the plain picture is never shown because a setting was
+    /// not found.
+    fn background(
+        &self,
+        camera_id: &str,
+        asked: Option<&CameraBackground>,
+    ) -> Option<CameraBackground> {
+        if asked.is_some() {
+            return asked.cloned();
+        }
+        let look = self.looks.get(&self.look_id(camera_id))?;
+        (look.named != camera_id)
+            .then(|| look.background.clone())
+            .flatten()
+            .filter(|background| background.mode != CameraBackgroundMode::Off)
+    }
+
+    fn note_look(&mut self, camera_id: &str, asked: Option<&CameraBackground>, mirror: bool) {
+        let look_id = self.look_id(camera_id);
+        let background = self.background(camera_id, asked);
+        let kept = asked.is_none() && background.is_some();
+        let named = match self.looks.get(&look_id) {
+            Some(look) if kept => look.named.clone(),
+            _ => camera_id.to_string(),
+        };
+        self.looks.insert(
+            look_id,
+            CameraLook {
+                named,
+                background,
+                mirror,
+            },
+        );
     }
 
     fn layout_for(&self, camera_id: &str) -> LayoutSettings {
@@ -290,7 +332,11 @@ impl CameraPool {
     ) {
         let mut pool = self.lock();
         pool.canvas = Some((key.video.clone(), key.ffmpeg_path.clone()));
-        note_look(&mut pool, &key.source_key.id, layout);
+        pool.note_look(
+            &key.source_key.id,
+            layout.camera_background.as_ref(),
+            layout.camera_mirror,
+        );
         move_main(&mut pool, camera, &key.source_key);
         drop(pool);
         self.wake();
@@ -316,7 +362,29 @@ impl CameraPool {
 
     /// A layout that shows `camera_id` was committed with this look.
     pub fn note_background(&self, camera_id: &str, layout: &LayoutSettings) {
-        note_look(&mut self.lock(), camera_id, layout);
+        self.lock().note_look(
+            camera_id,
+            layout.camera_background.as_ref(),
+            layout.camera_mirror,
+        );
+    }
+
+    /// The background `layout` puts on `camera_id`, with an effect the camera
+    /// has under its other id kept ([`PoolState::background`]).
+    pub fn background_for(
+        &self,
+        camera_id: &str,
+        layout: &LayoutSettings,
+    ) -> Option<CameraBackground> {
+        self.lock()
+            .background(camera_id, layout.camera_background.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_alias(&self, one: &str, other: &str) {
+        self.lock()
+            .aliases
+            .push((one.to_string(), other.to_string()));
     }
 
     /// The main entry, locked. If another entry became the main one while
@@ -340,17 +408,6 @@ impl CameraPool {
     pub fn wake(&self) {
         self.changed.notify_one();
     }
-}
-
-fn note_look(pool: &mut PoolState, camera_id: &str, layout: &LayoutSettings) {
-    let camera_id = pool.look_id(camera_id);
-    pool.looks.insert(
-        camera_id,
-        CameraLook {
-            background: layout.camera_background.clone(),
-            mirror: layout.camera_mirror,
-        },
-    );
 }
 
 fn move_main(pool: &mut PoolState, camera: &PreviewCameraSlot, key: &SourceKey) {
@@ -384,14 +441,7 @@ pub async fn set_ready_cameras(
             .map(|camera| SourceKey::camera(camera.camera_id.clone()))
             .collect();
         for camera in &params.cameras {
-            let look_id = entries.look_id(&camera.camera_id);
-            entries.looks.insert(
-                look_id,
-                CameraLook {
-                    background: camera.background.clone(),
-                    mirror: camera.mirror,
-                },
-            );
+            entries.note_look(&camera.camera_id, camera.background.as_ref(), camera.mirror);
         }
         if entries.canvas.is_none() || entries.main_key.is_none() {
             entries.canvas = Some((
@@ -1385,6 +1435,44 @@ mod tests {
         move_main(&mut pool.lock(), &main, &key(3));
         assert_eq!(pool.entries().len(), 2);
         assert!(pool.holds(&key(1), &main) && pool.holds(&key(2), &other));
+    }
+
+    #[test]
+    fn a_camera_under_a_new_id_keeps_its_effect_until_that_id_gets_one_or_says_off() {
+        let background = |mode| CameraBackground {
+            mode,
+            blur_pct: 70,
+            edges: crate::protocol::CameraBackgroundEdges::Balanced,
+            asset_id: None,
+            key: None,
+        };
+        let blur = background(CameraBackgroundMode::Blur);
+        let off = background(CameraBackgroundMode::Off);
+        let (old, new) = (key(1).id, key(3).id);
+        let pool = CameraPool::default();
+        pool.test_alias(&old, &new);
+        let mut entries = pool.lock();
+        entries.note_look(&old, Some(&blur), false);
+        // The app does not know the new id: every commit leaves the field out.
+        for _ in 0..2 {
+            entries.note_look(&new, None, true);
+            assert_eq!(entries.background(&new, None), Some(blur.clone()));
+            assert_eq!(
+                entries.layout_for(&new).camera_background,
+                Some(blur.clone())
+            );
+            assert!(entries.layout_for(&new).camera_mirror);
+        }
+        assert_eq!(entries.background(&key(2).id, None), None, "another camera");
+        // Off said out loud counts under any id.
+        entries.note_look(&new, Some(&off), false);
+        assert_eq!(entries.background(&new, None), None);
+        // Given under the new id, it is that id's: leaving it out is Off again.
+        entries.note_look(&old, Some(&blur), false);
+        entries.note_look(&new, Some(&blur), false);
+        entries.note_look(&new, None, false);
+        assert_eq!(entries.background(&new, None), None);
+        assert_eq!(entries.layout_for(&old).camera_background, None);
     }
 
     #[test]

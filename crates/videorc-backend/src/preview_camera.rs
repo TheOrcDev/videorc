@@ -186,15 +186,17 @@ use crate::metal_compositor::source_zerocopy_enabled;
 /// the selected camera's at the output boundary) on a camera session's
 /// stage. A picture resolves through the managed background registry; one
 /// that does not resolve still arms, and its cover shows the neutral ground.
+/// An effect the camera has under its other id stays on (plan 279).
 pub(crate) fn apply_camera_background_to_shared(
     state: &AppState,
+    camera_id: &str,
     shared: &Arc<StdMutex<PreviewCameraShared>>,
     layout: &LayoutSettings,
 ) {
     effect_stage::arm_camera_background(
         &state.resource_authority,
         shared,
-        layout.camera_background.as_ref(),
+        state.cameras.background_for(camera_id, layout).as_ref(),
         layout.camera_mirror,
     );
 }
@@ -209,20 +211,26 @@ pub(crate) async fn apply_camera_background(
     camera_id: Option<&str>,
     layout: &LayoutSettings,
 ) {
-    let shared = state
+    let running = state
         .cameras
         .entry_showing(camera_id)
         .lock()
         .await
         .active
         .as_ref()
-        .filter(|active| camera_id.is_none_or(|camera_id| active.camera_id == camera_id))
-        .map(|active| Arc::clone(&active.shared));
+        // By either id: an effect turned on under the camera's new id must
+        // reach the session that runs under the old one.
+        .filter(|active| {
+            camera_id
+                .is_none_or(|camera_id| state.cameras.same_camera(&active.camera_id, camera_id))
+        })
+        .map(|active| (active.camera_id.clone(), Arc::clone(&active.shared)));
     if let Some(camera_id) = camera_id {
         state.cameras.note_background(camera_id, layout);
     }
-    if let Some(shared) = shared {
-        apply_camera_background_to_shared(state, &shared, layout);
+    if let Some((running_id, shared)) = running {
+        let camera_id = camera_id.unwrap_or(&running_id);
+        apply_camera_background_to_shared(state, camera_id, &shared, layout);
     }
 }
 
@@ -2012,7 +2020,12 @@ async fn start_registered_preview_camera(
     ));
     // Plan 258 S3: arm before the first frame, so a camera switch, a session
     // start or a relaunch with an effect on starts on the cover (invariant 2).
-    apply_camera_background_to_shared(&state, &shared, &params.layout);
+    apply_camera_background_to_shared(
+        &state,
+        &start_lease.key.source_key.id,
+        &shared,
+        &params.layout,
+    );
     let (stop_tx, stop_rx) = std_mpsc::channel();
     let (startup_tx, startup_rx) = std_mpsc::channel();
     let thread_shared = Arc::clone(&shared);
@@ -3709,8 +3722,9 @@ fn camera_event_matches_slot(
     // its running path to `by-path` so a later twin cannot hijack it. If that
     // single webcam is unplugged and moved to another USB port, the connect
     // edge carries the same `by-id` as `unique_id` with the new port's
-    // `by-path` as `alternate_unique_id`. A known twin is listed under its own
-    // `by-path`, never as `unique_id == by-id`, so it cannot match here.
+    // `by-path` as `alternate_unique_id`. Once two cameras shared a `by-id` in
+    // this run, neither is listed under it again (`shared_by_id`), so a moved
+    // twin cannot match here: this camera stays missing (plan 279 M2b).
     event.connected
         && slot.status.state == PreviewCameraState::Disconnected
         && linux_by_id_camera_path(slot.status.camera_id.as_deref()).as_deref()
@@ -3737,7 +3751,8 @@ fn reconnect_device_unique_id(
         }
         #[cfg(target_os = "linux")]
         {
-            return crate::linux_v4l2_camera::resolve_linux_v4l2_running_path(&event.unique_id);
+            return crate::linux_v4l2_camera::resolve_linux_v4l2_running_path(&event.unique_id)
+                .unwrap_or(previous_device_unique_id);
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -4385,7 +4400,8 @@ async fn begin_camera_start(
         state.cameras.make_main(&camera, &start_key, layout);
         if let Some(active) = slot.active.as_mut() {
             active.layout = layout.clone();
-            apply_camera_background_to_shared(state, &active.shared, layout);
+            let camera_id = &start_key.source_key.id;
+            apply_camera_background_to_shared(state, camera_id, &active.shared, layout);
         }
         let mut reused = slot.status.clone();
         reused.updated_at = Utc::now().to_rfc3339();
@@ -5012,7 +5028,7 @@ async fn reuse_current_camera_source(
 
     if let Some(active) = slot.active.as_mut() {
         active.layout = layout.clone();
-        apply_camera_background_to_shared(state, &active.shared, layout);
+        apply_camera_background_to_shared(state, &source_key.id, &active.shared, layout);
     }
     let mut status = slot.status.clone();
     status.updated_at = Utc::now().to_rfc3339();
@@ -5403,12 +5419,13 @@ fn selected_camera_source(camera_id: &str) -> Option<SelectedCameraSource> {
                 .map(|device_name| SelectedCameraSource::WindowsDshow { device_name })
         })
         .or_else(|| {
-            crate::linux_v4l2_camera::parse_linux_v4l2_camera_id(camera_id).map(|device_path| {
-                #[cfg(target_os = "linux")]
-                let device_path =
-                    crate::linux_v4l2_camera::resolve_linux_v4l2_running_path(&device_path);
-                SelectedCameraSource::LinuxV4l2 { device_path }
-            })
+            let device_path = crate::linux_v4l2_camera::parse_linux_v4l2_camera_id(camera_id)?;
+            // `None`: two cameras shared this id, and which one is meant
+            // cannot be told. A missing camera, never a guess (plan 279 M2b).
+            #[cfg(target_os = "linux")]
+            let device_path =
+                crate::linux_v4l2_camera::resolve_linux_v4l2_running_path(&device_path)?;
+            Some(SelectedCameraSource::LinuxV4l2 { device_path })
         })
         // Plan 214 A5: a saved id naming Videorc Camera resolves to nothing
         // (no silent substitute, plan 213 E): the camera never captures itself.
@@ -10227,7 +10244,7 @@ pub(crate) async fn apply_ready_camera_background(
 ) {
     let slot = camera.lock().await;
     if let Some(active) = slot.active.as_ref() {
-        apply_camera_background_to_shared(state, &active.shared, layout);
+        apply_camera_background_to_shared(state, &active.camera_id, &active.shared, layout);
     }
 }
 
@@ -11177,8 +11194,20 @@ mod tests {
         let plain = test_layout(false);
         apply_camera_background(&state, Some(second), &plain).await;
         assert!(armed().await, "another camera's layout leaves it armed");
+        // A twin was plugged in and the first camera has a new id, which the
+        // app has no setting for: the plain picture must not show.
+        let renamed = "camera:avfoundation-native:616264";
+        state.cameras.test_alias(first, renamed);
+        for _ in 0..2 {
+            apply_camera_background(&state, Some(renamed), &plain).await;
+            assert!(armed().await, "a new id does not take the effect off");
+        }
         apply_camera_background(&state, Some(first), &plain).await;
         assert!(!armed().await, "its own layout takes it off");
+        apply_camera_background(&state, Some(renamed), &layout).await;
+        assert!(armed().await, "the new id reaches the running camera");
+        apply_camera_background(&state, Some(renamed), &plain).await;
+        assert!(!armed().await, "given under the new id, it goes under it");
     }
 
     #[tokio::test]
