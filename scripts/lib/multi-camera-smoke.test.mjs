@@ -4,8 +4,10 @@ import { test } from 'node:test'
 
 import {
   FIXTURE_COLOURS,
+  assessCutOutput,
   assessPoolRecording,
   assessReadyCameras,
+  assessSameFrameCuts,
   cameraInColour,
   cameraRuns,
   counterDistance,
@@ -61,6 +63,28 @@ test('the pool recording: one camera only, and it kept running while off air', (
   assert.match(assessPoolRecording(restarted, options).failures[0], /restarted or stalled/)
   const leaked = [...count(1, 0, 60), ...count(2, 0, 1), ...count(1, 61, 60)]
   assert.match(assessPoolRecording(leaked, options).failures[0], /camera 2 is on the recording/)
+})
+
+test('a cut is clean, on time, and on the same frame in every output', () => {
+  const count = (camera, from, length) =>
+    Array.from({ length }, (_, index) => frame(camera, camera ? from + index : null))
+  const options = { order: [1, 2, 1], cutSeconds: [10, 12], fps: 30 }
+  const good = [...count(null, 0, 2), ...count(1, 0, 90), ...count(2, 90, 60), ...count(1, 150, 30)]
+  const { failures, cuts } = assessCutOutput(good, options)
+  assert.deepEqual(failures, [])
+  assert.deepEqual(cuts, [
+    { frame: 92, camera: 2, counter: 90 },
+    { frame: 152, camera: 1, counter: 150 }
+  ])
+  assert.deepEqual(assessSameFrameCuts(cuts, structuredClone(cuts)), [])
+  assert.match(
+    assessSameFrameCuts(cuts, [{ ...cuts[0], counter: 91 }, cuts[1]])[0],
+    /cut 1 starts on frame 90/
+  )
+  const black = [...count(1, 0, 90), ...count(null, 0, 1), ...count(2, 91, 60), ...count(1, 151, 9)]
+  assert.match(assessCutOutput(black, options).failures[0], /it shows \[1,null,2,1\]/)
+  const late = [...count(1, 0, 90), ...count(2, 90, 70), ...count(1, 160, 30)]
+  assert.match(assessCutOutput(late, options).failures[0], /70 frames apart, expected 60\.0/)
 })
 
 test('a ready camera runs, stays running and keeps its rate', () => {
