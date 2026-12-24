@@ -545,7 +545,7 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
     };
 
     let shared_usb2_or_unknown = matches!(side, UsbSide::Usb1 | UsbSide::Usb2 | UsbSide::Unknown);
-    let planning_modes = filter_useful_modes(&supported_modes);
+    let planning_modes = filter_useful_modes(&supported_modes, side);
 
     // Filter eligible modes within remaining budget; raw YUYV above 480p is
     // never planned on a shared USB 2 / Unknown bucket.
@@ -713,21 +713,26 @@ fn is_at_least_min_useful_size(mode: CameraModeSpec) -> bool {
     mode.long_side() >= MIN_USEFUL_LONG_SIDE && mode.short_side() >= MIN_USEFUL_SHORT_SIDE
 }
 
-fn filter_useful_modes(modes: &[CameraModeSpec]) -> Vec<CameraModeSpec> {
-    let useful: Vec<CameraModeSpec> = modes
+fn filter_useful_modes(modes: &[CameraModeSpec], side: UsbSide) -> Vec<CameraModeSpec> {
+    // Apply the 640x360 floor only when the camera has a compressed mode at or
+    // above it; small raw (YUYV) modes genuinely save USB 2 bandwidth, and a
+    // camera whose only compressed mode is smaller than 640x360 must still be
+    // able to pick it instead of falling back to >480p raw (G13dw M4b recheck #2).
+    if !modes
+        .iter()
+        .any(|m| is_at_least_min_useful_size(*m) && !m.format.is_raw_for_side(side))
+    {
+        return modes.to_vec();
+    }
+    modes
         .iter()
         .copied()
         .filter(|mode| is_at_least_min_useful_size(*mode))
-        .collect();
-    if useful.is_empty() {
-        modes.to_vec()
-    } else {
-        useful
-    }
+        .collect()
 }
 
 fn smallest_mjpeg_or_any(modes: &[CameraModeSpec], side: UsbSide) -> Option<CameraModeSpec> {
-    let pool = filter_useful_modes(modes);
+    let pool = filter_useful_modes(modes, side);
     let mjpeg = pool
         .iter()
         .copied()
@@ -3349,7 +3354,7 @@ mod tests {
             scene_box: None,
             crop_fraction: 1.0,
             target_fps: 30,
-            available_modes: c920_modes,
+            available_modes: c920_modes.clone(),
             bucket_peers: vec![
                 BucketPeer {
                     camera_id: "cam-1".into(),
@@ -3455,6 +3460,88 @@ mod tests {
             panic!("expected Planned");
         };
         assert_eq!((rungs[0].width, rungs[0].height), (320, 240));
+
+        // Raw-only (YUYV) camera keeps small raw modes that genuinely save
+        // USB 2 bandwidth (60 Mbit/s left -> 320x180 YUYV at 29 Mbit/s, not
+        // 640x360 YUYV at 116 Mbit/s; G13dw M4b recheck #2).
+        let yuyv_only = plan_camera_modes(&CameraPlanRequest {
+            camera_id: "cam-yuyv".into(),
+            topology: usb2_topology("xhci-14"),
+            canvas: (1920, 1080),
+            scene_box: None,
+            crop_fraction: 1.0,
+            target_fps: 30,
+            available_modes: vec![
+                CameraModeSpec {
+                    width: 640,
+                    height: 360,
+                    fps: 30,
+                    format: CameraPixelFormat::Yuyv,
+                },
+                CameraModeSpec {
+                    width: 320,
+                    height: 180,
+                    fps: 30,
+                    format: CameraPixelFormat::Yuyv,
+                },
+            ],
+            bucket_peers: vec![
+                BucketPeer {
+                    camera_id: "cam-1".into(),
+                    reserved_mbps: Some(110.0),
+                    full_mode_mbps: 110.0,
+                },
+                BucketPeer {
+                    camera_id: "cam-2".into(),
+                    reserved_mbps: Some(110.0),
+                    full_mode_mbps: 110.0,
+                },
+            ],
+        });
+        let PlannedCameraMode::Planned { rungs, .. } = yuyv_only else {
+            panic!("expected Planned");
+        };
+        assert_eq!(
+            (rungs[0].width, rungs[0].height, rungs[0].format),
+            (320, 180, CameraPixelFormat::Yuyv)
+        );
+
+        // Camera with YUYV 720p and MJPEG 320x240 picks MJPEG 320x240 on a
+        // shared USB 2 port instead of falling back to 464 Mbit/s raw 720p.
+        let raw_hd_small_mjpeg = plan_camera_modes(&CameraPlanRequest {
+            camera_id: "cam-mixed".into(),
+            topology: usb2_topology("xhci-14"),
+            canvas: (1920, 1080),
+            scene_box: None,
+            crop_fraction: 1.0,
+            target_fps: 30,
+            available_modes: vec![
+                CameraModeSpec {
+                    width: 1280,
+                    height: 720,
+                    fps: 30,
+                    format: CameraPixelFormat::Yuyv,
+                },
+                CameraModeSpec {
+                    width: 320,
+                    height: 240,
+                    fps: 30,
+                    format: CameraPixelFormat::Mjpeg,
+                },
+            ],
+            bucket_peers: vec![BucketPeer {
+                camera_id: "cam-1".into(),
+                reserved_mbps: Some(110.0),
+                full_mode_mbps: 110.0,
+            }],
+        });
+        let PlannedCameraMode::Planned { rungs, .. } = raw_hd_small_mjpeg else {
+            panic!("expected Planned");
+        };
+        assert_eq!(
+            (rungs[0].width, rungs[0].height, rungs[0].format),
+            (320, 240, CameraPixelFormat::Mjpeg)
+        );
     }
 
     #[test]
