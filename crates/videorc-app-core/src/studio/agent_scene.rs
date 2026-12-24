@@ -1266,7 +1266,9 @@ impl<B: StudioBackend> Studio<B> {
                         Value::Object(overrides.clone()),
                     );
                     if !self.apply_layout_patch(entry_patch).await {
-                        return AgentIntentOutcome::refused(copy::FAILED);
+                        return AgentIntentOutcome::refused(
+                            self.scene_change_failure(copy::FAILED),
+                        );
                     }
                     let mut map = BTreeMap::new();
                     for (sid, val) in &overrides {

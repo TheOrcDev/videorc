@@ -11316,7 +11316,7 @@ async fn start_countdown(
     state: &AppState,
     params: countdown::CountdownStartParams,
 ) -> Result<countdown::CountdownStatus> {
-    recording::ensure_takeover_can_show(state).await?;
+    recording::ensure_countdown_can_show(state).await?;
     let title = countdown::validate_start(&params)?;
     let (width, height) = {
         let compositor = state.compositor.lock().await;
@@ -25529,6 +25529,9 @@ mod tests {
             let response =
                 handle_text_message_with_role(&state, &activate, BackendRole::Renderer).await;
             assert!(response.ok, "ring {ring}: {:?}", response.error);
+            // The overlay layer has no clock: a countdown stays refused.
+            let recording_refuses = recording::ensure_countdown_can_show(&state).await;
+            assert_eq!(recording_refuses.is_ok(), ring);
         }
     }
 

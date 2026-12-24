@@ -320,11 +320,6 @@ impl Inner {
                 .iter()
                 .any(|command| matches!(command, ClipsCommand::RestartForSources { .. }));
         commands.extend(moved);
-        commands.extend(self.clips.ring.note_fixed_picture(
-            &picture_key(&self.capture.config["layout"]),
-            fixed,
-            &facts,
-        ));
         let shape_key = format!(
             "{}|{}|{}|{}|{}|{:?}",
             capture.video.width,
@@ -335,7 +330,16 @@ impl Inner {
             self.clips.smoke_seconds,
         );
         let preset = format!("{:?}", capture.layout.layout_preset);
-        commands.extend(self.clips.ring.note_shape(&shape_key, &facts));
+        // A new shape already stops the ring, which comes back with the new
+        // picture.
+        let reshaped = self.clips.ring.note_shape(&shape_key, &facts);
+        let fixed = fixed && reshaped.is_empty();
+        commands.extend(reshaped);
+        commands.extend(self.clips.ring.note_fixed_picture(
+            &picture_key(&self.capture.config["layout"]),
+            fixed,
+            &facts,
+        ));
         if self.clips.layout_preset.as_deref() != Some(preset.as_str()) {
             let first = self.clips.layout_preset.is_none();
             self.clips.layout_preset = Some(preset);
@@ -1227,7 +1231,10 @@ mod tests {
             let mut status = inner.session.status().clone();
             status.state = videorc_protocol::RecordingState::Recording;
             status.replay_only = true;
+            // As the backend says it, for a Clips ring too.
+            status.accepts_live_scene_edits = Some(!restarts);
             inner.session.set_status_for_test(status);
+            assert!(!inner.picture_is_fixed(), "the streamer is idle");
             inner.clips.queued.clear();
             note(inner);
             assert!(inner.clips.queued.is_empty(), "nothing changed");

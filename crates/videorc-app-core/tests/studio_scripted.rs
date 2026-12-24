@@ -4071,6 +4071,48 @@ async fn nothing_changes_the_scene_while_the_recordings_picture_is_fixed() {
     assert!(apply(&studio, "default-screen-only").await);
 }
 
+/// With only Clips running the streamer is idle. The backend says the same
+/// about the ring's picture (4K at 60 fps on a Mac), but nothing is refused:
+/// the Preview follows, and the ring starts again with the new picture.
+#[tokio::test]
+async fn a_clips_ring_with_a_fixed_picture_refuses_nothing() {
+    let (backend, studio, _) = clips_studio(capture_config_with_camera()).await;
+    backend.with(|script| {
+        script.start_answers = [Ok(RecordingStatus {
+            accepts_live_scene_edits: Some(false),
+            ..ring_session()
+        })]
+        .into();
+    });
+    studio.clips_due().await;
+    let status = studio.snapshot().session.status;
+    assert!(status.replay_only && status.accepts_live_scene_edits == Some(false));
+    let mut notices = studio.notices();
+
+    assert!(apply(&studio, "default-screen-only").await);
+    assert!(studio.apply_layout_preset("camera-only").await);
+    settled(&studio).await;
+    assert!(studio.undo_layout().await);
+    settled(&studio).await;
+    assert!(
+        studio
+            .apply_camera_background(&json!({ "mode": "blur", "blurPct": 80 }))
+            .await
+    );
+    settled(&studio).await;
+    assert!(studio.apply_working_background(None).await.is_ok());
+    settled(&studio).await;
+    for kind in [SourceKind::Capture, SourceKind::Camera] {
+        assert!(
+            studio
+                .source_switch_reason(kind)
+                .is_none_or(|reason| !reason.contains("on this recording")),
+            "{kind:?}"
+        );
+    }
+    assert!(!said(&mut notices).contains(&fixed_picture_notice()));
+}
+
 /// Follow the app in front asks at every app change. It tells the streamer
 /// once per recording that the picture can't follow.
 #[tokio::test]

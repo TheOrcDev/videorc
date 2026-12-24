@@ -8,8 +8,8 @@
 //! The backend refuses the same (`scene-change-refused`).
 //!
 //! The backend says which session it is
-//! (`recording.status.acceptsLiveSceneEdits: false`), and never for the
-//! Clips ring: the streamer is idle then.
+//! (`recording.status.acceptsLiveSceneEdits: false`). The Clips ring says it
+//! too, but refuses nothing: the streamer is idle then.
 
 use std::sync::Arc;
 
@@ -71,9 +71,15 @@ pub(super) fn ring_keeps_its_picture(video: &videorc_protocol::VideoSettings) ->
 }
 
 impl Inner {
-    /// The running recording keeps the picture it started with.
+    /// The running recording keeps the picture it started with. Never with
+    /// only the Clips ring running, though the backend says the same of its
+    /// picture: the streamer is idle, the Preview follows, and the ring
+    /// starts again.
     pub(super) fn picture_is_fixed(&self) -> bool {
-        self.session.is_active() && self.session.status().accepts_live_scene_edits == Some(false)
+        let status = self.session.status();
+        self.session.is_active()
+            && !super::session_is_replay_only(status)
+            && status.accepts_live_scene_edits == Some(false)
     }
 
     /// Why the Screen or Camera picker can't change its source. The

@@ -3853,6 +3853,16 @@ pub async fn ensure_takeover_can_show(state: &AppState) -> Result<(), TakeoverRe
     }
 }
 
+/// The same for a countdown, whose clock is drawn by the compositor only: the
+/// overlay layer would keep its background without the time. A video takeover
+/// is not refused there: its still covers the screen, as plan 268 chose.
+pub async fn ensure_countdown_can_show(state: &AppState) -> Result<(), TakeoverRefused> {
+    match live_scene_edit_refusal(state).await {
+        Some(_) => Err(TakeoverRefused),
+        None => Ok(()),
+    }
+}
+
 /// What a refused legacy start says after the exact Hide screen copy.
 pub const SCREEN_HIDE_LEGACY_START_DETAIL: &str = "This profile records through the legacy FFmpeg capture path, which cannot hide the screen; show the screen first, or choose a profile the encoder bridge supports.";
 
