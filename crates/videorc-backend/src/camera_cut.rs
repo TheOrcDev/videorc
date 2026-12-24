@@ -855,7 +855,8 @@ pub(crate) mod tests {
         assert!(!state.cameras.test_is_known(&fourth));
         pick(&state, &fourth, None).await;
         appears(&fourth, "a pick without a word").await;
-        // A saved scene, committed with a layout of its own.
+        // A saved scene, committed with a layout of its own, after the session.
+        *state.recording.lock().await = None;
         let mut scene = state.scene.lock().await.clone();
         scene.sources[0].device_id = Some(second.clone());
         crate::live_layout::commit_idle_scene_with_layout(
