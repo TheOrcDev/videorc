@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use videorc_protocol::cameras::{PoolCameraMode, PoolCameraReason};
 
@@ -567,39 +567,8 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
     let rungs = build_step_down_rungs(primary, &request.available_modes, side);
     let estimated_mbps = estimate_mode_bandwidth_mbps(primary, side);
 
-    let lowered = full_mode.is_some_and(|full| {
-        primary.pixels() < full.pixels()
-            || (primary.pixels() == full.pixels() && primary.fps < full.fps)
-    });
-    let reason = if lowered {
-        let is_unknown_bucket = matches!(request.topology, CameraBusTopology::Unknown);
-        let other_camera_id = if is_unknown_bucket {
-            None
-        } else {
-            // Prefer an open peer over an unopened configured peer, sorted
-            // deterministically by camera id.
-            request
-                .bucket_peers
-                .iter()
-                .filter(|peer| peer.reserved_mbps.is_some())
-                .map(|peer| peer.camera_id.as_str())
-                .min()
-                .or_else(|| {
-                    request
-                        .bucket_peers
-                        .iter()
-                        .map(|peer| peer.camera_id.as_str())
-                        .min()
-                })
-                .map(ToString::to_string)
-        };
-        Some(PoolCameraReason::UsbShared {
-            other_camera_id,
-            suspected: !request.topology.is_known_usb(),
-        })
-    } else {
-        None
-    };
+    let reason =
+        usb_shared_reason_for_mode(&request.topology, full_mode, primary, &request.bucket_peers);
 
     PlannedCameraMode::Planned {
         rungs,
@@ -607,6 +576,46 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
         full_mode,
         reason,
     }
+}
+
+/// Computes `PoolCameraReason::UsbShared` when `opened` is lower in size or
+/// frame rate than `full_mode` on a shared USB bucket.
+pub fn usb_shared_reason_for_mode(
+    topology: &CameraBusTopology,
+    full_mode: Option<CameraModeSpec>,
+    opened: CameraModeSpec,
+    bucket_peers: &[BucketPeer],
+) -> Option<PoolCameraReason> {
+    let lowered = full_mode.is_some_and(|full| {
+        opened.pixels() < full.pixels()
+            || (opened.pixels() == full.pixels() && opened.fps < full.fps)
+    });
+    if !lowered {
+        return None;
+    }
+    let is_unknown_bucket = matches!(topology, CameraBusTopology::Unknown);
+    let other_camera_id = if is_unknown_bucket {
+        None
+    } else {
+        // Prefer an open peer over an unopened configured peer, sorted
+        // deterministically by camera id.
+        bucket_peers
+            .iter()
+            .filter(|peer| peer.reserved_mbps.is_some())
+            .map(|peer| peer.camera_id.as_str())
+            .min()
+            .or_else(|| {
+                bucket_peers
+                    .iter()
+                    .map(|peer| peer.camera_id.as_str())
+                    .min()
+            })
+            .map(ToString::to_string)
+    };
+    Some(PoolCameraReason::UsbShared {
+        other_camera_id,
+        suspected: !topology.is_known_usb(),
+    })
 }
 
 /// Target capture box when the bucket is short: the camera's largest configured
@@ -1030,6 +1039,201 @@ impl BucketReservationTable {
             .active
             .contains_key(&slot_id)
     }
+
+    /// Atomically snapshots open peers in `topology`'s bucket, merges any
+    /// non-open `configured_peers`, runs [`plan_camera_modes`], and claims
+    /// `slot_id`'s reservation before releasing the lock.
+    ///
+    /// Serializing read + plan + reserve under one mutex ensures two cameras
+    /// opening concurrently never both claim the full bucket budget.
+    /// Non-USB cameras return `Unconstrained` with `None` guard.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_and_reserve(
+        self: &Arc<Self>,
+        slot_id: usize,
+        camera_id: String,
+        topology: CameraBusTopology,
+        canvas: (u32, u32),
+        scene_box: Option<(u32, u32)>,
+        crop_fraction: f32,
+        target_fps: u32,
+        available_modes: Vec<CameraModeSpec>,
+        configured_peers: Vec<BucketPeer>,
+    ) -> (PlannedCameraMode, Option<BandwidthReservationGuard>) {
+        let Some(bucket) = topology.bucket_key() else {
+            let plan = plan_camera_modes(&CameraPlanRequest {
+                camera_id,
+                topology,
+                canvas,
+                scene_box,
+                crop_fraction,
+                target_fps,
+                available_modes,
+                bucket_peers: Vec::new(),
+            });
+            return (plan, None);
+        };
+
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut bucket_peers: Vec<BucketPeer> = guard
+            .active
+            .values()
+            .filter(|entry| entry.bucket == bucket && entry.slot_id != slot_id)
+            .map(|entry| BucketPeer {
+                camera_id: entry.camera_id.clone(),
+                reserved_mbps: Some(entry.reserved_mbps),
+                full_mode_mbps: entry.full_mode_mbps,
+            })
+            .collect();
+        for peer in configured_peers {
+            if !bucket_peers
+                .iter()
+                .any(|existing| existing.camera_id == peer.camera_id)
+            {
+                bucket_peers.push(peer);
+            }
+        }
+
+        let plan = plan_camera_modes(&CameraPlanRequest {
+            camera_id: camera_id.clone(),
+            topology: topology.clone(),
+            canvas,
+            scene_box,
+            crop_fraction,
+            target_fps,
+            available_modes,
+            bucket_peers,
+        });
+
+        let side = match &topology {
+            CameraBusTopology::Usb { side, .. } => match side {
+                UsbSide::Unknown => UsbSide::Usb2,
+                other => *other,
+            },
+            CameraBusTopology::Unknown => UsbSide::Unknown,
+            CameraBusTopology::NonUsb => unreachable!(),
+        };
+        let (reserved_mbps, full_mode_mbps) = match &plan {
+            PlannedCameraMode::Unconstrained { estimated_mbps, .. } => {
+                (*estimated_mbps, *estimated_mbps)
+            }
+            PlannedCameraMode::Planned {
+                estimated_mbps,
+                full_mode,
+                ..
+            } => {
+                let full_mbps = full_mode
+                    .map(|mode| estimate_mode_bandwidth_mbps(mode, side))
+                    .unwrap_or(*estimated_mbps);
+                (*estimated_mbps, full_mbps)
+            }
+        };
+        let freed_capacity = guard
+            .active
+            .get(&slot_id)
+            .is_some_and(|prev| prev.bucket != bucket || reserved_mbps + 0.01 < prev.reserved_mbps);
+        guard.active.insert(
+            slot_id,
+            ActiveReservation {
+                slot_id,
+                camera_id,
+                bucket,
+                reserved_mbps,
+                full_mode_mbps,
+            },
+        );
+        if freed_capacity {
+            guard.revision = guard.revision.wrapping_add(1);
+        }
+        drop(guard);
+
+        (
+            plan,
+            Some(BandwidthReservationGuard {
+                table: Arc::clone(self),
+                slot_id,
+            }),
+        )
+    }
+
+    /// Returns currently open peer camera ids in `topology`'s bucket,
+    /// excluding `exclude_slot_id` (sorted deterministically).
+    pub fn open_peer_ids_for_topology(
+        &self,
+        topology: &CameraBusTopology,
+        exclude_slot_id: usize,
+    ) -> Vec<String> {
+        let Some(bucket) = topology.bucket_key() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = self
+            .open_peers_in_bucket(&bucket, exclude_slot_id)
+            .into_iter()
+            .map(|peer| peer.camera_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+}
+
+/// RAII guard holding one pool slot's active USB bandwidth reservation.
+/// Dropping the guard (on normal stop, start failure, cancellation, or thread
+/// exit) releases the slot's reservation and bumps the table's revision so
+/// `UsbFull`-paused peers learn capacity may have freed.
+#[derive(Debug)]
+pub struct BandwidthReservationGuard {
+    table: Arc<BucketReservationTable>,
+    slot_id: usize,
+}
+
+impl BandwidthReservationGuard {
+    /// Updates the slot's committed reservation (e.g. after a start ladder
+    /// succeeds on a stepped-down rung). Lowers bump the table revision.
+    pub fn update(
+        &self,
+        camera_id: impl Into<String>,
+        bucket: UsbBucketKey,
+        reserved_mbps: f64,
+        full_mode_mbps: f64,
+    ) -> u64 {
+        self.table.reserve(
+            self.slot_id,
+            camera_id,
+            bucket,
+            reserved_mbps,
+            full_mode_mbps,
+        )
+    }
+}
+
+impl Drop for BandwidthReservationGuard {
+    fn drop(&mut self) {
+        self.table.release(self.slot_id);
+    }
+}
+
+/// Per-start bandwidth planning context handed from
+/// `start_registered_preview_camera` to the native capture thread.
+#[derive(Clone, Debug)]
+pub struct CameraBandwidthStartContext {
+    pub slot_id: usize,
+    pub topology: CameraBusTopology,
+    pub configured_peers: Vec<BucketPeer>,
+    pub reservations: Arc<BucketReservationTable>,
+    /// Starting rung offset (used by macOS pre-frame-1 warm-up step-down).
+    pub initial_rung_offset: usize,
+}
+
+impl Default for CameraBandwidthStartContext {
+    fn default() -> Self {
+        Self {
+            slot_id: 0,
+            topology: CameraBusTopology::NonUsb,
+            configured_peers: Vec::new(),
+            reservations: Arc::new(BucketReservationTable::new()),
+            initial_rung_offset: 0,
+        }
+    }
 }
 
 /// Non-blocking cache populated on device arrival/enumeration; reads never
@@ -1039,18 +1243,29 @@ pub struct TopologyCache {
     entries: Mutex<HashMap<String, CameraBusTopology>>,
 }
 
+static GLOBAL_TOPOLOGY_CACHE: LazyLock<TopologyCache> = LazyLock::new(TopologyCache::new);
+
+/// Process-wide topology cache populated off the open path by native camera
+/// enumeration (`camera_capture::list_native_cameras`).
+pub fn global_topology_cache() -> &'static TopologyCache {
+    &GLOBAL_TOPOLOGY_CACHE
+}
+
 impl TopologyCache {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn get_or_unknown(&self, camera_id: &str) -> CameraBusTopology {
+    pub fn get(&self, camera_id: &str) -> Option<CameraBusTopology> {
         self.entries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(camera_id)
             .cloned()
-            .unwrap_or(CameraBusTopology::Unknown)
+    }
+
+    pub fn get_or_unknown(&self, camera_id: &str) -> CameraBusTopology {
+        self.get(camera_id).unwrap_or(CameraBusTopology::Unknown)
     }
 
     pub fn replace_all(&self, entries: HashMap<String, CameraBusTopology>) {

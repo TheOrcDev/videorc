@@ -70,6 +70,10 @@ const MAX_BACKGROUND_EFFECTS: usize = if cfg!(target_os = "macos") {
 };
 /// Rates within this of the last published one are not a change.
 const FPS_HYSTERESIS: u32 = 1;
+/// Plan 279 M4 (macOS): how long a newly-started shared-USB session may stay
+/// live with zero frames before stepping down one rung (never after frame 1).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MACOS_USB_WARMUP_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// When the keeper may open a camera again. It goes with the entry, on air or
 /// off.
@@ -329,6 +333,42 @@ impl CameraPool {
             .chain(pool.beside.values().map(|beside| &beside.slot))
             .map(Arc::clone)
             .collect()
+    }
+
+    /// Plan 279 M4: peer camera ids from all pool entries (main, beside, and
+    /// ready list), excluding `exclude_slot` (`G2a7l` point #2: includes a
+    /// camera that just left a scene and is still open during grace).
+    pub(crate) fn bandwidth_peer_ids(&self, exclude_slot: &PreviewCameraSlot) -> Vec<String> {
+        let pool = self.lock();
+        let mut ids = Vec::new();
+        let mut push_unique = |id: &str| {
+            if !ids
+                .iter()
+                .any(|existing: &String| pool.same_camera(existing, id))
+            {
+                ids.push(id.to_string());
+            }
+        };
+        if !Arc::ptr_eq(&pool.main, exclude_slot)
+            && let Some(key) = pool.main_key.as_ref()
+        {
+            push_unique(&key.id);
+        }
+        for (key, beside) in &pool.beside {
+            if !Arc::ptr_eq(&beside.slot, exclude_slot) {
+                push_unique(&key.id);
+            }
+        }
+        for key in &pool.ready {
+            let is_excluded_main = pool.main_is(key) && Arc::ptr_eq(&pool.main, exclude_slot);
+            let is_excluded_beside = pool
+                .beside(&key.id)
+                .is_some_and(|beside| Arc::ptr_eq(&beside.slot, exclude_slot));
+            if !is_excluded_main && !is_excluded_beside {
+                push_unique(&key.id);
+            }
+        }
+        ids
     }
 
     /// Whether `camera` is still the entry of `key`.
@@ -854,6 +894,7 @@ pub async fn set_ready_cameras(
             ));
         }
     }
+    state.camera_reservations.note_topology_or_ready_change();
     // The cameras off air have no layout to carry their look. The main one has
     // its layout's, which the app commits beside this; but an effect the list
     // turns on never waits for that commit, which a scene without the camera
@@ -1025,10 +1066,17 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
         {
             reopen.failures = 0;
         }
+        if maybe_step_down_macos_zero_frame(state, &key, &camera, is_main, on_air, &view).await {
+            continue;
+        }
+        let current_usb_revision = state.camera_reservations.revision();
         if is_main {
             // The app and capture recovery own the camera on air. One the
             // list keeps while no scene shows it is the keeper's.
-            let wanted = !on_air && !main_is_lent && !turns.keep_off(&pool.lock(), &key);
+            let wanted = !on_air
+                && !main_is_lent
+                && !turns.keep_off(&pool.lock(), &key)
+                && !usb_full_paused(current_usb_revision, &view);
             if wanted && !view.busy && !view.unplugged {
                 open(state, &key, &camera);
             }
@@ -1066,9 +1114,10 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
             continue;
         }
         let wrong_canvas = view.active && !on_air && view.canvas != canvas;
-        if (!view.busy && !view.unplugged)
-            || wrong_canvas
-            || needs_reopening(&key, is_iphone, &view)
+        if !usb_full_paused(current_usb_revision, &view)
+            && ((!view.busy && !view.unplugged)
+                || wrong_canvas
+                || needs_reopening(&key, is_iphone, &view, current_usb_revision))
         {
             open(state, &key, &camera);
         }
@@ -1078,10 +1127,16 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
 /// An open camera that stopped delivering long enough ago to try again. An
 /// iPhone comes back by itself when it is unlocked, and the SRT Camera waits
 /// for its sender: neither is helped by a restart.
-fn needs_reopening(key: &SourceKey, is_iphone: bool, view: &CameraEntryView) -> bool {
+fn needs_reopening(
+    key: &SourceKey,
+    is_iphone: bool,
+    view: &CameraEntryView,
+    current_usb_revision: u64,
+) -> bool {
     if !view.active
         || view.starting
         || view.unplugged
+        || usb_full_paused(current_usb_revision, view)
         || crate::srt_camera::is_srt_camera_id(&key.id)
         || is_iphone
     {
@@ -1090,6 +1145,114 @@ fn needs_reopening(key: &SourceKey, is_iphone: bool, view: &CameraEntryView) -> 
     match view.frame_age {
         Some(age) => age >= REOPEN_STALLED_AFTER,
         None => view.status.no_video == Some(true),
+    }
+}
+
+/// Plan 279 M4 (`G2a7l` point #4): pause automatic reopens after `UsbFull`
+/// until `BucketReservationTable::revision()` advances (a peer closes, lowers
+/// its mode, hotplugs, or the ready list changes). Checked before `open()` and
+/// in `needs_reopening()` so backoff failure counts are never incremented.
+fn usb_full_paused(current_revision: u64, view: &CameraEntryView) -> bool {
+    matches!(
+        view.bandwidth_reason,
+        Some(PoolCameraReason::UsbFull { .. })
+    ) && view.usb_full_revision == Some(current_revision)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MacOsZeroFrameAction {
+    None,
+    StepDown(usize),
+    MarkUsbFull(PoolCameraReason),
+}
+
+/// Pure decision for macOS pre-frame-1 zero-frame warm-up step-down (plan 279
+/// M4, `G2a7l` point #5): never fires after frame 1 has arrived, never exceeds
+/// `MAX_BUS_FULL_STEP_DOWNS` retries, and emits `UsbFull { suspected: true }`
+/// only when another camera is open in the same known USB bucket.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_zero_frame_action(
+    view: &CameraEntryView,
+    topology: &crate::camera_topology::CameraBusTopology,
+    open_peer_ids: &[String],
+) -> MacOsZeroFrameAction {
+    if !view.active
+        || view.starting
+        || view.unplugged
+        || view.frame_age.is_some()
+        || view.status.frames_captured > 0
+        || open_peer_ids.is_empty()
+        || view
+            .live_for
+            .is_none_or(|live| live < MACOS_USB_WARMUP_TIMEOUT)
+    {
+        return MacOsZeroFrameAction::None;
+    }
+    if view.macos_warmup_rung_offset < crate::camera_topology::MAX_BUS_FULL_STEP_DOWNS {
+        return MacOsZeroFrameAction::StepDown(view.macos_warmup_rung_offset + 1);
+    }
+    match crate::camera_topology::classify_bus_full_start_failure(
+        crate::camera_topology::CameraStartFailureEvidence::MacOsWarmupZeroFrames,
+        topology,
+        open_peer_ids,
+    ) {
+        crate::camera_topology::BusFailureAction::StepDownOrUsbFull(reason) => {
+            MacOsZeroFrameAction::MarkUsbFull(reason)
+        }
+        _ => MacOsZeroFrameAction::None,
+    }
+}
+
+/// Plan 279 M4 (macOS): steps down a shared-USB session that acked `Live` but
+/// delivered zero frames within `MACOS_USB_WARMUP_TIMEOUT`, strictly before
+/// frame 1 (never restarting an on-air camera that has delivered frames or
+/// while a recording/stream holds an output).
+async fn maybe_step_down_macos_zero_frame(
+    state: &AppState,
+    key: &SourceKey,
+    camera: &PreviewCameraSlot,
+    is_main: bool,
+    on_air: bool,
+    view: &CameraEntryView,
+) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, key, camera, is_main, on_air, view);
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Never restart a main camera on air while a recording/stream is active.
+        if is_main && on_air && state.recording.try_lock().is_ok_and(|r| r.is_some()) {
+            return false;
+        }
+        let topology = state.camera_topology_for(&key.id);
+        let slot_id = crate::preview_camera::camera_slot_id(camera);
+        let open_peer_ids = state
+            .camera_reservations
+            .open_peer_ids_for_topology(&topology, slot_id);
+        match macos_zero_frame_action(view, &topology, &open_peer_ids) {
+            MacOsZeroFrameAction::None => false,
+            MacOsZeroFrameAction::StepDown(next_offset) => {
+                {
+                    let mut slot = camera.lock().await;
+                    slot.macos_warmup_rung_offset = next_offset;
+                }
+                open(state, key, camera);
+                true
+            }
+            MacOsZeroFrameAction::MarkUsbFull(reason) => {
+                close_ready_camera(state, camera).await;
+                let revision = state.camera_reservations.revision();
+                let mut slot = camera.lock().await;
+                slot.status.state = PreviewCameraState::Failed;
+                slot.status.camera_id = Some(key.id.clone());
+                slot.bandwidth_reason = Some(reason);
+                slot.usb_full_revision = Some(revision);
+                true
+            }
+        }
     }
 }
 
@@ -1314,7 +1477,7 @@ async fn read_cameras(state: &AppState, used: &CamerasInUse) -> Vec<PoolCameraSt
                 .as_ref()
                 .filter(|_| camera_state == PoolCameraState::Running)
                 .and_then(running_mode),
-            full_mode: None,
+            full_mode: bandwidth_full_mode_for_status(view.as_ref(), reason.as_ref()),
             background_limit: turns.full_for(&entries, &key),
             state: camera_state,
             reason,
@@ -1407,6 +1570,21 @@ fn is_not_open(view: &CameraEntryView) -> bool {
         && view.status.camera_id.is_none()
 }
 
+/// Plan 279 M4: attach `full_mode` only when a USB bandwidth reason applies.
+fn bandwidth_full_mode_for_status(
+    view: Option<&CameraEntryView>,
+    reason: Option<&PoolCameraReason>,
+) -> Option<PoolCameraMode> {
+    if matches!(
+        reason,
+        Some(PoolCameraReason::UsbShared { .. } | PoolCameraReason::UsbFull { .. })
+    ) {
+        view.and_then(|v| v.bandwidth_full_mode.clone())
+    } else {
+        None
+    }
+}
+
 /// Pure: a camera's state and reason from what its entry says.
 fn camera_state(
     is_iphone: bool,
@@ -1427,7 +1605,9 @@ fn camera_state(
     match view.status.state {
         PreviewCameraState::Starting => (PoolCameraState::Starting, None),
         PreviewCameraState::Live => match view.frame_age {
-            Some(age) if age < STALLED_AFTER => (PoolCameraState::Running, None),
+            Some(age) if age < STALLED_AFTER => {
+                (PoolCameraState::Running, view.bandwidth_reason.clone())
+            }
             None if view.status.no_video != Some(true) => (PoolCameraState::Starting, None),
             _ => (
                 PoolCameraState::Paused,
@@ -1444,7 +1624,11 @@ fn camera_state(
         }
         PreviewCameraState::Failed => (
             PoolCameraState::Failed,
-            Some(failure_reason(view.status.message.as_deref())),
+            Some(
+                view.bandwidth_reason
+                    .clone()
+                    .unwrap_or_else(|| failure_reason(view.status.message.as_deref())),
+            ),
         ),
         PreviewCameraState::Disconnected => (PoolCameraState::Closed, None),
     }
@@ -2421,6 +2605,10 @@ mod tests {
             frame_age,
             live_for: Some(Duration::from_secs(60)),
             lent_to_talk_show: false,
+            bandwidth_reason: None,
+            bandwidth_full_mode: None,
+            usb_full_revision: None,
+            macos_warmup_rung_offset: 0,
         }
     }
 
@@ -2494,14 +2682,15 @@ mod tests {
     #[test]
     fn only_a_camera_a_restart_can_help_is_reopened() {
         let stalled = view(PreviewCameraState::Live, Some(REOPEN_STALLED_AFTER));
-        assert!(needs_reopening(&key(1), false, &stalled));
-        assert!(!needs_reopening(&key(1), true, &stalled), "an iPhone");
+        assert!(needs_reopening(&key(1), false, &stalled, 0));
+        assert!(!needs_reopening(&key(1), true, &stalled, 0), "an iPhone");
         let srt = SourceKey::camera(crate::srt_camera::SRT_CAMERA_ID);
-        assert!(!needs_reopening(&srt, false, &stalled));
+        assert!(!needs_reopening(&srt, false, &stalled, 0));
         assert!(!needs_reopening(
             &key(1),
             false,
-            &view(PreviewCameraState::Live, Some(STALLED_AFTER))
+            &view(PreviewCameraState::Live, Some(STALLED_AFTER)),
+            0,
         ));
         assert_eq!(reopen_backoff(0), Duration::from_secs(1));
         assert_eq!(reopen_backoff(3), Duration::from_secs(8));
@@ -2535,5 +2724,218 @@ mod tests {
         assert_eq!(rate(30, 29), 30);
         assert_eq!(rate(30, 31), 30);
         assert_eq!(rate(30, 24), 24);
+    }
+
+    fn video_1080p() -> VideoSettings {
+        VideoSettings {
+            preset: VideoPreset::Custom,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrate_kbps: 6000,
+        }
+    }
+
+    fn shared_usb2_topology() -> crate::camera_topology::CameraBusTopology {
+        crate::camera_topology::CameraBusTopology::Usb {
+            controller_id: "xhci-test-14".to_string(),
+            side: crate::camera_topology::UsbSide::Usb2,
+            link_speed_mbps: Some(480),
+            port_path: Some("1-2".to_string()),
+            root_hub: Some("usb1".to_string()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn usb_bandwidth_main_reservation_is_seen_by_ready_cameras_without_disturbing_main() {
+        let state = test_state();
+        let topo = shared_usb2_topology();
+        for n in [1, 2, 3] {
+            state
+                .camera_topology
+                .insert(numbered_fixture_device_id(n), topo.clone());
+        }
+
+        // Open camera 1 as the main on-air camera at 1080p30.
+        let mut cam1_start = show(1);
+        cam1_start.video = video_1080p();
+        start_preview_camera(state.clone(), cam1_start).await;
+        let on_air = entry(&state, 1);
+        let main_slot_id = crate::preview_camera::camera_slot_id(&on_air);
+        assert!(
+            state.camera_reservations.has_reservation(main_slot_id),
+            "main camera must hold a USB reservation"
+        );
+        let generation = test_camera_generation(&on_air).await;
+
+        // Open cameras 2 and 3 beside it on the same USB 2 controller.
+        let mut ready_params = ready(&[1, 2, 3]);
+        ready_params.video = video_1080p();
+        set_ready_cameras(&state, ready_params).await.unwrap();
+        let status = wait_for(&state, "all three cameras running", |s| running(s) == 3).await;
+
+        // Rule 1: opening cameras 2 and 3 never disturbed camera 1.
+        assert_eq!(test_camera_generation(&on_air).await, generation);
+        let main_status = status
+            .cameras
+            .iter()
+            .find(|c| c.camera_id == numbered_fixture_device_id(1))
+            .expect("main camera status");
+        assert_eq!(main_status.reason, None);
+
+        // At least one of the newly opened peers had to step down to 720p30
+        // with UsbShared and full_mode=1080p30 while keeping asked canvas at 1080p.
+        let lowered = status
+            .cameras
+            .iter()
+            .find(|c| matches!(c.reason, Some(PoolCameraReason::UsbShared { .. })))
+            .expect("third camera on shared USB 2 must report UsbShared");
+        assert_eq!(
+            lowered.full_mode,
+            Some(PoolCameraMode {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+            })
+        );
+        let lowered_slot = state.cameras.entry_showing(Some(&lowered.camera_id));
+        let lowered_view = camera_entry_view(&lowered_slot).await;
+        assert_eq!(
+            lowered_view
+                .canvas
+                .as_ref()
+                .map(|(v, _)| (v.width, v.height)),
+            Some((1920, 1080)),
+            "ActivePreviewCamera.video must stay at the asked canvas (G2a7l point #1)"
+        );
+        assert_eq!(
+            (
+                lowered_view.status.selected_format_width,
+                lowered_view.status.selected_format_height,
+            ),
+            (Some(1280), Some(720)),
+            "third USB 2 camera should plan at 720p"
+        );
+
+        // Closing the lowered camera releases its reservation and bumps revision.
+        let rev_before = state.camera_reservations.revision();
+        let lowered_slot_id = crate::preview_camera::camera_slot_id(&lowered_slot);
+        close_ready_camera(&state, &lowered_slot).await;
+        assert!(!state.camera_reservations.has_reservation(lowered_slot_id));
+        assert!(state.camera_reservations.revision() > rev_before);
+
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn usb_bandwidth_ready_camera_reservations_are_seen_by_main_camera() {
+        let state = test_state();
+        let topo = shared_usb2_topology();
+        for n in [1, 2, 3] {
+            state
+                .camera_topology
+                .insert(numbered_fixture_device_id(n), topo.clone());
+        }
+
+        // Open Ready cameras 1 and 2 first (220 Mbit/s reserved on USB 2).
+        let mut ready_params = ready(&[1, 2]);
+        ready_params.video = video_1080p();
+        set_ready_cameras(&state, ready_params).await.unwrap();
+        wait_for(&state, "two ready cameras running", |s| running(s) == 2).await;
+
+        // Now start main camera 3 on the same USB 2 controller: it sees both
+        // Ready reservations and plans at 720p30 with UsbShared.
+        let mut cam3_start = show(3);
+        cam3_start.video = video_1080p();
+        start_preview_camera(state.clone(), cam3_start).await;
+        let main_slot = entry(&state, 3);
+        let main_view = camera_entry_view(&main_slot).await;
+        assert_eq!(
+            (
+                main_view.status.selected_format_width,
+                main_view.status.selected_format_height,
+            ),
+            (Some(1280), Some(720))
+        );
+        assert!(matches!(
+            main_view.bandwidth_reason,
+            Some(PoolCameraReason::UsbShared {
+                other_camera_id: Some(_),
+                suspected: false,
+            })
+        ));
+
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[test]
+    fn usb_full_pauses_keeper_until_revision_advances_and_macos_warmup_stops_after_frame_one() {
+        let full_reason = PoolCameraReason::UsbFull {
+            other_camera_ids: vec!["cam-1".to_string()],
+            suspected: false,
+        };
+        let mut failed = view(PreviewCameraState::Failed, None);
+        failed.bandwidth_reason = Some(full_reason.clone());
+        failed.usb_full_revision = Some(7);
+
+        // camera_state prefers bandwidth_reason over generic Failed message.
+        assert_eq!(
+            camera_state(false, &failed),
+            (PoolCameraState::Failed, Some(full_reason))
+        );
+        // Paused while revision matches; unpaused the moment revision advances.
+        assert!(usb_full_paused(7, &failed));
+        assert!(!usb_full_paused(8, &failed));
+
+        let mut stalled_usb_full = view(PreviewCameraState::Live, Some(REOPEN_STALLED_AFTER));
+        stalled_usb_full.bandwidth_reason = Some(PoolCameraReason::UsbFull {
+            other_camera_ids: vec!["cam-1".to_string()],
+            suspected: true,
+        });
+        stalled_usb_full.usb_full_revision = Some(7);
+        assert!(!needs_reopening(&key(1), false, &stalled_usb_full, 7));
+        assert!(needs_reopening(&key(1), false, &stalled_usb_full, 8));
+
+        // macOS zero-frame warm-up: steps down twice before frame 1, then UsbFull
+        // on known USB bucket, and NEVER fires after frame 1 arrives.
+        let topo = shared_usb2_topology();
+        let peers = vec!["cam-1".to_string()];
+        let mut zero_frame = view(PreviewCameraState::Live, None);
+        zero_frame.live_for = Some(MACOS_USB_WARMUP_TIMEOUT);
+        zero_frame.status.frames_captured = 0;
+        assert_eq!(
+            macos_zero_frame_action(&zero_frame, &topo, &peers),
+            MacOsZeroFrameAction::StepDown(1)
+        );
+        zero_frame.macos_warmup_rung_offset = 1;
+        assert_eq!(
+            macos_zero_frame_action(&zero_frame, &topo, &peers),
+            MacOsZeroFrameAction::StepDown(2)
+        );
+        zero_frame.macos_warmup_rung_offset = 2;
+        assert_eq!(
+            macos_zero_frame_action(&zero_frame, &topo, &peers),
+            MacOsZeroFrameAction::MarkUsbFull(PoolCameraReason::UsbFull {
+                other_camera_ids: peers.clone(),
+                suspected: true,
+            })
+        );
+        // Unknown bucket withholds UsbFull after step 2.
+        assert_eq!(
+            macos_zero_frame_action(
+                &zero_frame,
+                &crate::camera_topology::CameraBusTopology::Unknown,
+                &peers,
+            ),
+            MacOsZeroFrameAction::None
+        );
+        // Once frame 1 has arrived, zero-frame warm-up NEVER triggers (G2a7l #5).
+        let mut after_frame_one = view(PreviewCameraState::Live, Some(Duration::from_millis(33)));
+        after_frame_one.status.frames_captured = 1;
+        after_frame_one.live_for = Some(Duration::from_secs(10));
+        assert_eq!(
+            macos_zero_frame_action(&after_frame_one, &topo, &peers),
+            MacOsZeroFrameAction::None
+        );
     }
 }
