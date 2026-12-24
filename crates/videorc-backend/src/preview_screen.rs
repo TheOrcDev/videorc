@@ -522,6 +522,12 @@ enum NativeScreenCommand {
     /// it ([`crate::window_size_follow`]). Sent by the frame callback too.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     WindowSizeChanged,
+    /// W162: the window switched to stands still and sent no picture: take one
+    /// through the stream's own filter ([`still_picture_wanted`]).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    StillPicture {
+        generation: u64,
+    },
 }
 
 /// Plan 215 C2: the running stream's target again, with the new exclusion
@@ -589,6 +595,12 @@ struct ScreenSwapOutcome {
 const SCREEN_SWAP_UPDATE_TIMEOUT: Duration = Duration::from_millis(250);
 #[cfg(target_os = "macos")]
 const SCREEN_SWAP_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(250);
+/// W162: a still window's only picture comes within 35 ms of the switch or
+/// never, so after this one is asked for, and gets this much longer.
+#[cfg(target_os = "macos")]
+const SCREEN_SWAP_STILL_PICTURE_AFTER: Duration = Duration::from_millis(100);
+#[cfg(target_os = "macos")]
+const SCREEN_SWAP_STILL_PICTURE_GRACE: Duration = Duration::from_millis(150);
 /// A swap's bounded discovery load (when the cache is cold) plus its
 /// updates, with slack, before the supervisor stops waiting for the thread.
 #[cfg(target_os = "macos")]
@@ -1066,6 +1078,31 @@ fn arm_capture_generation(guard: &mut PreviewScreenShared, attribution: SwapAttr
     guard.swap_confirmed_at = None;
     guard.swap_next_rect = attribution.next_rect;
     guard.picture_proof = PictureProof::Missing;
+    guard.idle_since_swap = false;
+}
+
+/// The capture said at `at` that nothing changed. Said after the stream took
+/// the next target, it proves that the stream runs on that target.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn note_idle_capture(guard: &mut PreviewScreenShared, at: Instant) {
+    if captured_after_swap(guard, at) {
+        guard.idle_since_swap = true;
+    }
+}
+
+/// W162: whether one picture taken beside the stream may be this swap's first.
+/// Only while the stream itself says the target stands still
+/// ([`note_idle_capture`]): a stream that says nothing may be stuck, and a
+/// picture over it would stay up while its window moves on. Never over a
+/// picture the stream sent, and never for another swap.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn still_picture_wanted(guard: &PreviewScreenShared, generation: u64) -> bool {
+    guard.idle_since_swap
+        && guard.capture_generation == generation
+        && guard.latest_frame_generation != generation
+        && guard
+            .swap_attribution
+            .is_none_or(|attribution| attribution.next_generation == generation)
 }
 
 /// How a swap that begins now tells the two targets' frames apart.
@@ -1427,6 +1464,9 @@ pub struct PreviewScreenShared {
     swap_next_rect: Option<ScreenRect>,
     /// Whether the newest picture is that target's ([`take_unproven_picture`]).
     picture_proof: PictureProof,
+    /// The stream has said since that swap that its target stands still
+    /// ([`still_picture_wanted`]).
+    idle_since_swap: bool,
     /// Diagnostic: the next target's first frame came before the stream
     /// update's completion and began its generation itself.
     generation_began_early: bool,
@@ -3613,7 +3653,8 @@ async fn swap_screen_in_place(
         }
     };
     // The next target's first frame, within the swap budget.
-    let deadline = outcome.stamped_at + SCREEN_SWAP_FIRST_FRAME_TIMEOUT;
+    let mut deadline = outcome.stamped_at + SCREEN_SWAP_FIRST_FRAME_TIMEOUT;
+    let mut still_picture = false;
     let first_frame = loop {
         let found = {
             let guard = shared
@@ -3635,6 +3676,25 @@ async fn swap_screen_in_place(
         if Instant::now() >= deadline {
             break None;
         }
+        if !still_picture
+            && plan.source.window_id.is_some()
+            && outcome.stamped_at.elapsed() >= SCREEN_SWAP_STILL_PICTURE_AFTER
+            && still_picture_wanted(
+                &shared
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                generation,
+            )
+            && supervisor.active.as_ref().is_some_and(|owner| {
+                owner
+                    .stop_tx
+                    .send(NativeScreenCommand::StillPicture { generation })
+                    .is_ok()
+            })
+        {
+            still_picture = true;
+            deadline += SCREEN_SWAP_STILL_PICTURE_GRACE;
+        }
         tokio::time::sleep(Duration::from_millis(2)).await;
     };
     let Some((frame, frames_captured, dropped_frames, source_fps, began_early)) = first_frame
@@ -3644,8 +3704,8 @@ async fn swap_screen_in_place(
             plan.source,
             generation,
             format!(
-                "the next target delivered no frame within {} ms of the in-place change",
-                SCREEN_SWAP_FIRST_FRAME_TIMEOUT.as_millis()
+                "the next target delivered no frame within {} ms of the in-place change (still picture asked: {still_picture})",
+                (deadline - outcome.stamped_at).as_millis()
             ),
         )
         .await;
@@ -3739,7 +3799,7 @@ async fn swap_screen_in_place(
     )
     .await;
     tracing::info!(
-        "[capture-generation] source={} generation={} reason=swap-in-place source_id={} content_ms={} content_cached={} update_ms={} first_frame_ms={} began_early={}",
+        "[capture-generation] source={} generation={} reason=swap-in-place source_id={} content_ms={} content_cached={} update_ms={} first_frame_ms={} began_early={} still_picture={still_picture}",
         screen_source_log_kind(plan.source),
         generation,
         plan.source.source_id,
@@ -9841,6 +9901,9 @@ mod macos {
                                 );
                             }
                         }
+                        Ok(NativeScreenCommand::StillPicture { generation }) => {
+                            autoreleasepool(|_| take_still_picture(&session, &shared, generation));
+                        }
                         Ok(NativeScreenCommand::WindowSizeChanged) => {
                             window_settles_at = Some(Instant::now() + WINDOW_SIZE_SETTLE);
                         }
@@ -10922,10 +10985,80 @@ mod macos {
                 // Nothing changed since the last frame, at `captured_at`: a
                 // show waiting on that proof publishes the held picture.
                 confirm_screen_current_at(shared, captured_at);
+                note_idle_capture(
+                    &mut shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    captured_at,
+                );
             }
             return;
         }
+        publish_sample_buffer(
+            sample_buffer,
+            shared,
+            callback_started_at,
+            captured_at,
+            screen_rect,
+            None,
+        );
+    }
 
+    /// W162: one picture of the running target through the stream's own filter
+    /// and configuration, so it can show nothing else, published like a frame
+    /// of the stream (Hide screen's gate included). Dated when it was asked
+    /// for: it was taken later, never earlier.
+    fn take_still_picture(
+        session: &ScreenSession,
+        shared: &Arc<StdMutex<PreviewScreenShared>>,
+        generation: u64,
+    ) {
+        // The class does not exist before macOS 14: the capture restarts there.
+        let Some(manager) = AnyClass::get(c"SCScreenshotManager") else {
+            return;
+        };
+        let asked_at = Instant::now();
+        let shared = Arc::clone(shared);
+        let handler = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
+            if !error.is_null() {
+                return;
+            }
+            // SAFETY: ScreenCaptureKit hands over a valid sample buffer for
+            // this call, or null.
+            if let Some(sample) = unsafe { sample.as_ref() } {
+                publish_sample_buffer(
+                    sample,
+                    &shared,
+                    Instant::now(),
+                    asked_at,
+                    None,
+                    Some(generation),
+                );
+            }
+        });
+        // SAFETY: the class exists, so macOS 14's selector does; the filter,
+        // configuration and handler are of the types it takes, and it copies
+        // the handler.
+        unsafe {
+            let _: () = msg_send![
+                manager,
+                captureSampleBufferWithFilter: &*session._filter,
+                configuration: &*session._configuration,
+                completionHandler: &*handler
+            ];
+        }
+    }
+
+    /// Publishes one picture. `still` is the swap a picture taken beside the
+    /// stream was asked for ([`take_still_picture`]).
+    fn publish_sample_buffer(
+        sample_buffer: &CMSampleBuffer,
+        shared: &Arc<StdMutex<PreviewScreenShared>>,
+        callback_started_at: Instant,
+        captured_at: Instant,
+        screen_rect: Option<ScreenRect>,
+        still: Option<u64>,
+    ) {
         let Some(pixel_buffer) = (unsafe { sample_buffer.image_buffer() }) else {
             lose_screen_frame(shared);
             return;
@@ -11032,6 +11165,10 @@ mod macos {
         let mut guard = shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if still.is_some_and(|generation| !still_picture_wanted(&guard, generation)) {
+            // The stream sent its own meanwhile, or another switch began.
+            return;
+        }
         // A frame that could show Notes, or another protected window, reaches
         // no store: the last picture stays up on every output.
         if let FrameVerdict::Hold { refresh } = admit_past_protected_windows(
@@ -12843,6 +12980,57 @@ mod tests {
         screen_rect: Option<ScreenRect>,
     ) -> Option<u64> {
         super::frame_capture_generation(shared, screen_rect, Instant::now())
+    }
+
+    /// W162: a picture taken beside the stream is a switch's first one only
+    /// while the stream says the window stands still, never over the stream's
+    /// own picture and never for another switch.
+    #[test]
+    fn a_still_picture_needs_a_stream_that_runs_on_the_next_window() {
+        let alpha = (40.0, 40.0, 1280.0, 720.0);
+        let beta = (200.0, 230.0, 1280.0, 720.0);
+        let ms = Duration::from_millis;
+        let mut shared = swap_in_flight(beta, alpha);
+        let before = Instant::now();
+        // Nothing is wanted before the stream took the window.
+        note_idle_capture(&mut shared, before);
+        assert!(!still_picture_wanted(&shared, 2));
+        let confirmed_at = confirm_capture_generation(&mut shared, 2);
+        // A stream that says nothing, or spoke of the window before, may be
+        // stuck: the capture restarts.
+        assert!(!still_picture_wanted(&shared, 2));
+        note_idle_capture(&mut shared, before);
+        assert!(!still_picture_wanted(&shared, 2));
+        note_idle_capture(&mut shared, confirmed_at + ms(20));
+        assert!(still_picture_wanted(&shared, 2));
+        assert!(!still_picture_wanted(&shared, 1));
+        // It counts as the next window's, with no place to tell it by.
+        assert_eq!(
+            super::frame_capture_generation(&mut shared, None, confirmed_at + ms(100)),
+            Some(2)
+        );
+        assert_eq!(shared.picture_proof, PictureProof::Certain);
+        // The stream's own picture came first.
+        shared.latest_frame_generation = 2;
+        assert!(!still_picture_wanted(&shared, 2));
+        shared.latest_frame_generation = 1;
+        assert!(still_picture_wanted(&shared, 2));
+        // The next switch began: a late one is dropped before and after it.
+        arm_capture_generation(
+            &mut shared,
+            SwapAttribution {
+                next_generation: 3,
+                next_rect: Some(alpha),
+                previous_generation: 2,
+                previous_rect: Some(beta),
+                frames_left: 0,
+            },
+        );
+        assert!(!still_picture_wanted(&shared, 2));
+        let confirmed_at = confirm_capture_generation(&mut shared, 3);
+        note_idle_capture(&mut shared, confirmed_at + ms(20));
+        assert!(!still_picture_wanted(&shared, 2));
+        assert!(still_picture_wanted(&shared, 3));
     }
 
     /// A swap from a window at `previous` to one at `next`, before its
