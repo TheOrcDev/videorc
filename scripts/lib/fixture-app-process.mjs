@@ -35,6 +35,8 @@ export function launchFixtureApp(app, { x, y, width = 1280, height = 720, onLine
       child,
       windowNumber: null,
       windowId: null,
+      /** The window's size as AppKit really made it. */
+      frame: null,
       lines: [],
       flashWaiters: [],
       lineWaiters: [],
@@ -60,11 +62,12 @@ export function launchFixtureApp(app, { x, y, width = 1280, height = 720, onLine
         for (const waiter of fixture.lineWaiters.splice(0)) {
           if (!waiter(line)) fixture.lineWaiters.push(waiter)
         }
-        const ready = /^ready pid=(\d+) window_number=(\d+)/.exec(line)
+        const ready = /^ready pid=(\d+) window_number=(\d+)(?:.* frame=(\d+)x(\d+))?/.exec(line)
         if (ready) {
           clearTimeout(timer)
           fixture.windowNumber = Number(ready[2])
           fixture.windowId = `window:screencapturekit:${ready[2]}`
+          if (ready[3]) fixture.frame = { width: Number(ready[3]), height: Number(ready[4]) }
           resolveLaunch(fixture)
         }
         const drawn = /^flash drawn_at_ms=(\d+)/.exec(line)
@@ -169,6 +172,20 @@ export async function restoreFixtureApp(fixture, { timeoutMs = 5000 } = {}) {
   process.kill(fixture.pid, 'SIGUSR2')
   const match = await reported
   return Number(match[1])
+}
+
+/**
+ * W117: SIGHUP gives the fixture's titled window its next size (960x624,
+ * 640x392, then its launch size). Resolves with the size it has and when.
+ */
+export async function resizeFixtureApp(fixture, { timeoutMs = 5000 } = {}) {
+  const reported = waitForFixtureLine(fixture, /^resized frame=(\d+)x(\d+) at_ms=(\d+)/, {
+    timeoutMs,
+    label: 'resized line'
+  })
+  process.kill(fixture.pid, 'SIGHUP')
+  const [, width, height, atMs] = (await reported).map(Number)
+  return { width, height, atMs }
 }
 
 /** SIGTERM, then SIGKILL after `graceMs`, for one fixture. Resolves when it is gone. */
