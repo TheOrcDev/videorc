@@ -497,23 +497,30 @@ impl<B: StudioBackend> Studio<B> {
         self.send_point(SET_METHOD, params).await
     }
 
-    /// The popover and the toggle: keep `prefs`. Whoever follows the
-    /// snapshot hands them over ([`Self::hand_over_point`]), so a save that
-    /// is slow or fails never keeps the backend listening.
-    pub async fn keep_point_prefs(&self, prefs: PointPrefs) -> Result<(), RpcError> {
-        self.update_studio_settings(|settings| prefs.write(settings))
-            .await
+    /// The popover and the toggle: keep `prefs` now, before the next click
+    /// can. Whoever follows the snapshot hands them over
+    /// ([`Self::hand_over_point`]); the caller saves them
+    /// ([`Self::flush_settings`]), and a save that is slow or fails never
+    /// keeps the backend listening.
+    pub fn keep_point_prefs(&self, prefs: PointPrefs) -> Result<(), RpcError> {
+        self.keep_studio_settings(|settings| prefs.write(settings))
     }
 
     /// [`Self::sync_point`] until the backend has the settings. One failed
     /// "off" used to be the last one: the button read off while the
     /// microphone went on to the service, in the next recording too.
     /// `changed` cuts the wait short; each try reads the newest settings.
+    /// Without a backend it only waits for `changed`: a connection is one.
     pub async fn hand_over_point(&self, changed: &Notify) -> PointStatus {
         let mut said = false;
         loop {
+            if !self.is_connected() {
+                changed.notified().await;
+                continue;
+            }
             match self.sync_point().await {
                 Ok(status) => return status,
+                Err(_) if !self.is_connected() => continue,
                 Err(error) if !said => {
                     said = true;
                     self.config.logger.warn(format!(

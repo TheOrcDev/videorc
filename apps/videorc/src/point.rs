@@ -63,8 +63,6 @@ enum Change {
 pub struct PointController {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
-    /// Back to [`PointController::changed`], from the core's runtime.
-    changes: UnboundedSender<Change>,
     /// Asks for the settings to be handed to the backend.
     hand_over: Arc<Notify>,
     status: Option<PointStatus>,
@@ -102,18 +100,20 @@ impl PointController {
     }
 
     pub fn set_prefs(&mut self, prefs: PointPrefs, cx: &mut Context<Self>) {
-        self.keep_prefs(prefs);
+        // Kept here, not in a task: a later click must never be overtaken by
+        // an earlier one. The snapshot's new prefs hand them over
+        // (`install`), whatever the save answers.
+        if let Err(error) = self.studio.keep_point_prefs(prefs) {
+            eprintln!("[videorc-app] Point settings: {error}");
+        }
+        // What is kept, also when these were refused.
+        self.keep_prefs(self.studio.point_prefs());
         mirror_for_palette(self);
         cx.notify();
         let studio = self.studio.clone();
-        let changes = self.changes.clone();
         self.runtime.spawn(async move {
-            // Kept at once, saved after: the snapshot's new prefs hand them
-            // over (`install`), whatever the save answers.
-            if let Err(error) = studio.keep_point_prefs(prefs).await {
+            if let Err(error) = studio.flush_settings().await {
                 eprintln!("[videorc-app] Point settings: {error}");
-                // Refused before it was kept: show what is kept.
-                let _ = changes.send(Change::Prefs(studio.point_prefs()));
             }
         });
     }
@@ -648,7 +648,6 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
     let controller = cx.new(|_| PointController {
         studio: studio.clone(),
         runtime: runtime.clone(),
-        changes: send.clone(),
         hand_over: hand_over.clone(),
         status: None,
         prefs,
@@ -672,11 +671,18 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
     let asked = hand_over.clone();
     let look = Arc::new(Notify::new());
     let handed_over = look.clone();
+    let control = send.clone();
     runtime.spawn(async move {
-        loop {
-            asked.notified().await;
-            sync_studio.hand_over_point(&asked).await;
-            handed_over.notify_one();
+        let hand_overs = async {
+            loop {
+                asked.notified().await;
+                sync_studio.hand_over_point(&asked).await;
+                handed_over.notify_one();
+            }
+        };
+        tokio::select! {
+            () = control.closed() => {}
+            () = hand_overs => {}
         }
     });
     // The one place the backend's status is read, in the order it came.
@@ -689,6 +695,8 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         event_hand_over.notify_one();
         loop {
             let event = tokio::select! {
+                // What already came is older than what a look would read.
+                biased;
                 event = events.recv() => event,
                 () = look_again.notified() => {
                     ask(&events_studio, &event_send).await;
@@ -732,13 +740,15 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         let mut last_consent = None;
         let mut last_model = None;
         let mut was_hydrated = false;
+        let mut last_connection = None;
         loop {
-            let (prefs, scene, hydrated, model) = {
+            let (prefs, scene, hydrated, connection, model) = {
                 let snapshot = snapshots.borrow_and_update();
                 (
                     PointPrefs::from_studio(&snapshot.settings.studio),
                     snapshot.scenes.on_stream_id.clone(),
                     snapshot.settings.hydrated,
+                    (snapshot.connection.clone(), snapshot.connection_generation),
                     snapshot
                         .models
                         .iter()
@@ -766,8 +776,16 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
             // backend gets them now, not the defaults an earlier sync saw.
             let just_hydrated = hydrated && !was_hydrated;
             was_hydrated = hydrated;
+            // The Studio knows the connection a moment after the event that
+            // brings it; the hand-over waits for the Studio.
+            let new_connection = last_connection.as_ref() != Some(&connection);
+            last_connection = Some(connection);
             let new_scene = last_scene.as_ref() != Some(&scene);
-            if new_prefs || just_hydrated || last_consent.is_some_and(|last| last != consent) {
+            if new_prefs
+                || just_hydrated
+                || new_connection
+                || last_consent.is_some_and(|last| last != consent)
+            {
                 hand_over.notify_one();
             } else if new_scene {
                 look.notify_one();
@@ -979,7 +997,7 @@ mod tests {
         let (client, events) = BackendClient::start(state, ClientConfig::default());
         let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
         runtime.spawn(studio.clone().drive(events));
-        cx.update(|cx| install(studio, runtime.handle(), cx));
+        cx.update(|cx| install(studio.clone(), runtime.handle(), cx));
 
         let controller = cx.update(|cx| cx.global::<PointGlobal>().controller.clone());
         let until = |what: &str, on: bool| {
@@ -1012,6 +1030,17 @@ mod tests {
         // It has it: nothing more is sent.
         std::thread::sleep(videorc_app_core::studio::point::HAND_OVER_RETRY * 2);
         assert_eq!(held.lock().unwrap().offs, REFUSALS + 1);
+
+        // Quick clicks: the last one wins, never one overtaken on its way.
+        for round in 0..200 {
+            for on in [true, false] {
+                cx.update(|cx| set_enabled(on, cx));
+                assert_eq!(studio.point_prefs().enabled, on, "round {round}");
+            }
+        }
+        until("Point is off after quick clicks", false);
+        std::thread::sleep(Duration::from_millis(200));
+        until("Point stays off", false);
     }
 
     #[test]
@@ -1075,7 +1104,6 @@ mod tests {
         cx.new(|_| PointController {
             studio,
             runtime,
-            changes: tokio::sync::mpsc::unbounded_channel().0,
             hand_over: Arc::default(),
             status: None,
             prefs: names_on(),
