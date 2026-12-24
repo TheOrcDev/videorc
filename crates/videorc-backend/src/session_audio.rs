@@ -1784,6 +1784,9 @@ pub struct AudioObservation {
     pub losses: Vec<SourceLoss>,
     pub recoveries: Vec<SourceRecovery>,
     pub output_stalls: Vec<OutputStallReport>,
+    /// W162: how much of the take's sound a slow computer has cost so far, in
+    /// milliseconds, when it is time to say so ([`MissingSound`]).
+    pub sound_missing_ms: Option<u64>,
     /// Issue 1064: the silence watchdog's changes since the last observation.
     pub silence_events: Vec<MicrophoneSilenceEvent>,
     /// Noise reduction episodes that silenced the microphone since the last
@@ -1900,6 +1903,7 @@ struct AudioShared {
     losses: VecDeque<SourceLoss>,
     recoveries: VecDeque<SourceRecovery>,
     output_stalls: VecDeque<OutputStallReport>,
+    missing_sound: MissingSound,
     /// Issue 1064: the silence watchdog's changes, drained by the sampler.
     silence_events: VecDeque<MicrophoneSilenceEvent>,
     /// Issue 1064: the watchdog's current report, read with the levels.
@@ -2417,6 +2421,7 @@ impl SessionAudio {
             losses: shared.losses.drain(..).collect(),
             recoveries: shared.recoveries.drain(..).collect(),
             output_stalls: shared.output_stalls.drain(..).collect(),
+            sound_missing_ms: shared.missing_sound.claim(Instant::now(), finalizing),
             silence_events: shared.silence_events.drain(..).collect(),
             denoise_events: shared.denoise_events.drain(..).collect(),
         }
@@ -2985,6 +2990,7 @@ pub fn attach_prepared_with(
         losses: VecDeque::new(),
         recoveries: VecDeque::new(),
         output_stalls: VecDeque::new(),
+        missing_sound: MissingSound::default(),
         silence_events: VecDeque::new(),
         microphone_silent: false,
         denoise_events: VecDeque::new(),
@@ -3378,6 +3384,8 @@ struct OutputStall {
     /// How long PCM writes waited on the reader since the output last kept
     /// pace.
     write_wait: Duration,
+    /// Silence the finished episodes' pauses wrote, in frames.
+    undelivered: u64,
 }
 #[derive(Debug, Clone, Copy)]
 struct StallEpisode {
@@ -3385,6 +3393,63 @@ struct StallEpisode {
     max_lag: u64,
     lost_before: u64,
     pause: BusPause,
+}
+
+impl StallEpisode {
+    /// What a source captured during a pause and handed over late is lost
+    /// and written as silence: it counts once, as lost. The rest of the
+    /// silence is the pause's for no longer than the pause lasted.
+    fn undelivered(&self, written: BusWritten) -> u64 {
+        self.pause
+            .silence(written)
+            .saturating_sub(written.lost.saturating_sub(self.lost_before))
+            .min(self.pause.unwatched.as_millis() as u64 * 48)
+    }
+}
+
+/// Captured frames of one source that a slow computer cost: a stalled output,
+/// a bus that ran too late to take them, or took them when they were stale.
+fn slow_computer_losses(losses: &BusLosses) -> u64 {
+    output_stall_losses(losses) + losses.producer_queue_full + losses.discarded_stale
+}
+
+/// W162: the take's missing sound and what was said about it. Every loss
+/// counts, however short: a computer that is slow all the time loses sound in
+/// pieces no [`OutputStallReport`] names, or in one stall that never ends.
+#[derive(Debug, Default)]
+struct MissingSound {
+    /// Of the source that lost most, never the sum: a second without the
+    /// microphone and system audio is one second.
+    frames: u64,
+    said_ms: u64,
+    said_at: Option<Instant>,
+}
+
+/// Less than this is not said: a few short gaps are not news.
+const MISSING_SOUND_SAY_MS: u64 = 1_000;
+/// Said again only once it has doubled, and no sooner than this.
+const MISSING_SOUND_SAY_AGAIN_AFTER: Duration = Duration::from_secs(15);
+
+impl MissingSound {
+    /// The total when it is time to say it; `finished` says what the take
+    /// ended with, if that is news.
+    fn claim(&mut self, now: Instant, finished: bool) -> Option<u64> {
+        let missing_ms = self.frames * 1_000 / 48_000;
+        let due = if finished {
+            missing_ms >= self.said_ms + MISSING_SOUND_SAY_MS
+        } else {
+            missing_ms >= MISSING_SOUND_SAY_MS
+                && self.said_at.is_none_or(|said_at| {
+                    missing_ms >= self.said_ms * 2
+                        && now.saturating_duration_since(said_at) >= MISSING_SOUND_SAY_AGAIN_AFTER
+                })
+        };
+        due.then(|| {
+            self.said_ms = missing_ms;
+            self.said_at = Some(now);
+            missing_ms
+        })
+    }
 }
 
 /// What the bus has written so far, running counts in frames.
@@ -3531,14 +3596,8 @@ impl OutputStall {
         let duration = now.saturating_duration_since(episode.started);
         let lost = written.lost.saturating_sub(episode.lost_before);
         let unwatched_ms = episode.pause.unwatched.as_millis() as u64;
-        // What a source captured during a pause and handed over late is lost
-        // and written as silence: it counts once, as lost. The rest of the
-        // silence is the pause's for no longer than the pause lasted.
-        let undelivered = episode
-            .pause
-            .silence(written)
-            .saturating_sub(lost)
-            .min(unwatched_ms * 48);
+        let undelivered = episode.undelivered(written);
+        self.undelivered += undelivered;
         Some(OutputStallReport {
             duration_ms: duration.as_millis() as u64,
             max_lag_ms: episode.max_lag * 1_000 / 48_000,
@@ -3547,6 +3606,15 @@ impl OutputStall {
             write_wait_ms: self.write_wait.min(duration).as_millis() as u64,
             unwatched_ms,
         })
+    }
+
+    /// W162: the sound missing so far, in frames, with `lost` of the source
+    /// that lost most. An episode that is still open counts.
+    fn sound_missing(&self, lost: u64, written: BusWritten) -> u64 {
+        let open = self
+            .episode
+            .map_or(0, |episode| episode.undelivered(written));
+        lost + self.undelivered + open
     }
 
     /// Issue #3214: a PCM write waited `wait` on the reader.
@@ -6531,6 +6599,7 @@ fn run_bus_owned(
     let mut microphone_fault = TimelineFault::default();
     let mut stall = OutputStall::default();
     let mut retired_system = RetiredSystem::default();
+    let mut retired_system_losses = 0;
     // Plan 076: the microphone's band envelope, and the system slot's while
     // one mixes, feed the loop detector.
     let mut echo = crate::echo_guard::EchoWatch::default();
@@ -7492,8 +7561,16 @@ fn run_bus_owned(
         totals.record_generated_frames(after.generated_frames - accounted.generated_frames);
         totals.record_dropped_frames(after.dropped_frames - accounted.dropped_frames);
         accounted = after;
+        let system_losses = system
+            .as_ref()
+            .map_or(0, |slot| slow_computer_losses(&slot.timeline.losses()));
+        let sound_missing = stall.sound_missing(
+            slow_computer_losses(&timeline.losses()).max(retired_system_losses + system_losses),
+            BusWritten::so_far(&timeline, system.as_ref(), retired_system),
+        );
         {
             let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+            shared.missing_sound.frames = sound_missing;
             shared.status.sample_cursor = timeline.cursor();
             shared.status.counters = after;
             // Plan 200 A2: clipping counts on every path.
@@ -7554,6 +7631,7 @@ fn run_bus_owned(
         if system.as_ref().is_some_and(|slot| slot.ramp.closed()) {
             let slot = system.take().expect("closed system slot");
             retired_system = retired_system.with(&slot.timeline);
+            retired_system_losses += slow_computer_losses(&slot.timeline.losses());
             retire_system_slot(slot, shared, &system_stats, system_retired, &diagnostics);
         }
         retired.retain(CompletionTicket::running);
@@ -13746,6 +13824,64 @@ mod mix_tests {
             microphone_silence: silence,
             system_silence: 0,
         }
+    }
+
+    /// W162: sound is said to be missing once a second of it is, however short
+    /// each gap was, then when it has doubled, and at the end what the take
+    /// ended with.
+    #[test]
+    fn missing_sound_is_said_once_it_adds_up_and_again_when_it_doubles() {
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut missing = MissingSound::default();
+        let mut now_missing = |ms: u64, now, finished| {
+            missing.frames = ms * 48;
+            missing.claim(now, finished)
+        };
+        assert_eq!(now_missing(0, at(1), false), None);
+        assert_eq!(now_missing(990, at(2), false), None);
+        assert_eq!(now_missing(1_010, at(3), false), Some(1_010));
+        assert_eq!(now_missing(1_900, at(30), false), None, "not doubled");
+        assert_eq!(now_missing(4_000, at(31), false), Some(4_000));
+        assert_eq!(now_missing(9_000, at(40), false), None, "too soon");
+        assert_eq!(now_missing(9_000, at(46), false), Some(9_000));
+        assert_eq!(now_missing(9_900, at(50), true), None, "no news");
+        assert_eq!(now_missing(12_000, at(50), true), Some(12_000));
+        assert_eq!(MissingSound::default().claim(t0, true), None);
+    }
+
+    /// W162: a stall that never ends counts while it lasts, and what it costs
+    /// is counted once when it does end.
+    #[test]
+    fn an_open_stall_already_counts_as_missing_sound() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let silence = |frames| BusWritten {
+            microphone_silence: frames,
+            ..lost(0)
+        };
+        let mut stall = OutputStall::default();
+        stall.observe(t0, 480, silence(0));
+        assert_eq!(stall.sound_missing(0, silence(0)), 0);
+        // The bus did not run for 2 s with a microphone delivering until then.
+        stall.note_pause(BusPause::noticed(
+            ms(2_000),
+            t0 + ms(2_000),
+            silence(0),
+            Some(t0),
+            None,
+        ));
+        stall.observe(t0 + ms(2_000), 96_000, silence(0));
+        assert_eq!(stall.sound_missing(0, silence(48_000)), 48_000);
+        // More silence than the pause lasted is not the pause's.
+        assert_eq!(stall.sound_missing(0, silence(200_000)), 96_000);
+        assert!(
+            stall
+                .observe(t0 + ms(2_100), 480, silence(96_000))
+                .is_some()
+        );
+        assert_eq!(stall.sound_missing(0, silence(96_000)), 96_000);
+        assert_eq!(stall.sound_missing(480, silence(400_000)), 96_480);
     }
 
     #[test]
