@@ -2887,6 +2887,128 @@ mod runtime {
         }
     }
 
+    /// A media client whose encoder is a stand-in, for tests that drive the
+    /// D3D11 writer without a GPU. `take` answers each submitted picture's
+    /// sequence and PTS: `false` refuses it as backpressure. The first access unit
+    /// comes out once `held_pictures` later pictures were taken, as a
+    /// pipelined hardware encoder does; then they follow in order.
+    #[cfg(test)]
+    pub(crate) fn fake_encoder_media_client(
+        role: WindowsD3d11MediaRole,
+        selection: WindowsDxgiOutputSelection,
+        generation: u64,
+        held_pictures: usize,
+        mut take: impl FnMut(u64, i64) -> bool + Send + 'static,
+    ) -> WindowsD3d11MediaClient {
+        let (worker_commands, worker_receiver) = mpsc::sync_channel(1);
+        let worker = Arc::new(WindowsD3d11EncoderWorkerShared {
+            role,
+            in_flight_capacity: held_pictures.saturating_add(1),
+            commands: worker_commands,
+            stop: AtomicBool::new(false),
+            state: Mutex::new(WindowsD3d11EncoderWorkerState {
+                identity: "fake encoder".to_string(),
+                diagnostics: MediaFoundationD3d11EncoderDiagnostics {
+                    d3d11_aware: true,
+                    dxgi_manager_bound: true,
+                    ..Default::default()
+                },
+                encoded_frames: Vec::new(),
+                released_leases: Vec::new(),
+                queued: 0,
+                retained: 0,
+                pending_frames: 0,
+                capacity_refusals: 0,
+                accepted_inputs: 0,
+                error: None,
+                timers: WindowsD3d11EncoderStageTimers::default(),
+            }),
+        });
+        // Weak: the worker holds the sender these threads wait on.
+        let draining = Arc::downgrade(&worker);
+        thread::spawn(move || {
+            for command in worker_receiver {
+                let Some(worker) = draining.upgrade() else {
+                    return;
+                };
+                if let WindowsD3d11EncoderWorkerCommand::Drain { reply, .. } = command {
+                    let _ = reply.send(worker.poll());
+                }
+            }
+        });
+        let (command_sender, command_receiver) =
+            mpsc::sync_channel::<QueuedMediaCommand>(MEDIA_COMMAND_QUEUE_CAPACITY);
+        let encoding = Arc::downgrade(&worker);
+        thread::spawn(move || {
+            let mut held = std::collections::VecDeque::new();
+            for queued in command_receiver {
+                let Some(worker) = encoding.upgrade() else {
+                    return;
+                };
+                match queued.command {
+                    WindowsD3d11MediaCommand::SubmitEncoderTexture {
+                        ticket,
+                        input_pts_100ns,
+                        duration_100ns,
+                        reply,
+                        ..
+                    } => {
+                        let sequence = ticket.metadata().sequence;
+                        drop(ticket);
+                        if !take(sequence, input_pts_100ns) {
+                            let _ = reply.send(Err(WindowsD3d11EncoderSubmissionFailure {
+                                error: WindowsD3d11Error::new(
+                                    WindowsD3d11ErrorCode::EncoderBackpressure,
+                                    "the fake encoder has no input credit",
+                                ),
+                                progress: None,
+                            }));
+                            continue;
+                        }
+                        held.push_back(MediaFoundationEncodedFrame {
+                            frame_index: sequence,
+                            pts_100ns: input_pts_100ns,
+                            duration_100ns,
+                            bytes: vec![0, 0, 0, 1, 0x65, 0x88],
+                        });
+                        let mut state = worker.lock_state();
+                        state.accepted_inputs += 1;
+                        if held.len() > held_pictures {
+                            state.encoded_frames.extend(held.pop_front());
+                        }
+                        state.pending_frames = held.len();
+                        drop(state);
+                        let _ = reply.send(worker.poll().map_err(|error| {
+                            WindowsD3d11EncoderSubmissionFailure {
+                                error,
+                                progress: None,
+                            }
+                        }));
+                    }
+                    WindowsD3d11MediaCommand::ShutdownEncoder { reply, .. } => {
+                        let _ = reply.send(worker.poll());
+                    }
+                    // Dropping the command answers its caller with an error.
+                    _ => {}
+                }
+            }
+        });
+        let (release_sender, _) = WindowsD3d11TextureLeaseReleaseSender::bounded(1)
+            .expect("a one-slot release queue is within its bounds");
+        WindowsD3d11MediaClient {
+            command_sender,
+            release_sender,
+            wake_event: Arc::new(WindowsD3d11WakeEvent::create().expect("wake event")),
+            selection,
+            generation,
+            preview_slot: Arc::new(Mutex::new(None)),
+            preview_replaced_frames: Arc::default(),
+            preview_handover_active: Arc::default(),
+            private_preview_read_back: Arc::default(),
+            encoders: Arc::new(Mutex::new(BTreeMap::from([(role, worker)]))),
+        }
+    }
+
     /// The media thread's handle on one worker. Dropping it stops the worker
     /// and joins it, so the transform and its tickets are gone before the
     /// texture pool and the device drop.
@@ -6940,6 +7062,8 @@ mod runtime {
     }
 }
 
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use runtime::fake_encoder_media_client;
 #[cfg(target_os = "windows")]
 #[allow(unused_imports)]
 pub(crate) use runtime::{
