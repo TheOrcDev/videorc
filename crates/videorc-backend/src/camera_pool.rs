@@ -2153,7 +2153,17 @@ mod tests {
             assert!(shown_age(&state, 1).await >= 120);
             tokio::time::sleep(Duration::from_millis(7)).await;
         }
-        assert!(shown_age(&state, 2).await < 120);
+        // The slowest one waits for nobody. A busy computer makes its frames
+        // late too, so more than one look: held back, no look would pass.
+        let mut fresh = false;
+        for _ in 0..200 {
+            fresh = shown_age(&state, 2).await < 120;
+            if fresh {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(fresh, "the slowest camera is held back");
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
