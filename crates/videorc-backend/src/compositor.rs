@@ -716,6 +716,15 @@ impl CompositorFrameConsumer {
         )
     }
 
+    /// The run feeds an encoder: a session's own run, or the Preview's while
+    /// a session holds it.
+    const fn feeds_an_encoder(self) -> bool {
+        matches!(
+            self,
+            Self::VideoToolboxEncoder | Self::MediaFoundationEncoder | Self::RawYuvEncoder
+        )
+    }
+
     const fn requires_cpu_fallback(self) -> bool {
         !matches!(self, Self::NativePreview)
     }
@@ -12690,7 +12699,11 @@ fn publish_compositor_frame(
         &render_cache.point,
         &render_cache.focus_zoom,
         render_cache.benchmark,
-        render_cache.capture_leased,
+        // A session with a second picture (a vertical stream, separate
+        // source files) or no Preview to take over records from a run of its
+        // own, which nobody leases. Point kept no pointer there, so "look at
+        // this" marked nothing.
+        render_cache.capture_leased || frame_consumer.feeds_an_encoder(),
         live_sources
             .last_screen_frame
             .as_ref()
@@ -25338,6 +25351,95 @@ mod tests {
             with_ring[middle], without[middle],
             "the ring's middle is clear"
         );
+    }
+
+    /// A session with a second picture records from a run of its own, which
+    /// nobody leases: "look at this" marks there too. The Preview's run, with
+    /// nothing recording, keeps no pointer.
+    #[tokio::test]
+    async fn a_phrase_marks_in_a_session_with_its_own_run() {
+        use crate::say_point::{Heard, PointCommand};
+
+        for (consumer, heard) in [
+            (CompositorFrameConsumer::RawYuvEncoder, Heard::Marked),
+            (CompositorFrameConsumer::VideoToolboxEncoder, Heard::Marked),
+            (
+                CompositorFrameConsumer::MediaFoundationEncoder,
+                Heard::Marked,
+            ),
+            (CompositorFrameConsumer::NativePreview, Heard::NoPointer),
+        ] {
+            let state = test_state();
+            let layout = crate::protocol::default_layout_settings();
+            let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
+                transition_ms: None,
+                sources: crate::protocol::SourceSelection {
+                    screen_id: None,
+                    window_id: None,
+                    camera_id: None,
+                    microphone_id: None,
+                    test_pattern: true,
+                },
+                layout: layout.clone(),
+                video: Some(tiny_video()),
+                background: None,
+                protected_overlay_window_ids: Vec::new(),
+            });
+            let point =
+                {
+                    let mut compositor = state.compositor.lock().await;
+                    compositor.scene = Some(CompositorSceneSnapshot {
+                        synthetic_hard_content: false,
+                        selected_sources: None,
+                        revision: 1,
+                        scene: Some(scene),
+                        layout,
+                        active_screen: None,
+                    });
+                    compositor.focus_zoom.set_pointer_override(Some(
+                        crate::focus_zoom::SourcePoint { x: 0.25, y: 0.75 },
+                    ));
+                    compositor.point.set(&crate::protocol::PointSetParams {
+                        enabled: Some(true),
+                        ..Default::default()
+                    });
+                    assert!(compositor.capture_lease.is_none() && !compositor.buffer_only_run);
+                    compositor.point.clone()
+                };
+            let mut live_sources = CompositorLiveSources::default();
+            let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+            publish_compositor_frame(
+                &state,
+                "point-own-run-test",
+                1,
+                16,
+                8,
+                &mut live_sources,
+                &mut render_cache,
+                None,
+                consumer,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                ChatOverlayLegs::OFF,
+                LiveBackgroundLeg::unmeasured(&mut None),
+                ProgramLeg::off(&mut ProgramLegState::default()),
+            );
+            let now = Instant::now();
+            assert_eq!(
+                point.hear(PointCommand::Point(None), now, now),
+                heard,
+                "{consumer:?}"
+            );
+        }
     }
 
     async fn publish_native_preview_tick_without_gpu(
