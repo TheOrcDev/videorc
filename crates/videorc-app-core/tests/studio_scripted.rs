@@ -12622,6 +12622,142 @@ async fn a_two_camera_scene_keeps_its_second_camera_through_a_cut() {
     assert_eq!(start.sources.cameras, ["camera:1"]);
 }
 
+/// Dual split and Picture in picture in the Studio (W168): what the Scene page
+/// does, with the scene's own layout beside them as the way back, and no camera
+/// opened for it.
+#[tokio::test]
+async fn the_studio_shows_two_cameras_and_goes_back() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let ready_lists = backend.count("cameras.ready.set");
+    let shown = || {
+        let view = studio.studio_layouts();
+        assert!(view.two_cameras.iter().all(|layout| !layout.disabled));
+        let on = view.on.map(|on| view.two_cameras[on].id);
+        (view.own, on)
+    };
+    assert!(apply(&studio, "default-screen-camera").await);
+    assert_eq!(shown(), ("Screen + camera", None));
+    assert!(!studio.leave_two_cameras().await, "nothing to leave");
+
+    // One after the other, and the way back stays the layout before both.
+    for preset in ["dual-split", "camera-pip"] {
+        assert!(studio.show_two_cameras(preset).await);
+        settled(&studio).await;
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+        assert_eq!(shown(), ("Screen + camera", Some(preset)));
+    }
+    assert!(studio.leave_two_cameras().await);
+    settled(&studio).await;
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["layout"]["layoutPreset"], "screen-camera");
+    assert_eq!(sent["sources"].get("cameras"), None);
+    assert_eq!(shown(), ("Screen + camera", None));
+
+    // During a recording too, from another layout.
+    assert!(studio.apply_layout_preset("side-by-side").await);
+    settled(&studio).await;
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert_eq!(shown(), ("Side by side", Some("dual-split")));
+    assert!(studio.leave_two_cameras().await);
+    settled(&studio).await;
+    assert_eq!(shown(), ("Side by side", None));
+    assert!(studio.stop().await);
+    let saved = Box::new(status(RecordingState::Idle, Some("s1")));
+    studio
+        .handle_event(BackendEvent::RecordingStatus(saved))
+        .await;
+
+    // The vertical twins, with a way back of their own.
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert!(studio.switch_orientation(true).await);
+    settled(&studio).await;
+    let own = shown().0;
+    assert!(studio.show_two_cameras("vertical-dual-split").await);
+    settled(&studio).await;
+    assert_eq!(shown(), (own, Some("vertical-dual-split")));
+    assert!(studio.leave_two_cameras().await);
+    settled(&studio).await;
+    assert_eq!(shown(), (own, None));
+    assert!(studio.switch_orientation(false).await);
+    settled(&studio).await;
+    assert_eq!(shown(), ("Side by side", Some("dual-split")));
+    assert_eq!(backend.count("cameras.ready.set"), ready_lists);
+}
+
+/// The way back when the layout before isn't known, or isn't a preset.
+#[tokio::test]
+async fn the_way_back_from_two_cameras_is_never_missing() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let own = || studio.studio_layouts().own;
+    let sent_layout = || layout_commits(&backend).pop().unwrap().1["layout"].clone();
+
+    // A Freeform canvas comes back as it was.
+    assert!(apply(&studio, "default-screen-camera").await);
+    let place = json!({"x": 0.6, "y": 0.6, "width": 0.4, "height": 0.4});
+    let mut layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    layout["arrangementMode"] = json!("freeform");
+    layout["sourceTransformOverrides"] = json!({ "source:camera": place });
+    assert!(
+        studio
+            .apply_layout_patch(layout.as_object().unwrap().clone())
+            .await
+    );
+    settled(&studio).await;
+    assert_eq!(own(), "Freeform");
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert_eq!(sent_layout()["arrangementMode"], "preset");
+    assert_eq!(own(), "Freeform");
+    // What a camera is given beside the other one stays there.
+    let options = json!({ "cameraOptions": { "camera:2": { "zoom": 150 } } });
+    assert!(
+        studio
+            .apply_layout_patch(options.as_object().unwrap().clone())
+            .await
+    );
+    settled(&studio).await;
+    assert!(sent_layout()["cameraOptions"]["camera:2"].is_object());
+    assert!(studio.leave_two_cameras().await);
+    settled(&studio).await;
+    assert_eq!(sent_layout()["arrangementMode"], "freeform");
+    assert_eq!(
+        sent_layout()["sourceTransformOverrides"]["source:camera"]["x"],
+        0.6
+    );
+    assert!(
+        sent_layout()["cameraOptions"].get("camera:2").is_none(),
+        "{}",
+        sent_layout()
+    );
+    assert_eq!(studio.studio_layouts().on, None);
+
+    // Another scene has a way back of its own; a scene without a screen isn't
+    // sent to a layout that asks for one.
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert_eq!(own(), "Camera only");
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert_eq!(own(), "Camera only");
+
+    assert!(apply(&studio, "default-screen-camera").await);
+    assert_eq!(own(), "Freeform");
+
+    // After a start of the app nothing is known: the plain layout then.
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    assert!(apply(&studio, "default-screen-camera").await);
+    let view = studio.studio_layouts();
+    assert_eq!((view.own, view.on), ("Screen + camera", Some(0)));
+    assert!(studio.leave_two_cameras().await);
+    settled(&studio).await;
+    assert_eq!(sent_layout()["layoutPreset"], "screen-camera");
+}
+
 fn cameras_status(running: &[&str]) -> videorc_protocol::cameras::CamerasStatus {
     let cameras = ["camera:1", "camera:2", "camera:3"].map(|id| {
         let state = if running.contains(&id) {
@@ -12731,6 +12867,7 @@ async fn the_cameras_stay_while_the_recordings_picture_is_fixed() {
     let all = videorc_app_core::cameras::entries(&both, &[]);
     studio.press_camera_cut(&all[1], false, &all).await;
     assert!(!studio.show_two_cameras("camera-pip").await);
+    assert!(!studio.leave_two_cameras().await);
     assert!(!studio.choose_second_camera("camera:3").await);
     assert!(!studio.add_camera_to_canvas("camera:3").await);
     assert!(!studio.remove_camera_from_canvas("camera:2").await);
@@ -12739,7 +12876,7 @@ async fn the_cameras_stay_while_the_recordings_picture_is_fixed() {
             .apply_background_of(Some("camera:2"), &json!({ "mode": "blur" }))
             .await
     );
-    assert_eq!(said(&mut notices), vec![fixed_picture_notice(); 6]);
+    assert_eq!(said(&mut notices), vec![fixed_picture_notice(); 7]);
     assert_eq!(backend.count("compositor.cameraCut"), cuts);
     assert_eq!(
         backend.script.lock().unwrap().settings_sent.len(),

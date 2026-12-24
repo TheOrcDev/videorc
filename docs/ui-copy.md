@@ -211,7 +211,9 @@ setting's in `settings_page/mod.rs`.
     live in `crates/videorc-app-core/src/cameras/sync_copy.rs`.
   - On the Scene page: "Two cameras" (Dual split, Picture in picture), "Second
     camera", "Add camera" and "Remove camera". Never "PiP", "multicam",
-    "B-cam" or "input".
+    "B-cam" or "input". The Studio has the same two layouts under the camera
+    pictures, after the name of the scene's own layout, which is the way back:
+    "Screen + camera", "Dual split", "Picture in picture".
 - Videorc Camera (plan 214) is the camera other apps see, one name
   everywhere: "Videorc Camera", never "virtual cam", "vcam" or "webcam".
   Its home is Output → Camera for other apps; ⌘K reads "Turn Videorc

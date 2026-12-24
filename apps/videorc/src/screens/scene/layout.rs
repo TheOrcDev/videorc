@@ -30,7 +30,7 @@ const VERTICAL: &str = "vertical";
 
 /// P503: the layout a switch is putting on keeps its name, with the pending
 /// mark before it (`SceneSwitchPending label={false}`).
-fn layout_segment(option: &PresetOptionView) -> Segment {
+pub(crate) fn layout_segment(option: &PresetOptionView) -> Segment {
     let segment = Segment::new(option.id, option.label.clone()).disabled(option.disabled);
     if !option.pending {
         return segment;

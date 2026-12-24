@@ -1228,3 +1228,49 @@ async fn clips_start_again_when_camera_sync_moves_the_microphone() {
     studio.set_camera_trim("b", 20).await;
     assert_eq!(queued(), restart);
 }
+
+/// The way back from two cameras is never a layout that would be refused.
+#[test]
+fn the_way_back_fits_what_the_scene_shows() {
+    let display = SceneShows::TestPattern;
+    let back = |before: Option<Value>, shows: &SceneShows, screen: bool| {
+        layout_to_go_back_to(before.as_ref(), false, Some(shows), screen)
+    };
+    let canvas = json!({ "layoutPreset": "camera-only", "arrangementMode": "freeform" });
+    let side = json!({ "layoutPreset": "side-by-side" });
+    let camera = json!({ "layoutPreset": "camera-only" });
+    assert_eq!(back(Some(canvas.clone()), &display, true), canvas);
+    assert_eq!(back(Some(side.clone()), &display, true), side);
+    // A Freeform canvas asks for a screen whatever layout is under it.
+    assert_eq!(back(Some(canvas), &SceneShows::None, true), camera);
+    assert_eq!(back(Some(side), &display, false), camera);
+    assert_eq!(back(None, &display, true)["layoutPreset"], "screen-camera");
+    let vertical = layout_to_go_back_to(None, true, Some(&display), true);
+    assert_eq!(vertical["layoutPreset"], "vertical-screen-camera");
+}
+
+/// The scene's own layout has the pending mark only while it is on its way.
+#[test]
+fn only_the_way_back_marks_the_scenes_own_layout() {
+    let (_, studio) = studio();
+    let marked = |scene: Option<&str>, preset: &str| {
+        let mut inner = studio.lock();
+        let mut config = inner.capture.config.clone();
+        config["layout"]["layoutPreset"] = json!("dual-split");
+        inner.capture.replace_config(config);
+        inner.scenes.on_stream = Some("one".into());
+        inner.scenes.switch.pending_id = scene.map(str::to_string);
+        inner.scenes.switch.pending_layout = Some(LayoutTarget {
+            preset: preset.into(),
+            freeform: false,
+        });
+        drop(inner);
+        studio.studio_layouts().own_pending
+    };
+    // No screen is chosen: the way back is Camera only.
+    assert!(marked(None, "camera-only"));
+    assert!(marked(Some("one"), "camera-only"));
+    assert!(!marked(Some("two"), "camera-only"), "another scene");
+    assert!(!marked(None, "camera-pip"));
+    assert!(!marked(None, "vertical-camera-only"), "the orientation");
+}
