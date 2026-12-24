@@ -4430,6 +4430,70 @@ async fn until_count(backend: &Scripted, method: &str, count: usize) {
     .unwrap_or_else(|_| panic!("{method} was not called {count} time(s)"));
 }
 
+/// The backend's word that the capture ended comes a moment after Off. A
+/// window hidden in that moment (Notes, the Blind spots outline) must not
+/// restart the capture from the old "live" status. Camera only still takes it.
+#[tokio::test]
+async fn a_window_hidden_right_after_screen_off_restarts_no_capture() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("the pick lands");
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.screen.status".to_string(),
+            payload: json!({"state": "live", "sourceKind": "screen", "sourceId": SCREEN}),
+        })
+        .await;
+    // Camera only keeps its capture, and that one takes the list.
+    studio
+        .update_capture_config(|config| {
+            config["layout"]["layoutPreset"] = json!("camera-only");
+        })
+        .await
+        .expect("the layout lands");
+    let starts = backend.count("preview.screen.start");
+    studio.set_protected_overlay_window_ids(vec![40]).await;
+    assert_eq!(backend.count("preview.screen.start"), starts + 1);
+
+    // Off, and no word from the backend yet.
+    studio
+        .select_source_device(SourceKind::Capture, None)
+        .await
+        .expect("Off lands");
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+    studio.set_protected_overlay_window_ids(vec![40, 41]).await;
+    assert_eq!(backend.count("preview.screen.start"), starts + 1);
+
+    // On again: the start carries the newest list.
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("On lands");
+    studio
+        .update_capture_config(|config| {
+            config["layout"]["layoutPreset"] = json!("screen-camera");
+        })
+        .await
+        .expect("the layout lands");
+    studio.start_scene_captures().await;
+    let script = backend.script.lock().unwrap();
+    let last = script.screen_starts.last().expect("a start");
+    assert_eq!(last.protected_overlay_window_ids, vec![40, 41]);
+}
+
 /// Off, then On at once, while the first start still hangs: On's start waits
 /// until Off's stop is answered, so the late stop never ends the capture On
 /// (or a Record right after it) just started.

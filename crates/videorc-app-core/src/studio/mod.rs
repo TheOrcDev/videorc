@@ -3533,6 +3533,8 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.publish();
         let _one_at_a_time = self.exclusion_lock.lock().await;
+        drop(self.screen_stop_lock.lock().await);
+        let session_holds_captures = self.session_holds_captures();
         // Plan 263 R3: whatever screen capture runs now (the Preview's,
         // which Clips records from, or a session's) takes a changed list in
         // place, on the source it runs: `preview.screen.status` names it,
@@ -3554,7 +3556,13 @@ impl<B: StudioBackend> Studio<B> {
                 phase,
                 SessionPhase::Starting | SessionPhase::Recording | SessionPhase::Live
             );
-            let Some(params) = running_screen_params(&inner, running.as_ref(), in_session) else {
+            // The status that the capture ended comes a moment after Off: a
+            // "live" from before it must not start the capture again.
+            let off = !session_holds_captures
+                && inner.capture.config["sources"]["captureOff"] == Value::Bool(true);
+            let running = running.filter(|_| !off);
+            let Some(params) = running_screen_params(&inner, running.as_ref(), in_session && !off)
+            else {
                 // No capture runs: the next one starts from an explicit
                 // list, never from what this cache last saw.
                 inner.exclusion.forget_sent();
