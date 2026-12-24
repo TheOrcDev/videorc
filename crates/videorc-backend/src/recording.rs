@@ -29,9 +29,10 @@ use crate::camera_capture::{
     native_camera_name_for_id, parse_native_camera_id, parse_windows_dshow_camera_id,
 };
 use crate::capture_input::{
-    MicrophoneInput, VideoInput, WindowsScreenCaptureBackend, append_avfoundation_video_input,
-    append_microphone_input, append_windows_dshow_video_input, append_windows_screen_video_input,
-    microphone_channels, microphone_needs_graph_gain,
+    MicrophoneInput, SafeAvFoundationCameraName, VideoInput, WindowsScreenCaptureBackend,
+    append_avfoundation_camera_input, append_avfoundation_video_input, append_microphone_input,
+    append_windows_dshow_video_input, append_windows_screen_video_input, microphone_channels,
+    microphone_needs_graph_gain,
 };
 use crate::capture_interruption::SessionStartAdmission;
 use crate::compositor::{
@@ -44,7 +45,7 @@ use crate::compositor::{
 };
 use crate::devices::{
     AvFoundationCameraTarget, AvFoundationScreenResolveError, AvFoundationScreenTarget,
-    AvFoundationTopologySnapshot, ResolvedAvFoundationVideoBinding,
+    AvFoundationTopologySnapshot, ResolvedAvFoundationCamera, ResolvedAvFoundationVideoBinding,
     current_macos_avfoundation_topology, find_avfoundation_microphone_uid_for_native_name,
     resolve_avfoundation_video_binding, verify_resolved_avfoundation_video_binding_unchanged,
 };
@@ -3992,6 +3993,14 @@ pub const CHOSEN_CAMERA_NOT_FOUND_MESSAGE: &str =
 /// camera-only legacy FFmpeg start, so an old camera index could open a screen.
 pub const CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE: &str = "Your cameras changed while Videorc was starting, so it couldn't confirm the camera you chose. Try again, or pick it again in Sources.";
 
+/// W98 follow-up: plain user-facing message when a chosen macOS camera cannot
+/// be passed safely by name to FFmpeg's `avfoundation` demuxer (e.g., duplicate
+/// camera name, shared prefix, colon, or leading digit/sign/space) in a
+/// camera-only legacy layout.
+pub const CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE: &str = "Videorc can't safely open the camera you chose with this recording setting because its name can't be matched uniquely by macOS capture. Choose 30 fps, or pick a different camera in Sources.";
+
+const CAMERA_UNSAFE_NAME_OVERLAY_NOTICE: &str = "Selected camera couldn't be matched uniquely by name on this recording setting; continuing without the camera.";
+
 /// W98: plain user-facing message when a window source is selected on a profile
 /// that takes the legacy FFmpeg path (which can only capture whole screens).
 pub const WINDOW_CAPTURE_UNAVAILABLE_LEGACY: &str =
@@ -5929,14 +5938,24 @@ async fn start_session_with_timeline(
                 | LayoutPreset::VerticalScreenCamera
         )
         && params.sources.camera_id.is_some()
-        && capture.camera_index.is_none()
+        && capture.camera_device_name.is_none()
     {
+        let message = if matches!(
+            macos_video_binding
+                .as_ref()
+                .and_then(|binding| binding.camera.as_ref()),
+            Some(ResolvedAvFoundationCamera::UnsafeName { .. })
+        ) {
+            CAMERA_UNSAFE_NAME_OVERLAY_NOTICE
+        } else {
+            "Selected camera could not be bridged to the current FFmpeg recording path; continuing without the camera."
+        };
         emit_health_event(
             &state,
             Some(&session_id),
             HealthLevel::Warn,
             "camera-source-unavailable",
-            "Selected camera could not be bridged to the current FFmpeg recording path; continuing without the camera.",
+            message,
         )?;
     }
     if !use_encoder_bridge {
@@ -7478,6 +7497,7 @@ async fn start_session_with_timeline(
     // turns Clips off and leaves the take running.
     let mut replay_tee_slave = None;
     if !use_encoder_bridge {
+        let had_camera_overlay = capture.camera_device_name.is_some();
         refresh_macos_legacy_video_binding_before_args(
             &ffmpeg_path,
             &params,
@@ -7485,6 +7505,25 @@ async fn start_session_with_timeline(
             &mut macos_video_binding,
         )
         .await?;
+        if had_camera_overlay && capture.camera_device_name.is_none() {
+            let message = if matches!(
+                macos_video_binding
+                    .as_ref()
+                    .and_then(|binding| binding.camera.as_ref()),
+                Some(ResolvedAvFoundationCamera::UnsafeName { .. })
+            ) {
+                CAMERA_UNSAFE_NAME_OVERLAY_NOTICE
+            } else {
+                "Selected camera could not be bridged to the current FFmpeg recording path; continuing without the camera."
+            };
+            emit_health_event(
+                &state,
+                Some(&session_id),
+                HealthLevel::Warn,
+                "camera-source-unavailable",
+                message,
+            )?;
+        }
     }
     let mut args = if use_encoder_bridge {
         let fifo_path = encoder_bridge_fifo
@@ -16903,7 +16942,9 @@ fn recording_duration_ms(started_at: &str, ended_at: &str) -> Option<i64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CaptureInputs {
     video: VideoInput,
-    camera_index: Option<usize>,
+    /// Validated macOS `avfoundation` camera device name for legacy overlay
+    /// layouts (`-i "<name>:none"`). Never an integer index.
+    camera_device_name: Option<SafeAvFoundationCameraName>,
     microphone: Option<MicrophoneInput>,
 }
 
@@ -17020,13 +17061,13 @@ async fn session_start_capture_inputs(
 fn capture_inputs_without_ffmpeg_devices(params: &StartSessionParams) -> CaptureInputs {
     CaptureInputs {
         video: VideoInput::TestPattern,
-        camera_index: None,
+        camera_device_name: None,
         microphone: resolve_microphone_input(params.sources.microphone_id.as_deref()),
     }
 }
 
 /// The legacy graph was chosen for a start that skipped FFmpeg's device
-/// lookup: its screen and camera indexes are still owed.
+/// lookup: its screen and camera inputs are still owed.
 fn legacy_graph_lacks_ffmpeg_devices(
     use_encoder_bridge: bool,
     ffmpeg_devices_resolved: bool,
@@ -17043,7 +17084,7 @@ async fn resolve_ffmpeg_devices(
 ) -> Result<Option<ResolvedAvFoundationVideoBinding>> {
     let resolved = resolve_capture_inputs(ffmpeg_path, params).await?;
     capture.video = resolved.capture.video;
-    capture.camera_index = resolved.capture.camera_index;
+    capture.camera_device_name = resolved.capture.camera_device_name;
     Ok(resolved.macos_video_binding)
 }
 
@@ -17084,9 +17125,9 @@ fn ffmpeg_graph_is_camera_only(preset: &LayoutPreset) -> bool {
 }
 
 /// Pure core for refreshing a macOS `avfoundation` binding after a display or
-/// camera topology change during startup. Always updates BOTH screen and camera
-/// indices together from the same fresh probe (or refuses) so a stale camera
-/// index can never open `Capture screen 0`.
+/// camera topology change during startup. Always updates BOTH screen index and
+/// validated camera device name together from the same fresh probe (or refuses)
+/// so a stale or ambiguous camera can never open an unintended screen or device.
 fn apply_refreshed_avfoundation_video_binding(
     layout_preset: &LayoutPreset,
     capture: &mut CaptureInputs,
@@ -17097,11 +17138,27 @@ fn apply_refreshed_avfoundation_video_binding(
     match fresh {
         Ok(binding) => {
             if camera_only {
-                let Some(cam_index) = binding.camera_index else {
-                    bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+                let device_name = match binding.camera.as_ref() {
+                    Some(ResolvedAvFoundationCamera::SafeName { device_name }) => {
+                        device_name.clone()
+                    }
+                    Some(ResolvedAvFoundationCamera::UnsafeName {
+                        device_name,
+                        reason,
+                    }) => {
+                        tracing::warn!(
+                            camera_name = %device_name,
+                            ?reason,
+                            "Refusing macOS camera-only startup refresh because camera name is unsafe or ambiguous"
+                        );
+                        bail!(CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE);
+                    }
+                    Some(ResolvedAvFoundationCamera::NotFound) | None => {
+                        bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+                    }
                 };
-                capture.video = VideoInput::MacCamera { index: cam_index };
-                capture.camera_index = None;
+                capture.video = VideoInput::MacCamera { device_name };
+                capture.camera_device_name = None;
                 *macos_video_binding = Some(binding);
                 Ok(())
             } else if matches!(capture.video, VideoInput::MacScreen { .. }) {
@@ -17111,22 +17168,21 @@ fn apply_refreshed_avfoundation_video_binding(
                 capture.video = VideoInput::MacScreen {
                     index: screen_index,
                 };
-                // Unconditionally replace `camera_index` from the SAME fresh
-                // probe (shifted index or `None` if removed) so an old camera
-                // index can never end up opening `Capture screen 0`.
-                capture.camera_index = binding.camera_index;
+                // Unconditionally replace `camera_device_name` from the SAME
+                // fresh probe (validated name, or `None` if removed/unsafe).
+                capture.camera_device_name = binding.safe_camera_name().cloned();
                 *macos_video_binding = Some(binding);
                 Ok(())
             } else {
                 // Screen Off + Camera On: never open a display; only refresh
-                // (or clear) the camera overlay index from the fresh probe.
-                capture.camera_index = binding.camera_index;
-                *macos_video_binding = binding.camera_index.map(|_| binding);
+                // (or clear) the validated camera overlay name from the probe.
+                capture.camera_device_name = binding.safe_camera_name().cloned();
+                *macos_video_binding = capture.camera_device_name.is_some().then_some(binding);
                 Ok(())
             }
         }
         Err(error) => {
-            if camera_only {
+            if camera_only || !matches!(capture.video, VideoInput::MacScreen { .. }) {
                 bail!(avfoundation_camera_resolve_error_message(&error))
             } else {
                 bail!(avfoundation_screen_resolve_error_message(&error))
@@ -17149,6 +17205,9 @@ async fn refresh_macos_legacy_video_binding_before_args(
     let Some(existing) = macos_video_binding.as_ref() else {
         return Ok(());
     };
+    if existing.screen_index.is_none() && existing.safe_camera_name().is_none() {
+        return Ok(());
+    }
     let current_topology = current_macos_avfoundation_topology();
     if verify_resolved_avfoundation_video_binding_unchanged(existing, &current_topology).is_ok() {
         return Ok(());
@@ -17188,7 +17247,7 @@ async fn refresh_macos_legacy_video_binding_before_args(
         screen_id = ?params.sources.screen_id,
         camera_id = ?params.sources.camera_id,
         previous_screen_index = existing.screen_index,
-        previous_camera_index = existing.camera_index,
+        previous_camera = ?existing.camera,
         previous_topology = ?existing.topology,
         current_topology = ?current_topology,
         "macOS display or video device topology changed during legacy session startup; re-resolving bound sources together"
@@ -17216,12 +17275,15 @@ fn verify_macos_legacy_video_binding_against_topology(
     let Some(binding) = binding else {
         return Ok(());
     };
+    if binding.screen_index.is_none() && binding.safe_camera_name().is_none() {
+        return Ok(());
+    }
     if let Err(error) =
         verify_resolved_avfoundation_video_binding_unchanged(binding, current_topology)
     {
         tracing::warn!(
             screen_index = binding.screen_index,
-            camera_index = binding.camera_index,
+            camera = ?binding.camera,
             ?error,
             "Refusing legacy FFmpeg spawn because macOS display or video device topology changed"
         );
@@ -17264,7 +17326,7 @@ async fn resolve_capture_inputs(
         return Ok(ResolvedCaptureInputs {
             capture: CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: resolve_microphone_input(params.sources.microphone_id.as_deref()),
             },
             macos_video_binding: None,
@@ -17285,7 +17347,7 @@ async fn resolve_capture_inputs(
         return Ok(ResolvedCaptureInputs {
             capture: CaptureInputs {
                 video,
-                camera_index: None,
+                camera_device_name: None,
                 microphone,
             },
             macos_video_binding,
@@ -17311,78 +17373,52 @@ async fn resolve_capture_inputs(
         None
     };
 
-    let (video, camera_index, macos_video_binding) =
-        if let Some(screen_id) = params.sources.screen_id.as_deref() {
-            // The user explicitly chose a screen: match that exact display (and
-            // any macOS camera overlay from the same probe) or refuse to start.
-            // Never silently fall back to Capture screen 0 or a test pattern (W98).
-            resolve_primary_screen_video_input(ffmpeg_path, screen_id, mac_camera_target.as_ref())
-                .await?
-        } else if params.sources.test_pattern {
-            (VideoInput::TestPattern, None, None)
-        } else if let Some(camera_target) = mac_camera_target.as_ref() {
-            // Screen Off + Camera On: never list or open a display; use a
-            // plain black canvas (never test bars) and resolve only the camera
-            // overlay (bound to topology so it cannot shift onto Capture screen 0).
-            match camera_target {
-                OwnedMacCameraTarget::ExplicitIndex(index) => {
-                    #[cfg(all(target_os = "macos", not(test)))]
-                    {
-                        match resolve_avfoundation_video_binding(
-                            ffmpeg_path,
-                            None,
-                            Some(AvFoundationCameraTarget::ExplicitIndex(*index)),
-                        )
-                        .await
-                        {
-                            Ok(binding) => {
-                                let camera_index = binding.camera_index;
-                                (
-                                    VideoInput::BlankCanvas,
-                                    camera_index,
-                                    camera_index.map(|_| binding),
-                                )
-                            }
-                            Err(_) => (VideoInput::BlankCanvas, None, None),
-                        }
-                    }
-                    #[cfg(any(not(target_os = "macos"), test))]
-                    {
-                        (VideoInput::BlankCanvas, Some(*index), None)
-                    }
-                }
-                OwnedMacCameraTarget::NativeName(name) => match resolve_avfoundation_video_binding(
-                    ffmpeg_path,
-                    None,
-                    Some(AvFoundationCameraTarget::NativeName(name)),
+    let (video, camera_device_name, macos_video_binding) = if let Some(screen_id) =
+        params.sources.screen_id.as_deref()
+    {
+        // The user explicitly chose a screen: match that exact display (and
+        // any macOS camera overlay from the same probe) or refuse to start.
+        // Never silently fall back to Capture screen 0 or a test pattern (W98).
+        resolve_primary_screen_video_input(ffmpeg_path, screen_id, mac_camera_target.as_ref())
+            .await?
+    } else if params.sources.test_pattern {
+        (VideoInput::TestPattern, None, None)
+    } else if let Some(camera_target) = mac_camera_target.as_ref() {
+        // Screen Off + Camera On: never list or open a display; use a
+        // plain black canvas (never test bars) and resolve only the camera
+        // overlay by validated device name (never an integer index).
+        match resolve_avfoundation_video_binding(ffmpeg_path, None, Some(camera_target.as_target()))
+            .await
+        {
+            Ok(binding) => {
+                let camera_device_name = binding.safe_camera_name().cloned();
+                let keep_binding = camera_device_name.is_some()
+                    || matches!(
+                        binding.camera,
+                        Some(ResolvedAvFoundationCamera::UnsafeName { .. })
+                    );
+                (
+                    VideoInput::BlankCanvas,
+                    camera_device_name,
+                    keep_binding.then_some(binding),
                 )
-                .await
-                {
-                    Ok(binding) => {
-                        let camera_index = binding.camera_index;
-                        (
-                            VideoInput::BlankCanvas,
-                            camera_index,
-                            camera_index.map(|_| binding),
-                        )
-                    }
-                    Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
-                        bail!(CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE)
-                    }
-                    Err(_) => (VideoInput::BlankCanvas, None, None),
-                },
             }
-        } else {
-            // Screen Off and Camera Off: never list or open any display and
-            // never emit moving test bars — record a plain solid black canvas
-            // matching the 1080p compositor (W98).
-            (VideoInput::BlankCanvas, None, None)
-        };
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
+                bail!(CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE)
+            }
+            Err(_) => (VideoInput::BlankCanvas, None, None),
+        }
+    } else {
+        // Screen Off and Camera Off: never list or open any display and
+        // never emit moving test bars — record a plain solid black canvas
+        // matching the 1080p compositor (W98).
+        (VideoInput::BlankCanvas, None, None)
+    };
 
     Ok(ResolvedCaptureInputs {
         capture: CaptureInputs {
             video,
-            camera_index,
+            camera_device_name,
             microphone,
         },
         macos_video_binding,
@@ -17425,7 +17461,7 @@ fn duplicate_capture_sources_for_statuses(
     screen_source_id: Option<&str>,
 ) -> Vec<String> {
     let mut sources = Vec::new();
-    let recording_uses_camera = capture.camera_index.is_some()
+    let recording_uses_camera = capture.camera_device_name.is_some()
         || matches!(
             capture.video,
             VideoInput::MacCamera { .. } | VideoInput::WindowsCamera { .. }
@@ -17493,9 +17529,7 @@ fn resolve_microphone_input(microphone_id: Option<&str>) -> Option<MicrophoneInp
 fn test_pattern_fallback_warning(
     params: &StartSessionParams,
 ) -> Option<(&'static str, &'static str)> {
-    if params.layout.layout_preset == LayoutPreset::CameraOnly
-        || params.layout.layout_preset.shows_two_cameras()
-    {
+    if ffmpeg_graph_is_camera_only(&params.layout.layout_preset) {
         return Some((
             "camera-capture-fallback",
             "Using FFmpeg test pattern because the selected camera was not available for camera-only capture.",
@@ -17508,6 +17542,35 @@ fn test_pattern_fallback_warning(
         "screen-capture-fallback",
         "Using FFmpeg test pattern because no screen or window source was available.",
     ))
+}
+
+fn finish_camera_only_avfoundation_binding(
+    camera_id: &str,
+    binding: ResolvedAvFoundationVideoBinding,
+) -> Result<(VideoInput, Option<ResolvedAvFoundationVideoBinding>)> {
+    match binding.camera.as_ref() {
+        Some(ResolvedAvFoundationCamera::SafeName { device_name }) => Ok((
+            VideoInput::MacCamera {
+                device_name: device_name.clone(),
+            },
+            Some(binding),
+        )),
+        Some(ResolvedAvFoundationCamera::UnsafeName {
+            device_name,
+            reason,
+        }) => {
+            tracing::warn!(
+                camera_id,
+                camera_name = %device_name,
+                ?reason,
+                "Refusing macOS legacy camera-only start because camera name cannot be passed safely by name"
+            );
+            bail!(CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE);
+        }
+        Some(ResolvedAvFoundationCamera::NotFound) | None => {
+            bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+        }
+    }
 }
 
 async fn resolve_primary_camera_video_input(
@@ -17577,30 +17640,16 @@ async fn resolve_primary_camera_video_input(
         }
     }
     if let Some(index) = parse_avfoundation_id(camera_id) {
-        #[cfg(all(target_os = "macos", not(test)))]
+        return match resolve_avfoundation_video_binding(
+            ffmpeg_path,
+            None,
+            Some(AvFoundationCameraTarget::ExplicitIndex(index)),
+        )
+        .await
         {
-            match resolve_avfoundation_video_binding(
-                ffmpeg_path,
-                None,
-                Some(AvFoundationCameraTarget::ExplicitIndex(index)),
-            )
-            .await
-            {
-                Ok(binding) => {
-                    let Some(cam_index) = binding.camera_index else {
-                        bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
-                    };
-                    return Ok((VideoInput::MacCamera { index: cam_index }, Some(binding)));
-                }
-                Err(error) => {
-                    bail!(avfoundation_camera_resolve_error_message(&error));
-                }
-            }
-        }
-        #[cfg(any(not(target_os = "macos"), test))]
-        {
-            return Ok((VideoInput::MacCamera { index }, None));
-        }
+            Ok(binding) => finish_camera_only_avfoundation_binding(camera_id, binding),
+            Err(error) => bail!(avfoundation_camera_resolve_error_message(&error)),
+        };
     }
 
     let Some(camera_name) = native_camera_name_for_id(camera_id) else {
@@ -17613,13 +17662,7 @@ async fn resolve_primary_camera_video_input(
     )
     .await
     {
-        Ok(binding) => {
-            if let Some(index) = binding.camera_index {
-                Ok((VideoInput::MacCamera { index }, Some(binding)))
-            } else {
-                Ok((VideoInput::TestPattern, None))
-            }
-        }
+        Ok(binding) => finish_camera_only_avfoundation_binding(camera_id, binding),
         Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
             bail!(CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE)
         }
@@ -17643,46 +17686,39 @@ async fn resolve_primary_screen_video_input(
     mac_camera_target: Option<&OwnedMacCameraTarget>,
 ) -> Result<(
     VideoInput,
-    Option<usize>,
+    Option<SafeAvFoundationCameraName>,
     Option<ResolvedAvFoundationVideoBinding>,
 )> {
     if let Some(index) = parse_avfoundation_id(screen_id) {
-        #[cfg(all(target_os = "macos", not(test)))]
-        {
-            if let Some(camera_target) = mac_camera_target {
-                match resolve_avfoundation_video_binding(
-                    ffmpeg_path,
-                    Some(AvFoundationScreenTarget::ExplicitIndex(index)),
-                    Some(camera_target.as_target()),
-                )
-                .await
-                {
-                    Ok(binding) => {
-                        let camera_index = binding.camera_index;
-                        return Ok((VideoInput::MacScreen { index }, camera_index, Some(binding)));
-                    }
-                    Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
-                        bail!(CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE)
-                    }
-                    Err(_) => {}
+        if let Some(camera_target) = mac_camera_target {
+            match resolve_avfoundation_video_binding(
+                ffmpeg_path,
+                Some(AvFoundationScreenTarget::ExplicitIndex(index)),
+                Some(camera_target.as_target()),
+            )
+            .await
+            {
+                Ok(binding) => {
+                    let camera_device_name = binding.safe_camera_name().cloned();
+                    return Ok((
+                        VideoInput::MacScreen { index },
+                        camera_device_name,
+                        Some(binding),
+                    ));
                 }
+                Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
+                    bail!(CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE)
+                }
+                Err(_) => {}
             }
-            let binding = ResolvedAvFoundationVideoBinding {
-                screen: None,
-                screen_index: Some(index),
-                camera_index: None,
-                topology: current_macos_avfoundation_topology(),
-            };
-            return Ok((VideoInput::MacScreen { index }, None, Some(binding)));
         }
-        #[cfg(any(not(target_os = "macos"), test))]
-        {
-            let camera_index = match mac_camera_target {
-                Some(OwnedMacCameraTarget::ExplicitIndex(cam_idx)) => Some(*cam_idx),
-                _ => None,
-            };
-            return Ok((VideoInput::MacScreen { index }, camera_index, None));
-        }
+        let binding = ResolvedAvFoundationVideoBinding {
+            screen: None,
+            screen_index: Some(index),
+            camera: None,
+            topology: current_macos_avfoundation_topology(),
+        };
+        return Ok((VideoInput::MacScreen { index }, None, Some(binding)));
     }
 
     if let Some(screen) = WindowsScreenId::parse(screen_id) {
@@ -17726,12 +17762,12 @@ async fn resolve_primary_screen_video_input(
                 let Some(screen_index) = binding.screen_index else {
                     bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
                 };
-                let camera_index = binding.camera_index;
+                let camera_device_name = binding.safe_camera_name().cloned();
                 Ok((
                     VideoInput::MacScreen {
                         index: screen_index,
                     },
-                    camera_index,
+                    camera_device_name,
                     Some(binding),
                 ))
             }
@@ -21104,7 +21140,33 @@ async fn recording_compositor_target_fps(_state: &AppState, video: &VideoSetting
     recording_fps
 }
 
+#[cfg(all(test, unix, not(target_os = "macos")))]
+std::thread_local! {
+    static TEST_FORCE_LEGACY_ENCODER_BRIDGE_DISABLED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+struct TestForceLegacyEncoderBridgeGuard(bool);
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+impl Drop for TestForceLegacyEncoderBridgeGuard {
+    fn drop(&mut self) {
+        TEST_FORCE_LEGACY_ENCODER_BRIDGE_DISABLED.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+fn force_legacy_encoder_bridge_for_test() -> TestForceLegacyEncoderBridgeGuard {
+    let previous = TEST_FORCE_LEGACY_ENCODER_BRIDGE_DISABLED.with(|slot| slot.replace(true));
+    TestForceLegacyEncoderBridgeGuard(previous)
+}
+
 fn compositor_encoder_bridge_disabled(record_enabled: bool, stream_enabled: bool) -> bool {
+    #[cfg(all(test, unix, not(target_os = "macos")))]
+    if TEST_FORCE_LEGACY_ENCODER_BRIDGE_DISABLED.with(std::cell::Cell::get) {
+        return true;
+    }
     if encoder_bridge_disabled_setting(std::env::var("VIDEORC_ENCODER_BRIDGE").ok().as_deref()) {
         return true;
     }
@@ -26348,10 +26410,22 @@ fn append_input_args(
     let mut audio_inputs = Vec::new();
 
     match capture.video {
-        VideoInput::MacScreen { index } | VideoInput::MacCamera { index } => {
-            // The cursor is only meaningful for screen capture, never the camera.
-            let capture_cursor = matches!(capture.video, VideoInput::MacScreen { .. });
-            append_avfoundation_video_input(args, index, video.fps, capture_cursor);
+        VideoInput::MacScreen { index } => {
+            append_avfoundation_video_input(args, index, video.fps, true);
+            next_input_index += 1;
+
+            if include_audio
+                && append_microphone_input(args, capture.microphone.as_ref(), &mut next_input_index)
+            {
+                audio_inputs.push(AudioInput {
+                    input_index: next_input_index - 1,
+                    track: microphone_audio_track(),
+                    channels: microphone_channels(capture.microphone.as_ref()),
+                });
+            }
+        }
+        VideoInput::MacCamera { ref device_name } => {
+            append_avfoundation_camera_input(args, device_name, video.fps);
             next_input_index += 1;
 
             if include_audio
@@ -26455,9 +26529,9 @@ fn append_input_args(
         }
     };
 
-    let camera_input_index = capture.camera_index.map(|camera_index| {
+    let camera_input_index = capture.camera_device_name.as_ref().map(|device_name| {
         let input_index = next_input_index;
-        append_avfoundation_video_input(args, camera_index, video.fps, false);
+        append_avfoundation_camera_input(args, device_name, video.fps);
         next_input_index += 1;
         input_index
     });
@@ -35520,7 +35594,7 @@ mod tests {
         };
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: Some(microphone.clone()),
         };
         let params = base_params(true, false);
@@ -35562,7 +35636,7 @@ mod tests {
         ] {
             let capture = CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: microphone.clone(),
             };
             let mut args = Vec::new();
@@ -40492,7 +40566,7 @@ mod tests {
                         &mut |a| {
                             let capture = CaptureInputs {
                                 video: VideoInput::TestPattern,
-                                camera_index: None,
+                                camera_device_name: None,
                                 microphone: Some(microphone.clone()),
                             };
                             append_bridge_recording_input_args(
@@ -40528,7 +40602,12 @@ mod tests {
         });
         let videos = [
             ("mac-screen", VideoInput::MacScreen { index: 1 }),
-            ("mac-camera", VideoInput::MacCamera { index: 0 }),
+            (
+                "mac-camera",
+                VideoInput::MacCamera {
+                    device_name: SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                },
+            ),
             (
                 "windows-screen",
                 VideoInput::WindowsScreen {
@@ -40552,7 +40631,10 @@ mod tests {
                         &mut |a| {
                             let capture = CaptureInputs {
                                 video: video_input.clone(),
-                                camera_index: Some(0),
+                                camera_device_name: Some(
+                                    SafeAvFoundationCameraName::parse("FaceTime HD Camera")
+                                        .unwrap(),
+                                ),
                                 microphone: Some(microphone.clone()),
                             };
                             append_input_args(
@@ -43666,7 +43748,7 @@ mod tests {
 
         let mut capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 0 },
-            camera_index: None,
+            camera_device_name: None,
             microphone: Some(MicrophoneInput::CoreAudio {
                 device_id: 4242,
                 fifo_path: None,
@@ -43703,7 +43785,7 @@ mod tests {
             .install(7, crate::session_audio::InitialAudioSource::warm(other));
         let mut capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 0 },
-            camera_index: None,
+            camera_device_name: None,
             microphone: Some(MicrophoneInput::CoreAudio {
                 device_id: 4243,
                 fifo_path: None,
@@ -43733,7 +43815,7 @@ mod tests {
         );
         let mut capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 0 },
-            camera_index: None,
+            camera_device_name: None,
             microphone: Some(MicrophoneInput::CoreAudio {
                 device_id: 4244,
                 fifo_path: None,
@@ -44366,7 +44448,9 @@ mod tests {
     fn duplicate_capture_sources_report_live_native_preview_overlap() {
         let capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(0),
+            camera_device_name: Some(
+                SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            ),
             microphone: None,
         };
 
@@ -44392,7 +44476,9 @@ mod tests {
     fn duplicate_capture_sources_ignore_idle_preview_sources() {
         let capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(0),
+            camera_device_name: Some(
+                SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            ),
             microphone: None,
         };
 
@@ -44969,7 +45055,7 @@ mod tests {
         let error = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -45895,7 +45981,7 @@ mod tests {
         let targets = vec![build_stream_url(&params.output.rtmp).unwrap()];
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let fifo_path = Path::new("/tmp/videorc-bridge-raw.yuv");
@@ -45938,7 +46024,7 @@ mod tests {
         // encoded video packet's size on stderr for the backend to count.
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let fifo_path = Path::new("/tmp/videorc-bridge-raw.yuv");
@@ -46707,7 +46793,7 @@ mod tests {
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -46766,7 +46852,7 @@ mod tests {
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -46803,7 +46889,7 @@ mod tests {
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -46893,8 +46979,10 @@ mod tests {
         let layout = append_input_args(
             &mut args,
             &CaptureInputs {
-                video: VideoInput::MacCamera { index: 0 },
-                camera_index: None,
+                video: VideoInput::MacCamera {
+                    device_name: SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                },
+                camera_device_name: None,
                 microphone: None,
             },
             true,
@@ -46903,7 +46991,7 @@ mod tests {
         );
 
         assert!(layout.camera_input_index.is_none());
-        assert_eq!(ffmpeg_inputs(&args), vec!["0:none"]);
+        assert_eq!(ffmpeg_inputs(&args), vec!["FaceTime HD Camera:none"]);
         assert!(!args.iter().any(|arg| arg == "-capture_cursor"));
     }
 
@@ -46919,7 +47007,7 @@ mod tests {
                         output_index: 1,
                     },
                 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::WindowsDshow {
                     device_name: "Microphone Array".to_string(),
                 }),
@@ -46947,7 +47035,7 @@ mod tests {
                 video: VideoInput::WindowsCamera {
                     device_name: "USB Camera".to_string(),
                 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             false,
@@ -47003,12 +47091,50 @@ mod tests {
 
         assert!(!ffmpeg_devices_resolved);
         assert_eq!(capture.video, VideoInput::TestPattern);
-        assert!(capture.camera_index.is_none());
+        assert!(capture.camera_device_name.is_none());
         assert_eq!(
             capture.microphone,
             Some(MicrophoneInput::AvFoundation { index: 1 }),
             "the microphone needs no device listing and is resolved as before"
         );
+    }
+
+    fn write_cross_platform_fake_avfoundation_ffmpeg(
+        directory: &Path,
+        devices_listing: &str,
+    ) -> String {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let devices_file = directory.join("avf-devices.txt");
+            let script = directory.join("fake-avf-ffmpeg.sh");
+            std::fs::write(&devices_file, devices_listing).unwrap();
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ncat \"{}\" >&2\nexit 1\n",
+                    devices_file.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script.to_string_lossy().into_owned()
+        }
+        #[cfg(windows)]
+        {
+            let devices_file = directory.join("avf-devices.txt");
+            let script = directory.join("fake-avf-ffmpeg.cmd");
+            std::fs::write(&devices_file, devices_listing).unwrap();
+            std::fs::write(
+                &script,
+                format!(
+                    "@echo off\r\ntype \"{}\" 1>&2\r\nexit /b 1\r\n",
+                    devices_file.display()
+                ),
+            )
+            .unwrap();
+            script.to_string_lossy().into_owned()
+        }
     }
 
     /// A 4K60 recording is the shipping profile outside the bridge envelope on
@@ -47018,6 +47144,18 @@ mod tests {
     /// up at the start as before.
     #[tokio::test]
     async fn a_legacy_session_start_still_looks_up_its_ffmpeg_devices() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-legacy-start-lookup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let fake_ffmpeg = write_cross_platform_fake_avfoundation_ffmpeg(
+            &temp_dir,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [3] Capture screen 0\n",
+        );
+
         let mut legacy_params = base_params(true, false);
         legacy_params.output.video = VideoSettings {
             preset: VideoPreset::Record4k60Experimental,
@@ -47032,28 +47170,35 @@ mod tests {
                 "Linux record-only 4K60 rides the compositor bridge"
             );
             let (bridge_capture, _binding, bridge_devices_resolved) =
-                session_start_capture_inputs("ffmpeg", &legacy_params)
+                session_start_capture_inputs(&fake_ffmpeg, &legacy_params)
                     .await
                     .unwrap();
             assert!(!bridge_devices_resolved);
             assert_eq!(bridge_capture.video, VideoInput::TestPattern);
-            assert!(bridge_capture.camera_index.is_none());
+            assert!(bridge_capture.camera_device_name.is_none());
             legacy_params.output.stream_enabled = true;
         }
         assert!(compositor_encoder_bridge_ruled_out(&legacy_params));
 
         let (capture, _binding, ffmpeg_devices_resolved) =
-            session_start_capture_inputs("ffmpeg", &legacy_params)
+            session_start_capture_inputs(&fake_ffmpeg, &legacy_params)
                 .await
                 .unwrap();
 
         assert!(ffmpeg_devices_resolved);
         assert_eq!(capture.video, VideoInput::MacScreen { index: 3 });
-        assert_eq!(capture.camera_index, Some(0));
+        assert_eq!(
+            capture
+                .camera_device_name
+                .as_ref()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("FaceTime HD Camera")
+        );
         assert_eq!(
             capture.microphone,
             Some(MicrophoneInput::AvFoundation { index: 1 })
         );
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     /// The safety net behind the skip: a legacy graph chosen for a start that
@@ -47066,6 +47211,18 @@ mod tests {
         assert!(!legacy_graph_lacks_ffmpeg_devices(true, false));
         assert!(!legacy_graph_lacks_ffmpeg_devices(true, true));
 
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-legacy-placeholder-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let fake_ffmpeg = write_cross_platform_fake_avfoundation_ffmpeg(
+            &temp_dir,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [3] Capture screen 0\n",
+        );
+
         let params = base_params(true, false);
         let mut capture = capture_inputs_without_ffmpeg_devices(&params);
         let session_bus = MicrophoneInput::SessionPcm {
@@ -47073,27 +47230,52 @@ mod tests {
         };
         capture.microphone = Some(session_bus.clone());
 
-        resolve_ffmpeg_devices(&mut capture, "ffmpeg", &params)
+        resolve_ffmpeg_devices(&mut capture, &fake_ffmpeg, &params)
             .await
             .unwrap();
 
         assert_eq!(capture.video, VideoInput::MacScreen { index: 3 });
-        assert_eq!(capture.camera_index, Some(0));
+        assert_eq!(
+            capture
+                .camera_device_name
+                .as_ref()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("FaceTime HD Camera")
+        );
         assert_eq!(capture.microphone, Some(session_bus));
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]
     async fn camera_only_resolves_camera_as_video_input() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-camera-only-resolve-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let fake_ffmpeg = write_cross_platform_fake_avfoundation_ffmpeg(
+            &temp_dir,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n",
+        );
+
         let mut params = base_params(true, false);
         params.layout.layout_preset = LayoutPreset::CameraOnly;
 
-        let capture = resolve_capture_inputs("ffmpeg", &params)
+        let capture = resolve_capture_inputs(&fake_ffmpeg, &params)
             .await
             .unwrap()
             .capture;
 
-        assert_eq!(capture.video, VideoInput::MacCamera { index: 0 });
-        assert!(capture.camera_index.is_none());
+        assert_eq!(
+            capture.video,
+            VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            }
+        );
+        assert!(capture.camera_device_name.is_none());
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]
@@ -47106,7 +47288,7 @@ mod tests {
             .unwrap()
             .capture;
 
-        assert!(capture.camera_index.is_none());
+        assert!(capture.camera_device_name.is_none());
     }
 
     #[tokio::test]
@@ -47227,7 +47409,7 @@ mod tests {
 
             let resolved = resolve_capture_inputs(&fake_ffmpeg, &params).await.unwrap();
             assert_eq!(resolved.capture.video, VideoInput::BlankCanvas);
-            assert_eq!(resolved.capture.camera_index, None);
+            assert_eq!(resolved.capture.camera_device_name, None);
             assert_eq!(resolved.macos_video_binding, None);
             assert!(
                 !marker.exists(),
@@ -47277,7 +47459,7 @@ mod tests {
             if compositor_encoder_bridge_ruled_out(&params) {
                 assert_eq!(session_capture.video, VideoInput::BlankCanvas);
             }
-            assert_eq!(session_capture.camera_index, None);
+            assert_eq!(session_capture.camera_device_name, None);
             assert_eq!(session_binding, None);
             assert!(
                 !marker.exists(),
@@ -47435,9 +47617,9 @@ mod tests {
     }
 
     /// W98 review blocker 1: screen + camera startup refresh must update BOTH
-    /// the screen index and `capture.camera_index` from the same fresh probe,
-    /// so unplugging a camera during warm-up never leaves an old camera index
-    /// pointing at `Capture screen 0`.
+    /// the screen index and `capture.camera_device_name` from the same fresh
+    /// probe, so unplugging a camera during warm-up never leaves a stale screen
+    /// or camera binding.
     #[test]
     fn screen_plus_camera_refresh_updates_or_clears_camera_index_when_camera_removed() {
         use crate::devices::{
@@ -47476,14 +47658,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(initial_binding.screen_index, Some(3));
-        assert_eq!(initial_binding.camera_index, Some(1));
+        assert_eq!(
+            initial_binding
+                .safe_camera_name()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B")
+        );
 
         // Subcase 1a: chosen Cam B is unplugged during mic warm-up. Index 1 is
         // now `Capture screen 0`! Refresh must update screen -> 2 and clear
-        // `capture.camera_index` to None (never leaving stale Some(1)).
+        // `capture.camera_device_name` to None.
         let mut capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(1),
+            camera_device_name: Some(SafeAvFoundationCameraName::parse("Cam B").unwrap()),
             microphone: None,
         };
         let mut binding = Some(initial_binding.clone());
@@ -47523,8 +47710,8 @@ mod tests {
         .unwrap();
         assert_eq!(capture.video, VideoInput::MacScreen { index: 2 });
         assert_eq!(
-            capture.camera_index, None,
-            "removed camera must clear camera_index instead of opening Capture screen 0 at index 1"
+            capture.camera_device_name, None,
+            "removed camera must clear camera_device_name"
         );
         assert!(
             verify_macos_legacy_video_binding_against_topology(
@@ -47535,11 +47722,10 @@ mod tests {
         );
 
         // Subcase 1b: lower-numbered Cam A is unplugged during mic warm-up.
-        // Index 1 is now `Capture screen 0`, and Cam B moved to index 0!
-        // Refresh must update screen -> 2 AND camera_index -> Some(0).
+        // Screen moves 3 -> 2 and Cam B stays bound by its validated name.
         let mut capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(1),
+            camera_device_name: Some(SafeAvFoundationCameraName::parse("Cam B").unwrap()),
             microphone: None,
         };
         let mut binding = Some(initial_binding);
@@ -47571,9 +47757,11 @@ mod tests {
         .unwrap();
         assert_eq!(capture.video, VideoInput::MacScreen { index: 2 });
         assert_eq!(
-            capture.camera_index,
-            Some(0),
-            "shifted camera must move to its new index 0 instead of stale index 1 (Capture screen 0)"
+            capture
+                .camera_device_name
+                .as_ref()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B"),
         );
 
         // Subcase 1c: another camera disappears right before spawn (even with
@@ -47593,9 +47781,9 @@ mod tests {
     }
 
     /// W98 review blocker 2: camera-only legacy paths (4K60, snapshot, idle
-    /// preview) must bind their camera index to the topology snapshot so
-    /// unplugging a lower-numbered camera never opens `Capture screen 0` as
-    /// the whole picture.
+    /// preview) must open cameras by validated device name and bind to the
+    /// topology snapshot so unplugging a camera or plugging in a duplicate
+    /// never opens `Capture screen 0` or the wrong camera.
     #[test]
     fn camera_only_refresh_and_pre_spawn_never_open_screen_when_camera_removed() {
         use crate::devices::{
@@ -47629,11 +47817,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(initial_binding.screen_index, None);
-        assert_eq!(initial_binding.camera_index, Some(1));
+        assert_eq!(
+            initial_binding
+                .safe_camera_name()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B")
+        );
 
-        // Subcase 2a: Cam A is unplugged between lookup and spawn (snapshot,
-        // idle preview, or pre-spawn check in 4K60). Index 1 is now
-        // `Capture screen 0` — pre-spawn verification MUST refuse!
+        // Subcase 2a: Cam A is unplugged between lookup and spawn. Pre-spawn
+        // verification MUST refuse!
         let after_cam_a_unplugged = AvFoundationTopologySnapshot {
             active_display_ids: Some(vec![111]),
             video_device_uids: Some(vec!["uid-cam-b".into()]),
@@ -47647,11 +47839,12 @@ mod tests {
         .to_string();
         assert_eq!(error, CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE);
 
-        // Subcase 2b: startup refresh in CameraOnly moves Cam B to index 0
-        // instead of leaving stale MacCamera { index: 1 } (Capture screen 0).
+        // Subcase 2b: startup refresh in CameraOnly keeps Cam B by validated name.
         let mut capture = CaptureInputs {
-            video: VideoInput::MacCamera { index: 1 },
-            camera_index: None,
+            video: VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("Cam B").unwrap(),
+            },
+            camera_device_name: None,
             microphone: None,
         };
         let mut binding = Some(initial_binding.clone());
@@ -47670,18 +47863,24 @@ mod tests {
             fresh_without_cam_a,
         )
         .unwrap();
-        assert_eq!(capture.video, VideoInput::MacCamera { index: 0 });
-        assert_eq!(capture.camera_index, None);
+        assert_eq!(
+            capture.video,
+            VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("Cam B").unwrap(),
+            }
+        );
+        assert_eq!(capture.camera_device_name, None);
 
         // Subcase 2c: chosen Cam B itself is unplugged during startup. Refresh
-        // must refuse with CHOSEN_CAMERA_NOT_FOUND_MESSAGE instead of opening
-        // index 1 (`Capture screen 0`).
+        // must refuse with CHOSEN_CAMERA_NOT_FOUND_MESSAGE.
         let mut capture = CaptureInputs {
-            video: VideoInput::MacCamera { index: 1 },
-            camera_index: None,
+            video: VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("Cam B").unwrap(),
+            },
+            camera_device_name: None,
             microphone: None,
         };
-        let mut binding = Some(initial_binding);
+        let mut binding = Some(initial_binding.clone());
         let after_cam_b_unplugged = AvFoundationTopologySnapshot {
             active_display_ids: Some(vec![111]),
             video_device_uids: Some(vec!["uid-cam-a".into()]),
@@ -47704,6 +47903,75 @@ mod tests {
         .expect_err("unplugged chosen camera in camera-only must refuse")
         .to_string();
         assert_eq!(error, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+
+        // Subcase 2d: a second identical "Cam B" is plugged in during startup
+        // (ambiguous duplicate name). Camera-only refresh must refuse with
+        // CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE instead of passing an index.
+        let mut capture = CaptureInputs {
+            video: VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("Cam B").unwrap(),
+            },
+            camera_device_name: None,
+            microphone: None,
+        };
+        let mut binding = Some(initial_binding);
+        let after_duplicate_plugged = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111]),
+            video_device_uids: Some(vec![
+                "uid-cam-a".into(),
+                "uid-cam-b".into(),
+                "uid-cam-b-2".into(),
+            ]),
+            topology_generation: 23,
+        };
+        let devices_with_duplicate = vec![
+            video(0, "Cam A"),
+            video(1, "Cam B"),
+            video(2, "Cam B"),
+            video(3, "Capture screen 0"),
+        ];
+        let fresh_duplicate = resolve_avfoundation_video_binding_from_probe(
+            &after_duplicate_plugged,
+            &after_duplicate_plugged,
+            &devices_with_duplicate,
+            None,
+            Some(AvFoundationCameraTarget::NativeName("Cam B")),
+        );
+        let error = apply_refreshed_avfoundation_video_binding(
+            &LayoutPreset::CameraOnly,
+            &mut capture,
+            &mut binding,
+            fresh_duplicate,
+        )
+        .expect_err("duplicate camera name in camera-only must refuse")
+        .to_string();
+        assert_eq!(error, CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE);
+
+        // Subcase 2e: Screen Off + Camera On refresh failure must report the
+        // camera message (not the screen message), and VerticalCameraOnly must
+        // get the camera-capture-fallback warning.
+        let mut screen_off_capture = CaptureInputs {
+            video: VideoInput::BlankCanvas,
+            camera_device_name: Some(SafeAvFoundationCameraName::parse("Cam B").unwrap()),
+            microphone: None,
+        };
+        let mut screen_off_binding = None;
+        let screen_off_err = apply_refreshed_avfoundation_video_binding(
+            &LayoutPreset::ScreenCamera,
+            &mut screen_off_capture,
+            &mut screen_off_binding,
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe),
+        )
+        .expect_err("screen-off camera-on refresh error must refuse")
+        .to_string();
+        assert_eq!(screen_off_err, CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE);
+
+        let mut vertical_cam_params = base_params(true, false);
+        vertical_cam_params.layout.layout_preset = LayoutPreset::VerticalCameraOnly;
+        assert_eq!(
+            test_pattern_fallback_warning(&vertical_cam_params).map(|(code, _)| code),
+            Some("camera-capture-fallback")
+        );
     }
 
     /// Plan 279 M5: FFmpeg's own graph opens one camera, so a two-camera layout
@@ -47725,7 +47993,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resolved.capture.video, VideoInput::BlankCanvas);
-            assert_eq!(resolved.capture.camera_index, None);
+            assert_eq!(resolved.capture.camera_device_name, None);
         }
         assert!(!ffmpeg_graph_is_camera_only(&LayoutPreset::SideBySide));
     }
@@ -47784,7 +48052,14 @@ mod tests {
 
         let resolved = resolve_capture_inputs(&fake_ffmpeg, &params).await.unwrap();
         assert_eq!(resolved.capture.video, VideoInput::MacScreen { index: 3 });
-        assert_eq!(resolved.capture.camera_index, Some(1));
+        assert_eq!(
+            resolved
+                .capture
+                .camera_device_name
+                .as_ref()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B")
+        );
         assert!(resolved.macos_video_binding.is_some());
 
         let mut capture = resolved.capture;
@@ -47815,8 +48090,7 @@ mod tests {
         assert_eq!(stale_err, CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE);
 
         // Real startup refresh must re-probe both sources together: screen
-        // moves 3 -> 2, and camera_index is cleared to None (never left at 1,
-        // which is now Capture screen 0).
+        // moves 3 -> 2, and camera_device_name is cleared to None.
         refresh_macos_legacy_video_binding_before_args(
             &fake_ffmpeg,
             &params,
@@ -47826,7 +48100,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(capture.video, VideoInput::MacScreen { index: 2 });
-        assert_eq!(capture.camera_index, None);
+        assert_eq!(capture.camera_device_name, None);
         verify_macos_legacy_video_binding_before_spawn(binding.as_ref()).unwrap();
 
         // A second change after refresh (even before topology_generation ticks)
@@ -47864,7 +48138,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(cam_binding.camera_index, Some(1));
+        assert_eq!(
+            cam_binding
+                .safe_camera_name()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B")
+        );
         verify_macos_legacy_video_binding_before_spawn(Some(&cam_binding)).unwrap();
 
         let mut cam_params = base_params(true, false);
@@ -47875,8 +48154,10 @@ mod tests {
         cam_params.sources.test_pattern = false;
 
         let mut cam_capture = CaptureInputs {
-            video: VideoInput::MacCamera { index: 1 },
-            camera_index: None,
+            video: VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("Cam B").unwrap(),
+            },
+            camera_device_name: None,
             microphone: None,
         };
         let mut cam_binding_opt = Some(cam_binding);
@@ -47912,6 +48193,350 @@ mod tests {
         .expect_err("camera-only refresh must refuse when old index became Capture screen 0")
         .to_string();
         assert_eq!(cam_refresh_err, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Parallel `session_audio` tests inside the same `cargo test` binary
+    /// increment process-wide `OWNED_WRITERS` / `OWNED_PRODUCERS` atomics,
+    /// which can trip `start_session`'s `MICROPHONE_CLEANUP_GRACE` gate.
+    /// Wait for any unrelated test's audio cleanup before invoking
+    /// `start_session` (the topology sequence is not consumed until after
+    /// admission, so retrying on that exact admission error is safe).
+    #[cfg(unix)]
+    async fn start_session_waiting_for_parallel_audio_tests(
+        state: AppState,
+        params: StartSessionParams,
+    ) -> Result<RecordingStatus> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            while crate::session_audio::cleanup_pending(0) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            match start_session(state.clone(), params.clone()).await {
+                Err(error)
+                    if error
+                        .to_string()
+                        .contains("The previous microphone is still opening or closing")
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// W98 follow-up (G13dw review): drives the real `start_session` end-to-end
+    /// with a scripted topology that stays unchanged through `resolve` and
+    /// `refresh_macos_legacy_video_binding_before_args`, and shifts right
+    /// before `verify_macos_legacy_video_binding_before_spawn` (`recording.rs`).
+    /// Fails if the pre-spawn check in `start_session_with_timeline` is deleted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_session_refuses_when_topology_changes_right_before_spawn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-w98-prespawn-start-session-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let spawn_marker = temp_dir.join("recording-ffmpeg-spawned");
+        let script = temp_dir.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"-list_devices\" ]; then\n\
+                     echo '[AVFoundation indev @ 0x1] AVFoundation video devices:' >&2\n\
+                     echo '[AVFoundation indev @ 0x1] [0] FaceTime HD Camera' >&2\n\
+                     echo '[AVFoundation indev @ 0x1] [1] Capture screen 0' >&2\n\
+                     echo '[AVFoundation indev @ 0x1] [2] Capture screen 1' >&2\n\
+                     exit 1\n\
+                   fi\n\
+                 done\n\
+                 printf '%s\\n' \"$@\" > \"{}\"\n\
+                 exit 1\n",
+                spawn_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stable = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["uid-cam-0".into()]),
+            topology_generation: 70,
+        };
+        let shifted_right_before_spawn = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111]),
+            video_device_uids: Some(vec!["uid-cam-0".into()]),
+            topology_generation: 71,
+        };
+        // Calls 1 & 2: resolve_avfoundation_video_binding (before & after probe).
+        // Call 3: refresh_macos_legacy_video_binding_before_args (still stable).
+        // Call 4: verify_macos_legacy_video_binding_before_spawn (shifted!).
+        let _topology_guard = crate::devices::set_test_macos_avfoundation_topology_sequence(vec![
+            stable.clone(),
+            stable.clone(),
+            stable,
+            shifted_right_before_spawn,
+        ]);
+        #[cfg(not(target_os = "macos"))]
+        let _legacy_guard = force_legacy_encoder_bridge_for_test();
+
+        let state = test_state();
+        let mut params = base_params(true, false);
+        params.sources.screen_id = Some("screen:screencapturekit:222".to_string());
+        params.sources.window_id = None;
+        params.sources.camera_id = None;
+        params.sources.microphone_id = None;
+        params.sources.test_pattern = false;
+        params.layout.layout_preset = LayoutPreset::ScreenOnly;
+        params.output.output_directory = Some(temp_dir.to_string_lossy().into_owned());
+        params.output.ffmpeg_path = Some(script.to_string_lossy().into_owned());
+        #[cfg(target_os = "macos")]
+        {
+            params.output.video = VideoSettings {
+                preset: VideoPreset::Record4k60Experimental,
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                bitrate_kbps: 50_000,
+            };
+        }
+
+        let error = format!(
+            "{:#}",
+            start_session_waiting_for_parallel_audio_tests(state.clone(), params)
+                .await
+                .expect_err("topology shift right before spawn must refuse start_session")
+        );
+        assert!(
+            error.contains(CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE),
+            "expected pre-spawn topology refusal, got: {error}"
+        );
+        assert!(state.recording.lock().await.is_none());
+        assert!(
+            !spawn_marker.exists(),
+            "FFmpeg recording process must never spawn when pre-spawn check refuses"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// W98 follow-up: proves end-to-end through `start_session` that macOS
+    /// legacy cameras open strictly by validated name (`-i "<name>:none"`),
+    /// and that unsafe/duplicate camera names omit the camera in Screen+Camera
+    /// (with a `camera-source-unavailable` health event) and refuse in
+    /// CameraOnly / VerticalCameraOnly without ever spawning an integer index.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_session_opens_macos_camera_by_name_and_handles_unsafe_camera_names_safely() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-w98-camera-by-name-start-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let devices_file = temp_dir.join("avf-devices.txt");
+        let args_log = temp_dir.join("spawned-ffmpeg-args.txt");
+        let script = temp_dir.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 is_avfoundation=0\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"-list_devices\" ]; then\n\
+                     cat \"{}\" >&2\n\
+                     exit 1\n\
+                   fi\n\
+                   if [ \"$arg\" = \"avfoundation\" ]; then\n\
+                     is_avfoundation=1\n\
+                   fi\n\
+                 done\n\
+                 if [ \"$is_avfoundation\" = \"1\" ]; then\n\
+                   printf '%s\\n' \"$@\" > \"{}\"\n\
+                 fi\n\
+                 exit 1\n",
+                devices_file.display(),
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_ffmpeg = script.to_string_lossy().into_owned();
+
+        #[cfg(not(target_os = "macos"))]
+        let _legacy_guard = force_legacy_encoder_bridge_for_test();
+
+        let make_params =
+            |preset: LayoutPreset, screen_id: Option<&str>, camera_id: Option<&str>| {
+                let mut params = base_params(true, false);
+                params.layout.layout_preset = preset;
+                params.sources.screen_id = screen_id.map(str::to_string);
+                params.sources.window_id = None;
+                params.sources.camera_id = camera_id.map(str::to_string);
+                params.sources.microphone_id = None;
+                params.sources.test_pattern = false;
+                params.output.output_directory = Some(temp_dir.to_string_lossy().into_owned());
+                params.output.ffmpeg_path = Some(fake_ffmpeg.clone());
+                #[cfg(target_os = "macos")]
+                {
+                    params.output.video = VideoSettings {
+                        preset: VideoPreset::Record4k60Experimental,
+                        width: 3840,
+                        height: 2160,
+                        fps: 60,
+                        bitrate_kbps: 50_000,
+                    };
+                }
+                if params.layout.layout_preset.is_vertical() {
+                    std::mem::swap(
+                        &mut params.output.video.width,
+                        &mut params.output.video.height,
+                    );
+                }
+                params
+            };
+
+        // Case 1: Safe camera name ("FaceTime HD Camera") in Screen + Camera.
+        // Recording FFmpeg must receive `-i 2:none` for display 222 and
+        // `-i FaceTime HD Camera:none` for the camera (NEVER `-i 0:none`).
+        std::fs::write(
+            &devices_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 1\n",
+        )
+        .unwrap();
+        let _topology_guard =
+            crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
+                active_display_ids: Some(vec![111, 222]),
+                video_device_uids: Some(vec!["uid-ft".into()]),
+                topology_generation: 80,
+            });
+        let _ = std::fs::remove_file(&args_log);
+        let state = test_state();
+        let case1_result = start_session_waiting_for_parallel_audio_tests(
+            state,
+            make_params(
+                LayoutPreset::ScreenCamera,
+                Some("screen:screencapturekit:222"),
+                Some("camera:avfoundation:0"),
+            ),
+        )
+        .await;
+        let spawned_args = std::fs::read_to_string(&args_log).unwrap_or_else(|error| {
+            panic!(
+                "safe Screen+Camera start should reach FFmpeg spawn (read err={error:?}, start_result={case1_result:?})"
+            )
+        });
+        let spawned_lines: Vec<&str> = spawned_args.lines().collect();
+        assert!(
+            spawned_lines.contains(&"2:none"),
+            "screen must open exact index 2: {spawned_lines:?}"
+        );
+        assert!(
+            spawned_lines.contains(&"FaceTime HD Camera:none"),
+            "camera must open by validated name: {spawned_lines:?}"
+        );
+        assert!(
+            !spawned_lines.contains(&"0:none"),
+            "camera must never open by integer index 0: {spawned_lines:?}"
+        );
+
+        // Case 2: Unsafe camera name ("4K Camera") in Screen + Camera -> omits
+        // the camera safely, opens only screen `2:none`, and never passes
+        // `0:none` or `4K Camera:none`.
+        std::fs::write(
+            &devices_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] 4K Camera\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 1\n",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&args_log);
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        let case2_result = start_session_waiting_for_parallel_audio_tests(
+            state,
+            make_params(
+                LayoutPreset::ScreenCamera,
+                Some("screen:screencapturekit:222"),
+                Some("camera:avfoundation:0"),
+            ),
+        )
+        .await;
+        let spawned_args = std::fs::read_to_string(&args_log).unwrap_or_else(|error| {
+            panic!(
+                "unsafe Screen+Camera start should continue without camera (read err={error:?}, start_result={case2_result:?})"
+            )
+        });
+        let spawned_lines: Vec<&str> = spawned_args.lines().collect();
+        assert!(spawned_lines.contains(&"2:none"), "{spawned_lines:?}");
+        assert!(!spawned_lines.contains(&"0:none"), "{spawned_lines:?}");
+        assert!(
+            !spawned_lines.contains(&"4K Camera:none"),
+            "{spawned_lines:?}"
+        );
+        let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            emitted.iter().any(|event| {
+                event.event == "health.event"
+                    && event.payload.get("code").and_then(|v| v.as_str())
+                        == Some("camera-source-unavailable")
+                    && event.payload.get("message").and_then(|v| v.as_str())
+                        == Some(CAMERA_UNSAFE_NAME_OVERLAY_NOTICE)
+            }),
+            "unsafe Screen+Camera start must emit camera-source-unavailable notice: {emitted:?}"
+        );
+
+        // Case 3: Unsafe ("4K Camera") AND duplicate ("USB Camera") in
+        // CameraOnly / VerticalCameraOnly -> REFUSES before spawning FFmpeg.
+        for (listing, preset) in [
+            (
+                "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+                 [AVFoundation indev @ 0x1] [0] 4K Camera\n\
+                 [AVFoundation indev @ 0x1] [1] Capture screen 0\n",
+                LayoutPreset::CameraOnly,
+            ),
+            (
+                "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+                 [AVFoundation indev @ 0x1] [0] USB Camera\n\
+                 [AVFoundation indev @ 0x1] [1] USB Camera\n\
+                 [AVFoundation indev @ 0x1] [2] Capture screen 0\n",
+                LayoutPreset::VerticalCameraOnly,
+            ),
+        ] {
+            std::fs::write(&devices_file, listing).unwrap();
+            let _ = std::fs::remove_file(&args_log);
+            let state = test_state();
+            let error = format!(
+                "{:#}",
+                start_session_waiting_for_parallel_audio_tests(
+                    state.clone(),
+                    make_params(preset, None, Some("camera:avfoundation:0")),
+                )
+                .await
+                .expect_err("unsafe or duplicate camera in camera-only must refuse")
+            );
+            assert!(
+                error.contains(CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE),
+                "expected unsafe camera refusal, got: {error}"
+            );
+            assert!(state.recording.lock().await.is_none());
+            assert!(
+                !args_log.exists(),
+                "FFmpeg must never spawn for refused camera-only unsafe name"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -48143,7 +48768,7 @@ mod tests {
                 backend: WindowsScreenCaptureBackend::GdiGrabDesktop,
             }
         );
-        assert_eq!(capture.camera_index, None);
+        assert_eq!(capture.camera_device_name, None);
         assert_eq!(
             capture.microphone,
             Some(MicrophoneInput::WindowsDshow {
@@ -48182,7 +48807,7 @@ mod tests {
             let microphone_is_live = microphone.is_some();
             let capture = CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone,
             };
             for streaming in [false, true] {
@@ -48375,7 +49000,7 @@ mod tests {
                 device_name: "USB Camera".to_string(),
             }
         );
-        assert!(capture.camera_index.is_none());
+        assert!(capture.camera_device_name.is_none());
         assert!(capture.microphone.is_none());
 
         // Plan 279 M1: a Windows twin id never resolves to a bare friendly name.
@@ -48805,7 +49430,7 @@ mod tests {
         fn capture() -> CaptureInputs {
             CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::SessionPcm {
                     fifo_path: PathBuf::from("/tmp/videorc-replay-test-audio.f32le"),
                 }),
@@ -49520,7 +50145,7 @@ mod tests {
         let params = base_params(true, false);
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let encoder = ResolvedFfmpegH264Encoder {
@@ -49638,7 +50263,7 @@ mod tests {
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -49866,7 +50491,7 @@ mod tests {
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -49936,7 +50561,7 @@ mod tests {
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50011,7 +50636,7 @@ mod tests {
             let args = bridge_recording_ffmpeg_args(
                 &CaptureInputs {
                     video: VideoInput::TestPattern,
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: None,
                 },
                 &params,
@@ -50040,7 +50665,7 @@ mod tests {
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50088,7 +50713,7 @@ mod tests {
     fn media_foundation_copy_outputs_declare_the_encoder_rate_not_the_probe_guess() {
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let fifo_path = Path::new("/tmp/videorc-bridge-input.ts");
@@ -50208,7 +50833,7 @@ mod tests {
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::CoreAudio {
                     device_id: 42,
                     fifo_path: Some(audio_fifo_path.clone()),
@@ -50281,7 +50906,7 @@ mod tests {
         let output_path = Path::new("/tmp/videorc-benchmark.mkv");
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let args_for = |params: &StartSessionParams, platform: FfmpegH264Platform| {
@@ -50342,7 +50967,7 @@ mod tests {
         let output_path = Path::new("/tmp/videorc-benchmark-legacy.mkv");
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let args_for = |params: &StartSessionParams, platform: FfmpegH264Platform| {
@@ -50413,7 +51038,7 @@ mod tests {
         let args = bridge_compositor_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50529,7 +51154,7 @@ mod tests {
         let args = bridge_compositor_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50617,7 +51242,7 @@ mod tests {
         let args = bridge_compositor_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50725,7 +51350,7 @@ mod tests {
         let targets = stream_targets_from_streaming(streaming).unwrap();
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let output = Path::new("/tmp/nominal-rate.mkv");
@@ -50824,7 +51449,7 @@ mod tests {
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50973,7 +51598,7 @@ mod tests {
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -51035,7 +51660,7 @@ mod tests {
         let error = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -56607,7 +57232,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -56621,7 +57248,10 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         assert!(args.iter().any(|arg| arg.contains("[f=matroska")));
         assert!(args.iter().any(|arg| arg.contains("[f=flv")));
         assert!(args.contains(&"-filter_complex".to_string()));
-        assert_eq!(ffmpeg_inputs(&args), vec!["3:none", ":1", "0:none"]);
+        assert_eq!(
+            ffmpeg_inputs(&args),
+            vec!["3:none", ":1", "FaceTime HD Camera:none"]
+        );
         assert!(args.iter().any(|arg| arg == "1:a?"));
         assert!(args.iter().any(|arg| arg.contains("[2:v]")));
         assert!(args.iter().any(|arg| arg == "title=Microphone"));
@@ -56664,7 +57294,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -56679,7 +57311,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             vec![
                 "3:none",
                 ":1",
-                "0:none",
+                "FaceTime HD Camera:none",
                 "/tmp/videorc-screen-overlay-test.rgba"
             ]
         );
@@ -56729,7 +57361,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: None,
             },
             &params,
@@ -56786,7 +57420,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let filter = recording_video_filter(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: None,
             },
             &InputLayout {
@@ -56881,7 +57517,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             &scene,
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &InputLayout {
@@ -56956,7 +57592,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             &scene,
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &InputLayout {
@@ -57001,7 +57637,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let filter = recording_video_filter(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: None,
             },
             &InputLayout {
@@ -57059,7 +57697,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             recording_video_filter(
                 &CaptureInputs {
                     video: VideoInput::MacScreen { index: 3 },
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: None,
                 },
                 &InputLayout {
@@ -57128,7 +57766,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             recording_video_filter(
                 &CaptureInputs {
                     video: VideoInput::MacScreen { index: 3 },
-                    camera_index: Some(0),
+                    camera_device_name: Some(
+                        SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                    ),
                     microphone: None,
                 },
                 &InputLayout {
@@ -57193,7 +57833,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: None,
             },
             &params,
@@ -57245,7 +57887,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: None,
             },
             &params,
@@ -57258,7 +57902,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         assert!(args.contains(&"tee".to_string()));
         assert_eq!(
             ffmpeg_inputs(&args),
-            vec!["3:none", "0:none", "/tmp/videorc-screen-overlay-test.rgba"]
+            vec![
+                "3:none",
+                "FaceTime HD Camera:none",
+                "/tmp/videorc-screen-overlay-test.rgba"
+            ]
         );
 
         let filter = arg_value(&args, "-filter_complex").unwrap();
@@ -57277,7 +57925,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57307,7 +57955,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::CoreAudio {
                     device_id: 42,
                     fifo_path: Some(PathBuf::from("/tmp/videorc-audio-test.f32le")),
@@ -57356,7 +58004,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::CoreAudio {
                     device_id: 42,
                     fifo_path: Some(PathBuf::from("/tmp/videorc-audio-continuity.f32le")),
@@ -57390,7 +58038,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let delayed = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57404,7 +58052,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let trimmed = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57418,7 +58066,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let disabled = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57451,7 +58099,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57480,7 +58128,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::CoreAudio {
                     device_id: 42,
                     fifo_path: Some(PathBuf::from("/tmp/videorc-audio-test.f32le")),
@@ -57503,7 +58151,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let trimmed = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::CoreAudio {
                     device_id: 42,
                     fifo_path: Some(PathBuf::from("/tmp/videorc-audio-test.f32le")),
@@ -57557,7 +58205,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -57584,7 +58232,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -57633,7 +58281,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -57656,7 +58304,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -58560,7 +59208,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         params.output.video.bitrate_kbps = 50_000;
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: Some(MicrophoneInput::SessionPcm {
                 fifo_path: fifo.clone(),
             }),
@@ -58808,14 +59456,19 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = live_preview_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
         )
         .unwrap();
 
-        assert_eq!(ffmpeg_inputs(&args), vec!["3:none", "0:none"]);
+        assert_eq!(
+            ffmpeg_inputs(&args),
+            vec!["3:none", "FaceTime HD Camera:none"]
+        );
         assert_eq!(
             input_arg_value(&args, "3:none", "-fflags"),
             Some("nobuffer")
@@ -58843,27 +59496,34 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             Some("1")
         );
         assert_eq!(
-            input_arg_value(&args, "0:none", "-fflags"),
+            input_arg_value(&args, "FaceTime HD Camera:none", "-fflags"),
             Some("nobuffer")
         );
         assert_eq!(
-            input_arg_value(&args, "0:none", "-flags"),
+            input_arg_value(&args, "FaceTime HD Camera:none", "-flags"),
             Some("low_delay")
         );
-        assert_eq!(input_arg_value(&args, "0:none", "-probesize"), Some("32"));
         assert_eq!(
-            input_arg_value(&args, "0:none", "-analyzeduration"),
+            input_arg_value(&args, "FaceTime HD Camera:none", "-probesize"),
+            Some("32")
+        );
+        assert_eq!(
+            input_arg_value(&args, "FaceTime HD Camera:none", "-analyzeduration"),
             Some("0")
         );
         assert_eq!(
-            input_arg_value(&args, "0:none", "-thread_queue_size"),
+            input_arg_value(&args, "FaceTime HD Camera:none", "-thread_queue_size"),
             Some("16")
         );
         assert_eq!(
-            input_arg_value(&args, "0:none", "-pixel_format"),
+            input_arg_value(&args, "FaceTime HD Camera:none", "-pixel_format"),
             Some(AVFOUNDATION_VIDEO_PIXEL_FORMAT)
         );
-        assert!(!input_has_arg(&args, "0:none", "-capture_cursor"));
+        assert!(!input_has_arg(
+            &args,
+            "FaceTime HD Camera:none",
+            "-capture_cursor"
+        ));
         assert!(!args.iter().any(|arg| arg.ends_with(":a?")));
         assert!(args.iter().any(|arg| arg.contains("pad=1280:720")));
         assert!(args.iter().any(|arg| arg.contains("fps=30")));
@@ -58899,7 +59559,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let recording = base_params(true, false);
         let capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(0),
+            camera_device_name: Some(
+                SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            ),
             microphone: None,
         };
         let input_layout = InputLayout {
@@ -58962,7 +59624,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let with_mic = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -58974,7 +59636,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let without_mic = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -59133,7 +59795,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
         let capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(0),
+            camera_device_name: Some(
+                SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            ),
             microphone: None,
         };
         let input_layout = InputLayout {
@@ -59852,7 +60516,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 &mut args,
                 &CaptureInputs {
                     video: VideoInput::TestPattern,
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: None,
                 },
                 &params,
@@ -59912,7 +60576,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -59998,7 +60662,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -60133,7 +60797,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -60705,7 +61369,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -61752,7 +62416,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         fn bus_capture(video: VideoInput) -> CaptureInputs {
             CaptureInputs {
                 video,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::SessionPcm {
                     fifo_path: PathBuf::from(BUS_FIFO),
                 }),
@@ -62129,7 +62793,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             let params = params_with_offset(true, true, 250);
             let direct = CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             };
             assert!(matches!(
@@ -62352,7 +63016,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             let direct = capture_audio_tracks_for(
                 &CaptureInputs {
                     video: VideoInput::MacScreen { index: 3 },
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
                 },
                 true,
@@ -62364,7 +63028,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             let direct_elsewhere = capture_audio_tracks_for(
                 &CaptureInputs {
                     video: VideoInput::MacScreen { index: 3 },
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
                 },
                 false,
@@ -62373,7 +63037,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             let tone = capture_audio_tracks_for(
                 &CaptureInputs {
                     video: VideoInput::TestPattern,
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: None,
                 },
                 true,
@@ -63023,7 +63687,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             active.audio_tracks = capture_audio_tracks_for(
                 &CaptureInputs {
                     video: VideoInput::TestPattern,
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: Some(windows_dshow()),
                 },
                 true,
