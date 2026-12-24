@@ -979,6 +979,14 @@ design. **Runtime case not covered:** there is no forced-lag hook in
 for any role whose outcome is `shed`, so a real shed on a slow 4K run is
 judged on its explicit end instead of failing the duration spread.
 
+*W135 (2026-12-24):* "any member past the two-tick history" was too strict. One
+pause of a single encoder, 100 ms at 30 fps or 50 ms at 60 fps, ended both files
+for the rest of the take, and on all five hosted Mac runs that happened within
+the first 8 pictures. A late member now takes the oldest tick kept and catches
+up. The files shed when a member trails by more than 250 ms, or a separate file
+by more than 1 s in the first 2 s of a take. Combined never gets more than
+250 ms.
+
 **D2 — the Camera file is the camera's own size.** Shipped, no STOP: the ISO
 legs already render through their own GPU compositors and frame stores; the
 batch publish checks only the tick, so a smaller Camera raster needed no
