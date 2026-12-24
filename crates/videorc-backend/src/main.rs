@@ -252,6 +252,7 @@ mod preview_camera;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod preview_cpu_readback;
 mod preview_cpu_ring;
+mod preview_cpu_unchanged;
 mod preview_handover;
 mod preview_screen;
 mod preview_surface;

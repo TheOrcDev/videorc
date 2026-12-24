@@ -50,7 +50,7 @@ pub(super) const UNCHANGED_HEARTBEAT: Duration = Duration::from_secs(1);
 /// The environment switch that turns the hold off.
 pub(super) const ALWAYS_COMPOSE_ENV: &str = "VIDEORC_COMPOSITOR_ALWAYS_COMPOSE";
 
-fn always_compose() -> bool {
+pub(crate) fn always_compose() -> bool {
     static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ALWAYS.get_or_init(|| {
         std::env::var(ALWAYS_COMPOSE_ENV)
@@ -304,14 +304,14 @@ pub(super) struct PublishedEcho {
 /// nobody showed takes no held time with it, and one for all runs, so that a run
 /// that ends on a held picture doesn't either.
 #[derive(Debug, Clone, Default)]
-pub(super) struct HeldTotal(Arc<AtomicU64>);
+pub(crate) struct HeldTotal(Arc<AtomicU64>);
 
 impl HeldTotal {
-    fn add(&self, held: Duration) {
+    pub(crate) fn add(&self, held: Duration) {
         self.0.fetch_add(held.as_nanos() as u64, Ordering::Relaxed);
     }
 
-    pub(super) fn get(&self) -> Duration {
+    pub(crate) fn get(&self) -> Duration {
         Duration::from_nanos(self.0.load(Ordering::Relaxed))
     }
 }

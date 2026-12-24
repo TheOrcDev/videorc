@@ -20,6 +20,8 @@
 //!   and releases it on close. The ring only shows frames, so unlike Videorc
 //!   Camera's `PixelDemand` it lets the compositor hold an unchanged picture
 //!   (plan 272); this thread's own checks then find nothing new to write.
+//!   While Clips, a recording or a stream needs every frame, this thread
+//!   leaves out the pictures the app already has (`preview_cpu_unchanged.rs`).
 //! - **Off the compositor's tick.** The tick only notifies; this module's
 //!   thread re-picks the store, writes the newest frame into a free slot and
 //!   publishes it, latest wins. A slow reader or a slow conversion costs the
@@ -50,8 +52,9 @@ use videorc_preview_ring::RingWriter;
 use videorc_protocol::{PreviewCpuRing, PreviewCpuRingStatus};
 
 use crate::backend_authority::BackendRole;
-use crate::compositor::{CompositorFrameStore, CompositorPixelFormat};
+use crate::compositor::{CompositorFrameStore, CompositorPixelFormat, HeldTotal};
 use crate::preview_cpu_readback::{CpuPreviewReadback, ReadbackDemand, ReadbackFrame};
+use crate::preview_cpu_unchanged::{Picture, UnchangedPictures};
 use crate::protocol::{ClientCommand, ServerResponse};
 use crate::state::AppState;
 
@@ -247,6 +250,7 @@ impl PreviewCpuRingService {
         picker: StorePicker,
         scene_of: SceneOfFrame,
         readback: Option<Arc<CpuPreviewReadback>>,
+        held_total: HeldTotal,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
         self.open_with(
             owner,
@@ -254,7 +258,10 @@ impl PreviewCpuRingService {
             picker,
             Some(scene_of),
             readback,
-            default_viewport_scaling(cfg!(target_os = "linux")),
+            WriterOptions {
+                viewport_scaling: default_viewport_scaling(cfg!(target_os = "linux")),
+                unchanged: UnchangedPictures::for_preview(held_total),
+            },
         )
     }
 
@@ -266,7 +273,7 @@ impl PreviewCpuRingService {
         owner: u64,
         picker: StorePicker,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
-        self.open_with(owner, None, picker, None, None, false)
+        self.open_with(owner, None, picker, None, None, WriterOptions::default())
     }
 
     fn open_with(
@@ -276,7 +283,7 @@ impl PreviewCpuRingService {
         picker: StorePicker,
         scene_of: Option<SceneOfFrame>,
         readback: Option<Arc<CpuPreviewReadback>>,
-        viewport_scaling: bool,
+        options: WriterOptions,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
         {
             let mut current = self
@@ -303,7 +310,7 @@ impl PreviewCpuRingService {
         }
         let shared = Arc::new(Shared {
             target_size: self.target_size.clone(),
-            viewport_scaling,
+            viewport_scaling: options.viewport_scaling,
             ..Shared::default()
         });
         let demand = display_demand.map(|demand| demand.hold());
@@ -322,7 +329,7 @@ impl PreviewCpuRingService {
         let thread = std::thread::Builder::new()
             .name("videorc-preview-ring".to_string())
             .spawn(move || {
-                Writer::new(thread_shared, picker, scene_of, readback, viewport_scaling).run();
+                Writer::new(thread_shared, picker, scene_of, readback, options).run();
             })
             .map_err(|error| {
                 *self
@@ -464,6 +471,7 @@ pub async fn open(
     owner: u64,
 ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
     let display_demand = crate::compositor::display_demand(state).await;
+    let held_total = crate::compositor::held_total(state).await;
     let compositor = state.compositor.clone();
     let picker: StorePicker = Box::new(move || {
         compositor.try_lock().ok().map(|compositor| {
@@ -483,6 +491,7 @@ pub async fn open(
         picker,
         scene_of,
         Some(crate::preview_cpu_readback::readback().clone()),
+        held_total,
     )
 }
 
@@ -549,6 +558,13 @@ pub(crate) async fn handle_preview_cpu_ring_control(
     })
 }
 
+/// What sets one ring's writer apart; the default is a playback's.
+#[derive(Default)]
+struct WriterOptions {
+    viewport_scaling: bool,
+    unchanged: UnchangedPictures,
+}
+
 /// The writer thread's state.
 struct Writer {
     shared: Arc<Shared>,
@@ -571,6 +587,8 @@ struct Writer {
     /// A Windows D3D11 session's Preview, read back (the Preview's ring).
     readback: Option<Arc<CpuPreviewReadback>>,
     last_readback: Option<FramePublication>,
+    /// The last picture written: the same one again is not (plan 272).
+    unchanged: UnchangedPictures,
     #[cfg(test)]
     fail_replace: bool,
 }
@@ -696,7 +714,7 @@ impl Writer {
         picker: StorePicker,
         scene_of: Option<SceneOfFrame>,
         readback: Option<Arc<CpuPreviewReadback>>,
-        viewport_scaling: bool,
+        options: WriterOptions,
     ) -> Self {
         Self {
             shared,
@@ -704,7 +722,7 @@ impl Writer {
             scene_of,
             last_store: None,
             last_frame: None,
-            viewport_scaling,
+            viewport_scaling: options.viewport_scaling,
             viewport_target: 0,
             last_viewport_change: None,
             resize_settle_at: None,
@@ -714,6 +732,7 @@ impl Writer {
             generation: 0,
             readback,
             last_readback: None,
+            unchanged: options.unchanged,
             #[cfg(test)]
             fail_replace: false,
         }
@@ -724,7 +743,7 @@ impl Writer {
     /// is suspended for the session, and a stray frame of its own would
     /// flip the ring between two sizes). `false` when there is none and the
     /// compositor's frames are looked at instead.
-    fn write_readback(&mut self) -> bool {
+    fn write_readback(&mut self, now: Instant) -> bool {
         let Some(frame) = self
             .readback
             .as_ref()
@@ -732,11 +751,11 @@ impl Writer {
         else {
             return false;
         };
-        self.write_readback_frame(&frame);
+        self.write_readback_frame(&frame, now);
         true
     }
 
-    fn write_readback_frame(&mut self, frame: &ReadbackFrame) {
+    fn write_readback_frame(&mut self, frame: &Arc<ReadbackFrame>, now: Instant) {
         let readback_size = frame.ring_dimensions();
         let source_size = (frame.width, frame.height);
         let requested = if let Some(target) = unpack_target_size(self.viewport_target) {
@@ -770,6 +789,22 @@ impl Writer {
                 captured_at_micros: captured_at_micros(frame.captured_at),
                 scene_revision: frame.scene_revision,
             });
+        let picture = Picture::Readback(frame.clone());
+        if self
+            .unchanged
+            .hold(&picture, generation, || evidence.scene_revision, now)
+        {
+            self.last_readback = Some(FramePublication {
+                id: frame.id,
+                ring_generation: Some(generation),
+                evidence: Some(evidence),
+            });
+            self.shared
+                .counters
+                .frames_idle
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let Some(mut slot) = ring.begin() else {
             self.shared
                 .counters
@@ -794,12 +829,17 @@ impl Writer {
             return;
         }
         let convert_us = started.elapsed().as_micros() as u64;
+        if let Some(held_total_ms) = self.unchanged.held_total_ms() {
+            slot.set_held_total_ms(held_total_ms);
+        }
         slot.publish_with_evidence(
             frame.sequence,
             evidence.captured_at_micros,
             evidence.scene_revision,
             Some(frame.source_live),
         );
+        self.unchanged
+            .written(picture, generation, evidence.scene_revision, now);
         self.last_readback = Some(FramePublication {
             id: frame.id,
             ring_generation: Some(generation),
@@ -853,7 +893,7 @@ impl Writer {
                 self.resize_settle_at = None;
             }
         }
-        if self.write_readback() {
+        if self.write_readback(now) {
             return;
         }
         if let Some(store) = (self.picker)() {
@@ -941,6 +981,40 @@ impl Writer {
             },
             |evidence| evidence.captured_at_micros,
         );
+        let mut scene_revision = previous_evidence.and_then(|evidence| evidence.scene_revision);
+        // Only a CPU frame's bytes can be compared here.
+        let picture = can_scale.then(|| Picture::Compositor(frame.clone()));
+        if let Some(picture) = picture.as_ref() {
+            let scene_of = &mut self.scene_of;
+            let held = self.unchanged.hold(
+                picture,
+                generation,
+                || {
+                    if previous_evidence.is_none() {
+                        scene_revision = scene_of
+                            .as_mut()
+                            .and_then(|scene_of| scene_of(frame.sequence));
+                    }
+                    scene_revision
+                },
+                now,
+            );
+            if held {
+                self.last_frame = Some(FramePublication {
+                    id: frame.sequence,
+                    ring_generation: Some(generation),
+                    evidence: Some(FrameEvidence {
+                        captured_at_micros,
+                        scene_revision,
+                    }),
+                });
+                self.shared
+                    .counters
+                    .frames_idle
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
         let Some(mut slot) = ring.begin() else {
             self.shared
                 .counters
@@ -970,17 +1044,23 @@ impl Writer {
             return;
         }
         let convert_us = started.elapsed().as_micros() as u64;
-        let scene_revision = previous_evidence.map_or_else(
-            || {
-                self.scene_of
-                    .as_mut()
-                    .and_then(|scene_of| scene_of(frame.sequence))
-            },
-            |evidence| evidence.scene_revision,
-        );
-        let held_total_ms = frame.metadata.held_total_ms();
+        if previous_evidence.is_none() && scene_revision.is_none() {
+            scene_revision = self
+                .scene_of
+                .as_mut()
+                .and_then(|scene_of| scene_of(frame.sequence));
+        }
+        // The same total, with what this writer has added since the draw.
+        let held_total_ms = frame
+            .metadata
+            .held_total_ms()
+            .max(self.unchanged.held_total_ms().unwrap_or(0));
         slot.set_held_total_ms(held_total_ms);
         slot.publish_with_scene(frame.sequence, captured_at_micros, scene_revision);
+        if let Some(picture) = picture {
+            self.unchanged
+                .written(picture, generation, scene_revision, now);
+        }
         self.last_frame = Some(FramePublication {
             id: frame.sequence,
             ring_generation: Some(generation),
@@ -1065,7 +1145,7 @@ impl Writer {
     }
 }
 
-type CompositorFrame = crate::frame_store::FrameHandle<
+pub(crate) type CompositorFrame = crate::frame_store::FrameHandle<
     CompositorPixelFormat,
     crate::compositor::CompositorFrameExportHandle,
 >;
@@ -1956,7 +2036,10 @@ mod tests {
             Box::new(move || Some(picker_store.clone())),
             None,
             None,
-            true,
+            WriterOptions {
+                viewport_scaling: true,
+                ..WriterOptions::default()
+            },
         );
         let started = Instant::now();
         writer.tick(started);
@@ -2003,7 +2086,10 @@ mod tests {
             Box::new(move || Some(picker_store.clone())),
             None,
             None,
-            true,
+            WriterOptions {
+                viewport_scaling: true,
+                ..WriterOptions::default()
+            },
         );
         let started = Instant::now();
         writer.tick(started);
@@ -2084,7 +2170,7 @@ mod tests {
             Box::new(move || Some(picker_store.clone())),
             None,
             Some(readback.clone()),
-            false,
+            WriterOptions::default(),
         );
         let _demand = readback.hold(std::sync::Weak::<fn()>::new());
         let started = Instant::now();
@@ -2194,6 +2280,7 @@ mod tests {
                 // Frame 1 was drawn from scene 5000, frame 2 from none known.
                 Box::new(|sequence| (sequence == 1).then_some(5000)),
                 None,
+                HeldTotal::default(),
             )
             .unwrap();
         assert!(status.open);
@@ -2267,7 +2354,8 @@ mod tests {
                     DisplayDemand::default(),
                     Box::new(|| None),
                     Box::new(|_| None),
-                    None
+                    None,
+                    HeldTotal::default(),
                 )
                 .is_err()
         );
@@ -2311,7 +2399,10 @@ mod tests {
                 Box::new(move || Some(store.clone())),
                 Some(Box::new(move |_| scene_revision.take())),
                 None,
-                true,
+                WriterOptions {
+                    viewport_scaling: true,
+                    ..WriterOptions::default()
+                },
             )
             .unwrap();
         let wait_ring = |size| {
@@ -2373,6 +2464,104 @@ mod tests {
         assert_eq!(lease.captured_at_micros, captured_at);
     }
 
+    /// Clips, a recording or a stream has every frame drawn: the app is given
+    /// only the ones that look different, or are of another scene.
+    #[test]
+    fn the_app_gets_no_picture_it_already_has() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
+        let service = Arc::new(PreviewCpuRingService::default());
+        let readback = Arc::new(CpuPreviewReadback::default());
+        let picker_store = store.clone();
+        let (_, _owner) = service
+            .open_with(
+                12,
+                Some(DisplayDemand::default()),
+                Box::new(move || Some(picker_store.clone())),
+                // Scene 5000 up to frame 9, 5001 from frame 10.
+                Some(Box::new(|sequence| Some(5000 + sequence / 10))),
+                Some(readback.clone()),
+                WriterOptions {
+                    viewport_scaling: false,
+                    unchanged: UnchangedPictures::enabled_for_test(HeldTotal::default()),
+                },
+            )
+            .unwrap();
+        let wait_until = |what: &str, done: &dyn Fn(&PreviewCpuRingStatus) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = service.status();
+                if done(&status) {
+                    break status;
+                }
+                assert!(Instant::now() < deadline, "{what}: {status:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let publish = |sequence: u64, fill: u8| {
+            store.lock().unwrap().publish(
+                sequence,
+                8,
+                4,
+                CompositorPixelFormat::yuv420p_cpu_buffer(),
+                Instant::now(),
+                vec![fill; i420_len(8, 4)],
+            );
+            service.notify_frame();
+        };
+        publish(1, 128);
+        let ring = wait_until("the first picture", &|status| status.frames_written == 1)
+            .ring
+            .unwrap();
+        let reader = videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
+            kind: videorc_preview_ring::handle_kind(&ring.handle_kind).unwrap(),
+            name: ring.handle.clone(),
+            bytes: ring.bytes,
+        })
+        .unwrap();
+
+        let idle = service.status().frames_idle;
+        publish(2, 128);
+        let status = wait_until("the same picture", &|status| status.frames_idle > idle);
+        assert_eq!(status.frames_written, 1, "the app has it already");
+        assert_eq!(reader.latest_frame_id(), 1);
+
+        publish(3, 16);
+        wait_until("a new picture", &|status| status.frames_written == 2);
+        assert_eq!(reader.lease_latest().unwrap().source_sequence, 3);
+
+        // The same pixels, but the app waits to see scene 5001.
+        publish(10, 16);
+        wait_until("a new scene", &|status| status.frames_written == 3);
+        assert_eq!(reader.lease_latest().unwrap().scene_revision, Some(5001));
+
+        // A D3D11 session's frames, read back: the same rule.
+        let read_back = |sequence: u64, source_live: bool| {
+            readback.publish(ReadbackFrame {
+                id: 0,
+                sequence,
+                width: 8,
+                height: 4,
+                bgra: vec![200; 8 * 4 * 4],
+                at_ring_size: false,
+                scene_revision: Some(5001),
+                source_live,
+                captured_at: Instant::now(),
+            });
+        };
+        read_back(40, false);
+        wait_until("a read-back picture", &|status| status.frames_written == 4);
+        let idle = service.status().frames_idle;
+        read_back(41, false);
+        let status = wait_until("the same, read back", &|status| status.frames_idle > idle);
+        assert_eq!(status.frames_written, 4);
+        read_back(42, true);
+        wait_until("live sources", &|status| status.frames_written == 5);
+        assert_eq!(reader.lease_latest().unwrap().source_live, Some(true));
+    }
+
     /// Plan 260 D17/R2: during a Windows D3D11 session the compositor's
     /// frames carry no pixels; the session's Preview, read back, is written
     /// instead (halved above 1280 wide), and the ring goes back to the
@@ -2402,6 +2591,7 @@ mod tests {
                 Box::new(move || Some(picker_store.clone())),
                 Box::new(|_| None),
                 Some(readback.clone()),
+                HeldTotal::default(),
             )
             .unwrap();
         assert!(
@@ -2455,7 +2645,8 @@ mod tests {
             assert_eq!(leased.source_sequence, 40);
             assert_eq!(leased.scene_revision, Some(77));
             assert_eq!(leased.source_live, Some(false));
-            assert_eq!(leased.held_total_ms, None, "not a compositor's picture");
+            // Counted only where the ring holds pictures itself.
+            assert_eq!(leased.held_total_ms, cfg!(windows).then_some(0));
             assert_eq!(&leased.pixels()[..4], &[200, 100, 0, 255]);
         }
 
