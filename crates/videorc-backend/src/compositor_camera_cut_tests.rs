@@ -162,6 +162,15 @@ async fn a_cut_lands_on_every_output_on_the_same_tick_and_never_shows_black() {
             Some(1),
             "round {round}: the Camera file keeps its camera"
         );
+        // The strip says who viewers see; being recorded is not that.
+        let status = crate::camera_pool::cameras_status(&state).await;
+        let on_stream: Vec<_> = status
+            .cameras
+            .iter()
+            .filter(|camera| camera.on_stream)
+            .map(|camera| &camera.camera_id)
+            .collect();
+        assert_eq!(on_stream, [camera_id], "round {round}");
     }
     crate::preview_camera::shutdown_preview_camera(&state).await;
 }
