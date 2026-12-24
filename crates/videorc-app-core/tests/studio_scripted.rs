@@ -3799,7 +3799,9 @@ async fn the_library_edits_write_the_whole_library_and_a_taken_name_is_said() {
 
 use videorc_app_core::scenes::v2::SceneShows;
 use videorc_app_core::scenes::view::no_screen_layout_reason;
-use videorc_app_core::studio::scene_switch::ApplyOptions;
+use videorc_app_core::studio::preview_scene::{FollowStep, SceneFollow, preview_scene_request};
+use videorc_app_core::studio::scene_switch::{ApplyOptions, TransactionOptions};
+use videorc_app_core::studio::source_selection::SourceKind;
 
 /// A camera and the display chosen, as the Sources page saves them.
 fn capture_config_with_camera() -> Value {
@@ -3870,6 +3872,142 @@ async fn apply(studio: &Arc<Studio<Scripted>>, id: &str) -> bool {
         .ok;
     settled(studio).await;
     ok
+}
+
+/// A look change (it lights no "Switching…", so the pickers stay open) is on
+/// its way with the sources it was sent with; `kind` is switched to `device`
+/// before it settles. The settings' sources once it has.
+async fn sources_after_a_pick_during_a_look_change(
+    kind: SourceKind,
+    device: Option<&str>,
+) -> Value {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.apply_gate = Some(gate.clone()));
+    let layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    let look = {
+        let studio = studio.clone();
+        tokio::spawn(async move {
+            let options = TransactionOptions {
+                quiet: true,
+                camera_look_only: true,
+                ..TransactionOptions::default()
+            };
+            studio.request_layout_transaction(layout, options).await
+        })
+    };
+    for _ in 0..400 {
+        if studio.snapshot().scenes.transaction_pending {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(studio.snapshot().scenes.transaction_pending);
+    studio.select_source_device(kind, device).await.unwrap();
+    gate.add_permits(10);
+    assert!(look.await.unwrap());
+    settled(&studio).await;
+    studio.snapshot().settings.capture_doc["sources"].clone()
+}
+
+#[tokio::test]
+async fn an_off_made_while_a_look_change_settles_stays_off() {
+    let sources = sources_after_a_pick_during_a_look_change(SourceKind::Camera, None).await;
+    assert!(sources["cameraId"].is_null(), "{sources}");
+    assert_eq!(sources["cameraOff"], json!(true));
+    assert_eq!(sources["screenId"], "screen:screencapturekit:1");
+
+    let sources = sources_after_a_pick_during_a_look_change(SourceKind::Capture, None).await;
+    assert!(sources["screenId"].is_null(), "{sources}");
+    assert_eq!(sources["captureOff"], json!(true));
+    assert_eq!(sources["cameraId"], "camera:1");
+
+    let sources = sources_after_a_pick_during_a_look_change(SourceKind::Microphone, None).await;
+    assert_eq!(sources["microphoneOff"], json!(true), "{sources}");
+}
+
+/// The preview takes a transaction's scene as committed only when the
+/// settings ask for exactly what was committed; a difference would commit
+/// every layout change twice.
+#[tokio::test]
+async fn the_settings_scene_after_a_layout_change_is_the_one_committed() {
+    let mut config = capture_config_with_camera();
+    config["layout"] = json!({"layoutPreset": "screen-camera", "cameraShape": "circle"});
+    let (_, studio) = scenes_studio(config).await;
+    let committed = |seen: u64| {
+        let commit = studio.snapshot().scenes.layout_commit.expect("a commit");
+        assert!(commit.revision > seen);
+        assert_eq!(
+            preview_scene_request(&studio.snapshot(), false),
+            Some(commit.scene.clone())
+        );
+        commit
+    };
+    let mut seen = 0;
+    for id in ["default-screen-only", "default-screen-camera"] {
+        assert!(apply(&studio, id).await);
+        seen = committed(seen).revision;
+    }
+    // The same layout again, another one, and the vertical canvas.
+    for preset in ["screen-camera", "side-by-side", "vertical-split"] {
+        assert!(studio.apply_layout_preset(preset).await);
+        settled(&studio).await;
+        seen = committed(seen).revision;
+    }
+    let background = json!({"mode": "blur", "blurPct": 70, "edges": "balanced"});
+    assert!(studio.apply_camera_background(&background).await);
+    settled(&studio).await;
+    assert!(committed(seen).scene.layout.camera_background.is_some());
+}
+
+/// A follower that looks only before and after a layout change still sees
+/// the settled scene and its commit together, so it isn't committed twice.
+#[tokio::test]
+async fn a_layout_change_seen_only_once_settled_is_adopted() {
+    let (_, studio) = scenes_studio(capture_config_with_camera()).await;
+    let before = studio.snapshot();
+    let mut follow = SceneFollow::new(&before, preview_scene_request(&before, false));
+    assert!(studio.apply_layout_preset("side-by-side").await);
+    settled(&studio).await;
+    let after = studio.snapshot();
+    let request = preview_scene_request(&after, false);
+    let step = follow.next(&after, false, request.as_ref());
+    assert!(matches!(step, FollowStep::Adopt(_)), "{step:?}");
+    assert_eq!(
+        follow.next(&after, false, request.as_ref()),
+        FollowStep::Nothing
+    );
+}
+
+/// A switch that fails reads the scene back; one that still shows a source
+/// switched off a moment before never switches it back on.
+#[tokio::test]
+async fn a_failed_switch_never_undoes_an_off() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    assert!(studio.apply_layout_preset("screen-camera").await);
+    settled(&studio).await;
+    let shown = landed_scene(&layout_commits(&backend)[0].1);
+    assert_eq!(shown["sources"].as_array().unwrap().len(), 2, "{shown}");
+    for kind in [SourceKind::Camera, SourceKind::Capture] {
+        studio.select_source_device(kind, None).await.unwrap();
+    }
+    backend.with(|script| {
+        script.scene_get = Some(shown);
+        script.apply_failures.push_back((
+            RpcError::new("scene.layout.apply_preview", "request-outcome-unknown", ""),
+            false,
+        ));
+    });
+    let layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    assert!(
+        !studio
+            .request_layout_transaction(layout, TransactionOptions::default())
+            .await
+    );
+    settled(&studio).await;
+    let sources = studio.snapshot().settings.capture_doc["sources"].clone();
+    assert!(sources["cameraId"].is_null(), "{sources}");
+    assert!(sources["screenId"].is_null(), "{sources}");
 }
 
 #[tokio::test]
