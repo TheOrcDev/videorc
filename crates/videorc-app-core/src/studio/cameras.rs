@@ -270,35 +270,102 @@ impl Inner {
         if !may_show_more_cameras(layout) {
             return Vec::new();
         }
-        let mut remembered = scene.map(|scene| scene.cameras.clone()).unwrap_or_default();
-        // Then the one shown now: a cut of the main camera moves no other.
-        if scene.is_some_and(|scene| self.scenes.on_stream.as_deref() == Some(&scene.id)) {
-            let shown = sources.get("cameras").and_then(Value::as_array);
-            remembered.extend(shown.into_iter().flatten().filter_map(|id| {
-                Some(SceneCamera {
-                    id: id.as_str()?.to_string(),
-                    name: None,
-                    close_up: false,
-                })
-            }));
-        }
         let ready = self.cameras_ready_now();
-        let devices = &self.sources.devices.devices;
-        for camera in &mut remembered {
-            if let Some(used) = self.id_in_use(&ready, &camera.id) {
-                camera.id = used.to_string();
-            }
+        let main = text(sources, "cameraId");
+        let in_use = |id: &str| self.id_in_use(&ready, id).unwrap_or(id).to_string();
+        let own: Vec<String> = scene
+            .iter()
+            .flat_map(|scene| &scene.cameras)
+            .map(|camera| in_use(&camera.id))
+            .collect();
+        // Then the one it started with, or shows now: a cut of the main camera
+        // moves no other.
+        let started_with = scene.and_then(|scene| self.scenes.seconds.get(&scene.id));
+        let on_stream =
+            scene.is_none_or(|scene| self.scenes.on_stream.as_deref() == Some(&scene.id));
+        let mut shown = camera_ids(sources.get("cameras").filter(|_| on_stream));
+        let own_second = own.get(1);
+        // Never beside a saved one, which is newer.
+        shown.splice(0..0, started_with.filter(|_| own_second.is_none()).cloned());
+        // The camera of this box has the main one's place: the box waits for
+        // the main one.
+        let away = own_second
+            .or(shown.first())
+            .filter(|id| Some(in_use(id).as_str()) == main)
+            .and_then(|_| {
+                let wanted = text(sources, "wantedCameraId").map(in_use);
+                wanted.or_else(|| own.first().cloned())
+            });
+        let second = own_second
+            .cloned()
+            .into_iter()
+            .chain(shown.iter().map(|id| in_use(id)))
+            .chain(away)
+            .find(|id| Some(id.as_str()) != main);
+        // Its camera is the main one, and there is none to wait for: nobody else
+        // takes the box of a scene that had one.
+        if second.is_none()
+            && (own_second.is_some() || !shown.is_empty())
+            && is_two_camera_layout(layout)
+        {
+            return Vec::new();
         }
-        other_cameras(
-            layout,
-            text(sources, "cameraId"),
-            &remembered,
-            &ready,
-            |id| {
-                ids::connected(devices, id)
-                    .is_some_and(|device| device.status == DeviceStatus::Available)
-            },
-        )
+        let second = second.as_deref();
+        other_cameras(layout, main, second, &ready, |id| self.is_plugged_in(id))
+    }
+
+    /// The camera a press of a two-camera layout puts beside the main one: the
+    /// scene's own, or another ready one when that is off the ready list.
+    fn second_camera_for(
+        &self,
+        layout: &Value,
+        sources: &Value,
+        scene: Option<&Scene>,
+    ) -> Option<String> {
+        let own = self.other_cameras_of(layout, sources, scene).pop();
+        own.or_else(|| {
+            let main = text(sources, "cameraId");
+            let ready = self.cameras_ready_now();
+            other_cameras(layout, main, None, &ready, |id| self.is_plugged_in(id)).pop()
+        })
+    }
+
+    /// The second camera the scene on stream started with keeps its box while
+    /// the app runs. Only a pick is saved. `vertical`: the scene's 9:16 layout
+    /// counts, too.
+    pub(super) fn note_second_camera(&mut self, vertical: bool) {
+        let scene = self.scenes.on_stream.as_deref();
+        let Some(scene) = scene
+            .and_then(|id| self.stored_scene(id))
+            .filter(|scene| scene.cameras.len() < 2)
+        else {
+            return;
+        };
+        let config = &self.capture.config;
+        let layout = std::iter::once(&config["layout"])
+            .chain(vertical.then_some(&scene.vertical))
+            .find(|layout| is_two_camera_layout(layout));
+        let second = layout.and_then(|layout| {
+            self.other_cameras_of(layout, &config["sources"], Some(&scene))
+                .pop()
+        });
+        // While the box waits for the main camera, the one in its place is the
+        // second.
+        let sources = &config["sources"];
+        let wanted = text(sources, "wantedCameraId");
+        let second = second.and_then(|second| {
+            let waits = Some(second.as_str()) == wanted;
+            let in_its_place = text(sources, "cameraId").map(str::to_string);
+            if waits { in_its_place } else { Some(second) }
+        });
+        if let Some(second) = second {
+            self.scenes.seconds.entry(scene.id).or_insert(second);
+        }
+    }
+
+    fn is_plugged_in(&self, id: &str) -> bool {
+        ids::connected(&self.sources.devices.devices, id)
+            .is_some_and(|device| device.status == DeviceStatus::Available)
     }
 
     /// The cameras only the vertical stream shows, for a session start: its
@@ -306,14 +373,11 @@ impl Inner {
     /// every camera it is given, so there the vertical stream's own request
     /// brings them a moment later.
     pub(super) fn add_vertical_cameras(
-        &self,
+        &mut self,
         sources: &mut SourceSelection,
         program: &LayoutSettings,
         leg: &SimulcastParams,
     ) {
-        if program.arrangement_mode == ArrangementMode::Freeform {
-            return;
-        }
         let scene = self
             .scenes
             .on_stream
@@ -325,7 +389,12 @@ impl Inner {
         ) else {
             return;
         };
-        for id in self.other_cameras_of(&layout, &now, scene.as_ref()) {
+        let others = self.other_cameras_of(&layout, &now, scene.as_ref());
+        self.vertical_leg.cameras = Some(others.clone());
+        if program.arrangement_mode == ArrangementMode::Freeform {
+            return;
+        }
+        for id in others {
             if !sources.cameras.contains(&id) {
                 sources.cameras.push(id);
             }
@@ -476,6 +545,9 @@ impl Inner {
             });
         if let Some(library) = library {
             self.write_library(library, false);
+            if let Some(scene) = &self.scenes.on_stream {
+                self.scenes.seconds.remove(scene);
+            }
         }
     }
 }
@@ -513,6 +585,9 @@ impl Inner {
         logger: &crate::log::Logger,
     ) -> Option<Vec<String>> {
         self.capture.sync(self.settings.get(keys::CAPTURE_CONFIG));
+        for second in self.scenes.seconds.values_mut() {
+            *second = ids::move_ids(&[std::mem::take(second)], moved).remove(0);
+        }
         let mut writes = Vec::new();
 
         let mut settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
@@ -598,19 +673,22 @@ pub fn cameras_to_add(config: &Value, ready: &[String]) -> Vec<String> {
 }
 
 /// Whom a two-camera scene can show beside the main camera, and which one it
-/// shows. Nothing to choose with fewer than three ready.
+/// shows, plugged in or not; empty when that one is off the ready list. Nothing
+/// to choose without another one.
 pub fn second_camera_choices(config: &Value, ready: &[String]) -> Option<(Vec<String>, String)> {
     if !is_two_camera_layout(&config["layout"]) {
         return None;
     }
     let main = text(&config["sources"], "cameraId");
-    let shown = config["sources"]["cameras"].get(0)?.as_str()?.to_string();
+    let shown = config["sources"]["cameras"][0].as_str();
+    let shown = shown.unwrap_or_default().to_string();
     let choices: Vec<String> = ready
         .iter()
         .filter(|id| Some(id.as_str()) != main)
         .cloned()
         .collect();
-    (choices.len() > 1).then_some((choices, shown))
+    let another = choices.iter().any(|id| *id != shown);
+    another.then_some((choices, shown))
 }
 
 /// The Freeform layout with a box for `camera_id`; `None` when it has one, is
@@ -1204,6 +1282,8 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let armed = capture_config::simulcast_armed(&inner.capture.config);
+            inner.note_second_camera(armed);
             let config = &inner.capture.config;
             let scene = inner
                 .scenes
@@ -1214,7 +1294,7 @@ impl<B: StudioBackend> Studio<B> {
                 inner.other_cameras_of(&config["layout"], &config["sources"], scene.as_ref());
             let vertical = scene
                 .as_ref()
-                .filter(|_| capture_config::simulcast_armed(config))
+                .filter(|_| armed)
                 .map(|scene| {
                     inner.other_cameras_of(&scene.vertical, &config["sources"], Some(scene))
                 })
@@ -1223,6 +1303,11 @@ impl<B: StudioBackend> Studio<B> {
             let connected = matches!(inner.connection, super::Connection::Connected { .. });
             let again = (waited && !shown.is_empty())
                 || named != shown
+                // The 9:16 stream still shows one that left the ready list.
+                || (armed
+                    && scene.is_some()
+                    && inner.session.is_active()
+                    && (inner.vertical_leg.cameras.as_ref()).is_some_and(|sent| *sent != vertical))
                 || shown.iter().chain(&vertical).any(|id| began.contains(id));
             (connected && again).then(|| config["layout"].clone())
         };
@@ -1280,9 +1365,16 @@ impl<B: StudioBackend> Studio<B> {
                 before.insert((id.clone(), vertical), now.clone());
             }
             let layout = json!({ "layoutPreset": preset });
-            let second = inner.other_cameras_of(&layout, &sources, scene.as_ref());
-            if let Some(second) = second.first() {
-                inner.remember_second_camera(second, &(self.config.clock)());
+            let second = inner.second_camera_for(&layout, &sources, scene.as_ref());
+            // The scene's own main camera, away while another has its place, is
+            // not saved as its second one.
+            let first = scene.as_ref().and_then(|scene| scene.cameras.first());
+            let main = [
+                text(&sources, "wantedCameraId"),
+                first.map(|camera| camera.id.as_str()),
+            ];
+            if let Some(second) = second.filter(|id| !main.contains(&Some(id.as_str()))) {
+                inner.remember_second_camera(&second, &(self.config.clock)());
             }
         }
         self.apply_layout_preset(preset).await

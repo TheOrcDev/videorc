@@ -391,6 +391,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.capture.replace_config(next);
                 }
             }
+            inner.note_second_camera(true);
             true
         };
         self.publish();
