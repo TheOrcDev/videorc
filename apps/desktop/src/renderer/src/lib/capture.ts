@@ -251,7 +251,9 @@ export type SeparateSourceRecordingsIneligibility =
  * start before any Library row exists.
  */
 export function separateSourceRecordingsSupported(platform: string | undefined): boolean {
-  return platform === undefined || platform === 'darwin' || platform === 'win32'
+  return (
+    platform === undefined || platform === 'darwin' || platform === 'win32' || platform === 'linux'
+  )
 }
 
 /**
