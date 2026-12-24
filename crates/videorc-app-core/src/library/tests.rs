@@ -1359,6 +1359,10 @@ fn a_takes_siblings_and_the_separate_file_toast() {
     let (title, description) = toast("Screen file: something new happened", true);
     assert_eq!(title, "Screen file stopped");
     assert!(!description.contains("something new"), "{description}");
+    assert_eq!(
+        toast("Camera (Desk) muxer failed: x", true).0,
+        "Desk file stopped"
+    );
 }
 
 fn noise_job(source: &str, status: &str) -> videorc_protocol::NoiseCleanupJob {

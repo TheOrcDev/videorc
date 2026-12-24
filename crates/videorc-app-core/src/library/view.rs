@@ -1029,10 +1029,11 @@ pub fn separate_file_role_from_message(message: &str) -> Option<&'static str> {
 /// (title, description).
 pub fn separate_file_failed_toast(message: &str, take_running: bool) -> (String, String) {
     let role = separate_file_role_from_message(message);
-    let name = match role {
-        Some("camera") => copy::CAMERA_FILE,
-        Some("screen") => copy::SCREEN_FILE,
-        _ => copy::SEPARATE_FILE,
+    let name = match (crate::notices::separate_file_camera(message), role) {
+        (Some(camera), _) => format!("{camera} file"),
+        (None, Some("camera")) => copy::CAMERA_FILE.to_string(),
+        (None, Some("screen")) => copy::SCREEN_FILE.to_string(),
+        _ => copy::SEPARATE_FILE.to_string(),
     };
     let kind = file_failure(Some(message));
     let sentence = kind.map_or(copy::FILE_NOT_FINISHED, |kind| {

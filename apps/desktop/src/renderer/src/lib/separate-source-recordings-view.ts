@@ -119,6 +119,33 @@ export function separateFileRoleFromMessage(message: string): SeparateFileRole |
   return match ? (match[1].toLowerCase() as SeparateFileRole) : null
 }
 
+/**
+ * The camera a message names, `Desk` in `Camera (Desk) muxer failed`, once a
+ * take has more than one camera file (plan 279 M7). A name may hold brackets
+ * itself; one whose brackets don't close names no camera.
+ */
+export function separateFileCameraFromMessage(message: string): string | null {
+  const inside = /^camera \((.*)$/is.exec(message.trim())?.[1]
+  if (inside === undefined) return null
+  let open = 1
+  for (let at = 0; at < inside.length; at += 1) {
+    if (inside[at] === '(') open += 1
+    if (inside[at] === ')') open -= 1
+    if (open === 0) return inside.slice(0, at).trim() || null
+  }
+  return null
+}
+
+/** "This computer runs no further video encoder" (plan 279 M7): the camera's
+ * own file is missing, the take is not. */
+export function cameraWithoutFileToast(message: string): { title: string; description: string } {
+  const name = separateFileCameraFromMessage(message) ?? 'A camera'
+  return {
+    title: `${name} gets no separate file`,
+    description: `This computer can't encode another video at the same time. ${name} is still in your Combined recording when a scene shows it.`
+  }
+}
+
 export type SeparateFileStopped = {
   /** The row's badge: "Stopped early", or "Not saved" when no file is left. */
   label: string
@@ -197,8 +224,14 @@ export function separateFileFailedToast(
   takeRunning: boolean
 ): { title: string; description: string } {
   const role = separateFileRoleFromMessage(message)
-  const name =
-    role === 'camera' ? 'Camera file' : role === 'screen' ? 'Screen file' : 'Separate file'
+  const camera = separateFileCameraFromMessage(message)
+  const name = camera
+    ? `${camera} file`
+    : role === 'camera'
+      ? 'Camera file'
+      : role === 'screen'
+        ? 'Screen file'
+        : 'Separate file'
   const kind = separateFileFailureKind(message)
   const sentence = kind
     ? separateFileFailureSentence(kind, role)

@@ -16554,7 +16554,7 @@ async fn handle_text_message_with_role(
         "scene.load_from_capture_config" => {
             match serde_json::from_value::<protocol::SceneConfigParams>(command.params) {
                 Ok(mut params) => {
-                    camera_pool::keep_running_cameras(state, &mut params.sources)
+                    camera_pool::keep_running_cameras(state, &mut params.sources, &params.layout)
                         .await
                         .in_layout(&mut params.layout);
                     let scene = scene_from_capture_config(params.clone());
