@@ -15913,8 +15913,8 @@ async fn run_quality_check_when_idle(
     loop {
         sleep(idle_delay).await;
         let maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
-        // A check was once seen starting five minutes into what looked like a
-        // take (0.39.16), and nothing in the gate explains it. So the running
+        // A check was once seen starting beside an FFmpeg five minutes old
+        // (0.39.16): most likely the Clips buffer's, not proven. So the running
         // session itself is asked too, and the log says which it was.
         let (take_runs, clips_run) = {
             let recording = state.recording.lock().await;
