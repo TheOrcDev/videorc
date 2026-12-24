@@ -12664,6 +12664,10 @@ async fn the_studio_shows_two_cameras_and_goes_back() {
     settled(&studio).await;
     assert_eq!(shown(), ("Side by side", None));
     assert!(studio.stop().await);
+    let saved = Box::new(status(RecordingState::Idle, Some("s1")));
+    studio
+        .handle_event(BackendEvent::RecordingStatus(saved))
+        .await;
 
     // The vertical twins, with a way back of their own.
     assert!(studio.show_two_cameras("dual-split").await);
