@@ -16,7 +16,9 @@ import path from 'node:path'
 /**
  * The oldest macOS Videorc runs on: Electron 39's floor and the GPUI bundle's
  * `LSMinimumSystemVersion`. The ffmpeg, OpenSSL and libsrt builds compile for
- * it. Raising it drops users; do it only with the owner's call.
+ * it. Raising it drops users; do it only with the owner's call, and only once a
+ * release is out whose updater reads the feed's `minimumSystemVersion` (W99):
+ * older ones would swap a working app for one that does not open.
  */
 export const MACOS_MINIMUM_SYSTEM_VERSION = '12.0'
 
