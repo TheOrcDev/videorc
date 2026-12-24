@@ -602,8 +602,16 @@ impl ClipsRing {
         }
         // Not yet: the switch stays on and the ring starts once the reason
         // clears, so a launch before Sources settle never turns clips off.
-        if facts.record_blocked || facts.wait.is_some() {
+        if facts.record_blocked {
             return None;
+        }
+        if let Some(wait) = facts.wait {
+            // The backend would refuse this scene, so the bell says it, as it
+            // does for any start that is refused.
+            let refused = wait == ClipsWait::Reason(clips::copy::RECORDS_ONE_CAMERA);
+            return (refused && !std::mem::replace(&mut self.notified, true)).then(|| {
+                ClipsCommand::NotifyCouldNotStart(clips::copy::RECORDS_ONE_CAMERA.to_string())
+            });
         }
         // #1640: a scene change awaiting its proof has not reached the
         // Studio's scene yet; a start now would commit the scene it leaves.
