@@ -59,7 +59,7 @@ use videorc_app_core::studio::scene_on_stream::{
     HeardScreenPrivacy, SceneOnStreamView, ScreenRecordingAlert, screen_recording_alert,
 };
 use videorc_app_core::studio::scenes_section::{
-    CardKey, DropEdge, SceneCardView, ScenesExtras, ScenesGalleryView, ScenesLine,
+    self, CardKey, DropEdge, SceneCardView, ScenesExtras, ScenesGalleryView, ScenesLine,
     ScenesSectionView, card_move_target, copy, cut_tooltip, drop_edge, session_active,
 };
 use videorc_app_core::studio::screen_views::TalkShowRoomView;
@@ -568,8 +568,56 @@ impl ScenesSection {
         .size_full()
     }
 
+    /// The section's title, its line and its two buttons, the same while the
+    /// library is read (`loaded` off): the buttons narrow the line, so only
+    /// the real ones wrap it as the gallery does. Add scene… waits for the
+    /// library; Edit scene only opens the Scene page.
+    fn header(
+        &self,
+        line: &ScenesLine,
+        loaded: bool,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> PanelSection {
+        PanelSection::new("studio-scenes")
+            .title(copy::TITLE)
+            .description(scenes_line(line))
+            .action(
+                // Plan 215 D4: the same Edit scene as the Scene page's and
+                // ⌘K's. The Scene page turns its editor on as it lands.
+                Button::new("scene-edit")
+                    .variant(ButtonVariant::Outline)
+                    .label(copy::EDIT_SCENE)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenPage::of(PageId::Layouts)))),
+            )
+            .action(
+                // P276: the same Add scene… as the Scene page's, off with its
+                // reason in a library from a newer Videorc.
+                div()
+                    .id("scene-add-reason")
+                    .child({
+                        let add = Button::new("scene-add")
+                            .variant(ButtonVariant::Outline)
+                            .label(menu_copy::ADD_SCENE)
+                            .disabled(read_only || !loaded)
+                            .on_click(
+                                cx.listener(|section, _, window, cx| section.open_add(window, cx)),
+                            );
+                        // The tooltip's reason, for a screen reader too.
+                        if read_only {
+                            add.accessibility_description(copy::READ_ONLY_REASON)
+                        } else {
+                            add
+                        }
+                    })
+                    .when(read_only, |wrap| {
+                        wrap.tooltip(tooltip(copy::READ_ONLY_REASON))
+                    }),
+            )
+    }
+
     /// P287: the section while the library is read, as tall down to the
-    /// first cards' bottom as the gallery that follows (its line, its
+    /// first cards' bottom as the gallery that follows (its header, its
     /// controls and one row of cards). The Studio gives the Preview what is
     /// left above that row, so without this the Preview shrank, and the row
     /// of controls under it jumped up, once the scenes were read.
@@ -578,9 +626,11 @@ impl ScenesSection {
         let layout = &snapshot.settings.capture_doc["layout"];
         let vertical = Orientation::of_layout(layout) == Orientation::Vertical;
         let row = card_height(card_width(self.width), vertical);
-        PanelSection::new("studio-scenes")
-            .title(copy::TITLE)
-            .description(div().h(px(text::META.line_height)))
+        let line = scenes_section::scenes_line(
+            &snapshot.settings.studio.global_shortcuts(),
+            Some(node_platform()),
+        );
+        self.header(&line, false, false, cx)
             .child(
                 Skeleton::new("scenes-loading-controls")
                     .w(px(CARD_MIN_PX))
@@ -1668,41 +1718,7 @@ impl ScenesSection {
     ) -> PanelSection {
         let entity = cx.entity();
         let muted = hsla(t.muted_foreground);
-        let section = PanelSection::new("studio-scenes")
-            .title(copy::TITLE)
-            .description(scenes_line(&gallery.line))
-            .action(
-                // Plan 215 D4: the same Edit scene as the Scene page's and
-                // ⌘K's. The Scene page turns its editor on as it lands.
-                Button::new("scene-edit")
-                    .variant(ButtonVariant::Outline)
-                    .label(copy::EDIT_SCENE)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenPage::of(PageId::Layouts)))),
-            )
-            .action(
-                // P276: the same Add scene… as the Scene page's, off with its
-                // reason in a library from a newer Videorc.
-                div()
-                    .id("scene-add-reason")
-                    .child({
-                        let add = Button::new("scene-add")
-                            .variant(ButtonVariant::Outline)
-                            .label(menu_copy::ADD_SCENE)
-                            .disabled(gallery.read_only)
-                            .on_click(
-                                cx.listener(|section, _, window, cx| section.open_add(window, cx)),
-                            );
-                        // The tooltip's reason, for a screen reader too.
-                        if gallery.read_only {
-                            add.accessibility_description(copy::READ_ONLY_REASON)
-                        } else {
-                            add
-                        }
-                    })
-                    .when(gallery.read_only, |wrap| {
-                        wrap.tooltip(tooltip(copy::READ_ONLY_REASON))
-                    }),
-            );
+        let section = self.header(&gallery.line, true, gallery.read_only, cx);
 
         // P277: the canvas's orientation; the encoder canvas is fixed at
         // session start, so it locks while one runs. A switch restarts the
