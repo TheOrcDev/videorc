@@ -5168,7 +5168,8 @@ async fn start_session_with_timeline(
     starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
-    let renamed = crate::camera_pool::keep_running_cameras(&state, &mut params.sources).await;
+    let renamed =
+        crate::camera_pool::keep_running_cameras(&state, &mut params.sources, &params.layout).await;
     renamed.in_layout(&mut params.layout);
     if let Some(scene) = params.scene.as_mut() {
         renamed.in_scene(scene);

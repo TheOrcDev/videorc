@@ -2511,9 +2511,16 @@ pub(crate) fn scene_camera_id(scene: &Scene) -> Option<String> {
     visible_camera_ids(scene).next().map(ToString::to_string)
 }
 
-/// The cameras the program and the vertical scene show now, or the Camera
-/// file of a take records.
-pub(crate) async fn shown_camera_ids(state: &AppState) -> Vec<String> {
+/// The cameras something reads now, by the ids they are named by.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CamerasInUse {
+    /// The program and the vertical scene show them.
+    pub on_air: Vec<String>,
+    /// These, then the ones only the Camera file of a take records.
+    pub all: Vec<String>,
+}
+
+pub(crate) async fn cameras_in_use(state: &AppState) -> CamerasInUse {
     let compositor = state.compositor.lock().await;
     let mut shown: Vec<String> = Vec::new();
     for camera_id in scene_camera_ids(compositor.scene.as_ref())
@@ -2523,6 +2530,7 @@ pub(crate) async fn shown_camera_ids(state: &AppState) -> Vec<String> {
             shown.push(camera_id.to_string());
         }
     }
+    let on_air = shown.clone();
     // The Camera file's own camera, once a cut took it off the scene (M3).
     if let Some(recorded) = compositor.iso_camera_id()
         && !shown.iter().any(|known| known == recorded)
@@ -2546,7 +2554,7 @@ pub(crate) async fn shown_camera_ids(state: &AppState) -> Vec<String> {
     {
         shown.push(hidden);
     }
-    shown
+    CamerasInUse { on_air, all: shown }
 }
 
 fn scene_needs_live_camera_frame(
