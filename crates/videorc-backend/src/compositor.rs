@@ -2190,11 +2190,21 @@ impl CompositorLiveSources {
             if Some(camera_id) == main || others.iter().any(|other| bound(&other.source)) {
                 continue;
             }
+            // A camera a cut has just taken off the main box is still this
+            // struct's main one: its handle and frame go with it.
             let held = self
                 .other_cameras
                 .iter()
                 .find(|other| bound(&other.source))
-                .cloned();
+                .cloned()
+                .or_else(|| {
+                    let source = self.camera.clone().filter(bound)?;
+                    let last_frame = self.last_camera_frame.as_ref();
+                    Some(OtherLiveCamera {
+                        source,
+                        last_frame: last_frame.map(|(frame, _)| frame.clone()),
+                    })
+                });
             let source = match try_camera_frame_source_showing(state, Some(camera_id)) {
                 Ok(source) => source.filter(bound),
                 Err(()) => held
@@ -2208,7 +2218,10 @@ impl CompositorLiveSources {
                 .and_then(|held| held.last_frame);
             let last_frame = match source.try_latest_frame_result() {
                 Ok(Some((frame, _))) => Some(frame),
-                Ok(None) | Err(()) => held_frame,
+                Ok(None) => held_frame,
+                // Its first tick, while a frame is being put in: wait for that
+                // rather than draw the box, or the Camera file, without one.
+                Err(()) => held_frame.or_else(|| Some(source.latest_frame_blocking()?.0)),
             };
             others.push(OtherLiveCamera { source, last_frame });
         }

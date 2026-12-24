@@ -126,11 +126,25 @@ async fn a_cut_lands_on_every_output_on_the_same_tick_and_never_shows_black() {
         };
         cut_to_camera(&state, camera_id).await.unwrap();
         // Someone reads the camera's status on the very tick that has to show
-        // it for the first time.
-        let entry = state.cameras.main();
-        let reading = entry.lock().await;
-        sequence += 1;
-        tick(&state, sequence, &mut sources, &mut cache);
+        // it for the first time, and the camera's that has just left the box.
+        let mut reading = Vec::new();
+        for entry in state.cameras.entries() {
+            reading.push(entry.lock_owned().await);
+        }
+        // A tick that finds the compositor taken (the keeper asks it which
+        // cameras are shown) draws the scene before the cut once more, on
+        // every output.
+        let before = Some(3 - number);
+        for _ in 0..50 {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            if camera_in(&outputs.program) != before {
+                break;
+            }
+            assert_eq!(camera_in(&outputs.vertical), before, "round {round}");
+            assert_eq!(camera_in(&outputs.camera_file), Some(1), "round {round}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         drop(reading);
         assert_eq!(
             (camera_in(&outputs.program), camera_in(&outputs.vertical)),
