@@ -285,6 +285,33 @@ impl Inner {
         self.id_in_use(&used, id).unwrap_or(id).to_string()
     }
 
+    /// The app's own id for each camera the backend's answer names.
+    pub(super) fn own_camera_id(&self) -> impl Fn(&str) -> Option<String> {
+        let ready = self.cameras_ready_now();
+        let devices = &self.sources.devices.devices;
+        move |id| ids::in_use(devices, ready.iter().map(String::as_str), id).map(str::to_string)
+    }
+
+    /// The backend's scene and layout, in the app's own ids.
+    pub(super) fn with_own_ids(
+        &self,
+        mut scene: videorc_protocol::Scene,
+    ) -> videorc_protocol::Scene {
+        ids::name_scene(&mut scene, self.own_camera_id());
+        scene
+    }
+
+    pub(super) fn layout_with_own_ids(&self, mut layout: Value) -> Value {
+        ids::name_layout(&mut layout, self.own_camera_id());
+        layout
+    }
+
+    /// The scene the backend shows now.
+    pub(super) fn land_scene(&mut self, scene: videorc_protocol::Scene) {
+        let scene = self.with_own_ids(scene);
+        self.sources.set_scene(scene);
+    }
+
     /// The one of `used` that names the same camera as `id`. While nothing
     /// runs, an id that names a USB port is only itself: the ids that moved
     /// have moved ([`Studio::follow_camera_ids`]), and another camera may be in
@@ -407,6 +434,9 @@ impl Inner {
         }
         if let Some(library) = library {
             self.write_library(library, true);
+        }
+        if let Some(scene) = self.sources.scene.take() {
+            self.land_scene(scene);
         }
         Some(self.cameras_ready_now())
     }
@@ -793,7 +823,7 @@ impl<B: StudioBackend> Studio<B> {
             ))
         })?;
         // The cut is on every output now, saved or not.
-        self.keep_cut_camera(&result);
+        self.keep_cut_camera(camera_id, &result);
         drop(in_order);
         self.publish();
         if let Err(error) = self.flush_settings().await
@@ -1027,8 +1057,9 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
-    fn keep_cut_camera(&self, cut: &CameraCutResult) {
-        let camera_id = cut.camera_id.as_str();
+    /// `camera_id` is the app's own id: the answer has the one the camera runs
+    /// under.
+    fn keep_cut_camera(&self, camera_id: &str, cut: &CameraCutResult) {
         let now = (self.config.clock)();
         let mut guard = self.lock();
         let inner = &mut *guard;

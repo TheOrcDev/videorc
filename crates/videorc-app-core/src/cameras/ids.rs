@@ -7,10 +7,12 @@
 //! ones, all at once, so the rest of the app compares ids as they are.
 
 use serde_json::{Map, Value, json};
-use videorc_protocol::cameras::other_camera_source_id;
-use videorc_protocol::{CameraBackground, Device, DeviceKind, LayoutSettings, SourceSelection};
+use videorc_protocol::cameras::{is_other_camera_source_id, other_camera_source_id};
+use videorc_protocol::{
+    CameraBackground, Device, DeviceKind, LayoutSettings, Scene, SourceSelection,
+};
 
-use super::options::CAMERA_OPTIONS_KEY;
+use super::options::{CAMERA_OPTIONS_KEY, other_camera_of};
 use crate::scenes::cameras::SceneCamera;
 use crate::scenes::model::{camera_alternate_id_matches, is_linux_by_path_camera_id};
 use crate::scenes::v2::SceneLibrary;
@@ -223,6 +225,49 @@ pub fn move_layout(layout: &mut Value, moved: &[Moved]) {
     }
     if let Some(Value::Object(options)) = layout.get_mut(CAMERA_OPTIONS_KEY) {
         move_keys(options, moved, str::to_string);
+    }
+}
+
+/// A layout the backend answered with, in the app's own ids (`own`). A camera
+/// stays under the id it was opened by, so once a twin was plugged in the
+/// answer may name it by its other one.
+pub fn name_layout(layout: &mut Value, own: impl Fn(&str) -> Option<String>) {
+    let keys = |key: &str| {
+        let map = layout.get(key).and_then(Value::as_object);
+        map.into_iter().flat_map(Map::keys)
+    };
+    let other_box = other_camera_source_id("");
+    let boxes = keys(BOXES_KEY).filter_map(|id| id.strip_prefix(&other_box));
+    let moved: Vec<Moved> = boxes
+        .chain(keys(CAMERA_OPTIONS_KEY).map(String::as_str))
+        .filter_map(|from| {
+            let to = own(from).filter(|to| to != from)?;
+            let from = from.to_string();
+            Some(Moved { from, to })
+        })
+        .collect();
+    move_layout(layout, &moved);
+}
+
+/// The cameras of a scene's other boxes, as [`name_layout`]. The boxes keep
+/// the backend's ids: an edit is sent under them.
+pub fn name_scene(scene: &mut Scene, own: impl Fn(&str) -> Option<String>) {
+    for source in &mut scene.sources {
+        if let Some(id) = other_camera_of(source).and_then(&own) {
+            source.device_id = Some(id);
+        }
+    }
+}
+
+/// [`name_scene`] for a scene as the backend sent it.
+pub fn name_scene_json(scene: &mut Value, own: impl Fn(&str) -> Option<String>) {
+    let sources = scene.get_mut("sources").and_then(Value::as_array_mut);
+    for source in sources.into_iter().flatten() {
+        if source["id"].as_str().is_some_and(is_other_camera_source_id)
+            && let Some(id) = source["deviceId"].as_str().and_then(&own)
+        {
+            source["deviceId"] = json!(id);
+        }
     }
 }
 

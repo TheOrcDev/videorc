@@ -97,6 +97,9 @@ struct Script {
     /// S1.6b: the device ids `devices.list` answers (the default: a camera
     /// and a display).
     device_ids: Option<Vec<String>>,
+    /// Plan 279: this camera (its listed id) still runs under its old id, and
+    /// the backend's answers name it by that one.
+    runs_under: Option<(String, String)>,
     /// The bootstrap's `preview.camera.status` answer, when scripted.
     preview_camera_status: Option<Value>,
     /// S1.6b part 3b: every scene commit (`scene.layout.apply_*`), with its
@@ -287,6 +290,15 @@ impl StudioBackend for Scripted {
         };
         list.devices
             .extend(windows.iter().map(|(id, name)| window_device(id, name)));
+        if let Some((listed, old)) = &self.script.lock().unwrap().runs_under {
+            for device in list
+                .devices
+                .iter_mut()
+                .filter(|device| device.id == *listed)
+            {
+                device.alternate_id = Some(old.clone());
+            }
+        }
         Ok(list)
     }
 
@@ -725,17 +737,32 @@ impl StudioBackend for Scripted {
                 if let Some(background) = params.get("background").filter(|bg| bg.is_object()) {
                     committed["background"] = background.clone();
                 }
+                let mut layout = params["layout"].clone();
+                if let Some((listed, old)) = &script.runs_under {
+                    let answer = layout.to_string().replace(listed.as_str(), old);
+                    layout = serde_json::from_str(&answer).unwrap();
+                    let place = json!({"x": 0.1, "y": 0.1, "width": 0.3, "height": 0.3});
+                    committed["sources"].as_array_mut().unwrap().push(json!({
+                        "id": format!("source:camera:{old}"), "name": "Camera",
+                        "kind": "camera", "deviceId": old, "visible": true,
+                        "transform": place, "defaultTransform": place,
+                    }));
+                }
                 Ok(json!({
                     "intentId": params["intentId"],
                     "sceneRevision": script.scene_revision,
                     "scene": committed,
-                    "compositorStatus": {"sceneLayout": params["layout"]},
+                    "compositorStatus": {"sceneLayout": layout},
                 }))
             }
             "compositor.cameraCut" => {
                 script.scene_revision += 1;
+                let camera = match &script.runs_under {
+                    Some((listed, old)) if params["cameraId"] == listed.as_str() => json!(old),
+                    _ => params["cameraId"].clone(),
+                };
                 Ok(json!({
-                    "cameraId": params["cameraId"],
+                    "cameraId": camera,
                     "changed": true,
                     "sceneRevision": script.scene_revision,
                 }))
@@ -11934,6 +11961,59 @@ async fn one_camera_sends_nothing_after_a_fixed_picture() {
         .expect("it ends")
         .unwrap();
     assert_eq!(layout_commits(&backend).len(), commits);
+}
+
+/// A twin was plugged in: the camera is listed under a new id and still runs
+/// under its old one, by which the backend's answers name it. The app keeps
+/// its own, or the camera would leave the canvas with the next scene.
+#[tokio::test]
+async fn a_camera_that_runs_under_its_old_id_stays_in_the_scene() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    backend.with(|script| script.runs_under = Some(("camera:2".into(), "camera:old".into())));
+    studio.refresh_sources().await.unwrap();
+    assert!(apply(&studio, "default-camera-only").await);
+    let mut layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    layout["arrangementMode"] = json!("freeform");
+    layout["sourceTransformOverrides"] =
+        json!({"source:camera": {"x": 0.6, "y": 0.6, "width": 0.4, "height": 0.4}});
+    let patch = layout.as_object().unwrap().clone();
+    assert!(studio.apply_layout_patch(patch).await);
+    settled(&studio).await;
+    assert!(studio.add_camera_to_canvas("camera:2").await);
+    settled(&studio).await;
+
+    let boxes = |layout: &Value| -> Vec<String> {
+        let boxes = layout["sourceTransformOverrides"].as_object().unwrap();
+        boxes.keys().cloned().collect()
+    };
+    let snapshot = studio.snapshot();
+    let layout = &snapshot.settings.capture_doc["layout"];
+    let own = ["source:camera", "source:camera:camera:2"];
+    assert_eq!(boxes(layout), own);
+    assert!(layout["cameraOptions"].get("camera:2").is_some());
+    assert!(layout["cameraOptions"].get("camera:old").is_none());
+    assert!(!studio.add_camera_to_canvas("camera:2").await, "once");
+    // The box keeps the backend's id, for the edits sent to it.
+    let shown = snapshot.sources.scene.as_ref().unwrap().sources.last();
+    let shown = shown.map(|source| (source.id.as_str(), source.device_id.as_deref()));
+    assert_eq!(shown, Some(("source:camera:camera:old", Some("camera:2"))));
+
+    // The next change of the scene still has it, once.
+    let patch = json!({ "cameraMirror": true });
+    let patch = patch.as_object().unwrap().clone();
+    assert!(studio.apply_layout_patch(patch).await);
+    settled(&studio).await;
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["sources"]["cameras"], json!(["camera:2"]));
+    assert_eq!(boxes(&sent["layout"]), own);
+
+    // A cut to it is a cut to the camera the app knows.
+    studio.cut_to_camera("camera:2").await.unwrap();
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    assert_eq!(
+        stored_scene(&backend, "default-camera-only").unwrap()["cameras"][0]["id"],
+        "camera:2"
+    );
 }
 
 /// Plan 279 M6: Add camera puts a ready camera in a free corner of a Freeform

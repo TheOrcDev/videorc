@@ -940,7 +940,7 @@ impl<B: StudioBackend> Studio<B> {
             .clone()
             .and_then(|scene| serde_json::from_value::<videorc_protocol::Scene>(scene).ok())
         {
-            self.lock().sources.set_scene(committed);
+            self.lock().land_scene(committed);
             self.publish();
         }
         let background = scene

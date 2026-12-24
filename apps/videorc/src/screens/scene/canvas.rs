@@ -285,8 +285,17 @@ impl ScenePage {
                 return;
             }
             let _ = this.update(cx, |page, cx| {
-                let stage_id = other_camera_source_id(&camera).into();
                 let snapshot = page.studio.snapshot();
+                let scene = snapshot.sources.scene.iter();
+                let added = scene
+                    .flat_map(|scene| &scene.sources)
+                    .find(|source| other_camera_of(source) == Some(&camera));
+                let stage_id = added
+                    .map_or_else(
+                        || other_camera_source_id(&camera),
+                        |source| source.id.clone(),
+                    )
+                    .into();
                 page.update_editor(&snapshot, cx);
                 page.select_stage(&stage_id, cx);
             });

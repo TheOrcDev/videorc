@@ -2053,7 +2053,7 @@ impl<B: StudioBackend> Studio<B> {
                 }
             }
             BackendEvent::SceneChanged(scene) => {
-                self.lock().sources.set_scene(*scene);
+                self.lock().land_scene(*scene);
                 self.publish();
             }
             BackendEvent::DevicesChanged(devices) => {
@@ -2440,7 +2440,7 @@ impl<B: StudioBackend> Studio<B> {
                 Err(error) => self.note_error(&mut inner, "devices.list", &error),
             }
             match scene {
-                Ok(scene) => inner.sources.set_scene(scene),
+                Ok(scene) => inner.land_scene(scene),
                 Err(error) => self.note_error(&mut inner, "scene.get", &error),
             }
             match settings {
@@ -2859,7 +2859,7 @@ impl<B: StudioBackend> Studio<B> {
                 Err(error) => self.note_error(&mut inner, "devices.list", &error),
             }
             match scene {
-                Ok(scene) => inner.sources.set_scene(scene),
+                Ok(scene) => inner.land_scene(scene),
                 Err(error) => self.note_error(&mut inner, "scene.get", &error),
             }
             effects
@@ -2886,7 +2886,7 @@ impl<B: StudioBackend> Studio<B> {
         let result = {
             let mut inner = self.lock();
             let devices = devices.map(|devices| inner.sources.set_devices(devices));
-            let scene = scene.map(|scene| inner.sources.set_scene(scene));
+            let scene = scene.map(|scene| inner.land_scene(scene));
             if let Err(error) = &devices {
                 self.note_error(&mut inner, "devices.list", error);
             }

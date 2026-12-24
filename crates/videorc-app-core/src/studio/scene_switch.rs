@@ -64,7 +64,7 @@ use super::preview_scene::{LayoutCommit, studio_scene_params};
 use super::settings::{SettingWrite, StudioSettings, encode, keys};
 use super::source_selection::{SourceKind, merge_source_kind, source_kind_fields};
 use super::{Connection, Inner, Studio, StudioBackend};
-use crate::cameras::options::with_camera_looks;
+use crate::cameras::options::{box_id, with_camera_looks};
 use crate::client::RpcError;
 use crate::log::Logger;
 use crate::notices::{NoticeCommand, NotifyOnce, ToastRequest};
@@ -998,6 +998,10 @@ impl Inner {
             return Ok(None);
         };
         scene.background = Some(serde_json::from_value(background.clone())?);
+        // One name per camera, as the sources and the layout beside it.
+        for source in &mut scene.sources {
+            source.id = box_id(source);
+        }
         Ok(Some(scene))
     }
 
@@ -1676,8 +1680,9 @@ impl<B: StudioBackend> Studio<B> {
         let revision = status.get("sceneRevision").and_then(Value::as_u64);
         let committed_layout = get(status.get("compositorStatus"), "sceneLayout")
             .filter(|layout| layout.is_object())
-            .cloned()
-            .unwrap_or(layout);
+            .map_or(layout, |answer| {
+                self.lock().layout_with_own_ids(answer.clone())
+            });
         let follow = {
             let mut config = requested.clone();
             config["sources"] = sources.clone();
@@ -1919,6 +1924,9 @@ impl<B: StudioBackend> Studio<B> {
             return None;
         }
         let inner = self.lock();
+        let layout = inner.layout_with_own_ids(layout);
+        let mut after = after;
+        crate::cameras::ids::name_scene_json(&mut after, inner.own_camera_id());
         let switch = &inner.scenes.switch;
         // Plan 212 S2: a packaged build never adopts a test-pattern source.
         let scene_sources = after
@@ -2159,7 +2167,7 @@ impl<B: StudioBackend> Studio<B> {
             if let Ok(scene) =
                 serde_json::from_value::<videorc_protocol::Scene>(committed.scene.clone())
             {
-                inner.sources.set_scene(scene);
+                inner.land_scene(scene);
             }
             let background = committed
                 .scene

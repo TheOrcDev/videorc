@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 
 use serde_json::{Map, Value, json};
-use videorc_protocol::cameras::is_other_camera_source_id;
+use videorc_protocol::cameras::{is_other_camera_source_id, other_camera_source_id};
 use videorc_protocol::{Device, LayoutSettings, SceneSource, SceneSourceKind};
 
 use crate::editor::inspector::camera_settings_defaults;
@@ -101,6 +101,12 @@ pub fn other_camera_of(source: &SceneSource) -> Option<&str> {
     (source.kind == SceneSourceKind::Camera && is_other_camera_source_id(&source.id))
         .then_some(source.device_id.as_deref())
         .flatten()
+}
+
+/// The id a layout keeps `source`'s place under: the box's, by the app's own
+/// name for the camera ([`super::ids::name_scene`]).
+pub fn box_id(source: &SceneSource) -> String {
+    other_camera_of(source).map_or_else(|| source.id.clone(), other_camera_source_id)
 }
 
 /// `layout` as another camera's box reads it: the backend's own rule

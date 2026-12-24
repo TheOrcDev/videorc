@@ -221,3 +221,57 @@ fn an_old_off_never_ends_the_blur_that_is_on() {
         assert!(!said(&settings(json!({ listed: blur }))), "{used}");
     }
 }
+
+/// The backend names a camera by the id it was opened under; the app's layout
+/// goes by its own, also when a box is written back from the scene.
+#[test]
+fn the_backends_answer_is_read_in_the_apps_own_ids() {
+    use crate::studio::scene_editor::{freeform_entry_overrides, layout_patch_for};
+
+    let devices = twins();
+    let ready = strings(&["camera:main", NEW]);
+    let own = |id: &str| in_use(&devices, ready.iter().map(String::as_str), id).map(str::to_string);
+    let id = other_camera_source_id;
+    let place = |x: f64| json!({ "x": x, "y": 0.0, "width": 0.5, "height": 0.5 });
+    let mut layout = json!({
+        "arrangementMode": "freeform",
+        BOXES_KEY: { "source:camera": place(0.0), id(OLD): place(0.1), id("gone"): place(0.2) },
+        CAMERA_OPTIONS_KEY: { OLD: { "zoom": 120 } },
+    });
+    name_layout(&mut layout, own);
+    assert_eq!(
+        layout[BOXES_KEY],
+        json!({ "source:camera": place(0.0), id(NEW): place(0.1), id("gone"): place(0.2) })
+    );
+    assert_eq!(layout[CAMERA_OPTIONS_KEY], json!({ NEW: { "zoom": 120 } }));
+
+    let source = |id: &str, device: &str, x: f64| {
+        json!({ "id": id, "name": "Camera", "kind": "camera", "deviceId": device,
+            "visible": true, "transform": place(x), "defaultTransform": place(x) })
+    };
+    let mut raw = json!({
+        "id": "scene:1", "name": "Scene", "outputs": [],
+        "sources": [source("source:camera", OLD, 0.0), source(&id(OLD), OLD, 0.3)],
+    });
+    let mut scene: Scene = serde_json::from_value(raw.clone()).unwrap();
+    name_scene(&mut scene, own);
+    name_scene_json(&mut raw, own);
+    let cameras: Vec<_> = scene
+        .sources
+        .iter()
+        .map(|source| &source.device_id)
+        .collect();
+    assert_eq!(cameras, [&Some(OLD.to_string()), &Some(NEW.to_string())]);
+    assert_eq!(scene.sources[1].id, id(OLD), "an edit is sent to this box");
+    assert_eq!(raw["sources"][1]["deviceId"], NEW);
+
+    // A drag, and Freeform remembered from before: one place per camera.
+    let patch = layout_patch_for(&layout, &scene, Some(&id(OLD))).unwrap();
+    let boxes = patch[BOXES_KEY].as_object().unwrap();
+    assert_eq!(boxes.len(), 3);
+    assert_eq!(boxes[&id(NEW)]["x"], 0.3);
+    let memory = [("horizontal", layout[BOXES_KEY].as_object().unwrap().clone())].into();
+    let entry = freeform_entry_overrides(&memory, "horizontal", &scene.sources, |_| place(0.9));
+    assert_eq!(entry.len(), 3);
+    assert_eq!(entry[&id(NEW)]["x"], 0.1);
+}

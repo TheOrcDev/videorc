@@ -29,7 +29,7 @@ use super::js_value::string;
 use super::scene_switch::{ApplyOptions, PresetOptions, SwitchRefusal, TransactionOptions};
 use super::settings::{SettingWrite, keys};
 use super::{Connection, Inner, Studio, StudioBackend};
-use crate::cameras::options::{camera_reset_patch, patch_for_camera, patch_for_main};
+use crate::cameras::options::{box_id, camera_reset_patch, patch_for_camera, patch_for_main};
 use crate::client::RpcError;
 use crate::editor::inspector::normalize_camera_look;
 use crate::editor::stage::{CommitOutcome, StageRect};
@@ -233,17 +233,18 @@ pub fn freeform_entry_overrides(
     sources
         .iter()
         .map(|source| {
+            let id = box_id(source);
             let value = remembered
-                .and_then(|overrides| overrides.get(&source.id))
+                .and_then(|overrides| overrides.get(&id))
                 .cloned()
                 .unwrap_or_else(|| seed(source));
-            (source.id.clone(), value)
+            (id, value)
         })
         .chain(remembered.into_iter().flatten().filter_map(|(id, value)| {
             // Cameras that were added to the canvas (plan 279 M6) come back
             // with it.
-            let added =
-                is_other_camera_source_id(id) && !sources.iter().any(|source| &source.id == id);
+            let added = is_other_camera_source_id(id)
+                && !sources.iter().any(|source| &box_id(source) == id);
             added.then(|| (id.clone(), value.clone()))
         }))
         .collect()
@@ -376,7 +377,7 @@ pub fn layout_patch_for(
         let overrides: Map<String, Value> = scene
             .sources
             .iter()
-            .map(|source| (source.id.clone(), source_override(source)))
+            .map(|source| (box_id(source), source_override(source)))
             .collect();
         // A camera that isn't running has no box in the scene, but keeps its
         // place for when it is back.
@@ -590,8 +591,9 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let scene = inner.with_own_ids(scene);
             let patch = layout_patch_for(&inner.capture.config["layout"], &scene, changed);
-            inner.sources.set_scene(scene);
+            inner.land_scene(scene);
             patch.map(|patch| {
                 let now = (self.config.clock)();
                 inner.commit_editor_layout(patch, &now, &self.config.logger)
@@ -1125,7 +1127,9 @@ impl<B: StudioBackend> Studio<B> {
             }
         }
         let applied = status.get("applied").and_then(Value::as_bool) == Some(true);
-        let scene = serde_json::from_value::<Scene>(status["scene"].clone()).ok();
+        let scene = serde_json::from_value::<Scene>(status["scene"].clone())
+            .ok()
+            .map(|scene| self.lock().with_own_ids(scene));
         let Some(scene) = scene.filter(|scene| {
             applied
                 && scene_visibility_identity(Some(scene), source_id) == before.scene
@@ -1149,7 +1153,7 @@ impl<B: StudioBackend> Studio<B> {
                 &scene,
                 inner.capture.config["layout"].get("sourceVisibility"),
             );
-            inner.sources.set_scene(scene);
+            inner.land_scene(scene);
             let mut patch = Map::new();
             patch.insert("sourceVisibility".into(), visibility);
             let now = (self.config.clock)();
@@ -1183,6 +1187,7 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let scene = inner.with_own_ids(scene);
             let freeform =
                 string(inner.capture.config["layout"].get("arrangementMode")) == Some("freeform");
             let camera = scene
@@ -1200,7 +1205,7 @@ impl<B: StudioBackend> Studio<B> {
             } else {
                 None
             };
-            inner.sources.set_scene(scene);
+            inner.land_scene(scene);
             patch.map(|patch| {
                 let now = (self.config.clock)();
                 inner.commit_editor_layout(patch, &now, &self.config.logger)
