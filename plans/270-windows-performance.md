@@ -125,7 +125,7 @@ Decision, in order:
 
 The Library built and laid out every loaded recording on every frame. It loads 50 at a time, so `perf:gpui --library-rows 500` seeds 500 and scrolls 50: plan 261's 10.6 ms a scroll frame (S7) is the cost of 50 rows, and each Load more adds as much again.
 
-A row is one height, so the list now draws the rows from the top of the view down a window's height, four more at each end, and the active row (the screen reader's). Each node says its place in the whole list. The arrow keys and "show this recording" now scroll to their row; before, they moved to a row that could be out of view.
+The list now draws the rows from the top of the view down a window's height, four more at each end, and the active row (the screen reader's). Rows are placed by the height they were drawn at, because an "ended early" note makes one taller; one never drawn counts as a plain row. Each node says its place in the whole list. The arrow keys and "show this recording" now scroll to their row; before, they moved to a row that could be out of view.
 
 The real page in a test window, no text shaping and no GPU, optimised build, two runs of 60 frames each:
 
@@ -144,6 +144,8 @@ The app itself on the Core Ultra 7 270K Plus PC, optimised builds with debug ass
 | 200               | 48.9, 48.6 ms | 6.0, 6.4 ms |
 
 With 200 loaded the app's private memory read 122 MB before and 77 to 81 MB after.
+
+After the review changes (measured row heights) and #3427, with another build running on the PC, the test window read 2.0 and 2.1 ms at 10, 4.1 and 4.2 ms at 50, 5.5 and 5.3 ms at 200, and 8.1 and 8.3 ms at 500; the page's own facts are 3.9 ms of the last. The app itself was not measured again.
 
 Repeat the test-window numbers with `cargo test -p videorc-app -- --ignored --nocapture a_library_frame_by_rows`. The page's own facts are still worked out for every recording each frame, 1.3 to 1.8 ms at 500.
 
