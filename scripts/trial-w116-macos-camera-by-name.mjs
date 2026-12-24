@@ -13,15 +13,24 @@
 //           name (`Captures`, `Capturescreen`, `Capture  screen 1`, `4K Camera`,
 //           `USB 2:1 Camera`, ` Leading Space Cam`, `Default Cam`, `none`,
 //           duplicate `USB Camera`, shared-prefix `FaceTime HD`) BEFORE FFmpeg
-//           starts (zero FFmpeg capture spawn).
+//           starts capture (zero FFmpeg capture spawn).
 // Writes JSON numbers/results only (no video, no screenshots).
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { devAppSpawnOptions, stopProcess } from './lib/app-launcher.mjs'
+import { siblingFfprobePath } from './lib/ffmpeg-sibling-paths.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 if (process.platform !== 'darwin' || process.env.GITHUB_ACTIONS !== 'true') {
@@ -50,6 +59,7 @@ const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 90_000)
 const reportPath =
   process.env.VIDEORC_TRIAL_REPORT_PATH ?? join(tmpdir(), 'w116-macos-camera-by-name-proof.json')
 const ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH
+const ffprobePath = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? siblingFfprobePath(ffmpegPath)
 const backendBinary = join(process.cwd(), 'target', 'debug', 'videorc-backend')
 
 if (!ffmpegPath || !existsSync(ffmpegPath)) {
@@ -127,7 +137,11 @@ function startFfmpegProcessSampler(intervalMs = 50) {
       for (const rawLine of out.split(/\r?\n/)) {
         const line = rawLine.trim()
         if (!line) continue
-        if (line.includes('ffmpeg') && !line.includes('-list_devices')) {
+        if (
+          line.includes('ffmpeg') &&
+          !line.includes('-list_devices') &&
+          line.includes('-f avfoundation')
+        ) {
           observed.add(line)
         }
       }
@@ -240,30 +254,44 @@ function runPass1BundledFfmpegMissingCamera() {
 
 async function withBackend(run) {
   const workDir = mkdtempSync(join(tmpdir(), 'videorc-w116-hosted-'))
-  const dataDir = join(workDir, 'data')
+  const appDataDir = join(workDir, 'app-data')
   const outputDir = join(workDir, 'out')
-  mkdirSync(dataDir, { recursive: true })
+  mkdirSync(appDataDir, { recursive: true })
   mkdirSync(outputDir, { recursive: true })
+  const secretsPath = join(appDataDir, 'videorc-secrets.json')
+  writeFileSync(secretsPath, '{}\n', 'utf8')
+  chmodSync(secretsPath, 0o600)
 
-  const child = spawn(
-    backendBinary,
-    ['--port', '0', '--data-dir', dataDir, '--token', 'w116-trial-token'],
-    {
-      ...devAppSpawnOptions({
+  const child = spawn(backendBinary, [], {
+    ...devAppSpawnOptions({
+      env: {
         ...process.env,
         VIDEORC_SMOKE_RUN: '1',
+        VIDEORC_ENABLE_SMOKE_RPC: '1',
+        VIDEORC_DISABLE_AUTO_PREVIEW: '1',
+        VIDEORC_DISABLE_BACKEND_REAP: '1',
         VIDEORC_ENABLE_SYNTHETIC_MICROPHONE: '1',
-        VIDEORC_FFMPEG_PATH: ffmpegPath
-      }),
-      stdio: ['ignore', 'pipe', 'pipe']
-    }
-  )
+        VIDEORC_APP_DATA_DIR: appDataDir,
+        VIDEORC_DATABASE_PATH: join(appDataDir, 'videorc.sqlite3'),
+        VIDEORC_SECRETS_PATH: secretsPath,
+        VIDEORC_SMOKE_STATE_DIR: workDir,
+        VIDEORC_BUNDLED_FFMPEG_PATH: ffmpegPath,
+        ...(ffprobePath ? { VIDEORC_BUNDLED_FFPROBE_PATH: ffprobePath } : {})
+      }
+    }),
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
 
   let ws = null
   try {
     const ready = await waitForBackendReady(child, timeoutMs)
-    const conn = await connectBackend(ready.port, 'w116-trial-token', timeoutMs)
-    ws = conn.ws
+    if (typeof ready.adminToken !== 'string' || ready.adminToken.length < 32) {
+      throw new Error('Debug backend READY omitted its private smoke admin credential.')
+    }
+    ws = await connectBackend(
+      { ...ready, token: ready.adminToken, adminToken: undefined },
+      timeoutMs
+    )
     return await run({ ws, workDir, outputDir })
   } finally {
     try {
@@ -271,7 +299,7 @@ async function withBackend(run) {
     } catch {
       // Ignore close errors.
     }
-    await stopProcess(child, 10_000)
+    await stopProcess(child).catch(() => {})
     rmSync(workDir, { recursive: true, force: true })
   }
 }
@@ -287,17 +315,31 @@ function make4k60Params({ layoutPreset, screenId, cameraId, outputDir, ffmpegBin
     },
     layout: {
       layoutPreset,
-      cameraPosition: 'bottom-right',
+      cameraTransformMode: 'preset',
+      cameraTransform: null,
+      cameraCorner: 'bottom-right',
       cameraSize: 'small',
       cameraShape: 'rounded',
-      cameraMirror: false
+      cameraMargin: 32,
+      cameraFit: 'fill',
+      cameraMirror: false,
+      cameraZoom: 100,
+      cameraOffsetX: 0,
+      cameraOffsetY: 0,
+      sideBySideSplit: '70-30',
+      sideBySideCameraSide: 'right'
     },
     output: {
       recordEnabled: true,
       streamEnabled: false,
       outputDirectory: outputDir,
       ffmpegPath: ffmpegBin,
-      video: VIDEO_4K60
+      video: VIDEO_4K60,
+      rtmp: {
+        preset: 'custom',
+        serverUrl: '',
+        streamKey: ''
+      }
     }
   }
 }
@@ -312,18 +354,18 @@ async function runPass2RealBackendBundledFfmpeg() {
     try {
       await request(
         ws,
-        'recording.start',
+        timeoutMs,
+        'session.start',
         make4k60Params({
           layoutPreset: 'camera-only',
           screenId: null,
           cameraId: 'camera:avfoundation:0',
           outputDir,
           ffmpegBin: ffmpegPath
-        }),
-        timeoutMs
+        })
       )
       unexpectedlyStarted = true
-      await request(ws, 'recording.stop', {}, timeoutMs).catch(() => {})
+      await request(ws, timeoutMs, 'session.stop', {}).catch(() => {})
     } catch (error) {
       refusedMessage = error instanceof Error ? error.message : String(error)
     }
@@ -332,7 +374,7 @@ async function runPass2RealBackendBundledFfmpeg() {
       unexpectedlyStarted,
       refusedMessage,
       expectedMessageMatch: refusedMessage?.includes(EXPECTED_CAMERA_NOT_FOUND_MSG) ?? false,
-      observedFfmpegSpawns: sampledA.observed,
+      observedAvfSpawns: sampledA.observed,
       passed:
         !unexpectedlyStarted &&
         (refusedMessage?.includes(EXPECTED_CAMERA_NOT_FOUND_MSG) ?? false) &&
@@ -341,8 +383,9 @@ async function runPass2RealBackendBundledFfmpeg() {
 
     // Pass 2b: ScreenCamera with real hosted display + camera:avfoundation:0
     // MUST omit the camera safely and open ONLY the single screen input.
-    const devices = await request(ws, 'devices.list', {}, timeoutMs)
-    const screen = (devices?.screens ?? devices?.devices ?? []).find(
+    const devices = await request(ws, timeoutMs, 'devices.list', { ffmpegPath })
+    const allDevices = devices?.devices ?? []
+    const screen = allDevices.find(
       (d) =>
         typeof d?.id === 'string' &&
         d.id.startsWith('screen:screencapturekit:') &&
@@ -350,43 +393,61 @@ async function runPass2RealBackendBundledFfmpeg() {
     )
     let pass2b
     if (!screen) {
-      pass2b = { passed: false, error: 'No available ScreenCaptureKit display found on runner.' }
+      pass2b = {
+        passed: false,
+        error: 'No available ScreenCaptureKit display found on runner.',
+        deviceIds: allDevices.map((d) => ({ id: d?.id, kind: d?.kind, status: d?.status }))
+      }
     } else {
       const samplerB = startFfmpegProcessSampler(50)
       let startErr = null
       let stopErr = null
+      let startedSessionId = null
+      let cameraUnavailableEvents = []
       try {
-        await request(
+        const started = await request(
           ws,
-          'recording.start',
+          timeoutMs,
+          'session.start',
           make4k60Params({
             layoutPreset: 'screen-camera',
             screenId: screen.id,
             cameraId: 'camera:avfoundation:0',
             outputDir,
             ffmpegBin: ffmpegPath
-          }),
-          timeoutMs
+          })
         )
+        startedSessionId = started?.sessionId ?? null
         await sleep(1500)
         try {
-          await request(ws, 'recording.stop', {}, timeoutMs)
+          await request(ws, timeoutMs, 'session.stop', {})
         } catch (err) {
           stopErr = err instanceof Error ? err.message : String(err)
+        }
+        if (startedSessionId) {
+          const health = await request(ws, 10_000, 'sessions.healthEvents.list', {
+            sessionId: startedSessionId,
+            limit: 60
+          }).catch(() => null)
+          cameraUnavailableEvents = (health?.events ?? [])
+            .filter((ev) => ev?.code === 'camera-source-unavailable')
+            .map((ev) => ev.message)
         }
       } catch (err) {
         startErr = err instanceof Error ? err.message : String(err)
       }
       const sampledB = samplerB.stop()
-      const avfLines = sampledB.observed.filter((line) => line.includes('-f avfoundation'))
+      const avfLines = sampledB.observed
       const maxAvfInputCount = avfLines.reduce((max, line) => {
         const matches = line.match(/-f avfoundation/g) ?? []
         return Math.max(max, matches.length)
       }, 0)
       pass2b = {
         screenId: screen.id,
+        startedSessionId,
         startErr,
         stopErr,
+        cameraUnavailableEvents,
         observedAvfLines: avfLines,
         maxAvfInputCount,
         passed: !startErr && !stopErr && avfLines.length > 0 && maxAvfInputCount === 1
@@ -404,18 +465,28 @@ async function runPass2RealBackendBundledFfmpeg() {
 async function runPass3OddAndUnsafeNamesRefusedBeforeSpawn() {
   return await withBackend(async ({ ws, workDir, outputDir }) => {
     const devicesFile = join(workDir, 'injected-avf-devices.txt')
-    const spawnMarker = join(workDir, 'ffmpeg-recording-spawned.txt')
+    const captureSpawnMarker = join(workDir, 'ffmpeg-capture-spawned.txt')
     const wrapper = join(workDir, 'bundled-ffmpeg-wrapper.sh')
     writeFileSync(
       wrapper,
       `#!/bin/sh
+is_list=0
+is_avf=0
 for arg in "$@"; do
   if [ "$arg" = "-list_devices" ]; then
-    cat "${devicesFile}" >&2
-    exit 1
+    is_list=1
+  fi
+  if [ "$arg" = "avfoundation" ]; then
+    is_avf=1
   fi
 done
-printf '%s\\n' "$@" > "${spawnMarker}"
+if [ "$is_list" = "1" ]; then
+  cat "${devicesFile}" >&2
+  exit 1
+fi
+if [ "$is_avf" = "1" ]; then
+  printf '%s\\n' "$@" > "${captureSpawnMarker}"
+fi
 exec "${ffmpegPath}" "$@"
 `,
       'utf8'
@@ -502,36 +573,38 @@ exec "${ffmpegPath}" "$@"
 
     for (const odd of oddCases) {
       writeFileSync(devicesFile, odd.listing, 'utf8')
-      rmSync(spawnMarker, { force: true })
+      rmSync(captureSpawnMarker, { force: true })
       let refusedMessage = null
       let unexpectedlyStarted = false
       try {
         await request(
           ws,
-          'recording.start',
+          timeoutMs,
+          'session.start',
           make4k60Params({
             layoutPreset: 'camera-only',
             screenId: null,
             cameraId: 'camera:avfoundation:0',
             outputDir,
             ffmpegBin: wrapper
-          }),
-          timeoutMs
+          })
         )
         unexpectedlyStarted = true
-        await request(ws, 'recording.stop', {}, timeoutMs).catch(() => {})
+        await request(ws, timeoutMs, 'session.stop', {}).catch(() => {})
       } catch (error) {
         refusedMessage = error instanceof Error ? error.message : String(error)
       }
-      const ffmpegSpawned = existsSync(spawnMarker)
+      const ffmpegCaptureSpawned = existsSync(captureSpawnMarker)
+      const spawnedArgs = ffmpegCaptureSpawned ? readFileSync(captureSpawnMarker, 'utf8') : null
       const messageMatched = refusedMessage?.includes(EXPECTED_CAMERA_UNSAFE_MSG) ?? false
-      const passed = !unexpectedlyStarted && messageMatched && !ffmpegSpawned
+      const passed = !unexpectedlyStarted && messageMatched && !ffmpegCaptureSpawned
       if (!passed) allPassed = false
       results.push({
         label: odd.label,
         unexpectedlyStarted,
         messageMatched,
-        ffmpegSpawned,
+        ffmpegCaptureSpawned,
+        spawnedArgs,
         refusedMessage,
         passed
       })

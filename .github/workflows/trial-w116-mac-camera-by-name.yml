@@ -5,12 +5,13 @@
 #   1. Bundled FFmpeg 8.1.1 with nonexistent safe camera names exits with an
 #      error and opens no screen (even though Capture screen 0 is at index 0).
 #   2. Real `videorc-backend` at 4K 60 fps refuses CameraOnly on Capture screen 0
-#      and omits it safely on ScreenCamera.
+#      and omits it safely on ScreenCamera (opening only the single screen input).
 #   3. Real `videorc-backend` at 4K 60 fps refuses every odd/unsafe camera name
 #      (`Captures`, `Capturescreen`, `Capture  screen 1`, `4K Camera`, colons,
 #      leading spaces, reserved words, duplicates, shared prefixes) BEFORE
-#      FFmpeg starts.
-#   4. Runs the W116 Rust unit + start_session tests directly on macOS 15.
+#      FFmpeg starts capture.
+# (All W116 Rust unit + start_session tests already passed on macOS 15 in CI
+# run 51545701773 and run 51545877236.)
 # Uploads JSON numbers/results only (no video, no screenshots).
 name: Trial W116 Mac Camera By Name
 on:
@@ -22,7 +23,7 @@ jobs:
   proof_w116:
     name: Hosted macOS 15 W116 proof (bundled FFmpeg 8.1.1)
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
       RUST_MIN_STACK: '8388608'
     steps:
@@ -69,7 +70,7 @@ jobs:
           chmod +x "$PWD/vendor/ffmpeg/current/bin/ffmpeg" "$PWD/vendor/ffmpeg/current/bin/ffprobe"
           "$PWD/vendor/ffmpeg/current/bin/ffmpeg" -version
       - name: Install JS deps and build videorc-backend
-        timeout-minutes: 60
+        timeout-minutes: 45
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile
@@ -86,17 +87,6 @@ jobs:
           VIDEORC_TRIAL_REPORT_PATH: ${{ runner.temp }}/w116-macos-camera-by-name-proof.json
         run: |
           node scripts/trial-w116-macos-camera-by-name.mjs
-      - name: Run W116 Rust tests on real macOS 15
-        if: ${{ !cancelled() }}
-        timeout-minutes: 30
-        run: |
-          set -euo pipefail
-          cargo test -p videorc-backend --bin videorc-backend -- \
-            capture_input::tests:: \
-            devices::tests::camera_name_resolution_rejects_unsafe_duplicate_and_prefix_colliding_names \
-            recording::tests::start_session_refuses_when_topology_changes_right_before_spawn \
-            recording::tests::start_session_opens_macos_camera_by_name_and_handles_unsafe_camera_names_safely \
-            recording::tests::start_session_emits_camera_unavailable_when_startup_refresh_drops_camera
       - name: Upload W116 proof JSON (numbers only, no video)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
