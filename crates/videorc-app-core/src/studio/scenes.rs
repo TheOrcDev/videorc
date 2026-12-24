@@ -171,12 +171,23 @@ pub(super) struct ScenesCore {
     pub(super) resolved: HashMap<String, SceneAppState>,
     /// The device list these answers and the main display were read from.
     devices_seen: Option<u64>,
+    /// `StudioConfig::name_main_display` off.
+    leave_unnamed: bool,
     /// Toasts the next publish posts.
     pub(super) notices: Vec<NoticeCommand>,
     /// A quiet write was staged that no flush has sent yet.
     unflushed: bool,
     /// Part 3b: the switch's memory (`requestLayoutTransaction`'s refs).
     pub(super) switch: SwitchCore,
+}
+
+impl ScenesCore {
+    pub(super) fn new(name_main_display: bool) -> Self {
+        Self {
+            leave_unnamed: !name_main_display,
+            ..Self::default()
+        }
+    }
 }
 
 /// `JSON.parse(localStorage.getItem(key))`, as `read` in `use-scenes.ts`.
@@ -240,7 +251,9 @@ impl Inner {
         if self.sources.devices_known && self.scenes.devices_seen != Some(revision) {
             self.scenes.devices_seen = Some(revision);
             self.scenes.resolved.clear();
-            if let Some(display) = main_display(&self.sources.devices.devices) {
+            if !self.scenes.leave_unnamed
+                && let Some(display) = main_display(&self.sources.devices.devices)
+            {
                 self.name_main_display(&display);
             }
         }

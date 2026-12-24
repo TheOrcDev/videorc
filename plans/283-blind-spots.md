@@ -79,6 +79,24 @@ wins where the text below still says otherwise.
 | 11  | Toggle and Peek shortcuts                                                                      | One shortcut, Peek                                                                    | The owner asked for a Peek key; the switch is in the Studio and ⌘K                                                                                                                                                                                                            |
 | 12  | A small `Camera` tag in the corner                                                             | None in v1                                                                            | Only cameras are outlined, so it would say nothing. B5 and B6 bring other kinds, and the tag with them                                                                                                                                                                        |
 
+**Changed by the owner on 2026-12-23**, after the first version: three choices
+where "Show for 3 seconds" was. This wins over rows 6 to 8 and everything below
+that says "only while recording or live".
+
+- **Turn on** keeps the outline on the screen until it is turned off, recording
+  or not. It is the switch that was there, with a wider meaning: one state, in
+  the Studio's toggle, the popover ("Turn off" while it is on) and ⌘K. It is
+  remembered: what stays until you turn it off should not be turned off by a
+  restart.
+- **Show 10 seconds** and **Show 3 seconds** show it for that long. They can't
+  turn off what is turned on. The optional key stays the 3 seconds.
+- The Preview rests on another page and no compositor runs then. A small
+  follower in the backend (4 Hz, only while it is on) keeps the place right.
+- FFmpeg's own grab of the screen can leave no window out. A session that needs
+  it (4K at 60 fps on a Mac) now waits for the app's word that the outline is
+  dark, and refuses to start without it. The outline comes back by itself after
+  that recording. Turned off by hand, it stays off.
+
 The PRs: the maths and its event (B1); the Mac outline with the Studio control
 (B2a and B2b in one, stacked on #3329); the Windows outline (B3).
 

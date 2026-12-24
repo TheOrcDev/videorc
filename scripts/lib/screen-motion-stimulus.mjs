@@ -101,7 +101,8 @@ export async function launchScreenMotionStimulus(options = {}) {
       teardownOptions: options.teardownOptions,
       freeze: options.freeze === true,
       level: options.level,
-      withoutMagenta: options.withoutMagenta === true
+      withoutMagenta: options.withoutMagenta === true,
+      clock: options.clock ?? null
     })
   }
 
@@ -236,11 +237,12 @@ async function launchNativeScreenMotionStimulus({
   teardownOptions,
   freeze = false,
   level,
-  withoutMagenta = false
+  withoutMagenta = false,
+  clock = null
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'videorc-screen-motion-'))
   const swiftPath = join(dir, 'stimulus.swift')
-  writeFileSync(swiftPath, nativeStimulusSwift(freeze, { level, withoutMagenta }), 'utf8')
+  writeFileSync(swiftPath, nativeStimulusSwift(freeze, { level, withoutMagenta, clock }), 'utf8')
 
   const child = spawn('swift', [swiftPath, String(x), String(y), String(width), String(height)], {
     detached: true,
@@ -879,17 +881,39 @@ const NOT_MAGENTA = 'calibratedRed: 1.0, green: 0.55, blue: 0.1'
 /**
  * The native picture's program. `level` (an NSWindow level) lets a window that
  * is being checked lie above it; the default covers everything.
- * `withoutMagenta` draws orange in its place.
+ * `withoutMagenta` draws orange in its place. `clock` draws the content clock
+ * (`CONTENT_CLOCK`'s cells) over everything, at that place in the window.
  */
-export function nativeStimulusSwift(freeze = false, { level, withoutMagenta = false } = {}) {
+export function nativeStimulusSwift(
+  freeze = false,
+  { level, withoutMagenta = false, clock = null } = {}
+) {
   const swift = nativeStimulusProgram(
     freeze,
-    Number.isInteger(level) ? `NSWindow.Level(rawValue: ${level})` : '.screenSaver'
+    Number.isInteger(level) ? `NSWindow.Level(rawValue: ${level})` : '.screenSaver',
+    clock
   )
   return withoutMagenta ? swift.replaceAll(MAGENTA, NOT_MAGENTA) : swift
 }
 
-function nativeStimulusProgram(freeze, level) {
+/** The wall time of each drawing, as `fixture-window.swift` writes it. */
+const clockSwift = ({ x0, x1, y0, y1, cells, dataBits, stepMs }) => `
+  private func drawClock(_ rect: NSRect) {
+    let now = Int64((Date().timeIntervalSince1970 * 1000).rounded())
+    let value = Int((now / ${stepMs}) & ${2 ** dataBits - 1})
+    var cells = [true, false]
+    for bit in stride(from: ${dataBits - 1}, through: 0, by: -1) { cells.append((value >> bit) & 1 == 1) }
+    cells.append(value.nonzeroBitCount % 2 == 1)
+    let cell = rect.width * ${x1 - x0} / ${cells}
+    for (index, on) in cells.enumerated() {
+      (on ? NSColor.white : NSColor.black).setFill()
+      NSRect(x: rect.width * ${x0} + CGFloat(index) * cell, y: rect.height * ${y0},
+        width: cell + 0.5, height: rect.height * ${y1 - y0}).fill()
+    }
+  }
+`
+
+function nativeStimulusProgram(freeze, level, clock) {
   return `import Cocoa
 
 let title = "Videorc Motion Stimulus"
@@ -920,9 +944,9 @@ final class StimulusView: NSView {
     drawTicker(rect)
     drawCounter(rect)
     drawCursor(rect)
-    drawColorPatches(rect)
+    drawColorPatches(rect)${clock ? '\n    drawClock(rect)' : ''}
   }
-
+${clock ? clockSwift(clock) : ''}
   private func drawBackgroundStripes(_ rect: NSRect) {
     NSColor.white.withAlphaComponent(0.75).setFill()
     NSBezierPath(rect: NSRect(x: rect.width * 0.11, y: 0, width: max(8, rect.width * 0.012), height: rect.height)).fill()
@@ -1052,6 +1076,7 @@ window.contentView = view
 window.isFloatingPanel = true
 window.hidesOnDeactivate = false
 window.level = ${level}
+${freeze ? '// With a shadow, macOS sends a captured window again and again, unchanged.\nwindow.hasShadow = false' : ''}
 window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 let targetScreen = NSScreen.screens.first { screen in
   let convertedTopY = screen.frame.maxY - yValue

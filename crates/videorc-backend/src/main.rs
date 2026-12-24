@@ -6646,6 +6646,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "test.focusZoom.pointer"
         // Plan 283: whether the app wants to hear what the camera covers.
         | "blindSpots.set"
+        | "blindSpots.cleared"
         // Plan 274 S1: Point's settings, the Point here key, the clear, and
         // the debug utterance.
         | "point.set"
@@ -7260,7 +7261,13 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         // emits it; neither reads or changes what a stateful command owns,
         // so neither waits behind one. A newer publish supersedes an older
         // one that is still queued.
-        "remote.surface.publish" | "agent.surface.publish" | "remote.lan.notes.publish" => {
+        //
+        // Plan 283: a session.start may itself be waiting for
+        // `blindSpots.cleared`, so behind it the word would never arrive.
+        "remote.surface.publish"
+        | "agent.surface.publish"
+        | "remote.lan.notes.publish"
+        | "blindSpots.cleared" => {
             Some(WebSocketIsolatedCommandLaneKind::SurfacePublish)
         }
         "cloud.speech.audio" | "cloud.speech.guests.audio" => {
@@ -16441,6 +16448,9 @@ async fn handle_text_message_with_role(
             match serde_json::from_value::<protocol::SceneConfigParams>(command.params) {
                 Ok(params) => {
                     let scene = scene_from_capture_config(params.clone());
+                    if let Some(video) = params.video.as_ref() {
+                        state.blind_spots.canvas_is((video.width, video.height));
+                    }
                     match live_layout::commit_idle_scene_with_layout(
                         state,
                         &scene,
@@ -16635,6 +16645,17 @@ async fn handle_text_message_with_role(
                     command.id,
                     compositor::blind_spots::set(state, params.enabled),
                 ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "blindSpots.cleared" => {
+            match serde_json::from_value::<protocol::BlindSpotsClearedParams>(command.params) {
+                Ok(params) => {
+                    state.blind_spots.cleared(params.hold);
+                    ServerResponse::ok(command.id, serde_json::json!({}))
+                }
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }
@@ -26943,6 +26964,85 @@ mod tests {
             ["session.start", "sessions.rename"],
             "the ordered control must run only after session.start released the lane: {observed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_blind_spots_answer_reaches_the_session_start_that_waits_for_it() {
+        // Plan 283: found on a hosted Mac. Behind the running session.start on
+        // the ordered lane, the app's answer came too late every time, and a
+        // 4K 60 recording was refused whenever Blind spots was on.
+        let handler: WebSocketCommandHandler = std::sync::Arc::new(|state, text| {
+            Box::pin(async move {
+                let command: ClientCommand = serde_json::from_str(&text).unwrap();
+                match command.method.as_str() {
+                    "session.start" => {
+                        match compositor::blind_spots::hold_for_display_grab(&state).await {
+                            Ok(_grab) => ServerResponse::ok(command.id, json!({})),
+                            Err(error) => {
+                                ServerResponse::error(command.id, "refused", error.to_string())
+                            }
+                        }
+                    }
+                    _ => {
+                        let hold = command.params["hold"].as_u64().unwrap() as u32;
+                        state.blind_spots.cleared(hold);
+                        ServerResponse::ok(command.id, json!({}))
+                    }
+                }
+            })
+        });
+        let (command_tx, command_rx) = mpsc::channel(WEBSOCKET_COMMAND_QUEUE_CAPACITY);
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(WEBSOCKET_RELIABLE_QUEUE_CAPACITY);
+        let transport = std::sync::Arc::new(WebSocketTransportMetrics::default());
+        let connection = transport.register_connection();
+        let command_metrics = connection.incoming_command_queue;
+        let (pressure_tx, _pressure_rx) = mpsc::channel(1);
+        let state = test_state();
+        state.blind_spots.set(true);
+        let dispatcher = tokio::spawn(run_websocket_command_dispatcher(
+            state.clone(),
+            command_rx,
+            command_metrics.clone(),
+            outgoing_tx,
+            connection.reliable_response_queue,
+            WebSocketSlowPressureSignal::new(pressure_tx, transport.clone()),
+            handler,
+        ));
+
+        let start = json!({ "id": "start", "method": "session.start", "params": {} });
+        send_test_websocket_command(&state, &command_tx, &command_metrics, start.to_string()).await;
+        // What the app is told, and answers.
+        let hold = timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(hold) = state.blind_spots.set(true).0.hold {
+                    break hold;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("session.start holds");
+        let cleared =
+            json!({ "id": "cleared", "method": "blindSpots.cleared", "params": { "hold": hold } });
+        send_test_websocket_command(&state, &command_tx, &command_metrics, cleared.to_string())
+            .await;
+
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let answer = timeout(Duration::from_secs(5), outgoing_rx.recv())
+                .await
+                .expect("an answer in time")
+                .expect("open");
+            let Message::Text(answer) = answer else {
+                panic!("not text: {answer:?}");
+            };
+            answers.push(serde_json::from_str::<serde_json::Value>(&answer).unwrap());
+        }
+        assert_eq!(answers[0]["id"], "cleared", "{answers:?}");
+        assert_eq!(answers[1]["id"], "start", "{answers:?}");
+        assert_eq!(answers[1]["ok"], true, "{answers:?}");
+        drop(command_tx);
+        dispatcher.await.unwrap();
     }
 
     #[tokio::test]

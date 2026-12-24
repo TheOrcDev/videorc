@@ -422,6 +422,11 @@ pub struct StudioConfig {
     /// Off by default; the app turns it on where a display needs no OS
     /// grant (Windows).
     pub allow_default_screen: bool,
+    /// A new user's scenes show the main display once the device list has
+    /// named it. Off only for a check that must never look at a real screen
+    /// ([`crate::smoke::fixture_devices::NO_DISPLAY_ENV`]): a scene's card
+    /// takes a picture of the display the scene names.
+    pub name_main_display: bool,
 }
 
 impl Default for StudioConfig {
@@ -435,6 +440,7 @@ impl Default for StudioConfig {
             app_version: None,
             withhold_device_defaults: true,
             allow_default_screen: false,
+            name_main_display: true,
         }
     }
 }
@@ -1535,7 +1541,7 @@ impl<B: StudioBackend> Studio<B> {
             notices: SessionNotices::new(),
             latency: latency::LatencyTracker::new(),
             stop_question_target: None,
-            scenes: scenes::ScenesCore::default(),
+            scenes: scenes::ScenesCore::new(config.name_main_display),
             live_sources: live_sources::LiveSources::default(),
             #[cfg(debug_assertions)]
             smoke_live_sources_override: None,

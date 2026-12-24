@@ -2,29 +2,30 @@
 //! lit only while the running capture is known to leave it out, and goes dark
 //! the moment that stops being known.
 //!
-//! - **Switch on:** the backend says where, and the platform's window is up
-//!   but clear, also while a capture restarts. A window that joins the capture
-//!   filter mid-recording holds the picture for a moment (`protected_windows`
-//!   in the backend); one that joined before Record never does.
-//! - **Recording or live, or Peek:** lit, once the exclusion has held for
-//!   [`SETTLE`].
-//! - **Switch off:** nothing exists: no window, no timer, no backend work.
+//! - **Turned on:** on the screen until it is turned off, recording or not,
+//!   once the exclusion has held for [`SETTLE`]. The platform's window stays
+//!   up, clear, while a capture restarts: one that joins the capture filter
+//!   mid-recording holds the picture for a moment (`protected_windows` in the
+//!   backend); one that joined before Record never does.
+//! - **A look** ([`LOOK_SHORT`], [`LOOK_LONG`]): the same, for its time. It
+//!   ends itself and never what was turned on.
+//! - **Off:** nothing exists: no window, no timer, no backend work.
 
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::{BlindSpot, BlindSpotsStatus};
-use crate::desktop::capture_state::MainCaptureState;
 
 /// How long the capture must have left the window out before it lights:
 /// longer than a frame from an older filter can take to arrive
 /// (`FILTER_SETTLE` in the backend's `protected_windows`).
 pub const SETTLE: Duration = Duration::from_millis(150);
-/// How long Peek shows the outline.
-pub const PEEK: Duration = Duration::from_secs(3);
-/// How long Peek waits for the outline to be ready before it gives up.
-pub const PEEK_WAIT: Duration = Duration::from_secs(2);
+/// How long the two looks show the outline.
+pub const LOOK_SHORT: Duration = Duration::from_secs(3);
+pub const LOOK_LONG: Duration = Duration::from_secs(10);
+/// How long a look waits for the outline to be ready before it gives up.
+pub const LOOK_WAIT: Duration = Duration::from_secs(2);
 
 /// What the app knows of the running screen capture (`preview.screen.status`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -81,25 +82,25 @@ pub struct Plan {
     pub lit: bool,
 }
 
+/// Shown for a moment, whatever the switch says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Peek {
-    /// Asked for, and not lit yet.
-    Waiting {
-        until: Instant,
-    },
-    Showing {
-        until: Instant,
-    },
+struct Look {
+    /// When it is over: once lit, after its time; before, when it gives up.
+    until: Instant,
+    /// Its time, until it is lit.
+    waiting: Option<Duration>,
 }
 
 #[derive(Debug, Default)]
 pub struct Model {
     on: bool,
-    session: bool,
     capture: CaptureView,
+    /// The scene on stream shows a screen or a window. A capture can outlive
+    /// that: it runs on after Screen is set to Off, or under Camera only.
+    scene_shows_screen: bool,
     window: WindowView,
     status: BlindSpotsStatus,
-    peek: Option<Peek>,
+    look: Option<Look>,
     /// Since when this very capture has been known to leave this very window
     /// out.
     left_out: Option<(Instant, Proof)>,
@@ -128,7 +129,7 @@ impl Model {
 
     /// Whether the outline would show now but for the exclusion settling.
     pub fn wanted(&self) -> bool {
-        self.peek.is_some() || (self.on && self.session)
+        self.on || self.look.is_some()
     }
 
     pub fn capture(&self) -> &CaptureView {
@@ -142,19 +143,28 @@ impl Model {
     pub fn set_on(&mut self, on: bool) {
         self.on = on;
         if !on {
-            self.peek = None;
+            self.look = None;
         }
-    }
-
-    pub fn set_session(&mut self, state: MainCaptureState) {
-        self.session = matches!(
-            state,
-            MainCaptureState::Recording | MainCaptureState::Streaming
-        );
     }
 
     pub fn set_capture(&mut self, capture: CaptureView) {
         self.capture = capture;
+    }
+
+    pub fn set_scene_shows_screen(&mut self, shows: bool) {
+        self.scene_shows_screen = shows;
+    }
+
+    /// Viewers see a screen, so a camera can cover part of it. Only what the
+    /// control offers and says asks this; when the outline lights is
+    /// [`Self::plan`]'s, from the capture and the backend's spots alone.
+    pub fn has_screen(&self) -> bool {
+        self.capture.live && self.scene_shows_screen
+    }
+
+    /// A look would show something the switch doesn't already.
+    pub fn can_look(&self) -> bool {
+        self.has_screen() && !self.on
     }
 
     pub fn set_window(&mut self, window: WindowView) {
@@ -165,10 +175,11 @@ impl Model {
         self.status = status;
     }
 
-    /// Show it for a moment, recording or not, switch on or off.
-    pub fn peek(&mut self, now: Instant) {
-        self.peek = Some(Peek::Waiting {
-            until: now + PEEK_WAIT,
+    /// Show it for `time`, recording or not. A newer look replaces an older.
+    pub fn look(&mut self, time: Duration, now: Instant) {
+        self.look = Some(Look {
+            until: now + LOOK_WAIT,
+            waiting: Some(time),
         });
     }
 
@@ -187,14 +198,8 @@ impl Model {
 
     /// Bring everything in line with `now`; what should exist.
     pub fn plan(&mut self, now: Instant) -> Plan {
-        let over = |until: Instant| now >= until;
-        if match self.peek {
-            Some(Peek::Waiting { until } | Peek::Showing { until }) => over(until),
-            None => false,
-        } {
-            self.peek = None;
-        }
-        let up = self.on || self.peek.is_some();
+        self.look = self.look.filter(|look| now < look.until);
+        let up = self.wanted();
         if !up {
             self.status = BlindSpotsStatus::default();
         }
@@ -217,25 +222,26 @@ impl Model {
             .left_out
             .as_ref()
             .is_some_and(|(since, _)| now.saturating_duration_since(*since) >= SETTLE);
-        let lit = settled && self.wanted() && !spots.is_empty();
-        if lit && matches!(self.peek, Some(Peek::Waiting { .. })) {
-            self.peek = Some(Peek::Showing { until: now + PEEK });
+        // A session grabs the screen without a filter: nothing vouches for it.
+        let lit = settled && !spots.is_empty() && self.status.hold.is_none();
+        if lit
+            && let Some(look) = self.look.as_mut()
+            && let Some(time) = look.waiting.take()
+        {
+            look.until = now + time;
         }
         Plan { up, spots, lit }
     }
 
     /// When time alone changes the plan; `None` runs no timer.
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
-        let peek = match self.peek {
-            Some(Peek::Waiting { until } | Peek::Showing { until }) => Some(until),
-            None => None,
-        };
+        let look = self.look.map(|look| look.until);
         let settles = self
             .left_out
             .as_ref()
             .map(|(since, _)| *since + SETTLE)
-            .filter(|at| *at > now && self.wanted());
-        peek.into_iter().chain(settles).min()
+            .filter(|at| *at > now);
+        look.into_iter().chain(settles).min()
     }
 }
 
@@ -272,6 +278,7 @@ mod tests {
                 covered: rect,
                 shape: BlindSpotShape::Rectangle,
             }],
+            hold: None,
         }
     }
 
@@ -282,10 +289,9 @@ mod tests {
         }
     }
 
-    /// Recording, excluded and settled: the outline shows at the answer's time.
-    fn recording(start: Instant) -> Model {
+    /// Turned on and excluded since `start`: it shows once that settled.
+    fn turned_on(start: Instant) -> Model {
         let mut model = Model::new(true);
-        model.set_session(MainCaptureState::Recording);
         model.set_capture(capture(&[WINDOW]));
         model.set_window(mac());
         model.set_status(status(SCREEN));
@@ -297,7 +303,6 @@ mod tests {
     fn off_nothing_exists() {
         let now = Instant::now();
         let mut model = Model::new(false);
-        model.set_session(MainCaptureState::Streaming);
         model.set_capture(capture(&[WINDOW]));
         model.set_window(mac());
         model.set_status(status(SCREEN));
@@ -306,23 +311,77 @@ mod tests {
     }
 
     #[test]
-    fn idle_the_window_is_up_and_clear_with_no_timer() {
+    fn turned_on_it_stays_for_hours_with_no_timer() {
         let now = Instant::now();
-        let mut model = recording(now);
-        model.set_session(MainCaptureState::Idle);
-        let plan = model.plan(now + SETTLE);
-        assert!(plan.up && !plan.lit);
-        assert_eq!(plan.spots.len(), 1);
-        assert_eq!(model.deadline(now + SETTLE), None);
-        // Then Record lights it at once: the exclusion settled long ago.
-        model.set_session(MainCaptureState::Recording);
+        let mut model = turned_on(now);
         assert!(model.plan(now + SETTLE).lit);
+        let hours = now + Duration::from_secs(5 * 60 * 60);
+        assert!(model.plan(hours).lit);
+        assert_eq!(model.deadline(hours), None);
+        model.set_on(false);
+        assert_eq!(model.plan(hours), Plan::default());
+    }
+
+    /// The owner's rule: a look never turns off what was turned on.
+    #[test]
+    fn a_look_ends_itself_and_nothing_else() {
+        let now = Instant::now();
+        for time in [LOOK_SHORT, LOOK_LONG] {
+            let mut model = turned_on(now);
+            let lit = now + SETTLE;
+            assert!(model.plan(lit).lit);
+            model.look(time, lit);
+            assert!(model.plan(lit).lit, "no blink");
+            assert!(model.plan(lit + time).lit, "still on when it ends");
+            assert_eq!(model.deadline(lit + time), None);
+            // Turned on during a look, it outlives it too.
+            let mut late = turned_on(now);
+            late.set_on(false);
+            late.look(time, lit);
+            late.plan(lit);
+            late.set_on(true);
+            assert!(late.plan(lit + SETTLE + time).lit);
+            // Turned off during one, both go at once.
+            model.look(time, lit);
+            model.set_on(false);
+            assert_eq!(model.plan(lit), Plan::default());
+        }
+    }
+
+    #[test]
+    fn a_look_is_offered_only_while_viewers_see_a_screen() {
+        let mut model = Model::new(false);
+        assert!(!model.can_look(), "nothing is known yet");
+        model.set_capture(capture(&[]));
+        assert!(!model.can_look(), "it runs on, but no scene shows it");
+        model.set_scene_shows_screen(true);
+        assert!(model.can_look());
+        model.set_on(true);
+        assert!(!model.can_look(), "it is on anyway");
+        model.set_on(false);
+        model.set_capture(CaptureView::of(None));
+        assert!(!model.can_look(), "no capture");
+    }
+
+    #[test]
+    fn a_newer_look_replaces_the_older() {
+        let now = Instant::now();
+        let mut model = turned_on(now);
+        model.set_on(false);
+        model.look(LOOK_LONG, now);
+        model.plan(now);
+        let lit = now + SETTLE;
+        assert!(model.plan(lit).lit);
+        let again = lit + Duration::from_secs(1);
+        model.look(LOOK_SHORT, again);
+        assert!(model.plan(again).lit, "no blink");
+        assert_eq!(model.plan(again + LOOK_SHORT), Plan::default());
     }
 
     #[test]
     fn it_lights_only_after_the_exclusion_has_held() {
         let now = Instant::now();
-        let mut model = recording(now);
+        let mut model = turned_on(now);
         assert!(!model.plan(now).lit);
         assert_eq!(model.deadline(now), Some(now + SETTLE));
         assert!(!model.plan(now + SETTLE - Duration::from_millis(1)).lit);
@@ -335,7 +394,7 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_secs(9);
         let dark = |name: &str, change: &dyn Fn(&mut Model)| {
-            let mut model = recording(now);
+            let mut model = turned_on(now);
             assert!(model.plan(now + SETTLE).lit);
             change(&mut model);
             assert!(!model.plan(now + SETTLE).lit, "{name}, at once");
@@ -373,8 +432,11 @@ mod tests {
                 ..status(SCREEN)
             });
         });
-        dark("the session over", &|m| {
-            m.set_session(MainCaptureState::Stopping);
+        dark("a session that can't leave it out", &|m| {
+            m.set_status(BlindSpotsStatus {
+                hold: Some(1),
+                ..status(SCREEN)
+            });
         });
         dark("switched off", &|m| m.set_on(false));
     }
@@ -383,7 +445,7 @@ mod tests {
     #[test]
     fn a_capture_that_restarts_keeps_the_window() {
         let now = Instant::now();
-        let mut model = recording(now);
+        let mut model = turned_on(now);
         assert!(model.plan(now + SETTLE).lit);
         model.set_capture(CaptureView::of(None));
         let between = model.plan(now + SETTLE);
@@ -393,7 +455,7 @@ mod tests {
     #[test]
     fn a_lost_exclusion_settles_again_from_the_start() {
         let now = Instant::now();
-        let mut model = recording(now);
+        let mut model = turned_on(now);
         assert!(model.plan(now + SETTLE).lit);
         let lost = now + SETTLE + Duration::from_secs(1);
         model.set_capture(capture(&[]));
@@ -432,7 +494,7 @@ mod tests {
             }),
         ];
         for (name, change) in changes {
-            let mut model = recording(now);
+            let mut model = turned_on(now);
             assert!(model.plan(now + SETTLE).lit);
             let at = now + Duration::from_secs(1);
             change(&mut model);
@@ -445,7 +507,7 @@ mod tests {
     #[test]
     fn a_window_nobody_can_name_is_never_lit() {
         let now = Instant::now();
-        let mut model = recording(now);
+        let mut model = turned_on(now);
         model.set_capture(CaptureView {
             one_window: true,
             ..capture(&[])
@@ -458,14 +520,14 @@ mod tests {
     #[test]
     fn a_window_capture_and_windows_need_no_filter() {
         let now = Instant::now();
-        let mut one_window = recording(now);
+        let mut one_window = turned_on(now);
         one_window.set_capture(CaptureView {
             one_window: true,
             ..capture(&[])
         });
         one_window.plan(now);
         assert!(one_window.plan(now + SETTLE).lit);
-        let mut windows = recording(now);
+        let mut windows = turned_on(now);
         windows.set_capture(capture(&[]));
         windows.set_window(WindowView {
             number: None,
@@ -476,11 +538,17 @@ mod tests {
     }
 
     #[test]
-    fn peek_shows_for_its_time_even_with_the_switch_off() {
+    fn a_look_shows_for_its_time_and_goes_by_itself() {
+        for time in [LOOK_SHORT, LOOK_LONG] {
+            looks_for(time);
+        }
+    }
+
+    fn looks_for(time: Duration) {
         let now = Instant::now();
         let mut model = Model::new(false);
         model.set_capture(capture(&[]));
-        model.peek(now);
+        model.look(time, now);
         let asked = model.plan(now);
         assert!(asked.up && !asked.lit);
         // The window came up, the backend answered, the filter took it.
@@ -491,26 +559,21 @@ mod tests {
         model.plan(ready);
         let shown = ready + SETTLE;
         assert!(model.plan(shown).lit);
-        assert!(model.plan(shown + PEEK - Duration::from_millis(1)).lit);
-        assert_eq!(model.deadline(shown), Some(shown + PEEK));
-        assert_eq!(model.plan(shown + PEEK), Plan::default());
-        assert_eq!(model.deadline(shown + PEEK), None);
+        assert!(model.plan(shown + time - Duration::from_millis(1)).lit);
+        assert_eq!(model.deadline(shown), Some(shown + time));
+        assert_eq!(model.plan(shown + time), Plan::default());
+        assert_eq!(model.deadline(shown + time), None);
     }
 
     #[test]
-    fn a_peek_that_cannot_show_gives_up() {
+    fn a_look_that_cannot_show_gives_up() {
         let now = Instant::now();
         let mut model = Model::new(false);
         model.set_capture(capture(&[]));
         model.set_window(mac());
-        model.peek(now);
+        model.look(LOOK_LONG, now);
         model.set_status(status(SCREEN));
         assert!(!model.plan(now + Duration::from_secs(1)).lit);
-        assert_eq!(model.plan(now + PEEK_WAIT), Plan::default());
-        // One in the middle of a recording leaves the outline as it was.
-        let mut recording = recording(now);
-        recording.peek(now);
-        assert!(recording.plan(now + SETTLE).lit);
-        assert!(recording.plan(now + SETTLE + PEEK).lit);
+        assert_eq!(model.plan(now + LOOK_WAIT), Plan::default());
     }
 }

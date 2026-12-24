@@ -242,13 +242,13 @@ a scene without a screen end it. Plan 269.
 _Avoid_: magnifier, spotlight, zoom to cursor, punch-in
 
 **Blind spots**:
-The outline Videorc draws on the streamer's own screen, while recording or
-live, of the part their camera covers in the viewers' picture, so nothing they
+The outline Videorc draws on the streamer's own screen, recording or not, of
+the part their camera covers in the viewers' picture, so nothing they
 want seen ends up under it. Viewers never see the outline: it is never in
-Videorc's own capture. Off until turned on under the Preview, and remembered.
-"Show for 3 seconds" shows it at any time; its key is unset until chosen in
-Settings → Shortcuts. It is a guide and promises nothing about privacy. Plan
-283.
+Videorc's own capture. Turned on under the Preview it stays until turned off,
+also after a restart; it starts off. "Show 10 seconds" and "Show 3 seconds" show
+it for a moment instead; the 3 seconds have a key, unset until chosen in
+Settings → Shortcuts. It is a guide and promises nothing about privacy. Plan 283.
 _Avoid_: safe area, camera guide, mask, protected zone
 
 **Point mark**:

@@ -53,8 +53,10 @@ struct Panel {
 impl Drop for Panel {
     /// However it goes (switched off, the app quitting), never left behind.
     fn drop(&mut self) {
+        self.dim();
         self.window.orderOut(None);
         self.window.close();
+        CATransaction::flush();
     }
 }
 
@@ -67,6 +69,16 @@ fn primary_height(mtm: MainThreadMarker) -> Option<f64> {
 }
 
 impl Panel {
+    /// Dark, and out to the window server now, not at the end of this turn: a
+    /// session's own grab of the screen may be waiting for it.
+    fn dim(&self) {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.lines.setOpacity(0.0);
+        CATransaction::commit();
+        CATransaction::flush();
+    }
+
     fn build(mtm: MainThreadMarker, frame: NSRect, readable: bool) -> Self {
         let window = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
@@ -245,15 +257,6 @@ impl MacPresenter {
             readable,
         }
     }
-
-    fn clear(&self) {
-        if let Some(panel) = &self.panel {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            panel.lines.setOpacity(0.0);
-            CATransaction::commit();
-        }
-    }
 }
 
 impl Presenter for MacPresenter {
@@ -264,8 +267,9 @@ impl Presenter for MacPresenter {
             // Nothing is covered: the panel stays up where it was, clear, or
             // comes up in the main screen's corner, so that it is in the
             // capture's filter before a recording starts.
-            self.clear();
-            if self.panel.is_none() {
+            if let Some(panel) = &self.panel {
+                panel.dim();
+            } else {
                 let panel = Panel::build(mtm, ns_rect(WAITING), self.readable);
                 panel.window.orderFrontRegardless();
                 self.panel = Some(panel);
@@ -277,12 +281,12 @@ impl Presenter for MacPresenter {
         let panel = self
             .panel
             .get_or_insert_with(|| Panel::build(mtm, frame, readable));
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
         if !lit {
             // Dark first, whatever follows.
-            panel.lines.setOpacity(0.0);
+            panel.dim();
         }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
         if panel.window.frame() != frame {
             // Borderless: AppKit doesn't keep it below the menu bar.
             panel.window.setFrame_display(frame, true);

@@ -1478,6 +1478,14 @@ pub struct BlindSpotsParams {
     pub enabled: bool,
 }
 
+/// `blindSpots.cleared`: the outline is dark, as [`BlindSpotsStatus::hold`]
+/// asked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BlindSpotsClearedParams {
+    pub hold: u32,
+}
+
 /// A rectangle on the real desktop, top-left origin: global points on macOS
 /// (as `CGDisplayBounds`), physical pixels of the virtual screen on Windows.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -1526,6 +1534,11 @@ pub struct BlindSpotsStatus {
     pub source_id: Option<String>,
     #[serde(default)]
     pub spots: Vec<BlindSpot>,
+    /// A session starts, or runs, whose own grab of the screen can't leave
+    /// the outline out. No outline may show, and the session waits until the
+    /// app has answered `blindSpots.cleared` with this number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<u32>,
 }
 
 /// Plan 274 (Point): how a Point mark looks. Circle is the default (D3);
