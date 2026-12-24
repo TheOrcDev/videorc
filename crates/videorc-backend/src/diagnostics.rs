@@ -2905,7 +2905,8 @@ fn list_windows_processes() -> Result<Vec<(u32, u32, String)>, String> {
 }
 
 /// `None` when this Windows does not have the basic list, or it could not be
-/// read this time.
+/// read this time. A list that is not the documented one, or leaves this
+/// process out, is not asked for again.
 #[cfg(target_os = "windows")]
 fn list_windows_processes_basic() -> Option<Vec<(u32, u32, String)>> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2918,9 +2919,12 @@ fn list_windows_processes_basic() -> Option<Vec<(u32, u32, String)>> {
 
     const SYSTEM_BASIC_PROCESS_INFORMATION: SYSTEM_INFORMATION_CLASS =
         SYSTEM_INFORMATION_CLASS(252);
+    /// Room for some 100,000 processes: a larger answer is not a real one.
+    const MAX_WORDS: usize = 16 * 1024 * 1024 / 8;
     static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
-    if UNSUPPORTED.load(Ordering::Relaxed) {
+    // The parser reads the 64-bit layout.
+    if usize::BITS != 64 || UNSUPPORTED.load(Ordering::Relaxed) {
         return None;
     }
     // Eight-byte words, because the entries hold pointers.
@@ -2940,7 +2944,11 @@ fn list_windows_processes_basic() -> Option<Vec<(u32, u32, String)>> {
             )
         };
         if status == STATUS_INFO_LENGTH_MISMATCH {
-            words.resize(words.len().max(written as usize / 8) + 2 * 1024, 0);
+            let wanted = words.len().max(written as usize / 8) + 2 * 1024;
+            if wanted > MAX_WORDS {
+                return None;
+            }
+            words.resize(wanted, 0);
             continue;
         }
         if status == STATUS_INVALID_INFO_CLASS || status == STATUS_NOT_IMPLEMENTED {
@@ -2953,7 +2961,13 @@ fn list_windows_processes_basic() -> Option<Vec<(u32, u32, String)>> {
         let bytes = unsafe {
             std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), capacity.min(written) as usize)
         };
-        return parse_basic_processes(bytes, words.as_ptr() as u64);
+        let own_pid = std::process::id();
+        let listed = parse_basic_processes(bytes, words.as_ptr() as u64)
+            .filter(|listed| listed.iter().any(|(pid, _, _)| *pid == own_pid));
+        if listed.is_none() {
+            UNSUPPORTED.store(true, Ordering::Relaxed);
+        }
+        return listed;
     }
     None
 }
@@ -2973,6 +2987,9 @@ fn parse_basic_processes(list: &[u8], base: u64) -> Option<Vec<(u32, u32, String
         };
         let next = u32::from_ne_bytes(entry[..4].try_into().expect("four bytes")) as usize;
         let name_len = usize::from(u16::from_ne_bytes([entry[32], entry[33]]));
+        if name_len % 2 != 0 {
+            return None;
+        }
         // The idle process has no name.
         let name = if name_len == 0 {
             String::new()
@@ -3545,6 +3562,10 @@ mod tests {
         assert_eq!(parse_basic_processes(&list[..150], base), None);
         assert_eq!(parse_basic_processes(&list, base + 0x1000), None);
         assert_eq!(parse_basic_processes(&list, base - 0x1000), None);
+        // Names are UTF-16: an odd length is not one.
+        let mut odd = list.clone();
+        odd[48 + 32] -= 1;
+        assert_eq!(parse_basic_processes(&odd, base), None);
         let mut wild = list.clone();
         wild[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
         assert_eq!(parse_basic_processes(&wild, base), None);
