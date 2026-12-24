@@ -1,7 +1,8 @@
 //! Chat rows and their menus (P966–P969, P1268): ManagerRow chrome, the ⋯
 //! menu from `pane::row_menu`, and the person right-click menu (About /
 //! Same person / Mark as bot). A click on the row and ⋯ Highlight put the
-//! message on stream; Remove from chat runs the Studio's moderation request
+//! message on stream; a right-click on a link in the words opens the link's
+//! own menu (Open link / Copy link) instead of the person's. Remove from chat runs the Studio's moderation request
 //! after the 3 s Undo toast.
 
 use std::collections::HashMap;
@@ -16,8 +17,9 @@ use videorc_app_core::chat::highlight::{
     RowHighlight, RowPhase, RowSurface, StatusChip, row_surface,
 };
 use videorc_app_core::chat::model::{LiveChatMessage, LiveChatProviderState};
+use videorc_app_core::stream_manager::links::ChatLink;
 use videorc_app_core::stream_manager::pane::{
-    RowAction, RowMenuInputs, copy_text, row_menu, row_menu_label,
+    self, RowAction, RowMenuInputs, copy_text, row_menu, row_menu_label,
 };
 use videorc_app_core::stream_manager::removal::{
     ModerationOperation, remove_from_chat_available, remove_from_chat_blocked_reason,
@@ -178,7 +180,14 @@ pub(super) fn chat_row(
         .collect();
 
     let author = view.row.author.clone();
-    let body = row_body(&view, &message.platform, live, pictures, painted_images);
+    let body = row_body(
+        &view,
+        &message.platform,
+        live,
+        pictures,
+        painted_images,
+        callbacks,
+    );
     let message_id = message.id.clone();
     let on_select = callbacks.on_select.clone();
     let on_highlight = callbacks.on_highlight.clone();
@@ -279,6 +288,28 @@ fn person_menu(target: PersonCardTarget, on_person: OnPerson, on_mark_as_bot: On
         }))
 }
 
+/// A link's own menu (`comment-row.tsx`'s `ChatLink`, plan 151 D10): where
+/// it goes, then Open link and Copy link. A right-click on the link opens
+/// this one and never the row's person menu; a left click stays the row's.
+fn link_menu(link: &ChatLink, callbacks: &RowCallbacks) -> Menu {
+    let open = callbacks.on_open_link.clone();
+    let copy = callbacks.on_copy.clone();
+    let open_href = link.href.clone();
+    let copy_href = link.href.clone();
+    Menu::new()
+        .label(link.host.clone())
+        .item(
+            MenuItem::new(pane::copy::OPEN_LINK)
+                .icon(|color| icon(menu_icon("external-link"), 14., color))
+                .on_select(move |window, cx| open(open_href.clone(), window, cx)),
+        )
+        .item(
+            MenuItem::new(pane::copy::COPY_LINK)
+                .icon(|color| icon(menu_icon("copy"), 14., color))
+                .on_select(move |window, cx| copy(copy_href.clone(), true, window, cx)),
+        )
+}
+
 /// `CohostMarks`' flag chip (`comment-row.tsx`): the flag's kind in a
 /// badge, destructive when high and outlined otherwise, its reason on hover,
 /// and a suggested action's words beside it. Only flags reach the rows.
@@ -325,7 +356,16 @@ fn row_body(
     live: bool,
     pictures: &HashMap<String, Picture>,
     painted_images: &super::image_proof::PaintedImages,
+    callbacks: &RowCallbacks,
 ) -> AnyElement {
+    let with_link_menu = |index: usize, link: &ChatLink, words: AnyElement| {
+        let key = format!("chat-link-{}-{index}", view.row.id);
+        let link = link.clone();
+        let callbacks = callbacks.clone();
+        ContextMenu::new(SharedString::from(key), words)
+            .menu(move |_, _| link_menu(&link, &callbacks))
+            .into_any_element()
+    };
     let observe = |url: &str, slot, element| {
         painted_images.observe(&view.row.id, slot, pictures.get(url), element)
     };
@@ -459,6 +499,7 @@ fn row_body(
                     15.,
                     96.,
                     Some(&observe),
+                    Some(&with_link_menu),
                 )),
         )
         .into_any_element()
@@ -513,4 +554,152 @@ pub fn shell_messages() -> Vec<Arc<LiveChatMessage>> {
             ..LiveChatMessage::default()
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui::{Context, Modifiers, MouseButton, Render, TestAppContext, VisualTestContext, point};
+    use videorc_kit::theme::resolve;
+
+    use super::*;
+
+    type Calls = Rc<RefCell<Vec<String>>>;
+
+    /// One live row at a narrow Stream Manager's width, its callbacks
+    /// written down.
+    struct OneRow {
+        message: Arc<LiveChatMessage>,
+        callbacks: RowCallbacks,
+    }
+
+    impl Render for OneRow {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = resolve(None, window, cx);
+            div().w(px(420.)).h(px(400.)).child(chat_row(
+                t,
+                &self.message,
+                RowHighlight::default(),
+                true,
+                true,
+                false,
+                &[],
+                &[],
+                None,
+                false,
+                &HashMap::new(),
+                &super::super::image_proof::PaintedImages::default(),
+                &self.callbacks,
+                None,
+            ))
+        }
+    }
+
+    fn recorder(calls: &Calls) -> RowCallbacks {
+        let note = |name: &'static str| {
+            let calls = calls.clone();
+            move |what: &str| calls.borrow_mut().push(format!("{name} {what}"))
+        };
+        let (highlight, reply, copy) = (note("highlight"), note("reply"), note("copy"));
+        let (open, remove, select) = (note("open"), note("remove"), note("select"));
+        let (person, bot) = (note("person"), note("bot"));
+        RowCallbacks {
+            on_highlight: Rc::new(move |id, _, _| highlight(id)),
+            on_reply: Rc::new(move |author, _, _| reply(author)),
+            on_copy: Rc::new(move |text, _, _, _| copy(&text)),
+            on_open_link: Rc::new(move |href, _, _| open(&href)),
+            on_remove: Rc::new(move |id, _, _| remove(id)),
+            on_select: Rc::new(move |id, _, _| select(id)),
+            on_person: Rc::new(move |target, _, _, _| person(&target.name)),
+            on_mark_as_bot: Rc::new(move |target, _, _| bot(&target.name)),
+        }
+    }
+
+    fn mount<'a>(cx: &'a mut TestAppContext, words: &str) -> (Calls, &'a mut VisualTestContext) {
+        cx.update(videorc_kit::init);
+        let calls = Calls::default();
+        let message = Arc::new(LiveChatMessage {
+            id: "m1".into(),
+            platform: "twitch".into(),
+            author_id: Some("ada-1".into()),
+            author_name: "Ada".into(),
+            message_text: words.into(),
+            event_type: "message".into(),
+            ..LiveChatMessage::default()
+        });
+        let callbacks = recorder(&calls);
+        let (_, window) = cx.add_window_view(|_, _| OneRow { message, callbacks });
+        window.run_until_parked();
+        (calls, window)
+    }
+
+    fn right_click_link(window: &mut VisualTestContext, selector: &'static str) {
+        let link = window.debug_bounds(selector).expect("the link was drawn");
+        window.simulate_mouse_down(link.center(), MouseButton::Right, Modifiers::none());
+        window.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_right_click_on_a_link_opens_or_copies_that_link(cx: &mut TestAppContext) {
+        // Pieces: "see ", the first link, " or ", the second.
+        let (calls, window) = mount(cx, "see videorc.com/a or www.example.com");
+        for (selector, keys, wanted) in [
+            ("chat-link-1", "down enter", "open https://videorc.com/a"),
+            ("chat-link-1", "end enter", "copy https://videorc.com/a"),
+            ("chat-link-3", "down enter", "open https://www.example.com"),
+            ("chat-link-3", "end enter", "copy https://www.example.com"),
+        ] {
+            right_click_link(window, selector);
+            window.simulate_keystrokes(keys);
+            window.run_until_parked();
+            // The link alone: no person menu, and nothing on stream.
+            assert_eq!(calls.borrow_mut().split_off(0), [wanted]);
+        }
+    }
+
+    #[gpui::test]
+    fn a_click_in_the_links_menu_is_not_a_click_on_the_row(cx: &mut TestAppContext) {
+        let (calls, window) = mount(cx, "videorc.com");
+        let link = window.debug_bounds("chat-link-0").unwrap();
+        // A left click on the link is still the row's.
+        window.simulate_click(link.center(), Modifiers::none());
+        assert_eq!(
+            calls.borrow_mut().split_off(0),
+            ["select m1", "highlight m1"]
+        );
+        right_click_link(window, "chat-link-0");
+        let menu = window.debug_bounds("menu-scroll").expect("the menu opened");
+        // The last row: Copy link.
+        let last = point(menu.center().x, menu.bottom() - px(16.));
+        window.simulate_click(last, Modifiers::none());
+        window.run_until_parked();
+        assert_eq!(
+            calls.borrow_mut().split_off(0),
+            ["copy https://videorc.com"]
+        );
+    }
+
+    #[gpui::test]
+    fn a_right_click_beside_the_link_is_the_persons(cx: &mut TestAppContext) {
+        let (calls, window) = mount(cx, "videorc.com");
+        let link = window.debug_bounds("chat-link-0").unwrap();
+        let beside = point(link.right() + px(40.), link.center().y);
+        window.simulate_mouse_down(beside, MouseButton::Right, Modifiers::none());
+        window.run_until_parked();
+        window.simulate_keystrokes("down enter");
+        window.run_until_parked();
+        assert_eq!(calls.borrow_mut().split_off(0), ["person Ada"]);
+    }
+
+    #[gpui::test]
+    fn a_long_link_still_wraps_inside_the_row(cx: &mut TestAppContext) {
+        let (_, window) = mount(
+            cx,
+            "https://example.com/a/very/long/path/without/any/spaces/at/all/to/break/on",
+        );
+        let link = window.debug_bounds("chat-link-0").unwrap();
+        assert!(link.right() <= px(420.), "{link:?}");
+        assert!(link.size.height >= px(30.), "{link:?}");
+    }
 }
