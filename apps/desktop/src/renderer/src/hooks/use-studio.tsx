@@ -43,7 +43,9 @@ import { cameraLookLayout, normalizeCameraLook, createCameraLookThrottle } from 
 import {
   cameraBackgroundMigrated,
   cameraOutputLayout,
-  normalizeCameraBackground
+  moveCameraSettingsOnReconcile,
+  normalizeCameraBackground,
+  withCameraAliasesResolved
 } from '@/lib/camera-background'
 import type { ChatOverlayDriver } from '@/lib/chat-overlay'
 import type { MicrophonePermissionProof } from '@/lib/system-permission-orchestration'
@@ -318,6 +320,8 @@ import {
   preparedYouTubeCompletionTargets,
   providerStreamOutputPlanOptions,
   readyStreamTargetLabels,
+  cameraAliasFor,
+  isLinuxByPathCameraId,
   reconcileSourceSelectionForLayoutTransaction,
   deviceDefaultsWithheld,
   resolveProviderStreamOutputPlan,
@@ -3513,17 +3517,25 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const captureConfig = useMemo(
     () => ({
       ...storedCaptureConfig,
-      layout: cameraOutputLayout(storedCaptureConfig.layout, storedCaptureConfig.sources.cameraId, {
-        cameraLooks: settings.cameraLooks,
-        cameraBackgrounds: settings.cameraBackgrounds,
-        cameraBackgroundMigration: settings.cameraBackgroundMigration
-      })
+      layout: cameraOutputLayout(
+        storedCaptureConfig.layout,
+        storedCaptureConfig.sources.cameraId,
+        withCameraAliasesResolved(
+          {
+            cameraLooks: settings.cameraLooks,
+            cameraBackgrounds: settings.cameraBackgrounds,
+            cameraBackgroundMigration: settings.cameraBackgroundMigration
+          },
+          deviceList.devices
+        )
+      )
     }),
     [
       storedCaptureConfig,
       settings.cameraLooks,
       settings.cameraBackgrounds,
-      settings.cameraBackgroundMigration
+      settings.cameraBackgroundMigration,
+      deviceList.devices
     ]
   )
   useEffect(() => {
@@ -8382,15 +8394,34 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           setResolvedAppStates((states) =>
             states[activeId] === appState ? states : { ...states, [activeId]: appState }
           )
+        const cleanNextSources = withoutSceneApp(nextSources)
+        const movedSettings = moveCameraSettingsOnReconcile(
+          settingsRef.current,
+          before,
+          cleanNextSources,
+          deviceList.devices
+        )
+        if (movedSettings) {
+          settingsRef.current = movedSettings
+          setSettings(
+            (current) =>
+              moveCameraSettingsOnReconcile(
+                current,
+                before,
+                cleanNextSources,
+                deviceList.devices
+              ) ?? current
+          )
+        }
         setCaptureConfig((current) => {
           if (
             current.sources !== before ||
             workingAppRef.current !== appBefore ||
-            JSON.stringify(withoutSceneApp(nextSources)) === JSON.stringify(before)
+            JSON.stringify(cleanNextSources) === JSON.stringify(before)
           )
             return current
           recordAutomaticSourceFallbacks(before, nextSources)
-          return { ...current, sources: withoutSceneApp(nextSources) }
+          return { ...current, sources: cleanNextSources }
         })
         // PH-08: a connection's first Preview start waits for this, not a
         // timer; the bump commits with the sources above and runs it.
@@ -11501,7 +11532,11 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
                 withholdDeviceDefaults: withholdDeviceDefaultsRef.current
               }
             )
-          layout = cameraOutputLayout(layout, requestedSources.cameraId, settingsRef.current)
+          layout = cameraOutputLayout(
+            layout,
+            requestedSources.cameraId,
+            withCameraAliasesResolved(settingsRef.current, deviceListRef.current.devices)
+          )
           const requestedBackground =
             options && 'backgroundOverride' in options
               ? (options.backgroundOverride ?? undefined)
@@ -11904,6 +11939,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     const look = normalizeCameraLook(value)
     if (look) cameraLooks[cameraId] = look
     else delete cameraLooks[cameraId]
+    const aliasId = cameraAliasFor(cameraId, deviceListRef.current.devices)
+    if (aliasId && !isLinuxByPathCameraId(aliasId)) delete cameraLooks[aliasId]
     settingsRef.current = { ...settingsRef.current, cameraLooks }
     // The live transaction updates the existing source. Suppress the idle
     // reload so dragging never tears down and reopens the camera.
@@ -11934,6 +11971,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       const normalized = normalizeCameraBackground(background)
       if (!cameraId || !normalized) return Promise.resolve(false)
       const cameraBackgrounds = { ...settingsRef.current.cameraBackgrounds, [cameraId]: normalized }
+      const aliasId = cameraAliasFor(cameraId, deviceListRef.current.devices)
+      if (aliasId && !isLinuxByPathCameraId(aliasId)) delete cameraBackgrounds[aliasId]
       // An explicit pick settles the D4 migration, so a run still loading
       // can't replace it with a scene's key.
       const migrated = { cameraBackgrounds, cameraBackgroundMigration: 1 }

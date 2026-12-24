@@ -957,13 +957,18 @@ impl<B: StudioBackend> Studio<B> {
     /// (gone when neutral), then a quiet look-only transaction, so a drag
     /// never reopens the camera.
     pub async fn apply_camera_look(self: &Arc<Self>, look: Value) -> bool {
-        let camera_id = {
+        let (camera_id, alias_id) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            string(inner.capture.config["sources"].get("cameraId"))
+            let id = string(inner.capture.config["sources"].get("cameraId"))
                 .filter(|id| !id.is_empty())
-                .map(str::to_string)
+                .map(str::to_string);
+            let alias = id.as_deref().and_then(|camera| {
+                crate::scenes::model::camera_alias_for(camera, &inner.sources.devices.devices)
+                    .map(str::to_string)
+            });
+            (id, alias)
         };
         let Some(camera_id) = camera_id else {
             return false;
@@ -983,6 +988,11 @@ impl<B: StudioBackend> Studio<B> {
                     None => {
                         looks.remove(&camera_id);
                     }
+                }
+                if let Some(alias) = alias_id
+                    && !crate::scenes::model::is_linux_by_path_camera_id(&alias)
+                {
+                    looks.remove(&alias);
                 }
                 settings.set("cameraLooks", Value::Object(looks));
             })

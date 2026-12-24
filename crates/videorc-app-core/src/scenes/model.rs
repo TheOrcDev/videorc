@@ -710,7 +710,7 @@ fn is_windows_twin_camera_id(id: &str) -> bool {
         .is_some_and(|rest| rest.contains('~'))
 }
 
-fn is_linux_by_path_camera_id(id: &str) -> bool {
+pub(crate) fn is_linux_by_path_camera_id(id: &str) -> bool {
     let Some(hex) = id.strip_prefix("camera:linux-v4l2:") else {
         return false;
     };
@@ -733,7 +733,7 @@ fn is_linux_by_path_camera_id(id: &str) -> bool {
 /// Strips twin label suffixes (`" · USB ..."` and `" (N)"`) so a saved Linux
 /// `by-path` camera name can be compared against the camera currently sitting
 /// in that USB port.
-fn camera_base_name(name: &str) -> &str {
+pub(crate) fn camera_base_name(name: &str) -> &str {
     let trimmed = name.trim();
     let without_port = trimmed
         .split_once(" · USB ")
@@ -748,7 +748,11 @@ fn camera_base_name(name: &str) -> &str {
     without_port
 }
 
-fn camera_alternate_id_matches(device: &Device, wanted_id: &str, saved_name: Option<&str>) -> bool {
+pub(crate) fn camera_alternate_id_matches(
+    device: &Device,
+    wanted_id: &str,
+    saved_name: Option<&str>,
+) -> bool {
     if device.alternate_id.as_deref() != Some(wanted_id) {
         return false;
     }
@@ -759,6 +763,31 @@ fn camera_alternate_id_matches(device: &Device, wanted_id: &str, saved_name: Opt
         return camera_base_name(&device.name) == camera_base_name(saved);
     }
     true
+}
+
+/// The other id that names the same physical camera in `devices` (legacy
+/// id <-> twin id on Windows, `by-id` <-> `by-path` on Linux), if unique.
+pub(crate) fn camera_alias_for<'a>(camera_id: &str, devices: &'a [Device]) -> Option<&'a str> {
+    if camera_id.is_empty() {
+        return None;
+    }
+    if let Some(device) = devices
+        .iter()
+        .find(|device| device.kind == DeviceKind::Camera && device.id == camera_id)
+    {
+        return device
+            .alternate_id
+            .as_deref()
+            .filter(|alt| !alt.is_empty() && *alt != camera_id);
+    }
+    let mut matches = devices.iter().filter(|device| {
+        device.kind == DeviceKind::Camera
+            && device.alternate_id.as_deref() == Some(camera_id)
+            && !device.id.is_empty()
+            && device.id != camera_id
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.id.as_str())
 }
 
 fn source_str<'a>(sources: &'a Value, key: &str) -> Option<&'a str> {

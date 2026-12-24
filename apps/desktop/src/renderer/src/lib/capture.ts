@@ -2686,6 +2686,72 @@ export function preparedXCompletionTargets(streaming: StreamingSettings): Stream
   )
 }
 
+function isWindowsTwinCameraId(id: string): boolean {
+  const prefix = 'camera:windows-dshow:'
+  return id.startsWith(prefix) && id.slice(prefix.length).includes('~')
+}
+
+export function isLinuxByPathCameraId(id: string): boolean {
+  const prefix = 'camera:linux-v4l2:'
+  if (!id.startsWith(prefix)) return false
+  const hex = id.slice(prefix.length)
+  if (!hex || hex.length % 2 !== 0) return false
+  let decoded = ''
+  for (let i = 0; i < hex.length; i += 2) {
+    const byte = Number.parseInt(hex.slice(i, i + 2), 16)
+    if (Number.isNaN(byte)) return false
+    decoded += String.fromCharCode(byte)
+  }
+  return decoded.includes('/by-path/')
+}
+
+export function cameraBaseName(name: string): string {
+  const trimmed = name.trim()
+  const portIndex = trimmed.indexOf(' · USB ')
+  const withoutPort = portIndex === -1 ? trimmed : trimmed.slice(0, portIndex).trimEnd()
+  if (withoutPort.endsWith(')')) {
+    const open = withoutPort.lastIndexOf(' (')
+    if (open !== -1) {
+      const num = withoutPort.slice(open + 2, -1)
+      if (num.length > 0 && /^\d+$/.test(num)) {
+        return withoutPort.slice(0, open).trimEnd()
+      }
+    }
+  }
+  return withoutPort
+}
+
+export function cameraAlternateIdMatches(
+  device: Device,
+  wantedId: string,
+  savedName?: string
+): boolean {
+  if (device.alternateId !== wantedId) return false
+  if (device.kind === 'camera' && isLinuxByPathCameraId(wantedId) && savedName?.trim()) {
+    return cameraBaseName(device.name) === cameraBaseName(savedName)
+  }
+  return true
+}
+
+export function cameraAliasFor(
+  cameraId: string | undefined,
+  devices: readonly Device[]
+): string | undefined {
+  if (!cameraId) return undefined
+  const direct = devices.find((device) => device.kind === 'camera' && device.id === cameraId)
+  if (direct) {
+    return direct.alternateId && direct.alternateId !== cameraId ? direct.alternateId : undefined
+  }
+  const byAlt = devices.filter(
+    (device) =>
+      device.kind === 'camera' &&
+      device.alternateId === cameraId &&
+      device.id.length > 0 &&
+      device.id !== cameraId
+  )
+  return byAlt.length === 1 ? byAlt[0].id : undefined
+}
+
 export function findRememberedSource(
   sourceId: string | undefined,
   sourceName: string | undefined,
@@ -2707,6 +2773,18 @@ export function findRememberedSource(
     if (exact) {
       return exact
     }
+    // Plan 279 M1: when a single camera's twin is plugged in or unplugged,
+    // its listed id switches between its legacy/by-id id and its twin/by-path
+    // id while carrying the other as `alternateId`.
+    const alternateMatches = candidates.filter((device) =>
+      cameraAlternateIdMatches(device, sourceId, sourceName)
+    )
+    if (alternateMatches.length === 1) {
+      return alternateMatches[0]
+    }
+    if (isWindowsTwinCameraId(sourceId) || isLinuxByPathCameraId(sourceId)) {
+      return undefined
+    }
   }
 
   const normalizedName = sourceName?.trim()
@@ -2714,15 +2792,26 @@ export function findRememberedSource(
     return undefined
   }
 
-  return (
-    candidates.find((device) => device.name.trim() === normalizedName) ??
-    // 0.18.0 saved this tag even when the name already said iPhone. Keep
-    // those picks working after an id change, behind id and exact-name matches.
-    candidates.find(
-      (device) =>
-        device.kind === 'camera' && `${device.name.trim()} · iPhone camera` === normalizedName
-    )
+  const exactByName = candidates.filter((device) => device.name.trim() === normalizedName)
+  if (exactByName.length === 1) {
+    return exactByName[0]
+  }
+  if (exactByName.length > 1) {
+    // Only refuse duplicate-name fallback for cameras (plan 279 M1); windows,
+    // screens, and microphones keep first-match behavior.
+    if (exactByName.some((device) => device.kind === 'camera')) {
+      return undefined
+    }
+    return exactByName[0]
+  }
+
+  // 0.18.0 saved this tag even when the name already said iPhone. Keep
+  // those picks working after an id change, behind id and exact-name matches.
+  const iphoneMatches = candidates.filter(
+    (device) =>
+      device.kind === 'camera' && `${device.name.trim()} · iPhone camera` === normalizedName
   )
+  return iphoneMatches.length === 1 ? iphoneMatches[0] : undefined
 }
 
 function sourceIdentityFor(device: Device | undefined): { id?: string; name?: string } {

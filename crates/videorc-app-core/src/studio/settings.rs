@@ -552,11 +552,249 @@ impl StudioSettings {
         finite_number(self.field("cameraBackgroundMigration"))
             .is_some_and(|version| version >= CAMERA_BACKGROUND_MIGRATION_VERSION)
     }
+
+    /// Plan 279 M1: carries every per-camera setting (`cameraBackgrounds` and
+    /// `cameraLooks`) across a reconciled `cameraId` change before anything is
+    /// sent.
+    ///
+    /// - **Linked id move** (`camera_alternate_id_matches`, e.g. `LEG <-> T1`
+    ///   or `by-id <-> by-path`): moves `before`'s entry to `next` (replacing
+    ///   any stale entry at `next`) and removes `before`'s entry so an explicit
+    ///   `off` stays off and a live blur beats a stale `off`.
+    /// - **Startup with both twins plugged in** (neither has `alternate_id`,
+    ///   and reconcile auto-picks a camera whose base name matches the missing
+    ///   pick): copies `before`'s active effect (`mode != "off"`) / non-neutral
+    ///   look onto `next` unless `next` already has an active effect / look,
+    ///   keeping `before`'s entry intact.
+    ///
+    /// Returns `true` when any setting changed.
+    pub fn move_camera_settings_on_reconcile(
+        &mut self,
+        before_sources: &Value,
+        next_sources: &Value,
+        devices: &[videorc_protocol::Device],
+    ) -> bool {
+        let Some(before_id) =
+            super::js_value::string(before_sources.get("cameraId")).filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        let Some(next_id) =
+            super::js_value::string(next_sources.get("cameraId")).filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        if before_id == next_id {
+            return false;
+        }
+        let Some(next_device) = devices.iter().find(|device| {
+            device.kind == videorc_protocol::DeviceKind::Camera && device.id == next_id
+        }) else {
+            return false;
+        };
+        let before_name = super::js_value::string(before_sources.get("cameraName"))
+            .filter(|name| !name.is_empty());
+
+        let is_linked_move =
+            crate::scenes::model::camera_alternate_id_matches(next_device, before_id, before_name)
+                || crate::scenes::model::camera_alias_for(next_id, devices) == Some(before_id);
+
+        if is_linked_move {
+            let mut changed = false;
+            if let Some(existing) = self.doc.get("cameraBackgrounds").and_then(Value::as_object)
+                && let Some(moved) = normalize_camera_background(existing.get(before_id))
+            {
+                let mut map = existing.clone();
+                map.remove(before_id);
+                map.insert(next_id.to_string(), moved);
+                self.doc
+                    .insert("cameraBackgrounds".to_string(), Value::Object(map));
+                changed = true;
+            }
+            if let Some(existing) = self.doc.get("cameraLooks").and_then(Value::as_object)
+                && let Some(moved) = normalize_camera_look(existing.get(before_id))
+            {
+                let mut map = existing.clone();
+                map.remove(before_id);
+                map.insert(next_id.to_string(), moved);
+                self.doc
+                    .insert("cameraLooks".to_string(), Value::Object(map));
+                changed = true;
+            }
+            return changed;
+        }
+
+        // Case 4: app started with both twins plugged in (neither carries
+        // `alternate_id`), and reconcile auto-picked a twin whose base name
+        // matches the missing pick. Carry over its active background / look so
+        // the raw room never goes out.
+        if !camera_base_name_matches_missing_pick(before_id, before_name, next_device) {
+            return false;
+        }
+
+        let mut changed = false;
+        if let Some(existing) = self.doc.get("cameraBackgrounds").and_then(Value::as_object)
+            && let Some(before_bg) = normalize_camera_background(existing.get(before_id))
+            && before_bg.get("mode").and_then(Value::as_str) != Some("off")
+        {
+            let next_already_active = normalize_camera_background(existing.get(next_id))
+                .is_some_and(|bg| bg.get("mode").and_then(Value::as_str) != Some("off"));
+            if !next_already_active {
+                let mut map = existing.clone();
+                map.insert(next_id.to_string(), before_bg);
+                self.doc
+                    .insert("cameraBackgrounds".to_string(), Value::Object(map));
+                changed = true;
+            }
+        }
+        if let Some(existing) = self.doc.get("cameraLooks").and_then(Value::as_object)
+            && let Some(before_look) = normalize_camera_look(existing.get(before_id))
+            && normalize_camera_look(existing.get(next_id)).is_none()
+        {
+            let mut map = existing.clone();
+            map.insert(next_id.to_string(), before_look);
+            self.doc
+                .insert("cameraLooks".to_string(), Value::Object(map));
+            changed = true;
+        }
+        changed
+    }
+
+    /// Plan 279 M1: returns a read-only view of `StudioSettings` where every
+    /// camera carrying `alternate_id` resolves `cameraBackgrounds` and
+    /// `cameraLooks` under both its listed `id` and its `alternate_id`.
+    ///
+    /// - When only one of the two ids has an entry, both ids read it.
+    /// - When both ids have a background entry and they disagree, an active
+    ///   effect (`mode != "off"`) wins over `off` so an old `off` (for example
+    ///   from another camera previously in a Linux USB port) never uncovers a
+    ///   blurred camera.
+    ///
+    /// Never persists back to disk.
+    pub fn with_camera_aliases_resolved(&self, devices: &[videorc_protocol::Device]) -> Self {
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        for device in devices {
+            if device.kind != videorc_protocol::DeviceKind::Camera {
+                continue;
+            }
+            let Some(alt) = device
+                .alternate_id
+                .as_deref()
+                .filter(|alt| !alt.is_empty() && *alt != device.id)
+            else {
+                continue;
+            };
+            pairs.push((device.id.as_str(), alt));
+        }
+        if pairs.is_empty() {
+            return self.clone();
+        }
+
+        let mut resolved = self.clone();
+
+        if let Some(existing) = self.doc.get("cameraBackgrounds").and_then(Value::as_object) {
+            let mut next_backgrounds: Option<Map<String, Value>> = None;
+            for &(id_a, id_b) in &pairs {
+                let bg_a = normalize_camera_background(existing.get(id_a));
+                let bg_b = normalize_camera_background(existing.get(id_b));
+                let winner = match (bg_a, bg_b) {
+                    (None, None) => None,
+                    (Some(a), None) => Some((Some(a.clone()), Some(a))),
+                    (None, Some(b)) => Some((Some(b.clone()), Some(b))),
+                    (Some(a), Some(b)) => {
+                        if crate::scenes::model::is_linux_by_path_camera_id(id_b) {
+                            // On Linux, `id_b` is a USB port that may hold another
+                            // camera's own entry: let `id_a` (this camera's own
+                            // `by-id` entry) win for `id_a` and leave `id_b` alone.
+                            None
+                        } else {
+                            let a_active = a.get("mode").and_then(Value::as_str) != Some("off");
+                            let b_active = b.get("mode").and_then(Value::as_str) != Some("off");
+                            if a_active && !b_active {
+                                Some((Some(a.clone()), Some(a)))
+                            } else if b_active && !a_active {
+                                Some((Some(b.clone()), Some(b)))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+                if let Some((Some(val_a), Some(val_b))) = winner {
+                    let map = next_backgrounds.get_or_insert_with(|| existing.clone());
+                    map.insert(id_a.to_string(), val_a);
+                    map.insert(id_b.to_string(), val_b);
+                }
+            }
+            if let Some(map) = next_backgrounds {
+                resolved
+                    .doc
+                    .insert("cameraBackgrounds".to_string(), Value::Object(map));
+            }
+        }
+
+        if let Some(existing) = self.doc.get("cameraLooks").and_then(Value::as_object) {
+            let mut next_looks: Option<Map<String, Value>> = None;
+            for &(id_a, id_b) in &pairs {
+                let look_a = normalize_camera_look(existing.get(id_a));
+                let look_b = normalize_camera_look(existing.get(id_b));
+                let fill = match (look_a, look_b) {
+                    (Some(a), None) => Some((id_b, a)),
+                    (None, Some(b)) => Some((id_a, b)),
+                    _ => None,
+                };
+                if let Some((target_id, look)) = fill {
+                    let map = next_looks.get_or_insert_with(|| existing.clone());
+                    map.insert(target_id.to_string(), look);
+                }
+            }
+            if let Some(map) = next_looks {
+                resolved
+                    .doc
+                    .insert("cameraLooks".to_string(), Value::Object(map));
+            }
+        }
+
+        resolved
+    }
 }
 
 /// The menu bar item's switch in the Studio's settings
 /// ([`StudioSettings::show_menu_bar_item`]).
 pub const SHOW_MENU_BAR_ITEM_KEY: &str = "showMenuBarItem";
+
+fn decode_windows_dshow_camera_name(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("camera:windows-dshow:")?;
+    let hex = rest.split_once('~').map_or(rest, |(name_hex, _)| name_hex);
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let text = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(text, 16).ok()?);
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+fn camera_base_name_matches_missing_pick(
+    before_id: &str,
+    before_name: Option<&str>,
+    next_device: &videorc_protocol::Device,
+) -> bool {
+    let next_base = crate::scenes::model::camera_base_name(&next_device.name);
+    if next_base.is_empty() {
+        return false;
+    }
+    if let Some(before_name) = before_name.map(str::trim).filter(|name| !name.is_empty()) {
+        return crate::scenes::model::camera_base_name(before_name) == next_base;
+    }
+    decode_windows_dshow_camera_name(before_id)
+        .is_some_and(|decoded| crate::scenes::model::camera_base_name(&decoded) == next_base)
+}
 
 /// `CAMERA_BACKGROUND_MIGRATION_VERSION`: the D4 migration's version, stored
 /// once it settles.

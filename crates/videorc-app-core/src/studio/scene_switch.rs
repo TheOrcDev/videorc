@@ -945,7 +945,7 @@ impl Inner {
         Minted {
             intent,
             requested: self.capture.config.clone(),
-            studio: StudioSettings::load(self.settings.get(keys::SETTINGS)),
+            studio: self.aligned_studio_settings(),
             background,
             leg_scene: leg_id.and_then(|id| self.stored_scene(&id)),
             protected: self.exclusion.wanted.clone(),
@@ -2174,6 +2174,12 @@ impl<B: StudioBackend> Studio<B> {
                 .cloned()
                 .unwrap_or_default();
             backgrounds.insert(camera.clone(), normalized);
+            if let Some(alias) =
+                crate::scenes::model::camera_alias_for(&camera, &inner.sources.devices.devices)
+                && !crate::scenes::model::is_linux_by_path_camera_id(alias)
+            {
+                backgrounds.remove(alias);
+            }
             settings.set("cameraBackgrounds", Value::Object(backgrounds));
             settings.set("cameraBackgroundMigration", json!(1));
             let write = SettingWrite::Put {
@@ -2224,7 +2230,7 @@ impl<B: StudioBackend> Studio<B> {
                 state.library.scenes.iter().map(Into::into).collect();
             let camera =
                 string(inner.capture.config["sources"].get("cameraId")).filter(|id| !id.is_empty());
-            let Some(next) = super::camera_background_migration::migrated_settings(
+            let Some(mut next) = super::camera_background_migration::migrated_settings(
                 &settings,
                 camera,
                 &scenes,
@@ -2232,6 +2238,17 @@ impl<B: StudioBackend> Studio<B> {
             ) else {
                 return false;
             };
+            if let Some(alias) = camera.and_then(|id| {
+                crate::scenes::model::camera_alias_for(id, &inner.sources.devices.devices)
+            }) && !crate::scenes::model::is_linux_by_path_camera_id(alias)
+                && let Some(mut backgrounds) = next
+                    .get("cameraBackgrounds")
+                    .and_then(Value::as_object)
+                    .cloned()
+                && backgrounds.remove(alias).is_some()
+            {
+                next.set("cameraBackgrounds", Value::Object(backgrounds));
+            }
             let write = SettingWrite::Put {
                 key: keys::SETTINGS.to_string(),
                 value: next.stored(),

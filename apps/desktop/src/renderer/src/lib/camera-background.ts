@@ -8,9 +8,18 @@ import {
   type CameraBackgroundKey,
   type CameraBackgroundMode,
   type CameraKeyEdges,
-  type LayoutSettings
+  type CameraLook,
+  type Device,
+  type LayoutSettings,
+  type SourceSelection
 } from '../../../shared/backend'
-import { cameraLookLayout } from './camera-look'
+import { cameraLookLayout, normalizeCameraLook } from './camera-look'
+import {
+  cameraAliasFor,
+  cameraAlternateIdMatches,
+  cameraBaseName,
+  isLinuxByPathCameraId
+} from './capture'
 
 // Plan 258 S1: one background per camera, kept in every scene (D3), stored
 // in the settings beside `cameraLooks` and put on the layout at the output
@@ -190,4 +199,193 @@ export function cameraOutputLayout(
     settings.cameraBackgrounds,
     cameraBackgroundMigrated(settings.cameraBackgroundMigration)
   )
+}
+
+function decodeWindowsDshowCameraName(id: string): string | undefined {
+  const prefix = 'camera:windows-dshow:'
+  if (!id.startsWith(prefix)) return undefined
+  const rest = id.slice(prefix.length)
+  const tilde = rest.indexOf('~')
+  const hex = tilde === -1 ? rest : rest.slice(0, tilde)
+  if (!hex || hex.length % 2 !== 0) return undefined
+  const bytes = new Uint8Array(hex.length / 2)
+  for (let i = 0; i < hex.length; i += 2) {
+    const byte = Number.parseInt(hex.slice(i, i + 2), 16)
+    if (Number.isNaN(byte)) return undefined
+    bytes[i / 2] = byte
+  }
+  const decoded = new TextDecoder().decode(bytes).trim()
+  return decoded.length > 0 ? decoded : undefined
+}
+
+function cameraBaseNameMatchesMissingPick(
+  beforeId: string,
+  beforeName: string | undefined,
+  nextDevice: Device
+): boolean {
+  const nextBase = cameraBaseName(nextDevice.name)
+  if (!nextBase) return false
+  if (beforeName?.trim()) {
+    return cameraBaseName(beforeName) === nextBase
+  }
+  const decoded = decodeWindowsDshowCameraName(beforeId)
+  return decoded ? cameraBaseName(decoded) === nextBase : false
+}
+
+/**
+ * Plan 279 M1: carries per-camera `cameraBackgrounds` and `cameraLooks` across
+ * a reconciled `cameraId` change (linked `alternateId` move, or startup with
+ * both twins plugged in whose base name matches the missing pick). Returns a
+ * new settings object when anything changed, or `null` otherwise.
+ */
+export function moveCameraSettingsOnReconcile<
+  T extends {
+    cameraLooks?: Record<string, CameraLook>
+    cameraBackgrounds?: Record<string, CameraBackground>
+  }
+>(
+  settings: T,
+  beforeSources: Pick<SourceSelection, 'cameraId' | 'cameraName'>,
+  nextSources: Pick<SourceSelection, 'cameraId' | 'cameraName'>,
+  devices: readonly Device[]
+): T | null {
+  const beforeId = beforeSources.cameraId?.trim()
+  const nextId = nextSources.cameraId?.trim()
+  if (!beforeId || !nextId || beforeId === nextId) return null
+  const nextDevice = devices.find((device) => device.kind === 'camera' && device.id === nextId)
+  if (!nextDevice) return null
+  const beforeName = beforeSources.cameraName?.trim() || undefined
+
+  const isLinkedMove =
+    cameraAlternateIdMatches(nextDevice, beforeId, beforeName) ||
+    cameraAliasFor(nextId, devices) === beforeId
+
+  if (isLinkedMove) {
+    let changed = false
+    let nextBackgrounds: Record<string, CameraBackground> | undefined
+    if (settings.cameraBackgrounds) {
+      const moved = normalizeCameraBackground(settings.cameraBackgrounds[beforeId])
+      if (moved) {
+        nextBackgrounds = { ...settings.cameraBackgrounds }
+        delete nextBackgrounds[beforeId]
+        nextBackgrounds[nextId] = moved
+        changed = true
+      }
+    }
+    let nextLooks: Record<string, CameraLook> | undefined
+    if (settings.cameraLooks) {
+      const moved = normalizeCameraLook(settings.cameraLooks[beforeId])
+      if (moved) {
+        nextLooks = { ...settings.cameraLooks }
+        delete nextLooks[beforeId]
+        nextLooks[nextId] = moved
+        changed = true
+      }
+    }
+    if (!changed) return null
+    return {
+      ...settings,
+      ...(nextBackgrounds ? { cameraBackgrounds: nextBackgrounds } : {}),
+      ...(nextLooks ? { cameraLooks: nextLooks } : {})
+    }
+  }
+
+  if (!cameraBaseNameMatchesMissingPick(beforeId, beforeName, nextDevice)) return null
+
+  let changed = false
+  let nextBackgrounds: Record<string, CameraBackground> | undefined
+  if (settings.cameraBackgrounds) {
+    const beforeBg = normalizeCameraBackground(settings.cameraBackgrounds[beforeId])
+    if (beforeBg && beforeBg.mode !== 'off') {
+      const nextBg = normalizeCameraBackground(settings.cameraBackgrounds[nextId])
+      if (!nextBg || nextBg.mode === 'off') {
+        nextBackgrounds = { ...settings.cameraBackgrounds, [nextId]: beforeBg }
+        changed = true
+      }
+    }
+  }
+  let nextLooks: Record<string, CameraLook> | undefined
+  if (settings.cameraLooks) {
+    const beforeLook = normalizeCameraLook(settings.cameraLooks[beforeId])
+    if (beforeLook && !normalizeCameraLook(settings.cameraLooks[nextId])) {
+      nextLooks = { ...settings.cameraLooks, [nextId]: beforeLook }
+      changed = true
+    }
+  }
+  if (!changed) return null
+  return {
+    ...settings,
+    ...(nextBackgrounds ? { cameraBackgrounds: nextBackgrounds } : {}),
+    ...(nextLooks ? { cameraLooks: nextLooks } : {})
+  }
+}
+
+/**
+ * Plan 279 M1: read-only settings projection where every camera carrying
+ * `alternateId` resolves `cameraBackgrounds` and `cameraLooks` under both its
+ * listed `id` and its `alternateId`. Never persists back to storage.
+ */
+export function withCameraAliasesResolved<
+  T extends {
+    cameraLooks?: Record<string, CameraLook>
+    cameraBackgrounds?: Record<string, CameraBackground>
+  }
+>(settings: T, devices: readonly Device[]): T {
+  const pairs: Array<[string, string]> = []
+  for (const device of devices) {
+    if (device.kind !== 'camera') continue
+    if (!device.alternateId || device.alternateId === device.id) continue
+    pairs.push([device.id, device.alternateId])
+  }
+  if (!pairs.length) return settings
+
+  let nextBackgrounds: Record<string, CameraBackground> | undefined
+  if (settings.cameraBackgrounds) {
+    const existing = settings.cameraBackgrounds
+    for (const [idA, idB] of pairs) {
+      const bgA = normalizeCameraBackground(existing[idA])
+      const bgB = normalizeCameraBackground(existing[idB])
+      let winner: CameraBackground | undefined
+      if (bgA && !bgB) {
+        winner = bgA
+      } else if (!bgA && bgB) {
+        winner = bgB
+      } else if (bgA && bgB) {
+        if (!isLinuxByPathCameraId(idB)) {
+          const aActive = bgA.mode !== 'off'
+          const bActive = bgB.mode !== 'off'
+          if (aActive && !bActive) winner = bgA
+          else if (bActive && !aActive) winner = bgB
+        }
+      }
+      if (winner) {
+        nextBackgrounds ??= { ...existing }
+        nextBackgrounds[idA] = winner
+        nextBackgrounds[idB] = winner
+      }
+    }
+  }
+
+  let nextLooks: Record<string, CameraLook> | undefined
+  if (settings.cameraLooks) {
+    const existing = settings.cameraLooks
+    for (const [idA, idB] of pairs) {
+      const lookA = normalizeCameraLook(existing[idA])
+      const lookB = normalizeCameraLook(existing[idB])
+      if (lookA && !lookB) {
+        nextLooks ??= { ...existing }
+        nextLooks[idB] = lookA
+      } else if (!lookA && lookB) {
+        nextLooks ??= { ...existing }
+        nextLooks[idA] = lookB
+      }
+    }
+  }
+
+  if (!nextBackgrounds && !nextLooks) return settings
+  return {
+    ...settings,
+    ...(nextBackgrounds ? { cameraBackgrounds: nextBackgrounds } : {}),
+    ...(nextLooks ? { cameraLooks: nextLooks } : {})
+  }
 }

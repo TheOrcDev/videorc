@@ -1206,6 +1206,7 @@ impl Inner {
             ));
         }
         let (_, studio, families) = self.views.clone().expect("set above");
+        let studio = studio.with_camera_aliases_resolved(&self.sources.devices.devices);
         SettingsView {
             hydrated: self.settings.hydrated(),
             revision: self.settings.revision(),
@@ -1217,6 +1218,13 @@ impl Inner {
             families,
             pending: self.journal.keys().into_iter().collect(),
         }
+    }
+
+    /// The Studio's settings with every linked twin camera's `alternate_id`
+    /// pair resolved read-only in `cameraBackgrounds` and `cameraLooks`.
+    pub(super) fn aligned_studio_settings(&self) -> StudioSettings {
+        StudioSettings::load(self.settings.get(keys::SETTINGS))
+            .with_camera_aliases_resolved(&self.sources.devices.devices)
     }
 
     /// The start's vertical leg (`buildSimulcastParams`): the 9:16 layout of

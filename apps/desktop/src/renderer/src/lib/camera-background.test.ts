@@ -9,8 +9,10 @@ import {
   cameraBackgroundLayout,
   cameraOutputLayout,
   DEFAULT_CAMERA_BACKGROUND,
+  moveCameraSettingsOnReconcile,
   normalizeCameraBackground,
-  normalizeCameraBackgrounds
+  normalizeCameraBackgrounds,
+  withCameraAliasesResolved
 } from './camera-background'
 import {
   migrateCameraBackgrounds,
@@ -552,5 +554,114 @@ describe('D4 migration: the scenes’ key moves to the camera', () => {
     })
     expect(merged.cameraBackgrounds?.['camera-a']?.mode).toBe('blue')
     expect(migratedSettings(merged, 'camera-a', [scene('live')], 'live')).toBe(merged)
+  })
+})
+
+describe('plan 279 M1 twin camera background and look continuity', () => {
+  const LEG = 'camera:windows-dshow:5553422043616d657261'
+  const T1 = 'camera:windows-dshow:5553422043616d657261~1111111111111111'
+  const T2 = 'camera:windows-dshow:5553422043616d657261~2222222222222222'
+  const LIN_BY_ID = 'camera:linux-v4l2:2f6465762f76346c2f62792d69642f7573622d63616d'
+  const LIN_BY_PATH_1 = 'camera:linux-v4l2:2f6465762f76346c2f62792d706174682f7063692d7573622d303a32'
+  const LIN_BY_PATH_2 = 'camera:linux-v4l2:2f6465762f76346c2f62792d706174682f7063692d7573622d303a33'
+  const blur: CameraBackground = { mode: 'blur', blurPct: 60, edges: 'balanced' }
+  const off: CameraBackground = { mode: 'off', blurPct: 60, edges: 'balanced' }
+  const look = { brightness: 0.2, contrast: 1.1, saturation: 0.9 }
+  const layout: LayoutSettings = { ...defaultCaptureConfig.layout, layoutPreset: 'camera-only' }
+
+  it('moves blur and look on reconcile across twin ids, beats stale off, and resolves scene aliases', () => {
+    for (const [saved, now, twin2, nowName] of [
+      [LEG, T1, T2, 'USB Camera (1)'],
+      [T1, LEG, T2, 'USB Camera'],
+      [LIN_BY_ID, LIN_BY_PATH_1, LIN_BY_PATH_2, 'USB Camera (1) · USB 1-2'],
+      [LIN_BY_PATH_1, LIN_BY_ID, LIN_BY_PATH_2, 'USB Camera']
+    ] as const) {
+      const devices = [
+        {
+          id: now,
+          alternateId: saved,
+          name: nowName,
+          kind: 'camera' as const,
+          status: 'available' as const
+        },
+        {
+          id: twin2,
+          name: 'USB Camera (2)',
+          kind: 'camera' as const,
+          status: 'available' as const
+        }
+      ]
+      const moved = moveCameraSettingsOnReconcile(
+        {
+          cameraBackgrounds: { [saved]: blur, [now]: off },
+          cameraLooks: { [saved]: look },
+          cameraBackgroundMigration: 1
+        },
+        { cameraId: saved, cameraName: 'USB Camera' },
+        { cameraId: now, cameraName: nowName },
+        devices
+      )
+      expect(moved).not.toBeNull()
+      expect(moved?.cameraBackgrounds?.[saved]).toBeUndefined()
+      expect(cameraOutputLayout(layout, now, moved!).cameraBackground?.mode).toBe('blur')
+      expect(cameraOutputLayout(layout, now, moved!).cameraLook?.brightness).toBe(0.2)
+
+      // Read-only lookup resolves the old scene id without touching Twin 2.
+      const resolved = withCameraAliasesResolved(moved!, devices)
+      expect(cameraOutputLayout(layout, saved, resolved).cameraBackground?.mode).toBe('blur')
+      expect(cameraOutputLayout(layout, twin2, resolved).cameraBackground).toBeUndefined()
+    }
+  })
+
+  it('carries blur on startup when both twins are plugged in with no alternateId (case 4)', () => {
+    const devices = [
+      { id: T1, name: 'USB Camera (1)', kind: 'camera' as const, status: 'available' as const },
+      { id: T2, name: 'USB Camera (2)', kind: 'camera' as const, status: 'available' as const }
+    ]
+    const moved = moveCameraSettingsOnReconcile(
+      {
+        cameraBackgrounds: { [LEG]: blur },
+        cameraLooks: { [LEG]: look },
+        cameraBackgroundMigration: 1
+      },
+      { cameraId: LEG, cameraName: 'USB Camera' },
+      { cameraId: T1, cameraName: 'USB Camera (1)' },
+      devices
+    )
+    expect(moved).not.toBeNull()
+    expect(cameraOutputLayout(layout, T1, moved!).cameraBackground?.mode).toBe('blur')
+    expect(cameraOutputLayout(layout, T1, moved!).cameraLook?.brightness).toBe(0.2)
+    expect(cameraOutputLayout(layout, T2, moved!).cameraBackground).toBeUndefined()
+  })
+
+  it('keeps blur when an old Linux USB port holds off, and keeps off on C920 while preserving port blur', () => {
+    const c920 = 'camera:linux-v4l2:2f6465762f76346c2f62792d69642f63393230'
+    const c920Device = [
+      {
+        id: c920,
+        alternateId: LIN_BY_PATH_1,
+        name: 'Logitech C920',
+        kind: 'camera' as const,
+        status: 'available' as const
+      }
+    ]
+    const resolvedBlur = withCameraAliasesResolved(
+      {
+        cameraBackgrounds: { [c920]: blur, [LIN_BY_PATH_1]: off },
+        cameraBackgroundMigration: 1
+      },
+      c920Device
+    )
+    expect(cameraOutputLayout(layout, c920, resolvedBlur).cameraBackground?.mode).toBe('blur')
+
+    const resolvedOff = withCameraAliasesResolved(
+      {
+        cameraBackgrounds: { [c920]: off, [LIN_BY_PATH_1]: blur },
+        cameraBackgroundMigration: 1
+      },
+      c920Device
+    )
+    expect(cameraOutputLayout(layout, c920, resolvedOff).cameraBackground).toBeUndefined()
+    expect(resolvedOff.cameraBackgrounds?.[LIN_BY_PATH_1]?.mode).toBe('blur')
   })
 })

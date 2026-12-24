@@ -858,3 +858,592 @@ fn plugging_or_unplugging_a_twin_keeps_the_same_camera_and_reopened_windows_stay
         vec![]
     );
 }
+
+#[test]
+fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
+    use crate::studio::camera_background::camera_output_layout;
+    use crate::studio::settings::StudioSettings;
+
+    const WIN_LEG: &str = "camera:windows-dshow:5553422043616d657261";
+    const WIN_T1: &str = "camera:windows-dshow:5553422043616d657261~1111111111111111";
+    const WIN_T2: &str = "camera:windows-dshow:5553422043616d657261~2222222222222222";
+    const LIN_BY_ID: &str = "camera:linux-v4l2:2f6465762f76346c2f62792d69642f7573622d63616d";
+    const LIN_BY_PATH_1: &str =
+        "camera:linux-v4l2:2f6465762f76346c2f62792d706174682f7063692d7573622d303a32";
+    const LIN_BY_PATH_2: &str =
+        "camera:linux-v4l2:2f6465762f76346c2f62792d706174682f7063692d7573622d303a33";
+
+    let cam = |id: &str, name: &str, alt: Option<&str>| Device {
+        alternate_id: alt.map(str::to_string),
+        ..device(id, name, DeviceKind::Camera)
+    };
+    let blur = json!({"mode": "blur", "blurPct": 60, "edges": "balanced"});
+    let off = json!({"mode": "off", "blurPct": 60, "edges": "balanced"});
+    let look = json!({"brightness": 0.2, "contrast": 1.1, "saturation": 0.9});
+    let layout = json!({"layoutPreset": "camera-only"});
+
+    let load = |doc: Value| StudioSettings::load(Some(&Value::String(doc.to_string())));
+
+    // Cases 1 & 2 (Windows LEG <-> T1 and Linux by-id <-> by-path):
+    // Twin plugged in while idle and restart with one camera both move
+    // cameraBackgrounds and cameraLooks onto the new id and remove the old id.
+    for (saved, now, twin2, now_name, twin2_name) in [
+        (WIN_LEG, WIN_T1, WIN_T2, "USB Camera (1)", "USB Camera (2)"),
+        (WIN_T1, WIN_LEG, WIN_T2, "USB Camera", "USB Camera (2)"),
+        (
+            LIN_BY_ID,
+            LIN_BY_PATH_1,
+            LIN_BY_PATH_2,
+            "USB Camera (1) · USB 1-2",
+            "USB Camera (2) · USB 1-3",
+        ),
+        (
+            LIN_BY_PATH_1,
+            LIN_BY_ID,
+            LIN_BY_PATH_2,
+            "USB Camera",
+            "USB Camera (2) · USB 1-3",
+        ),
+    ] {
+        let mut settings = load(json!({
+            "cameraBackgrounds": { saved: blur, now: off },
+            "cameraLooks": { saved: look },
+            "cameraBackgroundMigration": 1
+        }));
+        let devices = vec![
+            cam(now, now_name, Some(saved)),
+            cam(twin2, twin2_name, None),
+        ];
+        let before = json!({"cameraId": saved, "cameraName": "USB Camera"});
+        let next = reconcile(before.clone(), &devices);
+        assert_eq!(next["cameraId"], json!(now));
+
+        // Even with a stale `off` stored under `now`, moving `saved`'s active
+        // blur wins and removes `saved`.
+        assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
+        assert!(
+            settings
+                .get("cameraBackgrounds")
+                .unwrap()
+                .get(saved)
+                .is_none()
+        );
+        let out = camera_output_layout(&layout, next["cameraId"].as_str(), &settings);
+        assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
+        assert_eq!(out["cameraLook"]["brightness"], json!(0.2));
+
+        // Twin 2 (no alternate_id) never inherits Twin 1's background or look.
+        let resolved = settings.with_camera_aliases_resolved(&devices);
+        let out_t2 = camera_output_layout(&layout, Some(twin2), &resolved);
+        assert!(out_t2.get("cameraBackground").is_none());
+        assert!(out_t2.get("cameraLook").is_none());
+
+        // Case 3 (read-only lookup): a saved scene referencing `saved` still
+        // finds `now`'s blur and look via `with_camera_aliases_resolved`.
+        let out_saved = camera_output_layout(&layout, Some(saved), &resolved);
+        assert_eq!(out_saved["cameraBackground"]["mode"], json!("blur"));
+        assert_eq!(out_saved["cameraLook"]["brightness"], json!(0.2));
+    }
+
+    // User turns blur off on the active id, then the id changes (or a scene
+    // with the other id is read): stays off.
+    for (saved, now) in [(WIN_LEG, WIN_T1), (LIN_BY_ID, LIN_BY_PATH_1)] {
+        let mut settings = load(json!({
+            "cameraBackgrounds": { saved: off },
+            "cameraBackgroundMigration": 1
+        }));
+        let devices = vec![cam(now, "USB Camera (1)", Some(saved))];
+        let before = json!({"cameraId": saved, "cameraName": "USB Camera"});
+        let next = reconcile(before.clone(), &devices);
+        assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
+        let resolved = settings.with_camera_aliases_resolved(&devices);
+        assert!(
+            camera_output_layout(&layout, Some(now), &resolved)
+                .get("cameraBackground")
+                .is_none()
+        );
+        assert!(
+            camera_output_layout(&layout, Some(saved), &resolved)
+                .get("cameraBackground")
+                .is_none()
+        );
+    }
+
+    // Case 4 (Windows & Linux): app started with both twins already plugged in.
+    // Neither twin has `alternate_id`; reconcile auto-picks twin 1 whose base
+    // name matches the missing pick and carries over its blur and look.
+    for (saved, t1, t2, t1_name, t2_name) in [
+        (WIN_LEG, WIN_T1, WIN_T2, "USB Camera (1)", "USB Camera (2)"),
+        (
+            LIN_BY_ID,
+            LIN_BY_PATH_1,
+            LIN_BY_PATH_2,
+            "USB Camera (1) · USB 1-2",
+            "USB Camera (2) · USB 1-3",
+        ),
+    ] {
+        let mut settings = load(json!({
+            "cameraBackgrounds": { saved: blur },
+            "cameraLooks": { saved: look },
+            "cameraBackgroundMigration": 1
+        }));
+        let devices = vec![cam(t1, t1_name, None), cam(t2, t2_name, None)];
+        let before = json!({"cameraId": saved, "cameraName": "USB Camera"});
+        let next = reconcile(before.clone(), &devices);
+        assert_eq!(next["cameraId"], json!(t1));
+        assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
+        let out = camera_output_layout(&layout, next["cameraId"].as_str(), &settings);
+        assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
+        assert_eq!(out["cameraLook"]["brightness"], json!(0.2));
+        // Twin 2 stays uncovered.
+        let out_t2 = camera_output_layout(&layout, Some(t2), &settings);
+        assert!(out_t2.get("cameraBackground").is_none());
+    }
+
+    // Linux: an old `off` stored under a USB port (`by-path`) from a previous
+    // camera never removes the blur of a different camera now sitting in that
+    // port (`by-id` with `alternate_id = by-path`).
+    let c920_by_id = "camera:linux-v4l2:2f6465762f76346c2f62792d69642f63393230";
+    let settings = load(json!({
+        "cameraBackgrounds": {
+            c920_by_id: blur,
+            LIN_BY_PATH_1: off
+        },
+        "cameraBackgroundMigration": 1
+    }));
+    let c920_devices = vec![cam(c920_by_id, "Logitech C920", Some(LIN_BY_PATH_1))];
+    let resolved = settings.with_camera_aliases_resolved(&c920_devices);
+    let out = camera_output_layout(&layout, Some(c920_by_id), &resolved);
+    assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
+}
+
+#[tokio::test]
+async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_across_twin_ids() {
+    use crate::client::methods::RemoteIntentAckParams;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use videorc_protocol::ui_settings::{
+        UiSettingsChange, UiSettingsGetParams, UiSettingsSetParams, UiSettingsSnapshot,
+    };
+    use videorc_protocol::{
+        AudioProcessingUpdateParams, AudioProcessingUpdateResult, BackendHealth, DeviceList,
+        PreviewScreenStartParams, PreviewScreenStatus, RecordingState, RecordingStatus, Scene,
+        SessionStopParams, StartSessionParams,
+    };
+
+    use crate::studio::settings::keys;
+    use crate::studio::test_support::Silent;
+    use crate::studio::{Connection, RpcError, Studio, StudioBackend, StudioConfig};
+
+    struct TwinBackend {
+        entries: Mutex<BTreeMap<String, Value>>,
+        revision: Mutex<u64>,
+        devices: Mutex<Vec<Device>>,
+        scene_requests: Mutex<Vec<(String, Value)>>,
+        settings_batches: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl TwinBackend {
+        fn new(entries: BTreeMap<String, Value>, devices: Vec<Device>) -> Self {
+            Self {
+                entries: Mutex::new(entries),
+                revision: Mutex::new(1),
+                devices: Mutex::new(devices),
+                scene_requests: Mutex::new(Vec::new()),
+                settings_batches: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn last_layout_request(&self) -> Option<Value> {
+            self.scene_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(method, _)| {
+                    method == "scene.layout.apply_preview" || method == "scene.layout.apply_live"
+                })
+                .map(|(_, params)| params["layout"].clone())
+        }
+    }
+
+    impl StudioBackend for TwinBackend {
+        async fn health(&self) -> Result<BackendHealth, RpcError> {
+            Silent.health().await
+        }
+
+        async fn devices(&self) -> Result<DeviceList, RpcError> {
+            Ok(DeviceList {
+                devices: self.devices.lock().unwrap().clone(),
+                warnings: Vec::new(),
+            })
+        }
+
+        async fn recording_status(&self) -> Result<RecordingStatus, RpcError> {
+            Silent.recording_status().await
+        }
+
+        async fn scene(&self) -> Result<Scene, RpcError> {
+            Silent.scene().await
+        }
+
+        async fn settings_get(
+            &self,
+            _params: UiSettingsGetParams,
+        ) -> Result<UiSettingsSnapshot, RpcError> {
+            Ok(UiSettingsSnapshot {
+                revision: *self.revision.lock().unwrap(),
+                entries: self.entries.lock().unwrap().clone(),
+                local_storage_migrated: true,
+            })
+        }
+
+        async fn settings_set(
+            &self,
+            params: UiSettingsSetParams,
+        ) -> Result<UiSettingsChange, RpcError> {
+            self.settings_batches
+                .lock()
+                .unwrap()
+                .push(params.put.keys().cloned().collect());
+            let mut entries = self.entries.lock().unwrap();
+            for (k, v) in &params.put {
+                entries.insert(k.clone(), v.clone());
+            }
+            for k in &params.delete {
+                entries.remove(k);
+            }
+            let mut rev = self.revision.lock().unwrap();
+            *rev += 1;
+            Ok(UiSettingsChange {
+                revision: *rev,
+                put: params.put,
+                delete: params.delete,
+                writer: params.writer,
+            })
+        }
+
+        async fn session_start(
+            &self,
+            params: StartSessionParams,
+        ) -> Result<RecordingStatus, RpcError> {
+            Silent.session_start(params).await
+        }
+
+        async fn session_stop(
+            &self,
+            params: SessionStopParams,
+        ) -> Result<RecordingStatus, RpcError> {
+            Silent.session_stop(params).await
+        }
+
+        async fn audio_processing_update(
+            &self,
+            params: AudioProcessingUpdateParams,
+        ) -> Result<AudioProcessingUpdateResult, RpcError> {
+            Silent.audio_processing_update(params).await
+        }
+
+        async fn remote_intent_ack(&self, params: RemoteIntentAckParams) -> Result<(), RpcError> {
+            Silent.remote_intent_ack(params).await
+        }
+
+        async fn remote_surface_publish(&self, snapshot: Value) -> Result<(), RpcError> {
+            Silent.remote_surface_publish(snapshot).await
+        }
+
+        async fn preview_screen_start(
+            &self,
+            params: PreviewScreenStartParams,
+        ) -> Result<PreviewScreenStatus, RpcError> {
+            Silent.preview_screen_start(params).await
+        }
+
+        async fn scene_request(
+            &self,
+            method: &'static str,
+            params: Value,
+        ) -> Result<Value, RpcError> {
+            let layout = params.get("layout").cloned().unwrap_or(Value::Null);
+            self.scene_requests
+                .lock()
+                .unwrap()
+                .push((method.to_string(), params));
+            match method {
+                "compositor.status" => Ok(json!({ "sceneRevision": 1 })),
+                "scene.layout.apply_preview" | "scene.layout.apply_live" => Ok(json!({
+                    "sceneRevision": 2,
+                    "compositorStatus": { "sceneLayout": layout }
+                })),
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+
+    const LEG: &str = "camera:windows-dshow:5553422043616d657261";
+    const T1: &str = "camera:windows-dshow:5553422043616d657261~1111111111111111";
+    const T2: &str = "camera:windows-dshow:5553422043616d657261~2222222222222222";
+    let twin_devices = vec![
+        Device {
+            alternate_id: Some(LEG.to_string()),
+            ..device(T1, "USB Camera (1)", DeviceKind::Camera)
+        },
+        Device {
+            alternate_id: None,
+            ..device(T2, "USB Camera (2)", DeviceKind::Camera)
+        },
+    ];
+    let saved_scene = crate::scenes::v2::Scene {
+        id: "scene-leg".into(),
+        name: "Camera Scene".into(),
+        created_at: "2026-12-23T00:00:00Z".into(),
+        updated_at: "2026-12-23T00:00:00Z".into(),
+        shows: crate::scenes::v2::SceneShows::None,
+        horizontal: json!({ "layoutPreset": "camera-only", "arrangementMode": "preset" }),
+        vertical: json!({ "layoutPreset": "vertical-camera-only", "arrangementMode": "preset" }),
+        background: Value::Null,
+        audio: None,
+        cloud: None,
+    };
+    let mut initial = BTreeMap::new();
+    initial.insert(
+        keys::SETTINGS.to_string(),
+        Value::String(
+            json!({
+                "cameraBackgrounds": {
+                    LEG: { "mode": "blur", "blurPct": 60, "edges": "balanced" },
+                    T1: { "mode": "off", "blurPct": 60, "edges": "balanced" }
+                },
+                "cameraLooks": {
+                    LEG: { "brightness": 0.2, "contrast": 1.1, "saturation": 0.9 }
+                },
+                "cameraBackgroundMigration": 1
+            })
+            .to_string(),
+        ),
+    );
+    initial.insert(
+        keys::CAPTURE_CONFIG.to_string(),
+        Value::String(
+            json!({
+                "layout": { "layoutPreset": "camera-only", "arrangementMode": "preset" },
+                "sources": { "cameraId": LEG, "cameraName": "USB Camera", "captureOff": true }
+            })
+            .to_string(),
+        ),
+    );
+    let library = crate::scenes::v2::SceneLibrary {
+        scenes: vec![saved_scene],
+        on_stream_id: "scene-leg".into(),
+        pending_shortcuts: None,
+        vertical_layouts_repaired: true,
+    };
+    initial.insert(
+        keys::SCENES.to_string(),
+        Value::String(library.to_json().to_string()),
+    );
+
+    let backend = Arc::new(TwinBackend::new(initial, twin_devices.clone()));
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    let snapshot = backend
+        .settings_get(UiSettingsGetParams::default())
+        .await
+        .unwrap();
+    {
+        let mut guard = studio.lock();
+        guard.connection = Connection::Connected { pid: 1 };
+        guard.bootstrapped = true;
+        guard.settings.hydrate(snapshot);
+        guard.sources.set_devices(DeviceList {
+            devices: twin_devices.clone(),
+            warnings: Vec::new(),
+        });
+    }
+    studio.publish();
+
+    // 1. Reconcile moves cameraId LEG -> T1 and carries blur + look into T1
+    //    in the same ui.settings.set batch, beating the stale `off` on T1.
+    studio.reconcile_working_sources().await;
+    let batches = backend.settings_batches.lock().unwrap().clone();
+    assert!(
+        batches.iter().any(|batch| {
+            batch.contains(&keys::SETTINGS.to_string())
+                && batch.contains(&keys::CAPTURE_CONFIG.to_string())
+        }),
+        "reconcile must persist moved camera settings atomically with captureConfig: {batches:?}"
+    );
+    let snap = studio.snapshot();
+    assert_eq!(snap.settings.capture.sources.camera_id.as_deref(), Some(T1));
+    assert_eq!(
+        snap.settings.studio.camera_background(Some(T1)).unwrap()["mode"],
+        json!("blur")
+    );
+    assert_eq!(
+        snap.settings.studio.camera_look(Some(T1)).unwrap()["brightness"],
+        json!(0.2)
+    );
+
+    // 2. Case 3 (IDLE): switch to the saved scene carrying LEG while blur is
+    //    stored under T1. The sent layout must still have blur + look.
+    let leg_sources = json!({
+        "layout": { "layoutPreset": "camera-only", "arrangementMode": "preset" },
+        "sources": { "cameraId": LEG, "cameraName": "USB Camera", "captureOff": true },
+        "background": null
+    });
+    backend.scene_requests.lock().unwrap().clear();
+    assert!(
+        studio
+            .apply_saved_scene(
+                "scene-leg",
+                Some(leg_sources.clone()),
+                crate::studio::scene_switch::ApplyOptions::default(),
+            )
+            .await
+            .ok
+    );
+    let sent_idle = backend
+        .last_layout_request()
+        .expect("idle scene switch sends scene.layout.apply_preview");
+    assert_eq!(sent_idle["cameraBackground"]["mode"], json!("blur"));
+    assert_eq!(sent_idle["cameraLook"]["brightness"], json!(0.2));
+
+    // 3. Case 3 (SESSION ACTIVE — reconcile skipped!): set session Recording,
+    //    pick blur under T1, then switch to the saved scene carrying LEG.
+    {
+        let mut guard = studio.lock();
+        let mut active_status = guard.session.status().clone();
+        active_status.state = RecordingState::Recording;
+        active_status.session_id = Some("session:twin-test".to_string());
+        guard
+            .session
+            .apply_reported_status(active_status, std::time::Instant::now());
+    }
+    studio.publish();
+    assert!(
+        studio
+            .apply_camera_background(&json!({"mode": "blur", "blurPct": 75, "edges": "balanced"}))
+            .await
+    );
+    backend.scene_requests.lock().unwrap().clear();
+    assert!(
+        studio
+            .apply_saved_scene(
+                "scene-leg",
+                Some(leg_sources.clone()),
+                crate::studio::scene_switch::ApplyOptions::default(),
+            )
+            .await
+            .ok
+    );
+    let sent_live = backend
+        .last_layout_request()
+        .expect("live scene switch sends scene.layout.apply_live");
+    assert_eq!(sent_live["cameraBackground"]["mode"], json!("blur"));
+    assert_eq!(sent_live["cameraBackground"]["blurPct"], json!(75));
+    assert_eq!(sent_live["cameraLook"]["brightness"], json!(0.2));
+
+    // 4. User turns blur OFF while on T1: removes LEG alias entry so switching
+    //    to the LEG scene (live or idle) stays Off.
+    assert!(
+        studio
+            .apply_camera_background(&json!({"mode": "off", "blurPct": 75, "edges": "balanced"}))
+            .await
+    );
+    backend.scene_requests.lock().unwrap().clear();
+    assert!(
+        studio
+            .apply_saved_scene(
+                "scene-leg",
+                Some(leg_sources),
+                crate::studio::scene_switch::ApplyOptions::default(),
+            )
+            .await
+            .ok
+    );
+    let sent_off = backend
+        .last_layout_request()
+        .expect("scene switch after turning blur off sends scene.layout.apply_live");
+    assert!(
+        sent_off.get("cameraBackground").is_none(),
+        "turning blur off must stay off on the other id: {sent_off}"
+    );
+
+    // 5. Linux Rule 4 correction: turning blur Off on a lone camera (`by-id`)
+    //    sitting in a USB port (`by-path`) keeps that camera Off AND leaves
+    //    the port's own `by-path` blur entry intact for a previous camera.
+    const C920_BY_ID: &str = "camera:linux-v4l2:2f6465762f76346c2f62792d69642f63393230";
+    const PORT_1_BY_PATH: &str =
+        "camera:linux-v4l2:2f6465762f76346c2f62792d706174682f7063692d7573622d303a32";
+    let linux_devices = vec![Device {
+        alternate_id: Some(PORT_1_BY_PATH.to_string()),
+        ..device(C920_BY_ID, "Logitech C920", DeviceKind::Camera)
+    }];
+    let mut linux_initial = BTreeMap::new();
+    linux_initial.insert(
+        keys::SETTINGS.to_string(),
+        Value::String(
+            json!({
+                "cameraBackgrounds": {
+                    PORT_1_BY_PATH: { "mode": "blur", "blurPct": 60, "edges": "balanced" }
+                },
+                "cameraBackgroundMigration": 1
+            })
+            .to_string(),
+        ),
+    );
+    linux_initial.insert(
+        keys::CAPTURE_CONFIG.to_string(),
+        Value::String(
+            json!({
+                "layout": { "layoutPreset": "camera-only", "arrangementMode": "preset" },
+                "sources": { "cameraId": C920_BY_ID, "cameraName": "Logitech C920", "captureOff": true }
+            })
+            .to_string(),
+        ),
+    );
+    let linux_backend = Arc::new(TwinBackend::new(linux_initial, linux_devices.clone()));
+    let linux_studio = Arc::new(Studio::new(linux_backend.clone(), StudioConfig::default()));
+    let linux_snap = linux_backend
+        .settings_get(UiSettingsGetParams::default())
+        .await
+        .unwrap();
+    {
+        let mut guard = linux_studio.lock();
+        guard.connection = Connection::Connected { pid: 1 };
+        guard.bootstrapped = true;
+        guard.settings.hydrate(linux_snap);
+        guard.sources.set_devices(DeviceList {
+            devices: linux_devices,
+            warnings: Vec::new(),
+        });
+    }
+    linux_studio.publish();
+    assert!(
+        linux_studio
+            .apply_camera_background(&json!({"mode": "off", "blurPct": 60, "edges": "balanced"}))
+            .await
+    );
+    // C920 reads Off, while PORT_1_BY_PATH still preserves its earlier camera's blur!
+    let snap = linux_studio.snapshot();
+    assert_eq!(
+        snap.settings
+            .studio
+            .camera_background(Some(C920_BY_ID))
+            .unwrap()["mode"],
+        json!("off")
+    );
+    let stored_raw = linux_backend
+        .entries
+        .lock()
+        .unwrap()
+        .get(keys::SETTINGS)
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    let stored_json: Value = serde_json::from_str(&stored_raw).unwrap();
+    assert_eq!(
+        stored_json["cameraBackgrounds"][PORT_1_BY_PATH]["mode"],
+        json!("blur"),
+        "Linux USB port entry must stay intact when another camera in that port turns blur off"
+    );
+}

@@ -1173,9 +1173,43 @@ impl<B: StudioBackend> Studio<B> {
                 event.next_name.as_deref().unwrap_or("none"),
             ));
         }
-        if let Err(error) = self
-            .update_capture_config(|config| config["sources"] = next)
-            .await
+        let staged = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let mut writes = Vec::with_capacity(2);
+            let mut studio =
+                super::settings::StudioSettings::load(inner.settings.get(keys::SETTINGS));
+            if studio.move_camera_settings_on_reconcile(&before, &next, &devices) {
+                writes.push(super::SettingWrite::Put {
+                    key: keys::SETTINGS.to_string(),
+                    value: studio.stored(),
+                });
+            }
+            let mut next_config = inner.capture.config.clone();
+            next_config["sources"] = next;
+            let stored = capture_config::stored_capture_config(&next_config);
+            writes.push(super::SettingWrite::Put {
+                key: keys::CAPTURE_CONFIG.to_string(),
+                value: stored.clone(),
+            });
+            match inner.stage_writes(&writes, &self.config.logger) {
+                Ok(()) => {
+                    inner.capture.set(next_config, Some(stored));
+                    self.stage_live_audio_and_kick(inner);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        let result = match staged {
+            Ok(()) => {
+                self.publish();
+                self.flush_settings().await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result
             && !super::settings_write_kept(&error)
         {
             self.config.logger.warn(format!(
