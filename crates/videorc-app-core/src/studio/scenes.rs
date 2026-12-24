@@ -28,11 +28,13 @@
 //! delete flow) is [`super::scene_switch`] (part 3b).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 use videorc_protocol::{Device, DeviceKind, DeviceStatus};
 
 use super::capture_config::{coerce_video_to_orientation, simulcast_armed};
+use super::preview_scene::LayoutCommit;
 use super::scene_switch::{LayoutTarget, ReloadMark, SwitchCore};
 use super::settings::{SettingWrite, StudioSettings, encode, keys};
 use super::{Inner, Studio, StudioBackend};
@@ -100,6 +102,10 @@ pub struct ScenesView {
     pub pending_scene_id: Option<String>,
     /// A transaction is on its way (`visualTransactionPending`).
     pub transaction_pending: bool,
+    /// The newest layout transaction's commit, for the followers of the
+    /// Studio's scene ([`super::preview_scene::SceneFollow`]). `None` for a
+    /// scene read back from the backend after a failed switch.
+    pub layout_commit: Option<Arc<LayoutCommit>>,
     /// The working background as the last commit drew it (`workingBackground`).
     pub working_background: Option<Value>,
     /// The look on stream now as a saved scene would keep it (`workingVisual`),
@@ -473,6 +479,7 @@ impl Inner {
         let Some(state) = &self.scenes.state else {
             return ScenesView {
                 working_visual,
+                layout_commit: self.scenes.switch.layout_commit(),
                 reload_mark: self.reload_mark(),
                 ..ScenesView::default()
             };
@@ -506,6 +513,7 @@ impl Inner {
             pending_layout: self.scenes.switch.pending_layout.clone(),
             pending_scene_id: self.scenes.switch.pending_id.clone(),
             transaction_pending: self.scenes.switch.transaction_pending,
+            layout_commit: self.scenes.switch.layout_commit(),
             working_background: self.scenes.switch.working_background.clone(),
             working_visual,
             switch_progress: self.scenes.switch.progress.clone(),

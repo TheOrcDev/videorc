@@ -5,7 +5,9 @@
 // a key superseding a pending switch, and both stream orientations (including
 // a screen on the vertical leg while the program is Camera only).
 // Keeps plan 210's relaunch, Follow, Hide screen on every output,
-// password-manager hide, and plan 219's out-of-sight recovery checks.
+// password-manager hide, and plan 219's out-of-sight recovery checks. A titled
+// window resized while it is recorded must fill the picture again (W117), and a
+// setting that can only record a whole display must refuse the window (W98).
 //
 // Alpha is red/full-bleed; Beta is blue/shrunk. Encoded frame analysis must
 // see every cut, zero black and zero wrong-layout frames. Switch timing and
@@ -21,7 +23,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { hostname, loadavg, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -39,6 +41,7 @@ import {
   frontApp,
   launchFixtureApp,
   minimizeFixtureApp,
+  resizeFixtureApp,
   restoreFixtureApp,
   stopFixtureApp,
   stopFixtureApps,
@@ -65,9 +68,13 @@ import {
   outOfSightGate,
   outOfSightRefusalCopyOk,
   relaunchGate,
+  shedBeforeHideSkip,
+  showProofLines,
   smartScenesVerdict,
   switchGate,
-  unwrapContentClockMs
+  unwrapContentClockMs,
+  windowFillsPictureVerdict,
+  windowRefusalVerdict
 } from './lib/smart-scenes-gate.mjs'
 import { requestSmokeCommand, waitForRendererHook } from './lib/smoke-command-client.mjs'
 import {
@@ -180,10 +187,8 @@ try {
     outputDir: join(tmpdir(), `videorc-fixture-apps-${fixtureSourceHash}`)
   })
   log(`fixture apps in ${fixtures.outputDir}`)
-  // Beta sits above Alpha's motion strip, never over it: both strips stay
-  // visible, so neither window goes still on screen.
-  const alpha = await launchFixture(fixtures.apps.alpha, { x: 40, y: 40 })
-  let beta = await launchFixture(fixtures.apps.beta, { x: 200, y: 230 })
+  const alpha = await launchFixture(fixtures.apps.alpha)
+  let beta = await launchFixture(fixtures.apps.beta)
   log(
     `fixtures: alpha window ${alpha.windowId} (pid ${alpha.pid}), beta window ${beta.windowId} (pid ${beta.pid})`
   )
@@ -654,6 +659,86 @@ try {
       switchPixels.wrongLayoutFramesTotal > 0)
   )
     fail('STOP: black or wrong-layout frames in the switching recording')
+  // W117: Alpha's titled window changes size while it is recorded: smaller,
+  // smaller again, then back. Each time it must fill the picture again.
+  summary.steps.resize = await step('resize', async () => {
+    const run = await recordWhile('resize', smoke, async (variant) => {
+      variant.resizes = []
+      for (let index = 0; index < 3; index += 1) {
+        const resized = await resizeFixtureApp(alpha)
+        await sleep(1200)
+        const status = await request(ws, timeoutMs, 'preview.screen.status')
+        variant.resizes.push({ ...resized, checkedAtMs: Date.now(), status })
+        // The picture read at `checkedAtMs` must be from before the next size.
+        await sleep(400)
+      }
+    })
+    const failures = []
+    const rows = run.resizes.map(({ width, height, atMs, checkedAtMs, status }) => {
+      const frame = decodeFrameAt(run.recording.file, checkedAtMs - run.analysis.anchor.offsetMs)
+      const verdict = windowFillsPictureVerdict({ ...frame, window: { width, height } })
+      failures.push(...verdict.failures)
+      const shape = status.requestedWidth / status.requestedHeight
+      // A status without a size must fail too, not pass as NaN.
+      if (!Number.isFinite(shape) || Math.abs(shape - width / height) > 0.01)
+        failures.push(
+          `the capture is ${status.requestedWidth}x${status.requestedHeight} for a ${width}x${height} window`
+        )
+      return {
+        window: `${width}x${height}`,
+        capture: `${status.requestedWidth}x${status.requestedHeight}`,
+        atMs,
+        across: verdict.across,
+        down: verdict.down
+      }
+    })
+    return {
+      ok: failures.length === 0,
+      failures,
+      rows,
+      recording: run.recording,
+      detail: rows.map((row) => `${row.window} captured at ${row.capture}`).join(', ')
+    }
+  })
+
+  // A Mac records 4K 60 through FFmpeg, which only knows whole displays: with
+  // a window shared it once put the whole main display into the file. Going
+  // live has its own limits, which must refuse before any source is opened.
+  summary.steps.windowRefusals = await step('window-refusals', async () => {
+    const rows = []
+    for (const [name, recordVideo, live, wanted] of [
+      [
+        'record 4K 60',
+        {
+          preset: 'record-4k60-experimental',
+          width: 3840,
+          height: 2160,
+          fps: 60,
+          bitrateKbps: 50000
+        },
+        false,
+        /Window capture can't run with this recording setting\./
+      ],
+      [
+        'record 1440p 60 while live',
+        { ...video, width: 2560, height: 1440, fps: 60, bitrateKbps: 16000 },
+        true,
+        /30fps recording profile|must be 1080p or lower|4K livestreaming is not enabled/
+      ]
+    ])
+      rows.push({
+        name,
+        ...windowRefusalVerdict({ name, wanted, ...(await refusedStart(smoke, recordVideo, live)) })
+      })
+    const failures = rows.flatMap((row) => row.failures)
+    return {
+      ok: failures.length === 0,
+      failures,
+      rows,
+      detail: rows.map((row) => `${row.name}: "${row.refusal}", no file`).join('; ')
+    }
+  })
+
   // D18: ten Camera only → app swaps, retaining the native capture owner.
   summary.steps.cameraReturn = await step('camera-return', async () => {
     // The fixture camera, never a real one unless the run opts in.
@@ -1126,7 +1211,7 @@ try {
           `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(targets.beta.sceneId)})`
         )
     const afterRefusal = await renderer.state()
-    beta = await launchFixture(fixtures.apps.beta, { x: 200, y: 230 })
+    beta = await launchFixture(fixtures.apps.beta)
     targets.beta.fixture = beta
     fixtureProcesses.splice(
       fixtureProcesses.findIndex((entry) => entry.windowId === windowIdBefore),
@@ -1421,7 +1506,8 @@ try {
     await waitForReceiverExit(receiver, 20_000)
     const screenFile = camera ? takeSiblingPaths(combined).screen : null
     // Plan 200 D1: under load the separate files are shed so Combined keeps
-    // up, and they end there. A shed Screen file is judged for leaks only.
+    // up, and they end there. A shed Screen file is judged for leaks only, and
+    // one that ended before the hide is a named SKIP.
     const shedEvent = events
       .slice(sessionEventsFrom)
       .find(
@@ -1448,24 +1534,49 @@ try {
       }
       const analysis = analyzeFile(file, flashes)
       frames[name] = analysis
-      if (!analysis.anchor) {
-        outputs[name] = {
-          ok: false,
-          failures: [
-            'no white flash frame found; the file cannot be aligned to the hide and show presses'
-          ],
-          file,
-          frameCount: analysis.features.length
-        }
-        continue
-      }
       // Privacy by content: no picture of the hidden span, at either edge.
+      // It reads each picture's own clock, so it needs no alignment.
       const content = hiddenContentVerdict({
         features: analysis.features,
         ptsMs: analysis.ptsMs,
         hideGateAtMs,
         showAtMs
       })
+      const showProof = showProofLines(content)
+      for (const line of showProof) log(`  Show edge, ${name}: ${line}`)
+      const shedSkip =
+        name === 'screenFile' && shedEvent
+          ? shedBeforeHideSkip({
+              features: analysis.features,
+              content,
+              shedAtMs: shedEvent.atMs
+            })
+          : null
+      if (shedSkip) {
+        log(`  Screen file: SKIP (${shedSkip})`)
+        outputs[name] = {
+          ok: true,
+          skipped: true,
+          reason: shedSkip,
+          failures: [],
+          content,
+          file,
+          frameCount: analysis.features.length
+        }
+        continue
+      }
+      if (!analysis.anchor) {
+        outputs[name] = {
+          ok: false,
+          failures: [
+            ...content.failures,
+            `no white flash frame found in ${analysis.features.length} frames; the file cannot be aligned to the hide and show presses`
+          ],
+          file,
+          frameCount: analysis.features.length
+        }
+        continue
+      }
       // The frost itself, in the file's own timeline.
       const frost = frostRunVerdict({
         features: analysis.features,
@@ -1485,6 +1596,7 @@ try {
         failures: [...content.failures, ...(shed ? [] : frost.failures)],
         shed,
         content,
+        showProof,
         file,
         frameCount: analysis.features.length,
         anchor: analysis.anchor,
@@ -1534,7 +1646,7 @@ try {
           output.skipped
             ? `${name}: SKIP (${output.reason})`
             : output.content
-              ? `${name}: ${output.content.leaks.length} hidden picture(s) (last live picture drawn ${fmt(output.content.lastBeforeHideMs)} ms before the hide, first ${fmt(output.content.firstAfterShowMs)} ms after the show; clock read on ${output.content.liveReadable}/${output.content.liveFrames} live frames), ${output.shed ? `frost not judged: ${output.shed}` : `frost ${output.hidden.frostedFrames}/${output.hidden.frames} over ${fmt(output.frost?.durationMs)} ms (sharp max ${output.hidden.sharpMax}, live p50 ${output.liveBefore.sharpP50}→${output.liveAfter.sharpP50}), anchored hide ${fmt(output.hideLatencyMs)} ms, show ${fmt(output.showLatencyMs)} ms`}${output.ok ? '' : ' FAIL'}`
+              ? `${name}: ${output.content.leaks.length} hidden picture(s) (last live picture drawn ${fmt(output.content.lastBeforeHideMs)} ms before the hide, first ${fmt(output.content.firstAfterShowMs)} ms after the show; clock read on ${output.content.liveReadable}/${output.content.liveFrames} live frames${output.content.onScreenAtShow.length ? `; ${output.content.onScreenAtShow.length} from before the show, proven still on screen at it` : ''}), ${output.shed ? `frost not judged: ${output.shed}` : `frost ${output.hidden.frostedFrames}/${output.hidden.frames} over ${fmt(output.frost?.durationMs)} ms (sharp max ${output.hidden.sharpMax}, live p50 ${output.liveBefore.sharpP50}→${output.liveAfter.sharpP50}), anchored hide ${fmt(output.hideLatencyMs)} ms, show ${fmt(output.showLatencyMs)} ms`}${output.ok ? '' : ' FAIL'}`
               : `${name}: ${output.failures.join('; ')}`
         )
         .join('; ')
@@ -2073,6 +2185,70 @@ async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
   return variant
 }
 
+/** One frame of `file` at `ptsMs`, as RGB. */
+function decodeFrameAt(file, ptsMs) {
+  const [width, height] = [480, 270]
+  const frame = execFileSync(
+    ffmpegPath,
+    [
+      ...['-v', 'error', '-ss', String(Math.max(0, ptsMs) / 1000), '-i', file],
+      ...['-frames:v', '1', '-vf', `scale=${width}:${height}:flags=area`],
+      ...['-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']
+    ],
+    { maxBuffer: 16 * 1024 * 1024 }
+  )
+  assert.equal(frame.length, width * height * 3, `no frame at ${Math.round(ptsMs)} ms of ${file}`)
+  return { frame, width, height }
+}
+
+/** Every recording, stream or unfinished file under the evidence directory. */
+function mediaFiles() {
+  return readdirSync(outputDirectory, { recursive: true })
+    .map(String)
+    .filter((path) => /\.(mp4|mkv|mov|m4a|aac|wav|flv|ts|h264|hevc|part|tmp|partial)$/i.test(path))
+}
+
+/**
+ * Asks for a start that must be refused. Should it start after all, it stops at
+ * once and its files go: they may hold the whole display.
+ */
+async function refusedStart(smoke, recordVideo, live) {
+  const directory = await requestSmokeCommand(
+    smoke,
+    'authorize-smoke-resource',
+    { path: outputDirectory, kind: 'output-directory' },
+    { timeoutMs }
+  )
+  const { visual } = await createRendererDriver(smoke).state()
+  assert.ok(visual.sources.windowId, 'a window must be shared')
+  // Nothing listens there: a refused start never connects.
+  const serverUrl = live ? `rtmp://127.0.0.1:${await freeTcpPort(rtmpPortBase)}/live` : ''
+  const streamKey = live ? 'smart-scenes' : ''
+  const before = new Set(mediaFiles())
+  let refusal = null
+  await request(ws, timeoutMs, 'session.start', {
+    sources: visual.sources,
+    layout: visual.layout,
+    background: null,
+    output: {
+      recordEnabled: true,
+      streamEnabled: live,
+      outputDirectoryCapability: directory.capabilityId,
+      video: recordVideo,
+      rtmp: { preset: 'custom', serverUrl, streamKey }
+    }
+  }).catch((error) => {
+    refusal = error?.message ?? String(error)
+  })
+  if (refusal == null) await request(ws, timeoutMs, 'session.stop')
+  // A file written by a process that is still ending would show by then.
+  await sleep(1500)
+  const { state } = await request(ws, timeoutMs, 'recording.status')
+  const files = mediaFiles().filter((path) => !before.has(path))
+  for (const path of files) rmSync(join(outputDirectory, path), { force: true })
+  return { refusal, state, files }
+}
+
 /** Decodes one file to per-frame features and anchors it on the flashes. */
 function analyzeFile(file, flashes) {
   const { features, ptsMs, width, height } = decodeSceneFrames(file, {
@@ -2522,10 +2698,27 @@ async function waitForEvent(predicate, description, waitMs) {
 // ---------------------------------------------------------------------------
 // Fixtures and the RTMP sink
 
-async function launchFixture(app, placement) {
-  const fixture = await launchFixtureApp(app, { ...placement, width: 1280, height: 720 })
-  fixtureProcesses.push(fixture)
-  return fixture
+/**
+ * 16:9, so a full window fills the picture: the layout, the content clock and
+ * the frost are all read by where they are in it. AppKit gives a window that
+ * doesn't fit the screen another shape (a hosted Mac's is about 1024x768), so
+ * the smaller size is for those. Beta sits above Alpha's motion strip, never
+ * over it: both strips stay visible, so neither window goes still on screen.
+ */
+async function launchFixture(app) {
+  for (const { width, height, ...places } of [
+    { width: 1280, height: 720, alpha: { x: 40, y: 40 }, beta: { x: 200, y: 230 } },
+    { width: 960, height: 540, alpha: { x: 20, y: 100 }, beta: { x: 50, y: 190 } }
+  ]) {
+    const fixture = await launchFixtureApp(app, { ...places[app.key], width, height })
+    fixtureProcesses.push(fixture)
+    if (fixture.frame?.width === width && fixture.frame.height === height) return fixture
+    log(
+      `${app.name} asked for ${width}x${height} and got ${fixture.frame?.width}x${fixture.frame?.height}`
+    )
+    await stopFixtureApp(fixture)
+  }
+  fail(`${app.name} fits this screen at neither size; its pictures can't be judged`)
 }
 
 function fixtureByKey(key) {
@@ -2689,6 +2882,8 @@ function printHuman(summaryValue) {
         ? 'smoke:smart-scenes: PASS (migration, append/reorder/keys, retained capture, both legs, relaunch, Follow and privacy)'
         : `smoke:smart-scenes: FAIL ${summaryValue.verdict.failures.join('; ')}`
     )
+    for (const line of summaryValue.verdict.notJudged)
+      console.log(`smoke:smart-scenes: NOT JUDGED ${line}`)
   }
 }
 

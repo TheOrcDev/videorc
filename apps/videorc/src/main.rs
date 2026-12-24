@@ -69,6 +69,8 @@ mod screens;
 // parts wait for GPUI gaps (docs/gpui/ui-driver.md) and are not called yet.
 #[allow(dead_code)]
 mod smoke;
+#[cfg(test)]
+mod test_backend;
 
 use std::cell::RefCell;
 use std::rc::Rc;

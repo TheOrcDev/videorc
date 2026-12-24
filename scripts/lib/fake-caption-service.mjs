@@ -39,7 +39,10 @@ export async function startFakeCaptionService({
   minSpeechPeak = null,
   // false: the first audio frame no longer triggers the canned transcript;
   // finals come only from `emitRealtimeFinal` (the co-host spotlight smoke).
-  autoTranscript = true
+  autoTranscript = true,
+  // Every binary audio frame as it arrives, for a smoke that looks for its
+  // own speech in the sound (plan 274 S9): `(client, bytes, rate)`.
+  onRealtimeAudio = null
 }) {
   const state = {
     realtimeAvailable: true,
@@ -315,6 +318,7 @@ export async function startFakeCaptionService({
       state.audioAppends += 1
       state.audioBytes += bytes.length
       if (bytes.length === 0) state.emptyAudioAppends += 1
+      onRealtimeAudio?.(ws, bytes, timeline.rate)
       timeline.lastStartMs = timeline.sentMs
       timeline.sentMs += (bytes.length / (timeline.rate * 2)) * 1000
       if (state.assistantResponseOnNextAudio) {
@@ -436,6 +440,23 @@ export async function startFakeCaptionService({
       }
       state.emittedFinals.push({ itemId: scriptedItemId, text, at: Date.now(), reached })
       return reached
+    },
+    /**
+     * Answer sound the smoke found in `client`'s own stream, as a speech
+     * model does: first a partial with the words, then the final, both from
+     * `startSecond` of that stream (plan 274 S9). Resolves once the final is
+     * written.
+     */
+    async answerSpeech(client, text, { startSecond, endSecond, finalAfterMs = 250 }) {
+      const id = `heard-item-${++scriptedItemSeq}`
+      const send = (part) => {
+        if (client.readyState !== 1) throw new Error('The transcription socket closed.')
+        client.send(JSON.stringify({ id, text, startSecond, ...part }))
+      }
+      send({ type: 'transcript-partial' })
+      await new Promise((resolveGap) => setTimeout(resolveGap, finalAfterMs))
+      send({ type: 'transcript-final', endSecond })
+      state.emittedFinals.push({ itemId: id, text, at: Date.now(), reached: 1 })
     },
     /**
      * Push several scripted utterances in order, `gapMs` apart: one spoken

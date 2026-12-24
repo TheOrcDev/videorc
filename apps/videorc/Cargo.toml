@@ -73,6 +73,11 @@ raw-window-handle = "0.6"
 [dev-dependencies]
 # Headless GPUI rendering for component regression tests.
 gpui = { workspace = true, features = ["test-support"] }
+# A backend that refuses, for the captions feed's stop test: the core's own
+# WebSocket version, over a loopback listener.
+futures-util = "0.3"
+tokio = { version = "1.48", features = ["io-util", "net"] }
+tokio-tungstenite = "0.29"
 
 [build-dependencies]
 # build.rs reads the release version from apps/desktop/package.json.

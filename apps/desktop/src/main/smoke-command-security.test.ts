@@ -206,6 +206,7 @@ describe('smoke command security', () => {
         'diagnostics.stats',
         'encoder_bridge.synthetic_record',
         'recording.start_test',
+        'test.focusZoom.pointer',
         'test.joinChime.ring'
       ])
     )

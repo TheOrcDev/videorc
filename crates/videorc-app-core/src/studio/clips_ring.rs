@@ -166,6 +166,8 @@ pub struct ClipsRing {
     sources_key: Option<String>,
     visual_key: Option<String>,
     shape_key: Option<String>,
+    /// What the layout draws, last seen ([`Self::note_fixed_picture`]).
+    picture_key: Option<String>,
     gate_key: Option<(bool, Option<ClipsWait>)>,
     portal_share: Option<String>,
 }
@@ -198,6 +200,7 @@ impl ClipsRing {
             sources_key: None,
             visual_key: None,
             shape_key: None,
+            picture_key: None,
             gate_key: None,
             portal_share: None,
         }
@@ -425,6 +428,31 @@ impl ClipsRing {
             self.scene_reloads = self.scene_reloads.saturating_sub(1);
         }
         vec![ClipsCommand::Schedule(PASS_DELAY)]
+    }
+
+    /// W132: the layout draws something else (Camera only after a scene with
+    /// the screen) while the ring keeps the picture it started with
+    /// (`fixed`, [`super::fixed_picture::ring_keeps_its_picture`]). Such a
+    /// ring stops and comes back with the new picture, or a clip saved later
+    /// would still show the whole screen. A ring that composes live follows
+    /// the layout by itself. The first call only remembers it.
+    pub fn note_fixed_picture(
+        &mut self,
+        picture_key: &str,
+        fixed: bool,
+        facts: &StudioFacts,
+    ) -> Vec<ClipsCommand> {
+        let previous = self.picture_key.replace(picture_key.to_string());
+        if !fixed || previous.is_none_or(|previous| previous == picture_key) {
+            return Vec::new();
+        }
+        if clips::should_restart_for_sources(facts.recording_replay_only, &facts.recording_state) {
+            return vec![self.restart_for_sources(false, true)];
+        }
+        if self.starting && self.sources_moved.is_none() {
+            self.sources_moved = Some(SourcesMoved::Audio);
+        }
+        Vec::new()
     }
 
     /// The session's shape changed: the Output quality, the orientation, a

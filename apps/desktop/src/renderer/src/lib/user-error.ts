@@ -137,11 +137,17 @@ const KNOWN_CODES: Readonly<Record<string, string>> = {
   'layout-screen-not-selected':
     'This scene needs a screen or window. Pick one in Sources, or choose a camera-only scene.',
   'layout-camera-not-selected':
-    'This scene needs a camera. Turn one on in Sources, or choose a scene without a camera.'
+    'This scene needs a camera. Turn one on in Sources, or choose a scene without a camera.',
+  // W132: a recording that keeps the picture it started with.
+  'scene-change-refused':
+    "Changing the scene isn't available on this recording. Stop and record again.",
+  'takeover-refused': "Takeovers aren't available on this recording. Stop and record again."
 }
 const WARNING_CODES = new Set([
   'layout-screen-not-selected',
   'layout-camera-not-selected',
+  'scene-change-refused',
+  'takeover-refused',
   'command-expired-before-dispatch',
   'command-lane-full',
   'screen-import-busy',

@@ -336,7 +336,7 @@ impl<B: StudioBackend> Studio<B> {
         if let Some(orientation) = orientation {
             let vertical = orientation == "vertical";
             if !self.switch_orientation(vertical).await {
-                return AgentIntentOutcome::refused(copy::LAYOUT_FAILED);
+                return AgentIntentOutcome::refused(self.scene_change_failure(copy::LAYOUT_FAILED));
             }
             said.push(if vertical {
                 "The picture is vertical (9:16)."
@@ -346,7 +346,7 @@ impl<B: StudioBackend> Studio<B> {
         }
         if let Some(preset) = preset {
             if !self.apply_layout_preset(preset).await {
-                return AgentIntentOutcome::refused(copy::LAYOUT_FAILED);
+                return AgentIntentOutcome::refused(self.scene_change_failure(copy::LAYOUT_FAILED));
             }
             said.push("The layout changed.");
         }
@@ -368,7 +368,7 @@ impl<B: StudioBackend> Studio<B> {
                 json!(framing),
             );
             if !self.apply_camera_preset(patch, false).await {
-                return AgentIntentOutcome::refused(copy::LAYOUT_FAILED);
+                return AgentIntentOutcome::refused(self.scene_change_failure(copy::LAYOUT_FAILED));
             }
             said.push(if framing == "fit" {
                 "The screen fits the picture."
@@ -378,7 +378,7 @@ impl<B: StudioBackend> Studio<B> {
         }
         if let Some(on) = animate {
             if self.set_animate_scene_changes(on).await.is_err() {
-                return AgentIntentOutcome::refused(copy::LAYOUT_FAILED);
+                return AgentIntentOutcome::refused(self.scene_change_failure(copy::LAYOUT_FAILED));
             }
             said.push(if on {
                 "Scene changes animate."

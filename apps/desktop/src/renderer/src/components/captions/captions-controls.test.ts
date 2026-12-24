@@ -16,12 +16,16 @@ import { CaptionsControls } from './captions-controls'
 
 const mocked = vi.hoisted(() => ({
   core: {} as Record<string, unknown>,
-  gate: { allowed: true } as { allowed: boolean; reason?: string; upgradeUrl?: string }
+  gate: { allowed: true } as { allowed: boolean; reason?: string; upgradeUrl?: string },
+  held: false
 }))
 vi.mock('@/hooks/use-studio', () => ({
   useStudioCore: () => mocked.core,
   useStudioCaptions: () => ({ captionLines: [] }),
   useStudioCloud: () => ({ cloudStatus: null })
+}))
+vi.mock('@/hooks/use-held-for', () => ({
+  useHeldFor: (holds: boolean) => holds && mocked.held
 }))
 vi.mock('@/lib/entitlement-ui', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/entitlement-ui')>()),
@@ -35,7 +39,9 @@ function render({
   overlayCaptions = { showOnStream: true, showInRecording: false },
   platform = 'darwin',
   burnTarget = 'stream' as CaptureConfig['captions']['burnTarget'],
-  isSessionActive = false
+  isSessionActive = false,
+  held = false,
+  wsStatus = 'connected'
 } = {}): string {
   const captureConfig: CaptureConfig = {
     ...defaultCaptureConfig,
@@ -61,8 +67,10 @@ function render({
     selectedMicrophone: undefined,
     setCaptureConfig: vi.fn(),
     startCaptions: vi.fn(),
-    toggleCaptionsWindow: vi.fn()
+    toggleCaptionsWindow: vi.fn(),
+    wsStatus
   }
+  mocked.held = held
   return renderToStaticMarkup(createElement(TooltipProvider, null, createElement(CaptionsControls)))
 }
 
@@ -122,6 +130,18 @@ describe('Captions page (plan 174 S3.7)', () => {
     expect(markup).not.toContain('data-variant="locked"')
     expect(disabledAttr(markup, 'role="switch"')).toBe(false)
     expect(disabledAttr(markup, 'id="caption-language"')).toBe(false)
+  })
+
+  it('says when captions that are off still hear you', () => {
+    const live = { state: 'live' } as CaptionsStatus
+    const marker = 'data-testid="captions-still-on"'
+    expect(render({ status: live, held: true })).toContain(marker)
+    // A stop on its way says nothing yet, a stopped one never does, and on,
+    // the status line already says it. Out of touch, nothing is known.
+    expect(render({ status: live })).not.toContain(marker)
+    expect(render({ held: true })).not.toContain(marker)
+    expect(render({ enabled: true, status: live, held: true })).not.toContain(marker)
+    expect(render({ status: live, held: true, wsStatus: 'closed' })).not.toContain(marker)
   })
 
   it('says the state once: no chip beside the switch, one dot while on (V-5)', () => {
