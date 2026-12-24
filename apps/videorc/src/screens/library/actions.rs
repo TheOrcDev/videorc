@@ -396,7 +396,10 @@ impl LibraryScreen {
                     |this, result, _| {
                         this.ui.importing = false;
                         match result {
-                            Ok(Some(id)) => this.ui.focus_session(&id),
+                            Ok(Some(id)) => {
+                                this.ui.focus_session(&id);
+                                this.show_row = Some(id);
+                            }
                             Ok(None) => {}
                             Err(_) => this.message = Some("Couldn't import the recording.".into()),
                         }

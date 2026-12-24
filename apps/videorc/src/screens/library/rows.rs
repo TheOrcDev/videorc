@@ -1,59 +1,127 @@
 //! Which of the Library's rows a frame draws. Every loaded recording was
 //! built and laid out on every frame, so scrolling grew slower with each
-//! Load more. Rows are one height, so their places are plain arithmetic: a
-//! row stands at `index * ROW_HEIGHT` whether its neighbours are drawn or not.
+//! Load more. The rows near the view stand in one block that lays itself out;
+//! the ones before it are the space above the block, by the height each had
+//! when it was last drawn (a row can carry a note line, which wraps).
+
+use std::{collections::HashMap, ops::Range};
 
 /// A row and the rule under it: the 40 px poster (the tallest cell), 8 px
-/// above and below, and 1 px. The last row has no rule.
+/// above and below, and 1 px. What a row counts for until one was drawn; a
+/// display's scale rounds each part to its own pixels.
 pub(super) const ROW_HEIGHT: f32 = 57.;
+/// The last row has none.
+const RULE: f32 = 1.;
 
 /// Rows drawn past each end, so a Tab or Shift-Tab out of the last row in
 /// view has the next one to go to (the Tab then scrolls it in).
 const EXTRA: usize = 4;
 
-/// The list's height with every row loaded.
-pub(super) fn list_height(total: usize) -> f32 {
-    (total as f32 * ROW_HEIGHT - 1.).max(0.)
+/// The height each row had when it was last drawn, its rule included.
+pub(super) struct Heights {
+    drawn: HashMap<String, f32>,
+    /// What a row not drawn yet counts for: the lowest of the last frame's.
+    plain: f32,
 }
 
-/// The rows to draw, in order: those from the top of the view down a whole
-/// window's height, and always `active`, the row the list's focus speaks for.
-///
-/// The list is never taller than its window, whose height is known before
-/// the frame is laid out; the list's own is only known after, which would
-/// leave a gap for a frame when the window grows.
-pub(super) fn drawn_rows(
-    total: usize,
-    scrolled: f32,
-    window_height: f32,
-    active: Option<usize>,
-) -> Vec<usize> {
-    let shown = (window_height / ROW_HEIGHT).ceil().max(1.) as usize + 1;
-    // A shorter list (a search, a delete) may still be scrolled past its end
-    // here; the layout below brings it back.
-    let first = ((scrolled.max(0.) / ROW_HEIGHT) as usize).min(total.saturating_sub(shown));
-    let start = first.saturating_sub(EXTRA);
-    let end = (first + shown + EXTRA).min(total);
-    let mut rows: Vec<usize> = (start..end).collect();
-    match active {
-        Some(active) if active < start => rows.insert(0, active),
-        Some(active) if active >= end && active < total => rows.push(active),
-        _ => {}
+impl Default for Heights {
+    fn default() -> Self {
+        Self {
+            drawn: HashMap::new(),
+            plain: ROW_HEIGHT,
+        }
     }
-    rows
 }
 
-/// How far the list scrolls to have row `index` in view: not at all when it
-/// is, else the least that shows it whole.
-pub(super) fn scroll_to_show(index: usize, total: usize, scrolled: f32, view_height: f32) -> f32 {
-    let top = index as f32 * ROW_HEIGHT;
-    let bottom = (top + ROW_HEIGHT).min(list_height(total));
-    if top < scrolled {
-        top
-    } else if bottom > scrolled + view_height {
-        (bottom - view_height).max(0.)
-    } else {
-        scrolled
+impl Heights {
+    /// Where each of the list's rows stands.
+    pub(super) fn places<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Places {
+        let mut foot = 0.;
+        let mut tops = vec![foot];
+        for id in ids {
+            foot += self.drawn.get(id).copied().unwrap_or(self.plain);
+            tops.push(foot);
+        }
+        Places { tops }
+    }
+
+    /// Takes the heights a frame gave its rows; `last` is the list's last
+    /// row. Whether the list needs another frame to stand right.
+    pub(super) fn measured<'a>(
+        &mut self,
+        rows: impl Iterator<Item = (&'a str, f32)>,
+        last: Option<&str>,
+    ) -> bool {
+        let mut changed = false;
+        let mut plain = f32::MAX;
+        for (id, height) in rows {
+            let height = if last == Some(id) {
+                height + RULE
+            } else {
+                plain = plain.min(height);
+                height
+            };
+            let known = self.drawn.get(id).copied().unwrap_or(self.plain);
+            changed |= (known - height).abs() > 0.01;
+            if self.drawn.get(id) != Some(&height) {
+                self.drawn.insert(id.to_string(), height);
+            }
+        }
+        if plain < f32::MAX && (plain - self.plain).abs() > 0.01 {
+            self.plain = plain;
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Each row's top, and the last one's foot.
+pub(super) struct Places {
+    tops: Vec<f32>,
+}
+
+impl Places {
+    fn total(&self) -> usize {
+        self.tops.len() - 1
+    }
+
+    pub(super) fn top(&self, index: usize) -> f32 {
+        self.tops[index]
+    }
+
+    /// The list's height with every row loaded.
+    pub(super) fn height(&self) -> f32 {
+        (self.tops[self.total()] - RULE).max(0.)
+    }
+
+    /// The rows to draw: from the top of the view down a whole window's
+    /// height, and a few past each end.
+    ///
+    /// The list is never taller than its window, whose height is known before
+    /// the frame is laid out; the list's own is only known after, which would
+    /// leave a gap for a frame when the window grows.
+    pub(super) fn drawn(&self, scrolled: f32, window_height: f32) -> Range<usize> {
+        // A shorter list (a search, a delete) may still be scrolled past its
+        // end here; the layout brings it back.
+        let head = scrolled.clamp(0., (self.height() - window_height).max(0.));
+        let foot = head + window_height.max(1.);
+        let first = self.tops.partition_point(|top| *top <= head) - 1;
+        let end = self.tops.partition_point(|top| *top < foot);
+        first.saturating_sub(EXTRA)..(end + EXTRA).min(self.total())
+    }
+
+    /// How far the list scrolls to have row `index` in view: not at all when
+    /// it is, else the least that shows it whole.
+    pub(super) fn scroll_to_show(&self, index: usize, scrolled: f32, view_height: f32) -> f32 {
+        let top = self.top(index);
+        let bottom = self.top(index + 1).min(self.height());
+        if top < scrolled {
+            top
+        } else if bottom > scrolled + view_height {
+            (bottom - view_height).max(0.)
+        } else {
+            scrolled
+        }
     }
 }
 
@@ -61,44 +129,65 @@ pub(super) fn scroll_to_show(index: usize, total: usize, scrolled: f32, view_hei
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_the_rows_near_the_view_are_drawn() {
-        // 570 px: ten rows, one more for a row cut at the top, four past it.
-        assert_eq!(
-            drawn_rows(500, 0., 570., Some(0)),
-            (0..15).collect::<Vec<_>>()
-        );
-        let far = drawn_rows(500, 100. * ROW_HEIGHT, 570., None);
-        assert_eq!(far, (96..115).collect::<Vec<_>>());
-        // A short list is all there, and an empty one is nothing.
-        assert_eq!(drawn_rows(3, 0., 570., Some(0)), [0, 1, 2]);
-        assert!(drawn_rows(0, 0., 570., None).is_empty());
+    fn ids(total: usize) -> Vec<String> {
+        (0..total).map(|index| index.to_string()).collect()
+    }
+
+    fn plain(total: usize) -> Places {
+        Heights::default().places(ids(total).iter().map(String::as_str))
     }
 
     #[test]
-    fn the_active_row_is_always_drawn() {
-        let rows = drawn_rows(500, 100. * ROW_HEIGHT, 570., Some(3));
-        assert_eq!((rows[0], rows[1]), (3, 96));
-        let rows = drawn_rows(500, 0., 570., Some(400));
-        assert_eq!(rows.last(), Some(&400));
-        // A stale active past the end is no row.
-        assert_eq!(drawn_rows(20, 0., 570., Some(40)).last(), Some(&14));
+    fn only_the_rows_near_the_view_are_drawn() {
+        // 570 px: ten rows and four past them; eleven when the top one is cut.
+        assert_eq!(plain(500).drawn(0., 570.), 0..14);
+        assert_eq!(plain(500).drawn(100. * 57., 570.), 96..114);
+        assert_eq!(plain(500).drawn(100.5 * 57., 570.), 96..115);
+        // A short list is all there, and an empty one is nothing.
+        assert_eq!(plain(3).drawn(0., 570.), 0..3);
+        assert!(plain(0).drawn(0., 570.).is_empty());
+        assert_eq!(plain(0).height(), 0.);
     }
 
     #[test]
     fn a_list_scrolled_past_its_end_draws_its_last_rows() {
-        let rows = drawn_rows(30, 400. * ROW_HEIGHT, 570., None);
-        assert_eq!(rows, (15..30).collect::<Vec<_>>());
+        assert_eq!(plain(30).drawn(400. * 57., 570.), 15..30);
     }
 
     #[test]
     fn a_row_out_of_view_scrolls_in_by_the_least() {
+        let places = plain(100);
         // In view: the list stays.
-        assert_eq!(scroll_to_show(2, 100, 57., 400.), 57.);
+        assert_eq!(places.scroll_to_show(2, 57., 400.), 57.);
         // Above: to its top. Below: until its foot shows.
-        assert_eq!(scroll_to_show(1, 100, 300., 400.), 57.);
-        assert_eq!(scroll_to_show(10, 100, 0., 400.), 11. * 57. - 400.);
+        assert_eq!(places.scroll_to_show(1, 300., 400.), 57.);
+        assert_eq!(places.scroll_to_show(10, 0., 400.), 11. * 57. - 400.);
         // The last row has no rule under it.
-        assert_eq!(scroll_to_show(99, 100, 0., 400.), 100. * 57. - 1. - 400.);
+        assert_eq!(places.scroll_to_show(99, 0., 400.), 100. * 57. - 1. - 400.);
+    }
+
+    #[test]
+    fn a_taller_row_moves_the_ones_after_it_once_it_was_drawn() {
+        let ids = ids(4);
+        let mut heights = Heights::default();
+        let rows =
+            |tall: f32, last: f32| [("0", 57.), ("1", tall), ("2", 57.), ("3", last)].into_iter();
+        assert!(heights.measured(rows(89., 56.), Some("3")));
+        let places = heights.places(ids.iter().map(String::as_str));
+        assert_eq!((places.top(1), places.top(2)), (57., 146.));
+        assert_eq!(places.height(), 259.);
+        // The same frame again asks for no other.
+        assert!(!heights.measured(rows(89., 56.), Some("3")));
+        // A wider window unwraps the note.
+        assert!(heights.measured(rows(73., 56.), Some("3")));
+    }
+
+    #[test]
+    fn rows_not_drawn_yet_count_as_the_display_draws_them() {
+        // 125%: the rule is one pixel of 0.8.
+        let mut heights = Heights::default();
+        assert!(heights.measured([("0", 56.8), ("1", 72.8)].into_iter(), None));
+        let places = heights.places(["0", "1", "2"].into_iter());
+        assert!((places.top(3) - (56.8 + 72.8 + 56.8)).abs() < 0.001);
     }
 }

@@ -96,6 +96,7 @@ impl LibraryScreen {
             v::KeyCommand::Toggle => {
                 if let Some(id) = active {
                     self.pick(&id, v::PickModifier::Toggle, cx);
+                    self.show_row = Some(id);
                 }
             }
             v::KeyCommand::SelectAll => self.select_all(true, cx),
@@ -491,6 +492,7 @@ impl Render for LibraryScreen {
             .gap(px(8.))
             .child(
                 filter.on_change(Self::change(cx, |this, value: &SharedString, _, cx| {
+                    this.show_row = None;
                     this.ui.change_view(
                         &this.core.data().sessions,
                         value.parse().ok().and_then(v::LibraryFilter::from_index),
@@ -503,6 +505,7 @@ impl Render for LibraryScreen {
                 sort.on_change(Self::change(cx, |this, value: &SharedString, _, cx| {
                     if let Some(sort) = value.parse().ok().and_then(v::LibrarySort::from_index) {
                         this.ui.sort = sort;
+                        this.show_row = None;
                         cx.notify();
                     }
                 })),
@@ -774,37 +777,72 @@ impl Render for LibraryScreen {
                 .use_keyed_state("library-rows-scroll", cx, |_, _| ScrollHandle::new())
                 .read(cx)
                 .clone();
-            self.scroll_to_shown_row(&view.rows, window);
-            let drawn = rows::drawn_rows(
-                total,
+            let places = self
+                .row_heights
+                .borrow()
+                .places(view.rows.iter().map(|row| row.id.as_str()));
+            self.scroll_to_shown_row(&view.rows, &places, window);
+            let drawn = places.drawn(
                 -f32::from(self.scroll.offset().y),
                 f32::from(window.viewport_size().height),
-                view.rows.iter().position(|row| row.active),
             );
-            let mut rows = div()
+            // The row the list's focus speaks for is always there.
+            let away = view
+                .rows
+                .iter()
+                .position(|row| row.active)
+                .filter(|index| !drawn.contains(index));
+            let ids: Vec<String> = view.rows[drawn.clone()]
+                .iter()
+                .map(|row| row.id.clone())
+                .collect();
+            let last = view.rows.last().map(|row| row.id.clone());
+            let heights = self.row_heights.clone();
+            let at = |top: f32| div().absolute().top(px(top)).left_0().right_0();
+            let row = |index: usize, cx: &mut Context<Self>| {
+                self.row(
+                    &view.rows[index],
+                    (index, total),
+                    focused,
+                    actions_width,
+                    t,
+                    cx,
+                )
+            };
+            let mut block =
+                at(places.top(drawn.start)).on_children_prepainted(move |drawn, window, _| {
+                    let drawn = ids
+                        .iter()
+                        .map(String::as_str)
+                        .zip(drawn.iter().map(|bounds| f32::from(bounds.size.height)));
+                    if heights.borrow_mut().measured(drawn, last.as_deref()) {
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                });
+            for index in drawn.clone() {
+                block = block.child(row(index, cx));
+            }
+            let away = away.map(|index| (index, at(places.top(index)).child(row(index, cx))));
+            let (before, after) = match away {
+                Some((index, away)) if index < drawn.start => (Some(away), None),
+                Some((_, away)) => (None, Some(away)),
+                None => (None, None),
+            };
+            let rows = div()
                 .id("library-recording-list")
                 .role(Role::List)
                 .aria_label("Recordings")
+                // Only the rows near the view are nodes: the list says how
+                // many there are, and each row which one it is.
+                .aria_size_of_set(total)
                 .relative()
                 .w_full()
-                .h(px(rows::list_height(total)));
-            for index in drawn {
-                rows = rows.child(
-                    div()
-                        .absolute()
-                        .top(px(index as f32 * rows::ROW_HEIGHT))
-                        .left_0()
-                        .right_0()
-                        .child(self.row(
-                            &view.rows[index],
-                            (index, total),
-                            focused,
-                            actions_width,
-                            t,
-                            cx,
-                        )),
-                );
-            }
+                .h(px(places.height()))
+                // Scrolling takes over from a row still waiting to be shown.
+                .on_scroll(cx.listener(|this, _, _, _| this.show_row = None))
+                .children(before)
+                .child(block)
+                .children(after);
             panel = panel.child(header).child(
                 div().flex_1().min_h(px(0.)).child(
                     ScrollArea::new("library-scroll")
@@ -905,26 +943,38 @@ impl Render for LibraryScreen {
 }
 
 impl LibraryScreen {
-    /// Scrolls to the row asked for, once: when the list has been laid out,
-    /// so its height is known, and has the row (a recording just finished
-    /// may not be listed yet).
-    fn scroll_to_shown_row(&mut self, rows: &[p::RowView], window: &mut Window) {
-        let Some(id) = &self.show_row else { return };
+    /// Scrolls to the row asked for: when the list has been laid out, so its
+    /// height is known, and has the row (a recording just finished may not be
+    /// listed yet). Then looks again, until the row stands in view.
+    fn scroll_to_shown_row(
+        &mut self,
+        rows: &[p::RowView],
+        places: &rows::Places,
+        window: &mut Window,
+    ) {
+        let Some(id) = &self.show_row else {
+            self.show_tries = 0;
+            return;
+        };
         let Some(index) = rows.iter().position(|row| row.id == *id) else {
             return;
         };
         let view = self.scroll.bounds().size;
-        if view.width <= px(0.) {
+        if view.width <= px(0.) || view.height <= px(0.) {
             window.on_next_frame(|window, _| window.refresh());
             return;
         }
-        self.show_row = None;
         let offset = self.scroll.offset();
         let scrolled = -f32::from(offset.y);
-        let to = rows::scroll_to_show(index, rows.len(), scrolled, f32::from(view.height));
-        if to != scrolled {
-            self.scroll.set_offset(gpui::point(offset.x, px(-to)));
+        let to = places.scroll_to_show(index, scrolled, f32::from(view.height));
+        if (to - scrolled).abs() < 1. || self.show_tries == 3 {
+            self.show_row = None;
+            self.show_tries = 0;
+            return;
         }
+        self.show_tries += 1;
+        self.scroll.set_offset(gpui::point(offset.x, px(-to)));
+        window.on_next_frame(|window, _| window.refresh());
     }
 
     /// `LibraryRow`: one recording on the table's columns
@@ -1194,9 +1244,8 @@ impl LibraryScreen {
             .debug_selector(|| format!("session-{id}"))
             .role(Role::ListItem)
             .aria_label(row.title.clone())
-            // Only the rows near the view are nodes: this one says which it is.
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(total)
+            // Counted from 0: each platform's adapter adds the 1.
+            .aria_position_in_set(index)
             .aria_selected(row.selected)
             .when(row.active && focused, |line| line.aria_active_descendant())
             .w_full()

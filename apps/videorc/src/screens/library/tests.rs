@@ -81,6 +81,36 @@ fn library<'a>(
     (page, window)
 }
 
+/// The frames a frame asks for; a test window has none of its own.
+fn settle(window: &mut VisualTestContext) {
+    for _ in 0..5 {
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+    }
+}
+
+/// Every drawn row of `rows` starts where the one before it ends.
+fn assert_rows_touch(window: &mut VisualTestContext, rows: std::ops::Range<usize>) {
+    for index in rows.start + 1..rows.end {
+        let above = row(window, index - 1).expect("drawn").bottom();
+        let top = row(window, index).expect("drawn").top();
+        assert!(
+            f32::from(top - above).abs() < 0.01,
+            "row {index} at {top}, the one above ends at {above}"
+        );
+    }
+}
+
+/// Makes `index` a Screen file that ended before its take: a note line under
+/// the row, which wraps in a narrow window.
+fn end_early(data: &mut LibraryData, index: usize) {
+    let mut session = serde_json::to_value(&data.sessions[index]).unwrap();
+    session["recordingRole"] = json!("screen");
+    session["durationMs"] = json!(61_000);
+    session["endedEarly"] = json!({ "mainRecordingComplete": true });
+    data.sessions[index] = serde_json::from_value(session).unwrap();
+}
+
 fn drawn(window: &mut VisualTestContext, index: usize) -> bool {
     row(window, index).is_some()
 }
@@ -90,8 +120,9 @@ fn row(window: &mut VisualTestContext, index: usize) -> Option<gpui::Bounds<gpui
     window.debug_bounds(Box::leak(format!("session-rec-{index}").into_boxed_str()))
 }
 
-/// The list places rows by `ROW_HEIGHT`, so a row must be exactly that tall
-/// whatever it shows: a chip, a warning, a long title, a problem file.
+/// A row not drawn yet counts for `ROW_HEIGHT`, so a row without a note is
+/// that tall whatever it shows: a chip, a warning, a long title, a problem
+/// file.
 #[gpui::test]
 fn every_kind_of_row_is_as_tall_as_its_place(cx: &mut TestAppContext) {
     cx.update(videorc_kit::init);
@@ -130,7 +161,10 @@ fn rows_far_from_the_view_are_not_drawn_and_scrolling_draws_them(cx: &mut TestAp
     let (view, range) = page.read_with(window, |page, _| {
         (page.scroll.bounds(), page.scroll.max_offset().y)
     });
-    assert_eq!(f32::from(range + view.size.height), rows::list_height(500));
+    assert_eq!(
+        f32::from(range + view.size.height),
+        500. * rows::ROW_HEIGHT - 1.
+    );
     page.update(window, |page, cx| {
         page.scroll.set_offset(gpui::point(
             gpui::px(0.),
@@ -152,7 +186,12 @@ fn the_arrow_keys_and_a_shown_recording_bring_their_row_into_view(cx: &mut TestA
     cx.update(videorc_kit::init);
     let runtime = runtime();
     let _entered = runtime.enter();
-    let (page, window) = library(&runtime, recordings(200), cx);
+    // Taller rows all the way, so a place counted without them is wrong.
+    let mut data = recordings(200);
+    for index in (0..200).step_by(3) {
+        end_early(&mut data, index);
+    }
+    let (page, window) = library(&runtime, data, cx);
     let in_view = |window: &mut VisualTestContext, index: usize| {
         let view = page.read_with(window, |page, _| page.scroll.bounds());
         let row = row(window, index).expect("drawn");
@@ -163,18 +202,18 @@ fn the_arrow_keys_and_a_shown_recording_bring_their_row_into_view(cx: &mut TestA
             page.focus_session(Some("rec-120"), window, cx)
         })
     });
-    window.run_until_parked();
+    settle(window);
     assert!(in_view(window, 120), "the shown recording");
     window.simulate_keystrokes("end");
-    window.run_until_parked();
+    settle(window);
     assert!(in_view(window, 199), "End");
     window.simulate_keystrokes("home");
-    window.run_until_parked();
+    settle(window);
     assert!(in_view(window, 0), "Home");
     for _ in 0..40 {
         window.simulate_keystrokes("down");
     }
-    window.run_until_parked();
+    settle(window);
     assert!(in_view(window, 40), "Down past the foot of the view");
 }
 
@@ -200,10 +239,7 @@ fn a_reopened_library_starts_at_its_top_or_at_the_shown_recording(cx: &mut TestA
                 page.focus_session(shown, window, cx);
             })
         });
-        window.run_until_parked();
-        // The frame the first one asks for; a test window has none of its own.
-        window.update(|window, _| window.refresh());
-        window.run_until_parked();
+        settle(window);
     };
     reopen(window, None);
     let view = page.read_with(window, |page, _| page.scroll.bounds());
@@ -211,6 +247,136 @@ fn a_reopened_library_starts_at_its_top_or_at_the_shown_recording(cx: &mut TestA
     reopen(window, Some("rec-150"));
     let shown = row(window, 150).expect("drawn");
     assert!(shown.top() >= view.top() && shown.bottom() <= view.bottom());
+}
+
+/// A row with a note line is taller than the others, and more so where the
+/// note wraps: nothing may be painted over the row under it, not even in the
+/// first frame, and the list has the room.
+#[gpui::test]
+fn a_row_with_a_note_has_room_for_it_at_every_width_and_scale(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let mut data = recordings(100);
+    for index in [1, 2, 60, 99] {
+        end_early(&mut data, index);
+    }
+    let (page, window) = library(&runtime, data, cx);
+    assert_rows_touch(window, 0..8);
+    let mut notes = Vec::new();
+    for (width, scale) in [(1400., 1.), (1400., 1.25), (1400., 1.5), (420., 2.)] {
+        window.simulate_scale_factor_change(scale);
+        window.simulate_resize(gpui::size(gpui::px(width), gpui::px(700.)));
+        page.update(window, |page, cx| {
+            page.scroll.set_offset(gpui::Point::default());
+            cx.notify();
+        });
+        window.run_until_parked();
+        assert_rows_touch(window, 0..8);
+        settle(window);
+        assert_rows_touch(window, 0..8);
+        let plain = row(window, 0).unwrap().size.height;
+        notes.push(f32::from(row(window, 1).unwrap().size.height - plain));
+        // The foot of the list is the foot of its last row.
+        page.update(window, |page, cx| {
+            page.show_row = Some("rec-99".into());
+            cx.notify();
+        });
+        settle(window);
+        assert_rows_touch(window, 90..100);
+        let view = page.read_with(window, |page, _| page.scroll.bounds());
+        let gap = f32::from(row(window, 99).unwrap().bottom() - view.bottom());
+        assert!(gap.abs() <= 1., "{gap} at {width} px, scale {scale}");
+    }
+    assert!(notes.iter().all(|note| *note > 10.), "{notes:?}");
+    assert!(notes[3] > notes[0] + 10., "it wraps: {notes:?}");
+}
+
+/// Scrolling a row away while one of its controls has the focus: the window's
+/// own rule (`tab_focus::keep_focus`) hands it to the page, whose keys go on.
+#[gpui::test]
+fn focus_in_a_row_that_scrolls_away_goes_to_the_list(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let (page, window) = library(&runtime, recordings(200), cx);
+    // The window's root, as the shell has one: not drawn here, so focus that
+    // went past the page would show.
+    let _keep = window.update(|window, cx| {
+        page.update(cx, |_, cx| {
+            let root = cx.focus_handle();
+            crate::app::tab_focus::keep_focus(&root, window, cx)
+        })
+    });
+    let list = page.read_with(window, |page, _| page.focus.clone());
+    let mut scrolled_away = 0;
+    for stops in 1..30 {
+        page.update(window, |page, cx| {
+            page.ui.active = Some("rec-9".into());
+            page.scroll.set_offset(gpui::Point::default());
+            cx.notify();
+        });
+        window.update(|window, cx| window.focus(&list, cx));
+        settle(window);
+        window.update(|window, cx| {
+            for _ in 0..stops {
+                window.focus_next(cx);
+            }
+        });
+        settle(window);
+        let control = window.update(|window, cx| window.focused(cx)).unwrap();
+        page.update(window, |page, cx| {
+            page.scroll
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(-6000.)));
+            cx.notify();
+        });
+        settle(window);
+        if window.update(|window, _| control.is_rendered(window)) {
+            continue;
+        }
+        scrolled_away += 1;
+        drop(control);
+        settle(window);
+        assert!(
+            window.update(|window, _| list.is_focused(window)),
+            "after {stops} Tabs"
+        );
+        window.simulate_keystrokes("down");
+        settle(window);
+        page.read_with(window, |page, _| {
+            assert_eq!(page.ui.active.as_deref(), Some("rec-10"));
+        });
+    }
+    assert!(scrolled_away > 3, "{scrolled_away} controls of rows");
+}
+
+/// A recording asked for but not listed must not move the list later, once
+/// the user went on to something else.
+#[gpui::test]
+fn a_recording_that_never_came_does_not_scroll_the_list_later(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let (page, window) = library(&runtime, recordings(200), cx);
+    let ask = |window: &mut VisualTestContext, id: Option<&str>| {
+        window.update(|window, cx| page.update(cx, |page, cx| page.focus_session(id, window, cx)));
+        settle(window);
+        page.read_with(window, |page, _| page.show_row.clone())
+    };
+    assert_eq!(ask(window, Some("not-here")).as_deref(), Some("not-here"));
+    assert_eq!(ask(window, None), None, "the Library opened anew");
+    ask(window, Some("not-here"));
+    let at = row(window, 1).unwrap().center();
+    window.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-200.))),
+        ..Default::default()
+    });
+    settle(window);
+    page.read_with(window, |page, _| {
+        assert_eq!(page.show_row, None, "the wheel");
+        assert_eq!(page.scroll.offset().y, gpui::px(-200.));
+    });
 }
 
 /// Prints one frame's time by how many recordings are loaded.

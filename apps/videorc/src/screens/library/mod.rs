@@ -10,7 +10,7 @@ mod render;
 mod rows;
 
 use gpui::{Context, Entity, FocusHandle, Focusable, ScrollHandle, Window, prelude::*};
-use std::{collections::BTreeSet, future::Future, sync::Arc};
+use std::{cell::RefCell, collections::BTreeSet, future::Future, rc::Rc, sync::Arc};
 use videorc_app_core::library::{
     Library,
     page::{self as p, LibraryUi, LibraryView, MenuId},
@@ -64,9 +64,14 @@ pub struct LibraryScreen {
     cloud_iso_shows: Vec<String>,
     /// The drawn list's scroll.
     scroll: ScrollHandle,
+    /// How tall each row was when it was last drawn.
+    row_heights: Rc<RefCell<rows::Heights>>,
     /// The row the next frame scrolls to: the arrow keys' or "show this
     /// recording"'s.
     show_row: Option<String>,
+    /// How often the scroll to it was put right again: the rows it brings in
+    /// can be taller than they counted for.
+    show_tries: u8,
     /// The recordings a test shows, with no backend to list them.
     #[cfg(test)]
     test_data: Option<videorc_app_core::library::LibraryData>,
@@ -351,7 +356,9 @@ impl LibraryScreen {
             cloud_archive_error: None,
             cloud_iso_shows: Vec::new(),
             scroll: ScrollHandle::new(),
+            row_heights: Rc::default(),
             show_row: None,
+            show_tries: 0,
             #[cfg(test)]
             test_data: None,
             #[cfg(debug_assertions)]
@@ -395,11 +402,11 @@ impl LibraryScreen {
         })
     }
     pub fn focus_session(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_row = id.map(str::to_string);
         if let Some(id) = id {
             self.cloud_shown = false;
             self.core.cloud_view_shown(false);
             self.ui.focus_session(id);
-            self.show_row = Some(id.to_string());
             self.search
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
