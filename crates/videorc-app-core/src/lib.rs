@@ -39,6 +39,8 @@ pub mod notices;
 pub mod paths;
 pub mod peer_proof;
 pub mod process;
+#[cfg(windows)]
+mod process_windows;
 pub mod resources;
 pub mod restart;
 pub mod ring_light;

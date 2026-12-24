@@ -329,8 +329,8 @@ pub async fn try_adopt(
     logger: &Logger,
 ) -> Option<BackendProcess> {
     let path = rendezvous_path(data_dir);
-    // The file read and the identity probe (ps on macOS, PowerShell on
-    // Windows) block: off the async runtime.
+    // The file read and the identity probe (`ps` on macOS) block: off the
+    // async runtime.
     let looked = {
         let path = path.clone();
         let records = records.to_vec();

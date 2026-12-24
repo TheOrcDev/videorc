@@ -547,55 +547,13 @@ fn parse_darwin_ps(line: &str) -> RawProbe {
 
 #[cfg(windows)]
 fn probe_identity(pid: u32) -> RawProbe {
-    let script = format!(
-        "$target = Get-Process -Id {pid} -ErrorAction Stop; $identity = [PSCustomObject]@{{ birthToken = $target.StartTime.ToUniversalTime().Ticks.ToString(); executablePath = $target.Path }}; $identity | ConvertTo-Json -Compress"
-    );
-    for powershell in windows_powershell_executables() {
-        let Ok(output) =
-            crate::process::hide_console_window(&mut std::process::Command::new(&powershell))
-                .args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &script,
-                ])
-                .stdin(std::process::Stdio::null())
-                .output()
-        else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        if let Ok(identity) =
-            serde_json::from_str::<ProcessIdentity>(String::from_utf8_lossy(&output.stdout).trim())
-            && !identity.birth_token.is_empty()
-            && !identity.executable_path.is_empty()
-        {
-            return RawProbe::Live(identity);
-        }
+    match crate::process_windows::birth_and_executable(pid) {
+        Some((birth_token, executable_path)) => RawProbe::Live(ProcessIdentity {
+            birth_token,
+            executable_path,
+        }),
+        None => RawProbe::Unreadable,
     }
-    RawProbe::Unreadable
-}
-
-/// The legacy Windows PowerShell first (locked-down endpoints may ship only
-/// one host), then whatever is on `PATH`.
-#[cfg(windows)]
-fn windows_powershell_executables() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        candidates.push(
-            PathBuf::from(root)
-                .join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe"),
-        );
-    }
-    candidates.push(PathBuf::from("powershell.exe"));
-    candidates.push(PathBuf::from("pwsh.exe"));
-    candidates
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
