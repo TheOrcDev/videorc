@@ -989,3 +989,41 @@ async fn a_fixed_picture_keeps_the_close_up_viewers_see() {
     assert!(before.is_some());
     assert_eq!(backend.asked.lock().unwrap().len(), asked);
 }
+
+/// Plan 279 M8: what a check finds and the streamer's own trim go to the
+/// backend with the ready list, and Microphone sync follows them.
+#[tokio::test]
+async fn a_finished_sync_check_lines_the_cameras_up() {
+    use crate::cameras::sync::CameraSyncResult;
+    let (backend, studio) = studio();
+    studio.set_ready_cameras(&ids(&["a", "b"])).await.unwrap();
+    let microphone = || {
+        let snapshot = studio.snapshot();
+        let settings = &snapshot.settings;
+        super::super::camera_sync::microphone_ms(
+            &settings.studio,
+            &settings.capture_doc["sources"],
+            &[],
+        )
+    };
+    assert_eq!(microphone(), None);
+    let found = [("a", 40), ("b", 120)].map(|(id, delay_ms)| CameraSyncResult {
+        camera_id: id.into(),
+        delay_ms: Some(delay_ms),
+        miss: None,
+    });
+    studio.use_sync_results(&found).await;
+    studio.set_camera_trim("b", -20).await;
+    let sent = backend.asked.lock().unwrap().last().unwrap().1.clone();
+    let cameras: Vec<_> = sent["cameras"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|camera| (camera["delayMs"].clone(), camera["trimMs"].clone()))
+        .collect();
+    assert_eq!(
+        cameras,
+        [(json!(40), Value::Null), (json!(120), json!(-20))]
+    );
+    assert_eq!(microphone(), Some(140));
+}

@@ -31,7 +31,7 @@ use super::{Inner, Studio, StudioBackend, capture_config};
 use crate::cameras::options::{CAMERA_OPTIONS_KEY, is_two_camera_layout, patch_for_camera};
 use crate::cameras::{
     CUT_METHOD, CameraCloseUp, CameraEntry, CamerasStatus, CutRefusal, MAX_READY, SET_READY_METHOD,
-    STATUS_METHOD, State, close_up, copy, cut_refusal, ids,
+    STATUS_METHOD, State, close_up, copy, cut_refusal, ids, sync,
 };
 use crate::client::RpcError;
 use crate::editor::stage::{
@@ -851,13 +851,16 @@ impl<B: StudioBackend> Studio<B> {
             let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
             // One camera without a close-up goes out as no list: the backend
             // holds it while it is in use, and would keep it open after that.
-            ready_params(
+            let devices = &inner.sources.devices.devices;
+            let mut params = ready_params(
                 &inner.cameras_to_choose(inner.main_camera_id()),
                 &inner.capture.config,
                 settings.get("cameraBackgrounds"),
-                &inner.sources.devices.devices,
+                devices,
                 |id| inner.saved_camera_name(id),
-            )
+            );
+            sync::put_on_ready(&mut params, &settings, devices);
+            params
         };
         let answer = self
             .backend()

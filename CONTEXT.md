@@ -373,6 +373,23 @@ at most one, made in Ready cameras. It opens no second camera, and the camera's
 own file stays whole.
 _Avoid_: crop angle (in copy), B-cam, second angle, zoom (that is the Lens)
 
+**Camera sync**:
+Lining up ready cameras that reach Videorc at different times (plan 279 M8):
+the faster ones are held back to the slowest, by 250 ms at most, and the
+microphone with them. Its home is Sources, under Ready cameras, with two or
+more ready cameras.
+_Avoid_: camera delay, latency (in copy), genlock, camera offset
+
+**Sync check**:
+The check that measures how late each ready camera is, from three claps
+("Check sync…", in ⌘K "Check camera sync…"). It records and sends nothing.
+_Avoid_: calibration, clap test, sync test
+
+**Fine-tune**:
+The streamer's own correction of one camera's sync, by hand, up to 250 ms
+later or earlier.
+_Avoid_: trim (in copy), offset
+
 **Main camera**:
 The camera a scene shows, or the large one of Picture in picture and the first
 half of Dual split: the one a cut changes. An internal word; copy says the

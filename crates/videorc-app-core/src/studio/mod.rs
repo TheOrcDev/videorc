@@ -88,6 +88,7 @@ pub mod camera_background_migration;
 pub mod camera_background_view;
 pub mod camera_frame_rate;
 pub mod camera_low_light;
+pub mod camera_sync;
 pub mod cameras;
 pub mod captions_readiness;
 pub mod capture_config;
