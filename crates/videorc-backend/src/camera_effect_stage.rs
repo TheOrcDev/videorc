@@ -1057,6 +1057,7 @@ fn publish_output(
         None,
         pixel_buffer,
     );
+    frame.mark_camera_picture(CameraPicture::Safe);
     guard.effect.published = Some((frame.storage_identity(), stage));
 }
 

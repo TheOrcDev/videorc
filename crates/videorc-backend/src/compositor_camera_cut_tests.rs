@@ -254,6 +254,108 @@ async fn every_camera_file_shows_its_own_camera_through_cuts_and_a_lost_camera()
     crate::preview_camera::shutdown_preview_camera(&state).await;
 }
 
+/// The last guard alone: the app has said blur, and the effect does not run on
+/// the camera, by whatever fault. No output shows the camera, and none of them
+/// waits for a picture: without one the recording would stand still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_frame_of_a_camera_with_an_effect_reaches_no_output() {
+    use crate::preview_camera as camera;
+    let (state, first, _) = two_cameras_on_air().await;
+    let outputs = outputs(&state).await;
+    let iso = state.compositor.lock().await.source_iso_frame_stores.clone();
+    let iso = iso.unwrap();
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let mut sequence = 0;
+    let mut layout = default_layout_settings();
+    for blurred in [false, true, false] {
+        // Only the word: nothing tells the running effect stage.
+        layout.camera_background = blurred.then(|| crate::protocol::CameraBackground {
+            mode: crate::protocol::CameraBackgroundMode::Blur,
+            blur_pct: 70,
+            edges: crate::protocol::CameraBackgroundEdges::Balanced,
+            asset_id: None,
+            key: None,
+        });
+        state.cameras.note_background(&first, &layout);
+        let main = state.cameras.main();
+        assert!(camera::test_raw_frames_reach_consumers(&main).await);
+        let shown = (!blurred).then_some(1);
+        let mut complete = 0;
+        for _ in 0..40 {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            for output in [&outputs.program, &outputs.vertical, &outputs.camera_file] {
+                assert_eq!(camera_in(output), shown, "blur {blurred}");
+            }
+            let newest = iso
+                .batches
+                .select(sequence, source_iso_batch::COMBINED, |_| true);
+            let newest = newest.unwrap().unwrap();
+            complete += usize::from(newest.frame.sequence == sequence);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(complete > 20, "the recording goes on: {complete} of 40");
+
+        // The Preview and the small pictures.
+        let ground = camera::effect_stage::NEUTRAL_GROUND_BGRA;
+        let is_ground = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().all(|p| *p == ground);
+        let source = camera::camera_frame_source_showing(&state, Some(&first)).await;
+        let source = source.unwrap();
+        let (frame, _) = source.latest_frame_blocking().unwrap();
+        assert_eq!(is_ground(&frame.bytes), blurred);
+        let (frame, _) = source.newest_frame_blocking().unwrap();
+        assert_eq!(is_ground(&frame.bytes), blurred, "a talk show's picture");
+        let png = camera::latest_preview_camera_png(&state, None).await;
+        let png = image::load_from_memory(&png.unwrap()).unwrap().to_rgba8();
+        let [b, g, r, _] = ground;
+        let plain = png.pixels().all(|p| p.0[..3] == [r, g, b]);
+        assert_eq!(plain, blurred, "the Preview's still");
+    }
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+/// One camera is recorded into its own file, a cut puts the other on air, and
+/// the first one goes away: its file goes dark, and the recording goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_only_camera_file_never_holds_up_the_recording_after_a_cut() {
+    let (state, first, second) = two_cameras_on_air().await;
+    let program = outputs(&state).await.program;
+    let leg = SourceIsoCameraLeg {
+        camera_id: first.clone(),
+        size: (WIDTH, HEIGHT),
+    };
+    let iso = CompositorSourceIsoFrameStores::new(false, vec![leg]);
+    state.compositor.lock().await.source_iso_frame_stores = Some(iso.clone());
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let mut sequence = 0;
+    // Whether Combined gets `on_air` and the Camera file `file`, on one tick.
+    let mut shows = |on_air: usize, file: Option<usize>| {
+        (0..200).any(|_| {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            std::thread::sleep(Duration::from_millis(2));
+            let newest = iso
+                .batches
+                .select(sequence, source_iso_batch::COMBINED, |_| true);
+            newest.unwrap().unwrap().frame.sequence == sequence
+                && camera_in(&program) == Some(on_air)
+                && camera_in(&iso.cameras[0].store) == file
+        })
+    };
+    assert!(shows(1, Some(1)));
+    cut_to_camera(&state, &second).await.unwrap();
+    assert!(shows(2, Some(1)));
+    // Without the hold the camera is back before a slow tick has looked.
+    let _gone = state.cameras.test_hold_keeper().await;
+    let lost = state.cameras.entry_showing(Some(&first));
+    crate::preview_camera::close_ready_camera(&state, &lost).await;
+    assert!(shows(2, None), "the recording stands still");
+    assert!(shows(2, None), "and goes on");
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
 /// A camera plugged in elsewhere during the take runs under its other id: its
 /// file goes on, and no other file takes it up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

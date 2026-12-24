@@ -31,6 +31,20 @@ pub struct SourceSwitchParams {
     pub device_id: Option<String>,
     #[serde(default)]
     pub protected_overlay_window_ids: Vec<u32>,
+    /// Kind `camera`: what the app knows of the camera it picks (plan 279). A
+    /// word about the camera and no part of the request's identity: [`switch`]
+    /// takes it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<PickedCamera>,
+}
+
+/// The picked camera as the ready list names one: `background` absent is no
+/// saved choice, which counts as Off for an id the camera already had.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PickedCamera {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<crate::protocol::CameraBackground>,
 }
 
 fn required_device_id<'de, D: serde::Deserializer<'de>>(
@@ -923,8 +937,14 @@ pub async fn get(state: &AppState, session_id: &str) -> Result<SessionSources, S
 
 pub async fn switch(
     state: &AppState,
-    request: SourceSwitchParams,
+    mut request: SourceSwitchParams,
 ) -> Result<SessionSources, SwitchError> {
+    let picked = request.camera.take();
+    if request.kind == SourceKind::Camera
+        && let Some(camera_id) = request.device_id.as_deref()
+    {
+        state.cameras.note_picked(camera_id, picked.as_ref());
+    }
     switch_with(state, request, false).await
 }
 
@@ -1093,6 +1113,7 @@ mod tests {
             kind: SourceKind::Camera,
             device_id: Some("camera:C".into()),
             protected_overlay_window_ids: Vec::new(),
+            camera: Some(Default::default()),
         };
         coordinator.admit(&change).unwrap();
         let sources = coordinator.camera_cut("camera:B").unwrap();
@@ -1157,6 +1178,7 @@ mod tests {
             kind: SourceKind::Microphone,
             device_id: Some("microphone:coreaudio:7".into()),
             protected_overlay_window_ids: vec![],
+            camera: None,
         }
     }
 

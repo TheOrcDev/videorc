@@ -8822,6 +8822,32 @@ describe('real StudioProvider lifecycle', () => {
     expect(sessionStart?.params).toMatchObject({
       layout: { cameraBackground: { mode: 'blur', blurPct: 70 } }
     })
+    // So does a pick of the camera during the recording (plan 279).
+    const switches = () =>
+      backend.sentCommands
+        .filter((command) => command.method === 'session.source.switch')
+        .map((command) => (command.params as SourceSwitchParams).camera)
+    await waitForObservation(() => latest().sourceSelectionState.snapshot !== null)
+    await act(async () =>
+      latest().switchSourceDeviceLive('camera', {
+        ...latest().captureConfig.sources,
+        cameraId: undefined,
+        cameraName: undefined,
+        cameraOff: true
+      })
+    )
+    await waitForObservation(() => latest().captureConfig.sources.cameraId === undefined)
+    await act(async () =>
+      latest().switchSourceDeviceLive(
+        'camera',
+        buildCameraSources(latest().captureConfig.sources, cameras, 'camera:1')
+      )
+    )
+    await waitForObservation(() => latest().captureConfig.sources.cameraId === 'camera:1')
+    expect(switches()).toEqual([
+      undefined,
+      { background: { mode: 'blur', blurPct: 70, edges: 'balanced' } }
+    ])
     await act(async () => {
       expect(await latest().stopSession()).toBe(true)
     })

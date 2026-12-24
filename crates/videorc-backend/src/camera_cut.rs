@@ -1,8 +1,9 @@
 //! Plan 279 M3: `compositor.cameraCut`, the hot cut between open cameras.
 //!
 //! A cut changes which open camera the scene's main camera box shows, and
-//! nothing else: no capture starts, stops or restarts, and the layout, the
-//! crop and the Lens stay the box's. The program and the vertical scene are
+//! what belongs to it: its background and its green or blue screen. No capture
+//! starts, stops or restarts, and the layout, the crop and the Lens stay the
+//! box's. The program and the vertical scene are
 //! rebound under one hold of the compositor, so every output that draws them
 //! changes on the same tick. The Camera file of a running take keeps the
 //! camera it started with.
@@ -175,6 +176,9 @@ async fn commit_cut(
             announce: None,
         }));
     }
+    if other_camera {
+        edit.dress(&state.cameras, camera_id);
+    }
     let revision = next_scene_revision(
         compositor.status.scene_revision,
         u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0),
@@ -260,7 +264,7 @@ pub(crate) mod tests {
         two_cameras_on_air_with(None).await
     }
 
-    async fn two_cameras_on_air_with(
+    pub(crate) async fn two_cameras_on_air_with(
         background: Option<CameraBackground>,
     ) -> (AppState, String, String) {
         let (events, _) = tokio::sync::broadcast::channel(256);
@@ -531,6 +535,248 @@ pub(crate) mod tests {
         let camera = state.cameras.main();
         let raw = crate::preview_camera::test_raw_frames_reach_consumers(&camera).await;
         assert!(!raw, "the effect was off on the camera's first tick on air");
+        shutdown_preview_camera(&state).await;
+    }
+
+    fn background(mode: CameraBackgroundMode) -> CameraBackground {
+        CameraBackground {
+            mode,
+            blur_pct: 70,
+            edges: CameraBackgroundEdges::Balanced,
+            asset_id: None,
+            key: None,
+        }
+    }
+
+    fn blur() -> CameraBackground {
+        background(CameraBackgroundMode::Blur)
+    }
+
+    async fn shows_its_room(state: &AppState, camera_id: &str) -> bool {
+        let camera = state.cameras.entry_showing(Some(camera_id));
+        crate::preview_camera::test_raw_frames_reach_consumers(&camera).await
+    }
+
+    /// A camera's own blur, said in a layout of its own.
+    async fn turn_blur_on(state: &AppState, camera_id: &str) {
+        let mut layout = default_layout_settings();
+        layout.camera_background = Some(blur());
+        crate::preview_camera::apply_camera_background(state, Some(camera_id), &layout).await;
+    }
+
+    /// Any edit of a box: the scene on air, committed with the layout on air.
+    async fn move_a_box(state: &AppState) {
+        let mut scene = state.scene.lock().await.clone();
+        scene.sources[0].transform.width = 0.9;
+        crate::live_layout::commit_scene_with_current_layout(state, &scene)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_edit_after_a_cut_leaves_each_camera_its_own_background() {
+        let (state, first, second) = two_cameras_on_air_with(Some(blur())).await;
+        for _ in 0..2 {
+            cut_to_camera(&state, &second).await.unwrap();
+            assert!(!shows_its_room(&state, &second).await, "on the cut");
+            move_a_box(&state).await;
+            assert!(!shows_its_room(&state, &second).await, "after an edit");
+            // And back: the first camera never had a blur, and gets none.
+            cut_to_camera(&state, &first).await.unwrap();
+            move_a_box(&state).await;
+            assert!(shows_its_room(&state, &first).await);
+            assert!(!shows_its_room(&state, &second).await, "off air");
+        }
+        shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scene_without_a_camera_takes_no_background_off() {
+        let (state, first, second) = two_cameras_on_air().await;
+        turn_blur_on(&state, &first).await;
+        // The scene is made for the second camera, which has none.
+        let mut layout = default_layout_settings();
+        layout.layout_preset = LayoutPreset::ScreenOnly;
+        let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
+            transition_ms: None,
+            sources: sources(&second),
+            layout: layout.clone(),
+            video: Some(video()),
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        assert_eq!(crate::compositor::scene_camera_id(&scene), None);
+        crate::live_layout::commit_idle_scene_with_layout(
+            &state,
+            &scene,
+            layout,
+            None,
+            &sources(&second),
+        )
+        .await
+        .unwrap();
+        assert!(!shows_its_room(&state, &first).await);
+        assert!(shows_its_room(&state, &second).await);
+        shutdown_preview_camera(&state).await;
+    }
+
+    /// A session whose camera can be changed in Sources. The screens and
+    /// cameras of its scene are the ones on air.
+    async fn in_a_session(state: &AppState, camera_id: &str) {
+        *state.recording.lock().await =
+            Some(crate::recording::test_active_recording_stub("picks"));
+        let devices = [1, 2, 3].map(|number| crate::protocol::Device {
+            app: None,
+            window_title: None,
+            display_uuid: None,
+            alternate_id: None,
+            builtin: None,
+            only_known_display: None,
+            id: numbered_fixture_device_id(number),
+            name: format!("Fixture {number}"),
+            kind: crate::protocol::DeviceKind::Camera,
+            status: crate::protocol::DeviceStatus::Available,
+            detail: None,
+            width: None,
+            height: None,
+        });
+        let mut coordinator = state.live_source_switch.lock().unwrap();
+        coordinator.start("picks".into(), sources(camera_id));
+        coordinator.enable_video();
+        coordinator.observe_devices(&devices);
+    }
+
+    /// The camera picked in Sources, with what the app says of it.
+    async fn pick(
+        state: &AppState,
+        camera_id: &str,
+        camera: Option<crate::live_source_switch::PickedCamera>,
+    ) {
+        use crate::live_source_switch::{SourceKind, SourceSwitchParams, SwitchStage};
+        let revision = crate::live_source_switch::get(state, "picks")
+            .await
+            .unwrap()
+            .source_revision;
+        let answer = crate::live_source_switch::switch(
+            state,
+            SourceSwitchParams {
+                session_id: "picks".into(),
+                request_id: format!("pick-{revision}"),
+                expected_source_revision: revision,
+                kind: SourceKind::Camera,
+                device_id: Some(camera_id.to_string()),
+                protected_overlay_window_ids: Vec::new(),
+                camera,
+            },
+        )
+        .await
+        .expect("session.source.switch");
+        let operation = answer.last_operation.expect("a receipt");
+        assert_eq!(operation.stage, SwitchStage::Applied, "{operation:?}");
+        assert_eq!(answer.confirmed.camera_id.as_deref(), Some(camera_id));
+    }
+
+    fn says(
+        background: Option<CameraBackground>,
+    ) -> Option<crate::live_source_switch::PickedCamera> {
+        Some(crate::live_source_switch::PickedCamera { background })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_picked_camera_has_its_own_background_ready_or_not() {
+        let (state, first, second) = two_cameras_on_air_with(Some(blur())).await;
+        let third = numbered_fixture_device_id(3);
+        in_a_session(&state, &first).await;
+        // A ready one, from a camera without a background.
+        pick(&state, &second, says(Some(blur()))).await;
+        assert!(!shows_its_room(&state, &second).await, "ready");
+        move_a_box(&state).await;
+        assert!(!shows_its_room(&state, &second).await, "ready, after an edit");
+        // Back, from a blurred one: no blur comes with it.
+        pick(&state, &first, says(None)).await;
+        assert!(shows_its_room(&state, &first).await);
+        assert!(!shows_its_room(&state, &second).await, "off air");
+        // One that was not open.
+        pick(&state, &third, says(Some(blur()))).await;
+        assert!(!shows_its_room(&state, &third).await, "not ready");
+        move_a_box(&state).await;
+        assert!(!shows_its_room(&state, &third).await, "not ready, after an edit");
+        shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_picked_camera_nobody_has_spoken_of_stays_covered() {
+        let (state, first, _) = two_cameras_on_air().await;
+        let third = numbered_fixture_device_id(3);
+        in_a_session(&state, &first).await;
+        let is_covered = async || {
+            let source = crate::preview_camera::camera_frame_source_showing(&state, Some(&third))
+                .await
+                .expect("the picked camera runs");
+            let (frame, _) = source.latest_frame_blocking().expect("always a frame");
+            let ground = crate::preview_camera::effect_stage::NEUTRAL_GROUND_BGRA;
+            frame.bytes.as_chunks::<4>().0.iter().all(|pixel| *pixel == ground)
+        };
+        pick(&state, &third, None).await;
+        assert!(is_covered().await, "an unknown setting is not Off");
+        move_a_box(&state).await;
+        assert!(is_covered().await, "and no edit makes it Off");
+        // The app says that none is saved.
+        pick(&state, &first, says(None)).await;
+        pick(&state, &third, says(None)).await;
+        assert!(!is_covered().await);
+        shutdown_preview_camera(&state).await;
+    }
+
+    /// Green and blue screen, and Hide edges, are drawn from the layout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_green_screen_goes_with_its_camera_on_a_cut_and_on_a_pick() {
+        let hide_edges = crate::protocol::CameraKeyEdges {
+            left_pct: 7,
+            ..Default::default()
+        };
+        let green = CameraBackground {
+            key: Some(crate::protocol::CameraBackgroundKey {
+                similarity_pct: 31,
+                smoothness_pct: 12,
+                spill_pct: 9,
+                hide_edges,
+            }),
+            ..background(CameraBackgroundMode::Green)
+        };
+        let (state, first, second) = two_cameras_on_air_with(Some(green.clone())).await;
+        in_a_session(&state, &first).await;
+        let keyed = async || {
+            let compositor = state.compositor.lock().await;
+            let edit = compositor.source_edit_snapshot().unwrap();
+            let on_air = compositor.status.scene_layout.clone().unwrap();
+            let layouts: Vec<_> = edit.legs().map(|(_, layout)| layout.clone()).collect();
+            assert_eq!(layouts.len(), 2, "the program and the vertical scene");
+            let keys = layouts.iter().chain([&on_air]).map(|layout| {
+                assert_eq!(
+                    layout.camera_background.is_some(),
+                    layout.camera_chroma_key_enabled
+                );
+                layout.camera_chroma_key_enabled.then_some((
+                    layout.camera_chroma_key_similarity_pct,
+                    layout.camera_chroma_key_edges,
+                ))
+            });
+            let keys: Vec<_> = keys.collect();
+            assert!(keys.iter().all(|key| *key == keys[0]), "{keys:?}");
+            keys[0]
+        };
+        let on = Some((31, hide_edges));
+        assert_eq!(keyed().await, None);
+        cut_to_camera(&state, &second).await.unwrap();
+        assert_eq!(keyed().await, on, "a cut to it");
+        cut_to_camera(&state, &first).await.unwrap();
+        assert_eq!(keyed().await, None, "a cut away");
+        pick(&state, &second, says(Some(green))).await;
+        assert_eq!(keyed().await, on, "a pick of it");
+        assert!(shows_its_room(&state, &second).await, "no effect runs for it");
+        pick(&state, &first, says(None)).await;
+        assert_eq!(keyed().await, None, "a pick of another");
         shutdown_preview_camera(&state).await;
     }
 }
