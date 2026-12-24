@@ -214,7 +214,7 @@ describe('separate source recordings (plan 157)', () => {
       }).output.separateSourceRecordings
     ).toBeUndefined()
     expect(separateSourceRecordingsIneligibilityCopy('unsupported-platform')).toContain(
-      'Mac and Windows only'
+      "This computer can't save separate files"
     )
     // macOS, Windows (#1631), Linux (plan 279 M12), and a start before runtime info arrived arm.
     for (const platform of ['darwin', 'win32', 'linux']) {
