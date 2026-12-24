@@ -167,7 +167,11 @@ export function summarizeChildProcesses(processes, browserPid) {
       pid: row.pid,
       name: row.name ?? '',
       type: extractFlagValue(row.commandLine, TYPE_FLAG_RE),
-      role: extractFlagValue(row.commandLine, ROLE_FLAG_RE)
+      role: extractFlagValue(row.commandLine, ROLE_FLAG_RE),
+      createdAtMs:
+        typeof row.createdAtMs === 'number' && Number.isFinite(row.createdAtMs)
+          ? row.createdAtMs
+          : null
     }))
 }
 

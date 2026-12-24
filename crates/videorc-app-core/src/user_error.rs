@@ -33,7 +33,7 @@ pub const CANCELED: &str = "It was canceled.";
 /// `KNOWN_CODES`: backend error codes with a cause the streamer can act on,
 /// and whether each is a warning (`WARNING_CODES`: can't now) rather than an
 /// error.
-pub const KNOWN_CODES: [(&str, &str, bool); 24] = [
+pub const KNOWN_CODES: [(&str, &str, bool); 26] = [
     (
         codes::REQUEST_OUTCOME_UNKNOWN,
         OUTCOME_UNKNOWN_REASON,
@@ -148,6 +148,17 @@ pub const KNOWN_CODES: [(&str, &str, bool); 24] = [
     (
         "layout-camera-not-selected",
         "This scene needs a camera. Turn one on in Sources, or choose a scene without a camera.",
+        true,
+    ),
+    // W132: a recording that keeps the picture it started with.
+    (
+        crate::studio::fixed_picture::SCENE_CHANGE_REFUSED_CODE,
+        crate::studio::fixed_picture::copy::SCENE,
+        true,
+    ),
+    (
+        crate::studio::fixed_picture::TAKEOVER_REFUSED_CODE,
+        crate::studio::fixed_picture::copy::TAKEOVER,
         true,
     ),
 ];

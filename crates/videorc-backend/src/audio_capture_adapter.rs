@@ -150,7 +150,10 @@ fn metadata_records(line: &str) -> Vec<String> {
             continue;
         }
         let tail = &line[index..];
-        if tail.starts_with("VIDEORC_AVF_CLOCK") || tail.starts_with("VIDEORC_DSHOW_CLOCK") {
+        if tail.starts_with("VIDEORC_AVF_CLOCK")
+            || tail.starts_with("VIDEORC_DSHOW_CLOCK")
+            || tail.starts_with(DSHOW_BUFFERS)
+        {
             starts.push((index, false));
         } else if tail.starts_with("n:") && line.contains("fmt:") && line.contains("nb_samples:") {
             starts.push((index, true));
@@ -269,6 +272,11 @@ const DSHOW_SLEW_BACK_FRAMES: i64 = 2;
 /// FFmpeg writes those as its demuxer thread reads each packet, so only this
 /// line tells a full buffer in the worker from audio the driver lost.
 const WORKER_RTBUFFER_DROP: &str = "VIDEORC_WORKER_NOTE rtbuffer-drop";
+/// What the patched worker prints when the DirectShow capture filter has chosen
+/// its allocator: how many buffers it fills in turn, and their size. Audio is
+/// lost, and nothing reports it, once a held-off capture thread leaves all of
+/// them full (#3214).
+const DSHOW_BUFFERS: &str = "VIDEORC_DSHOW_BUFFERS";
 
 /// The worker names the check a refused packet failed (`reason=wall-bracket
 /// sample_100ns=...`). A field stop 32 s into an idle session carried no
@@ -1144,12 +1152,26 @@ pub(crate) fn capture_command_snapshots() -> Vec<(String, Vec<String>)> {
     .collect()
 }
 
+/// No console window, and above-normal priority for the DirectShow worker.
+/// Windows gives a microphone's audio to threads inside the worker, and drops
+/// it unreported when they run late. On the #3214 laptop, with the GPU at
+/// 86 %, the worker lost 3.2 s of a 5 min take at normal priority, even with
+/// 16 capture buffers, and nothing at this priority with the GPU at 91 %.
+#[cfg(windows)]
+fn capture_creation_flags(protocol: CaptureProtocol) -> u32 {
+    use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+    match protocol {
+        CaptureProtocol::DirectShow => (CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS).0,
+        _ => CREATE_NO_WINDOW.0,
+    }
+}
+
 fn capture_command(ffmpeg: &str, device: &str, protocol: CaptureProtocol) -> Command {
     let mut command = Command::new(ffmpeg);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
+        command.creation_flags(capture_creation_flags(protocol));
     }
     command.env("TZ", "UTC0").args([
         "-hide_banner",
@@ -1188,8 +1210,11 @@ fn capture_command(ffmpeg: &str, device: &str, protocol: CaptureProtocol) -> Com
             "1",
             "-audio_buffer_size",
             "20",
+            // FFmpeg drops from 62 % full. That must hold all 16 capture
+            // buffers of 20 ms that the worker asks for, up to 48 kHz float
+            // stereo (123 KB), or a burst they saved is lost here.
             "-rtbufsize",
-            "65536",
+            "262144",
             "-i",
             &format!("audio={device}"),
         ]);
@@ -2001,6 +2026,9 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         thread::Builder::new()
             .name("capture-pcm-read".into())
             .spawn(move || {
+                // The worker blocks on its pipes once these threads run late.
+                #[cfg(windows)]
+                let _mmcss = crate::windows_mmcss::MmcssTask::join();
                 let mut stdout = stdout;
                 let mut bytes = [0u8; 8192];
                 while !read_stop.load(Ordering::Acquire) {
@@ -2039,6 +2067,8 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         thread::Builder::new()
             .name("capture-clock-read".into())
             .spawn(move || {
+                #[cfg(windows)]
+                let _mmcss = crate::windows_mmcss::MmcssTask::join();
                 let mut stderr = BufReader::new(stderr);
                 let mut bytes = [0u8; 1024];
                 let mut line = Vec::new();
@@ -2085,6 +2115,8 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         thread::Builder::new()
             .name("capture-clock-pcm".into())
             .spawn(move || {
+                #[cfg(windows)]
+                let _mmcss = crate::windows_mmcss::MmcssTask::join();
                 // The session reads a closed queue as the stop and the
                 // failure slot as its reason: the queue stays open until the
                 // reason is recorded.
@@ -2384,6 +2416,16 @@ fn assemble_pcm_with(
         };
         if diagnostics.worker_note(&line) {
             pulse.worker_drops += 1;
+            continue;
+        }
+        if line.starts_with(DSHOW_BUFFERS) {
+            // Once per open. The worker asks for 16 buffers; a driver may
+            // settle on fewer, and then a shorter stall loses audio (#3214).
+            tracing::info!(
+                count = integer(&line, "count=").unwrap_or_default(),
+                bytes = integer(&line, "bytes=").unwrap_or_default(),
+                "DirectShow microphone buffers"
+            );
             continue;
         }
         if line.contains("VIDEORC_DSHOW_CLOCK_INVALID") {
@@ -4221,6 +4263,46 @@ mod tests {
     }
 
     #[test]
+    fn the_granted_buffer_count_is_logged_and_never_stops_the_worker() {
+        // #3214: the worker says what the capture filter settled on, before
+        // the first packet. It is a record, not a diagnostic for the tail.
+        let line = "[dshow @ 0x1] VIDEORC_DSHOW_BUFFERS count=16 bytes=3528";
+        let records = metadata_records(line);
+        assert_eq!(records, ["VIDEORC_DSHOW_BUFFERS count=16 bytes=3528"]);
+        assert_eq!(integer(&records[0], "count=").unwrap(), 16);
+        assert_eq!(stderr_line_failure(line), None);
+        let mut tail = WorkerStderrTail::new(Vec::new());
+        tail.push(line);
+        assert_eq!(tail.render(), None);
+
+        let (meta_tx, meta_rx) = mpsc::channel();
+        for record in [records[0].as_str(), "VIDEORC_DSHOW_BUFFERS count=?"] {
+            meta_tx.send(record.to_string()).unwrap();
+        }
+        drop(meta_tx);
+        let (raw_tx, raw_rx) = raw_pcm_queue();
+        drop(raw_tx);
+        let (out_tx, _out_rx) = mpsc::sync_channel(1);
+        let error = assemble_pcm(
+            CaptureProtocol::DirectShow,
+            pair(Instant::now()),
+            meta_rx,
+            raw_rx,
+            out_tx,
+            &AtomicBool::new(false),
+            &AudioCaptureStats::default(),
+        )
+        .unwrap_err();
+        // Both records passed; only the closed channel ended it.
+        assert!(
+            error
+                .to_string()
+                .contains("stopped producing timestamped PCM"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_full_worker_rtbuffer_is_counted_and_never_stops_the_worker() {
         // FFmpeg 8.1's DirectShow callback, its real-time buffer full (#3214).
         let line = "2026-12-21 13:45:05.605 [dshow @ 000001eb148234c0] real-time buffer [Digital Microphone (2- Cirrus Logic High Definition Audio)] [audio input] too full or near too full (75% of size: 65536 [rtbufsize parameter])! frame dropped!";
@@ -5123,6 +5205,28 @@ mod tests {
             started.elapsed(),
             input.stats.dropped_frames()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_directshow_worker_runs_above_normal_priority() {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetPriorityClass};
+
+        // It waits on its open stdin until it is killed below.
+        let mut command = Command::new("cmd.exe");
+        command
+            .creation_flags(capture_creation_flags(CaptureProtocol::DirectShow))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = spawn_owned_std(&mut command).unwrap();
+        // SAFETY: the child's own process handle, open while `child` lives.
+        let class = unsafe { GetPriorityClass(HANDLE(child.as_raw_handle())) };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(class, ABOVE_NORMAL_PRIORITY_CLASS.0);
     }
 
     #[test]

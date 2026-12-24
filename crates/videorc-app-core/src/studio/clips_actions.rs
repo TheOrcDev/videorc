@@ -43,6 +43,7 @@ use videorc_protocol::{
 use super::backend::StudioBackend;
 use super::clips::{self, CameraReport, ClipsWait, WaitInput};
 use super::clips_ring::{self, ClipsCommand, ClipsRing, ClipsView, StudioFacts};
+use super::fixed_picture::ring_keeps_its_picture;
 use super::inspector::{self, StartGates};
 use super::scene_switch::{ReloadMark, is_scene_reload_superseded};
 use super::session::idle_ends_session_that_ran;
@@ -95,6 +96,9 @@ pub(super) struct ClipsCore {
     wait: Option<ClipsWait>,
     /// The layout preset last seen (`replayLayoutPreset`'s effect).
     layout_preset: Option<String>,
+    /// A ring outside the compositor's envelope records through FFmpeg's own
+    /// capture on this computer (macOS), with the picture it started with.
+    own_capture: bool,
     /// The start-block table's facts the app works out ([`StartGates`]).
     gates: StartGates,
     /// The OS's grants (macOS; `None` until the app reads them).
@@ -143,6 +147,7 @@ impl Default for ClipsCore {
             record_blocked: None,
             wait: None,
             layout_preset: None,
+            own_capture: cfg!(target_os = "macos"),
             gates: StartGates::default(),
             media: None,
             first_run_setup_open: false,
@@ -189,6 +194,13 @@ fn sources_keys(sources: &Value) -> (String, String) {
     ]
     .join("|");
     (all, visual)
+}
+
+/// What a layout draws: its preset, Freeform, and the sources it hides.
+fn picture_key(layout: &Value) -> String {
+    ["layoutPreset", "arrangementMode", "sourceVisibility"]
+        .map(|field| layout[field].to_string())
+        .join("|")
 }
 
 fn clips_state(state: ReplayBufferState) -> notices::ClipsState {
@@ -295,12 +307,19 @@ impl Inner {
             .ring
             .note_gate(facts.record_blocked, facts.wait, switch_on);
         let (sources_key, visual_key) = sources_keys(&self.capture.config["sources"]);
-        commands.extend(
-            self.clips
-                .ring
-                .note_sources(&sources_key, &visual_key, &facts, switch_on),
-        );
+        let moved = self
+            .clips
+            .ring
+            .note_sources(&sources_key, &visual_key, &facts, switch_on);
         let capture = &self.capture.view.config;
+        // One restart is enough: a scene that brings other sources already
+        // restarts the ring.
+        let fixed = self.clips.own_capture
+            && ring_keeps_its_picture(&capture.video)
+            && !moved
+                .iter()
+                .any(|command| matches!(command, ClipsCommand::RestartForSources { .. }));
+        commands.extend(moved);
         let shape_key = format!(
             "{}|{}|{}|{}|{}|{:?}",
             capture.video.width,
@@ -311,7 +330,16 @@ impl Inner {
             self.clips.smoke_seconds,
         );
         let preset = format!("{:?}", capture.layout.layout_preset);
-        commands.extend(self.clips.ring.note_shape(&shape_key, &facts));
+        // A new shape already stops the ring, which comes back with the new
+        // picture.
+        let reshaped = self.clips.ring.note_shape(&shape_key, &facts);
+        let fixed = fixed && reshaped.is_empty();
+        commands.extend(reshaped);
+        commands.extend(self.clips.ring.note_fixed_picture(
+            &picture_key(&self.capture.config["layout"]),
+            fixed,
+            &facts,
+        ));
         if self.clips.layout_preset.as_deref() != Some(preset.as_str()) {
             let first = self.clips.layout_preset.is_none();
             self.clips.layout_preset = Some(preset);
@@ -610,7 +638,7 @@ impl<B: StudioBackend> Studio<B> {
                         })
                     };
                     let params = match params {
-                        Ok(params) => Ok(self.ring_scene_with_its_camera(params).await),
+                        Ok(params) => Ok(self.ring_scene_with_its_sources(params).await),
                         Err(message) => Err(message),
                     };
                     match params {
@@ -734,21 +762,21 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// The ring's start sends the committed scene (`start_scene`). When
-    /// that copy leaves out the camera the start selects
-    /// ([`clips::scene_misses_selected_camera`]), the scene is reloaded from
+    /// that copy leaves out the screen or camera the start selects
+    /// ([`clips::scene_misses_selected_sources`]), the scene is reloaded from
     /// the capture config first and the start sends the new commit: a ring
-    /// started with the stale scene ran without the camera until the next
+    /// started with the stale scene ran without that source until the next
     /// scene commit, and the idle reloads that would bring it are refused
     /// while the ring runs. The reload follows the idle reload's rule
     /// ([`Self::ring_may_reload_scene`]): while a start, a session, the scene
     /// editor or the performance check holds the scene, the ring keeps it. A
     /// reload that fails, or that a key or switch overtook, keeps the scene
     /// it had.
-    async fn ring_scene_with_its_camera(
+    async fn ring_scene_with_its_sources(
         &self,
         mut params: StartSessionParams,
     ) -> StartSessionParams {
-        if !clips::scene_misses_selected_camera(
+        if !clips::scene_misses_selected_sources(
             params.scene.as_ref(),
             &params.sources,
             &params.layout,
@@ -757,12 +785,12 @@ impl<B: StudioBackend> Studio<B> {
         }
         if !self.ring_may_reload_scene() {
             self.config.logger.info(
-                "[clips] the committed scene leaves out the selected camera, but a start, a session, the scene editor or the performance check holds the scene; the ring keeps it",
+                "[clips] the committed scene leaves out the selected screen or camera, but a start, a session, the scene editor or the performance check holds the scene; the ring keeps it",
             );
             return params;
         }
         self.config.logger.info(
-            "[clips] the committed scene leaves out the selected camera; reloading it before the ring starts",
+            "[clips] the committed scene leaves out the selected screen or camera; reloading it before the ring starts",
         );
         match self.load_scene_from_capture_config().await {
             Ok(()) => {}
@@ -783,6 +811,39 @@ impl<B: StudioBackend> Studio<B> {
             )),
         }
         params
+    }
+
+    /// A Record or Go Live start's side of the same check: the start holds
+    /// the scene itself (the Preview commits none meanwhile), so it reloads a
+    /// stale copy here, before its request is built. The scene editor's own
+    /// arrangement is never replaced. A reload that fails keeps the copy.
+    pub(super) async fn reload_stale_start_scene(&self) {
+        let stale = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let view = inner.settings_view();
+            !inner.scene_edit_mode
+                && clips::scene_misses_selected_sources(
+                    inner.start_scene().ok().flatten().as_ref(),
+                    &view.capture.sources,
+                    &view.capture.layout,
+                )
+        };
+        if !stale {
+            return;
+        }
+        self.config.logger.info(
+            "[session-start] the committed scene leaves out the selected screen or camera; reloading it before the start",
+        );
+        match self.load_scene_from_capture_config().await {
+            Ok(()) => {}
+            // A session (the Clips ring this start replaces) holds the scene.
+            Err(error) if is_scene_reload_superseded(&error) => {}
+            Err(error) => self.config.logger.warn(format!(
+                "[session-start] the scene reload before the start failed: {} ({})",
+                error.message, error.code
+            )),
+        }
     }
 
     /// `shouldReloadSceneFromCaptureConfig` as the app's follower reads it
@@ -937,6 +998,13 @@ impl<B: StudioBackend> Studio<B> {
     pub fn set_clips_auto_preview(&self, on: bool) {
         self.lock().clips.auto_preview = on;
         self.publish();
+    }
+
+    /// Whether a ring the compositor can't draw records the display through
+    /// FFmpeg itself (a Mac does). For a test on another platform.
+    #[doc(hidden)]
+    pub fn set_clips_own_capture(&self, on: bool) {
+        self.lock().clips.own_capture = on;
     }
 
     /// Updates room camera hold (`roomHoldsTheCamera`) and open-room clip
@@ -1129,6 +1197,68 @@ mod tests {
     use crate::studio::test_support::Silent;
     use crate::studio::{Studio, StudioConfig};
 
+    /// W132: at 4K 60 on a Mac the ring records the display through FFmpeg
+    /// itself and never reads the scene again. Camera only then restarts it,
+    /// or the next saved clip would still show the whole screen. A ring the
+    /// compositor draws follows the layout and keeps its last seconds.
+    #[test]
+    fn a_ring_with_a_fixed_picture_restarts_when_the_layout_draws_something_else() {
+        for (own_capture, fps, restarts) in
+            [(true, 60, true), (true, 30, false), (false, 60, false)]
+        {
+            let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+            let layout = |preset: &str| {
+                serde_json::json!({
+                    "video": { "width": 3840, "height": 2160, "fps": fps, "bitrateKbps": 60000 },
+                    "layout": { "layoutPreset": preset },
+                })
+                .to_string()
+            };
+            let mut guard = studio.lock();
+            let inner = &mut *guard;
+            inner.clips.own_capture = own_capture;
+            inner
+                .settings
+                .hydrate(videorc_protocol::ui_settings::UiSettingsSnapshot {
+                    entries: [(
+                        keys::CAPTURE_CONFIG.to_string(),
+                        Value::String(layout("screen-only")),
+                    )]
+                    .into(),
+                    revision: 1,
+                    local_storage_migrated: true,
+                });
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            assert_eq!(inner.capture.view.config.video.fps, fps);
+            let note = |inner: &mut crate::studio::Inner| {
+                let mut snapshot = crate::studio::test_support::fresh_snapshot();
+                inner.clips_note(&mut snapshot, false, false, &(None, None));
+            };
+            note(inner);
+            let mut status = inner.session.status().clone();
+            status.state = videorc_protocol::RecordingState::Recording;
+            status.replay_only = true;
+            // As the backend says it, for a Clips ring too.
+            status.accepts_live_scene_edits = Some(!restarts);
+            inner.session.set_status_for_test(status);
+            assert!(!inner.picture_is_fixed(), "the streamer is idle");
+            inner.clips.queued.clear();
+            note(inner);
+            assert!(inner.clips.queued.is_empty(), "nothing changed");
+            inner.capture.config["layout"]["layoutPreset"] = serde_json::json!("camera-only");
+            note(inner);
+            let restart = ClipsCommand::RestartForSources {
+                stop_ring: true,
+                reload_scene: false,
+            };
+            assert_eq!(
+                inner.clips.queued.contains(&restart),
+                restarts,
+                "own capture {own_capture}, {fps} fps"
+            );
+        }
+    }
+
     #[test]
     fn set_clips_start_gates_and_room_state_propagate_to_clips_facts() {
         let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
@@ -1280,7 +1410,7 @@ mod tests {
                 .all(|source| source.kind != SceneSourceKind::Camera)
         );
         params.scene = Some(stale);
-        assert!(clips::scene_misses_selected_camera(
+        assert!(clips::scene_misses_selected_sources(
             params.scene.as_ref(),
             &params.sources,
             &params.layout
@@ -1292,7 +1422,7 @@ mod tests {
             rpc: crate::studio::StartRpc::SessionStart,
             answer: tokio::sync::watch::channel(None).1,
         });
-        let kept = studio.ring_scene_with_its_camera(params.clone()).await;
+        let kept = studio.ring_scene_with_its_sources(params.clone()).await;
         assert_eq!(backend.loads(), 0, "no reload while a start is in flight");
         assert_eq!(
             kept.scene, params.scene,
@@ -1300,7 +1430,7 @@ mod tests {
         );
 
         *studio.in_flight.lock().unwrap() = None;
-        studio.ring_scene_with_its_camera(params).await;
+        studio.ring_scene_with_its_sources(params).await;
         assert_eq!(
             backend.loads(),
             1,

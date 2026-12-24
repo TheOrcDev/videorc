@@ -514,6 +514,7 @@ pub(crate) fn graphics_adapter_driver_identity() -> String {
 /// monitor entry and one window entry whose availability reflects the
 /// session environment (Plan 0006).
 #[cfg(target_os = "linux")]
+#[allow(dead_code)] // Linux production calls `list_native_capture_sources_checked`.
 pub fn list_native_capture_sources() -> NativeCaptureSources {
     let environment =
         crate::linux_portal_capture::portal_environment_available(&|key| std::env::var(key).ok());
@@ -764,6 +765,46 @@ mod windows_native {
         }
     }
 
+    /// Confirms that `source` still exists on DXGI adapter 0 — the adapter
+    /// FFmpeg's `ddagrab=output_idx=<n>` targets when no device filter is
+    /// passed — so a fallback to `ddagrab` never opens a different monitor on
+    /// another adapter.
+    pub(crate) fn verify_dxgi_output_for_ddagrab(
+        source: WindowsDxgiSourceId,
+    ) -> Result<u32, WindowsDdagrabResolveError> {
+        let adapters =
+            list_dxgi_adapter_outputs().map_err(|_| WindowsDdagrabResolveError::DisplayNotFound)?;
+        resolve_windows_dxgi_ddagrab_output(&adapters, source)
+    }
+
+    fn list_dxgi_adapter_outputs() -> windows::core::Result<Vec<DxgiAdapterOutputs>> {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+        let mut adapters = Vec::new();
+        let mut adapter_index = 0;
+        loop {
+            let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
+                Ok(adapter) => adapter,
+                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(error) => return Err(error),
+            };
+            let adapter_desc = unsafe { adapter.GetDesc1()? };
+            let mut output_count = 0;
+            loop {
+                match unsafe { adapter.EnumOutputs(output_count) } {
+                    Ok(_) => output_count += 1,
+                    Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            adapters.push(DxgiAdapterOutputs {
+                adapter_luid: adapter_luid_u64(adapter_desc.AdapterLuid),
+                output_count,
+            });
+            adapter_index += 1;
+        }
+        Ok(adapters)
+    }
+
     pub fn graphics_adapter_driver_identity() -> Result<String, String> {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.map_err(windows_error_code)?;
         let mut identities = Vec::new();
@@ -903,6 +944,51 @@ mod windows_native {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DxgiAdapterOutputs {
+    pub adapter_luid: u64,
+    pub output_count: u32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsDdagrabResolveError {
+    /// The chosen DXGI adapter or output index is no longer attached.
+    DisplayNotFound,
+    /// The chosen display belongs to a secondary DXGI adapter; FFmpeg's
+    /// `ddagrab=output_idx=<n>` opens adapter 0 and would capture another screen.
+    NonDefaultAdapter,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn resolve_windows_dxgi_ddagrab_output(
+    adapters: &[DxgiAdapterOutputs],
+    source: WindowsDxgiSourceId,
+) -> Result<u32, WindowsDdagrabResolveError> {
+    let Some((adapter_index, adapter)) = adapters
+        .iter()
+        .enumerate()
+        .find(|(_, adapter)| adapter.adapter_luid == source.adapter_luid)
+    else {
+        return Err(WindowsDdagrabResolveError::DisplayNotFound);
+    };
+    if source.output_index >= adapter.output_count {
+        return Err(WindowsDdagrabResolveError::DisplayNotFound);
+    }
+    if adapter_index != 0 {
+        return Err(WindowsDdagrabResolveError::NonDefaultAdapter);
+    }
+    Ok(source.output_index)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn verify_windows_dxgi_output_for_ddagrab(
+    source: WindowsDxgiSourceId,
+) -> Result<u32, WindowsDdagrabResolveError> {
+    windows_native::verify_dxgi_output_for_ddagrab(source)
+}
+
 #[cfg(any(test, target_os = "windows"))]
 fn windows_dxgi_display_detail(adapter_name: Option<&str>, output_name: &str) -> String {
     match adapter_name {
@@ -938,7 +1024,7 @@ pub(crate) mod macos {
     use objc2_core_foundation::{CFRetained, CFUUID};
     use objc2_core_graphics::{
         CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMirrorsDisplay,
-        CGDisplayMode, CGError, CGGetOnlineDisplayList, CGMainDisplayID,
+        CGDisplayMode, CGError, CGGetActiveDisplayList, CGGetOnlineDisplayList, CGMainDisplayID,
         CGPreflightScreenCaptureAccess,
     };
     use objc2_foundation::{NSError, NSNumber, NSString, ns_string};
@@ -1015,6 +1101,34 @@ pub(crate) mod macos {
             return Vec::new();
         }
         ids.into_iter().take(count as usize).collect()
+    }
+
+    /// Active CoreGraphics displays in the exact order FFmpeg's `avfoundation`
+    /// demuxer (`CGGetActiveDisplayList`) numbers `Capture screen 0..N-1`.
+    ///
+    /// Distinct from [`online_display_ids`] (`CGGetOnlineDisplayList`) and
+    /// `SCShareableContent.displays`: mirrored secondary displays are not
+    /// active, and `SCShareableContent` does not promise the same ordering.
+    /// Returns `None` if CoreGraphics fails or the count shifts mid-query.
+    pub(crate) fn active_display_ids() -> Option<Vec<CGDirectDisplayID>> {
+        let mut expected = 0_u32;
+        // SAFETY: null buffer with max_displays=0 queries the active count.
+        let counted = unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut expected) };
+        if counted != CGError::Success {
+            return None;
+        }
+        if expected == 0 {
+            return Some(Vec::new());
+        }
+        let mut ids = vec![0_u32; expected as usize];
+        let mut actual = 0_u32;
+        // SAFETY: `ids` holds `expected` elements for `CGGetActiveDisplayList`.
+        let listed = unsafe { CGGetActiveDisplayList(expected, ids.as_mut_ptr(), &mut actual) };
+        if listed != CGError::Success || actual != expected {
+            return None;
+        }
+        ids.truncate(actual as usize);
+        Some(ids)
     }
 
     /// Every display macOS has online (plan 213 F3), mirrored ones included.
@@ -1159,6 +1273,76 @@ pub(crate) mod macos {
         Ok(select_app_window(params, running, &windows))
     }
 
+    /// What the window server says about `windows` now, and only those.
+    fn describe_windows(windows: &[u32]) -> Option<CFRetained<objc2_core_foundation::CFArray>> {
+        use objc2_core_foundation::CFArray;
+        use objc2_core_graphics::CGWindowListCreateDescriptionFromArray;
+
+        // The array holds the window numbers themselves, not objects: no
+        // callbacks (`CGWindowListCreateDescriptionFromArray`).
+        let mut numbers: Vec<*const std::ffi::c_void> =
+            windows.iter().map(|id| *id as usize as *const _).collect();
+        // SAFETY: `numbers` holds `numbers.len()` pointer-sized values, which
+        // CFArray copies and, without callbacks, never dereferences.
+        let asked = unsafe {
+            CFArray::new(
+                None,
+                numbers.as_mut_ptr(),
+                numbers.len() as isize,
+                std::ptr::null(),
+            )
+        }?;
+        // SAFETY: an array of CGWindowIDs, as the call asks for.
+        unsafe { CGWindowListCreateDescriptionFromArray(Some(&asked)) }
+    }
+
+    /// A described window's place, in screen points.
+    fn described_place(
+        window: &objc2_foundation::NSDictionary<NSString, objc2::runtime::AnyObject>,
+    ) -> Option<crate::protected_windows::Rect> {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSDictionary;
+
+        let bounds = window
+            .objectForKey(ns_string!("kCGWindowBounds"))
+            .and_then(|value| value.downcast::<NSDictionary>().ok())?;
+        let side = |name: &NSString| -> Option<f64> {
+            // SAFETY: a CGRect's dictionary: four strings to numbers.
+            let bounds = unsafe {
+                &*(objc2::rc::Retained::as_ptr(&bounds) as *const NSDictionary<NSString, AnyObject>)
+            };
+            bounds
+                .objectForKey(name)?
+                .downcast::<NSNumber>()
+                .ok()
+                .map(|value| value.doubleValue())
+        };
+        Some((
+            side(ns_string!("X"))?,
+            side(ns_string!("Y"))?,
+            side(ns_string!("Width"))?,
+            side(ns_string!("Height"))?,
+        ))
+    }
+
+    /// Where a window is at this moment, or `None` when it is gone.
+    pub(crate) fn window_place(window_id: u32) -> Option<crate::protected_windows::Rect> {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSDictionary;
+
+        let list = describe_windows(&[window_id])?;
+        if list.count() == 0 {
+            return None;
+        }
+        // SAFETY: the index is within the array.
+        let described = unsafe { list.value_at_index(0) };
+        if described.is_null() {
+            return None;
+        }
+        // SAFETY: as in `window_presence`: toll-free bridged dictionaries.
+        described_place(unsafe { &*(described as *const NSDictionary<NSString, AnyObject>) })
+    }
+
     /// One `CGWindowListCopyWindowInfo(kCGWindowListOptionAll)` pass. The
     /// on-screen-only and including-window options both drop a minimized or
     /// hidden window (probed 2026-11-06), so the whole list is scanned for
@@ -1168,8 +1352,7 @@ pub(crate) mod macos {
     /// as yes: the caller holds a frame rather than show one.
     pub(crate) fn windows_on_displays(windows: &[u32], displays: &[u32]) -> bool {
         use objc2::runtime::AnyObject;
-        use objc2_core_foundation::CFArray;
-        use objc2_core_graphics::{CGDisplayBounds, CGWindowListCreateDescriptionFromArray};
+        use objc2_core_graphics::CGDisplayBounds;
         use objc2_foundation::NSDictionary;
 
         use crate::protected_windows::{Rect, rects_overlap};
@@ -1177,24 +1360,7 @@ pub(crate) mod macos {
         if displays.is_empty() {
             return true;
         }
-        // The array holds the window numbers themselves, not objects: no
-        // callbacks (`CGWindowListCreateDescriptionFromArray`).
-        let mut numbers: Vec<*const std::ffi::c_void> =
-            windows.iter().map(|id| *id as usize as *const _).collect();
-        // SAFETY: `numbers` holds `numbers.len()` pointer-sized values, which
-        // CFArray copies and, without callbacks, never dereferences.
-        let Some(asked) = (unsafe {
-            CFArray::new(
-                None,
-                numbers.as_mut_ptr(),
-                numbers.len() as isize,
-                std::ptr::null(),
-            )
-        }) else {
-            return true;
-        };
-        // SAFETY: an array of CGWindowIDs, as the call asks for.
-        let Some(list) = (unsafe { CGWindowListCreateDescriptionFromArray(Some(&asked)) }) else {
+        let Some(list) = describe_windows(windows) else {
             return true;
         };
         let displays: Vec<Rect> = displays
@@ -1225,29 +1391,7 @@ pub(crate) mod macos {
             if !on_screen {
                 continue;
             }
-            let bounds = window
-                .objectForKey(ns_string!("kCGWindowBounds"))
-                .and_then(|value| value.downcast::<NSDictionary>().ok());
-            let side = |name: &NSString| -> Option<f64> {
-                // SAFETY: a CGRect's dictionary: four strings to numbers.
-                let bounds = unsafe {
-                    &*(objc2::rc::Retained::as_ptr(bounds.as_ref()?)
-                        as *const NSDictionary<NSString, AnyObject>)
-                };
-                bounds
-                    .objectForKey(name)?
-                    .downcast::<NSNumber>()
-                    .ok()
-                    .map(|value| value.doubleValue())
-            };
-            let place = (|| {
-                Some((
-                    side(ns_string!("X"))?,
-                    side(ns_string!("Y"))?,
-                    side(ns_string!("Width"))?,
-                    side(ns_string!("Height"))?,
-                ))
-            })();
+            let place = described_place(window);
             let Some(place) = place else {
                 return true;
             };
@@ -2664,5 +2808,74 @@ mod tests {
         assert!(is_foreign_session_window_app(Some("loginwindow")));
         assert!(!is_foreign_session_window_app(Some("Code")));
         assert!(!is_foreign_session_window_app(None));
+    }
+
+    #[test]
+    fn windows_dxgi_ddagrab_guard_refuses_missing_and_secondary_adapter_outputs() {
+        let adapters = vec![
+            DxgiAdapterOutputs {
+                adapter_luid: 0x0000_0000_0000_0111,
+                output_count: 2,
+            },
+            DxgiAdapterOutputs {
+                adapter_luid: 0x0000_0000_0000_0222,
+                output_count: 1,
+            },
+        ];
+
+        assert_eq!(
+            resolve_windows_dxgi_ddagrab_output(
+                &adapters,
+                WindowsDxgiSourceId {
+                    adapter_luid: 0x111,
+                    output_index: 0,
+                }
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            resolve_windows_dxgi_ddagrab_output(
+                &adapters,
+                WindowsDxgiSourceId {
+                    adapter_luid: 0x111,
+                    output_index: 1,
+                }
+            ),
+            Ok(1)
+        );
+        // Unplugged output on adapter 0 refuses instead of guessing output 0.
+        assert_eq!(
+            resolve_windows_dxgi_ddagrab_output(
+                &adapters,
+                WindowsDxgiSourceId {
+                    adapter_luid: 0x111,
+                    output_index: 2,
+                }
+            ),
+            Err(WindowsDdagrabResolveError::DisplayNotFound)
+        );
+        // Unknown adapter refuses instead of falling back to adapter 0.
+        assert_eq!(
+            resolve_windows_dxgi_ddagrab_output(
+                &adapters,
+                WindowsDxgiSourceId {
+                    adapter_luid: 0x999,
+                    output_index: 0,
+                }
+            ),
+            Err(WindowsDdagrabResolveError::DisplayNotFound)
+        );
+        // Secondary GPU adapter refuses ddagrab fallback because ddagrab
+        // opens adapter 0's output 0 (a different monitor).
+        assert_eq!(
+            resolve_windows_dxgi_ddagrab_output(
+                &adapters,
+                WindowsDxgiSourceId {
+                    adapter_luid: 0x222,
+                    output_index: 0,
+                }
+            ),
+            Err(WindowsDdagrabResolveError::NonDefaultAdapter)
+        );
     }
 }

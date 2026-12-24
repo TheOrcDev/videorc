@@ -284,6 +284,12 @@ pub fn layout_failure_code(error: &anyhow::Error, fallback: &'static str) -> &'s
     if let Some(not_ready) = error.downcast_ref::<LayoutSourceNotReady>() {
         return not_ready.code();
     }
+    if error
+        .downcast_ref::<crate::recording::SceneChangeRefused>()
+        .is_some()
+    {
+        return crate::recording::SCENE_CHANGE_REFUSED_CODE;
+    }
     error
         .downcast_ref::<LayoutSourceNotSelected>()
         .map(LayoutSourceNotSelected::code)
@@ -1205,6 +1211,9 @@ async fn apply_scene_transaction(
     requested_intent_id: Option<u64>,
     screen_demand: ScreenDemand,
 ) -> Result<LiveLayoutApplyStatus> {
+    // First of all, before any intent: a recording whose picture is fixed
+    // keeps the scene it started with, and so does the Preview.
+    crate::recording::ensure_scene_can_change(state).await?;
     if let Some(blocker) = preset_selection_blocker(&params) {
         return Err(blocker.into());
     }

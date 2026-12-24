@@ -102,6 +102,7 @@ pub mod cloud_program_health;
 pub mod dashboard;
 mod entitlements_feed;
 pub mod families;
+pub mod fixed_picture;
 pub mod focus_zoom;
 pub mod follow_runner;
 pub mod gallery_show_stage;
@@ -515,7 +516,7 @@ impl SessionView {
     /// or Stop pressed and not yet answered; never the Clips ring alone.
     /// (Electron's talk-show room counts too; the pages that care read the
     /// room themselves.) `phase.is_active()` stays for what the ring's
-    /// capture really holds (the captions feed, the audio bus).
+    /// capture really holds (the audio bus).
     pub fn is_session_active(&self) -> bool {
         self.owns_transport() || self.start_pending || self.stop_pending
     }
@@ -962,8 +963,17 @@ pub enum StopOutcome {
     Confirm(StopConfirmation),
 }
 
+/// A snapshot on its way out ([`Studio::publish`]).
+struct TakenSnapshot {
+    order: u64,
+    snapshot: StudioSnapshot,
+    scene_notices: Vec<NoticeCommand>,
+}
+
 struct Inner {
     connection: Connection,
+    /// How many snapshots were taken: their order.
+    snapshots: u64,
     bootstrapped: bool,
     bootstrap_generation: u64,
     session: SessionState,
@@ -1345,6 +1355,9 @@ pub struct Studio<B: StudioBackend> {
     config: StudioConfig,
     inner: Mutex<Inner>,
     snapshot: watch::Sender<StudioSnapshot>,
+    /// Which snapshot went out last ([`Inner::snapshots`]); held while one
+    /// goes out.
+    published: Mutex<u64>,
     effects: broadcast::Sender<SessionEffect>,
     /// The toasts, as they happen.
     notices: broadcast::Sender<NoticeCommand>,
@@ -1370,6 +1383,10 @@ pub struct Studio<B: StudioBackend> {
     stop_in_flight: Mutex<Option<InFlightStop>>,
     /// One exclusion request at a time, each with the newest list.
     exclusion_lock: tokio::sync::Mutex<()>,
+    /// Held while Screen Off's stop is on its way, and taken (after
+    /// `exclusion_lock`) before any screen start: a late stop never ends the
+    /// capture that On or a recording started after it.
+    screen_stop_lock: tokio::sync::Mutex<()>,
     /// The same for [`PROTECTED_WINDOWS_METHOD`], which never waits for a
     /// filter.
     protected_windows_lock: tokio::sync::Mutex<()>,
@@ -1492,6 +1509,7 @@ impl<B: StudioBackend> Studio<B> {
     pub fn new(backend: Arc<B>, config: StudioConfig) -> Self {
         let mut inner = Inner {
             connection: Connection::Waiting,
+            snapshots: 0,
             bootstrapped: false,
             bootstrap_generation: 0,
             session: SessionState::new(),
@@ -1612,6 +1630,7 @@ impl<B: StudioBackend> Studio<B> {
             config,
             inner: Mutex::new(inner),
             snapshot,
+            published: Mutex::new(0),
             effects,
             notices,
             telemetry,
@@ -1622,6 +1641,7 @@ impl<B: StudioBackend> Studio<B> {
             start_lock: tokio::sync::Mutex::new(()),
             stop_lock: tokio::sync::Mutex::new(()),
             exclusion_lock: tokio::sync::Mutex::new(()),
+            screen_stop_lock: tokio::sync::Mutex::new(()),
             protected_windows_lock: tokio::sync::Mutex::new(()),
             camera_pick_lock: tokio::sync::Mutex::new(()),
             screen_privacy_presses: Default::default(),
@@ -2860,7 +2880,7 @@ impl<B: StudioBackend> Studio<B> {
         // S1.6b part 5a: the working sources against the list.
         self.reconcile_working_sources().await;
         if ask_again && result.is_ok() {
-            self.start_picked_screen_capture().await;
+            self.ask_screen_share_again().await;
         }
         result
     }
@@ -3252,6 +3272,8 @@ impl<B: StudioBackend> Studio<B> {
                 return StartOutcome::Cancelled;
             }
         };
+        // Issue #3322: a backend that just restarted.
+        self.reload_stale_start_scene().await;
         let (params, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -3526,6 +3548,8 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.publish();
         let _one_at_a_time = self.exclusion_lock.lock().await;
+        drop(self.screen_stop_lock.lock().await);
+        let session_holds_captures = self.session_holds_captures();
         // Plan 263 R3: whatever screen capture runs now (the Preview's,
         // which Clips records from, or a session's) takes a changed list in
         // place, on the source it runs: `preview.screen.status` names it,
@@ -3547,7 +3571,13 @@ impl<B: StudioBackend> Studio<B> {
                 phase,
                 SessionPhase::Starting | SessionPhase::Recording | SessionPhase::Live
             );
-            let Some(params) = running_screen_params(&inner, running.as_ref(), in_session) else {
+            // The status that the capture ended comes a moment after Off: a
+            // "live" from before it must not start the capture again.
+            let off = !session_holds_captures
+                && inner.capture.config["sources"]["captureOff"] == Value::Bool(true);
+            let running = running.filter(|_| !off);
+            let Some(params) = running_screen_params(&inner, running.as_ref(), in_session && !off)
+            else {
                 // No capture runs: the next one starts from an explicit
                 // list, never from what this cache last saw.
                 inner.exclusion.forget_sent();
@@ -3571,6 +3601,7 @@ impl<B: StudioBackend> Studio<B> {
     /// (and takes a changed list in place).
     async fn prepare_session_capture(&self, sources: &SourceSelection, video: &VideoSettings) {
         let _one_at_a_time = self.exclusion_lock.lock().await;
+        drop(self.screen_stop_lock.lock().await);
         let request = {
             let mut inner = self.lock();
             inner.exclusion.session_video = Some(video.clone());
@@ -3598,12 +3629,37 @@ impl<B: StudioBackend> Studio<B> {
     /// (`preview.screen.start` for the picked screen or window, with the
     /// list). The idle scene reload (`scene.load_from_capture_config`) draws
     /// the new scene but starts no capture, so without this the preview kept
-    /// showing the screen captured before the pick. Nothing is sent for Off,
-    /// or for a layout that draws no screen (the running capture is left
-    /// alone, as the renderer leaves it). An already running capture of the
-    /// same source is reused.
+    /// showing the screen captured before the pick. Off ends the capture.
+    /// Nothing is sent for a layout that draws no screen: the running capture
+    /// is left alone for the switch back (plan 231 D18). An already running
+    /// capture of the same source is reused.
     pub(super) async fn start_picked_screen_capture(&self) {
+        let _one_at_a_time = match self.exclusion_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                // A start is on its way, and a share dialog can hold it for
+                // as long as nobody answers: Off never waits for it. What
+                // that start leaves behind is settled below.
+                self.end_capture_when_off().await;
+                self.exclusion_lock.lock().await
+            }
+        };
+        if self.session_holds_captures() || self.end_capture_when_off().await {
+            return;
+        }
+        self.start_selected_capture().await;
+    }
+
+    /// Refresh, for a Linux share that ended without a screen: asked again
+    /// in a recording too, where no pick could (P403).
+    async fn ask_screen_share_again(&self) {
         let _one_at_a_time = self.exclusion_lock.lock().await;
+        drop(self.screen_stop_lock.lock().await);
+        self.start_selected_capture().await;
+    }
+
+    /// The selected screen's or window's start, `exclusion_lock` in hand.
+    async fn start_selected_capture(&self) {
         let request = {
             let inner = self.lock();
             let Connection::Connected { pid } = inner.connection else {
@@ -3616,6 +3672,34 @@ impl<B: StudioBackend> Studio<B> {
         };
         self.send_exclusion(request.0, request.1, "screen-pick")
             .await;
+    }
+
+    /// A recording or stream runs or is on its way: its captures are its own,
+    /// and no idle pick starts or ends one.
+    fn session_holds_captures(&self) -> bool {
+        self.session_owns_transport() || self.lock().session.start_pending()
+    }
+
+    /// Ends the screen or window capture when Screen is Off and no recording
+    /// or stream runs (a session ends its own once its switch to Off is
+    /// confirmed). Answers whether that was so.
+    async fn end_capture_when_off(&self) -> bool {
+        let _before_any_start = self.screen_stop_lock.lock().await;
+        if self.session_holds_captures() {
+            return false;
+        }
+        let off = {
+            let inner = self.lock();
+            matches!(inner.connection, Connection::Connected { .. })
+                && inner.capture.config["sources"]["captureOff"] == Value::Bool(true)
+        };
+        if off && let Err(error) = self.backend.preview_screen_stop().await {
+            self.config.logger.warn(format!(
+                "Studio: Screen is Off, but its capture did not end: {} ({})",
+                error.message, error.code
+            ));
+        }
+        off
     }
 
     async fn send_exclusion(
@@ -4204,6 +4288,14 @@ impl<B: StudioBackend> Studio<B> {
         &self,
         edit: impl FnOnce(&mut StudioSettings),
     ) -> Result<(), RpcError> {
+        self.keep_studio_settings(edit)?;
+        self.flush_settings().await
+    }
+
+    /// [`Self::update_studio_settings`] without the save: kept and shown at
+    /// once, so two quick changes stay in the order they were made. The
+    /// caller saves ([`Self::flush_settings`]).
+    fn keep_studio_settings(&self, edit: impl FnOnce(&mut StudioSettings)) -> Result<(), RpcError> {
         {
             let mut inner = self.lock();
             let mut settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
@@ -4217,7 +4309,7 @@ impl<B: StudioBackend> Studio<B> {
             )?;
         }
         self.publish();
-        self.flush_settings().await
+        Ok(())
     }
 
     /// The Studio's own settings, written back whole.
@@ -4643,6 +4735,12 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     fn publish(&self) {
+        let taken = self.take_snapshot();
+        self.send_snapshot(taken);
+    }
+
+    /// The state now, and what taking it woke.
+    fn take_snapshot(&self) -> TakenSnapshot {
         // The lock order: `in_flight` and `stop_in_flight` before `Inner`.
         let start_in_flight = self.start_in_flight();
         let stop_in_flight = self.stop_in_flight_now();
@@ -4651,7 +4749,7 @@ impl<B: StudioBackend> Studio<B> {
         // The standing-by microphone stands down while a talk-show room is
         // open (read apart from the lock: the cloud is its own watch).
         let room_open = self.talk_show_room_open();
-        let snapshot = {
+        let (taken, clips_woke) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             // S1.6b part 5a: `sourceSelectionController.setSession` on every
@@ -4733,21 +4831,45 @@ impl<B: StudioBackend> Studio<B> {
             let warm_woke = inner.warm_mic.follow(&warm, Instant::now());
             snapshot.warm_microphone = inner.warm_mic.status.clone();
             let clips_woke = clips_woke || warm_woke;
-            (
+            inner.snapshots += 1;
+            let taken = TakenSnapshot {
+                order: inner.snapshots,
                 snapshot,
-                std::mem::take(&mut inner.scenes.notices),
-                clips_woke,
-            )
+                scene_notices: std::mem::take(&mut inner.scenes.notices),
+            };
+            (taken, clips_woke)
         };
-        let (snapshot, scene_notices, clips_woke) = snapshot;
         if clips_woke {
             self.settings_retry.notify_one();
         }
-        // The remotes' keys follow every change (`remote`).
-        self.note_remote_surface(&snapshot);
-        // Plan 209 S6: the allowlisted agent projection follows every change.
-        self.note_agent_surface(&snapshot);
-        self.snapshot.send_replace(snapshot);
+        taken
+    }
+
+    /// Shows `taken` to everyone, unless a newer one is out already.
+    fn send_snapshot(&self, taken: TakenSnapshot) {
+        let TakenSnapshot {
+            order,
+            snapshot,
+            scene_notices,
+        } = taken;
+        {
+            // Taken under the lock, sent after it: another thread's newer one
+            // may be out already, and an older one must not undo it (a switch
+            // just turned off read on again until the next change).
+            let mut published = self
+                .published
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if order > *published {
+                *published = order;
+                // The remotes' keys follow every change (`remote`).
+                self.note_remote_surface(&snapshot);
+                // Plan 209 S6: the allowlisted agent projection follows
+                // every change.
+                self.note_agent_surface(&snapshot);
+                self.snapshot.send_replace(snapshot);
+            }
+        }
         self.post(scene_notices);
     }
 
@@ -5219,6 +5341,32 @@ mod tests {
 
     /// #2939: the Clips ring that runs at launch is not a session to the
     /// pages; a recording, a livestream or a pressed Record or Stop is.
+    /// Two threads publish at once and the one with the older snapshot sends
+    /// last: what was kept since stays.
+    #[test]
+    fn an_older_snapshot_never_undoes_a_newer_one() {
+        let studio = Studio::new(Arc::new(test_support::Silent), StudioConfig::default());
+        studio.lock().settings.hydrate(UiSettingsSnapshot {
+            revision: 1,
+            local_storage_migrated: true,
+            entries: Default::default(),
+        });
+        let mut prefs = point::PointPrefs {
+            enabled: true,
+            ..point::PointPrefs::default()
+        };
+        studio.keep_point_prefs(prefs).unwrap();
+        let older = studio.take_snapshot();
+        prefs.enabled = false;
+        studio.keep_point_prefs(prefs).unwrap();
+        studio.send_snapshot(older);
+        assert!(!studio.point_prefs().enabled);
+        // The next one goes out again.
+        prefs.enabled = true;
+        studio.keep_point_prefs(prefs).unwrap();
+        assert!(studio.point_prefs().enabled);
+    }
+
     #[test]
     fn the_clips_ring_alone_is_no_session_to_the_pages() {
         use super::test_support::{ready_snapshot, set_status};

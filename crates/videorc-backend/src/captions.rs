@@ -9,6 +9,11 @@
 
 pub mod cloud_host;
 pub mod guest_lane;
+#[cfg(test)]
+mod point_listen_service_tests;
+mod point_pieces;
+#[cfg(test)]
+mod service_tests;
 
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -3450,6 +3455,9 @@ pub struct CaptionsCoordinator {
     /// Plan 274 S4: Point listens for names too (and this computer reads the
     /// screen), so a name in a partial transcript holds what follows it.
     point_names_wanted: bool,
+    /// Whether the running task's fast stream is open, or why it can't be:
+    /// Point says "Listening" only while it is open.
+    fast_stream: FastStream,
     language: Option<String>,
     /// Orders delayed capture auto-start against explicit stop/start, capture
     /// stop, sign-out, and shutdown. A queued task may commit only the exact
@@ -4174,15 +4182,70 @@ pub(crate) async fn point_holds_listen(state: &AppState) -> bool {
     state.captions.lock().await.point_voice_wanted
 }
 
-fn point_hearing_of(listening: &crate::cohost::CohostListening) -> crate::protocol::PointHearing {
+/// What Point's listening does now, in the shared task's own words: on over
+/// the fast stream (no reason), on but later (the pieces, with why), still
+/// starting, or off with its reason. Never plain "on" when the marks come
+/// late or not at all.
+fn point_hearing_of(
+    listening: &crate::cohost::CohostListening,
+    stream: FastStream,
+) -> crate::protocol::PointHearing {
     use crate::cohost::CohostListeningState;
-    crate::protocol::PointHearing {
-        on: matches!(
-            listening.state,
-            CohostListeningState::On | CohostListeningState::Starting
+    let said = |on, code: &str, message: &str| crate::protocol::PointHearing {
+        on,
+        reason_code: Some(code.to_string()),
+        message: Some(message.to_string()),
+    };
+    match (listening.state, stream) {
+        // Sidekick may already listen in pieces while Point's stream opens.
+        (CohostListeningState::Starting, _) | (CohostListeningState::On, FastStream::Closed) => {
+            said(true, "starting", "Getting ready to listen.")
+        }
+        (CohostListeningState::On, FastStream::Open) => crate::protocol::PointHearing {
+            on: true,
+            reason_code: None,
+            message: None,
+        },
+        (CohostListeningState::On, FastStream::Refused(FastStreamRefusal::MinutesUsed)) => said(
+            true,
+            "captions-minutes-used",
+            "This month's captions minutes are used up, so marks come a few seconds later.",
         ),
-        reason_code: listening.reason_code.clone(),
-        message: listening.message.clone(),
+        (CohostListeningState::On, FastStream::Refused(FastStreamRefusal::Unavailable)) => said(
+            true,
+            "marks-later",
+            "Point hears you. Marks come a few seconds later for now.",
+        ),
+        _ => crate::protocol::PointHearing {
+            on: false,
+            reason_code: listening.reason_code.clone(),
+            message: listening.message.clone(),
+        },
+    }
+}
+
+/// The listening Point shares changed while it runs (ready, the minutes used
+/// up, the service gone, the microphone lost): Point says so too.
+async fn note_point_listening(
+    state: &AppState,
+    listen_epoch: u64,
+    listening: &crate::cohost::CohostListening,
+) {
+    let control = state.compositor.lock().await.point.clone();
+    let changed = {
+        let coordinator = state.captions.lock().await;
+        if !coordinator.point_voice_wanted
+            || coordinator.listen_epoch != listen_epoch
+            || (listening.state == crate::cohost::CohostListeningState::On
+                && !coordinator.listen_ready)
+        {
+            return;
+        }
+        // Said under the lock: two notes at once can't leave the older one.
+        control.set_hearing(point_hearing_of(listening, coordinator.fast_stream))
+    };
+    if changed {
+        crate::compositor::emit_point_status(state).await;
     }
 }
 
@@ -4238,8 +4301,16 @@ async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointH
         crate::cohost::premium_entitled(),
         crate::account::stored_session_token().is_some(),
         crate::service_flags::buddy_voice_commands_enabled(state),
-    );
-    let hearing = match block {
+    )
+    // A room's host speech never marks, so Point must not hold (and pay for)
+    // the listening there.
+    .or_else(|| {
+        crate::cloud_graphics::managed_room(state).then_some(Some((
+            "talk-show",
+            "Point can't hear you during a talk show.",
+        )))
+    });
+    match block {
         None => {
             {
                 let mut coordinator = state.captions.lock().await;
@@ -4247,8 +4318,17 @@ async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointH
                 coordinator.point_names_wanted =
                     crate::say_point_ocr::available() && control.names_wanted();
             }
-            let listening = start_listen_for_cohost(state, "point").await;
-            point_hearing_of(&listening)
+            let mut listening = start_listen_for_cohost(state, "point").await;
+            let coordinator = state.captions.lock().await;
+            if listening.state == crate::cohost::CohostListeningState::Starting
+                && coordinator.listen_ready
+            {
+                // It got ready while this asked.
+                listening = crate::cohost::CohostListening::on(None);
+            }
+            let hearing = point_hearing_of(&listening, coordinator.fast_stream);
+            let changed = control.set_hearing(hearing.clone());
+            (hearing, changed)
         }
         Some(reason) => {
             let (point_held, markers_hold) = {
@@ -4264,15 +4344,27 @@ async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointH
             if point_off_closes_listen(point_held, markers_hold, sidekick_holds) {
                 stop_listen(state).await;
             }
-            crate::protocol::PointHearing {
+            let hearing = crate::protocol::PointHearing {
                 on: false,
                 reason_code: reason.map(|(code, _)| code.to_string()),
                 message: reason.map(|(_, message)| message.to_string()),
-            }
+            };
+            let changed = control.set_hearing(hearing.clone());
+            (hearing, changed)
         }
-    };
-    let changed = control.set_hearing(hearing.clone());
-    (hearing, changed)
+    }
+}
+
+/// A talk-show room closed: Point no longer says that it can't hear there.
+/// Called wherever a room lets go, so it may run twice for one room.
+pub(crate) async fn sync_point_after_room(state: &AppState) {
+    if crate::cloud_graphics::managed_room(state) {
+        return;
+    }
+    let control = state.compositor.lock().await.point.clone();
+    if control.settings().enabled {
+        sync_listen_for_point(state).await;
+    }
 }
 
 /// Plan 274 (Neon review, #3278): a capture ended, so Point's stream did
@@ -4388,18 +4480,16 @@ fn point_due_in(
     })
 }
 
-/// Hand heard phrases to Point. `now_offset` is the capture timeline's
-/// "now" (the audio sent so far), so each word is placed by how long ago it
-/// was said. Never logs the words.
-async fn deliver_point_phrases(state: &AppState, due: PointDue, now_offset: f64) {
+/// Hand heard phrases to Point. `clock` ties the capture timeline to real
+/// time (the last audio read), so each word is placed by when it was said,
+/// however late its text came. Never logs the words.
+async fn deliver_point_phrases(
+    state: &AppState,
+    phrases: Vec<(crate::say_point::PointCommand, f64)>,
+    clock: AudioClock,
+) {
     let control = state.compositor.lock().await.point.clone();
-    hear_in_order(
-        state.clone(),
-        control,
-        due.phrases.into_iter(),
-        std::time::Instant::now(),
-        now_offset,
-    );
+    hear_in_order(state.clone(), control, phrases.into_iter(), clock);
 }
 
 /// Hand `phrases` to Point in the order they were said. Plan 274 S4: a name
@@ -4411,24 +4501,25 @@ fn hear_in_order(
     state: AppState,
     control: std::sync::Arc<crate::say_point::PointControl>,
     mut phrases: std::vec::IntoIter<(crate::say_point::PointCommand, f64)>,
-    now: std::time::Instant,
-    now_offset: f64,
+    clock: AudioClock,
 ) {
     while let Some((command, offset)) = phrases.next() {
         if let crate::say_point::PointCommand::Name { query, look } = command {
             tokio::spawn(async move {
                 let named = crate::say_point_ocr::find_and_mark(&state, query, look).await;
-                tracing::debug!(?named, "Point looked for a name");
-                hear_in_order(state, control, phrases, now, now_offset);
+                tracing::info!(?named, "Point looked for a name.");
+                hear_in_order(state, control, phrases, clock);
             });
             return;
         }
-        let heard = control.hear(
-            command,
-            crate::say_point::said_at(now, now_offset, offset),
-            now,
+        let said_at = crate::say_point::said_at(clock.captured_at, clock.offset_seconds, offset);
+        let now = std::time::Instant::now();
+        let heard = control.hear(command, said_at, now);
+        tracing::info!(
+            ?heard,
+            "Point heard a phrase {:.1} s after its word.",
+            now.saturating_duration_since(said_at).as_secs_f64()
         );
-        tracing::debug!(?heard, "Point heard a phrase");
     }
 }
 
@@ -5086,6 +5177,7 @@ fn spawn_listening_publish(
                 coordinator.marker_listening = Some(listening.clone());
             }
         }
+        note_point_listening(&state, listen_epoch, &listening).await;
         crate::cohost::publish_listening_for_epoch(&state, listen_epoch, listening).await;
     });
 }
@@ -5238,20 +5330,18 @@ async fn start_captions_with_bearer_for_session(
         }
     };
     let language = normalize_caption_language(language);
-    let capture_elapsed_seconds = if let Some(recording) = expected_recording.as_ref() {
-        recording
-            .as_ref()
-            .map(crate::recording::ActiveRecording::capture_elapsed_seconds)
-    } else {
-        crate::recording::active_capture_elapsed_seconds(state).await
-    };
-    let capture_active =
-        capture_elapsed_seconds.is_some() || caption_contract_idle_session_enabled();
-    let (real_input_eligible, mark_target) = if let Some(recording) = expected_recording.as_ref() {
+    let CaptureFacts {
+        elapsed_seconds: capture_elapsed_seconds,
+        real_input_eligible,
+        mark_target,
+        clips_only,
+    } = if let Some(recording) = expected_recording.as_ref() {
         caption_capture_facts(recording.as_ref())
     } else {
         caption_capture_facts(state.recording.lock().await.as_ref())
     };
+    let capture_active = !clips_only
+        && (capture_elapsed_seconds.is_some() || caption_contract_idle_session_enabled());
 
     let room_owner = state.captions.lock().await.room_owner.clone();
     let room_available = room_owner.as_ref().is_some_and(|o| o.valid(state));
@@ -5376,9 +5466,20 @@ fn host_input_eligible(
     }
 }
 
-fn caption_capture_facts(
-    active: Option<&crate::recording::ActiveRecording>,
-) -> (bool, Option<crate::clip_marks::MarkTarget>) {
+/// What the running capture means for listening, read at one moment.
+struct CaptureFacts {
+    elapsed_seconds: Option<f64>,
+    real_input_eligible: bool,
+    mark_target: Option<crate::clip_marks::MarkTarget>,
+    /// Only Clips' own buffer runs. It keeps the last minute on this
+    /// computer and is no recording or livestream, so nothing (captions,
+    /// Point, Sidekick, voice markers) sends its microphone to a service.
+    /// Clips is on by default: up to 0.39.15 the microphone went out for as
+    /// long as Videorc was open.
+    clips_only: bool,
+}
+
+fn caption_capture_facts(active: Option<&crate::recording::ActiveRecording>) -> CaptureFacts {
     let eligible = active
         .and_then(|active| active.native_audio.as_ref())
         .is_some_and(|audio| audio.caption_start_eligible());
@@ -5386,7 +5487,12 @@ fn caption_capture_facts(
         session_id: active.session_id.clone(),
         records_to_file: active.output_path.is_some(),
     });
-    (eligible, mark_target)
+    CaptureFacts {
+        elapsed_seconds: active.map(crate::recording::ActiveRecording::capture_elapsed_seconds),
+        real_input_eligible: eligible,
+        mark_target,
+        clips_only: active.is_some_and(|active| active.replay_only),
+    }
 }
 
 struct TranscriptionTaskStart {
@@ -5430,6 +5536,7 @@ fn spawn_transcription_task(
     coordinator.shadow_status = Some(status.clone());
     coordinator.presentation = Some(present.clone());
     coordinator.listen_ready = false;
+    coordinator.fast_stream = FastStream::Closed;
     coordinator.task_mark_target = start.mark_target.clone();
 
     let task_state = state.clone();
@@ -5450,6 +5557,9 @@ fn spawn_transcription_task(
         marker_utterance: std::sync::Mutex::new(Default::default()),
         room_clip_words: std::sync::Mutex::new(Default::default()),
         marker_buffer_epoch: std::sync::Mutex::new(None),
+        audio_clock: std::sync::Mutex::new(None),
+        point_tail: std::sync::Mutex::new(Default::default()),
+        fast_stream_refused: None,
     })));
     coordinator.stop = Some(stop);
     status
@@ -5509,11 +5619,14 @@ async fn start_listen_with_bearer_for_epoch(
             );
         }
     }
-    let capture_elapsed_seconds = crate::recording::active_capture_elapsed_seconds(state).await;
-    let capture_active =
-        capture_elapsed_seconds.is_some() || caption_contract_idle_session_enabled();
-    let (real_input_eligible, mark_target) =
-        caption_capture_facts(state.recording.lock().await.as_ref());
+    let CaptureFacts {
+        elapsed_seconds: capture_elapsed_seconds,
+        real_input_eligible,
+        mark_target,
+        clips_only,
+    } = caption_capture_facts(state.recording.lock().await.as_ref());
+    let capture_active = !clips_only
+        && (capture_elapsed_seconds.is_some() || caption_contract_idle_session_enabled());
 
     let room_owner = state.captions.lock().await.room_owner.clone();
     let room_available = room_owner.as_ref().is_some_and(|o| o.valid(state));
@@ -6212,6 +6325,42 @@ struct CaptionSession {
     marker_utterance: std::sync::Mutex<crate::marker_voice::UtteranceBuffer>,
     room_clip_words: std::sync::Mutex<RoomClipWords>,
     marker_buffer_epoch: std::sync::Mutex<Option<u64>>,
+    /// The audio read so far: where it ends on the capture timeline and when
+    /// it was captured. Point places a spoken word by it, however long the
+    /// answer took or the audio waited.
+    audio_clock: std::sync::Mutex<Option<AudioClock>>,
+    /// The end of the last 3 s piece, for a Point phrase cut in two.
+    point_tail: std::sync::Mutex<point_pieces::PieceTail>,
+    /// The service refused or lost the fast stream: this task stays on the
+    /// 3 s pieces until nothing wants the stream, then asks again.
+    fast_stream_refused: Option<FastStreamRefusal>,
+}
+
+/// The fast stream of the running task, as Point's words need it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FastStream {
+    /// Not open: nobody wants it, or it is on its way.
+    #[default]
+    Closed,
+    /// Open and hearing the microphone.
+    Open,
+    /// The task stays on the 3 s pieces.
+    Refused(FastStreamRefusal),
+}
+
+/// Why a task listens in 3 s pieces although something wants the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastStreamRefusal {
+    /// The month's captions minutes are used up.
+    MinutesUsed,
+    /// The service has the stream off, or it failed.
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AudioClock {
+    offset_seconds: f64,
+    captured_at: std::time::Instant,
 }
 
 fn speech_source_valid(owner: Option<&Arc<cloud_host::Owner>>, state: &AppState) -> bool {
@@ -6227,6 +6376,62 @@ impl CaptionSession {
     }
     fn presenting(&self) -> bool {
         self.present.load(Ordering::Acquire)
+    }
+
+    /// Whether this task should hold the fast stream: captions show, or Point
+    /// waits for a word it can mark (plan 274, W97: a mark seconds late is
+    /// little use). Sidekick and voice markers alone listen in 3 s pieces
+    /// from their own allowance (plan 068 D5). One task serves all of them,
+    /// so there is never a second paid stream.
+    async fn fast_stream_wanted(&self) -> bool {
+        self.presenting()
+            || (self.room_owner.is_none()
+                && self.mark_target.is_some()
+                && self.state.captions.lock().await.point_voice_wanted)
+    }
+
+    fn note_audio_clock(&self, offset_seconds: f64, captured_at: std::time::Instant) {
+        *self.audio_clock.lock().unwrap_or_else(|e| e.into_inner()) = Some(AudioClock {
+            offset_seconds,
+            captured_at,
+        });
+    }
+
+    fn audio_clock_or(&self, now_offset: f64) -> AudioClock {
+        self.audio_clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or(AudioClock {
+                offset_seconds: now_offset,
+                captured_at: std::time::Instant::now(),
+            })
+    }
+
+    async fn set_fast_stream_refused(&mut self, refusal: Option<FastStreamRefusal>) {
+        self.fast_stream_refused = refusal;
+        self.note_fast_stream(refusal.map_or(FastStream::Closed, FastStream::Refused))
+            .await;
+    }
+
+    /// The fast stream opened, closed or was refused. Point says so at once:
+    /// in a silence no piece goes up whose answer could tell it.
+    async fn note_fast_stream(&self, stream: FastStream) {
+        let epoch = {
+            let mut coordinator = self.state.captions.lock().await;
+            if coordinator.fast_stream == stream {
+                return;
+            }
+            coordinator.fast_stream = stream;
+            if !coordinator.listen_ready {
+                return;
+            }
+            coordinator.listen_epoch
+        };
+        // Off the caption task, like every listening publication.
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            note_point_listening(&state, epoch, &crate::cohost::CohostListening::on(None)).await;
+        });
     }
 
     /// Stamp audio at admission, before its provider response can be delayed.
@@ -6660,8 +6865,8 @@ impl GatewayStreamingCaptionTransport {
 /// Turns one socket's stream parts into caption-domain events. The envelope
 /// has no VAD event, so the first text of an utterance synthesizes the
 /// `SpeechStarted` that anchors its item; `transcript-final` closes it. Item
-/// ids are namespaced per socket so reconnects and lease handovers never
-/// collide in the session's item map.
+/// ids are namespaced per socket so reconnects, lease handovers and captions
+/// turned off and on again never collide in the item map or the subtitles.
 struct StreamingCaptionDecoder {
     socket_index: u64,
     open_item: Option<String>,
@@ -6962,59 +7167,71 @@ async fn run_caption_session_inner(mut session: CaptionSession) {
     let sequence = session.sequence.clone();
     let mut timeline = CaptionTimeline::new(session.capture_elapsed_seconds);
     let mut audio_heartbeat = CaptionAudioHeartbeat::new(std::time::Instant::now());
-    // Buddy's listen intent never uses the realtime socket (plan 068 D5): its
-    // token route is caption-gated, so a caption quota or the captions switch
-    // would end listening. A listen-only task goes straight to the metered
-    // chunk path and stays there, even if captions join it later.
-    let realtime = if session.presenting() {
-        run_realtime_caption_session(&mut session, &sequence, &mut timeline, &mut audio_heartbeat)
-            .await
-    } else {
-        RealtimeOutcome::ListenOnly
-    };
-    let ended_normally = match realtime {
-        RealtimeOutcome::Ended => true,
-        RealtimeOutcome::ListenOnly => {
-            tracing::info!("Buddy listens through chunked transcription.");
-            let mut status = CaptionsStatus::active(
-                CaptionsState::Degraded,
-                CaptionsTransport::Chunked,
-                &session.session_client_id,
-            );
-            status.reason_code = Some("realtime-fallback".to_string());
-            status.message = Some("Captions continue in 3-second chunks.".to_string());
-            // Presentation is off: this is the shadow a later captions start
-            // adopts, never a caption status the renderer sees now.
-            publish_status(&session, status).await;
-            run_chunked_caption_session(
+    // Audio read but not yet transcribed when the task changes its way of
+    // listening: the next way starts with it, so nothing said is lost.
+    let mut backlog = std::collections::VecDeque::new();
+    // Captions and Point use the fast stream while the service grants it; its
+    // answer decides, so the web switch needs no new app version. Sidekick's
+    // listening alone never asks (plan 068 D5): the token route is
+    // caption-gated, so a caption quota or the captions switch would end it.
+    // Whoever turns on or off, the one task changes over in place.
+    let ended_normally = loop {
+        let fast = session.fast_stream_refused.is_none() && session.fast_stream_wanted().await;
+        let realtime = if fast {
+            session.set_fast_stream_refused(None).await;
+            run_realtime_caption_session(
                 &mut session,
                 &sequence,
                 &mut timeline,
                 &mut audio_heartbeat,
+                &mut backlog,
             )
             .await
+        } else {
+            RealtimeOutcome::ListenOnly
+        };
+        let message = match realtime {
+            RealtimeOutcome::Ended => break true,
+            RealtimeOutcome::Terminal => break false,
+            RealtimeOutcome::ListenOnly => {
+                session.note_fast_stream(FastStream::Closed).await;
+                tracing::info!("Listening through chunked transcription.");
+                "Captions continue in 3-second chunks.".to_string()
+            }
+            RealtimeOutcome::Fallback(reason) => {
+                tracing::info!(
+                    "Streaming captions unavailable ({reason}); using chunked transcription."
+                );
+                let refusal = session
+                    .fast_stream_refused
+                    .unwrap_or(FastStreamRefusal::Unavailable);
+                session.set_fast_stream_refused(Some(refusal)).await;
+                format!("Captions continue in 3-second chunks: {reason}")
+            }
+        };
+        let mut status = CaptionsStatus::active(
+            CaptionsState::Degraded,
+            CaptionsTransport::Chunked,
+            &session.session_client_id,
+        );
+        status.reason_code = Some("realtime-fallback".to_string());
+        status.message = Some(message);
+        // While captions are off this is the shadow a later captions start
+        // adopts, never a caption status the renderer sees now.
+        publish_status(&session, status).await;
+        match run_chunked_caption_session(
+            &mut session,
+            &sequence,
+            &mut timeline,
+            &mut audio_heartbeat,
+            &mut backlog,
+        )
+        .await
+        {
+            ChunkedOutcome::Drained => break true,
+            ChunkedOutcome::Stopped => break false,
+            ChunkedOutcome::TryStream => {}
         }
-        RealtimeOutcome::Fallback(reason) => {
-            tracing::info!(
-                "Streaming captions unavailable ({reason}); using chunked transcription."
-            );
-            let mut status = CaptionsStatus::active(
-                CaptionsState::Degraded,
-                CaptionsTransport::Chunked,
-                &session.session_client_id,
-            );
-            status.reason_code = Some("realtime-fallback".to_string());
-            status.message = Some(format!("Captions continue in 3-second chunks: {reason}"));
-            publish_status(&session, status).await;
-            run_chunked_caption_session(
-                &mut session,
-                &sequence,
-                &mut timeline,
-                &mut audio_heartbeat,
-            )
-            .await
-        }
-        RealtimeOutcome::Terminal => false,
     };
     if ended_normally {
         remove_tap();
@@ -7057,10 +7274,22 @@ enum RealtimeOutcome {
     Ended,
     /// Streaming can't run (no key, mint failed, socket rejected) — chunk instead.
     Fallback(String),
-    /// A listen-only task never tries streaming: chunk from the start.
+    /// Neither captions nor Point want the stream (any more): listen in
+    /// chunks.
     ListenOnly,
     /// Auth/premium/quota failure already published; end the session.
     Terminal,
+}
+
+/// How a stretch of chunked listening ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkedOutcome {
+    /// The capture ended and the last audio is transcribed.
+    Drained,
+    /// Stopped, or a failure already published.
+    Stopped,
+    /// Captions or Point want the fast stream now.
+    TryStream,
 }
 
 type StreamingCaptionSocket =
@@ -7139,11 +7368,12 @@ impl StreamingLeases {
         let bearer = self.bearer.clone();
         let session_client_id = self.session_client_id.clone();
         runtime.spawn(async move {
-            if let Err(error) = client
+            match client
                 .settle_caption_lease(&bearer, &session_client_id, &lease_id, seconds)
                 .await
             {
-                tracing::warn!("Caption lease settlement failed: {error}");
+                Ok(()) => tracing::info!("Caption lease settled with {seconds:.1} s of audio."),
+                Err(error) => tracing::warn!("Caption lease settlement failed: {error}"),
             }
         });
     }
@@ -7203,6 +7433,12 @@ fn streaming_handover_after(lease_seconds: Option<u64>) -> std::time::Duration {
 /// The handover mint starts this long before the handover itself.
 const STREAMING_HANDOVER_PREMINT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Numbers every streaming socket this app opens. Providers name their
+/// segments per connection, and one recording can have several caption tasks
+/// (captions off and on again), so a count per task would give two lines one
+/// name and the later one would replace the earlier in the subtitles.
+static STREAM_SOCKETS: AtomicU64 = AtomicU64::new(0);
+
 /// Streaming caption transport (plan 175): the gateway's transcription-only
 /// WebSocket. Mic PCM streams up as binary frames; `transcript-partial` and
 /// `transcript-delta` parts become PARTIAL captions and `transcript-final`
@@ -7217,10 +7453,19 @@ async fn run_realtime_caption_session(
     sequence: &CaptionSequence,
     timeline: &mut CaptionTimeline,
     audio_heartbeat: &mut CaptionAudioHeartbeat,
+    backlog: &mut std::collections::VecDeque<AudioFrame>,
 ) -> RealtimeOutcome {
     // Dropped (and so settled) on return or when a stop aborts the task.
     let mut leases = StreamingLeases::new(session);
-    run_streaming_caption_sockets(session, sequence, timeline, audio_heartbeat, &mut leases).await
+    run_streaming_caption_sockets(
+        session,
+        sequence,
+        timeline,
+        audio_heartbeat,
+        &mut leases,
+        backlog,
+    )
+    .await
 }
 
 async fn run_streaming_caption_sockets(
@@ -7229,6 +7474,10 @@ async fn run_streaming_caption_sockets(
     timeline: &mut CaptionTimeline,
     audio_heartbeat: &mut CaptionAudioHeartbeat,
     leases: &mut StreamingLeases,
+    // Frames read while a socket drains its finals at a lease handover, or
+    // while the task was in chunks: the next socket replays them first, so a
+    // change never stalls the tap.
+    handover_backlog: &mut std::collections::VecDeque<AudioFrame>,
 ) -> RealtimeOutcome {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -7243,19 +7492,19 @@ async fn run_streaming_caption_sockets(
     // capture pipeline (re)started. Part `startSecond`s are relative to the
     // socket, so remember the stream ms at each anchor.
     let mut ms_sent: f64 = 0.0;
-    let mut ms_at_anchor: f64 = 0.0;
+    // Audio already transcribed in chunks lies before the stream's first
+    // sample on the same timeline.
+    let mut ms_at_anchor: f64 = -timeline.processed_seconds * 1000.0;
     let mut last_frame_timestamp: Option<u64> = None;
     let mut reconnecting = false;
     let mut capture_epoch = session.state.captions.lock().await.capture_epoch;
-    let mut socket_index: u64 = 0;
-    // Frames read while a socket drains its finals at a lease handover; the
-    // next socket replays them first, so a handover never stalls the tap.
-    let mut handover_backlog: std::collections::VecDeque<crate::audio::AudioFrame> =
-        std::collections::VecDeque::new();
 
     'reconnect: loop {
         if session.stop.load(Ordering::Relaxed) {
             return RealtimeOutcome::Ended;
+        }
+        if !session.fast_stream_wanted().await {
+            return RealtimeOutcome::ListenOnly;
         }
 
         let socket_admission = session.admitted_buddy_audio().await;
@@ -7275,6 +7524,16 @@ async fn run_streaming_caption_sockets(
         let token = match minted {
             Ok(token) => token,
             Err(CaptionChunkFailure::Terminal { code, message }) => {
+                if code == "captions-monthly-quota-exhausted" {
+                    session.fast_stream_refused = Some(FastStreamRefusal::MinutesUsed);
+                }
+                if !session.presenting() {
+                    // Only Point asked. A refused stream never ends the
+                    // listening it shares: the pieces have their own
+                    // allowance and get their own answer (sign-in, Premium).
+                    tracing::info!("The fast stream was refused for Point ({code}).");
+                    return RealtimeOutcome::Fallback(message);
+                }
                 tracing::warn!("Live captions stopped ({code}): {message}");
                 return realtime_terminal_outcome(
                     handle_terminal_failure(
@@ -7372,8 +7631,16 @@ async fn run_streaming_caption_sockets(
             }
         };
         ever_connected = true;
-        socket_index += 1;
-        tracing::info!("Streaming captions connected ({}).", token.model);
+        let socket_index = STREAM_SOCKETS.fetch_add(1, Ordering::Relaxed) + 1;
+        // The seconds left and the settled ones show in the log what a
+        // stream was counted, and that no two were open at once.
+        tracing::info!(
+            stream = socket_index,
+            for_captions = session.presenting(),
+            seconds_left = token.remaining_seconds,
+            "Streaming captions connected ({}).",
+            token.model
+        );
 
         let start = GatewayStreamingCaptionTransport::start_frame(
             input_rate,
@@ -7420,6 +7687,9 @@ async fn run_streaming_caption_sockets(
             .unwrap_or(connected_at)
             .max(connected_at);
         let mut premint_started = false;
+        // Nothing wants the stream any more: the same orderly end as a lease
+        // handover, and then chunks instead of a next socket.
+        let mut released = false;
         let mut watchdog_tick = tokio::time::interval(std::time::Duration::from_millis(250));
         watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         watchdog_tick.reset();
@@ -7448,7 +7718,7 @@ async fn run_streaming_caption_sockets(
                 return RealtimeOutcome::Ended;
             }
             tokio::select! {
-                maybe_frame = next_streaming_caption_frame(&mut handover_backlog, &mut session.receiver) => {
+                maybe_frame = next_streaming_caption_frame(handover_backlog, &mut session.receiver) => {
                     let Some(frame) = maybe_frame else {
                         if let Some(failure) = caption_disconnect_failure(
                             caption_session_expects_audio(session).await,
@@ -7469,7 +7739,7 @@ async fn run_streaming_caption_sockets(
                             &mut ws,
                             grace_until,
                             &mut session.receiver,
-                            &mut handover_backlog,
+                            handover_backlog,
                         )
                         .await;
                         for part in drained.drain(..) {
@@ -7540,6 +7810,7 @@ async fn run_streaming_caption_sockets(
                         lease.audio_ms += frame_seconds * 1000.0;
                     }
                     timeline.advance_seconds(frame_seconds);
+                    session.note_audio_clock(timeline.current_seconds(), frame.captured_at);
                     let wire = if input_rate == 24_000 {
                         pcm_s16le_bytes(&downmix_resample_to_24k_mono(
                             &frame.samples,
@@ -7690,7 +7961,7 @@ async fn run_streaming_caption_sockets(
                         .await;
                     }
                 }
-                _ = tokio::time::sleep_until(premint_at), if !premint_started => {
+                _ = tokio::time::sleep_until(premint_at), if !premint_started && !released => {
                     premint_started = true;
                     leases.retire_pending();
                     let client = session.client.clone();
@@ -7709,7 +7980,8 @@ async fn run_streaming_caption_sockets(
                     // never blocks: an unfinished pre-mint postpones the
                     // handover inside the lease's slack, and frames read while
                     // the finals drain wait in the handover backlog.
-                    if leases.pending.as_ref().is_some_and(|pending| !pending.is_finished())
+                    if !released
+                        && leases.pending.as_ref().is_some_and(|pending| !pending.is_finished())
                         && tokio::time::Instant::now() < handover_wait_until
                     {
                         handover_at = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
@@ -7731,7 +8003,7 @@ async fn run_streaming_caption_sockets(
                         &mut ws,
                         grace_until,
                         &mut session.receiver,
-                        &mut handover_backlog,
+                        handover_backlog,
                     )
                     .await;
                     for part in drained.drain(..) {
@@ -7764,6 +8036,11 @@ async fn run_streaming_caption_sockets(
                     continue 'reconnect;
                 }
                 _ = watchdog_tick.tick() => {
+                    if !released && !session.fast_stream_wanted().await {
+                        released = true;
+                        handover_at = tokio::time::Instant::now();
+                        continue;
+                    }
                     let elapsed = connected_at.elapsed();
                     audio_heartbeat.refresh_from_caption_bus();
                     if !provider_ready && elapsed >= REALTIME_CONFIG_ACK_TIMEOUT {
@@ -7864,6 +8141,10 @@ async fn finish_streaming_socket(
     let _ = ws.send(Message::Close(None)).await;
     parts
 }
+
+/// How long the pieces already cut may still finish before the task moves to
+/// the fast stream without them.
+const CHUNKS_TO_STREAM_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The next caption frame: anything buffered during a handover first.
 async fn next_streaming_caption_frame(
@@ -8100,6 +8381,7 @@ async fn publish_listening_if_ready(
     }
     if !*listening_published {
         *listening_published = true;
+        session.note_fast_stream(FastStream::Open).await;
         let mut status = CaptionsStatus::active(
             CaptionsState::Listening,
             CaptionsTransport::Realtime,
@@ -8178,6 +8460,26 @@ async fn reanchor_realtime_caption_capture(
     (ms_at_anchor, coordinator.capture_epoch)
 }
 
+/// Logs once per stream how long after the start of the speech its first text
+/// came back. Never the words.
+fn note_first_words(speech_offset_seconds: f64, clock: AudioClock) {
+    static HEARD_ON: AtomicU64 = AtomicU64::new(0);
+    let stream = STREAM_SOCKETS.load(Ordering::Relaxed);
+    if stream == 0 || HEARD_ON.swap(stream, Ordering::Relaxed) == stream {
+        return;
+    }
+    let said_at = crate::say_point::said_at(
+        clock.captured_at,
+        clock.offset_seconds,
+        speech_offset_seconds,
+    );
+    tracing::info!(
+        stream,
+        "First words back {:.1} s after the speech began.",
+        said_at.elapsed().as_secs_f64()
+    );
+}
+
 /// Route one streaming caption event into caption updates + chunk records.
 async fn handle_realtime_event(
     session: &CaptionSession,
@@ -8222,6 +8524,10 @@ async fn handle_realtime_event(
             let Some(item) = items.get(&item_id) else {
                 return;
             };
+            note_first_words(
+                item.offset_seconds,
+                session.audio_clock_or(timeline.audio_sent_seconds()),
+            );
             let point_due = {
                 let coordinator = session.state.captions.lock().await;
                 if coordinator.privacy_teardown_in_progress
@@ -8262,7 +8568,8 @@ async fn handle_realtime_event(
                 if let Some(item) = items.get_mut(&item_id) {
                     item.point_fired = due.fired;
                 }
-                deliver_point_phrases(&session.state, due, timeline.audio_sent_seconds()).await;
+                let clock = session.audio_clock_or(timeline.audio_sent_seconds());
+                deliver_point_phrases(&session.state, due.phrases, clock).await;
             }
         }
         RealtimeCaptionEvent::Completed {
@@ -8273,6 +8580,10 @@ async fn handle_realtime_event(
                 return;
             };
             let offset = item.offset_seconds;
+            note_first_words(
+                offset,
+                session.audio_clock_or(timeline.audio_sent_seconds()),
+            );
             let end = item
                 .capture_end_seconds
                 .unwrap_or_else(|| timeline.cue_end_seconds(offset));
@@ -8423,7 +8734,8 @@ async fn handle_realtime_event(
                 if let Some(item) = items.get_mut(&item_id) {
                     item.point_fired = due.fired;
                 }
-                deliver_point_phrases(&session.state, due, timeline.audio_sent_seconds()).await;
+                let clock = session.audio_clock_or(timeline.audio_sent_seconds());
+                deliver_point_phrases(&session.state, due.phrases, clock).await;
             }
             if !inserted {
                 tracing::debug!(
@@ -8564,7 +8876,11 @@ impl CaptionChunkBuffer {
         dropped_seconds
     }
 
-    #[cfg(test)]
+    /// Seconds read but not cut into a piece yet.
+    fn uncut_seconds(&self) -> f64 {
+        self.pcm.len() as f64 / f64::from(CAPTION_SAMPLE_RATE)
+    }
+
     fn flush_remainder(
         &mut self,
         capture_epoch: u64,
@@ -8891,7 +9207,7 @@ async fn commit_chunk_transcript(
         chunk_seconds: response.chunk_seconds,
         remaining_seconds: caption_metered.then_some(response.remaining_seconds),
     };
-    {
+    let point_due = {
         let mut coordinator = session.state.captions.lock().await;
         if coordinator.privacy_teardown_in_progress
             || coordinator.privacy_teardown_failed
@@ -8973,6 +9289,30 @@ async fn commit_chunk_transcript(
         if marker_consumed {
             return;
         }
+        // Plan 274, W97: without the fast stream a piece marks too, only
+        // later. The pointer history places the word where it was said.
+        let point_due = if first_final
+            && point_audio_owned(session, &coordinator, session.mark_target.as_ref())
+            && !crate::marker_voice::marker_candidate(text)
+        {
+            session
+                .point_tail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hear(
+                    point_pieces::spoken_words(
+                        text,
+                        &response.segments,
+                        chunk.offset_seconds,
+                        point_pieces::voiced_span(&chunk.samples),
+                    ),
+                    chunk.offset_seconds,
+                    chunk.duration_seconds,
+                    chunk.capture_epoch,
+                )
+        } else {
+            Default::default()
+        };
         // Same tap as the realtime final (plan 068 S3).
         crate::cohost::note_transcript_final(
             &session.state,
@@ -8987,6 +9327,11 @@ async fn commit_chunk_transcript(
             },
             chunk.admission.owns_speech(&coordinator),
         );
+        point_due
+    };
+    if !point_due.is_empty() {
+        let clock = session.audio_clock_or(chunk.offset_seconds + chunk.duration_seconds);
+        deliver_point_phrases(&session.state, point_due, clock).await;
     }
 }
 
@@ -9044,10 +9389,12 @@ async fn run_chunked_caption_session(
     sequence: &CaptionSequence,
     timeline: &mut CaptionTimeline,
     audio_heartbeat: &mut CaptionAudioHeartbeat,
-) -> bool {
+    backlog: &mut std::collections::VecDeque<AudioFrame>,
+) -> ChunkedOutcome {
     let chunk_samples = (f64::from(CAPTION_SAMPLE_RATE) * CAPTION_CHUNK_SECONDS) as usize;
     let mut buffer = CaptionChunkBuffer::new(chunk_samples, MAX_BUFFERED_CAPTION_CHUNKS);
     let mut in_flight: Option<CaptionChunkUploadFuture> = None;
+    let mut in_flight_seconds = 0.0;
     let mut receiver_open = true;
     let mut capture_epoch = session.state.captions.lock().await.capture_epoch;
     let mut last_frame_timestamp: Option<u64> = None;
@@ -9074,13 +9421,56 @@ async fn run_chunked_caption_session(
     let mut heartbeat_tick = tokio::time::interval(std::time::Duration::from_millis(250));
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat_tick.reset();
+    // Set while the task moves to the fast stream: until when the pieces
+    // already cut may still finish, and the audio read meanwhile.
+    let mut switching: Option<(tokio::time::Instant, std::collections::VecDeque<AudioFrame>)> =
+        None;
 
     loop {
         if session.stop.load(Ordering::Relaxed) {
             // Sign-out/privacy teardown cancels the owned upload future by
             // dropping this session task. Graceful capture stop leaves the stop
             // flag clear and closes the receiver so queued audio can flush.
-            return false;
+            return ChunkedOutcome::Stopped;
+        }
+
+        let stream_wanted = session.fast_stream_wanted().await;
+        if !stream_wanted && session.fast_stream_refused.is_some() {
+            // Whoever wants the stream next asks the service again.
+            session.set_fast_stream_refused(None).await;
+        }
+        if stream_wanted
+            && receiver_open
+            && switching.is_none()
+            && session.fast_stream_refused.is_none()
+        {
+            buffer.flush_remainder(capture_epoch, sequence, timeline);
+            switching = Some((
+                tokio::time::Instant::now() + CHUNKS_TO_STREAM_WAIT,
+                std::collections::VecDeque::new(),
+            ));
+        }
+        let moved = switching.as_ref().is_some_and(|(until, _)| {
+            (in_flight.is_none() && buffer.is_empty()) || tokio::time::Instant::now() >= *until
+        });
+        if moved && let Some((_, mut held)) = switching.take() {
+            // The piece still on its way is given up too: its words are lost.
+            let left = buffer
+                .pending
+                .iter()
+                .map(|chunk| chunk.duration_seconds)
+                .sum::<f64>()
+                + if in_flight.is_some() {
+                    in_flight_seconds
+                } else {
+                    0.0
+                };
+            if left > 0.0 {
+                surface_chunked_audio_drop(session, left, 0, provider_confirmed).await;
+            }
+            held.append(backlog);
+            *backlog = held;
+            return ChunkedOutcome::TryStream;
         }
 
         while in_flight.is_none() && tokio::time::Instant::now() >= next_upload_allowed_at {
@@ -9115,8 +9505,9 @@ async fn run_chunked_caption_session(
                 continue;
             }
             if !session.source_valid() {
-                return false;
+                return ChunkedOutcome::Stopped;
             }
+            in_flight_seconds = chunk.duration_seconds;
             in_flight = Some(begin_caption_chunk_upload(session, chunk));
         }
         if !receiver_open && in_flight.is_none() && buffer.is_empty() {
@@ -9152,7 +9543,16 @@ async fn run_chunked_caption_session(
         }
 
         tokio::select! {
-            maybe_frame = session.receiver.recv(), if receiver_open => {
+            maybe_frame = next_streaming_caption_frame(backlog, &mut session.receiver), if receiver_open => {
+                if let Some((_, mut held)) = switching.take_if(|_| maybe_frame.is_none()) {
+                    // The capture ended before the move: finish in chunks.
+                    held.append(backlog);
+                    *backlog = held;
+                    session
+                        .set_fast_stream_refused(Some(FastStreamRefusal::Unavailable))
+                        .await;
+                    continue;
+                }
                 let Some(frame) = maybe_frame else {
                     if let Some(failure) = caption_disconnect_failure(
                         caption_session_expects_audio(session).await,
@@ -9163,7 +9563,7 @@ async fn run_chunked_caption_session(
                             failure,
                         )
                         .await;
-                        return false;
+                        return ChunkedOutcome::Stopped;
                     }
                     receiver_open = false;
                     let dropped_seconds = prepare_caption_final_drain(
@@ -9187,6 +9587,10 @@ async fn run_chunked_caption_session(
                     continue;
                 };
                 audio_heartbeat.record_frame(std::time::Instant::now());
+                if let Some((_, held)) = switching.as_mut() {
+                    held.push_back(frame);
+                    continue;
+                }
                 if caption_anchor_should_reset(last_frame_timestamp, frame.timestamp_micros) {
                     // A new capture owns a new artifact namespace. Any old
                     // pending chunks are cross-session work and cannot be
@@ -9217,6 +9621,10 @@ async fn run_chunked_caption_session(
                     session.admitted_buddy_audio_for_frame(&frame).await,
                     sequence,
                     timeline,
+                );
+                session.note_audio_clock(
+                    timeline.current_seconds() + buffer.uncut_seconds(),
+                    frame.captured_at,
                 );
                 if dropped_seconds > 0.0 {
                     surface_chunked_audio_drop(
@@ -9284,7 +9692,7 @@ async fn run_chunked_caption_session(
                         )
                         .await
                         {
-                            TerminalOutcome::EndTask => return false,
+                            TerminalOutcome::EndTask => return ChunkedOutcome::Stopped,
                             TerminalOutcome::Continue => {
                                 // The intent that continues sends the chunk
                                 // again, metered as itself: nothing is lost.
@@ -9380,7 +9788,7 @@ async fn run_chunked_caption_session(
                             failure,
                         )
                         .await;
-                        return false;
+                        return ChunkedOutcome::Stopped;
                     }
                     receiver_open = false;
                     let dropped_seconds = prepare_caption_final_drain(
@@ -9418,7 +9826,7 @@ async fn run_chunked_caption_session(
         }
     }
 
-    true
+    ChunkedOutcome::Drained
 }
 
 async fn surface_chunked_audio_drop(
@@ -13637,6 +14045,9 @@ mod tests {
             marker_utterance: std::sync::Mutex::new(Default::default()),
             room_clip_words: std::sync::Mutex::new(Default::default()),
             marker_buffer_epoch: std::sync::Mutex::new(None),
+            audio_clock: std::sync::Mutex::new(None),
+            point_tail: std::sync::Mutex::new(Default::default()),
+            fast_stream_refused: None,
         }
     }
 
@@ -14111,6 +14522,68 @@ mod tests {
         *state.recording.lock().await = None;
     }
 
+    /// Clips' buffer runs whenever Videorc is open and nothing records. Up to
+    /// 0.39.15 it counted as a session here, so captions and Point sent the
+    /// microphone to the transcription service all day.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clips_alone_sends_no_microphone_to_a_service() {
+        let _caption_test_guard = caption_lifecycle_test_lock().lock().await;
+        let state = test_caption_app_state();
+        let folder = crate::test_temp_dir::TestTempDir::new("clips-alone");
+        // A capture whose microphone works, so only the kind of session decides.
+        let capture = |id: &str, clips_only: bool| {
+            let fifo = folder.join(format!("{id}.f32le"));
+            crate::audio::create_native_audio_fifo(&fifo).unwrap();
+            let reader = fifo.clone();
+            std::thread::spawn(move || {
+                let _ = std::io::copy(
+                    &mut std::fs::File::open(reader).unwrap(),
+                    &mut std::io::sink(),
+                );
+            });
+            let settings = crate::audio::AudioProcessingSettings::default();
+            let mut active = crate::recording::test_active_recording_stub(id);
+            active.replay_only = clips_only;
+            active.native_audio = Some(crate::session_audio::attach(
+                Some(crate::audio::test_native_audio_source(settings)),
+                fifo,
+                None,
+                settings,
+                crate::audio::NATIVE_AUDIO_SOURCE_STALL_TIMEOUT,
+            ));
+            active
+        };
+        let bearer = || Some("test-bearer".to_string());
+        let silent = async |when: &str| {
+            assert!(!TAP_ACTIVE.load(Ordering::Acquire), "{when}: sound is read");
+            assert!(state.captions.lock().await.task.is_none(), "{when}");
+        };
+
+        for round in ["at launch", "after a recording"] {
+            *state.recording.lock().await = Some(capture(&format!("clips {round}"), true));
+            // Point, Sidekick and voice markers ask here.
+            let listening = start_listen_with_bearer(&state, "point", bearer).await;
+            assert_eq!(listening.reason_code.as_deref(), Some("no-capture"));
+            silent(round).await;
+            let status = start_captions_with_bearer(&state, None, bearer).await;
+            assert_eq!(status.unwrap().state, CaptionsState::Ready, "{round}");
+            silent(round).await;
+
+            // Record or Go Live takes over: what was wanted starts at once.
+            let take = format!("take {round}");
+            *state.recording.lock().await = Some(capture(&take, false));
+            let listening = start_listen_with_bearer(&state, "point", bearer).await;
+            assert_eq!(listening, crate::cohost::CohostListening::starting());
+            assert!(TAP_ACTIVE.load(Ordering::Acquire));
+            let status = start_captions_with_bearer(&state, None, bearer).await;
+            assert_ne!(status.unwrap().state, CaptionsState::Ready, "{round}");
+            *state.recording.lock().await = None;
+            finish_captions_for_capture(&state, &take).await;
+            silent("the take ended").await;
+        }
+    }
+
     #[tokio::test]
     async fn listen_start_never_blocks_capture_or_raises_a_caption_block() {
         let _caption_test_guard = caption_lifecycle_test_lock().lock().await;
@@ -14526,7 +14999,7 @@ mod tests {
             let mut active = crate::recording::test_active_recording_stub(id);
             active.output_path = Some(std::path::PathBuf::from(format!("/tmp/{id}.mp4")));
             *state.recording.lock().await = Some(active);
-            let (_, target) = caption_capture_facts(state.recording.lock().await.as_ref());
+            let target = caption_capture_facts(state.recording.lock().await.as_ref()).mark_target;
             crate::clip_marks::register_caption_target(&state, target.as_ref());
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel();
@@ -15480,7 +15953,7 @@ mod tests {
                 active_a.output_path = Some(std::path::PathBuf::from("/tmp/drain-a.mp4"));
             }
             *state.recording.lock().await = Some(active_a);
-            let (_, target_a) = caption_capture_facts(state.recording.lock().await.as_ref());
+            let target_a = caption_capture_facts(state.recording.lock().await.as_ref()).mark_target;
             let mut session = test_caption_session(&state, true);
             session.mark_target = target_a;
             crate::clip_marks::register_caption_target(&state, session.mark_target.as_ref());
@@ -15898,19 +16371,21 @@ mod tests {
     #[tokio::test]
     async fn the_caption_task_carries_its_capture_to_every_final() {
         let mut active = crate::recording::test_active_recording_stub("marked-stream");
-        let (eligible, target) = caption_capture_facts(Some(&active));
-        assert!(!eligible);
+        let facts = caption_capture_facts(Some(&active));
+        assert!(!facts.real_input_eligible && !facts.clips_only);
         assert_eq!(
-            target,
+            facts.mark_target,
             Some(crate::clip_marks::MarkTarget {
                 session_id: "marked-stream".to_string(),
                 records_to_file: false,
             })
         );
         active.output_path = Some(std::path::PathBuf::from("/tmp/marked-stream.mp4"));
-        let (_, target) = caption_capture_facts(Some(&active));
+        let target = caption_capture_facts(Some(&active)).mark_target;
         assert!(target.is_some_and(|target| target.records_to_file));
-        assert_eq!(caption_capture_facts(None), (false, None));
+        let none = caption_capture_facts(None);
+        assert!(none.elapsed_seconds.is_none() && none.mark_target.is_none());
+        assert!(!none.real_input_eligible && !none.clips_only);
 
         let state = test_caption_app_state();
         {

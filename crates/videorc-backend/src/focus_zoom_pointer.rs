@@ -10,7 +10,8 @@
 //!   lookup costs more than a tick should. Where that window sits in the
 //!   captured frame is what ScreenCaptureKit reported with the frame
 //!   ([`ContentPlace`]): a resized window keeps the top left corner and
-//!   leaves the right or the bottom of the frame empty.
+//!   leaves the right or the bottom of the frame empty, until the capture has
+//!   taken its new size (`window_size_follow.rs`).
 //! - Windows (plan 269 S6): `GetCursorPos` against the DXGI output's monitor
 //!   rectangle (`GetMonitorInfoW`), or the whole virtual screen for the GDI
 //!   desktop, both read in physical pixels: the backend is not DPI aware, so

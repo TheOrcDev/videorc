@@ -16,6 +16,11 @@ export const CAPTIONS_PANEL_DESCRIPTION =
 export const CAPTIONS_OFF_HINT =
   'Puts captions on your livestream. Your microphone is transcribed only while you record or go live.'
 
+/** The switch is off and the caption service still hears the microphone. */
+export const CAPTIONS_STILL_ON_TITLE = "Captions aren't off yet"
+export const CAPTIONS_STILL_ON_DETAIL =
+  'Your microphone is still being transcribed. Videorc keeps trying to stop it. To stop it now, mute your microphone.'
+
 /** "Show captions on": the live stream always, the recording if picked. */
 export const CAPTIONS_OUTPUT_OPTIONS: readonly { value: CaptionsOutputs; label: string }[] = [
   { value: 'stream', label: 'Live stream only' },

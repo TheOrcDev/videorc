@@ -411,6 +411,30 @@ fn a_source_change_during_the_rings_start_restarts_it_once_it_answers() {
     );
 }
 
+/// W132: the ring's own start carries the old picture, so a layout chosen
+/// meanwhile restarts it once it answers.
+#[test]
+fn a_layout_change_during_a_fixed_rings_start_restarts_it_once_it_answers() {
+    let mut ring = armed();
+    assert!(ring.note_fixed_picture("screen", true, &facts()).is_empty());
+    ring.pass(&facts());
+    let starting = StudioFacts {
+        recording_state: RecordingState::Starting,
+        ..facts()
+    };
+    assert!(
+        ring.note_fixed_picture("camera", true, &starting)
+            .is_empty()
+    );
+    assert_eq!(
+        ring.start_answered(StartOutcome::Started, &no_camera(), None),
+        [ClipsCommand::RestartForSources {
+            stop_ring: true,
+            reload_scene: false
+        }]
+    );
+}
+
 #[test]
 fn a_visual_change_between_sessions_reloads_before_the_ring_comes_back() {
     let mut ring = armed();
