@@ -1150,10 +1150,8 @@ function LibraryRow({
           // Under the whole row, from the title's edge: the Name column is too
           // narrow for it in a small window (W135).
           <div
-            aria-colspan={7}
             className="col-span-full -mt-2 pl-[7.75rem] text-meta text-muted-foreground"
             data-separate-file-ended-early=""
-            role="gridcell"
           >
             {endedEarly}
           </div>

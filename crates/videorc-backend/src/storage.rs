@@ -5795,14 +5795,26 @@ impl Database {
                               AND main.status = 'completed'
                               AND COALESCE(main.finalization_state, 'finalized') = 'finalized'
                               AND COALESCE(main.interruption_recovery, 'none') = 'none'
-                              -- A check found something missing in the file.
+                              AND COALESCE(main.output_path, main.mp4_path) IS NOT NULL
+                              -- A check found something missing in the file,
+                              -- or couldn't read it.
                               AND NOT EXISTS (
                                   SELECT 1 FROM repair_jobs
                                   WHERE repair_jobs.file_path IN (main.output_path, main.mp4_path)
-                                    AND json_valid(repair_jobs.outcome_json)
-                                    AND json_extract(
-                                        repair_jobs.outcome_json, '$.needs_attention'
-                                    ) = 1
+                                    AND (
+                                        repair_jobs.status = 'failed'
+                                        OR (
+                                            json_valid(repair_jobs.outcome_json)
+                                            AND (
+                                                json_extract(
+                                                    repair_jobs.outcome_json, '$.needs_attention'
+                                                ) = 1
+                                                OR json_extract(
+                                                    repair_jobs.outcome_json, '$.status'
+                                                ) = 'failed'
+                                            )
+                                        )
+                                    )
                               )
                         )
                         FROM sessions AS own
@@ -14871,6 +14883,29 @@ mod tests {
         check.complete_with_gate(&verdict(true), "t2".to_string());
         database.upsert_repair_job(&check).unwrap();
         assert_eq!(ended_early("take-screen"), Some(false));
+        // A check that couldn't read it, and one that didn't finish.
+        let unreadable = GateStatus::Failed {
+            path: "/recordings/take.mkv".to_string(),
+            reason: "reason".to_string(),
+        };
+        check.complete_with_gate(&unreadable, "t3".to_string());
+        database.upsert_repair_job(&check).unwrap();
+        assert_eq!(ended_early("take-screen"), Some(false));
+        check.defer("reason".to_string(), "t4".to_string());
+        database.upsert_repair_job(&check).unwrap();
+        assert_eq!(ended_early("take-screen"), Some(true));
+        check.fail("reason".to_string(), "t5".to_string());
+        database.upsert_repair_job(&check).unwrap();
+        assert_eq!(ended_early("take-screen"), Some(false));
+
+        // A main row with no file at all.
+        execute(
+            "DELETE FROM repair_jobs;
+             UPDATE sessions SET output_path = NULL, mp4_path = NULL WHERE id = 'take';",
+        );
+        assert_eq!(ended_early("take-screen"), Some(false));
+        execute("UPDATE sessions SET output_path = '/recordings/take.mkv' WHERE id = 'take';");
+        assert_eq!(ended_early("take-screen"), Some(true));
 
         // Deleted from the Library.
         execute("DELETE FROM repair_jobs; DELETE FROM sessions WHERE id = 'take';");
