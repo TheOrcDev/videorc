@@ -1,3 +1,7 @@
+# The one Rust version for this repository. rustup reads it for every cargo
+# call here and puts it above `rustup default`. The workflows install the same
+# version, so their targets and components land on it;
+# scripts/lib/rust-toolchain-pin.test.mjs fails when one of them differs.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

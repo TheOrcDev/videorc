@@ -644,9 +644,25 @@ async function setCaptionsMidSession(smoke, on) {
   if (gpuiApp) {
     const ui = createUiDriver(smoke)
     await ui.openTab('captions', { waitFor: { id: 'captions-enabled' } })
-    if ((await ui.isChecked({ id: 'captions-enabled' })) !== on)
-      await ui.click({ id: 'captions-enabled' })
-    return
+    // The stored setting decides, not the switch's picture: macOS doesn't
+    // redraw a covered window, and a picture from before the last press read
+    // as "already on" on hosted Macs, so nothing was pressed.
+    const stored = async () => (await gpuiCaptureConfig()).captions?.enabled === true
+    const deadline = Date.now() + 20_000
+    let nextPressAt = 0
+    while (Date.now() < deadline) {
+      if ((await stored()) === on) return
+      if (Date.now() >= nextPressAt) {
+        // Hovering draws the switch as it is now. Drawn right and not stored
+        // yet, the setting is being written: a press would turn it back.
+        await ui.hover({ id: 'captions-enabled' })
+        if ((await ui.isChecked({ id: 'captions-enabled' })) !== on)
+          await ui.click({ id: 'captions-enabled' })
+        nextPressAt = Date.now() + 3_000
+      }
+      await sleep(100)
+    }
+    throw new Error(`The captions switch never went ${on ? 'on' : 'off'}.`)
   }
   await smokeCommand(smoke, 'eval-js', {
     code: `

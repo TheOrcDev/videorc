@@ -14,6 +14,7 @@ use super::v2::{
     same_shows, shows_from_sources, shows_sources,
 };
 use crate::studio::js_value::truthy;
+use crate::studio::source_selection::{SourceKind, source_kind_fields};
 
 /// `CAPTURE_KEYS`: the screen part of a snapshot's sources.
 pub const CAPTURE_KEYS: [&str; 7] = [
@@ -47,9 +48,19 @@ pub fn capture_sources(sources: &Value) -> Map<String, Value> {
 }
 
 /// `{...sources, ...captureSources(from)}`: every capture key is written,
-/// an absent one removed.
+/// an absent one removed. The scene's screen is the pick now, so the one a
+/// stand-in was holding for goes too, or the next refresh would bring it back.
 pub fn apply_capture_sources(sources: &mut Map<String, Value>, from: &Value) {
-    for key in CAPTURE_KEYS {
+    apply_source_kind(sources, from, SourceKind::Capture);
+}
+
+/// `{...sources, ...cameraSources(from)}`: the same for the camera.
+pub fn apply_camera_sources(sources: &mut Map<String, Value>, from: &Value) {
+    apply_source_kind(sources, from, SourceKind::Camera);
+}
+
+fn apply_source_kind(sources: &mut Map<String, Value>, from: &Value, kind: SourceKind) {
+    for key in source_kind_fields(kind).iter().copied() {
         match from.get(key) {
             Some(value) => sources.insert(key.into(), value.clone()),
             None => sources.remove(key),

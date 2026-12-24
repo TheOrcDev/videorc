@@ -100,7 +100,7 @@ use crate::scenes::v2::{
     shows_from_sources,
 };
 use crate::scenes::view::{
-    CAMERA_KEYS, apply_capture_sources, no_screen_layout_reason, same_capture_target,
+    apply_camera_sources, apply_capture_sources, no_screen_layout_reason, same_capture_target,
     saved_scene_view, scene_capture_is_borrowed, scene_display_refreshed, scene_draws_screen,
     scene_keeps_capture, scene_with_shows,
 };
@@ -673,17 +673,6 @@ fn is_camera_key(key: &str) -> bool {
             | "wantedCameraId"
             | "wantedCameraName"
     )
-}
-
-/// `{...sources, ...cameraSources(from)}`: every camera key written, an
-/// absent one removed.
-fn apply_camera_sources(sources: &mut Map<String, Value>, from: &Value) {
-    for key in CAMERA_KEYS {
-        match from.get(key) {
-            Some(value) => sources.insert(key.into(), value.clone()),
-            None => sources.remove(key),
-        };
-    }
 }
 
 fn now_ms() -> u64 {

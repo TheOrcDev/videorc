@@ -1345,17 +1345,20 @@ mod tests {
                 [],
             )
             .unwrap();
-            // A separate-source take's Camera row: ended, but not the stream.
-            conn.execute(
-                "INSERT INTO sessions (
-                    id, title, started_at, ended_at, status, mode, sources_json, layout_json,
-                    output_json, recording_role
-                 ) VALUES ('camera-row', 'Live now: Camera', '2026-11-14T18:00:00Z',
-                    '2026-11-14T18:30:00Z', 'completed', 'record+stream', '{}', '{}', '{}',
-                    'camera')",
-                [],
-            )
-            .unwrap();
+            // A separate-source take's Camera rows, one per camera (plan 279
+            // M7): ended, but not the stream.
+            for camera in ["Face", "Desk"] {
+                conn.execute(
+                    "INSERT INTO sessions (
+                        id, title, started_at, ended_at, status, mode, sources_json, layout_json,
+                        output_json, recording_role, source_label
+                     ) VALUES (?1, 'Live now: ' || ?1, '2026-11-14T18:00:00Z',
+                        '2026-11-14T18:30:00Z', 'completed', 'record+stream', '{}', '{}', '{}',
+                        'camera', ?1)",
+                    [camera],
+                )
+                .unwrap();
+            }
         }
         assert_eq!(
             load_report(&database, "running", "r".to_string(), vec![]).unwrap(),

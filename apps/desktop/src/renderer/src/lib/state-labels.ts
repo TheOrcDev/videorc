@@ -255,3 +255,12 @@ const SYSTEM_AUDIO_ISSUE_LABELS: Record<SystemAudioIssue, string> = {
 export function systemAudioIssueLabel(issue: SystemAudioIssue): string {
   return SYSTEM_AUDIO_ISSUE_LABELS[issue]
 }
+
+/**
+ * The Starting message the backend publishes while a Linux portal share
+ * dialog waits on a person (`SHARE_DIALOG_PENDING_MESSAGE` in
+ * preview_screen.rs, plan 0010). Here and not in `source-status.ts`, which only
+ * the pages load: Clips checks for it at startup.
+ */
+export const SCREEN_SHARE_DIALOG_PENDING_MESSAGE =
+  'Waiting for you to choose a screen in the share dialog.'

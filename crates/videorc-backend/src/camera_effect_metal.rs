@@ -342,15 +342,19 @@ impl BufferPool {
     }
 }
 
-/// Copy tight BGRA bytes into a pooled pixel buffer (the fixture camera and
-/// Y'CbCr cameras reach the stage as bytes).
+/// Copy BGRA bytes, a row every `source_stride`, into a pooled pixel buffer
+/// (the fixture camera and Y'CbCr cameras reach the stage as tight bytes).
 fn upload_to_pool(
     pool: &mut Option<BufferPool>,
     bytes: &[u8],
+    source_stride: usize,
     width: usize,
     height: usize,
 ) -> Option<CFRetained<CVPixelBuffer>> {
-    if bytes.len() != width * height * 4 {
+    let row = width * 4;
+    if source_stride < row
+        || bytes.len() != (source_stride * height).saturating_sub(source_stride - row)
+    {
         return None;
     }
     if pool
@@ -365,19 +369,60 @@ fn upload_to_pool(
     }
     let base = CVPixelBufferGetBaseAddress(&buffer);
     let stride = CVPixelBufferGetBytesPerRow(&buffer);
-    let row = width * 4;
     let ok = !base.is_null() && stride >= row;
     if ok {
         for y in 0..height {
             let target =
                 unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>().add(y * stride), row) };
-            target.copy_from_slice(&bytes[y * row..(y + 1) * row]);
+            target.copy_from_slice(&bytes[y * source_stride..][..row]);
         }
     }
     unsafe {
         CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags(0));
     }
     ok.then_some(buffer)
+}
+
+/// Plan 279 M8: a held camera's frames wait in buffers of our own. The system
+/// lends a capture a handful, and one that keeps them stops getting frames.
+#[derive(Default)]
+pub(crate) struct HeldPictures(Option<BufferPool>);
+
+impl std::fmt::Debug for HeldPictures {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HeldPictures")
+    }
+}
+
+impl HeldPictures {
+    /// A copy of a BGRA camera buffer; `None` when it can't be made.
+    pub(crate) fn copy(&mut self, source: &CVPixelBuffer) -> Option<RetainedPixelBuffer> {
+        if CVPixelBufferGetPixelFormatType(source) != kCVPixelFormatType_32BGRA
+            || unsafe { CVPixelBufferLockBaseAddress(source, CVPixelBufferLockFlags::ReadOnly) }
+                != 0
+        {
+            return None;
+        }
+        let base = CVPixelBufferGetBaseAddress(source);
+        let stride = CVPixelBufferGetBytesPerRow(source);
+        let (width, height) = (
+            CVPixelBufferGetWidth(source),
+            CVPixelBufferGetHeight(source),
+        );
+        let copy = (!base.is_null() && height > 0 && stride >= width * 4)
+            .then(|| {
+                let len = stride * (height - 1) + width * 4;
+                // SAFETY: the buffer is locked for reading, and a BGRA one has
+                // `height` rows of `stride` bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), len) };
+                upload_to_pool(&mut self.0, bytes, stride, width, height)
+            })
+            .flatten();
+        unsafe {
+            CVPixelBufferUnlockBaseAddress(source, CVPixelBufferLockFlags::ReadOnly);
+        }
+        copy.map(RetainedPixelBuffer::new)
+    }
 }
 
 /// Vision person segmentation, one stateful request per camera session.
@@ -457,6 +502,7 @@ impl PersonSegmenter for VisionSegmenter {
                 let buffer = upload_to_pool(
                     &mut self.upload,
                     bytes,
+                    frame.width as usize * 4,
                     frame.width as usize,
                     frame.height as usize,
                 )
@@ -1302,6 +1348,34 @@ mod tests {
         assert!((mox + mx).abs() < 1e-6);
     }
 
+    /// Plan 279 M8: a held camera keeps up to 250 ms of frames, more than the
+    /// system lends a capture. None of the ones that wait may be the capture's.
+    #[test]
+    fn a_held_camera_waits_in_buffers_of_its_own() {
+        const LENT: usize = 3;
+        let (width, height) = (62usize, 20usize);
+        let capture = BufferPool::new(width, height, kCVPixelFormatType_32BGRA).unwrap();
+        let lent: Vec<_> = (0..LENT).map(|_| capture.take().unwrap()).collect();
+        let mut pictures = HeldPictures::default();
+        let mut waiting = Vec::new();
+        for frame in 0..30u8 {
+            let source = &lent[usize::from(frame) % LENT];
+            unsafe { CVPixelBufferLockBaseAddress(source, CVPixelBufferLockFlags(0)) };
+            let bytes = CVPixelBufferGetBytesPerRow(source) * height;
+            unsafe {
+                CVPixelBufferGetBaseAddress(source)
+                    .cast::<u8>()
+                    .write_bytes(frame, bytes);
+                CVPixelBufferUnlockBaseAddress(source, CVPixelBufferLockFlags(0));
+            }
+            waiting.push(pictures.copy(source).unwrap());
+        }
+        for (frame, picture) in waiting.iter().enumerate() {
+            let bytes = read_bgra(picture.pixel_buffer()).unwrap();
+            assert_eq!(bytes, vec![frame as u8; width * height * 4]);
+        }
+    }
+
     fn percentile(samples: &mut [f64], p: f64) -> f64 {
         samples.sort_by(f64::total_cmp);
         let index = ((samples.len() as f64 * p).ceil() as usize).clamp(1, samples.len()) - 1;
@@ -1327,8 +1401,14 @@ mod tests {
                 unreachable!()
             };
             let mut pool = None;
-            let buffer =
-                upload_to_pool(&mut pool, &bytes, width as usize, height as usize).unwrap();
+            let buffer = upload_to_pool(
+                &mut pool,
+                &bytes,
+                width as usize * 4,
+                width as usize,
+                height as usize,
+            )
+            .unwrap();
             let frame = EffectFrame {
                 width,
                 height,

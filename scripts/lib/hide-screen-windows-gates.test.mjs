@@ -24,7 +24,7 @@ import {
 import { parseWindowsFixtureReady } from './windows-fixture-window-process.mjs'
 
 const dxgi = (status = 'available', detail = 'Display 1') => ({
-  id: 'screen:dxgi:0000000000012345:0',
+  id: 'screen:dxgi:monitor:00112233445566778899aabbccddeeff',
   kind: 'screen',
   name: 'Display 1',
   status,
@@ -40,7 +40,7 @@ const gdigrab = {
 test('the smoke runs on an available DXGI display, never on gdigrab', () => {
   const picked = selectWindowsHideScreen([gdigrab, dxgi()])
   assert.equal(picked.skip, null)
-  assert.equal(picked.screen.id, 'screen:dxgi:0000000000012345:0')
+  assert.equal(picked.screen.id, 'screen:dxgi:monitor:00112233445566778899aabbccddeeff')
 
   const legacyOnly = selectWindowsHideScreen([gdigrab, { id: 'camera:x', kind: 'camera' }])
   assert.equal(legacyOnly.screen, null)

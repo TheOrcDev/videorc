@@ -1291,6 +1291,7 @@ mod tests {
             display_uuid: None,
             alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: "camera:stable".into(),
             name: "Camera".into(),
             kind: DeviceKind::Camera,

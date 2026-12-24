@@ -204,6 +204,11 @@ pub async fn sync(state: &AppState, input: Sync) -> Result<Status> {
         }
         publish_caption_boundary(state, &status, "room-source-changed");
     }
+    if changed && point_holds_listen(state).await {
+        // The room owns the microphone now, and its speech never marks: Point
+        // lets go of the listening and says why.
+        sync_listen_for_point(state).await;
+    }
     let (wanted, captions, language, resume) = {
         let c = state.captions.lock().await;
         let wanted = c.desired_enabled || c.listen_wanted;
@@ -511,6 +516,11 @@ async fn release_room_chunks(state: &AppState, show_id: &str) {
 /// S24 handoff seam: retire consent before joining a losing provider task.
 /// Source-generation and controller-epoch identities deliberately stay separate.
 pub async fn ownership_lost(state: &AppState, show_id: &str) {
+    release_lost_room(state, show_id).await;
+    super::sync_point_after_room(state).await;
+}
+
+async fn release_lost_room(state: &AppState, show_id: &str) {
     // The guests' stream of this show stops with the room, host mic or not.
     super::guest_lane::stop_for_show(state, show_id).await;
     {

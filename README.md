@@ -103,8 +103,8 @@ project.
 
 ## Build from source
 
-Prerequisites: Rust stable via `rustup` (`rust-toolchain.toml` pins the stable
-channel with `rustfmt` and `clippy`) and FFmpeg. Packaging, FFmpeg fetch
+Prerequisites: `rustup` (`rust-toolchain.toml` pins the Rust version, with
+`rustfmt` and `clippy`, and `rustup` installs it) and FFmpeg. Packaging, FFmpeg fetch
 scripts, and the smoke/test suites also use Node.js 24.x and pnpm 11
 (`.node-version`, `engines`, and `packageManager` keep local tools aligned with
 CI; Corepack installs the pinned pnpm 11).

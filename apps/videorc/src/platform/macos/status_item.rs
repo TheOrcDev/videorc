@@ -24,24 +24,27 @@
 //! menu bar).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu,
-    NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWindow,
-    NSWindowNumberListOptions,
+    NSAffineTransformNSAppKitAdditions, NSApplication, NSBezierPath, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSGraphicsContext, NSImage, NSImageCacheMode,
+    NSLineCapStyle, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSWindingRule, NSWindow, NSWindowNumberListOptions,
 };
-use objc2_foundation::{NSArray, NSNumber, NSString, NSUserDefaults};
+use objc2_foundation::{
+    NSAffineTransform, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
+use videorc_app_core::desktop::menu_bar_picture::{self, MARK_SIZE, PathStep, Point, RedShape};
 use videorc_app_core::desktop::status_item::{
     APP_NAME, OpenedMenu, StatusItemClick, StatusItemCommand, StatusItemEntry, StatusItemEvent,
-    StatusItemIcon, StatusItemModel, StatusItemScene, fallback_title,
+    StatusItemIcon, StatusItemModel, StatusItemScene,
 };
 
 use crate::smoke::StatusItemClickPhase;
@@ -204,9 +207,8 @@ struct Installed {
     waiting: Option<StatusItemModel>,
     /// The model the menu and the button show now.
     model: Option<StatusItemModel>,
-    /// The picture's state, and whether an SF Symbol drew it (false: the
-    /// button's words stand in).
-    icon: Option<(StatusItemIcon, bool)>,
+    /// The state the picture shows.
+    icon: Option<StatusItemIcon>,
 }
 
 thread_local! {
@@ -221,10 +223,6 @@ fn opened_menu() -> OpenedMenu {
         .with(|cell| Some(cell.try_borrow().ok()?.as_ref()?.opened.clone()))
         .unwrap_or_default()
 }
-
-/// Each fallback is said once per run, not at every state change.
-static SYMBOL_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
-static TINT_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Puts the item in the menu bar, its commands sent on `sender`. True when
 /// it shows (already showing included); false off the main thread.
@@ -297,23 +295,12 @@ pub fn update(model: &StatusItemModel) {
             return;
         }
         let previous = installed.model.take();
-        let icon_changed = installed.icon.map(|(icon, _)| icon) != Some(model.icon);
+        let icon_changed = installed.icon != Some(model.icon);
         let label_changed = previous.as_ref().map(|it| it.label.as_str()) != Some(&model.label);
         if let Some(button) = installed.item.button(mtm) {
             if icon_changed {
-                let drawn = match picture(model.icon) {
-                    Some(image) => {
-                        button.setImage(Some(&image));
-                        button.setTitle(&NSString::from_str(""));
-                        true
-                    }
-                    None => {
-                        button.setImage(None);
-                        button.setTitle(&NSString::from_str(fallback_title(model.icon)));
-                        false
-                    }
-                };
-                installed.icon = Some((model.icon, drawn));
+                button.setImage(Some(&picture(model.icon)));
+                installed.icon = Some(model.icon);
             }
             if icon_changed || label_changed {
                 let label = NSString::from_str(&model.label);
@@ -523,81 +510,100 @@ fn rebuild(
     }
 }
 
-/// How a red symbol is painted.
-#[derive(Clone, Copy)]
-enum Red {
-    /// Every layer in the one red: the on-air waves and their dot.
-    Palette,
-    /// The primary layer in red, the others in lighter reds: the recording
-    /// symbol's disc and its dot read apart. One palette red would paint
-    /// both, a solid red dot.
-    Hierarchical,
+/// Videorc's mark for `icon` (`desktop::menu_bar_picture`), drawn at the
+/// display's own scale. At idle a template, which the menu bar tints. While
+/// recording or on air it can't be one, as its dot or waves are red, so the
+/// mark takes the label colour of the menu bar it is drawn in.
+fn picture(icon: StatusItemIcon) -> Retained<NSImage> {
+    let picture = menu_bar_picture::picture(icon);
+    let mark = menu_bar_picture::mark();
+    let template = picture.red.is_empty();
+    let draw = block2::RcBlock::new(move |into: NSRect| {
+        // AppKit may draw straight into the button, at a place and size of
+        // its own.
+        NSGraphicsContext::saveGraphicsState_class();
+        let place = NSAffineTransform::transform();
+        place.translateXBy_yBy(into.origin.x, into.origin.y);
+        place.scaleXBy_yBy(
+            into.size.width / picture.width,
+            into.size.height / MARK_SIZE,
+        );
+        place.concat();
+        // A template is only a mask, so its ink is solid: the label colour
+        // lets some of the bar through and would dim it twice.
+        if template {
+            NSColor::blackColor().setFill();
+        } else {
+            NSColor::labelColor().setFill();
+        }
+        mark_path(&mark, picture.mark_x).fill();
+        let red = NSColor::systemRedColor();
+        red.setFill();
+        red.setStroke();
+        for shape in picture.red {
+            draw_red(shape);
+        }
+        NSGraphicsContext::restoreGraphicsState_class();
+        Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(
+        NSSize::new(picture.width, MARK_SIZE),
+        true,
+        &draw,
+    );
+    // Drawn anew each time: the menu bar can turn from light to dark.
+    image.setCacheMode(NSImageCacheMode::Never);
+    image.setTemplate(template);
+    image.setAccessibilityDescription(Some(&NSString::from_str(APP_NAME)));
+    image
 }
 
-/// The SF Symbol for `icon` (macOS 11+; the app's floor is 12): a template
-/// ring at idle, which the menu bar tints; red while Record is lit or on
-/// air. `None` when AppKit has no such symbol.
-fn picture(icon: StatusItemIcon) -> Option<Retained<NSImage>> {
-    let (name, red) = match icon {
-        StatusItemIcon::Idle => ("record.circle", None),
-        StatusItemIcon::Recording => ("record.circle.fill", Some(Red::Hierarchical)),
-        StatusItemIcon::OnAir => ("dot.radiowaves.left.and.right", Some(Red::Palette)),
-    };
-    let description = NSString::from_str(APP_NAME);
-    let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str(name),
-        Some(&description),
-    ) else {
-        if !SYMBOL_MISSING_LOGGED.swap(true, Ordering::Relaxed) {
-            eprintln!(
-                "[videorc-app] The menu bar item has no {name:?} symbol; it shows its name instead."
-            );
-        }
-        return None;
-    };
-    let Some(red) = red else {
-        image.setTemplate(true);
-        return Some(image);
-    };
-    match tinted_red(&image, red) {
-        Some(tinted) => {
-            tinted.setTemplate(false);
-            Some(tinted)
-        }
-        None => {
-            if !TINT_MISSING_LOGGED.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "[videorc-app] The menu bar item could not tint {name:?} red; it shows in the menu bar's colour."
-                );
+fn mark_path(steps: &[PathStep], mark_x: f64) -> Retained<NSBezierPath> {
+    let at = |(x, y): Point| NSPoint::new(x + mark_x, y);
+    let path = NSBezierPath::bezierPath();
+    path.setWindingRule(NSWindingRule::EvenOdd);
+    for step in steps {
+        match *step {
+            PathStep::Move(to) => path.moveToPoint(at(to)),
+            PathStep::Line(to) => path.lineToPoint(at(to)),
+            PathStep::Curve(a, b, to) => {
+                path.curveToPoint_controlPoint1_controlPoint2(at(to), at(a), at(b));
             }
-            image.setTemplate(true);
-            Some(image)
+            PathStep::Close => path.closePath(),
         }
     }
+    path
 }
 
-/// `image` drawn in the system red (`NSImageSymbolConfiguration
-/// configurationWithPaletteColors:` or `configurationWithHierarchicalColor:`,
-/// both macOS 12).
-fn tinted_red(image: &NSImage, red: Red) -> Option<Retained<NSImage>> {
-    let class = AnyClass::get(c"NSImageSymbolConfiguration")?;
-    let config: Option<Retained<AnyObject>> = match red {
-        Red::Palette => {
-            let colors = NSArray::from_retained_slice(&[NSColor::systemRedColor()]);
-            // SAFETY: a class method that answers an autoreleased
-            // configuration (or nil before macOS 12); main thread.
-            unsafe { msg_send![class, configurationWithPaletteColors: &*colors] }
+fn draw_red(shape: &RedShape) {
+    match *shape {
+        RedShape::Dot { center, radius } => {
+            let (x, y) = center;
+            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                NSPoint::new(x - radius, y - radius),
+                NSSize::new(radius * 2.0, radius * 2.0),
+            ))
+            .fill();
         }
-        Red::Hierarchical => {
-            let color = NSColor::systemRedColor();
-            // SAFETY: as above, with one NSColor.
-            unsafe { msg_send![class, configurationWithHierarchicalColor: &*color] }
+        RedShape::Wave {
+            center,
+            radius,
+            from,
+            to,
+            width,
+        } => {
+            let path = NSBezierPath::bezierPath();
+            path.setLineWidth(width);
+            path.setLineCapStyle(NSLineCapStyle::Round);
+            path.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle(
+                NSPoint::new(center.0, center.1),
+                radius,
+                from,
+                to,
+            );
+            path.stroke();
         }
-    };
-    let config = config?;
-    // SAFETY: NSImage's `imageWithSymbolConfiguration:` (macOS 11) answers a
-    // new image or nil; main thread.
-    unsafe { msg_send![image, imageWithSymbolConfiguration: &*config] }
+    }
 }
 
 /// The smoke's `status-item-state`: the item as AppKit has it.
@@ -611,7 +617,6 @@ pub fn state_json() -> Result<Value, String> {
                 "present": false,
                 "visible": false,
                 "icon": null,
-                "symbol": null,
                 "template": null,
                 "accessibilityLabel": null,
                 "toolTip": null,
@@ -637,10 +642,9 @@ pub fn state_json() -> Result<Value, String> {
         json!({
             "present": true,
             "visible": installed.item.isVisible(),
-            "icon": installed.icon.map(|(icon, _)| icon.as_str()),
-            "symbol": installed.icon.map(|(_, drawn)| drawn),
+            "icon": installed.icon.map(StatusItemIcon::as_str),
             // AppKit's own image: a template is drawn in the menu bar's
-            // colour, so a lit picture must not be one (the red tint ran).
+            // colour, so a picture with red in it must not be one.
             "template": button
                 .as_ref()
                 .and_then(|button| button.image())
@@ -890,20 +894,112 @@ mod tests {
             "status-item-activate must run on the macOS main thread."
         );
     }
+    /// `icon`'s picture at one pixel a point, as RGBA rows, drawn as on a
+    /// light or a dark menu bar, `inset` points in from every edge.
+    fn pixels(icon: StatusItemIcon, dark: bool, inset: usize) -> Vec<Vec<[u8; 4]>> {
+        use objc2_app_kit::{
+            NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBitmapImageRep,
+            NSDeviceRGBColorSpace,
+        };
+        let image = picture(icon);
+        let size = image.size();
+        let wide = size.width as usize + inset * 2;
+        let high = size.height as usize + inset * 2;
+        // SAFETY: AppKit allocates the planes itself (null), 8-bit RGBA.
+        let bitmap = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                wide as isize,
+                high as isize,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                0,
+                32,
+            )
+        }
+        .expect("a bitmap");
+        // SAFETY: AppKit's own constants.
+        let name = unsafe {
+            if dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        };
+        let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap)
+            .expect("a context on the bitmap");
+        let draw = block2::RcBlock::new(|| {
+            NSGraphicsContext::saveGraphicsState_class();
+            NSGraphicsContext::setCurrentContext(Some(&context));
+            image.drawInRect(NSRect::new(NSPoint::new(inset as f64, inset as f64), size));
+            context.flushGraphics();
+            NSGraphicsContext::restoreGraphicsState_class();
+        });
+        NSAppearance::appearanceNamed(name)
+            .expect("the system's appearance")
+            .performAsCurrentDrawingAppearance(&draw);
+        let stride = bitmap.bytesPerRow() as usize;
+        // SAFETY: the bitmap owns `high` rows of `stride` bytes and lives
+        // until the copy is made.
+        let bytes = unsafe { std::slice::from_raw_parts(bitmap.bitmapData(), stride * high) };
+        bytes
+            .chunks_exact(stride)
+            .map(|row| row[..wide * 4].as_chunks::<4>().0.to_vec())
+            .collect()
+    }
 
     #[test]
-    fn a_missing_symbol_still_leaves_words_in_the_menu_bar() {
+    fn the_logo_takes_the_menu_bars_colour_and_the_dot_stays_red() {
+        assert!(picture(StatusItemIcon::Idle).isTemplate());
+        let idle = pixels(StatusItemIcon::Idle, false, 0);
+        assert_eq!(idle[4][9][3], 255, "a template's ink is solid");
+        for dark in [false, true] {
+            let rows = pixels(StatusItemIcon::Recording, dark, 0);
+            let forehead = rows[4][9];
+            assert!(forehead[3] > 180, "the mark is painted: {forehead:?}");
+            assert_eq!(forehead[0] > 128, dark, "readable on the bar: {forehead:?}");
+            assert_eq!(rows[8][11][3], 0, "the round eye is a hole");
+            let dot = rows[14][17];
+            assert!(dot[0] > 180 && dot[1] < 110, "the dot is red: {dot:?}");
+        }
+        for icon in [StatusItemIcon::Recording, StatusItemIcon::OnAir] {
+            assert!(!picture(icon).isTemplate(), "a template has no red");
+        }
+        // On air: a red wave on each side, and the same forehead.
+        let rows = pixels(StatusItemIcon::OnAir, false, 0);
+        for x in [1, 24] {
+            assert!(rows[8][x][0] > 100 && rows[8][x][1] < 110, "wave at {x}");
+        }
+        assert_eq!(
+            rows[4][13],
+            pixels(StatusItemIcon::Recording, false, 0)[4][9]
+        );
+    }
+    /// The button may be larger than the picture: the picture keeps its shape
+    /// wherever AppKit puts it.
+    #[test]
+    fn the_picture_is_drawn_where_the_button_puts_it() {
         for icon in [
             StatusItemIcon::Idle,
             StatusItemIcon::Recording,
             StatusItemIcon::OnAir,
         ] {
-            assert!(fallback_title(icon).contains("Videorc"), "{icon:?}");
+            let at_the_corner = pixels(icon, false, 0);
+            let moved = pixels(icon, false, 3);
+            for (y, row) in moved.iter().enumerate() {
+                for (x, pixel) in row.iter().enumerate() {
+                    let expected = y
+                        .checked_sub(3)
+                        .and_then(|y| at_the_corner.get(y)?.get(x.checked_sub(3)?))
+                        .copied()
+                        .unwrap_or_default();
+                    assert_eq!(*pixel, expected, "{icon:?} at {x}, {y}");
+                }
+            }
         }
-        assert_ne!(
-            fallback_title(StatusItemIcon::Idle),
-            fallback_title(StatusItemIcon::Recording),
-            "lit reads differently from idle without colour"
-        );
     }
 }

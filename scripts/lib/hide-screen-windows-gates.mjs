@@ -6,9 +6,10 @@
 // one bar.
 
 import { SHARP_HIDDEN_MAX } from './smart-scenes-gate.mjs'
+import { WINDOWS_MONITOR_SCREEN_ID } from './windows-screen-id.mjs'
 
 /** A DXGI display id as devices.list lists it on Windows. */
-export const WINDOWS_DXGI_SCREEN_ID = /^screen:dxgi:[0-9a-f]+:\d+$/i
+export const WINDOWS_DXGI_SCREEN_ID = WINDOWS_MONITOR_SCREEN_ID
 
 /**
  * Desktop Duplication refusals that mean "this process may not read the

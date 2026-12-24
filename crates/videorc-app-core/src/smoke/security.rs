@@ -602,6 +602,8 @@ pub const SMOKE_BACKEND_RPC_METHOD_NAMES: &[&str] = &[
     "diagnostics.stats",
     "encoder_bridge.synthetic_record",
     "recording.start_test",
+    // Plan 274 S9: where `smoke:point` says the pointer is (debug backend).
+    "test.focusZoom.pointer",
     // P396: the join chime, rung as a join request rings it.
     "test.joinChime.ring",
 ];
@@ -2004,6 +2006,7 @@ mod tests {
                 "diagnostics.stats",
                 "encoder_bridge.synthetic_record",
                 "recording.start_test",
+                "test.focusZoom.pointer",
                 "test.joinChime.ring",
             ])
         );

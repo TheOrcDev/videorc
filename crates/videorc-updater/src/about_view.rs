@@ -127,6 +127,12 @@ pub fn update_row_view(status: &UpdateStatus, capture_active: bool) -> UpdateRow
                 label: "Check again",
             }),
         ),
+        UpdateStatus::NeedsNewerSystem { version, needs } => row(
+            format!("Version {version} needs {needs} or newer. This Mac keeps the version it has."),
+            Some(UpdateRowControl::Check {
+                label: "Check again",
+            }),
+        ),
         // The updater's own message (a URL, an HTTP status) goes to the
         // log, never into this line.
         UpdateStatus::Error { .. } => UpdateRowView::Error {
@@ -253,6 +259,28 @@ mod tests {
             )),
             "Downloading the update… 0%"
         );
+    }
+
+    #[test]
+    fn says_which_macos_an_update_needs() {
+        let status = UpdateStatus::NeedsNewerSystem {
+            version: "1.2.0".to_string(),
+            needs: "macOS 13".to_string(),
+        };
+        assert_eq!(
+            update_row_view(&status, false),
+            UpdateRowView::Row {
+                description:
+                    "Version 1.2.0 needs macOS 13 or newer. This Mac keeps the version it has."
+                        .to_string(),
+                control: Some(UpdateRowControl::Check {
+                    label: "Check again"
+                }),
+            }
+        );
+        assert!(crate::status::should_background_recheck(&status));
+        assert!(!crate::status::should_auto_download(&status));
+        assert_eq!(crate::chip::update_chip(&status, false), None);
     }
 
     #[test]
