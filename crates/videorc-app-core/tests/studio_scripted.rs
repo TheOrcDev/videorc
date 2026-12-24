@@ -319,7 +319,15 @@ impl StudioBackend for Scripted {
 
     async fn scene(&self) -> Result<Scene, RpcError> {
         self.note("scene.get");
-        let empty = self.script.lock().unwrap().scene_never_committed;
+        let script = self.script.lock().unwrap();
+        let empty = script.scene_never_committed;
+        if let Some((_, old)) = &script.runs_under {
+            let mut shown = scene();
+            shown
+                .sources
+                .push(serde_json::from_value(second_camera(old)).unwrap());
+            return Ok(shown);
+        }
         Ok(if empty {
             Scene {
                 sources: Vec::new(),
@@ -741,12 +749,8 @@ impl StudioBackend for Scripted {
                 if let Some((listed, old)) = &script.runs_under {
                     let answer = layout.to_string().replace(listed.as_str(), old);
                     layout = serde_json::from_str(&answer).unwrap();
-                    let place = json!({"x": 0.1, "y": 0.1, "width": 0.3, "height": 0.3});
-                    committed["sources"].as_array_mut().unwrap().push(json!({
-                        "id": format!("source:camera:{old}"), "name": "Camera",
-                        "kind": "camera", "deviceId": old, "visible": true,
-                        "transform": place, "defaultTransform": place,
-                    }));
+                    let sources = committed["sources"].as_array_mut().unwrap();
+                    sources.push(second_camera(old));
                 }
                 Ok(json!({
                     "intentId": params["intentId"],
@@ -3960,6 +3964,22 @@ async fn cameras_studio(kept: &[&str]) -> (Arc<Scripted>, Arc<Studio<Scripted>>)
     studio.handle_event(ready()).await;
     assert!(studio.snapshot().scenes.loaded);
     (backend, studio)
+}
+
+/// A second camera's box, as the backend names it.
+fn second_camera(id: &str) -> Value {
+    let place = json!({"x": 0.1, "y": 0.1, "width": 0.3, "height": 0.3});
+    json!({
+        "id": format!("source:camera:{id}"), "name": "Camera", "kind": "camera",
+        "deviceId": id, "visible": true, "transform": place, "defaultTransform": place,
+    })
+}
+
+/// The box and the camera of the last source in the scene the Studio holds.
+fn last_box(studio: &Studio<Scripted>) -> (String, Option<String>) {
+    let scene = studio.snapshot().sources.scene.unwrap();
+    let source = scene.sources.last().unwrap();
+    (source.id.clone(), source.device_id.clone())
 }
 
 fn camera_in_use(studio: &Studio<Scripted>) -> Value {
@@ -11970,6 +11990,15 @@ async fn one_camera_sends_nothing_after_a_fixed_picture() {
 async fn a_camera_that_runs_under_its_old_id_stays_in_the_scene() {
     let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
     backend.with(|script| script.runs_under = Some(("camera:2".into(), "camera:old".into())));
+    // The box keeps the backend's id, for the edits sent to it. Already the
+    // first scene of a launch goes by the app's id beside it.
+    let renamed = (
+        "source:camera:camera:old".to_string(),
+        Some("camera:2".to_string()),
+    );
+    let launched = new_studio(&backend);
+    launched.handle_event(ready()).await;
+    assert_eq!(last_box(&launched), renamed);
     studio.refresh_sources().await.unwrap();
     assert!(apply(&studio, "default-camera-only").await);
     let mut layout = studio.snapshot().settings.capture_doc["layout"].clone();
@@ -11993,10 +12022,7 @@ async fn a_camera_that_runs_under_its_old_id_stays_in_the_scene() {
     assert!(layout["cameraOptions"].get("camera:2").is_some());
     assert!(layout["cameraOptions"].get("camera:old").is_none());
     assert!(!studio.add_camera_to_canvas("camera:2").await, "once");
-    // The box keeps the backend's id, for the edits sent to it.
-    let shown = snapshot.sources.scene.as_ref().unwrap().sources.last();
-    let shown = shown.map(|source| (source.id.as_str(), source.device_id.as_deref()));
-    assert_eq!(shown, Some(("source:camera:camera:old", Some("camera:2"))));
+    assert_eq!(last_box(&studio), renamed);
 
     // The next change of the scene still has it, once.
     let patch = json!({ "cameraMirror": true });
@@ -12007,8 +12033,16 @@ async fn a_camera_that_runs_under_its_old_id_stays_in_the_scene() {
     assert_eq!(sent["sources"]["cameras"], json!(["camera:2"]));
     assert_eq!(boxes(&sent["layout"]), own);
 
-    // A cut to it is a cut to the camera the app knows.
-    studio.cut_to_camera("camera:2").await.unwrap();
+    // A status from before the backend had the new ready list.
+    let status = json!({ "revision": 1, "cameras": [{
+        "cameraId": "camera:old", "state": "running", "main": false,
+        "ready": true, "onStream": true,
+    }]});
+    let status = studio.status_with_own_ids(serde_json::from_value(status).unwrap());
+    assert_eq!(status.cameras[0].camera_id, "camera:2");
+
+    // A cut to it is a cut to the camera the app knows, by either id.
+    studio.cut_to_camera("camera:old").await.unwrap();
     assert_eq!(camera_in_use(&studio), "camera:2");
     assert_eq!(
         stored_scene(&backend, "default-camera-only").unwrap()["cameras"][0]["id"],

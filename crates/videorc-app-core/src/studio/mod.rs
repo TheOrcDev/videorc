@@ -2439,10 +2439,6 @@ impl<B: StudioBackend> Studio<B> {
                 Ok(devices) => inner.sources.set_devices(devices),
                 Err(error) => self.note_error(&mut inner, "devices.list", &error),
             }
-            match scene {
-                Ok(scene) => inner.land_scene(scene),
-                Err(error) => self.note_error(&mut inner, "scene.get", &error),
-            }
             match settings {
                 Ok(snapshot) => {
                     let pending = inner.journal.keys();
@@ -2455,6 +2451,11 @@ impl<B: StudioBackend> Studio<B> {
                         self.schedule_settings_retry(&mut inner);
                     }
                 }
+            }
+            // After the settings: they say by which ids the app knows the cameras.
+            match scene {
+                Ok(scene) => inner.land_scene(scene),
+                Err(error) => self.note_error(&mut inner, "scene.get", &error),
             }
             match status {
                 Ok(status) => {
@@ -4571,6 +4572,7 @@ impl<B: StudioBackend> Studio<B> {
                     let pending = inner.journal.keys();
                     inner.settings.hydrate_keeping(snapshot, &pending);
                     inner.settings_retry_step = 0;
+                    inner.name_scene_again();
                     true
                 }
                 Err(error) => {

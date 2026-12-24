@@ -220,6 +220,7 @@ async fn follow_backend(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
         match events.recv().await {
             Ok(BackendEvent::Untyped { event, payload }) if event == CHANGED_EVENT => {
                 if let Ok(status) = serde_json::from_value(payload) {
+                    let status = studio.status_with_own_ids(status);
                     let _ = news.send(News::Status(Some(status)));
                 }
             }

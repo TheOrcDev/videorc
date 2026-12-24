@@ -275,3 +275,30 @@ fn the_backends_answer_is_read_in_the_apps_own_ids() {
     assert_eq!(entry.len(), 3);
     assert_eq!(entry[&id(NEW)]["x"], 0.1);
 }
+
+#[test]
+fn a_status_names_each_camera_once_by_the_apps_own_id() {
+    let row = |id: &str, main: bool, reason: Value| {
+        json!({ "cameraId": id, "state": "running", "main": main, "ready": true,
+            "onStream": main, "reason": reason })
+    };
+    let mut status: CamerasStatus = serde_json::from_value(json!({ "revision": 1, "cameras": [
+        row("camera:main", true, json!({ "code": "usb-shared", "otherCameraId": OLD })),
+        row(OLD, false, json!({ "code": "usb-full", "otherCameraIds": [OLD, "camera:main"] })),
+    ]}))
+    .unwrap();
+    let devices = twins();
+    let own = |id: &str| {
+        let known = ["camera:main", NEW];
+        in_use(&devices, known.into_iter(), id).map(str::to_string)
+    };
+    name_status(&mut status, own);
+    let status = serde_json::to_value(status).unwrap();
+    assert_eq!(status["cameras"][0]["cameraId"], "camera:main");
+    assert_eq!(status["cameras"][0]["reason"]["otherCameraId"], NEW);
+    assert_eq!(status["cameras"][1]["cameraId"], NEW);
+    assert_eq!(
+        status["cameras"][1]["reason"]["otherCameraIds"],
+        json!([NEW, "camera:main"])
+    );
+}

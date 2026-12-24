@@ -287,9 +287,11 @@ impl Inner {
 
     /// The app's own id for each camera the backend's answer names.
     pub(super) fn own_camera_id(&self) -> impl Fn(&str) -> Option<String> {
+        let main = text(&self.capture.config["sources"], "cameraId");
         let ready = self.cameras_ready_now();
+        let known: Vec<String> = main.map(str::to_string).into_iter().chain(ready).collect();
         let devices = &self.sources.devices.devices;
-        move |id| ids::in_use(devices, ready.iter().map(String::as_str), id).map(str::to_string)
+        move |id| ids::in_use(devices, known.iter().map(String::as_str), id).map(str::to_string)
     }
 
     /// The backend's scene and layout, in the app's own ids.
@@ -306,8 +308,16 @@ impl Inner {
         layout
     }
 
+    /// The held scene, once the app's own ids are in or have moved.
+    pub(super) fn name_scene_again(&mut self) {
+        if let Some(scene) = self.sources.scene.take() {
+            self.land_scene(scene);
+        }
+    }
+
     /// The scene the backend shows now.
     pub(super) fn land_scene(&mut self, scene: videorc_protocol::Scene) {
+        self.capture.sync(self.settings.get(keys::CAPTURE_CONFIG));
         let scene = self.with_own_ids(scene);
         self.sources.set_scene(scene);
     }
@@ -435,9 +445,7 @@ impl Inner {
         if let Some(library) = library {
             self.write_library(library, true);
         }
-        if let Some(scene) = self.sources.scene.take() {
-            self.land_scene(scene);
-        }
+        self.name_scene_again();
         Some(self.cameras_ready_now())
     }
 }
@@ -617,7 +625,18 @@ impl<B: StudioBackend> Studio<B> {
             .backend()
             .scene_request(STATUS_METHOD, json!({}))
             .await?;
-        read_status(STATUS_METHOD, answer)
+        read_status(STATUS_METHOD, answer).map(|status| self.status_with_own_ids(status))
+    }
+
+    /// The backend's camera status, in the app's own ids. It answers in the
+    /// ids of the ready list, but it may not have the newest one yet, and with
+    /// one camera there is none.
+    pub fn status_with_own_ids(&self, mut status: CamerasStatus) -> CamerasStatus {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        ids::name_status(&mut status, inner.own_camera_id());
+        status
     }
 
     /// The ready list, saved and sent. The save comes first: a backend that
@@ -1064,6 +1083,9 @@ impl<B: StudioBackend> Studio<B> {
         let mut guard = self.lock();
         let inner = &mut *guard;
         inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        // The app's ids may have moved while the cut was on its way.
+        let own = inner.own_camera_id()(camera_id);
+        let camera_id = own.as_deref().unwrap_or(camera_id);
         let previous = inner.camera_shown_before(cut.scene_revision);
         let mut next = inner.capture.config.clone();
         let camera = |sources: &Value| SceneCamera {

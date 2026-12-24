@@ -7,7 +7,9 @@
 //! ones, all at once, so the rest of the app compares ids as they are.
 
 use serde_json::{Map, Value, json};
-use videorc_protocol::cameras::{is_other_camera_source_id, other_camera_source_id};
+use videorc_protocol::cameras::{
+    CamerasStatus, PoolCameraReason, is_other_camera_source_id, other_camera_source_id,
+};
 use videorc_protocol::{
     CameraBackground, Device, DeviceKind, LayoutSettings, Scene, SourceSelection,
 };
@@ -255,6 +257,28 @@ pub fn name_scene(scene: &mut Scene, own: impl Fn(&str) -> Option<String>) {
     for source in &mut scene.sources {
         if let Some(id) = other_camera_of(source).and_then(&own) {
             source.device_id = Some(id);
+        }
+    }
+}
+
+/// The backend's camera status, as [`name_layout`]: the cameras, and the ones
+/// a reason names.
+pub fn name_status(status: &mut CamerasStatus, own: impl Fn(&str) -> Option<String>) {
+    let name = |id: &mut String| {
+        if let Some(own) = own(id) {
+            *id = own;
+        }
+    };
+    for camera in &mut status.cameras {
+        name(&mut camera.camera_id);
+        match &mut camera.reason {
+            Some(PoolCameraReason::UsbShared {
+                other_camera_id, ..
+            }) => other_camera_id.iter_mut().for_each(name),
+            Some(PoolCameraReason::UsbFull {
+                other_camera_ids, ..
+            }) => other_camera_ids.iter_mut().for_each(name),
+            _ => {}
         }
     }
 }
