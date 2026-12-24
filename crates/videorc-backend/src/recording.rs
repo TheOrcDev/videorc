@@ -59038,8 +59038,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         assert!(!input_has_arg(&args, "0:none", "-capture_cursor"));
         assert!(!args.iter().any(|arg| arg.ends_with(":a?")));
         assert!(args.iter().any(|arg| arg.contains("pad=1280:720")));
-        assert!(args.iter().any(|arg| arg.contains("fps=30")));
-        assert!(args.iter().any(|arg| arg.contains("fps=10")));
+        // The preview's own speed, whatever the capture gives.
+        assert!(args.iter().any(|arg| arg.ends_with(",fps=10[preview]")));
         assert!(args.iter().any(|arg| arg.contains("setpts=PTS-STARTPTS")));
         assert!(args.iter().any(|arg| arg == "[preview]"));
         assert_eq!(arg_value(&args, "-q:v"), Some("4"));
