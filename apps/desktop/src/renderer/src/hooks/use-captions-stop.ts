@@ -1,41 +1,27 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 
-import { captionsStopStep, type CaptionsStopRequests } from '@/lib/captions-ui'
+/** How long between two `captions.stop` requests, and how long a stop may take
+ * before the page says captions aren't off yet (the app core's `STOP_RETRY`). */
+export const CAPTIONS_STOP_RETRY_MS = 1_000
 
 /**
  * Asks for `captions.stop` until captions are off: at once, then once a
- * second for as long as `wanted` holds. Answers whether the stop is overdue,
- * so the Captions page can say the microphone is still heard.
+ * second for as long as `wanted` holds and no request is on its way
+ * (`canAsk`). One failed request used to be the last one: the page read Off
+ * while the microphone kept going to the service.
+ *
+ * It has to work on every page, so it loads at start: keep it short.
  */
-export function useCaptionsStop({
-  wanted,
-  canAsk,
-  stop
-}: {
-  wanted: boolean
-  canAsk: boolean
-  stop: () => Promise<void>
-}): boolean {
-  const requestsRef = useRef<CaptionsStopRequests>({})
-  const stopRef = useRef(stop)
-  stopRef.current = stop
-  const [overdue, setOverdue] = useState(false)
-  const [turn, setTurn] = useState(0)
-
+export function useCaptionsStop(wanted: boolean, canAsk: boolean, stop: () => Promise<void>): void {
+  const askedRef = useRef(false)
   useEffect(() => {
-    const step = captionsStopStep(requestsRef.current, {
-      wanted,
-      canAsk,
-      nowMs: performance.now()
-    })
-    requestsRef.current = step.requests
-    setOverdue(step.overdue)
+    if (!wanted) askedRef.current = false
+    if (!wanted || !canAsk) return
     // A refusal is answered by asking again.
-    if (step.ask) void stopRef.current().catch(() => {})
-    if (step.againInMs === null) return
-    const timer = setTimeout(() => setTurn((current) => current + 1), step.againInMs)
-    return () => clearTimeout(timer)
-  }, [canAsk, turn, wanted])
-
-  return overdue
+    const ask = (): void => void stop().catch(() => {})
+    if (!askedRef.current) ask()
+    askedRef.current = true
+    const timer = setInterval(ask, CAPTIONS_STOP_RETRY_MS)
+    return () => clearInterval(timer)
+  }, [canAsk, stop, wanted])
 }

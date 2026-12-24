@@ -677,6 +677,7 @@ import {
   captionsBarRunning,
   captionsStatusIsActive,
   captionsHaveATake,
+  captionsStopWanted,
   decideCaptionsRuntimeIntent,
   decideOverlayPush,
   LatestWinsScheduler,
@@ -1554,8 +1555,6 @@ export type StudioContextValue = {
    * transcript lines are on their own context (`useStudioCaptions`). */
   captionsStatus: CaptionsStatus
   captionsCommandPending: boolean
-  /** Captions should be off, and the stop is taking too long. */
-  captionsStopOverdue: boolean
   startCaptions: (language?: string) => Promise<void>
   stopCaptions: () => Promise<void>
   captionsWindow: CaptionsWindowState
@@ -15458,9 +15457,6 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         if (captions.enabled) start(captions.language)
       }
       start()
-    } else if (action === 'stop') {
-      // `useCaptionsStop` asks for it.
-      captionsStartAttemptedRef.current = false
     }
   }, [
     captionsAttemptScope,
@@ -15477,22 +15473,19 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     suppressCaptionsForSession,
     wsStatus
   ])
+  // The stop is asked for here, never above: again and again until it is taken.
   // Out of touch, what the backend does isn't known: the next connection
   // starts over and asks at once.
-  const captionsStopOverdue = useCaptionsStop({
-    wanted:
-      Boolean(client) &&
+  useCaptionsStop(
+    Boolean(client) &&
       wsStatus === 'connected' &&
-      decideCaptionsRuntimeIntent({
-        persistedEnabled: captureConfig.captions.enabled,
-        suppressForSession: suppressCaptionsForSession,
-        captureActive: captionsCaptureActive,
-        status: captionsStatus,
-        startAttempted: false
-      }) === 'stop',
-    canAsk: !captionsCommandPending,
-    stop: stopCaptions
-  })
+      captionsStopWanted(
+        captureConfig.captions.enabled && !suppressCaptionsForSession,
+        captionsStatus
+      ),
+    !captionsCommandPending,
+    stopCaptions
+  )
 
   // A Go Live override survives confirmation and startup, then clears as soon
   // as that attempted session returns to idle. Persisted consent never changes.
@@ -22041,7 +22034,6 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       youtubeQuota,
       captionsStatus,
       captionsCommandPending,
-      captionsStopOverdue,
       startCaptions,
       stopCaptions,
       captionsWindow,
@@ -22304,7 +22296,6 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       youtubeQuota,
       captionsStatus,
       captionsCommandPending,
-      captionsStopOverdue,
       startCaptions,
       stopCaptions,
       captionsWindow,
