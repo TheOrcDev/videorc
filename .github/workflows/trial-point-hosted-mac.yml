@@ -63,7 +63,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/numbers"
           cp "$RUNNER_TEMP/lines.txt" "$RUNNER_TEMP/numbers/"
           # The folders stay: two passes name their pictures alike.
-          ( cd "$RUNNER_TEMP/out" && find . -maxdepth 2 -type f \
+          ( cd "$RUNNER_TEMP/out" && find . -maxdepth 2 -path ./user-data -prune -o -type f \
               \( -name '*.json' -o -name '*.png' -o -name '*.log' -o -path './pattern/*.mp4' \) -print0 |
               tar --null -T - -cf - ) | tar -xf - -C "$RUNNER_TEMP/numbers" || true
           ( cd "$RUNNER_TEMP/numbers" && find . -type f | sort | head -80; du -sh . )
