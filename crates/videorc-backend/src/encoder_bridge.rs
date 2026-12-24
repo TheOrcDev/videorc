@@ -4853,6 +4853,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
     let mut window_started_at = clock_start;
     let mut next_frame_at = clock_start;
     let mut last_fed_sequence: Option<u64> = None;
+    let mut repeats_prime_frame = false;
     let mut last_iso_frame: Option<HeldIsoCompositorFrame> = None;
     #[allow(unused_mut)]
     let mut last_submitted_video_end = 0_u64;
@@ -5112,7 +5113,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         // counts back by how old the pictures are when FFmpeg takes them.
         let accepted_at = Instant::now();
         let stamped_at = clock.stamped_at.get().copied().unwrap_or(accepted_at);
-        let (epoch, first_tick_at) = raw_prime_timing(
+        let (epoch, first_tick_at, repeats) = raw_prime_timing(
             prime_frame.as_ref().map(|frame| {
                 let presented_at = frame.frame.metadata.presentation_at();
                 (frame.captured_at, presented_at.unwrap_or(submitted_at))
@@ -5135,6 +5136,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         window_started_at = Instant::now();
         window_started_bytes = video_toolbox_output_bytes;
         next_frame_at = first_tick_at;
+        repeats_prime_frame = repeats;
         first_frame_wait_sequence = None;
         signal_encoder_bridge_startup(&mut startup_ready_tx, Ok(()));
     } else if !video_output.uses_encoded_h264() {
@@ -5597,10 +5599,13 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         };
         let wait_budget = if startup_wait_sequence.is_some() {
             frame_interval + frame_interval
-        } else if tick_plan.skip_fresh_wait {
+        } else if std::mem::take(&mut repeats_prime_frame) || tick_plan.skip_fresh_wait {
             // Behind schedule: feed the latest available frame immediately (a
             // repeat if unchanged) so the absolute schedule converges by
             // emitting honest repeats instead of compressing the timeline.
+            // The tick after the raw prime can be due before the compositor's
+            // next frame: waiting would put every picture a frame ahead of the
+            // sound (`raw_prime_timing`).
             Duration::ZERO
         } else {
             compositor_frame_wait_budget(video_output, consecutive_repeated_frames, frame_interval)
@@ -9774,15 +9779,17 @@ pub(crate) fn recording_epoch(
 ///
 /// `content` is when the first picture was captured and presented (see
 /// `recording_epoch`). The compositor goes on from there, so it says how old the
-/// picture of that next tick is, and the sound starts one frame before it.
+/// picture of that next tick is, and the sound starts one frame before it. The
+/// last value says that the next tick shows the first picture again: it comes
+/// before the compositor's next one and must not wait for it.
 fn raw_prime_timing(
     content: Option<(Instant, Instant)>,
     stamped_at: Instant,
     frame_interval: Duration,
-) -> (Instant, Instant) {
+) -> (Instant, Instant, bool) {
     let next_stamp = stamped_at + frame_interval;
     let Some((captured_at, presented_at)) = content else {
-        return (stamped_at, next_stamp);
+        return (stamped_at, next_stamp, false);
     };
     let quarter = frame_interval / 4;
     let earliest = next_stamp - quarter * 3 / 2;
@@ -9802,6 +9809,7 @@ fn raw_prime_timing(
     (
         shown.checked_sub(frame_interval).unwrap_or(shown),
         first_tick_at,
+        pictures.is_zero(),
     )
 }
 
@@ -16186,30 +16194,42 @@ mod tests {
         let tick = ms(40);
         let start = Instant::now() + ms(1_000);
         // However long FFmpeg took to open, and wherever its clock's frames are
-        // between the compositor's.
+        // between the compositor's: from the moment the first one is shown.
         for stamped in (0..400).map(|step| start + ms(step)) {
-            let (epoch, first_tick_at) =
-                raw_prime_timing(Some((start - ms(50), start - ms(20))), stamped, tick);
+            let (epoch, first_tick_at, repeats) =
+                raw_prime_timing(Some((start - ms(30), start)), stamped, tick);
+            let mut fed = 0;
             for n in 1..=100_u32 {
                 // Every write a little late, the compositor early or late.
                 let (late, jitter) = (ms(u64::from(n % 5)), ms(u64::from(n * 7 % 11)));
-                let ticked = first_tick_at + tick * (n - 1) + late;
+                let mut ticked = first_tick_at + tick * (n - 1) + late;
+                // Its frames come up to 5 ms early or late.
+                let shown = (ticked + ms(5)).saturating_duration_since(start + jitter);
+                let mut picture = (shown.as_nanos() / tick.as_nanos()) as u32;
+                // `next_compositor_frame` waits for one it has not fed yet.
+                if picture == fed && !(n == 1 && repeats) {
+                    picture += 1;
+                    ticked = start + tick * picture;
+                }
+                fed = picture;
                 let stamp = ((ticked + tick / 2).duration_since(stamped).as_nanos()
                     / tick.as_nanos()) as u32;
                 assert_eq!(stamp, n, "FFmpeg's time, in frames");
-                // Its frames come up to 5 ms early or late.
-                let shown = (ticked + ms(5)).duration_since(start - ms(20) + jitter);
-                let pictures = (shown.as_nanos() / tick.as_nanos()) as u32;
-                let captured = start - ms(50) + tick * pictures;
+                let captured = start - ms(30) + tick * picture;
                 assert_eq!(captured.duration_since(epoch), tick * n, "its sound");
             }
         }
         // A screen still for seconds is current when the compositor shows it.
         let still = Some((start - ms(9_000), start));
-        let (epoch, first_tick_at) = raw_prime_timing(still, start, tick);
-        assert_eq!((epoch, first_tick_at), (start - ms(60), start + ms(25)));
+        assert_eq!(
+            raw_prime_timing(still, start, tick),
+            (start - ms(60), start + ms(25), true)
+        );
         // A synthetic frame has no age.
-        assert_eq!(raw_prime_timing(None, start, tick), (start, start + tick));
+        assert_eq!(
+            raw_prime_timing(None, start, tick),
+            (start, start + tick, false)
+        );
     }
 
     #[test]
