@@ -4877,6 +4877,9 @@ export interface SessionListItem {
   /** W135: a take's Screen or Camera file that ended before Stop because the
    * computer couldn't keep up; `durationMs` is where it ended. */
   endedEarly?: SeparateFileEndedEarly
+  /** W50: recorded with the camera and the screen both off. Absent on every
+   * other row. */
+  voiceOnly?: boolean
 }
 
 export interface SeparateFileEndedEarly {

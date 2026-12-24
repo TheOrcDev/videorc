@@ -12765,6 +12765,37 @@ describe('real StudioProvider lifecycle', () => {
     ).toHaveLength(2)
   })
 
+  it('starts with a voice take in the Library (W137)', async () => {
+    const backend = new StudioBackend()
+    backend.sessionSummaries = [
+      sessionSummary({ id: 'session-2' }),
+      sessionSummary({ id: 'voice-take', sceneLabel: 'Voice only', voiceOnly: true })
+    ]
+    TestWebSocket.backend = backend
+    vi.stubGlobal('WebSocket', TestWebSocket)
+    const testDom = installProviderTestEnvironment(
+      createVideorcApi({
+        acknowledge: async () => true,
+        pending: async () => [],
+        acknowledgeProvider: async () => true,
+        pendingProvider: async () => []
+      })
+    )
+    restoreEnvironment = testDom.restore
+    const observations: StudioObservation[] = []
+    const latest = () => observations.at(-1)
+    root = await mountStudioProvider(testDom.container, (value) => {
+      observations.push(value)
+    })
+    await waitForObservation(
+      () => latest()?.core.wsStatus === 'connected' && latest()?.core.sessions.length === 2
+    )
+    // The Library is one read of the first load: a refused row took the
+    // devices and everything else in it along.
+    expect(latest()?.core.deviceList.devices.length).toBeGreaterThan(0)
+    expect(latest()?.core.health).not.toBeNull()
+  })
+
   it('keeps MP4 completion when an older Library refresh arrives afterward', async () => {
     const backend = new StudioBackend()
     backend.sessionSummaries = [

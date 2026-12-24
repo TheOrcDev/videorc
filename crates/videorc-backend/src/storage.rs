@@ -12250,6 +12250,28 @@ mod tests {
         }
     }
 
+    /// W137: what the engine really lists for a voice take. The Electron
+    /// contract test reads the same page from the shared file.
+    #[test]
+    fn a_voice_take_lists_as_the_shared_page() {
+        let database = Database::open_in_memory_for_tests();
+        let mut take = sample_session("voice-take");
+        take.title = "Voice take".to_string();
+        take.started_at = "2026-12-24T09:00:00Z".to_string();
+        take.output_path = None;
+        take.sources.screen_id = None;
+        database.create_session(&take).unwrap();
+
+        let page = database.list_session_items_page(None, 10).unwrap();
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocol-fixtures/session-list.json"))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(&page).unwrap(),
+            shared["voiceTakePage"]
+        );
+    }
+
     #[test]
     fn clean_cut_derivative_inserts_then_updates_in_place_and_lists_the_join_fields() {
         // Plan 119 S13 and decision 12: the derived row carries

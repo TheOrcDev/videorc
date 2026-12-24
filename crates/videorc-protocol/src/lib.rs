@@ -8930,3 +8930,74 @@ mod ring_light_capture_fixture {
         assert_eq!(serde_json::to_value(&device).unwrap(), screen);
     }
 }
+
+#[cfg(test)]
+mod session_list_fixture {
+    use super::*;
+
+    const FIXTURE: &str = include_str!("../../../protocol-fixtures/session-list.json");
+
+    /// The Electron app refuses the whole Library when a row carries a field
+    /// it doesn't know (W137, `voiceOnly`). This row names every field on
+    /// purpose, with no `..`: a new one doesn't compile until it is here, and
+    /// then the shared file, which the Electron contract test reads, needs it.
+    #[test]
+    fn session_list_row_with_every_field_matches_the_shared_file() {
+        let text = |value: &str| Some(value.to_string());
+        let row = SessionListItem {
+            id: "session-every-field".to_string(),
+            title: "Every field".to_string(),
+            started_at: "2026-12-24T09:00:00Z".to_string(),
+            ended_at: text("2026-12-24T09:01:00Z"),
+            status: "completed".to_string(),
+            mode: "record".to_string(),
+            output_path: text("recordings/every-field.mkv"),
+            mp4_path: text("recordings/every-field.mp4"),
+            stream_preset: text("youtube-1080p30"),
+            container: text("mkv"),
+            duration_ms: Some(60_000),
+            file_size_bytes: Some(1_048_576),
+            scene_label: text("Voice only"),
+            quality_status: Some(GateStatus::NotHundredPercent {
+                path: "recordings/every-field.mp4".to_string(),
+                reasons: vec!["A reason".to_string()],
+                needs_attention: true,
+                sampled: true,
+            }),
+            health_event_count: 1,
+            session_log_count: 2,
+            ai_artifact_count: 3,
+            ready_ai_artifact_kinds: vec![
+                AiArtifactKind::AudioExtract,
+                AiArtifactKind::Transcript,
+                AiArtifactKind::TitleDescription,
+                AiArtifactKind::Summary,
+                AiArtifactKind::Chapters,
+                AiArtifactKind::Highlights,
+                AiArtifactKind::SocialPosts,
+                AiArtifactKind::SmartZoom,
+                AiArtifactKind::NoiseCleanup,
+                AiArtifactKind::SilenceRemoval,
+                AiArtifactKind::HealthAssistant,
+            ],
+            comment_count: 4,
+            derived_from_session_id: text("session-source"),
+            source_title: text("Source"),
+            processing_kind: text("noise-cleanup"),
+            clean_cut_of_session_id: text("session-source"),
+            clean_cut_mode: text("condensed"),
+            finalization_state: Some(RecordingFinalizationState::Finalizing),
+            finalization_progress_percent: Some(42),
+            finalization_error: text("An error"),
+            take_id: text("session-take"),
+            recording_role: text("combined"),
+            interruption_recovery: text("recovered"),
+            voice_only: true,
+            ended_early: Some(SeparateFileEndedEarly {
+                main_recording_complete: true,
+            }),
+        };
+        let shared: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        assert_eq!(serde_json::to_value(&row).unwrap(), shared["everyField"]);
+    }
+}
