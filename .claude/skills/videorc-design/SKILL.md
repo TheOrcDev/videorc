@@ -1257,7 +1257,8 @@ is one entry there, and the rules are code: `lib/notifications/policy.ts`
   (`ErrorIcon` urgent, `WarningIcon`, `InfoIcon` news, `SuccessIcon` done or
   resolved, `Spinner` in progress), the title (14 px / 500, one line), the
   time, the detail (12 px, two lines at most), then at most two `xs`
-  buttons (the first `default`, the second `ghost`) and Clear (ghost
+  buttons (in GPUI the first `secondary`, as on the alert
+  cards, the second `outline`) and Clear (ghost
   `icon-xs`, on hover and focus). Nothing but the icon is tinted.
 - **One entry per subject.** The key names the subject (`microphone`,
   `stream-target:<id>`), not the message. A second report updates the entry

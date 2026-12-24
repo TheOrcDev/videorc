@@ -53,6 +53,7 @@ use videorc_app_core::scenes::switch_progress::{
     SCENE_SWITCH_PENDING_LABEL, SceneSwitchStatusLine,
 };
 use videorc_app_core::scenes::thumb::{ThumbCorner, ThumbPart, ThumbSize, card_frame, thumb_areas};
+use videorc_app_core::scenes::v2::Orientation;
 use videorc_app_core::studio::families::{FollowSettings, save_follow_settings};
 use videorc_app_core::studio::scene_on_stream::{
     HeardScreenPrivacy, SceneOnStreamView, ScreenRecordingAlert, screen_recording_alert,
@@ -108,6 +109,27 @@ pub fn card_width(width: f32) -> f32 {
     let count = columns(width);
     let shared = (width - CARD_GAP_PX * (count - 1) as f32) / count as f32;
     shared.floor().max(CARD_MIN_PX)
+}
+
+/// The picture's top margin, then the name and meta rows with theirs.
+const CARD_NAME_GAP_PX: f32 = 8.;
+const CARD_META_GAP_PX: f32 = 4.;
+const CARD_LINE_PX: f32 = 20.;
+/// The gallery's controls row: the small orientation toggle.
+const CONTROLS_PX: f32 = 24.;
+
+/// How tall a card this wide is: its picture (16:9, or the 4:3 well a 9:16
+/// layout stands in) over the two rows of words. The placeholder is as tall,
+/// so the Preview above keeps its height when the cards arrive.
+pub fn card_height(width: f32, vertical: bool) -> f32 {
+    let edges = 2. * (CARD_PADDING_PX + CARD_BORDER_PX);
+    let inner = width - edges;
+    let picture = if vertical {
+        inner * 3. / 4.
+    } else {
+        card_frame(false, inner).height
+    };
+    edges + picture + CARD_NAME_GAP_PX + CARD_LINE_PX + CARD_META_GAP_PX + CARD_LINE_PX
 }
 
 /// A diagram corner on the radius tiers: the chip, and its half, third
@@ -502,11 +524,77 @@ impl ScenesSection {
         .detach();
     }
 
-    fn measured(&mut self, width: f32, cx: &mut Context<Self>) {
-        if (width - self.width).abs() >= 0.5 {
+    /// The cards' row at a paint. True when it changed: the next frame must
+    /// draw it (a notify made mid-draw waits for something else to draw).
+    fn measured(&mut self, width: f32) -> bool {
+        let changed = (width - self.width).abs() >= 0.5;
+        if changed {
             self.width = width;
-            cx.notify();
         }
+        changed
+    }
+
+    /// Reads the cards' row width as it paints, and draws once more when it
+    /// changed.
+    fn measure(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        canvas(
+            move |bounds, window, cx| {
+                let width = f32::from(bounds.size.width);
+                if matches!(
+                    weak.update(cx, |section, _| section.measured(width)),
+                    Ok(true)
+                ) {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
+    /// Audit U19: marks its box's bottom as the first card row's, for the
+    /// Studio's fold.
+    fn mark_fold(&self) -> impl IntoElement {
+        let mark = self.fold_mark.clone();
+        canvas(
+            move |bounds, _, _| mark.set(Some(f32::from(bounds.bottom()))),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// P287: the section while the library is read, as tall down to the
+    /// first cards' bottom as the gallery that follows (its line, its
+    /// controls and one row of cards). The Studio gives the Preview what is
+    /// left above that row, so without this the Preview shrank, and the row
+    /// of controls under it jumped up, once the scenes were read.
+    fn loading(&self, cx: &mut Context<Self>) -> PanelSection {
+        let snapshot = self.studio.snapshot();
+        let layout = &snapshot.settings.capture_doc["layout"];
+        let vertical = Orientation::of_layout(layout) == Orientation::Vertical;
+        let row = card_height(card_width(self.width), vertical);
+        PanelSection::new("studio-scenes")
+            .title(copy::TITLE)
+            .description(div().h(px(text::META.line_height)))
+            .child(
+                Skeleton::new("scenes-loading-controls")
+                    .w(px(CARD_MIN_PX))
+                    .h(px(CONTROLS_PX)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(self.measure(cx))
+                    .child(Skeleton::new("scenes-loading").w_full().h(px(row)))
+                    .child(self.mark_fold()),
+            )
+            .child(self.dialogs_host())
     }
 
     /// A card's room for its name or meta words (`name` picks which).
@@ -1266,8 +1354,8 @@ impl ScenesSection {
         // The icon of what it shows before the name (`SceneGlyphIcon`),
         // faded with a disabled card.
         let name_row = div()
-            .mt(px(8.))
-            .h(px(20.))
+            .mt(px(CARD_NAME_GAP_PX))
+            .h(px(CARD_LINE_PX))
             .min_w_0()
             .flex()
             .items_center()
@@ -1334,8 +1422,8 @@ impl ScenesSection {
                 .into_any_element()
         };
         let meta_row = div()
-            .mt(px(4.))
-            .h(px(20.))
+            .mt(px(CARD_META_GAP_PX))
+            .h(px(CARD_LINE_PX))
             .min_w_0()
             .flex()
             .items_center()
@@ -1691,45 +1779,24 @@ impl ScenesSection {
             // Audit U19: the first card's bottom is the first row's (every
             // card in a row is as tall), for the Studio's fold.
             let card = if index == 0 {
-                let mark = self.fold_mark.clone();
                 div()
                     .relative()
                     .flex_none()
                     .child(card)
-                    .child(
-                        canvas(
-                            move |bounds, _, _| mark.set(Some(f32::from(bounds.bottom()))),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    )
+                    .child(self.mark_fold())
                     .into_any_element()
             } else {
                 card
             };
             cards.push(card);
         }
-        let weak = entity.downgrade();
-        let measure = canvas(
-            move |bounds, _, cx| {
-                let width = f32::from(bounds.size.width);
-                weak.update(cx, |section, cx| section.measured(width, cx))
-                    .ok();
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
         let grid = div()
             .relative()
             .w_full()
             .flex()
             .flex_wrap()
             .gap(px(CARD_GAP_PX))
-            .child(measure)
+            .child(self.measure(cx))
             .children(cards);
 
         let error = gallery.error.map(|error| {
@@ -1844,11 +1911,7 @@ impl Render for ScenesSection {
                     .title(copy::TITLE)
                     .description(line)
             }
-            // P287: the section's room while the library is read.
-            ScenesSectionView::Loading => PanelSection::new("studio-scenes")
-                .title(copy::TITLE)
-                .child(Skeleton::new("scenes-loading").w_full().h(px(320.)))
-                .child(self.dialogs_host()),
+            ScenesSectionView::Loading => self.loading(cx),
             ScenesSectionView::Gallery(gallery) => self.gallery(&gallery, t, window, cx),
         }
     }
@@ -1867,5 +1930,16 @@ mod tests {
         assert_eq!(card_width(328.), 160.);
         assert_eq!(card_width(400.), 196.);
         assert_eq!(card_width(100.), 160.);
+    }
+
+    /// 24 Dec 2026: the row under the Preview jumped up as the app started.
+    /// The placeholder is as tall as the cards that follow, at any width.
+    #[test]
+    fn a_card_is_as_tall_as_its_picture_and_two_rows() {
+        // 178 px of content: a 100.125 px picture, 18 px of edges, and 52 px
+        // of words.
+        assert_eq!(card_height(196., false), 100.125 + 18. + 52.);
+        // A 9:16 layout's picture stands in a 4:3 well.
+        assert_eq!(card_height(196., true), 133.5 + 18. + 52.);
     }
 }
