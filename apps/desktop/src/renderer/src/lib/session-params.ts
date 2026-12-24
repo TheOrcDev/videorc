@@ -79,7 +79,8 @@ export function buildStartSessionParams(input: {
       captureConfig.layout,
       captureConfig.sources.cameraId,
       settings,
-      devices
+      devices,
+      captureConfig.sources.cameraName
     ),
     scene: sessionScene(scene, sceneEditMode),
     output: {
@@ -120,7 +121,8 @@ export function buildStartSessionParams(input: {
           captureConfig.layout,
           captureConfig.sources.cameraId,
           settings,
-          devices
+          devices,
+          captureConfig.sources.cameraName
         )
       },
       input.sceneOnStream

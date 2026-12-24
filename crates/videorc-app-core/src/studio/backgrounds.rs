@@ -82,13 +82,18 @@ impl Inner {
                 let selected = string(self.capture.config["sources"].get("cameraId"))
                     .filter(|id| !id.is_empty())
                     .map(str::to_string);
+                let selected_name = string(self.capture.config["sources"].get("cameraName"))
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string);
                 let before_selected = super::camera_background::read_camera_background(
                     selected.as_deref(),
+                    selected_name.as_deref(),
                     &self.sources.devices.devices,
                     cameras.as_ref(),
                 );
                 let after_selected = super::camera_background::read_camera_background(
                     selected.as_deref(),
+                    selected_name.as_deref(),
                     &self.sources.devices.devices,
                     Some(&next),
                 );
@@ -102,6 +107,7 @@ impl Inner {
                     live = Some(super::camera_background::camera_output_layout(
                         &self.capture.config["layout"],
                         selected.as_deref(),
+                        selected_name.as_deref(),
                         &settings,
                         &self.sources.devices.devices,
                     ));

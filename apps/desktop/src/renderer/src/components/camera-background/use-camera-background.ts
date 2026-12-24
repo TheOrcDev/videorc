@@ -74,7 +74,12 @@ export function useCameraBackground(): CameraBackgroundControl {
   const [draft, setDraft] = useState<{ cameraId: string; value: CameraBackground } | null>(null)
   const background =
     (draft && draft.cameraId === cameraId ? draft.value : null) ??
-    cameraBackgroundFor(settings.cameraBackgrounds, cameraId, deviceList?.devices ?? [])
+    cameraBackgroundFor(
+      settings.cameraBackgrounds,
+      cameraId,
+      deviceList?.devices ?? [],
+      captureConfig.sources.cameraName
+    )
   // The room's phase, or the Show stage standing in for the Preview (a room
   // opening, or the smoke's stand-in for one).
   const roomOpen = cloudStatus?.room?.phase === 'open' || talkShow?.previewReplaced === true

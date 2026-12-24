@@ -928,14 +928,20 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
 
         // Reconcile moves `cameraLooks`; `cameraBackgrounds` resolves via Read.
         assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
-        let out = camera_output_layout(&layout, next["cameraId"].as_str(), &settings, &devices);
+        let out = camera_output_layout(
+            &layout,
+            next["cameraId"].as_str(),
+            None,
+            &settings,
+            &devices,
+        );
         assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
         assert_eq!(out["cameraLook"]["brightness"], json!(0.2));
 
         // Under the fail-closed rule, twin 2 without its own Off starts with
         // the blur of its identical camera, and never inherits twin 1's look.
         let resolved = settings.with_camera_aliases_resolved(&devices);
-        let out_t2 = camera_output_layout(&layout, Some(twin2), &resolved, &devices);
+        let out_t2 = camera_output_layout(&layout, Some(twin2), None, &resolved, &devices);
         assert_eq!(out_t2["cameraBackground"]["mode"], json!("blur"));
         assert!(out_t2.get("cameraLook").is_none());
 
@@ -944,17 +950,17 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             save_camera_background(settings.get("cameraBackgrounds"), &devices, twin2, &off)
                 .unwrap();
         assert!(matches!(
-            read_camera_background(Some(twin2), &devices, Some(&after_t2_off)),
+            read_camera_background(Some(twin2), None, &devices, Some(&after_t2_off)),
             ResolvedCameraBackground::CoveredOff(_)
         ));
         assert!(matches!(
-            read_camera_background(Some(now), &devices, Some(&after_t2_off)),
+            read_camera_background(Some(now), None, &devices, Some(&after_t2_off)),
             ResolvedCameraBackground::Effect(_)
         ));
 
         // Case 3 (read-only lookup): a saved scene referencing `saved` still
         // finds `now`'s blur and look.
-        let out_saved = camera_output_layout(&layout, Some(saved), &resolved, &devices);
+        let out_saved = camera_output_layout(&layout, Some(saved), None, &resolved, &devices);
         assert_eq!(out_saved["cameraBackground"]["mode"], json!("blur"));
         assert_eq!(out_saved["cameraLook"]["brightness"], json!(0.2));
     }
@@ -970,12 +976,12 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             "cameraBackgroundMigration": 1
         }));
         assert!(
-            camera_output_layout(&layout, Some(now), &settings, &devices)
+            camera_output_layout(&layout, Some(now), None, &settings, &devices)
                 .get("cameraBackground")
                 .is_none()
         );
         assert!(
-            camera_output_layout(&layout, Some(saved), &settings, &devices)
+            camera_output_layout(&layout, Some(saved), None, &settings, &devices)
                 .get("cameraBackground")
                 .is_none()
         );
@@ -1006,11 +1012,17 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         let next = reconcile(before.clone(), &devices);
         assert_eq!(next["cameraId"], json!(t1));
         assert!(settings.move_camera_settings_on_reconcile(&before, &next, &devices));
-        let out = camera_output_layout(&layout, next["cameraId"].as_str(), &settings, &devices);
+        let out = camera_output_layout(
+            &layout,
+            next["cameraId"].as_str(),
+            None,
+            &settings,
+            &devices,
+        );
         assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
         assert_eq!(out["cameraLook"]["brightness"], json!(0.2));
         // Picking twin 2 by hand keeps the blur too.
-        let out_t2 = camera_output_layout(&layout, Some(t2), &settings, &devices);
+        let out_t2 = camera_output_layout(&layout, Some(t2), None, &settings, &devices);
         assert_eq!(out_t2["cameraBackground"]["mode"], json!("blur"));
         assert!(out_t2.get("cameraLook").is_none());
     }
@@ -1029,12 +1041,12 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         "cameraBackgroundMigration": 1
     }));
     assert_eq!(
-        camera_output_layout(&layout, Some(c920_by_id), &settings, &c920_devices)["cameraBackground"]
+        camera_output_layout(&layout, Some(c920_by_id), None, &settings, &c920_devices)["cameraBackground"]
             ["mode"],
         json!("blur")
     );
     assert_eq!(
-        camera_output_layout(&layout, Some(LIN_BY_PATH_1), &settings, &c920_devices)["cameraBackground"]
+        camera_output_layout(&layout, Some(LIN_BY_PATH_1), None, &settings, &c920_devices)["cameraBackground"]
             ["mode"],
         json!("blur")
     );
@@ -1053,12 +1065,17 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             "cameraBackgroundMigration": 1
         }));
         assert_eq!(
-            camera_output_layout(&layout, Some(LIN_BY_PATH_1), &settings, &on_air_devices)["cameraBackground"]
-                ["mode"],
+            camera_output_layout(
+                &layout,
+                Some(LIN_BY_PATH_1),
+                None,
+                &settings,
+                &on_air_devices
+            )["cameraBackground"]["mode"],
             json!("blur")
         );
         assert_eq!(
-            camera_output_layout(&layout, Some(c920_by_id), &settings, &on_air_devices)["cameraBackground"]
+            camera_output_layout(&layout, Some(c920_by_id), None, &settings, &on_air_devices)["cameraBackground"]
                 ["mode"],
             json!("blur")
         );
@@ -1074,7 +1091,7 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         let devices = vec![cam(brio_by_id, "BRIO", Some(LIN_BY_PATH_1))];
         let resolved = settings.with_camera_aliases_resolved(&devices);
         assert!(
-            camera_output_layout(&layout, Some(brio_by_id), &resolved, &devices)
+            camera_output_layout(&layout, Some(brio_by_id), None, &resolved, &devices)
                 .get("cameraLook")
                 .is_none()
         );
@@ -1134,6 +1151,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
         seen: Vec<(Cam, String)>,
         use_id: Option<String>,
         use_name: Option<String>,
+        use_cam: Option<Cam>,
         show: bool,
         saved: Vec<(String, StoredEntry)>,
         hist: Vec<(Vec<String>, Choice, Cam)>,
@@ -1303,10 +1321,13 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
         out.into_iter().collect()
     };
 
+    // Depth 7 catches deliberate rule breaks ("any Off counts", "no match by name")
+    // in under a second; 8 is the maximum (at 9 the model reaches a case the app
+    // cannot tell apart: Off pressed on an identical camera in the same place).
     let depth: usize = std::env::var("VIDEORC_BLUR_BFS_DEPTH")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(6);
+        .unwrap_or(7);
 
     for (os, cams) in [
         (Os::Win, vec![Cam::A, Cam::B]),
@@ -1317,6 +1338,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                       seen: Vec<(Cam, String)>,
                       mut use_id: Option<String>,
                       mut use_name: Option<String>,
+                      mut use_cam: Option<Cam>,
                       show: bool,
                       saved: Vec<(String, StoredEntry)>,
                       hist: Vec<(Vec<String>, Choice, Cam)>|
@@ -1356,6 +1378,9 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                use_cam = use_id
+                    .as_deref()
+                    .and_then(|u| match_cam(u, &devs).map(|(_, c)| c));
             }
             State {
                 at,
@@ -1363,6 +1388,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                 seen: seen_set.into_iter().collect(),
                 use_id,
                 use_name,
+                use_cam,
                 show,
                 saved,
                 hist,
@@ -1375,6 +1401,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
             seen: Vec::new(),
             use_id: None,
             use_name: None,
+            use_cam: None,
             show: false,
             saved: Vec::new(),
             hist: Vec::new(),
@@ -1403,6 +1430,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                                 s.seen.clone(),
                                 s.use_id.clone(),
                                 s.use_name.clone(),
+                                s.use_cam,
                                 s.show,
                                 s.saved.clone(),
                                 s.hist.clone(),
@@ -1421,6 +1449,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                                         s.seen.clone(),
                                         s.use_id.clone(),
                                         s.use_name.clone(),
+                                        s.use_cam,
                                         s.show,
                                         s.saved.clone(),
                                         s.hist.clone(),
@@ -1439,6 +1468,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                         Vec::new(),
                         s.use_id.clone(),
                         s.use_name.clone(),
+                        s.use_cam,
                         false,
                         s.saved.clone(),
                         s.hist.clone(),
@@ -1456,6 +1486,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                             s.seen.clone(),
                             s.use_id.clone(),
                             s.use_name.clone(),
+                            s.use_cam,
                             !s.show,
                             s.saved.clone(),
                             s.hist.clone(),
@@ -1471,6 +1502,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                                 State {
                                     use_id: Some(d.id.clone()),
                                     use_name: Some(d.name.clone()),
+                                    use_cam: Some(*c),
                                     ..s.clone()
                                 },
                             ));
@@ -1511,12 +1543,21 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                     transitions += 1;
                     if let Some(u) = t.use_id.as_deref() {
                         let t_devs = listing(os, &cams, &t.at, t.solo, &t.seen);
-                        if let Some((_, cam)) = match_cam(u, &t_devs) {
+                        // Check while listed, AND during a show even while the
+                        // camera in use is unplugged (layout change mid-show).
+                        let active_cam = match_cam(u, &t_devs)
+                            .map(|(_, c)| c)
+                            .or_else(|| t.show.then_some(t.use_cam).flatten());
+                        if let Some(cam) = active_cam {
                             let t_dev_vec: Vec<Device> =
                                 t_devs.iter().map(|(d, _)| d.clone()).collect();
                             let bgs_json = saved_to_json(&t.saved);
-                            let resolved =
-                                read_camera_background(Some(u), &t_dev_vec, bgs_json.as_ref());
+                            let resolved = read_camera_background(
+                                Some(u),
+                                t.use_name.as_deref(),
+                                &t_dev_vec,
+                                bgs_json.as_ref(),
+                            );
 
                             // Protocol strictness: any Effect or CoveredOff from Read
                             // must parse into videorc_protocol::CameraBackground
@@ -1545,7 +1586,13 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                             let settings = StudioSettings::load(Some(&Value::String(
                                 Value::Object(doc).to_string(),
                             )));
-                            let out = camera_output_layout(&layout, Some(u), &settings, &t_dev_vec);
+                            let out = camera_output_layout(
+                                &layout,
+                                Some(u),
+                                t.use_name.as_deref(),
+                                &settings,
+                                &t_dev_vec,
+                            );
                             let out_is_blur = out.get("cameraBackground").is_some();
                             assert_eq!(
                                 out_is_blur,
@@ -1927,7 +1974,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
     assert_eq!(
         snap.settings
             .studio
-            .camera_background(Some(T1), &snap.sources.devices.devices)
+            .camera_background(Some(T1), None, &snap.sources.devices.devices)
             .unwrap()["mode"],
         json!("blur")
     );
@@ -2084,7 +2131,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
     assert_eq!(
         snap.settings
             .studio
-            .camera_background(Some(C920_BY_ID), &snap.sources.devices.devices)
+            .camera_background(Some(C920_BY_ID), None, &snap.sources.devices.devices)
             .unwrap()["mode"],
         json!("off")
     );

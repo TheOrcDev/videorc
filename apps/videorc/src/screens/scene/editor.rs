@@ -609,9 +609,14 @@ impl EditorModel {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_string);
+        let camera_name = capture_sources
+            .get("cameraName")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
         let camera_background = state.background_draft.shown(
             snapshot.settings.studio.get("cameraBackgrounds"),
             camera_id.as_deref(),
+            camera_name,
             &snapshot.sources.devices.devices,
         );
         let background_view = (inspector.kind == InspectorKind::Camera).then(|| {

@@ -79,7 +79,8 @@ export function idleCommitOutput(
         commit.params.layout,
         commit.params.sources.cameraId,
         settings,
-        devices
+        devices,
+        commit.params.sources.cameraName
       )
     }
   }

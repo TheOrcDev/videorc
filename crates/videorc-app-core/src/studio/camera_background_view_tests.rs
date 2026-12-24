@@ -325,14 +325,14 @@ fn the_stage_line_says_what_viewers_see_while_the_cover_stands_in() {
 fn the_selected_cameras_background_or_off_with_strong_blur_ready() {
     let backgrounds = json!({"camera-a": {"mode": "blue"}});
     assert_eq!(
-        background_for(Some(&backgrounds), Some("camera-a"), &[])["mode"],
+        background_for(Some(&backgrounds), Some("camera-a"), None, &[])["mode"],
         "blue"
     );
     assert_eq!(
-        background_for(Some(&backgrounds), Some("camera-b"), &[]),
+        background_for(Some(&backgrounds), Some("camera-b"), None, &[]),
         off()
     );
-    assert_eq!(background_for(None, None, &[]), off());
+    assert_eq!(background_for(None, None, None, &[]), off());
     assert_eq!(
         key_of(&off()),
         json!({"similarityPct": 40, "smoothnessPct": 8, "spillPct": 10})
@@ -394,11 +394,11 @@ fn a_draft_shows_for_its_camera_and_a_stale_drop_commits_nothing() {
     let dragged = with(json!({"mode": "blur", "blurPct": 40}));
     draft.hold(Some("camera-a"), dragged.clone());
     assert_eq!(
-        draft.shown(Some(&backgrounds), Some("camera-a"), &[]),
+        draft.shown(Some(&backgrounds), Some("camera-a"), None, &[]),
         dragged
     );
     assert_eq!(
-        draft.shown(Some(&backgrounds), Some("camera-b"), &[]),
+        draft.shown(Some(&backgrounds), Some("camera-b"), None, &[]),
         off()
     );
     assert_eq!(draft.commit(Some("camera-b"), dragged.clone()), None);

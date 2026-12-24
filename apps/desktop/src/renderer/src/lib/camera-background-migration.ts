@@ -73,6 +73,7 @@ export function migrateCameraBackgrounds(input: {
   cameraBackgrounds: Record<string, StoredCameraBackground> | undefined
   cameraBackgroundMigration: number | undefined
   cameraId: string | undefined
+  cameraName?: string
   devices: readonly Device[]
   scenes: readonly CameraBackgroundMigrationScene[]
   onStreamId: string | null | undefined
@@ -100,7 +101,12 @@ export function migrateCameraBackgrounds(input: {
     (onStream ? keyedLayout(onStream) : undefined) ??
     input.scenes.map(keyedLayout).find((layout) => layout !== undefined)
   if (!keyed) {
-    const resolved = readCameraBackground(input.cameraId, input.devices, backgrounds)
+    const resolved = readCameraBackground(
+      input.cameraId,
+      input.devices,
+      backgrounds,
+      input.cameraName
+    )
     if (
       input.cameraId &&
       resolved.kind === 'effect' &&
@@ -116,7 +122,12 @@ export function migrateCameraBackgrounds(input: {
     return result(backgrounds)
   }
   if (!input.cameraId) return null
-  const resolved = readCameraBackground(input.cameraId, input.devices, backgrounds)
+  const resolved = readCameraBackground(
+    input.cameraId,
+    input.devices,
+    backgrounds,
+    input.cameraName
+  )
   if (
     resolved.kind === 'effect' &&
     resolved.background.mode !== 'green' &&
@@ -155,12 +166,14 @@ export function migratedSettings<
   cameraId: string | undefined,
   devices: readonly Device[],
   scenes: readonly CameraBackgroundMigrationScene[],
-  onStreamId: string | null | undefined
+  onStreamId: string | null | undefined,
+  cameraName?: string
 ): S {
   const migrated = migrateCameraBackgrounds({
     cameraBackgrounds: settings.cameraBackgrounds,
     cameraBackgroundMigration: settings.cameraBackgroundMigration,
     cameraId,
+    cameraName,
     devices,
     scenes,
     onStreamId

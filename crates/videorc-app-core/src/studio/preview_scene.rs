@@ -132,6 +132,7 @@ pub fn camera_look_layout(
 pub fn camera_output_layout(
     layout: &LayoutSettings,
     camera_id: Option<&str>,
+    camera_name: Option<&str>,
     studio: &StudioSettings,
     devices: &[videorc_protocol::Device],
 ) -> LayoutSettings {
@@ -139,7 +140,13 @@ pub fn camera_output_layout(
     serde_json::to_value(&looked)
         .ok()
         .map(|layout| {
-            super::camera_background::camera_output_layout(&layout, camera_id, studio, devices)
+            super::camera_background::camera_output_layout(
+                &layout,
+                camera_id,
+                camera_name,
+                studio,
+                devices,
+            )
         })
         .and_then(|layout| serde_json::from_value(layout).ok())
         .unwrap_or(looked)
@@ -163,6 +170,7 @@ pub fn studio_scene_params(
     let layout = camera_output_layout(
         &capture.layout,
         capture.sources.camera_id.as_deref(),
+        capture.camera_name.as_deref(),
         studio,
         devices,
     );

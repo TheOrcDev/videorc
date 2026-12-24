@@ -1332,6 +1332,7 @@ impl<B: StudioBackend> Studio<B> {
         let layout = super::camera_background::camera_output_layout(
             &layout,
             string(sources.get("cameraId")),
+            string(sources.get("cameraName")),
             &studio,
             &devices,
         );
@@ -2309,9 +2310,13 @@ impl<B: StudioBackend> Studio<B> {
                 ));
                 return false;
             }
+            let camera_name = string(inner.capture.config["sources"].get("cameraName"))
+                .filter(|name| !name.is_empty())
+                .map(str::to_string);
             super::camera_background::camera_output_layout(
                 &inner.capture.config["layout"],
                 Some(&camera),
+                camera_name.as_deref(),
                 &settings,
                 &inner.sources.devices.devices,
             )
@@ -2347,9 +2352,12 @@ impl<B: StudioBackend> Studio<B> {
                 state.library.scenes.iter().map(Into::into).collect();
             let camera =
                 string(inner.capture.config["sources"].get("cameraId")).filter(|id| !id.is_empty());
+            let camera_name = string(inner.capture.config["sources"].get("cameraName"))
+                .filter(|name| !name.is_empty());
             let Some(next) = super::camera_background_migration::migrated_settings(
                 &settings,
                 camera,
+                camera_name,
                 &inner.sources.devices.devices,
                 &scenes,
                 inner.scenes.on_stream.as_deref(),

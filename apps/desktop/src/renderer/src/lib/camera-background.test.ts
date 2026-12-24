@@ -754,6 +754,74 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
     expect(cameraOutputLayout(layout, brio, resolvedLook, brioDevice).cameraLook).toBeUndefined()
   })
 
+  it('keeps a name-matched blur on an unplugged camera during a mid-show layout change', () => {
+    const portA = 'camera:avfoundation-native:0x1100000012345678'
+    const portB = 'camera:avfoundation-native:0x1200000012345678'
+    const saved = saveCameraBackground(undefined, [cam(portA, 'USB Camera')], portA, blur)
+    const stored = { cameraBackgrounds: saved, cameraBackgroundMigration: 1 }
+
+    // Moved to port B (new id): blur comes from the name match.
+    expect(
+      cameraOutputLayout(layout, portB, stored, [cam(portB, 'USB Camera')], 'USB Camera')
+        .cameraBackground
+    ).toStrictEqual(blur)
+    // Unplugged during a show (empty device list): saved sources.cameraName keeps blur.
+    expect(
+      cameraOutputLayout(layout, portB, stored, [], 'USB Camera').cameraBackground
+    ).toStrictEqual(blur)
+    // When the camera IS listed, the device's own name overrides a stale cameraName.
+    expect(
+      cameraOutputLayout(layout, portB, stored, [cam(portB, 'Logitech BRIO')], 'USB Camera')
+        .cameraBackground
+    ).toBeUndefined()
+  })
+
+  it('never spreads green or blue screens across identical cameras', () => {
+    for (const [one, two] of [
+      [
+        'camera:windows-dshow:43616d~1111111111111111',
+        'camera:windows-dshow:43616d~2222222222222222'
+      ],
+      ['camera:avfoundation-native:01', 'camera:avfoundation-native:02']
+    ] as const) {
+      const devices = [cam(one, 'Cam (1)'), cam(two, 'Cam (2)')]
+      for (const screen of ['green', 'blue'] as const) {
+        const saved = saveCameraBackground(undefined, devices, two, {
+          ...DEFAULT_CAMERA_BACKGROUND,
+          mode: screen
+        })
+        expect(saved?.['camera:windows-dshow:43616d']).toBeUndefined()
+        expect(readCameraBackground(one, devices, saved)).toStrictEqual({ kind: 'nothing-saved' })
+        expect(readCameraBackground(two, devices, saved)).toMatchObject({
+          kind: 'effect',
+          background: { mode: screen }
+        })
+
+        // Twin 1 explicitly set to Off; Twin 2 sets green/blue -> Twin 1 stays covered-off.
+        const offFirst = saveCameraBackground(undefined, devices, one, off)
+        const afterTwo = saveCameraBackground(offFirst, devices, two, {
+          ...DEFAULT_CAMERA_BACKGROUND,
+          mode: screen
+        })
+        expect(readCameraBackground(one, devices, afterTwo).kind).toBe('covered-off')
+        expect(readCameraBackground(two, devices, afterTwo)).toMatchObject({
+          kind: 'effect',
+          background: { mode: screen }
+        })
+
+        // Picking green/blue on Twin 1 itself clears Twin 1's own Off so it takes effect.
+        const onOne = saveCameraBackground(offFirst, devices, one, {
+          ...DEFAULT_CAMERA_BACKGROUND,
+          mode: screen
+        })
+        expect(readCameraBackground(one, devices, onOne)).toMatchObject({
+          kind: 'effect',
+          background: { mode: screen }
+        })
+      }
+    }
+  })
+
   it('exhaustive BFS: two identical cameras never go out plain after a blur unless covered by Off', () => {
     const LIN_BY_ID_X = 'camera:linux-v4l2:2f6465762f76346c2f62792d69642f6272696f'
     type Os = 'win' | 'lin'
@@ -766,6 +834,7 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
       seen: Array<[Cam, string]>
       useId: string | null
       useName: string | null
+      useCam: Cam | null
       show: boolean
       saved: Record<string, StoredCameraBackground> | undefined
       hist: HistoryEntry[]
@@ -845,10 +914,13 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
               return [k, e.mode, e.cameraName ?? null, e.coversIds ?? null]
             })
         : null
-      return JSON.stringify([s.at, s.solo, s.seen, s.useId, s.show, savedEntries, s.hist])
+      return JSON.stringify([s.at, s.solo, s.seen, s.useId, s.useCam, s.show, savedEntries, s.hist])
     }
 
-    const depth = Number(process.env.VIDEORC_BLUR_BFS_DEPTH ?? 6)
+    // Depth 7 catches deliberate rule breaks ("any Off counts", "no match by name")
+    // in under a second; 8 is the maximum (at 9 the model reaches a case the app
+    // cannot tell apart: Off pressed on an identical camera in the same place).
+    const depth = Number(process.env.VIDEORC_BLUR_BFS_DEPTH ?? 7)
 
     for (const [os, cams] of [
       ['win', ['A', 'B'] as readonly Cam[]],
@@ -860,6 +932,7 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
         seenIn: ReadonlyArray<[Cam, string]>,
         useIdIn: string | null,
         useNameIn: string | null,
+        useCamIn: Cam | null,
         show: boolean,
         saved: Record<string, StoredCameraBackground> | undefined,
         hist: HistoryEntry[]
@@ -879,6 +952,7 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
 
         let useId = useIdIn
         let useName = useNameIn
+        let useCam = useCamIn
         if (useId && !show) {
           const next = reconcileSourceSelection(
             { cameraId: useId, cameraName: useName ?? undefined, captureOff: true },
@@ -886,8 +960,9 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
           )
           useId = next.cameraId || null
           useName = next.cameraName || null
+          useCam = useId ? (matchCam(useId, devs)?.cam ?? null) : null
         }
-        return { at, solo, seen, useId, useName, show, saved, hist }
+        return { at, solo, seen, useId, useName, useCam, show, saved, hist }
       }
 
       const start: State = {
@@ -896,6 +971,7 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
         seen: [],
         useId: null,
         useName: null,
+        useCam: null,
         show: false,
         saved: undefined,
         hist: []
@@ -918,7 +994,17 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
               nextAt[k] = 0
               candidates.push({
                 name: `unplug ${c}`,
-                next: settle(nextAt, s.solo, s.seen, s.useId, s.useName, s.show, s.saved, s.hist)
+                next: settle(
+                  nextAt,
+                  s.solo,
+                  s.seen,
+                  s.useId,
+                  s.useName,
+                  s.useCam,
+                  s.show,
+                  s.saved,
+                  s.hist
+                )
               })
             } else {
               for (const p of [1, 2]) {
@@ -933,6 +1019,7 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
                       s.seen,
                       s.useId,
                       s.useName,
+                      s.useCam,
                       s.show,
                       s.saved,
                       s.hist
@@ -945,13 +1032,23 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
 
           candidates.push({
             name: 'restart',
-            next: settle([...s.at], null, [], s.useId, s.useName, false, s.saved, s.hist)
+            next: settle([...s.at], null, [], s.useId, s.useName, s.useCam, false, s.saved, s.hist)
           })
 
           if (s.useId && matchCam(s.useId, devs)) {
             candidates.push({
               name: s.show ? 'end show' : 'start show',
-              next: settle([...s.at], s.solo, s.seen, s.useId, s.useName, !s.show, s.saved, s.hist)
+              next: settle(
+                [...s.at],
+                s.solo,
+                s.seen,
+                s.useId,
+                s.useName,
+                s.useCam,
+                !s.show,
+                s.saved,
+                s.hist
+              )
             })
           }
 
@@ -960,7 +1057,7 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
               if (s.useId !== device.id) {
                 candidates.push({
                   name: `pick ${device.id} (${c})`,
-                  next: { ...s, useId: device.id, useName: device.name }
+                  next: { ...s, useId: device.id, useName: device.name, useCam: c }
                 })
               }
             }
@@ -998,10 +1095,17 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
             transitions += 1
             if (t.useId) {
               const tDevs = listing(os, cams, t.at, t.solo, t.seen)
-              const matched = matchCam(t.useId, tDevs)
-              if (matched) {
+              // Check while listed, AND during a show even while the camera in
+              // use is unplugged (layout change mid-show).
+              const activeCam = matchCam(t.useId, tDevs)?.cam ?? (t.show ? t.useCam : null)
+              if (activeCam) {
                 const tDevList = tDevs.map((d) => d.device)
-                const resolved = readCameraBackground(t.useId, tDevList, t.saved)
+                const resolved = readCameraBackground(
+                  t.useId,
+                  tDevList,
+                  t.saved,
+                  t.useName ?? undefined
+                )
 
                 if (resolved.kind !== 'nothing-saved') {
                   expect(resolved.background).not.toHaveProperty('cameraName')
@@ -1012,7 +1116,8 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
                   layout,
                   t.useId,
                   { cameraBackgrounds: t.saved, cameraBackgroundMigration: 1 },
-                  tDevList
+                  tDevList,
+                  t.useName ?? undefined
                 )
                 const outIsBlur = out.cameraBackground !== undefined
                 expect(outIsBlur).toBe(resolved.kind === 'effect')
@@ -1027,7 +1132,7 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
 
                 if (!outIsBlur) {
                   const curS = new Set(idsOf(os, t.useId, tDevs))
-                  const mine = t.hist.filter((h) => h.cam === matched.cam)
+                  const mine = t.hist.filter((h) => h.cam === activeCam)
                   const same = t.hist.filter((h) => {
                     const hs = new Set(h.ids)
                     return [...curS].every((id) => hs.has(id))
@@ -1054,7 +1159,7 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
                   }
                   for (let idx = 0; idx < t.hist.length; idx++) {
                     const h = t.hist[idx]!
-                    if (h.mode !== 'blur' || modelName(h.cam) !== modelName(matched.cam)) continue
+                    if (h.mode !== 'blur' || modelName(h.cam) !== modelName(activeCam)) continue
                     const bSet = new Set(h.ids)
                     const shared = [...curS].filter((id) => bSet.has(id))
                     if (!shared.length) continue

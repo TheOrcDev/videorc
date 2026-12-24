@@ -216,23 +216,33 @@ function matchedCamera(cameraId: string, devices: readonly Device[]): Device | u
   return byAlt.length === 1 ? byAlt[0] : undefined
 }
 
+function isPrivacyEffectMode(mode: CameraBackgroundMode): boolean {
+  return mode === 'blur' || mode === 'image' || mode === 'video' || mode === 'cutout'
+}
+
 function cameraIdentity(
   cameraId: string,
+  cameraName: string | undefined,
   devices: readonly Device[]
-): { ids: string[]; baseName: string | undefined } {
-  const idSet = new Set<string>([cameraId])
+): { ownIds: string[]; allIds: string[]; baseName: string | undefined } {
+  const ownSet = new Set<string>([cameraId])
   const device = matchedCamera(cameraId, devices)
   if (device) {
-    idSet.add(device.id)
-    if (device.alternateId) idSet.add(device.alternateId)
+    ownSet.add(device.id)
+    if (device.alternateId) ownSet.add(device.alternateId)
   }
-  for (const id of [...idSet]) {
+  const allSet = new Set<string>(ownSet)
+  for (const id of [...allSet]) {
     const lone = windowsDshowLoneId(id)
-    if (lone) idSet.add(lone)
+    if (lone) allSet.add(lone)
   }
-  const rawName = device?.name ?? decodeWindowsDshowCameraName(cameraId)
+  // Use the saved selection's `cameraName` only when the camera is not listed
+  // in `devices` (for example unplugged during a show), never overriding a
+  // listed device's own name.
+  const rawName =
+    device?.name ?? (cameraName?.trim() || undefined) ?? decodeWindowsDshowCameraName(cameraId)
   const baseName = rawName ? cameraBaseName(rawName) || undefined : undefined
-  return { ids: [...idSet].sort(), baseName }
+  return { ownIds: [...ownSet].sort(), allIds: [...allSet].sort(), baseName }
 }
 
 function storedCoveredIds(key: string, stored: StoredCameraBackground): Set<string> {
@@ -245,45 +255,66 @@ function storedCoveredIds(key: string, stored: StoredCameraBackground): Set<stri
 /**
  * Plan 279 M1: reads a camera's background under the fail-closed rule.
  *
- * A camera goes out plain only if one saved Off under one of its current ids
- * covers every id it has now, or if no active effect is saved under any of its
- * ids or for any camera of the same base name. An Off that does not cover
- * every id the camera has now returns `nothing-saved` when no active effect is
- * found, never `covered-off`.
+ * - Privacy effects (`blur`, `image`, `video`, `cutout`) go out plain only if
+ *   one saved Off under one of the camera's current ids covers every id it has
+ *   now, or if no privacy effect is saved under any of its ids or for any
+ *   camera of the same base name.
+ * - Green and blue screens never spread to other cameras: they match only the
+ *   camera's own ids (`cameraId` and the matched device's `id`/`alternateId`),
+ *   never a Windows twin's lone prefix or another camera by name.
+ * - `cameraName` (from `sources.cameraName`) is used only when the camera is
+ *   not listed in `devices` (for example unplugged mid-show), so a layout
+ *   change while unplugged never drops a blur matched by name.
+ * - An Off that does not cover every id the camera has now returns
+ *   `nothing-saved` when no active effect is found, never `covered-off`.
  */
 export function readCameraBackground(
   cameraId: string | undefined,
   devices: readonly Device[],
-  backgrounds: Record<string, StoredCameraBackground> | undefined
+  backgrounds: Record<string, StoredCameraBackground> | undefined,
+  cameraName?: string
 ): ResolvedCameraBackground {
   if (!cameraId || !backgrounds) return { kind: 'nothing-saved' }
-  const { ids, baseName: deviceBaseName } = cameraIdentity(cameraId, devices)
+  const { ownIds, allIds, baseName: deviceBaseName } = cameraIdentity(cameraId, cameraName, devices)
+  const ownSet = new Set(ownIds)
   const storedName =
     typeof backgrounds[cameraId]?.cameraName === 'string'
       ? cameraBaseName(backgrounds[cameraId].cameraName) || undefined
       : undefined
   const baseName = deviceBaseName ?? storedName
-  const orderedIds = [cameraId, ...ids.filter((id) => id !== cameraId)]
+  const orderedAll = [cameraId, ...allIds.filter((id) => id !== cameraId)]
+  const orderedOwn = [cameraId, ...ownIds.filter((id) => id !== cameraId)]
 
-  for (const id of orderedIds) {
+  for (const id of orderedAll) {
     const stored = normalizeStoredCameraBackground(backgrounds[id])
     if (!stored || stored.mode !== 'off') continue
     const covered = storedCoveredIds(id, stored)
-    if (ids.every((need) => covered.has(need))) {
+    if (allIds.every((need) => covered.has(need))) {
       const plain = normalizeCameraBackground(stored)
       if (plain) return { kind: 'covered-off', background: plain }
     }
   }
 
-  for (const id of orderedIds) {
+  // Own ids (`cameraId` first, then matched device's `id`/`alternateId`):
+  // any active mode (privacy effect OR green/blue screen) counts.
+  for (const id of orderedOwn) {
     const plain = normalizeCameraBackground(backgrounds[id])
     if (plain && plain.mode !== 'off') return { kind: 'effect', background: plain }
   }
 
+  // Remaining ids (Windows lone prefix before `~` when not in `ownIds`):
+  // privacy effects only; green/blue screens never spread across twins.
+  for (const id of orderedAll) {
+    if (ownSet.has(id)) continue
+    const plain = normalizeCameraBackground(backgrounds[id])
+    if (plain && isPrivacyEffectMode(plain.mode)) return { kind: 'effect', background: plain }
+  }
+
+  // Same base name: privacy effects only; green/blue screens never spread.
   if (baseName) {
     for (const key of Object.keys(backgrounds).sort()) {
       const stored = normalizeStoredCameraBackground(backgrounds[key])
-      if (!stored || stored.mode === 'off') continue
+      if (!stored || !isPrivacyEffectMode(stored.mode)) continue
       const entryBase = stored.cameraName ? cameraBaseName(stored.cameraName) : undefined
       if (entryBase === baseName) {
         const plain = normalizeCameraBackground(stored)
@@ -298,9 +329,14 @@ export function readCameraBackground(
 /**
  * Plan 279 M1: saves a camera's background choice under the fail-closed rule.
  *
- * - Choosing an active effect (`mode !== 'off'`) writes it under every id the
- *   camera has now (with `cameraName`) and removes those ids from `coversIds`
- *   on every saved `off` entry.
+ * - Choosing a privacy effect (`blur`, `image`, `video`, `cutout`) writes it
+ *   under every id the camera has now (including a Windows twin's lone prefix,
+ *   with `cameraName`) and removes those ids from `coversIds` on every saved
+ *   `off` entry.
+ * - Choosing a screen key (`green`, `blue`) writes it under the camera's own
+ *   ids only (`cameraId` and its matched device's `id`/`alternateId`, never
+ *   under the prefix before `~`) and removes only those own ids from every
+ *   saved `off` entry, so it never spreads to or invalidates another twin.
  * - Choosing `off` writes it under `cameraId` only (with `cameraName` and
  *   `coversIds` covering all of the camera's current ids) and leaves every
  *   other entry alone.
@@ -317,21 +353,22 @@ export function saveCameraBackground(
   const next: Record<string, StoredCameraBackground> = {
     ...(normalizeCameraBackgrounds(backgrounds) ?? {})
   }
-  const { ids, baseName } = cameraIdentity(cameraId, devices)
-  const idSet = new Set(ids)
+  const { ownIds, allIds, baseName } = cameraIdentity(cameraId, undefined, devices)
 
   if (plain.mode === 'off') {
     next[cameraId] = {
       ...plain,
       ...(baseName ? { cameraName: baseName } : {}),
-      coversIds: ids
+      coversIds: allIds
     }
   } else {
+    const targetIds = isPrivacyEffectMode(plain.mode) ? allIds : ownIds
+    const targetSet = new Set(targetIds)
     for (const [key, entry] of Object.entries(next)) {
-      if (idSet.has(key) || entry.mode !== 'off') continue
+      if (targetSet.has(key) || entry.mode !== 'off') continue
       const covered = storedCoveredIds(key, entry)
-      if (ids.some((id) => covered.has(id))) {
-        for (const id of ids) covered.delete(id)
+      if (targetIds.some((id) => covered.has(id))) {
+        for (const id of targetIds) covered.delete(id)
         next[key] = { ...entry, coversIds: [...covered].sort() }
       }
     }
@@ -339,7 +376,7 @@ export function saveCameraBackground(
       ...plain,
       ...(baseName ? { cameraName: baseName } : {})
     }
-    for (const id of ids) {
+    for (const id of targetIds) {
       next[id] = { ...stored }
     }
   }
@@ -355,9 +392,10 @@ export function saveCameraBackground(
 export function cameraBackgroundForRoom(
   cameraId: string | undefined,
   devices: readonly Device[],
-  backgrounds: Record<string, StoredCameraBackground> | undefined
+  backgrounds: Record<string, StoredCameraBackground> | undefined,
+  cameraName?: string
 ): CameraBackground | null {
-  const resolved = readCameraBackground(cameraId, devices, backgrounds)
+  const resolved = readCameraBackground(cameraId, devices, backgrounds, cameraName)
   return resolved.kind === 'nothing-saved' ? null : resolved.background
 }
 
@@ -401,10 +439,11 @@ export function cameraBackgroundLayout(
   cameraId: string | undefined,
   backgrounds: Record<string, StoredCameraBackground> | undefined,
   devices: readonly Device[],
-  keyFromCamera = false
+  keyFromCamera = false,
+  cameraName?: string
 ): LayoutSettings {
   const { cameraBackground: _previous, ...rest } = layout
-  const resolved = readCameraBackground(cameraId, devices, backgrounds)
+  const resolved = readCameraBackground(cameraId, devices, backgrounds, cameraName)
   const cameraBackground = resolved.kind === 'nothing-saved' ? undefined : resolved.background
   const base = keyFromCamera ? cameraKeyLayout(rest, cameraBackground) : rest
   return cameraBackground && cameraBackground.mode !== 'off' ? { ...base, cameraBackground } : base
@@ -423,14 +462,16 @@ export function cameraOutputLayout(
     cameraBackgrounds?: Record<string, StoredCameraBackground>
     cameraBackgroundMigration?: number
   },
-  devices: readonly Device[]
+  devices: readonly Device[],
+  cameraName?: string
 ): LayoutSettings {
   return cameraBackgroundLayout(
     cameraLookLayout(layout, cameraId, settings.cameraLooks),
     cameraId,
     settings.cameraBackgrounds,
     devices,
-    cameraBackgroundMigrated(settings.cameraBackgroundMigration)
+    cameraBackgroundMigrated(settings.cameraBackgroundMigration),
+    cameraName
   )
 }
 

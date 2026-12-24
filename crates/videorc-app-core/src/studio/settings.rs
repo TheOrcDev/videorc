@@ -545,9 +545,15 @@ impl StudioSettings {
     pub fn camera_background(
         &self,
         camera_id: Option<&str>,
+        camera_name: Option<&str>,
         devices: &[videorc_protocol::Device],
     ) -> Option<Value> {
-        match read_camera_background(camera_id, devices, self.field("cameraBackgrounds")) {
+        match read_camera_background(
+            camera_id,
+            camera_name,
+            devices,
+            self.field("cameraBackgrounds"),
+        ) {
             ResolvedCameraBackground::Effect(bg) | ResolvedCameraBackground::CoveredOff(bg) => {
                 Some(bg)
             }
@@ -999,11 +1005,11 @@ mod tests {
             r#"{"cameraBackgrounds":{"cam":{"mode":"blur","blurPct":30}},"cameraBackgroundMigration":1,"quietWhileLive":false}"#
         )));
         assert_eq!(
-            settings.camera_background(Some("cam"), &[]),
+            settings.camera_background(Some("cam"), None, &[]),
             Some(json!({"mode": "blur", "blurPct": 30, "edges": "balanced"}))
         );
-        assert_eq!(settings.camera_background(Some("other"), &[]), None);
-        assert_eq!(settings.camera_background(None, &[]), None);
+        assert_eq!(settings.camera_background(Some("other"), None, &[]), None);
+        assert_eq!(settings.camera_background(None, None, &[]), None);
         assert!(settings.camera_background_migrated());
         let defaults = StudioSettings::default();
         assert!(!defaults.camera_background_migrated());

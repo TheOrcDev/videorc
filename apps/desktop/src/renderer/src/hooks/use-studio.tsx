@@ -3528,7 +3528,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           },
           deviceList.devices
         ),
-        deviceList.devices
+        deviceList.devices,
+        storedCaptureConfig.sources.cameraName
       )
     }),
     [
@@ -5529,7 +5530,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
             migrationCameraId,
             deviceListRef.current.devices,
             migrationScenes,
-            activeSavedSceneId
+            activeSavedSceneId,
+            captureConfigRef.current.sources.cameraName
           )
         )
     )
@@ -11547,7 +11549,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
             layout,
             requestedSources.cameraId,
             withCameraAliasesResolved(settingsRef.current, deviceListRef.current.devices),
-            deviceListRef.current.devices
+            deviceListRef.current.devices,
+            requestedSources.cameraName
           )
           const requestedBackground =
             options && 'backgroundOverride' in options
@@ -12002,7 +12005,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           captureConfigRef.current.layout,
           cameraId,
           nextSettings,
-          deviceListRef.current.devices
+          deviceListRef.current.devices,
+          captureConfigRef.current.sources.cameraName
         )
       }
       setSettings((current) => ({ ...current, ...migrated }))
@@ -13236,7 +13240,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           cameraBackgroundForRoom(
             sources.cameraId,
             deviceListRef.current.devices,
-            settingsRef.current.cameraBackgrounds
+            settingsRef.current.cameraBackgrounds,
+            sources.cameraName ?? camera?.name
           )
         )
         setCaptureConfig((current) => ({

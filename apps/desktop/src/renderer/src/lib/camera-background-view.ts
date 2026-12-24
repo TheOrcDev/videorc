@@ -32,9 +32,10 @@ export function cameraBackgroundIsEffect(
 export function cameraBackgroundFor(
   backgrounds: Record<string, StoredCameraBackground> | undefined,
   cameraId: string | undefined,
-  devices: readonly Device[]
+  devices: readonly Device[],
+  cameraName?: string
 ): CameraBackground {
-  const resolved = readCameraBackground(cameraId, devices, backgrounds)
+  const resolved = readCameraBackground(cameraId, devices, backgrounds, cameraName)
   return resolved.kind === 'nothing-saved' ? DEFAULT_CAMERA_BACKGROUND : resolved.background
 }
 

@@ -382,9 +382,10 @@ pub fn is_effect(background: Option<&Value>) -> bool {
 pub fn background_for(
     backgrounds: Option<&Value>,
     camera_id: Option<&str>,
+    camera_name: Option<&str>,
     devices: &[Device],
 ) -> Value {
-    match read_camera_background(camera_id, devices, backgrounds) {
+    match read_camera_background(camera_id, camera_name, devices, backgrounds) {
         ResolvedCameraBackground::Effect(background)
         | ResolvedCameraBackground::CoveredOff(background) => background,
         ResolvedCameraBackground::NothingSaved => default_camera_background(),
@@ -730,11 +731,12 @@ impl BackgroundDraft {
         &self,
         backgrounds: Option<&Value>,
         camera_id: Option<&str>,
+        camera_name: Option<&str>,
         devices: &[Device],
     ) -> Value {
         match &self.0 {
             Some((camera, value)) if Some(camera.as_str()) == camera_id => value.clone(),
-            _ => background_for(backgrounds, camera_id, devices),
+            _ => background_for(backgrounds, camera_id, camera_name, devices),
         }
     }
 

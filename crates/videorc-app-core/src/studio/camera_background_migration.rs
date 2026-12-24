@@ -70,6 +70,7 @@ pub struct MigrationInput<'a> {
     pub camera_backgrounds: Option<&'a Value>,
     pub version: Option<f64>,
     pub camera_id: Option<&'a str>,
+    pub camera_name: Option<&'a str>,
     pub devices: &'a [Device],
     pub scenes: &'a [MigrationScene<'a>],
     pub on_stream_id: Option<&'a str>,
@@ -121,8 +122,12 @@ pub fn migrate_camera_backgrounds(input: &MigrationInput) -> Option<Migration> {
         .or_else(|| input.scenes.iter().find_map(keyed_layout));
     let Some(keyed) = keyed else {
         if let Some(camera) = input.camera_id
-            && let ResolvedCameraBackground::Effect(current) =
-                read_camera_background(Some(camera), input.devices, backgrounds.as_ref())
+            && let ResolvedCameraBackground::Effect(current) = read_camera_background(
+                Some(camera),
+                input.camera_name,
+                input.devices,
+                backgrounds.as_ref(),
+            )
             && matches!(string(current.get("mode")), Some("green" | "blue"))
         {
             let mut off = current;
@@ -133,7 +138,12 @@ pub fn migrate_camera_backgrounds(input: &MigrationInput) -> Option<Migration> {
         return result(backgrounds);
     };
     let camera = input.camera_id?;
-    let current = match read_camera_background(Some(camera), input.devices, backgrounds.as_ref()) {
+    let current = match read_camera_background(
+        Some(camera),
+        input.camera_name,
+        input.devices,
+        backgrounds.as_ref(),
+    ) {
         ResolvedCameraBackground::Effect(current) => {
             if !matches!(string(current.get("mode")), Some("green" | "blue")) {
                 return result(backgrounds);
@@ -175,6 +185,7 @@ pub fn migrate_camera_backgrounds(input: &MigrationInput) -> Option<Migration> {
 pub fn migrated_settings(
     settings: &StudioSettings,
     camera_id: Option<&str>,
+    camera_name: Option<&str>,
     devices: &[Device],
     scenes: &[MigrationScene],
     on_stream_id: Option<&str>,
@@ -183,6 +194,7 @@ pub fn migrated_settings(
         camera_backgrounds: settings.get("cameraBackgrounds"),
         version: finite_number(settings.get("cameraBackgroundMigration")),
         camera_id,
+        camera_name,
         devices,
         scenes,
         on_stream_id,

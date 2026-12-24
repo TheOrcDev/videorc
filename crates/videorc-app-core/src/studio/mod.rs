@@ -1245,6 +1245,7 @@ impl Inner {
             camera_background::camera_output_layout(
                 &view.capture_doc["layout"],
                 view.capture.sources.camera_id.as_deref(),
+                view.capture.camera_name.as_deref(),
                 &view.studio,
                 &self.sources.devices.devices,
             ),
@@ -5268,6 +5269,7 @@ pub fn build_start_params(
     let layout = preview_scene::camera_output_layout(
         &capture.layout,
         capture.sources.camera_id.as_deref(),
+        capture.camera_name.as_deref(),
         studio,
         devices,
     );
