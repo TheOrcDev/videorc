@@ -14562,7 +14562,7 @@ fn compositor_frame_content_captured_at(
     fallback: Instant,
 ) -> Instant {
     camera_frame
-        .map(|frame| frame.captured_at)
+        .map(|frame| frame.content_at())
         .or_else(|| screen_frame.map(|frame| frame.captured_at))
         .unwrap_or(fallback)
 }

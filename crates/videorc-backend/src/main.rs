@@ -50,6 +50,7 @@ mod camera_effect_metal;
 mod camera_fixture;
 mod camera_low_light;
 mod camera_pool;
+mod camera_sync;
 mod camera_system_effect;
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 mod camera_yuyv;

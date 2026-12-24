@@ -2579,6 +2579,9 @@ pub struct ActiveRecording {
     /// Plan 283: held while FFmpeg grabs a Mac's display itself, so the blind
     /// spots outline stays dark.
     _display_grab: Option<crate::compositor::blind_spots::DisplayGrab>,
+    /// Plan 279 M8: held so the cameras' delays stay what the microphone was
+    /// set to match at the start.
+    _camera_clock: Option<Arc<crate::camera_pool::clock::SessionClock>>,
     pub mode: String,
     pub audio_tracks: Vec<AudioTrack>,
     pub pipeline: RecordingPipeline,
@@ -2921,6 +2924,7 @@ pub(crate) fn test_active_recording_stub(session_id: &str) -> ActiveRecording {
         capture_started_fallback: Instant::now(),
         voice_take: None,
         _display_grab: None,
+        _camera_clock: None,
         mode: "record".to_string(),
         audio_tracks: Vec::new(),
         pipeline: RecordingPipeline::new(false, true, &[]),
@@ -5278,6 +5282,17 @@ async fn start_session_with_timeline(
     if state.recording.lock().await.is_some() {
         bail!("A capture session is already running");
     }
+
+    // Plan 279 M8: the cameras' common delay, and the microphone's, from here to
+    // the end of the session. The legacy graph opens its camera itself, so it
+    // has nothing to match.
+    let camera_clock = if compositor_encoder_bridge_ruled_out(&params) {
+        None
+    } else {
+        let clock = state.cameras.start_session_clock(&state).await;
+        clock.move_microphone(&mut params.audio);
+        Some(clock)
+    };
 
     // Linux L1 is a compile/test target only. Fail before creating session
     // state or touching capture devices until the VAAPI + OpenH264 encoder
@@ -8656,6 +8671,7 @@ async fn start_session_with_timeline(
         capture_started_fallback: Instant::now(),
         voice_take: (gate_still_by_design && output_path.is_some()).then(VoiceTakeJoin::default),
         _display_grab: display_grab,
+        _camera_clock: camera_clock,
         mode: mode.to_string(),
         audio_tracks,
         pipeline,
@@ -42975,6 +42991,7 @@ mod tests {
             capture_started_fallback: Instant::now(),
             voice_take: None,
             _display_grab: None,
+            _camera_clock: None,
             mode: "stream".to_string(),
             audio_tracks: Vec::new(),
             pipeline: RecordingPipeline::new(false, true, &[]),
@@ -55435,6 +55452,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             capture_started_fallback: Instant::now(),
             voice_take: None,
             _display_grab: None,
+            _camera_clock: None,
             mode: "record".to_string(),
             audio_tracks: audio_tracks.clone(),
             pipeline: RecordingPipeline::new(true, false, &audio_tracks),

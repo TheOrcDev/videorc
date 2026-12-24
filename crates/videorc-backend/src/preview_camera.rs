@@ -798,23 +798,22 @@ impl PreviewCameraFrameSource {
         self.generation
     }
 
+    /// The camera's frame for an output, now: its newest one, or a little
+    /// earlier on a camera held back to the slowest one (plan 279 M8). The one
+    /// pick every output shares.
     pub fn try_latest_frame_result(
         &self,
     ) -> Result<Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)>, ()> {
-        match self.shared.try_lock() {
-            Ok(guard) => Ok(guard
-                .frame_store
-                .latest()
-                .map(|frame| (frame, self.layout.clone()))),
-            Err(TryLockError::WouldBlock) => Err(()),
-            Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned
-                .into_inner()
-                .frame_store
-                .latest()
-                .map(|frame| (frame, self.layout.clone()))),
-        }
+        let mut guard = match self.shared.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(()),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        let frame = guard.frame_store.on_show();
+        Ok(frame.map(|frame| (frame, self.layout.clone())))
     }
 
+    /// [`Self::try_latest_frame_result`], waiting for the store's lock.
     pub fn latest_frame_blocking(
         &self,
     ) -> Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)> {
@@ -823,8 +822,18 @@ impl PreviewCameraFrameSource {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .frame_store
-            .latest()?;
+            .on_show()?;
         Some((frame, self.layout.clone()))
+    }
+
+    /// The camera's newest frame, held back or not: for a talk-show room, whose
+    /// microphone is not moved to match.
+    pub fn newest_frame_blocking(&self) -> Option<FrameHandle<PreviewCameraPixelFormat>> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .frame_store
+            .latest()
     }
 }
 
@@ -853,6 +862,9 @@ pub struct PreviewCameraShared {
     /// compensation, preventing backward timestamp jumps across callbacks.
     #[cfg(target_os = "macos")]
     last_captured_at: Option<Instant>,
+    /// Plan 279 M8: where a held camera's zero-copy frames wait.
+    #[cfg(target_os = "macos")]
+    held_pictures: Arc<StdMutex<crate::camera_effect_metal::HeldPictures>>,
     /// Ensures the initial CMIO host-PTS alignment log prints once per session.
     #[cfg(target_os = "macos")]
     logged_host_pts_alignment: bool,
@@ -922,6 +934,14 @@ impl PreviewCameraShared {
             frame_store: FrameStore::new_with_surface_backing_tracker(1, tracker),
             ..Self::default()
         }
+    }
+
+    /// The camera's newest frame, once an output has one to show: a camera held
+    /// back (plan 279 M8) that has just opened has none yet, and a cut or a
+    /// session must not take it for ready.
+    fn newest_of_a_shown_camera(&mut self) -> Option<FrameHandle<PreviewCameraPixelFormat>> {
+        self.frame_store.on_show()?;
+        self.frame_store.latest()
     }
 
     /// A frame read from the capture process pipe (Windows dshow, Linux v4l2)
@@ -2025,6 +2045,11 @@ async fn start_registered_preview_camera(
     let shared = Arc::new(StdMutex::new(
         PreviewCameraShared::with_surface_backing_tracker(surface_backing_tracker),
     ));
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .frame_store
+        .set_hold(state.cameras.hold_for(&camera_id));
     // Plan 258 S3: arm before the first frame, so a camera switch, a session
     // start or a relaunch with an effect on starts on the cover (invariant 2).
     apply_camera_background_to_shared(
@@ -3876,14 +3901,28 @@ pub async fn preview_camera_latest_frame_info(state: &AppState) -> Option<Previe
     let frame = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .frame_store
-        .latest()?;
+        .newest_of_a_shown_camera()?;
     Some(PreviewCameraFrameInfo {
         sequence: frame.sequence,
         width: frame.width,
         height: frame.height,
         frame_age_ms: frame.captured_at.elapsed().as_millis() as u64,
     })
+}
+
+/// Plan 279 M8: holds the camera an entry runs back as the pool says.
+pub(crate) async fn hold_camera(state: &AppState, camera: &PreviewCameraSlot) {
+    let slot = camera.lock().await;
+    let Some(active) = slot.active.as_ref() else {
+        return;
+    };
+    let hold = state.cameras.hold_for(&active.camera_id);
+    active
+        .shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .frame_store
+        .set_hold(hold);
 }
 
 pub(crate) fn source_identity_locked(slot: &PreviewCameraRuntime) -> Option<(SourceKey, u64)> {
@@ -9777,7 +9816,7 @@ mod macos {
         let host_pts_seconds = cm_time_seconds(host_pts);
         // Plan 258 S3: read once here so an armed BGRA frame skips the CPU
         // copy; the publish below checks again under the same lock as arming.
-        let effect_armed = {
+        let (effect_armed, held_pictures) = {
             let mut guard = shared
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -9786,7 +9825,11 @@ mod macos {
                 .record_callback_at(callback_started_at);
             guard.capture_timings.record_sample_pts(sample_pts_seconds);
             guard.capture_callback_count = guard.capture_callback_count.saturating_add(1);
-            guard.effect.is_armed()
+            let held = guard.frame_store.is_held();
+            (
+                guard.effect.is_armed(),
+                held.then(|| Arc::clone(&guard.held_pictures)),
+            )
         };
 
         let Some(pixel_buffer) = (unsafe { sample_buffer.image_buffer() }) else {
@@ -9831,9 +9874,18 @@ mod macos {
         let source_zerocopy_enabled = crate::metal_compositor::source_zerocopy_enabled();
         let source_pixel_buffer =
             if source_zerocopy_enabled && pixel_format == kCVPixelFormatType_32BGRA {
-                Some(crate::frame_store::RetainedPixelBuffer::new(
-                    pixel_buffer.clone(),
-                ))
+                match held_pictures {
+                    // The stage takes this frame; the store never gets it.
+                    Some(_) if effect_armed => None,
+                    // Without a copy the frame goes on as bytes.
+                    Some(pictures) => pictures
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .copy(&pixel_buffer),
+                    None => Some(crate::frame_store::RetainedPixelBuffer::new(
+                        pixel_buffer.clone(),
+                    )),
+                }
             } else {
                 None
             };
@@ -9912,6 +9964,8 @@ mod macos {
             guard.last_captured_at,
         );
         guard.last_captured_at = Some(captured_at);
+        let arrival_lag = callback_started_at.saturating_duration_since(captured_at);
+        guard.frame_store.set_arrival_lag(arrival_lag);
         guard.grey_tap.store(captured_at, grey);
         if !guard.logged_host_pts_alignment {
             guard.logged_host_pts_alignment = true;
@@ -10186,7 +10240,8 @@ pub(crate) struct CameraEntryView {
     /// The session's canvas and FFmpeg, to see whether it still fits.
     pub canvas: Option<(VideoSettings, String)>,
     pub unplugged: bool,
-    /// Age of the newest frame, read now rather than at the last poll.
+    /// Age of the newest frame, read now rather than at the last poll. `None`
+    /// until an output has a frame to show.
     pub frame_age: Option<Duration>,
     pub live_for: Option<Duration>,
     pub lent_to_talk_show: bool,
@@ -10207,8 +10262,7 @@ pub(crate) async fn camera_entry_view(camera: &PreviewCameraSlot) -> CameraEntry
             .shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .frame_store
-            .latest()
+            .newest_of_a_shown_camera()
             .map(|frame| frame.captured_at.elapsed())
     });
     CameraEntryView {

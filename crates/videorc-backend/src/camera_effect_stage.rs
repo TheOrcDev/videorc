@@ -878,6 +878,8 @@ pub(crate) fn apply_look(
                     sequence,
                     Instant::now(),
                 );
+                // Nor one that a held camera has not shown yet (plan 279 M8).
+                guard.frame_store.show_latest_now();
             }
             None => {
                 // No pixels to draw a cover from: no frame beats a raw one.
@@ -1810,6 +1812,37 @@ mod tests {
         assert_eq!(fresh.latest_tag(), None);
         fresh.capture();
         assert_eq!(fresh.latest_tag(), Some(COVER));
+    }
+
+    /// Plan 279 M8: a camera held back to the slowest one keeps plain frames
+    /// that no output has shown yet. Turning an effect on forgets them and shows
+    /// the cover on the very next read, not after the delay: a compositor that
+    /// is given nothing keeps drawing the plain frame it has.
+    #[test]
+    fn a_held_camera_shows_the_cover_on_the_read_after_arming() {
+        let mut harness = Harness::new();
+        harness.capture();
+        let shown = |harness: &Harness| {
+            let mut shared = harness.shared.lock().unwrap();
+            shared.frame_store.on_show().unwrap().bytes[3]
+        };
+        let hold = Some(Duration::from_secs(3600));
+        harness.shared.lock().unwrap().frame_store.set_hold(hold);
+        for _ in 0..3 {
+            harness.capture();
+        }
+        assert_eq!(shown(&harness), RAW);
+        harness.apply(CameraBackgroundMode::Blur);
+        assert_ne!(shown(&harness), RAW);
+        // And it stays until a processed frame is old enough itself.
+        harness.capture();
+        harness.segment();
+        assert_eq!(harness.latest_tag(), Some(PROCESSED));
+        let still = shown(&harness);
+        assert!(still != RAW && still != PROCESSED);
+        // Without a delay the processed frame is on show.
+        harness.shared.lock().unwrap().frame_store.set_hold(None);
+        assert_eq!(shown(&harness), PROCESSED);
     }
 
     /// Plan 258 S5: a reader that copied a frame while the stage was off
