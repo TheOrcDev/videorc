@@ -633,9 +633,16 @@ control appears, it is a mirror that edits the same state or a summary that
 links home.
 
 - **Devices**: Sources is the home of every camera, microphone and system
-  audio source, with its gain and level: the camera there is the camera of
-  every scene (plan 231 D9; a scene decides only whether, where and in what
-  shape it shows). The screen belongs to the scene (D2): Sources → Screen is
+  audio source, with its gain and level: with one ready camera, the camera
+  there is the camera of every scene (plan 231 D9; a scene decides only
+  whether, where and in what shape it shows). With two or more (plan 279,
+  owner 2026-12-23) each scene remembers its own camera, Sources → Camera
+  gains the Ready cameras list (a switch and a reason line per camera; it
+  shows once a second camera is connected), the
+  Studio gains the Cameras strip under the Preview (small live pictures, a
+  bright frame and "On stream" on the one viewers see), and the Scene page
+  gains Two cameras and, in Freeform, Add camera. With one camera none of
+  that shows. The screen belongs to the scene (D2): Sources → Screen is
   a mirror that changes the screen of the scene on stream and says so
   ("Shown by “Figma”, the scene on stream. Each scene keeps its own
   screen.", with Open Scenes). The Studio inspector mirrors the few devices

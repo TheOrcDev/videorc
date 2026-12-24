@@ -14,7 +14,9 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 
 use super::agent::AgentIntentOutcome;
-use super::camera_background_view::{ChoiceId, background_for, background_for_choice};
+use super::camera_background_view::{
+    ChoiceId, background_for, background_for_choice, background_limit_line, is_effect,
+};
 use super::{Studio, StudioBackend};
 use crate::editor::inspector::{LookSliders, look_of_sliders, look_sliders};
 
@@ -118,7 +120,7 @@ impl<B: StudioBackend> Studio<B> {
             if let Some(value) = read("saturation") {
                 sliders.saturation = value;
             }
-            if !self.apply_camera_look(look_of_sliders(sliders)).await {
+            if !self.apply_camera_look(None, look_of_sliders(sliders)).await {
                 return AgentIntentOutcome::refused(self.scene_change_failure(copy::FAILED));
             }
             result["look"] = json!({
@@ -165,6 +167,12 @@ impl<B: StudioBackend> Studio<B> {
             &snapshot.sources.devices.devices,
         );
         let next = background_for_choice(&current, &choice);
+        // Plan 279: as many cameras have an effect as this computer can take.
+        if is_effect(Some(&next))
+            && let Some(limit) = self.background_limit(&camera_id).await
+        {
+            return AgentIntentOutcome::refused(background_limit_line(limit));
+        }
         if !self.apply_camera_background(&next).await {
             return AgentIntentOutcome::refused(self.scene_change_failure(copy::BACKGROUND_FAILED));
         }

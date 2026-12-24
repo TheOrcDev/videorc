@@ -1465,6 +1465,12 @@ impl TalkShowRoomHost {
             false,
             &snapshot.capture_exclusion.wanted,
         );
+        videorc_app_core::cameras::ids::say_off_at_start(
+            &mut params.layout,
+            &snapshot.settings.capture.sources,
+            &snapshot.sources.devices.devices,
+            &snapshot.settings.studio,
+        );
         let orientation = if snapshot.settings.capture.layout.layout_preset.is_vertical() {
             SceneOrientation::V
         } else {

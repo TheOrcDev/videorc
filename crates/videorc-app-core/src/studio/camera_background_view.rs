@@ -65,6 +65,27 @@ pub const NO_CAMERA: &str = "Choose a camera first.";
 /// Rooms before S8: the effects are disabled while a room is open.
 pub const ROOM_BACKGROUND_UNAVAILABLE: &str = "Background effects come to rooms in a later update.";
 pub const ROOM_CAMERA_OFF_FOR_BACKGROUND: &str = "Background effects come to rooms in a later update, so your camera is off in the room. Turn off the background effect to show it.";
+/// Plan 279: as many cameras have an effect as this computer can take (two on
+/// a Mac, one elsewhere).
+pub fn background_limit_line(limit: u32) -> &'static str {
+    match limit {
+        1 => "Background effects run on one camera at a time.",
+        2 => "Background effects run on two cameras at a time.",
+        3 => "Background effects run on three cameras at a time.",
+        _ => "Background effects already run on as many cameras as they can.",
+    }
+}
+
+/// Why no effect can be turned on now, whatever the platform: an open room,
+/// or `limit`, set by the backend while this camera can't have one.
+pub fn effects_lock(room_open: bool, limit: Option<u32>) -> Option<&'static str> {
+    if room_open {
+        Some(ROOM_BACKGROUND_UNAVAILABLE)
+    } else {
+        limit.map(background_limit_line)
+    }
+}
+
 /// `COVER_LINE_AFTER_MS`: how long the cover stands in before the Studio says so.
 pub const COVER_LINE_AFTER_MS: u64 = 2000;
 /// `CAMERA_BACKGROUND_KEYWORDS`: what people type for it in ⌘K.
@@ -240,23 +261,20 @@ pub const PICTURE_UNAVAILABLE: &str = "Replace this picture first.";
 
 /// Why Images' "Use as camera background" can't run for `asset_id` now, or
 /// none when it can. The same rules as the picture tiles in the camera's
-/// Background section: a camera first, then the platform's stage, then a
-/// closed room; a picture that already is the pick says so.
+/// Background section: a camera first, then the platform's stage, then
+/// [`effects_lock`]; a picture that already is the pick says so.
 pub fn use_as_camera_background_reason(
     background: &Value,
     asset_id: &str,
     camera_selected: bool,
-    room_open: bool,
+    effects_lock: Option<&'static str>,
     platform: Option<&str>,
 ) -> Option<&'static str> {
     if !camera_selected {
         return Some(NO_CAMERA);
     }
-    if let Some(reason) = platform_reason(platform) {
+    if let Some(reason) = platform_reason(platform).or(effects_lock) {
         return Some(reason);
-    }
-    if room_open {
-        return Some(ROOM_BACKGROUND_UNAVAILABLE);
     }
     (choice_id(background) == Some(ChoiceId::Image(asset_id.to_string())))
         .then_some(ALREADY_CAMERA_BACKGROUND)
@@ -477,19 +495,20 @@ pub fn value_label(background: &Value, images: &[Image]) -> String {
 pub struct ChoicesInput<'a> {
     pub images: &'a [Image],
     pub camera_selected: bool,
-    pub room_open: bool,
+    /// [`effects_lock`].
+    pub effects_lock: Option<&'static str>,
     pub platform: Option<&'a str>,
     pub image_limit: Option<usize>,
 }
 
 /// `cameraBackgroundChoices`: every tile, grouped, with why one can't be
-/// picked now. Effects wait for the platform's stage and for a closed room;
+/// picked now. Effects wait for the platform's stage and for [`effects_lock`];
 /// Off and the two screens always stay. With no camera nothing can be picked.
 pub fn choices(input: &ChoicesInput) -> Vec<Choice> {
     let effect_reason = if !input.camera_selected {
         Some(NO_CAMERA)
     } else {
-        platform_reason(input.platform).or(input.room_open.then_some(ROOM_BACKGROUND_UNAVAILABLE))
+        platform_reason(input.platform).or(input.effects_lock)
     };
     let any_reason = (!input.camera_selected).then_some(NO_CAMERA);
     let images = match input.image_limit {
@@ -808,19 +827,18 @@ pub fn background_section_view(
     background: &Value,
     images: &[Image],
     camera_selected: bool,
-    room_open: bool,
+    effects_lock: Option<&'static str>,
     platform: Option<&str>,
 ) -> BackgroundSectionView {
     let shown_images = images_picked_first(images, string(background.get("assetId")));
     let tiles = choices(&ChoicesInput {
         images: &shown_images,
         camera_selected,
-        room_open,
+        effects_lock,
         platform,
         image_limit: Some(SECTION_IMAGES),
     });
-    let effect_reason =
-        platform_reason(platform).or(room_open.then_some(ROOM_BACKGROUND_UNAVAILABLE));
+    let effect_reason = platform_reason(platform).or(effects_lock);
     let mode = mode(background);
     let screen = matches!(mode, "green" | "blue");
     let key = key_of(background);

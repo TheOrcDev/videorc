@@ -14,18 +14,25 @@ use gpui::{
 };
 use gpui_base::Selectable as _;
 use serde_json::{Map, Value, json};
+use tokio::sync::oneshot;
 use videorc_app_core::StudioSnapshot;
+use videorc_app_core::cameras::copy as cameras_copy;
+use videorc_app_core::cameras::options::{
+    CAMERA_OPTIONS_KEY, other_camera_of, shapes_for_freeform,
+};
 use videorc_app_core::editor::inspector::{InspectorSelection, scene_position_lock_reason};
 use videorc_app_core::editor::stage::{
     HANDLE_GUTTER, banner_id_from_stage_id, overlay_item_from_stage_id,
 };
 use videorc_app_core::editor::stage_copy::{self, LayoutOnlyAction, layout_only_note};
 use videorc_app_core::nav::PageId;
+use videorc_app_core::studio::cameras::cameras_to_add;
 use videorc_app_core::studio::scene_editor::{
     freeform_entry_overrides, layout_orientation, source_override,
 };
 use videorc_app_core::studio::transport::transport_active;
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
+use videorc_kit::dropdown_menu::{DropdownMenu, Menu, MenuItem};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kbd::Kbd;
 use videorc_kit::label::{Label, static_text, static_text_with_id};
@@ -37,6 +44,7 @@ use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
 use videorc_kit::tokens::{radius, text};
 use videorc_preview::lifecycle::WindowMode;
 use videorc_protocol::SceneSourceKind;
+use videorc_protocol::cameras::other_camera_source_id;
 
 use super::editor::{ChipKind, copy};
 use super::model::copy as list_copy;
@@ -211,7 +219,88 @@ impl ScenePage {
                 .border_color(border)
                 .children(stage),
         );
+        if let Some(add) = self.add_camera(cx) {
+            section = section.action(add);
+        }
         section.into_any_element()
+    }
+
+    /// Plan 279 M6: another ready camera onto a Freeform canvas; which one,
+    /// with more than one to add. Nothing when there is none.
+    fn add_camera(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ready = crate::cameras::ready_names(cx);
+        let ids: Vec<String> = ready.iter().map(|(id, _)| id.clone()).collect();
+        let snapshot = self.studio.snapshot();
+        let to_add = cameras_to_add(&snapshot.settings.capture_doc, &ids);
+        let cameras: Vec<(String, String)> = ready
+            .into_iter()
+            .filter(|(id, _)| to_add.contains(id))
+            .collect();
+        let button = Button::new("scene-add-camera")
+            .label(cameras_copy::ADD_CAMERA)
+            .variant(ButtonVariant::Outline)
+            .disabled(self.stage.phase() != StagePhase::Idle);
+        match cameras.as_slice() {
+            [] => None,
+            [(id, _)] => {
+                let id = id.clone();
+                Some(
+                    button
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.add_camera_to_canvas(id.clone(), cx)
+                        }))
+                        .into_any_element(),
+                )
+            }
+            _ => {
+                let page = cx.entity().downgrade();
+                Some(
+                    DropdownMenu::new("scene-add-camera-menu")
+                        .trigger(button)
+                        .menu(move |_, _| {
+                            cameras.iter().fold(Menu::new(), |menu, (id, name)| {
+                                let (page, id) = (page.clone(), id.clone());
+                                menu.item(MenuItem::new(name.clone()).on_select(move |_, cx| {
+                                    let _ = page.update(cx, |page, cx| {
+                                        page.add_camera_to_canvas(id.clone(), cx)
+                                    });
+                                }))
+                            })
+                        })
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    /// The added camera takes the selection, to drag it at once.
+    fn add_camera_to_canvas(&mut self, camera: String, cx: &mut Context<Self>) {
+        let (studio, id) = (self.studio.clone(), camera.clone());
+        let (done, answer) = oneshot::channel();
+        self.run(async move {
+            let _ = done.send(studio.add_camera_to_canvas(&id).await);
+        });
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(true) {
+                return;
+            }
+            let _ = this.update(cx, |page, cx| {
+                let snapshot = page.studio.snapshot();
+                let scene = snapshot.sources.scene.iter();
+                let added = scene
+                    .flat_map(|scene| &scene.sources)
+                    .find(|source| other_camera_of(source) == Some(&camera));
+                let stage_id = added
+                    .map_or_else(
+                        || other_camera_source_id(&camera),
+                        |source| source.id.clone(),
+                    )
+                    .into();
+                page.update_editor(&snapshot, cx);
+                page.select_stage(&stage_id, cx);
+            });
+        })
+        .detach();
     }
 
     /// The stage card under the toolbar: the canvas in its gutter, the
@@ -649,6 +738,20 @@ impl ScenePage {
         let mut patch = Map::new();
         patch.insert("arrangementMode".into(), json!("freeform"));
         patch.insert("sourceTransformOverrides".into(), Value::Object(overrides));
+        let others: Vec<String> = scene
+            .sources
+            .iter()
+            .filter_map(|source| other_camera_of(source).map(str::to_string))
+            .collect();
+        if !others.is_empty() {
+            let mut shaped = layout.clone();
+            shapes_for_freeform(&mut shaped, &others);
+            for key in ["cameraShape", "cameraAspect", CAMERA_OPTIONS_KEY] {
+                if let Some(value) = shaped.get(key) {
+                    patch.insert(key.into(), value.clone());
+                }
+            }
+        }
         let studio = self.studio.clone();
         self.run(async move {
             studio.apply_camera_preset(patch, false).await;

@@ -27,6 +27,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::cameras::options::normalize_camera_options;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -78,6 +79,27 @@ pub const VERTICAL_LAYOUT_PRESETS: [&str; 6] = [
     "vertical-screen-only",
     "vertical-camera-only",
 ];
+
+/// Plan 279 M5: the layouts that show two cameras. Apart from the lists above
+/// on purpose: those make the default scenes and are what remotes and agents
+/// may name, and Videorc offers these only with a second camera ready.
+pub const TWO_CAMERA_LAYOUT_PRESETS: [&str; 4] = [
+    "dual-split",
+    "camera-pip",
+    "vertical-dual-split",
+    "vertical-camera-pip",
+];
+
+/// The two-camera layouts to list beside the others in a scene that has one,
+/// for its orientation. A scene without one doesn't list them: Scene's Two
+/// cameras is where they are put on.
+pub fn two_camera_layouts_beside(preset: &str) -> impl Iterator<Item = &'static str> {
+    let listed = TWO_CAMERA_LAYOUT_PRESETS.contains(&preset);
+    let vertical = preset.starts_with("vertical-");
+    TWO_CAMERA_LAYOUT_PRESETS
+        .into_iter()
+        .filter(move |id| listed && id.starts_with("vertical-") == vertical)
+}
 
 /// `rtmpDefaults.youtube`.
 pub const RTMP_DEFAULT_YOUTUBE: &str = "rtmp://a.rtmp.youtube.com/live2";
@@ -235,13 +257,16 @@ fn is_youtube_provider_preset(preset: &str) -> bool {
 /// `isLayoutPreset`.
 pub fn is_layout_preset(value: Option<&Value>) -> bool {
     string(value).is_some_and(|preset| {
-        HORIZONTAL_LAYOUT_PRESETS.contains(&preset) || VERTICAL_LAYOUT_PRESETS.contains(&preset)
+        HORIZONTAL_LAYOUT_PRESETS.contains(&preset)
+            || VERTICAL_LAYOUT_PRESETS.contains(&preset)
+            || TWO_CAMERA_LAYOUT_PRESETS.contains(&preset)
     })
 }
 
 /// `layoutPresetOrientation(preset) === 'vertical'`.
 pub fn layout_preset_is_vertical(preset: &str) -> bool {
     VERTICAL_LAYOUT_PRESETS.contains(&preset)
+        || matches!(preset, "vertical-dual-split" | "vertical-camera-pip")
 }
 
 /// `simulcastArmed` (plan 231 D4): the stream is on, at least one enabled
@@ -636,12 +661,14 @@ pub fn normalize_layout_settings(layout: Option<&Value>) -> Value {
     let mut stored_look = None;
     let mut stored_background = None;
     let mut stored_key_edges = None;
+    let mut stored_camera_options = None;
     for (key, value) in spread_entries(&source) {
         match key.as_str() {
             "cameraLook" => stored_look = Some(value),
             // Plan 258 S1 and plan 227 B: repaired below, kept only when set.
             "cameraBackground" => stored_background = Some(value),
             "cameraChromaKeyEdges" => stored_key_edges = Some(value),
+            "cameraOptions" => stored_camera_options = Some(value),
             _ => {
                 candidate.insert(key, value);
             }
@@ -664,6 +691,9 @@ pub fn normalize_layout_settings(layout: Option<&Value>) -> Value {
     }
     if let Some(edges) = normalize_camera_key_edges(stored_key_edges.as_ref()) {
         out.insert("cameraChromaKeyEdges".into(), edges);
+    }
+    if let Some(options) = normalize_camera_options(stored_camera_options.as_ref()) {
+        out.insert("cameraOptions".into(), options);
     }
 
     let preset = pick("layoutPreset");

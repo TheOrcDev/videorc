@@ -81,6 +81,7 @@ fn on_stream_with(horizontal: Value, vertical: Value) -> Scene {
         }),
         audio: None,
         cloud: None,
+        cameras: Vec::new(),
     }
 }
 
