@@ -61,6 +61,7 @@ pub fn choose(
     if let Some((width, height, fps)) = env(CANVAS_VAR).as_deref().and_then(parse_canvas) {
         let params = SceneConfigParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,

@@ -355,6 +355,7 @@ mod tests {
 
     fn sources() -> SourceSelection {
         SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:1".to_string()),
             window_id: None,
             camera_id: Some("camera:1".to_string()),
@@ -561,6 +562,7 @@ mod tests {
     fn scene_and_preview_params_omit_absent_options() {
         let scene = SceneConfigParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,

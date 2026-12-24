@@ -98,6 +98,7 @@ pub fn smoke_preview_compositor_sources(
     preset: &LayoutPreset,
 ) -> SourceSelection {
     SourceSelection {
+        cameras: Vec::new(),
         screen_id: None,
         window_id: None,
         camera_id: layout_preset_needs_camera(preset).then(|| SMOKE_PREVIEW_CAMERA_ID.to_string()),
@@ -450,6 +451,7 @@ mod tests {
         PreviewReload {
             request: SceneConfigParams {
                 sources: SourceSelection {
+                    cameras: Vec::new(),
                     screen_id: None,
                     window_id: Some(window.to_string()),
                     camera_id: None,
@@ -555,6 +557,7 @@ mod tests {
     #[test]
     fn a_preview_smoke_shows_the_test_pattern_and_the_synthetic_camera() {
         let picks = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:1".into()),
             window_id: Some("window:2".into()),
             camera_id: Some("camera:real".into()),
