@@ -1,5 +1,13 @@
 import { windowsBridgeEnvelopeRefusal } from './bridge-envelope'
-import { normalizeCameraBackground, type StoredCameraBackground } from './camera-background'
+import {
+  cameraAlternateIdMatches,
+  cameraBaseName,
+  isLinuxByPathCameraId,
+  normalizeCameraBackground,
+  type StoredCameraBackground
+} from './camera-background'
+
+export { cameraAlternateIdMatches, cameraBaseName, isLinuxByPathCameraId }
 import { normalizeCameraLook } from './camera-look'
 import type { GlobalShortcutsConfig } from '../../../shared/backend'
 import { formatBitrate, formatResolution, formatVideoQuality, resolutionName } from './format-video'
@@ -2688,48 +2696,6 @@ export function preparedXCompletionTargets(streaming: StreamingSettings): Stream
 function isWindowsTwinCameraId(id: string): boolean {
   const prefix = 'camera:windows-dshow:'
   return id.startsWith(prefix) && id.slice(prefix.length).includes('~')
-}
-
-export function isLinuxByPathCameraId(id: string): boolean {
-  const prefix = 'camera:linux-v4l2:'
-  if (!id.startsWith(prefix)) return false
-  const hex = id.slice(prefix.length)
-  if (!hex || hex.length % 2 !== 0) return false
-  let decoded = ''
-  for (let i = 0; i < hex.length; i += 2) {
-    const byte = Number.parseInt(hex.slice(i, i + 2), 16)
-    if (Number.isNaN(byte)) return false
-    decoded += String.fromCharCode(byte)
-  }
-  return decoded.includes('/by-path/')
-}
-
-export function cameraBaseName(name: string): string {
-  const trimmed = name.trim()
-  const portIndex = trimmed.indexOf(' · USB ')
-  const withoutPort = portIndex === -1 ? trimmed : trimmed.slice(0, portIndex).trimEnd()
-  if (withoutPort.endsWith(')')) {
-    const open = withoutPort.lastIndexOf(' (')
-    if (open !== -1) {
-      const num = withoutPort.slice(open + 2, -1)
-      if (num.length > 0 && /^\d+$/.test(num)) {
-        return withoutPort.slice(0, open).trimEnd()
-      }
-    }
-  }
-  return withoutPort
-}
-
-export function cameraAlternateIdMatches(
-  device: Device,
-  wantedId: string,
-  savedName?: string
-): boolean {
-  if (device.alternateId !== wantedId) return false
-  if (device.kind === 'camera' && isLinuxByPathCameraId(wantedId) && savedName?.trim()) {
-    return cameraBaseName(device.name) === cameraBaseName(savedName)
-  }
-  return true
 }
 
 export function removableCameraAliasFor(

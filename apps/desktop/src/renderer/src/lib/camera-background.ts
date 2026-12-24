@@ -14,7 +14,6 @@ import {
   type SourceSelection
 } from '../../../shared/backend'
 import { cameraLookLayout, normalizeCameraLook } from './camera-look'
-import { cameraAlternateIdMatches, cameraBaseName, isLinuxByPathCameraId } from './capture'
 
 // Plan 258 S1: one background per camera, kept in every scene (D3), stored
 // in the settings beside `cameraLooks` and put on the layout at the output
@@ -190,12 +189,7 @@ function windowsDshowLoneId(id: string): string | undefined {
   return tilde > 0 && tilde + 1 < rest.length ? id.slice(0, prefix.length + tilde) : undefined
 }
 
-function decodeWindowsDshowCameraName(id: string): string | undefined {
-  const prefix = 'camera:windows-dshow:'
-  if (!id.startsWith(prefix)) return undefined
-  const rest = id.slice(prefix.length)
-  const tilde = rest.indexOf('~')
-  const hex = tilde === -1 ? rest : rest.slice(0, tilde)
+function decodeHex(hex: string): string | undefined {
   if (!hex || hex.length % 2 !== 0) return undefined
   const bytes = new Uint8Array(hex.length / 2)
   for (let i = 0; i < hex.length; i += 2) {
@@ -203,8 +197,50 @@ function decodeWindowsDshowCameraName(id: string): string | undefined {
     if (Number.isNaN(byte)) return undefined
     bytes[i / 2] = byte
   }
-  const decoded = new TextDecoder().decode(bytes).trim()
-  return decoded.length > 0 ? decoded : undefined
+  return new TextDecoder().decode(bytes)
+}
+
+function decodeWindowsDshowCameraName(id: string): string | undefined {
+  const prefix = 'camera:windows-dshow:'
+  if (!id.startsWith(prefix)) return undefined
+  const rest = id.slice(prefix.length)
+  const tilde = rest.indexOf('~')
+  const decoded = decodeHex(tilde === -1 ? rest : rest.slice(0, tilde))?.trim()
+  return decoded && decoded.length > 0 ? decoded : undefined
+}
+
+export function isLinuxByPathCameraId(id: string): boolean {
+  const prefix = 'camera:linux-v4l2:'
+  if (!id.startsWith(prefix)) return false
+  return decodeHex(id.slice(prefix.length))?.includes('/by-path/') ?? false
+}
+
+export function cameraBaseName(name: string): string {
+  const trimmed = name.trim()
+  const portIndex = trimmed.indexOf(' · USB ')
+  const withoutPort = portIndex === -1 ? trimmed : trimmed.slice(0, portIndex).trimEnd()
+  if (withoutPort.endsWith(')')) {
+    const open = withoutPort.lastIndexOf(' (')
+    if (open !== -1) {
+      const num = withoutPort.slice(open + 2, -1)
+      if (num.length > 0 && /^\d+$/.test(num)) {
+        return withoutPort.slice(0, open).trimEnd()
+      }
+    }
+  }
+  return withoutPort
+}
+
+export function cameraAlternateIdMatches(
+  device: Device,
+  wantedId: string,
+  savedName?: string
+): boolean {
+  if (device.alternateId !== wantedId) return false
+  if (device.kind === 'camera' && isLinuxByPathCameraId(wantedId) && savedName?.trim()) {
+    return cameraBaseName(device.name) === cameraBaseName(savedName)
+  }
+  return true
 }
 
 function matchedCamera(cameraId: string, devices: readonly Device[]): Device | undefined {

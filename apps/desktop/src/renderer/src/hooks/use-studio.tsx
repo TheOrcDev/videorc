@@ -50,12 +50,8 @@ import {
 } from '@/lib/camera-background'
 import type { ChatOverlayDriver } from '@/lib/chat-overlay'
 import type { MicrophonePermissionProof } from '@/lib/system-permission-orchestration'
-import { isReplacementPermissionClient } from '@/lib/permission-evidence'
-import {
-  mediaAccessStatusForPane,
-  systemAccessRows,
-  type SystemAccessContext
-} from '@/lib/system-access'
+import { isReplacementPermissionClient, mediaAccessStatusForPane } from '@/lib/permission-evidence'
+import type { SystemAccessContext, systemAccessRows } from '@/lib/system-access'
 import type { TakeoverImporter, TakeoverImportPhase } from '@/lib/takeover-import'
 import type { BannerImporter, BannerImportKind, BannerImportPhase } from '@/lib/banner-import'
 import { markChatDeliveryIncomplete } from '../../../shared/chat-delivery'
@@ -200,7 +196,6 @@ import {
 } from 'react'
 import { loadNotifications, withAppNotifications, withWorkNotifications } from '@/lib/notify'
 import { notifyOnce } from '@/lib/notify-once'
-import { streamTargetNotices } from '@/lib/stream-target-notices'
 import {
   advanceStreamDropActivity,
   emptyStreamDropActivity,
@@ -702,12 +697,7 @@ import {
   type EntitlementUiGate
 } from '@/lib/entitlement-ui'
 import { commentCanHighlight, CHAT_PLATFORM_LABELS } from '@/lib/live-chat-view'
-import {
-  enqueueAutoShow,
-  seedAutoShowQueue,
-  takeNextAutoShow,
-  type AutoShowQueue
-} from '@/lib/activity-auto-highlight'
+import type { AutoShowQueue } from '@/lib/activity-auto-highlight'
 import {
   applyCohostState,
   cohostEnableRelayPatch,
@@ -4670,15 +4660,29 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     Parameters<typeof systemAccessRows>[0],
     'deviceList' | 'audioMeter' | 'platform' | 'mediaAccess' | 'pendingPane'
   > | null>(null)
-  const lastPermissionStates = useMemo<SystemAccessContext['lastKnownStates']>(
-    () =>
-      permissionEvidenceBeforeGrant
-        ? Object.fromEntries(
+  const [lastPermissionStates, setLastPermissionStates] = useState<
+    SystemAccessContext['lastKnownStates']
+  >({})
+  useEffect(() => {
+    if (!permissionEvidenceBeforeGrant) {
+      setLastPermissionStates({})
+      return
+    }
+    let cancelled = false
+    void import('@/lib/system-access')
+      .then(({ systemAccessRows }) => {
+        if (cancelled) return
+        setLastPermissionStates(
+          Object.fromEntries(
             systemAccessRows(permissionEvidenceBeforeGrant).map((row) => [row.id, row.state])
           )
-        : {},
-    [permissionEvidenceBeforeGrant]
-  )
+        )
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [permissionEvidenceBeforeGrant])
   const notePermissionRestart = useCallback(
     (pane: SystemPermissionPane, proof: MicrophonePermissionProof) => {
       permissionGrantBoundariesRef.current[pane] = proof
@@ -5422,10 +5426,15 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       streamTargetStatesRef.current = new Map()
       return
     }
-    showStreamTargetNotices(streamTargetNotices(streamTargetStatesRef.current, streamTargets))
+    const previous = streamTargetStatesRef.current
     streamTargetStatesRef.current = new Map(
       streamTargets.map((target) => [target.targetId, target.state])
     )
+    void import('@/lib/stream-target-notices')
+      .then(({ streamTargetNotices }) => {
+        showStreamTargetNotices(streamTargetNotices(previous, streamTargets))
+      })
+      .catch(() => undefined)
   }, [streamTargets])
 
   const { registry: backgroundRegistry, setRegistry: setBackgroundRegistry } = useBackgroundAssets()
@@ -6606,36 +6615,45 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       activityAutoShowSessionRef.current = null
       return
     }
-    const sessionId = liveChatSnapshot.sessionId ?? null
-    const seeded = activityAutoShowQueueRef.current
-    if (!seeded || activityAutoShowSessionRef.current !== sessionId) {
-      activityAutoShowQueueRef.current = seedAutoShowQueue(liveChatSnapshot.messages)
-      activityAutoShowSessionRef.current = sessionId
-      return
+    let cancelled = false
+    void import('@/lib/activity-auto-highlight')
+      .then(({ enqueueAutoShow, seedAutoShowQueue, takeNextAutoShow }) => {
+        if (cancelled) return
+        const sessionId = liveChatSnapshot.sessionId ?? null
+        const seeded = activityAutoShowQueueRef.current
+        if (!seeded || activityAutoShowSessionRef.current !== sessionId) {
+          activityAutoShowQueueRef.current = seedAutoShowQueue(liveChatSnapshot.messages)
+          activityAutoShowSessionRef.current = sessionId
+          return
+        }
+        const queue = enqueueAutoShow(seeded, liveChatSnapshot.messages)
+        activityAutoShowQueueRef.current = queue
+        if (commentHighlightState.phase !== 'idle' || commentHighlightApplyingId !== null) return
+        const next = takeNextAutoShow(queue, liveChatSnapshot.messages, Date.now())
+        activityAutoShowQueueRef.current = next.queue
+        const message = next.message
+        if (!message) return
+        const intent = ++commentHighlightIntentRef.current
+        void applyCommentHighlight(message, undefined, intent, { alwaysSet: true })
+          .then((state) => {
+            if (state && commentHighlightIntentRef.current === intent) {
+              publishCommentHighlightState(state)
+            }
+          })
+          .catch(async () => {
+            // The card stays where the backend says it is; never guess.
+            const authoritative = await client
+              ?.request<CommentHighlightState>('comments.highlight.status')
+              .catch(() => null)
+            if (authoritative && commentHighlightIntentRef.current === intent) {
+              publishCommentHighlightState(authoritative)
+            }
+          })
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
     }
-    const queue = enqueueAutoShow(seeded, liveChatSnapshot.messages)
-    activityAutoShowQueueRef.current = queue
-    if (commentHighlightState.phase !== 'idle' || commentHighlightApplyingId !== null) return
-    const next = takeNextAutoShow(queue, liveChatSnapshot.messages, Date.now())
-    activityAutoShowQueueRef.current = next.queue
-    const message = next.message
-    if (!message) return
-    const intent = ++commentHighlightIntentRef.current
-    void applyCommentHighlight(message, undefined, intent, { alwaysSet: true })
-      .then((state) => {
-        if (state && commentHighlightIntentRef.current === intent) {
-          publishCommentHighlightState(state)
-        }
-      })
-      .catch(async () => {
-        // The card stays where the backend says it is; never guess.
-        const authoritative = await client
-          ?.request<CommentHighlightState>('comments.highlight.status')
-          .catch(() => null)
-        if (authoritative && commentHighlightIntentRef.current === intent) {
-          publishCommentHighlightState(authoritative)
-        }
-      })
   }, [
     applyCommentHighlight,
     autoShowActivityEnabled,
