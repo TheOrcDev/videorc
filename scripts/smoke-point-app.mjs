@@ -401,12 +401,12 @@ async function patternPass() {
   assert.equal(checks.piecesSent, 0, 'sound went up in pieces beside the stream')
   const outputs = {}
   for (const [name, file] of Object.entries(files)) {
-    const places = name === 'stream-vertical' ? expected.map(inVertical) : expected
-    outputs[name] = await judgeFile(name, file, places, {
+    // The pattern fills the vertical picture too, so every place stays as said.
+    outputs[name] = await judgeFile(name, file, expected, {
       directory,
       boxes: false, // The test pattern has no words to name.
       tail: name === 'clip',
-      minMarks: name === 'clip' ? 2 : places.length
+      minMarks: name === 'clip' ? 2 : expected.length
     })
   }
   const quality = await analyzeRecording(files.recording, {
