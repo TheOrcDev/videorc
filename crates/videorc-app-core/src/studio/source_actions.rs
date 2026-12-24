@@ -354,21 +354,23 @@ impl<B: StudioBackend> Studio<B> {
     /// screen-only leaves retirement to the layout transaction's grace.
     async fn sync_picked_camera_capture(&self) {
         let _one_at_a_time = self.camera_pick_lock.lock().await;
-        if self.session_owns_transport() {
+        if self.session_holds_captures() {
             return;
         }
         let previous = self.telemetry.borrow().preview_camera.clone();
-        let (pid, method, params) = {
-            let inner = self.lock();
+        let (pid, generation, method, params) = {
+            let mut inner = self.lock();
             let Connection::Connected { pid } = inner.connection else {
                 return;
             };
-            let config = &inner.capture.config;
-            match config["sources"]["cameraId"]
+            let generation = inner.bootstrap_generation;
+            let camera_off = inner.capture.config["sources"]["cameraOff"] == Value::Bool(true);
+            let camera_id = inner.capture.config["sources"]["cameraId"]
                 .as_str()
-                .filter(|id| !id.is_empty())
-            {
-                None => (pid, "preview.camera.stop", json!({})),
+                .filter(|id| !id.is_empty() && !camera_off)
+                .map(str::to_string);
+            match camera_id {
+                None => (pid, generation, "preview.camera.stop", json!({})),
                 Some(camera_id) => {
                     let available = inner.sources.devices.devices.iter().any(|device| {
                         device.id == camera_id
@@ -378,19 +380,30 @@ impl<B: StudioBackend> Studio<B> {
                     let disconnected = previous.as_ref().is_some_and(|status| {
                         status["state"] == "disconnected" && status["cameraId"] == camera_id
                     });
-                    if config["layout"]["layoutPreset"] == "screen-only"
-                        || !available
+                    if !super::preview_scene::layout_preset_needs_camera(
+                        &inner.capture.view.config.layout.layout_preset,
+                    ) || !available
                         || disconnected
                     {
                         return;
                     }
+                    // Apply the camera's saved look and background (blur,
+                    // image, video, cutout, chroma key) before the first
+                    // frame is ever captured.
+                    let view = inner.settings_view();
+                    let layout = super::camera_background::camera_output_layout(
+                        &view.capture_doc["layout"],
+                        Some(&camera_id),
+                        &view.studio,
+                    );
                     (
                         pid,
+                        generation,
                         "preview.camera.start",
                         json!({
-                            "sources": config["sources"],
-                            "layout": config["layout"],
-                            "video": config["video"],
+                            "sources": view.capture_doc["sources"],
+                            "layout": layout,
+                            "video": view.capture_doc["video"],
                         }),
                     )
                 }
@@ -405,10 +418,11 @@ impl<B: StudioBackend> Studio<B> {
                 // replace that newer status with this request's answer.
                 self.telemetry.send_modify(|telemetry| {
                     if telemetry.preview_camera == previous {
-                        telemetry.apply(
+                        telemetry.apply_for_generation(
                             super::health::PREVIEW_CAMERA_STATUS_EVENT,
                             status,
                             Instant::now(),
+                            generation,
                         );
                     }
                 });
