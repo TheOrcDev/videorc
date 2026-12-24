@@ -120,6 +120,54 @@ export function assessPoolRecording(frames, { onAir, fps, awaySeconds }) {
   return { failures, gapFrames }
 }
 
+/**
+ * One output of the cut step: the cameras in `order`, each change clean (the
+ * next camera straight after the one before, never black), and as far apart
+ * as the cuts were. Returns the first frame of each camera after a cut.
+ */
+export function assessCutOutput(frames, { order, cutSeconds, fps }) {
+  const failures = []
+  const runs = cameraRuns(frames)
+  // Before the first camera frame a file may open on black.
+  while (runs[0]?.camera === null) runs.shift()
+  while (runs.at(-1)?.camera === null) runs.pop()
+  const shown = runs.map((run) => run.camera)
+  if (JSON.stringify(shown) !== JSON.stringify(order)) {
+    failures.push(`it shows ${JSON.stringify(shown)}, expected ${JSON.stringify(order)}`)
+    return { failures, cuts: [] }
+  }
+  const cuts = runs.slice(1).map((run) => ({
+    frame: run.start,
+    camera: run.camera,
+    counter: firstCounter(frames, run)
+  }))
+  for (let index = 1; index < cuts.length; index += 1) {
+    const between = cuts[index].frame - cuts[index - 1].frame
+    const expected = (cutSeconds[index] - cutSeconds[index - 1]) * fps
+    // One frame for the tick a cut waits for, one for the answer's way back.
+    if (Math.abs(between - expected) > 2) {
+      failures.push(
+        `cuts ${index} and ${index + 1} are ${between} frames apart, expected ${expected.toFixed(1)}`
+      )
+    }
+  }
+  return { failures, cuts }
+}
+
+/**
+ * Two outputs of one session cut on the same composed frame: the first frame
+ * of each camera is the same one of that camera's own frames.
+ */
+export function assessSameFrameCuts(one, other) {
+  return one.flatMap((cut, index) => {
+    const match = other[index]
+    if (match && match.camera === cut.camera && match.counter === cut.counter) return []
+    return [
+      `cut ${index + 1} starts on frame ${cut.counter} of camera ${cut.camera} in one output and ${match?.counter} of camera ${match?.camera} in the other`
+    ]
+  })
+}
+
 export function firstCounter(frames, run) {
   return (
     frames.slice(run.start, run.start + run.frames).find((frame) => frame.counter !== null)

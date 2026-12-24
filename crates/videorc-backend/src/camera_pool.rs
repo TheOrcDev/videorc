@@ -41,9 +41,9 @@ use crate::protocol::{
 use crate::source_registry::{SourceConsumerReason, SourceKey};
 use crate::state::AppState;
 use videorc_protocol::cameras::{
-    CAMERAS_DUPLICATE_CODE, CAMERAS_TOO_MANY_CODE, CamerasReadySetParams, CamerasStatus,
-    MAX_READY_LOCAL_CAMERAS, PoolCameraMode, PoolCameraReason, PoolCameraState, PoolCameraStatus,
-    ReadyCamera,
+    CAMERAS_DUPLICATE_CODE, CAMERAS_TOO_MANY_CODE, CameraCutRefusal, CamerasReadySetParams,
+    CamerasStatus, MAX_READY_LOCAL_CAMERAS, PoolCameraMode, PoolCameraReason, PoolCameraState,
+    PoolCameraStatus, ReadyCamera,
 };
 
 const KEEPER_TICK: Duration = Duration::from_secs(1);
@@ -398,6 +398,50 @@ impl CameraPool {
             .is_some_and(|beside| Arc::ptr_eq(&beside.slot, camera));
         if still_held && !camera_slot_is_busy(&slot) && !pool.is_ready(key) {
             pool.beside.remove(key);
+        }
+    }
+
+    /// The hot cut: `camera` is the main one from now on (plan 279 M3). The
+    /// caller holds it, and the compositor.
+    pub(crate) fn cut_main(&self, camera: &PreviewCameraSlot, key: &SourceKey) {
+        move_main(&mut self.lock(), camera, key);
+    }
+
+    /// The entry of a camera that is delivering frames and the key it is held
+    /// under, or why it can't be cut to. Either of the camera's ids finds it.
+    pub(crate) async fn running_entry(
+        &self,
+        camera_id: &str,
+    ) -> Result<(SourceKey, PreviewCameraSlot), CameraCutRefusal> {
+        let (key, camera, is_iphone) = {
+            let pool = self.lock();
+            let (key, camera) = if let Some(key) = pool.beside_key(camera_id) {
+                (key.clone(), Arc::clone(&pool.beside[key].slot))
+            } else if let Some(key) = pool
+                .main_key
+                .as_ref()
+                .filter(|key| pool.same_camera(&key.id, camera_id))
+            {
+                (key.clone(), Arc::clone(&pool.main))
+            } else {
+                return Err(CameraCutRefusal::NotReady);
+            };
+            let is_iphone = pool.iphones.contains(&key.id);
+            (key, camera, is_iphone)
+        };
+        let (camera_state, _) = camera_state(is_iphone, &camera_entry_view(&camera).await);
+        #[cfg(debug_assertions)]
+        let camera_state = self
+            .lock()
+            .forced
+            .get(camera_id)
+            .map_or(camera_state, |(forced, _)| *forced);
+        match camera_state {
+            PoolCameraState::Running => Ok((key, camera)),
+            PoolCameraState::Starting => Err(CameraCutRefusal::Starting),
+            PoolCameraState::Paused => Err(CameraCutRefusal::Paused),
+            PoolCameraState::Failed => Err(CameraCutRefusal::Failed),
+            PoolCameraState::Closed => Err(CameraCutRefusal::NotReady),
         }
     }
 

@@ -45,6 +45,9 @@ use leg_cost::{CompositorLeg, LegCost, LegCostWindow, TickLegCosts};
 pub(crate) mod preview_frame_lease;
 use preview_frame_lease::presented_frame_store_unguarded;
 #[cfg(test)]
+#[path = "compositor_camera_cut_tests.rs"]
+mod camera_cut_tests;
+#[cfg(test)]
 #[path = "compositor_scene_switch_tests.rs"]
 mod scene_switch_tests;
 #[path = "compositor_source_iso_batch.rs"]
@@ -482,6 +485,13 @@ impl Drop for NativeSourceOutputLease {
     }
 }
 
+#[derive(Debug, Clone)]
+struct IsoCamera {
+    camera_id: String,
+    /// The take it belongs to.
+    take: Arc<source_iso_batch::SourceIsoBatchStore>,
+}
+
 #[derive(Debug)]
 pub struct CompositorRuntime {
     pub status: CompositorStatus,
@@ -493,6 +503,12 @@ pub struct CompositorRuntime {
     /// a rescale of) the primary snapshot.
     simulcast_scene: Option<CompositorSceneSnapshot>,
     source_edit_receipt: Option<SourceEditReceipt>,
+    /// The camera last cut to, as read while the cut held it (plan 279 M3):
+    /// the tick that first draws it never has to wait for its entry.
+    cut_camera: Option<PreviewCameraFrameSource>,
+    /// The camera the running take's Camera file records, set by the first cut
+    /// away from it. The file keeps its camera; the scene does not.
+    iso_camera: Option<IsoCamera>,
     native_source_output_authority: Arc<NativeSourceOutputAuthority>,
     /// Process-local arrival order for scene updates. External revisions can
     /// intentionally repeat, so equal-revision prepares need this second
@@ -1552,6 +1568,11 @@ struct CompositorLiveSources {
     /// scenes show one camera: a camera that is only ready is never read, so
     /// it costs no upload.
     other_cameras: Vec<OtherLiveCamera>,
+    cut_camera: Option<PreviewCameraFrameSource>,
+    /// The scene's camera took another one's place: its first frame is read
+    /// even if the capture has to be waited for, so no tick draws the box
+    /// empty between the two.
+    camera_after_another: bool,
     screen: Option<PreviewScreenFrameSource>,
     last_camera_frame: Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)>,
     /// Plan 210 S3: the screen frame on air. It survives a source change
@@ -1762,6 +1783,9 @@ struct CompositorRenderCache {
     /// Plan 272: see `CompositorRuntime::display_demand`.
     display_demand: crate::preview_cpu_ring::DisplayDemand,
     source_iso_frame_stores: Option<CompositorSourceIsoFrameStores>,
+    /// See `CompositorRuntime`.
+    cut_camera: Option<PreviewCameraFrameSource>,
+    iso_camera: Option<String>,
     snapshot: Option<CompositorSceneSnapshot>,
     simulcast_snapshot: Option<CompositorSceneSnapshot>,
     transition: Option<SceneTransition>,
@@ -1890,6 +1914,8 @@ impl CompositorRenderCache {
             pixel_demand: compositor.pixel_demand.clone(),
             display_demand: compositor.display_demand.clone(),
             source_iso_frame_stores: compositor.source_iso_frame_stores.clone(),
+            cut_camera: compositor.cut_camera.clone(),
+            iso_camera: compositor.iso_camera_id().map(ToString::to_string),
             snapshot: snapshot.cloned(),
             simulcast_snapshot: compositor.simulcast_scene.clone(),
             transition: compositor.scene_transition.clone().filter(|_| !benchmark),
@@ -1996,8 +2022,12 @@ impl CompositorLiveSources {
         &mut self,
         state: &AppState,
     ) -> Option<CompositorCameraSourceChange> {
-        let Ok(camera) = try_camera_frame_source_showing(state, self.scene_camera.as_deref())
-        else {
+        let camera = try_camera_frame_source_showing(state, self.scene_camera.as_deref());
+        let camera = match camera {
+            Err(()) => self.cut_camera_source().map(Some).ok_or(()),
+            read => read,
+        };
+        let Ok(camera) = camera else {
             // The runtime is held by someone else this tick. Most holders
             // only read it (status, cadence evidence, diagnostics); dropping
             // the camera for their tick put one black camera frame into the
@@ -2150,13 +2180,16 @@ impl CompositorLiveSources {
     /// the program's first camera source, else the vertical scene's.
     fn bind_scene_cameras(&mut self, state: &AppState, cache: &CompositorRenderCache) {
         let mut named = scene_camera_ids(cache.snapshot.as_ref())
-            .chain(scene_camera_ids(cache.simulcast_snapshot.as_ref()));
+            .chain(scene_camera_ids(cache.simulcast_snapshot.as_ref()))
+            .chain(cache.iso_camera.as_deref());
         let main = named.next();
         if self.scene_camera.as_deref() != main {
+            let replaces = self.scene_camera.is_some() && main.is_some();
             self.scene_camera = main.map(ToString::to_string);
             // Read the camera the scene names now in this same tick.
             self.camera_binding_verified = false;
             self.adopted_scene_revisions = None;
+            self.camera_after_another = replaces;
         }
         let mut others: Vec<OtherLiveCamera> = Vec::new();
         for camera_id in named {
@@ -2189,6 +2222,20 @@ impl CompositorLiveSources {
             others.push(OtherLiveCamera { source, last_frame });
         }
         self.other_cameras = others;
+        self.cut_camera = cache.cut_camera.clone();
+    }
+
+    /// The scene's camera, when its entry is held by a reader on the very tick
+    /// that has to show it: the handle the cut read, as long as nothing has
+    /// happened to that camera since.
+    fn cut_camera_source(&self) -> Option<PreviewCameraFrameSource> {
+        self.cut_camera
+            .as_ref()
+            .filter(|source| {
+                source.source_key().map(|key| key.id.as_str()) == self.scene_camera.as_deref()
+                    && source.publication_unchanged()
+            })
+            .cloned()
     }
 
     /// Whether this tick drew without the newest frame of either source, held
@@ -2221,8 +2268,12 @@ impl CompositorLiveSources {
             return self.last_camera_frame.clone();
         };
         if self.last_camera_frame.is_none() {
-            if let Ok(Some(frame)) = source.try_latest_frame_result() {
-                self.last_camera_frame = Some(frame);
+            match source.try_latest_frame_result() {
+                Ok(Some(frame)) => self.last_camera_frame = Some(frame),
+                Err(()) if self.camera_after_another => {
+                    self.last_camera_frame = source.latest_frame_blocking();
+                }
+                Ok(None) | Err(()) => {}
             }
             return self.last_camera_frame.clone();
         }
@@ -2450,6 +2501,12 @@ pub(crate) async fn shown_camera_ids(state: &AppState) -> Vec<String> {
         if !shown.iter().any(|known| known == camera_id) {
             shown.push(camera_id.to_string());
         }
+    }
+    // The Camera file's own camera, once a cut took it off the scene (M3).
+    if let Some(recorded) = compositor.iso_camera_id()
+        && !shown.iter().any(|known| known == recorded)
+    {
+        shown.push(recorded.to_string());
     }
     // A Camera file keeps recording a camera the scene hides (plan 157).
     if compositor.source_iso_capture_needs().camera
@@ -5471,6 +5528,8 @@ pub fn initial_compositor_state() -> CompositorRuntime {
         scene: None,
         simulcast_scene: None,
         source_edit_receipt: None,
+        cut_camera: None,
+        iso_camera: None,
         native_source_output_authority: Arc::default(),
         scene_request_token: 0,
         pending_scene_request: None,
@@ -7807,6 +7866,46 @@ impl CompositorSourceEdit {
                     .map(|scene| (scene, &snapshot.layout))
             })
     }
+    /// The cut on both scenes: each main camera box (its first visible camera
+    /// source) names `camera_id`; its geometry and layout stay. Whether that
+    /// changed anything.
+    pub(crate) fn cut_main_camera(
+        &mut self,
+        camera_id: &str,
+    ) -> Result<bool, videorc_protocol::cameras::CameraCutRefusal> {
+        use videorc_protocol::cameras::CameraCutRefusal;
+        let is_box = |source: &SceneSource| {
+            source.visible && source.kind == SceneSourceKind::Camera && source.device_id.is_some()
+        };
+        let mut boxes = 0;
+        for scene in self.scenes() {
+            let mut cameras = scene.sources.iter().filter(|source| is_box(source));
+            boxes += usize::from(cameras.next().is_some());
+            if cameras.any(|source| source.device_id.as_deref() == Some(camera_id)) {
+                return Err(CameraCutRefusal::AlreadyInScene);
+            }
+        }
+        if boxes == 0 {
+            return Err(CameraCutRefusal::SceneHasNoCamera);
+        }
+        let mut changed = false;
+        for snapshot in std::iter::once(&mut self.primary).chain(self.auxiliary.iter_mut()) {
+            if let Some(source) = snapshot
+                .scene
+                .as_mut()
+                .and_then(|scene| scene.sources.iter_mut().find(|source| is_box(source)))
+                && source.device_id.as_deref() != Some(camera_id)
+            {
+                source.device_id = Some(camera_id.to_string());
+                changed = true;
+            }
+            if let Some(selected) = snapshot.selected_sources.as_mut() {
+                selected.camera_id = Some(camera_id.to_string());
+            }
+        }
+        Ok(changed)
+    }
+
     pub(crate) fn patch(
         &mut self,
         kind: crate::live_source_switch::SourceKind,
@@ -8207,6 +8306,84 @@ impl CompositorRuntime {
     pub(crate) fn source_edit_is_current(&self, original: &CompositorSourceEdit) -> bool {
         self.scene.as_ref() == Some(&original.primary) && self.simulcast_scene == original.auxiliary
     }
+    fn keep_scene_source_statuses(&mut self, primary: &CompositorSceneSnapshot) {
+        // Only the selected device changes. Layer geometry/background caches,
+        // layout, encoder dimensions and an in-flight geometry glide survive.
+        let mut sources = compositor_scene_sources(primary, None, None);
+        for source in &mut sources {
+            if !primary
+                .scene
+                .iter()
+                .flat_map(|scene| &scene.sources)
+                .any(|layer| layer.id == source.id)
+                && let Some(cached) = self
+                    .status
+                    .scene_sources
+                    .iter()
+                    .find(|cached| cached.id == source.id)
+            {
+                *source = cached.clone();
+            }
+        }
+        self.status.scene_sources = sources;
+    }
+
+    /// The camera the running take's Camera file keeps recording, once a cut
+    /// took it off the scene.
+    fn iso_camera_id(&self) -> Option<&str> {
+        let take = &self.source_iso_frame_stores.as_ref()?.batches;
+        self.iso_camera
+            .as_ref()
+            .filter(|camera| Arc::ptr_eq(&camera.take, take))
+            .map(|camera| camera.camera_id.as_str())
+    }
+
+    /// Install both scenes of a cut at once (plan 279 M3). A scene motion in
+    /// flight goes on: it glides toward these scenes, now with the new camera.
+    pub(crate) fn commit_camera_cut(
+        &mut self,
+        state: &AppState,
+        mut edit: CompositorSourceEdit,
+        revision: u64,
+        camera: PreviewCameraFrameSource,
+    ) -> CompositorStatus {
+        if self.iso_camera_id().is_none() {
+            self.iso_camera = self
+                .source_iso_frame_stores
+                .as_ref()
+                .filter(|_| self.source_iso_capture_needs().camera)
+                .zip(
+                    self.scene
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.selected_sources.as_ref())
+                        .and_then(|selected| selected.camera_id.clone()),
+                )
+                .map(|(stores, camera_id)| IsoCamera {
+                    camera_id,
+                    take: Arc::clone(&stores.batches),
+                });
+        }
+        edit.primary.revision = revision;
+        if let Some(auxiliary) = edit.auxiliary.as_mut() {
+            auxiliary.revision = revision;
+        }
+        self.scene_request_token = self
+            .scene_request_token
+            .checked_add(1)
+            .expect("scene token exhausted");
+        self.pending_scene_request = None;
+        // A source change still waiting for its proof is carried or closed the
+        // way a scene commit does it.
+        self.simulcast_scene = edit.auxiliary;
+        self.carry_source_edit_proof(state, &edit.primary, false);
+        self.status.scene_revision = Some(revision);
+        self.keep_scene_source_statuses(&edit.primary);
+        self.status.updated_at = Utc::now().to_rfc3339();
+        self.scene = Some(edit.primary);
+        self.cut_camera = Some(camera);
+        self.status.clone()
+    }
+
     pub(crate) fn commit_source_edit(
         &mut self,
         mut edit: CompositorSourceEdit,
@@ -8225,25 +8402,7 @@ impl CompositorRuntime {
             .expect("scene token exhausted");
         self.pending_scene_request = None;
         self.status.scene_revision = Some(revision);
-        // Only the selected device changes. Layer geometry/background caches,
-        // layout, encoder dimensions and an in-flight geometry glide survive.
-        let mut sources = compositor_scene_sources(&edit.primary, None, None);
-        for source in &mut sources {
-            if !edit
-                .primary()
-                .sources
-                .iter()
-                .any(|layer| layer.id == source.id)
-                && let Some(cached) = self
-                    .status
-                    .scene_sources
-                    .iter()
-                    .find(|cached| cached.id == source.id)
-            {
-                *source = cached.clone();
-            }
-        }
-        self.status.scene_sources = sources;
+        self.keep_scene_source_statuses(&edit.primary);
         self.status.updated_at = Utc::now().to_rfc3339();
         self.scene = Some(edit.primary);
         self.simulcast_scene = edit.auxiliary;
@@ -12836,9 +12995,22 @@ fn publish_compositor_frame(
     let iso_screen_snapshot = source_iso_frame_stores
         .as_ref()
         .and_then(|_| source_iso_snapshot(snapshot.as_ref(), SourceIsoRole::Screen));
+    // After a cut the Camera file keeps the camera it started with (plan 279
+    // M3); the scene's camera is on the Combined file.
     let iso_camera_snapshot = source_iso_frame_stores
         .as_ref()
-        .and_then(|_| source_iso_snapshot(snapshot.as_ref(), SourceIsoRole::Camera));
+        .and_then(|_| source_iso_snapshot(snapshot.as_ref(), SourceIsoRole::Camera))
+        .map(|mut leg| {
+            if let Some(camera_id) = render_cache.iso_camera.as_ref()
+                && let Some(source) = leg
+                    .scene
+                    .as_mut()
+                    .and_then(|scene| scene.sources.first_mut())
+            {
+                source.device_id = Some(camera_id.clone());
+            }
+            leg
+        });
     // Plan 274 S1: Point's mark for this tick. It ticks before Focus zoom
     // so a Zoom-look mark placed, moved or ended this tick (the key, a
     // scene switch, a takeover) steers this tick's zoom, never the next
@@ -13647,8 +13819,15 @@ fn publish_compositor_frame(
         // Plan 200 D2: the Camera leg at the camera's own size fills it
         // exactly (no bars from rounding to even). A camera whose format
         // changed mid-take keeps the arm-time size and fits, as before.
+        let iso_camera_frame = iso_camera_snapshot
+            .as_ref()
+            .and_then(|leg| leg.scene.as_ref()?.sources.first())
+            .and_then(|source| {
+                camera_binding.frame_for(source, camera_frame.as_ref().map(|(frame, _)| frame))
+            })
+            .map(|(frame, _)| frame);
         let iso_camera_snapshot = iso_camera_snapshot.map(|mut leg| {
-            if let Some((frame, _)) = camera_frame.as_ref()
+            if let Some(frame) = iso_camera_frame
                 && source_iso_camera_fills(
                     (frame.width, frame.height),
                     (iso_output.camera_width, iso_output.camera_height),
@@ -13703,10 +13882,8 @@ fn publish_compositor_frame(
                 }
                 continue;
             }
-            let leg_camera_frame = camera_frame
-                .as_ref()
-                .filter(|_| scene_accepts_source(leg_snapshot, camera_key))
-                .map(|(frame, _)| frame);
+            let leg_camera_frame =
+                iso_camera_frame.filter(|_| scene_camera_ids(leg_snapshot).next().is_some());
             // The ISO legs derive from the program's scene, so they share
             // its hold.
             let leg_screen_frame = leg_screen_frame(
@@ -19315,6 +19492,8 @@ mod tests {
                 pixel_demand: Arc::default(),
                 display_demand: Default::default(),
                 source_iso_frame_stores: Some(stores.clone()),
+                cut_camera: None,
+                iso_camera: None,
                 snapshot: Some(snapshot),
                 simulcast_snapshot: None,
                 transition: None,
