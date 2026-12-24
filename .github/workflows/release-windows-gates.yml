@@ -30,12 +30,11 @@ jobs:
     runs-on: windows-latest
     # Plan 242 S21: originally set to 80 min after PR #1406 measured 54.5 min
     # (test compile 9.4 min, ownership loop 25 min, full suite x3 13 min).
-    # Raised temporarily to 100 min on 2026-12-22 after runs grew to 60-77 min
-    # and batch 4 (job 158007225217) hit 80 min while saving the cargo cache
-    # after every test passed (Clippy 6.5 min, Point read 12.3 min, Preview
-    # bounds 4 min, ownership loop 28.6 min, full suite x3 25.1 min, audits
-    # 1 min). Lower again once the follow-up speed-up PR stabilizes new times.
-    timeout-minutes: 100
+    # Raised to 100 min on 2026-12-22 after a run hit 80 min; #3345 then made
+    # the job shorter. Green runs on 2026-12-24 took 64 and 65 min with no
+    # cargo cache at all (Clippy 5 min, Point read 10 min, ownership loop
+    # 28 min, full suite x3 18 min). 85 leaves 20 min for a slow runner.
+    timeout-minutes: 85
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
