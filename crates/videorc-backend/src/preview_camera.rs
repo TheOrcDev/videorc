@@ -10243,6 +10243,7 @@ pub(crate) struct CameraEntryView {
     /// Age of the newest frame, read now rather than at the last poll. `None`
     /// until an output has a frame to show.
     pub frame_age: Option<Duration>,
+    pub frame_size: Option<(u32, u32)>,
     pub live_for: Option<Duration>,
     pub lent_to_talk_show: bool,
 }
@@ -10257,13 +10258,13 @@ pub(crate) fn camera_slot_is_busy(slot: &PreviewCameraRuntime) -> bool {
 
 pub(crate) async fn camera_entry_view(camera: &PreviewCameraSlot) -> CameraEntryView {
     let slot = camera.lock().await;
-    let frame_age = slot.active.as_ref().and_then(|active| {
+    let frame = slot.active.as_ref().and_then(|active| {
         active
             .shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .newest_of_a_shown_camera()
-            .map(|frame| frame.captured_at.elapsed())
+            .map(|frame| (frame.captured_at.elapsed(), (frame.width, frame.height)))
     });
     CameraEntryView {
         status: slot.status.clone(),
@@ -10275,7 +10276,8 @@ pub(crate) async fn camera_entry_view(camera: &PreviewCameraSlot) -> CameraEntry
             .as_ref()
             .map(|active| (active.video.clone(), active.ffmpeg_path.clone())),
         unplugged: slot.disconnected.is_some(),
-        frame_age,
+        frame_age: frame.map(|(age, _)| age),
+        frame_size: frame.map(|(_, size)| size),
         live_for: slot.live_acked_at.map(|at| at.elapsed()),
         lent_to_talk_show: slot.lent_to_talk_show,
     }

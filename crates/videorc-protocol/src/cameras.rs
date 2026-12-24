@@ -27,6 +27,13 @@
 //! [`other_camera_source_id`]. A cut changes what the main box shows and
 //! renames nothing.
 //!
+//! Background effects run on two open cameras at a time on a Mac, the only
+//! system that has them so far; elsewhere there is no limit to report. The main
+//! camera comes first, then the ones on air, then the ones that have one
+//! already, then the list's order. A camera over the limit is kept off, with
+//! [`PoolCameraReason::BackgroundLimit`], and never shown without its effect;
+//! it opens by itself once another camera's effect ends.
+//!
 //! Event: `cameras.status.changed` carries a whole [`CamerasStatus`], sent when
 //! something in it changed and at most about once a second for rates.
 //!
@@ -283,6 +290,12 @@ pub enum PoolCameraReason {
     },
     /// A talk-show room holds the camera.
     LentToTalkShow,
+    /// Kept off: it has a background effect, and as many run already as this
+    /// computer can take. It is never shown without its effect instead.
+    BackgroundLimit {
+        /// How many cameras can have one at a time. Only a Mac says this.
+        limit: u32,
+    },
     /// Anything else, with the system's own words for the details.
     Failed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +334,12 @@ pub struct PoolCameraStatus {
     /// What it would run at if nothing had lowered it; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_mode: Option<PoolCameraMode>,
+    /// Set while this camera can't be given a background effect: so many
+    /// cameras have one already, and no more can at a time. Off and the green
+    /// or blue screen are no effect and can always be picked. Never set off a
+    /// Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_limit: Option<u32>,
     /// How much later than it arrives its picture is shown, to match the
     /// slowest ready camera.
     #[serde(default, skip_serializing_if = "is_no_time")]
@@ -514,6 +533,7 @@ mod tests {
                     height: 1080,
                     fps: 30,
                 }),
+                background_limit: Some(2),
                 held_ms: 80,
                 too_slow: true,
             }],
@@ -533,6 +553,7 @@ mod tests {
                     "onStream": false,
                     "mode": { "width": 1280, "height": 720, "fps": 30 },
                     "fullMode": { "width": 1920, "height": 1080, "fps": 30 },
+                    "backgroundLimit": 2,
                     "heldMs": 80,
                     "tooSlow": true,
                 }],
@@ -574,6 +595,10 @@ mod tests {
             (
                 PoolCameraReason::LentToTalkShow,
                 json!({ "code": "lent-to-talk-show" }),
+            ),
+            (
+                PoolCameraReason::BackgroundLimit { limit: 1 },
+                json!({ "code": "background-limit", "limit": 1 }),
             ),
             (
                 PoolCameraReason::Failed { detail: None },

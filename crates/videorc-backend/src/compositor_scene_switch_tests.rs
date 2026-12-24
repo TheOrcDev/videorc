@@ -287,7 +287,7 @@ async fn publish_with(
         None,
         None,
         None,
-        None,
+        &mut [],
         false,
         false,
         false,
@@ -543,7 +543,7 @@ async fn publish_dual(
         None,
         None,
         None,
-        None,
+        &mut [],
         false,
         false,
         false,
@@ -1263,7 +1263,7 @@ async fn scene_switch_artifact_fixture() {
                 stream_gpu.as_mut(),
                 None,
                 None,
-                None,
+                &mut [],
                 false,
                 false,
                 false,
@@ -1315,6 +1315,8 @@ async fn source_iso_artifact_fixture() {
     // Mirrored in scripts/smoke-separate-source-fixture.mjs (CAMERA_WIDTH/HEIGHT).
     const CAMERA_WIDTH: u32 = 48;
     const CAMERA_HEIGHT: u32 = 36;
+    // Plan 279 M7: a second camera, in no scene, with a file of its own.
+    const SECOND: (u32, u32) = (64, 36);
     assert_eq!(
         crate::source_iso::camera_leg_size(Some((CAMERA_WIDTH, CAMERA_HEIGHT)), (WIDTH, HEIGHT)),
         (CAMERA_WIDTH, CAMERA_HEIGHT),
@@ -1327,11 +1329,11 @@ async fn source_iso_artifact_fixture() {
             continue;
         }
         let mut gpus = if metal {
-            (0..3)
+            (0..4)
                 .map(|_| new_gpu_compositor(false))
                 .collect::<Vec<_>>()
         } else {
-            vec![None, None, None]
+            vec![None, None, None, None]
         };
         if metal && gpus.iter().any(Option::is_none) {
             assert!(
@@ -1365,13 +1367,21 @@ async fn source_iso_artifact_fixture() {
             },
         )
         .await;
+        crate::camera_pool::CameraPool::test_run_fixtures(&state, &[2]).await;
         install_screen(&state, "screen:fixture", 1, 1, [0, 255, 0, 255]).await;
-        let iso_stores = CompositorSourceIsoFrameStores {
-            batches: Arc::new(crate::compositor::source_iso_batch::SourceIsoBatchStore::default()),
-            screen: Arc::new(StdMutex::new(FrameStore::new(2))),
-            camera: Arc::new(StdMutex::new(FrameStore::new(2))),
-            camera_size: (CAMERA_WIDTH, CAMERA_HEIGHT),
-        };
+        let iso_stores = CompositorSourceIsoFrameStores::new(
+            true,
+            vec![
+                SourceIsoCameraLeg {
+                    camera_id: "camera:fixture".into(),
+                    size: (CAMERA_WIDTH, CAMERA_HEIGHT),
+                },
+                SourceIsoCameraLeg {
+                    camera_id: crate::camera_fixture::numbered_fixture_device_id(2),
+                    size: SECOND,
+                },
+            ],
+        );
         {
             let mut compositor = state.compositor.lock().await;
             compositor.source_iso_frame_stores = Some(iso_stores.clone());
@@ -1386,6 +1396,7 @@ async fn source_iso_artifact_fixture() {
                 std::fs::File::create(dir.join(format!("{mode}-combined.yuv"))).unwrap(),
                 std::fs::File::create(dir.join(format!("{mode}-screen.yuv"))).unwrap(),
                 std::fs::File::create(dir.join(format!("{mode}-camera.yuv"))).unwrap(),
+                std::fs::File::create(dir.join(format!("{mode}-camera-2.yuv"))).unwrap(),
             ]
         });
         let luma_at = |bytes: &[u8], x: u32, y: u32| bytes[(y * WIDTH + x) as usize];
@@ -1409,7 +1420,7 @@ async fn source_iso_artifact_fixture() {
                 sustained_camera_fixture_time(),
             )
             .await;
-            let [gpu, iso_screen_gpu, iso_camera_gpu] = gpus.as_mut_slice() else {
+            let [gpu, iso_screen_gpu, iso_camera_gpus @ ..] = gpus.as_mut_slice() else {
                 unreachable!()
             };
             let result = publish_compositor_frame(
@@ -1427,12 +1438,10 @@ async fn source_iso_artifact_fixture() {
                 Some(CompositorSourceIsoOutput {
                     width: WIDTH,
                     height: HEIGHT,
-                    camera_width: CAMERA_WIDTH,
-                    camera_height: CAMERA_HEIGHT,
                     frame_consumer: CompositorFrameConsumer::RawYuvEncoder,
                 }),
                 iso_screen_gpu.as_mut(),
-                iso_camera_gpu.as_mut(),
+                iso_camera_gpus,
                 false,
                 false,
                 false,
@@ -1451,7 +1460,7 @@ async fn source_iso_artifact_fixture() {
                 store.lock().unwrap().latest().unwrap().bytes.to_vec()
             };
             let screen_iso = latest(&iso_stores.screen);
-            let camera_iso = latest(&iso_stores.camera);
+            let camera_iso = latest(&iso_stores.cameras[0].store);
             assert_eq!(primary.len(), raw_yuv420p_len(WIDTH, HEIGHT));
             assert_eq!(screen_iso.len(), raw_yuv420p_len(WIDTH, HEIGHT));
             // Plan 200 D2: the Camera ISO is the camera's own 4:3 size.
@@ -1489,7 +1498,18 @@ async fn source_iso_artifact_fixture() {
                     "{mode} tick {tick}: the Camera ISO is not the camera edge to edge at {x},{y}"
                 );
             }
-            if let Some([combined_file, screen_file, camera_file]) = files.as_mut() {
+            // The second camera's file: that camera (green), never the red one
+            // on air.
+            let second_iso = latest(&iso_stores.cameras[1].store);
+            assert_eq!(second_iso.len(), raw_yuv420p_len(SECOND.0, SECOND.1));
+            let pixels = (SECOND.0 * SECOND.1) as usize;
+            let at = pixels + (SECOND.1 / 8 * SECOND.0 / 2 + SECOND.0 / 4) as usize;
+            assert!(
+                second_iso[at] <= 115 && second_iso[at + pixels / 4] <= 100,
+                "{mode} tick {tick}: the second Camera ISO is not the second camera"
+            );
+            if let Some([combined_file, screen_file, camera_file, second_file]) = files.as_mut() {
+                second_file.write_all(&second_iso).unwrap();
                 combined_file.write_all(&primary).unwrap();
                 screen_file.write_all(&screen_iso).unwrap();
                 camera_file.write_all(&camera_iso).unwrap();
@@ -1515,13 +1535,16 @@ async fn source_iso_artifact_fixture() {
         );
         // Plan 200 D1: once the separate files are shed, their legs stop
         // rendering and the primary keeps publishing.
-        assert!(iso_stores.batches.shed_separate_files());
-        let [gpu, iso_screen_gpu, iso_camera_gpu] = gpus.as_mut_slice() else {
+        for spacing in 0..3 {
+            let at = Instant::now() + Duration::from_secs(spacing);
+            assert!(iso_stores.batches.shed_for_lag(at).is_some());
+        }
+        let [gpu, iso_screen_gpu, iso_camera_gpus @ ..] = gpus.as_mut_slice() else {
             unreachable!()
         };
         #[cfg(target_os = "macos")]
-        for leg in [&mut *iso_screen_gpu, &mut *iso_camera_gpu]
-            .into_iter()
+        for leg in std::iter::once(&mut *iso_screen_gpu)
+            .chain(iso_camera_gpus.iter_mut())
             .flatten()
         {
             assert!(leg.test_draw_capture_buffer(), "a capture's own buffer");
@@ -1541,12 +1564,10 @@ async fn source_iso_artifact_fixture() {
             Some(CompositorSourceIsoOutput {
                 width: WIDTH,
                 height: HEIGHT,
-                camera_width: CAMERA_WIDTH,
-                camera_height: CAMERA_HEIGHT,
                 frame_consumer: CompositorFrameConsumer::RawYuvEncoder,
             }),
             iso_screen_gpu.as_mut(),
-            iso_camera_gpu.as_mut(),
+            iso_camera_gpus,
             false,
             false,
             false,
@@ -1569,19 +1590,25 @@ async fn source_iso_artifact_fixture() {
             90,
             "{mode}: a shed Screen leg stops rendering"
         );
-        assert_eq!(
-            latest_sequence(&iso_stores.camera),
-            90,
-            "{mode}: a shed Camera leg stops rendering"
-        );
+        for camera in iso_stores.cameras.iter() {
+            assert_eq!(
+                latest_sequence(&camera.store),
+                90,
+                "{mode}: a shed Camera leg stops rendering"
+            );
+        }
         #[cfg(target_os = "macos")]
-        for leg in [&*iso_screen_gpu, &*iso_camera_gpu].into_iter().flatten() {
+        for leg in std::iter::once(&*iso_screen_gpu)
+            .chain(iso_camera_gpus.iter())
+            .flatten()
+        {
             assert_eq!(
                 leg.test_capture_imports(),
                 0,
                 "{mode}: a shed leg gives its capture frame back"
             );
         }
+        crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 }
 
@@ -2040,7 +2067,7 @@ async fn source_edit_publication_refuses_stale_camera_and_failed_auxiliary_outpu
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -2236,7 +2263,7 @@ async fn source_edit_takeover_pixels_do_not_prove_hidden_capture_and_clear_revea
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -2420,12 +2447,13 @@ async fn hidden_screen_frost_reaches_every_leg() {
         .await;
         install_screen(&state, "screen:fixture", 1, 1, [0, 255, 0, 255]).await;
         let stream_store = Arc::new(StdMutex::new(FrameStore::new(2)));
-        let iso_stores = CompositorSourceIsoFrameStores {
-            batches: Arc::new(crate::compositor::source_iso_batch::SourceIsoBatchStore::default()),
-            screen: Arc::new(StdMutex::new(FrameStore::new(2))),
-            camera: Arc::new(StdMutex::new(FrameStore::new(2))),
-            camera_size: (CAMERA_WIDTH, CAMERA_HEIGHT),
-        };
+        let iso_stores = CompositorSourceIsoFrameStores::new(
+            true,
+            vec![SourceIsoCameraLeg {
+                camera_id: "camera:fixture".into(),
+                size: (CAMERA_WIDTH, CAMERA_HEIGHT),
+            }],
+        );
         {
             let mut compositor = state.compositor.lock().await;
             compositor.stream_frame_store = Some(stream_store.clone());
@@ -2716,12 +2744,10 @@ async fn hide_screen_render(
         Some(CompositorSourceIsoOutput {
             width: 64,
             height: 36,
-            camera_width: 48,
-            camera_height: 36,
             frame_consumer: CompositorFrameConsumer::RawYuvEncoder,
         }),
         iso_screen_gpu.as_mut(),
-        iso_camera_gpu.as_mut(),
+        std::slice::from_mut(iso_camera_gpu),
         false,
         false,
         false,
