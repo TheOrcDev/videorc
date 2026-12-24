@@ -222,6 +222,21 @@ pub(crate) async fn apply_camera_background(
     renew_camera_background(state, camera_id, layout).await;
 }
 
+/// The app's word about `camera_id`, in a layout it made for that camera. An
+/// effect it names starts now: what comes next may wait for a source, or fail,
+/// and until the effect runs the last guard shows nothing but its ground. An
+/// Off waits for the commit it came with.
+pub(crate) async fn note_camera_background(
+    state: &AppState,
+    camera_id: &str,
+    layout: &LayoutSettings,
+) {
+    state.cameras.note_background(camera_id, layout);
+    if state.cameras.wants_effect(camera_id) {
+        renew_camera_background(state, camera_id, layout).await;
+    }
+}
+
 /// Plan 258 S3: a commit reaches the live camera's stage even when it does not
 /// restart or reuse the camera (a scene switch mid-session leaves it alone).
 /// The camera gets its own background, never the layout's
@@ -1303,13 +1318,13 @@ pub async fn start_preview_camera(
     state: AppState,
     params: PreviewCameraStartParams,
 ) -> PreviewCameraStatus {
-    note_started_camera(&state, &params);
+    note_started_camera(&state, &params).await;
     reopen_preview_camera(state, params).await
 }
 
-fn note_started_camera(state: &AppState, params: &PreviewCameraStartParams) {
+async fn note_started_camera(state: &AppState, params: &PreviewCameraStartParams) {
     if let Some(camera_id) = params.sources.camera_id.as_deref() {
-        state.cameras.note_background(camera_id, &params.layout);
+        note_camera_background(state, camera_id, &params.layout).await;
     }
 }
 
@@ -1319,7 +1334,7 @@ pub(crate) async fn start_preview_camera_and_wait(
     state: AppState,
     params: PreviewCameraStartParams,
 ) -> PreviewCameraStatus {
-    note_started_camera(&state, &params);
+    note_started_camera(&state, &params).await;
     reopen_preview_camera_and_wait(state, params).await
 }
 
@@ -4250,7 +4265,7 @@ pub async fn latest_camera_picture(
 async fn latest_camera_bmp(
     slot: tokio::sync::OwnedMutexGuard<PreviewCameraRuntime>,
     requested_max_width: Option<u32>,
-    cursor: Option<PreviewBmpCursor>,
+    mut cursor: Option<PreviewBmpCursor>,
     format: crate::preview_bmp::PreviewFrameFormat,
 ) -> Option<LatestPreviewBmpPoll> {
     let (generation, frame, shared, raw_epoch) = {
@@ -4262,6 +4277,11 @@ async fn latest_camera_bmp(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let frame = guard.newest()?;
+        // The last guard's ground has the number of the frame it stands in for,
+        // and the client may have that one: it is never "unchanged".
+        let replaced = (guard.frame_store.latest())
+            .is_some_and(|newest| !FrameHandle::ptr_eq(&newest, &frame));
+        cursor = cursor.filter(|_| !replaced);
         let raw_epoch = guard.effect.raw_read_epoch();
         drop(guard);
         (generation, frame, shared, raw_epoch)
@@ -4282,7 +4302,11 @@ async fn latest_camera_bmp(
         // Plan 258 S5 (D2): a frame read while the stage was off is raw. If
         // an effect armed while it was being copied, arming replaced it in
         // the store, so this copy must never be served: the next poll reads
-        // the cover. Checked after the copy, under the store's lock.
+        // the cover. Checked after the copy, under the store's lock. The same
+        // for one the last guard would replace by now.
+        if guard::must_hide(&frame) {
+            return None;
+        }
         if let Some(epoch) = raw_epoch {
             let guard = shared
                 .lock()

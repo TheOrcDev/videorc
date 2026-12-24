@@ -1214,6 +1214,10 @@ impl Worker {
                 if let Some(shared) = shared.upgrade() {
                     let mut guard = lock_shared(&shared);
                     if guard.effect.generation == generation {
+                        tracing::warn!(
+                            "Camera {} stays covered: its background effect can't run here ({reason}). Background set to Off shows the camera.",
+                            guard.last_guard.camera_id()
+                        );
                         guard.effect.unavailable = Some(reason);
                     }
                 }

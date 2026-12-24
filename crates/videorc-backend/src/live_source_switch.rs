@@ -944,6 +944,10 @@ pub async fn switch(
         && let Some(camera_id) = request.device_id.as_deref()
     {
         state.cameras.note_picked(camera_id, picked.as_ref());
+        if state.cameras.wants_effect(camera_id) {
+            let layout = crate::protocol::default_layout_settings();
+            crate::preview_camera::renew_camera_background(state, camera_id, &layout).await;
+        }
     }
     switch_with(state, request, false).await
 }

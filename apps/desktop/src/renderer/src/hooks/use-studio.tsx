@@ -46,6 +46,7 @@ import {
   cameraOutputLayout,
   moveCameraSettingsOnReconcile,
   saveCameraBackground,
+  savedCameraName,
   withCameraAliasesResolved
 } from '@/lib/camera-background'
 import type { ChatOverlayDriver } from '@/lib/chat-overlay'
@@ -5702,7 +5703,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           const background = cameraBackgroundForRoom(
             request.deviceId,
             deviceListRef.current.devices,
-            settingsRef.current.cameraBackgrounds
+            settingsRef.current.cameraBackgrounds,
+            savedCameraName(request.deviceId, captureConfigRef.current.sources)
           )
           return clientRef.current.requestTyped('session.source.switch', {
             ...request,

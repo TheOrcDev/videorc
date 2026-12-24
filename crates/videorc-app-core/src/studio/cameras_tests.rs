@@ -679,6 +679,44 @@ async fn an_agent_cannot_blur_a_camera_over_the_limit() {
     assert_ne!(message.as_deref(), Some(words));
 }
 
+/// Settings of 0.39 have no field for backgrounds: nothing the app sends for a
+/// camera names an effect, not the layout of a start or a scene, not the ready
+/// list, not a pick.
+#[tokio::test]
+async fn settings_without_backgrounds_send_no_effect() {
+    let old = json!({ "cameraLooks": {}, "readyCameras": [{ "id": "desk" }, { "id": NEW }] });
+    let settings = StudioSettings::load(Some(&old));
+    assert!(settings.get("cameraBackgrounds").is_none());
+    let devices = [listed(NEW, Some(OLD))];
+    // As a scene of 0.39 is saved, and as one of a newer version might be.
+    for scene in [
+        json!({ "layoutPreset": "screen-camera" }),
+        json!({ "layoutPreset": "camera-only", "cameraBackground": { "mode": "blur" } }),
+    ] {
+        for camera in ["desk", NEW] {
+            let sent = crate::studio::camera_background::camera_output_layout(
+                &scene,
+                Some(camera),
+                None,
+                false,
+                &settings,
+                &devices,
+            );
+            assert!(sent.get("cameraBackground").is_none(), "{camera}: {sent}");
+        }
+    }
+    let ready = ready_params(
+        &ids(&["desk", NEW]),
+        &json!({ "layout": {}, "video": {} }),
+        None,
+        &devices,
+        |_| None,
+    );
+    for camera in ready["cameras"].as_array().unwrap() {
+        assert!(camera.get("background").is_none(), "{camera}");
+    }
+}
+
 /// The same for the ready list: the blur in use is sent, never an old Off.
 #[test]
 fn the_ready_list_never_says_an_old_off() {

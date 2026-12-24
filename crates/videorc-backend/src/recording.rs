@@ -5209,7 +5209,7 @@ async fn start_session_with_timeline(
     if !params.purpose.is_performance_check()
         && let Some(camera_id) = params.sources.camera_id.as_deref()
     {
-        state.cameras.note_background(camera_id, &params.layout);
+        crate::preview_camera::note_camera_background(&state, camera_id, &params.layout).await;
     }
     // Held until this start has run or failed, so a Record or Go Live that
     // lands meanwhile waits in `hand_over_replay_only_session`.

@@ -32,7 +32,8 @@ const GROUND_RENEWED_AFTER: Duration = Duration::from_millis(500);
 /// covers after this long is a fault, and the log says so.
 const FAULT_AFTER: Duration = Duration::from_secs(2);
 
-fn must_hide(frame: &CameraFrame) -> bool {
+/// Whether nobody may see `frame`, as of now.
+pub(super) fn must_hide(frame: &CameraFrame) -> bool {
     matches!(frame.camera_picture(), Some(CameraPicture::Plain(plain)) if plain.is_hidden())
 }
 
@@ -77,6 +78,10 @@ struct Covering {
 }
 
 impl LastGuard {
+    pub(super) fn camera_id(&self) -> &str {
+        &self.camera_id
+    }
+
     pub(super) fn watch(&mut self, camera_id: &str, plain: PlainPicture) {
         self.camera_id = camera_id.to_string();
         self.plain = Some(plain);
@@ -87,10 +92,14 @@ impl LastGuard {
         let Some(plain) = self.plain.as_ref() else {
             return frame;
         };
-        frame.mark_camera_picture(CameraPicture::Plain(plain.clone()));
+        if frame.camera_picture().is_none() {
+            frame.mark_camera_picture(CameraPicture::Plain(plain.clone()));
+        }
         if !must_hide(&frame) {
             self.ground = None;
-            self.covering = None;
+            if self.covering.take().is_some_and(|covering| covering.told) {
+                tracing::info!("Camera {} is no longer covered.", self.camera_id);
+            }
             return frame;
         }
         let at = frame.captured_at;
@@ -109,7 +118,9 @@ impl LastGuard {
         }
         let current = self.ground.take().filter(|ground| {
             (ground.width, ground.height) == (frame.width, frame.height)
-                && frame.captured_at.saturating_duration_since(ground.captured_at)
+                && frame
+                    .captured_at
+                    .saturating_duration_since(ground.captured_at)
                     < GROUND_RENEWED_AFTER
         });
         self.ground
@@ -161,7 +172,10 @@ mod tests {
         let processed = publish(&mut store, 4);
         processed.mark_camera_picture(CameraPicture::Safe);
         publish(&mut store, 5);
-        assert!(FrameHandle::ptr_eq(&guard.pass(processed.clone()), &processed));
+        assert!(FrameHandle::ptr_eq(
+            &guard.pass(processed.clone()),
+            &processed
+        ));
 
         plain.set_hidden(false);
         let last = publish(&mut store, 6);

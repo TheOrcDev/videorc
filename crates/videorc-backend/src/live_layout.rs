@@ -1303,7 +1303,7 @@ async fn apply_scene_transaction(
     // now: the starts and the commit below read it back, so what the app says
     // while they wait is not lost.
     if let Some(camera_id) = target_sources.camera_id.as_deref() {
-        state.cameras.note_background(camera_id, &params.layout);
+        crate::preview_camera::note_camera_background(state, camera_id, &params.layout).await;
     }
     let session_active = state.recording.lock().await.is_some();
     // Plan 216 D1: readiness covers only composition additions. Retention

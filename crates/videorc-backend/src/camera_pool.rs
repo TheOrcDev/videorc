@@ -618,6 +618,10 @@ impl CameraPool {
         self.wake();
     }
 
+    pub(crate) fn wants_effect(&self, camera_id: &str) -> bool {
+        self.lock().wants_effect(camera_id)
+    }
+
     /// The look every start of `camera_id` takes ([`CameraLook`]).
     pub(crate) fn look_or(&self, camera_id: &str, layout: &LayoutSettings) -> CameraLook {
         self.lock().look_or(camera_id, layout).clone()
@@ -1100,8 +1104,10 @@ pub async fn set_ready_cameras(
     validate_ready_list(&params.cameras)?;
     let pool = &state.cameras;
     let used = crate::compositor::cameras_in_use(state).await;
-    let is_on_air = |entries: &PoolState, key: &SourceKey| {
-        used.all.iter().any(|id| entries.same_camera(id, &key.id))
+    // The layout on air is the one of the camera in its main box, the first.
+    let has_the_layout = |entries: &PoolState, key: &SourceKey| {
+        let main_box = used.on_air.first();
+        main_box.is_some_and(|id| entries.same_camera(id, &key.id))
     };
     {
         let mut entries = pool.lock();
@@ -1111,11 +1117,11 @@ pub async fn set_ready_cameras(
             .map(|camera| SourceKey::camera(camera.camera_id.clone()))
             .collect();
         for camera in &params.cameras {
-            // An effect that ends on the camera on air ends with its layout, as
+            // An effect that ends on the main box's camera ends with its layout, as
             // below. A restart before that still has it.
             let key = SourceKey::camera(camera.camera_id.clone());
             let ends_with_its_layout = entries.main_is(&key)
-                && is_on_air(&entries, &key)
+                && has_the_layout(&entries, &key)
                 && entries.wants_effect(&key.id)
                 && !is_effect(camera.background.as_ref());
             if !ends_with_its_layout {
@@ -1139,12 +1145,12 @@ pub async fn set_ready_cameras(
         let entries = pool.lock();
         let main = entries.main_key.iter().filter_map(|key| {
             let layout = entries.layout_for(&key.id);
-            let on_air = is_on_air(&entries, key);
+            let has_the_layout = has_the_layout(&entries, key);
             let effect = layout
                 .camera_background
                 .as_ref()
                 .is_some_and(|background| background.mode != CameraBackgroundMode::Off);
-            (entries.is_ready(key) && (effect || !on_air))
+            (entries.is_ready(key) && (effect || !has_the_layout))
                 .then(|| (Arc::clone(&entries.main), layout))
         });
         entries
@@ -2382,6 +2388,50 @@ mod tests {
             latest_camera_picture(&state, &second, None, Some(cursor)).await,
             Some(LatestPreviewBmpPoll::Frame(_))
         ));
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// The last guard's ground has its frame's number. A strip that already
+    /// shows that very frame is told to change, or it would go on showing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_strip_never_keeps_the_picture_the_last_guard_took_away() {
+        use crate::preview_bmp::{LatestPreviewBmpPoll, PreviewBmpCursor};
+        use crate::preview_camera::effect_stage::NEUTRAL_GROUND_BGRA;
+        use crate::preview_camera::latest_camera_picture;
+
+        let state = test_state();
+        state.cameras.test_run_effects_here();
+        start_preview_camera(state.clone(), show(1)).await;
+        runs_again(&state, 1, None).await;
+        let id = numbered_fixture_device_id(1);
+        let is_ground = |bytes: &[u8]| {
+            let (pixels, _) = bytes[54..].as_chunks::<4>();
+            pixels.iter().all(|pixel| *pixel == NEUTRAL_GROUND_BGRA)
+        };
+        let mut layout = default_layout_settings();
+        // The camera's next frame may come between the two requests, so more
+        // than once.
+        for round in 0..20 {
+            layout.camera_background = None;
+            state.cameras.note_background(&id, &layout);
+            let poll = latest_camera_picture(&state, &id, Some(80), None).await;
+            let Some(LatestPreviewBmpPoll::Frame(shown)) = poll else {
+                panic!("round {round}: no picture");
+            };
+            assert!(!is_ground(&shown.bytes), "round {round}");
+            // Only the word: nothing tells the running effect stage.
+            layout.camera_background = Some(blur());
+            state.cameras.note_background(&id, &layout);
+            let cursor = PreviewBmpCursor {
+                generation: shown.generation,
+                sequence: shown.sequence,
+            };
+            let poll = latest_camera_picture(&state, &id, Some(80), Some(cursor)).await;
+            let Some(LatestPreviewBmpPoll::Frame(shown)) = poll else {
+                panic!("round {round}: the strip keeps the room");
+            };
+            assert!(is_ground(&shown.bytes), "round {round}");
+        }
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 

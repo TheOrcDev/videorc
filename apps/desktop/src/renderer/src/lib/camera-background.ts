@@ -436,6 +436,18 @@ export function cameraBackgroundForRoom(
   return resolved.kind === 'nothing-saved' ? null : resolved.background
 }
 
+/** The name saved with a selected or wanted camera, for one that is not listed now. */
+export function savedCameraName(
+  cameraId: string,
+  sources: Pick<
+    SourceSelection,
+    'cameraId' | 'cameraName' | 'wantedCameraId' | 'wantedCameraName'
+  >
+): string | undefined {
+  if (sources.cameraId === cameraId && sources.cameraName) return sources.cameraName
+  return sources.wantedCameraId === cameraId ? sources.wantedCameraName : undefined
+}
+
 /** The two screen colours as the key's hex (lib/green-screen's, kept here free of UI imports). */
 const KEY_HEX = { green: '#00FF00', blue: '#0000FF' } as const
 

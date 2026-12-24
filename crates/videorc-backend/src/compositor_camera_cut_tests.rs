@@ -294,8 +294,11 @@ async fn a_plain_frame_of_a_camera_with_an_effect_reaches_no_output() {
             let newest = iso
                 .batches
                 .select(sequence, source_iso_batch::COMBINED, |_| true);
-            let newest = newest.unwrap().unwrap();
-            complete += usize::from(newest.frame.sequence == sequence);
+            // None yet: the first ticks may find a camera taken.
+            let whole = newest
+                .unwrap()
+                .is_some_and(|newest| newest.frame.sequence == sequence);
+            complete += usize::from(whole);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(complete > 20, "the recording goes on: {complete} of 40");
@@ -343,7 +346,9 @@ async fn the_only_camera_file_never_holds_up_the_recording_after_a_cut() {
             let newest = iso
                 .batches
                 .select(sequence, source_iso_batch::COMBINED, |_| true);
-            newest.unwrap().unwrap().frame.sequence == sequence
+            newest
+                .unwrap()
+                .is_some_and(|newest| newest.frame.sequence == sequence)
                 && camera_in(&program) == Some(on_air)
                 && camera_in(&iso.cameras[0].store) == file
         })
