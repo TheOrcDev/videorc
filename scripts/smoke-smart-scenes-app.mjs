@@ -6,7 +6,8 @@
 // a screen on the vertical leg while the program is Camera only).
 // Keeps plan 210's relaunch, Follow, Hide screen on every output,
 // password-manager hide, and plan 219's out-of-sight recovery checks. A titled
-// window resized while it is recorded must fill the picture again (W117).
+// window resized while it is recorded must fill the picture again (W117), and a
+// setting that can only record a whole display must refuse the window (W98).
 //
 // Alpha is red/full-bleed; Beta is blue/shrunk. Encoded frame analysis must
 // see every cut, zero black and zero wrong-layout frames. Switch timing and
@@ -22,7 +23,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { hostname, loadavg, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -70,7 +71,8 @@ import {
   smartScenesVerdict,
   switchGate,
   unwrapContentClockMs,
-  windowFillsPictureVerdict
+  windowFillsPictureVerdict,
+  windowRefusalVerdict
 } from './lib/smart-scenes-gate.mjs'
 import { requestSmokeCommand, waitForRendererHook } from './lib/smoke-command-client.mjs'
 import {
@@ -696,6 +698,44 @@ try {
       rows,
       recording: run.recording,
       detail: rows.map((row) => `${row.window} captured at ${row.capture}`).join(', ')
+    }
+  })
+
+  // A Mac records 4K 60 through FFmpeg, which only knows whole displays: with
+  // a window shared it once put the whole main display into the file. Going
+  // live has its own limits, which must refuse before any source is opened.
+  summary.steps.windowRefusals = await step('window-refusals', async () => {
+    const rows = []
+    for (const [name, recordVideo, live, wanted] of [
+      [
+        'record 4K 60',
+        {
+          preset: 'record-4k60-experimental',
+          width: 3840,
+          height: 2160,
+          fps: 60,
+          bitrateKbps: 50000
+        },
+        false,
+        /Window capture can't run with this recording setting\./
+      ],
+      [
+        'record 1440p 60 while live',
+        { ...video, width: 2560, height: 1440, fps: 60, bitrateKbps: 16000 },
+        true,
+        /30fps recording profile|must be 1080p or lower|4K livestreaming is not enabled/
+      ]
+    ])
+      rows.push({
+        name,
+        ...windowRefusalVerdict({ name, wanted, ...(await refusedStart(smoke, recordVideo, live)) })
+      })
+    const failures = rows.flatMap((row) => row.failures)
+    return {
+      ok: failures.length === 0,
+      failures,
+      rows,
+      detail: rows.map((row) => `${row.name}: "${row.refusal}", no file`).join('; ')
     }
   })
 
@@ -2132,6 +2172,54 @@ function decodeFrameAt(file, ptsMs) {
   )
   assert.equal(frame.length, width * height * 3, `no frame at ${Math.round(ptsMs)} ms of ${file}`)
   return { frame, width, height }
+}
+
+/** Every recording, stream or unfinished file under the evidence directory. */
+function mediaFiles() {
+  return readdirSync(outputDirectory, { recursive: true })
+    .map(String)
+    .filter((path) => /\.(mp4|mkv|mov|m4a|aac|wav|flv|ts|h264|hevc|part|tmp|partial)$/i.test(path))
+}
+
+/**
+ * Asks for a start that must be refused. Should it start after all, it stops at
+ * once and its files go: they may hold the whole display.
+ */
+async function refusedStart(smoke, recordVideo, live) {
+  const directory = await requestSmokeCommand(
+    smoke,
+    'authorize-smoke-resource',
+    { path: outputDirectory, kind: 'output-directory' },
+    { timeoutMs }
+  )
+  const { visual } = await createRendererDriver(smoke).state()
+  assert.ok(visual.sources.windowId, 'a window must be shared')
+  // Nothing listens there: a refused start never connects.
+  const serverUrl = live ? `rtmp://127.0.0.1:${await freeTcpPort(rtmpPortBase)}/live` : ''
+  const streamKey = live ? 'smart-scenes' : ''
+  const before = new Set(mediaFiles())
+  let refusal = null
+  await request(ws, timeoutMs, 'session.start', {
+    sources: visual.sources,
+    layout: visual.layout,
+    background: null,
+    output: {
+      recordEnabled: true,
+      streamEnabled: live,
+      outputDirectoryCapability: directory.capabilityId,
+      video: recordVideo,
+      rtmp: { preset: 'custom', serverUrl, streamKey }
+    }
+  }).catch((error) => {
+    refusal = error?.message ?? String(error)
+  })
+  if (refusal == null) await request(ws, timeoutMs, 'session.stop')
+  // A file written by a process that is still ending would show by then.
+  await sleep(1500)
+  const { state } = await request(ws, timeoutMs, 'recording.status')
+  const files = mediaFiles().filter((path) => !before.has(path))
+  for (const path of files) rmSync(join(outputDirectory, path), { force: true })
+  return { refusal, state, files }
 }
 
 /** Decodes one file to per-frame features and anchors it on the flashes. */

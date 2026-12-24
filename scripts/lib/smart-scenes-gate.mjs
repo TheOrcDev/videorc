@@ -848,6 +848,21 @@ export function windowFillsPictureVerdict({ frame, width, height, window, tolera
 }
 
 /**
+ * A start that could only record a whole display while a window is shared: it
+ * must be refused in the wanted words, with nothing running and no file left,
+ * not even an empty one.
+ */
+export function windowRefusalVerdict({ name, wanted, refusal, state, files }) {
+  const failures = []
+  if (refusal == null) failures.push(`${name}: a shared window was not refused`)
+  else if (!wanted.test(refusal)) failures.push(`${name}: refused for another reason: ${refusal}`)
+  if (!['idle', 'failed'].includes(state))
+    failures.push(`${name}: the session is ${state} after it`)
+  if (files.length > 0) failures.push(`${name}: left ${files.join(', ')}`)
+  return { ok: failures.length === 0, failures, refusal, files }
+}
+
+/**
  * The whole run: every step's verdict in one list, in step order, so the
  * summary's last lines name what failed.
  */

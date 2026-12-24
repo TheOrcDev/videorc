@@ -27,7 +27,8 @@ import {
   sharpFraction,
   smartScenesVerdict,
   switchGate,
-  windowFillsPictureVerdict
+  windowFillsPictureVerdict,
+  windowRefusalVerdict
 } from './smart-scenes-gate.mjs'
 
 describe('windowFillsPictureVerdict (W117)', () => {
@@ -746,6 +747,36 @@ describe('newScenesGate', () => {
       'scene for Fixture Alpha is named "Fixture Alpha 2"',
       'scene "Fixture Alpha 2" pins audio; Add scene… keeps none',
       'no scene made for Fixture Beta (com.videorc.fixture.beta)'
+    ])
+  })
+})
+
+describe('windowRefusalVerdict (W98)', () => {
+  const said =
+    "Window capture can't run with this recording setting. Choose a screen, or choose 30 fps."
+  const verdict = (answer) =>
+    windowRefusalVerdict({
+      name: 'record 4K 60',
+      wanted: /Window capture can't run/,
+      refusal: said,
+      state: 'idle',
+      files: [],
+      ...answer
+    }).failures
+
+  it('takes the wanted refusal that leaves nothing behind', () => {
+    assert.deepEqual(verdict({}), [])
+    assert.deepEqual(verdict({ state: 'failed' }), [])
+  })
+
+  it('fails a start, another reason, a session that runs on and any file', () => {
+    assert.deepEqual(verdict({ refusal: null, state: 'recording', files: ['a.mp4'] }), [
+      'record 4K 60: a shared window was not refused',
+      'record 4K 60: the session is recording after it',
+      'record 4K 60: left a.mp4'
+    ])
+    assert.deepEqual(verdict({ refusal: 'No space left' }), [
+      'record 4K 60: refused for another reason: No space left'
     ])
   })
 })
