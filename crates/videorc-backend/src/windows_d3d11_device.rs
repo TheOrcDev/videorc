@@ -6782,10 +6782,7 @@ mod runtime {
             };
             let mut compositor = match WindowsD3d11Compositor::new(&device, 1) {
                 Ok(compositor) => compositor,
-                Err(error) => {
-                    eprintln!("skipping: no scene compositor: {}", error.detail);
-                    return;
-                }
+                Err(error) => panic!("no scene compositor on a D3D11 device: {}", error.detail),
             };
             let descriptor = WindowsD3d11PointerShapeDescriptor {
                 kind: WindowsD3d11PointerShapeKind::Color,
