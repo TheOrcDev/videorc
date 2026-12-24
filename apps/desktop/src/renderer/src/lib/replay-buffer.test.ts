@@ -54,7 +54,8 @@ describe('startBufferOnlySession', () => {
     }
     let held = {
       captureConfig: screenOnly,
-      scene: scene([source('source:screen', 'screen')])
+      scene: scene([source('source:screen', 'screen')]),
+      devices: []
     }
     const { client, requests } = sessionStartClient()
 
@@ -74,7 +75,8 @@ describe('startBufferOnlySession', () => {
         ...screenOnly,
         layout: { ...screenOnly.layout, arrangementMode: 'freeform' }
       },
-      scene: scene([source('source:screen', 'screen'), source('source:camera', 'camera')])
+      scene: scene([source('source:screen', 'screen'), source('source:camera', 'camera')]),
+      devices: []
     }
     authorize({ capabilityId: 'capability:1' })
     await started

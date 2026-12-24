@@ -997,7 +997,7 @@ impl Inner {
         Minted {
             intent,
             requested: self.capture.config.clone(),
-            studio: StudioSettings::load(self.settings.get(keys::SETTINGS)),
+            studio: self.aligned_studio_settings(),
             background,
             leg_scene: leg_id.and_then(|id| self.stored_scene(&id)),
             protected: self.exclusion.wanted.clone(),
@@ -1315,12 +1315,15 @@ impl<B: StudioBackend> Studio<B> {
             .sources_override
             .clone()
             .unwrap_or_else(|| requested["sources"].clone());
+        let devices = self.lock().sources.devices.devices.clone();
         // Plan 258: the camera's look and background at the output boundary
         // (`cameraOutputLayout`), so no commit can drop either.
         let layout = super::camera_background::camera_output_layout(
             &layout,
             string(sources.get("cameraId")),
+            string(sources.get("cameraName")),
             &studio,
+            &devices,
         );
 
         // Plan 210 S3: the strict check, against the held devices (one fresh
@@ -1330,7 +1333,6 @@ impl<B: StudioBackend> Studio<B> {
             if !options.strict_sources {
                 return None;
             }
-            let devices = self.lock().sources.devices.devices.clone();
             let scene_app = options.scene_app.clone().flatten();
             let visual = preflight_visual(&layout, &sources, background.as_ref());
             let backend = self.backend.clone();
@@ -1473,6 +1475,7 @@ impl<B: StudioBackend> Studio<B> {
             let mut scene = studio_scene_params(
                 &CaptureConfigView::from_loaded(&config).config,
                 &studio,
+                &devices,
                 false,
                 &protected,
             );
@@ -2274,19 +2277,20 @@ impl<B: StudioBackend> Studio<B> {
             else {
                 return false;
             };
-            let Some(normalized) =
-                super::camera_background::normalize_camera_background(Some(background))
-            else {
+            let camera_name = string(inner.capture.config["sources"].get("cameraName"))
+                .filter(|name| !name.is_empty())
+                .map(str::to_string);
+            let mut settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+            let Some(backgrounds) = super::camera_background::save_camera_background(
+                settings.get("cameraBackgrounds"),
+                &inner.sources.devices.devices,
+                &camera,
+                camera_name.as_deref(),
+                background,
+            ) else {
                 return false;
             };
-            let mut settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
-            let mut backgrounds = settings
-                .get("cameraBackgrounds")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            backgrounds.insert(camera.clone(), normalized);
-            settings.set("cameraBackgrounds", Value::Object(backgrounds));
+            settings.set("cameraBackgrounds", backgrounds);
             settings.set("cameraBackgroundMigration", json!(1));
             let write = SettingWrite::Put {
                 key: keys::SETTINGS.to_string(),
@@ -2302,7 +2306,9 @@ impl<B: StudioBackend> Studio<B> {
             super::camera_background::camera_output_layout(
                 &inner.capture.config["layout"],
                 Some(&camera),
+                camera_name.as_deref(),
                 &settings,
+                &inner.sources.devices.devices,
             )
         };
         self.publish();
@@ -2336,9 +2342,13 @@ impl<B: StudioBackend> Studio<B> {
                 state.library.scenes.iter().map(Into::into).collect();
             let camera =
                 string(inner.capture.config["sources"].get("cameraId")).filter(|id| !id.is_empty());
+            let camera_name = string(inner.capture.config["sources"].get("cameraName"))
+                .filter(|name| !name.is_empty());
             let Some(next) = super::camera_background_migration::migrated_settings(
                 &settings,
                 camera,
+                camera_name,
+                &inner.sources.devices.devices,
                 &scenes,
                 inner.scenes.on_stream.as_deref(),
             ) else {

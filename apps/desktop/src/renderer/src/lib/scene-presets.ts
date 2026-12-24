@@ -7,6 +7,7 @@ import type {
   SourceSelection
 } from './backend'
 import {
+  cameraAlternateIdMatches,
   defaultCaptureConfig,
   findRememberedSource,
   isOldWindowsScreenSourceId,
@@ -550,8 +551,28 @@ export function sceneSourceGaps(visual: SceneVisual, devices: readonly Device[])
     visual.layout.arrangementMode === 'freeform'
       ? Boolean(visual.sources.cameraId)
       : layoutPresetNeedsCamera(visual.layout.layoutPreset)
-  )
-    check(visual.sources.cameraId, 'camera', 'camera')
+  ) {
+    const cameraId = visual.sources.cameraId
+    if (!cameraId) {
+      gaps.push({ source: 'camera', state: 'off' })
+    } else {
+      const exact = devices.some(
+        (device) =>
+          device.id === cameraId && device.kind === 'camera' && device.status === 'available'
+      )
+      const uniqueAlternate =
+        !exact &&
+        devices.filter(
+          (device) =>
+            device.kind === 'camera' &&
+            device.status === 'available' &&
+            cameraAlternateIdMatches(device, cameraId, visual.sources.cameraName)
+        ).length === 1
+      if (!exact && !uniqueAlternate) {
+        gaps.push({ source: 'camera', state: 'unavailable' })
+      }
+    }
+  }
   const baseId = visual.sources.windowId ?? visual.sources.screenId
   if (
     (visual.layout.arrangementMode === 'freeform' ||

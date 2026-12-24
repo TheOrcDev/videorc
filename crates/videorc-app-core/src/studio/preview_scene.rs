@@ -132,12 +132,22 @@ pub fn camera_look_layout(
 pub fn camera_output_layout(
     layout: &LayoutSettings,
     camera_id: Option<&str>,
+    camera_name: Option<&str>,
     studio: &StudioSettings,
+    devices: &[videorc_protocol::Device],
 ) -> LayoutSettings {
     let looked = camera_look_layout(layout, camera_id, studio);
     serde_json::to_value(&looked)
         .ok()
-        .map(|layout| super::camera_background::camera_output_layout(&layout, camera_id, studio))
+        .map(|layout| {
+            super::camera_background::camera_output_layout(
+                &layout,
+                camera_id,
+                camera_name,
+                studio,
+                devices,
+            )
+        })
         .and_then(|layout| serde_json::from_value(layout).ok())
         .unwrap_or(looked)
 }
@@ -153,13 +163,16 @@ pub fn camera_output_layout(
 pub fn studio_scene_params(
     capture: &CaptureConfig,
     studio: &StudioSettings,
+    devices: &[videorc_protocol::Device],
     smoke_preview: bool,
     protected: &[u32],
 ) -> SceneConfigParams {
     let layout = camera_output_layout(
         &capture.layout,
         capture.sources.camera_id.as_deref(),
+        capture.camera_name.as_deref(),
         studio,
+        devices,
     );
     let sources = if smoke_preview {
         smoke_preview_compositor_sources(&capture.sources, &layout.layout_preset)
@@ -205,6 +218,7 @@ pub fn preview_scene_request(
         let mut params = studio_scene_params(
             &snapshot.settings.capture,
             &snapshot.settings.studio,
+            &snapshot.sources.devices.devices,
             smoke_preview,
             &snapshot.capture_exclusion.wanted,
         );
@@ -599,7 +613,7 @@ mod tests {
             })
             .to_string(),
         )));
-        let params = studio_scene_params(&capture, &studio, false, &[]);
+        let params = studio_scene_params(&capture, &studio, &[], false, &[]);
         assert!(params.layout.camera_background.is_some());
         assert!(params.layout.camera_chroma_key_enabled);
         assert_eq!(params.layout.camera_chroma_key_color, "#0000FF");
@@ -696,7 +710,7 @@ mod tests {
         let mut capture = CaptureConfig::default();
         capture.sources.camera_id = Some("camera:1".into());
         capture.sources.test_pattern = true;
-        let request = studio_scene_params(&capture, &StudioSettings::default(), false, &[]);
+        let request = studio_scene_params(&capture, &StudioSettings::default(), &[], false, &[]);
         let reload = PreviewReload {
             request: request.clone(),
             layout: doc["layout"].clone(),

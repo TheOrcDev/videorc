@@ -20,7 +20,7 @@ export function selectWindowsDshowCamera(devices, preferredId) {
     (device) =>
       device?.kind === 'camera' &&
       device?.status === 'available' &&
-      /^camera:windows-dshow:[0-9a-f]+$/i.test(device.id ?? '')
+      /^camera:windows-dshow:[0-9a-f]+(?:~[0-9a-f]+)?$/i.test(device.id ?? '')
   )
   if (!preferredId) return available[0] ?? null
   const selected = available.find((device) => device.id === preferredId)

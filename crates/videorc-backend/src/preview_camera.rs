@@ -1218,9 +1218,79 @@ pub(crate) async fn start_preview_camera_for_layout_until_transition_complete(
 }
 
 #[cfg(target_os = "windows")]
+fn resolve_windows_camera_in_inventory(
+    inventory: &str,
+    camera_id: &str,
+    fallback_name: &str,
+) -> Result<String, String> {
+    let owner_ctx = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id)
+        .filter(|identity| identity.instance_hash.is_none())
+        .map(|identity| {
+            crate::camera_capture::windows_in_run_legacy_owner_context(&identity.friendly_name)
+        })
+        .unwrap_or_default();
+    resolve_windows_camera_in_inventory_with_owner(inventory, camera_id, fallback_name, &owner_ctx)
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn resolve_windows_camera_in_inventory_with_owner(
+    inventory: &str,
+    camera_id: &str,
+    fallback_name: &str,
+    owner_ctx: &crate::camera_capture::WindowsLegacyOwnerContext,
+) -> Result<String, String> {
+    if let Some(identity) = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id) {
+        // Plan 279 M1 (Blocker 1c & 5): for a legacy id with a remembered
+        // in-run owner, resolve the owner FIRST so unplugging the owner while
+        // its twin remains never silently opens the twin.
+        if identity.instance_hash.is_none()
+            && let Some(owner_hash) = owner_ctx.owner_hash.as_deref()
+        {
+            let owner_identity = crate::camera_capture::WindowsDshowCameraIdentity {
+                friendly_name: identity.friendly_name.clone(),
+                instance_hash: Some(owner_hash.to_string()),
+            };
+            if let Ok(target) = crate::audio_capture_adapter::resolve_dshow_video_identity(
+                inventory,
+                &owner_identity,
+            ) {
+                return Ok(target);
+            }
+            // Owner is gone. Fall back to name lookup ONLY if the unique match
+            // is NOT a camera already known as another twin in this run (so
+            // replugging the same camera into another USB port still works,
+            // while a remaining twin is refused).
+            let target =
+                crate::audio_capture_adapter::resolve_dshow_video_identity(inventory, &identity)
+                    .map_err(|error| error.to_string())?;
+            if let Some(target_hash) =
+                crate::camera_capture::windows_pnp_device_instance_path(&target)
+                    .map(|inst| crate::camera_capture::windows_pnp_instance_hash(&inst))
+                && owner_ctx
+                    .known_other_twin_hashes
+                    .iter()
+                    .any(|known| known == &target_hash)
+            {
+                return Err(format!(
+                    "`{}` isn't connected on its saved USB port. Plug it back into the port it used, or choose another camera in Sources.",
+                    identity.friendly_name
+                ));
+            }
+            return Ok(target);
+        }
+        crate::audio_capture_adapter::resolve_dshow_video_identity(inventory, &identity)
+            .map_err(|error| error.to_string())
+    } else {
+        crate::audio_capture_adapter::resolve_dshow_video_name(inventory, fallback_name)
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
 async fn resolve_windows_camera_target(
     state: &AppState,
     ffmpeg: &str,
+    camera_id: &str,
     selected: &str,
 ) -> Result<String, String> {
     #[cfg(test)]
@@ -1231,8 +1301,7 @@ async fn resolve_windows_camera_target(
         .test_dshow_inventory
         .clone()
     {
-        return crate::audio_capture_adapter::resolve_dshow_video_name(&inventory, selected)
-            .map_err(|error| error.to_string());
+        return resolve_windows_camera_in_inventory(&inventory, camera_id, selected);
     }
     #[cfg(not(test))]
     let _ = state;
@@ -1244,6 +1313,7 @@ async fn resolve_windows_camera_target(
         .try_acquire_owned()
         .map_err(|_| "Camera inventory is still closing. Retry shortly.".to_string())?;
     let ffmpeg = ffmpeg.to_string();
+    let camera_id = camera_id.to_string();
     let selected = selected.to_string();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -1260,11 +1330,11 @@ async fn resolve_windows_camera_target(
             WINDOWS_CAMERA_INVENTORY_TIMEOUT,
         )
         .map_err(|error| format!("Could not verify the selected camera: {error}"))?;
-        crate::audio_capture_adapter::resolve_dshow_video_name(
+        resolve_windows_camera_in_inventory(
             &String::from_utf8_lossy(&output.stderr),
+            &camera_id,
             &selected,
         )
-        .map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| format!("Camera inventory owner failed: {error}"))?
@@ -1354,7 +1424,7 @@ async fn start_preview_camera_with_owner(
         // Plan 258 S2: the fixture camera has no DirectShow device to resolve.
         Ok(unique_id)
     } else {
-        resolve_windows_camera_target(&state, &ffmpeg_path, &unique_id).await
+        resolve_windows_camera_target(&state, &ffmpeg_path, &camera_id, &unique_id).await
     } {
         Ok(target) => target,
         Err(error) => {
@@ -3348,7 +3418,7 @@ pub(crate) async fn camera_connection_changed(
     event: &crate::device_watch::CameraConnectionEvent,
 ) {
     let mut slot = state.preview_camera.lock().await;
-    if !crate::device_watch::camera_event_matches(slot.status.device_unique_id.as_deref(), event)
+    if !camera_event_matches_slot(&slot, event)
         || slot.starting.is_some()
         || slot.pending_stop_generation.is_some()
         || state.process_shutdown_requested()
@@ -3396,6 +3466,60 @@ fn camera_event_label(
     dshow_name.unwrap_or_else(|| event.name.clone())
 }
 
+fn linux_by_id_camera_path(camera_id: Option<&str>) -> Option<String> {
+    let path = crate::linux_v4l2_camera::parse_linux_v4l2_camera_id(camera_id?)?;
+    path.contains("/by-id/").then_some(path)
+}
+
+fn camera_event_matches_slot(
+    slot: &PreviewCameraRuntime,
+    event: &crate::device_watch::CameraConnectionEvent,
+) -> bool {
+    if crate::device_watch::camera_event_matches(slot.status.device_unique_id.as_deref(), event) {
+        return true;
+    }
+    // Plan 279 M1: on Linux a single webcam started under its `by-id` id pins
+    // its running path to `by-path` so a later twin cannot hijack it. If that
+    // single webcam is unplugged and moved to another USB port, the connect
+    // edge carries the same `by-id` as `unique_id` with the new port's
+    // `by-path` as `alternate_unique_id`. A known twin is listed under its own
+    // `by-path`, never as `unique_id == by-id`, so it cannot match here.
+    event.connected
+        && slot.status.state == PreviewCameraState::Disconnected
+        && linux_by_id_camera_path(slot.status.camera_id.as_deref()).as_deref()
+            == Some(event.unique_id.as_str())
+}
+
+fn reconnect_device_unique_id(
+    previous_device_unique_id: String,
+    camera_id: Option<&str>,
+    event: &crate::device_watch::CameraConnectionEvent,
+) -> String {
+    if !event.connected
+        || crate::device_watch::camera_event_matches(Some(&previous_device_unique_id), event)
+    {
+        return previous_device_unique_id;
+    }
+    if linux_by_id_camera_path(camera_id).as_deref() == Some(event.unique_id.as_str()) {
+        if let Some(new_by_path) = event
+            .alternate_unique_id
+            .as_deref()
+            .filter(|path| path.contains("/by-path/"))
+        {
+            return new_by_path.to_string();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_v4l2_camera::resolve_linux_v4l2_running_path(&event.unique_id);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return event.unique_id.clone();
+        }
+    }
+    previous_device_unique_id
+}
+
 fn prepare_camera_reconnect(
     state: &AppState,
     slot: &mut PreviewCameraRuntime,
@@ -3404,12 +3528,7 @@ fn prepare_camera_reconnect(
     PreparedCameraStart,
     CaptureRecoveryExplicitCameraMutationLease,
 )> {
-    if !event.connected
-        || !crate::device_watch::camera_event_matches(
-            slot.status.device_unique_id.as_deref(),
-            event,
-        )
-    {
+    if !event.connected || !camera_event_matches_slot(slot, event) {
         return None;
     }
     let label = camera_event_label(slot, event);
@@ -3421,7 +3540,12 @@ fn prepare_camera_reconnect(
         return None;
     }
     let mutation = state.begin_capture_recovery_explicit_camera_mutation();
-    let config = expected.config;
+    let mut config = expected.config;
+    config.device_unique_id = reconnect_device_unique_id(
+        config.device_unique_id,
+        slot.status.camera_id.as_deref(),
+        event,
+    );
     let mut key = camera_restart_start_key(&expected.source_key, &config);
     key.capture_target = slot.active.as_ref().unwrap().capture_target;
     slot.disconnected = None;
@@ -3429,6 +3553,7 @@ fn prepare_camera_reconnect(
     let lease = PreviewCameraStartLease::new(key.clone(), slot.start_generation);
     slot.starting_transition_completion = Some(Arc::clone(&lease.transition_completion));
     slot.status.state = PreviewCameraState::Starting;
+    slot.status.device_unique_id = Some(config.device_unique_id.clone());
     slot.status.message = Some(format!("Reconnecting {label}"));
     slot.run_id = None;
     slot.starting = Some(key);
@@ -4985,8 +5110,12 @@ fn selected_camera_source(camera_id: &str) -> Option<SelectedCameraSource> {
                 .map(|device_name| SelectedCameraSource::WindowsDshow { device_name })
         })
         .or_else(|| {
-            crate::linux_v4l2_camera::parse_linux_v4l2_camera_id(camera_id)
-                .map(|device_path| SelectedCameraSource::LinuxV4l2 { device_path })
+            crate::linux_v4l2_camera::parse_linux_v4l2_camera_id(camera_id).map(|device_path| {
+                #[cfg(target_os = "linux")]
+                let device_path =
+                    crate::linux_v4l2_camera::resolve_linux_v4l2_running_path(&device_path);
+                SelectedCameraSource::LinuxV4l2 { device_path }
+            })
         })
         // Plan 214 A5: a saved id naming Videorc Camera resolves to nothing
         // (no silent substitute, plan 213 E): the camera never captures itself.
@@ -11633,6 +11762,7 @@ mod tests {
         let (_, shared) = install_restartable_camera(&state, 7, &layout, &video).await;
         let mut event = crate::device_watch::CameraConnectionEvent {
             unique_id: "other".to_string(),
+            alternate_unique_id: None,
             name: "iPhone".to_string(),
             connected: false,
             timestamp: Utc::now().to_rfc3339(),
@@ -11700,6 +11830,7 @@ mod tests {
         let mut event = crate::device_watch::CameraConnectionEvent {
             // The same model in another USB port: another device instance.
             unique_id: r"\\?\USB#VID_046D&PID_0825&MI_00#6&2D1C4F5&0&0001#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL".to_string(),
+            alternate_unique_id: None,
             name: "Camera".to_string(),
             connected: false,
             timestamp: Utc::now().to_rfc3339(),
@@ -11733,11 +11864,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linux_single_webcam_moved_to_another_usb_port_reconnects_on_new_by_path() {
+        let state = test_state();
+        let layout = test_layout(true);
+        let video = test_video();
+        install_restartable_camera(&state, 7, &layout, &video).await;
+        let by_id = "/dev/v4l/by-id/usb-Logitech_C920_S1-video-index0";
+        let port_a = "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:2:1.0-video-index0";
+        let port_b = "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:7:1.0-video-index0";
+        let camera_id = crate::linux_v4l2_camera::linux_v4l2_camera_id(by_id);
+        {
+            let mut slot = state.preview_camera.lock().await;
+            *slot.source_key = Some(SourceKey::camera(camera_id.clone()));
+            slot.status.camera_id = Some(camera_id.clone());
+            // Started alone under `by-id`, pinned to `port_a`'s `by-path`.
+            slot.status.device_unique_id = Some(port_a.to_string());
+            let active = slot.active.as_mut().unwrap();
+            active.camera_id = camera_id.clone();
+            active.device_unique_id = port_a.to_string();
+        }
+        // Unplug from port A.
+        let disconnect = crate::device_watch::CameraConnectionEvent {
+            unique_id: by_id.to_string(),
+            alternate_unique_id: Some(port_a.to_string()),
+            name: "C920".to_string(),
+            connected: false,
+            timestamp: Utc::now().to_rfc3339(),
+            device_type: "linux-v4l2".to_string(),
+            transport: 0,
+        };
+        camera_connection_changed(&state, &disconnect).await;
+        assert_eq!(
+            preview_camera_status(&state).await.state,
+            PreviewCameraState::Disconnected
+        );
+        // Plug the same single webcam into port B: `unique_id` is still `by-id`
+        // and `alternate_unique_id` carries port B's `by-path`.
+        let reconnect = crate::device_watch::CameraConnectionEvent {
+            unique_id: by_id.to_string(),
+            alternate_unique_id: Some(port_b.to_string()),
+            name: "C920".to_string(),
+            connected: true,
+            timestamp: Utc::now().to_rfc3339(),
+            device_type: "linux-v4l2".to_string(),
+            transport: 0,
+        };
+        let mut slot = state.preview_camera.lock().await;
+        let (prepared, mutation) = prepare_camera_reconnect(&state, &mut slot, &reconnect)
+            .expect("single Linux webcam moved to another port must reconnect");
+        assert_eq!(prepared.camera_id, camera_id);
+        assert_eq!(prepared.device_unique_id, port_b);
+        assert_eq!(slot.status.device_unique_id.as_deref(), Some(port_b));
+        assert_eq!(slot.status.message.as_deref(), Some("Reconnecting C920"));
+        drop(mutation);
+    }
+
+    #[tokio::test]
+    async fn linux_disconnected_camera_never_reconnects_onto_known_twin_in_other_port() {
+        let state = test_state();
+        let layout = test_layout(true);
+        let video = test_video();
+        install_restartable_camera(&state, 7, &layout, &video).await;
+        let by_id = "/dev/v4l/by-id/usb-USB_Camera-video-index0";
+        let port_a = "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:2:1.0-video-index0";
+        let port_b = "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:3:1.0-video-index0";
+        let camera_id = crate::linux_v4l2_camera::linux_v4l2_camera_id(by_id);
+        {
+            let mut slot = state.preview_camera.lock().await;
+            *slot.source_key = Some(SourceKey::camera(camera_id.clone()));
+            slot.status.camera_id = Some(camera_id.clone());
+            slot.status.device_unique_id = Some(port_a.to_string());
+            let active = slot.active.as_mut().unwrap();
+            active.camera_id = camera_id.clone();
+            active.device_unique_id = port_a.to_string();
+        }
+        // Camera 1 disconnects from port A while twin 2 stays in port B.
+        let cam1_disconnect = crate::device_watch::CameraConnectionEvent {
+            unique_id: port_a.to_string(),
+            alternate_unique_id: Some(by_id.to_string()),
+            name: "USB Camera".to_string(),
+            connected: false,
+            timestamp: Utc::now().to_rfc3339(),
+            device_type: "linux-v4l2".to_string(),
+            transport: 0,
+        };
+        camera_connection_changed(&state, &cam1_disconnect).await;
+        assert_eq!(
+            preview_camera_status(&state).await.state,
+            PreviewCameraState::Disconnected
+        );
+        // A connect event for twin 2 (listed under port B's `by-path`, never `by-id`)
+        // must never reconnect camera 1's slot onto twin 2.
+        let twin2_connect = crate::device_watch::CameraConnectionEvent {
+            unique_id: port_b.to_string(),
+            alternate_unique_id: None,
+            name: "USB Camera".to_string(),
+            connected: true,
+            timestamp: Utc::now().to_rfc3339(),
+            device_type: "linux-v4l2".to_string(),
+            transport: 0,
+        };
+        {
+            let mut slot = state.preview_camera.lock().await;
+            assert!(
+                prepare_camera_reconnect(&state, &mut slot, &twin2_connect).is_none(),
+                "known twin in another port must never satisfy camera 1's reconnect"
+            );
+        }
+        // Camera 1 returning to port A reconnects on port A.
+        let cam1_reconnect = crate::device_watch::CameraConnectionEvent {
+            unique_id: port_a.to_string(),
+            alternate_unique_id: Some(by_id.to_string()),
+            name: "USB Camera".to_string(),
+            connected: true,
+            timestamp: Utc::now().to_rfc3339(),
+            device_type: "linux-v4l2".to_string(),
+            transport: 0,
+        };
+        let mut slot = state.preview_camera.lock().await;
+        let (prepared, mutation) = prepare_camera_reconnect(&state, &mut slot, &cam1_reconnect)
+            .expect("camera 1 returning to port A must reconnect");
+        assert_eq!(prepared.device_unique_id, port_a);
+        assert_eq!(slot.status.device_unique_id.as_deref(), Some(port_a));
+        drop(mutation);
+    }
+
+    #[tokio::test]
     async fn camera_disconnect_cannot_reconnect_a_replaced_generation() {
         let state = test_state();
         install_restartable_camera(&state, 7, &test_layout(false), &test_video()).await;
         let event = crate::device_watch::CameraConnectionEvent {
             unique_id: "test".to_string(),
+            alternate_unique_id: None,
             name: "iPhone".to_string(),
             connected: false,
             timestamp: Utc::now().to_rfc3339(),
@@ -14739,5 +14997,83 @@ Error opening input file video=HP HD Camera."#;
         assert!(after_key > after_generation);
         let _ = slot.active.take();
         assert!(slot.publication_epoch.current() > after_key);
+    }
+
+    #[test]
+    fn windows_inventory_resolution_keeps_mid_show_legacy_owner_and_refuses_unknown_twins() {
+        let moniker_1 = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&2800b706&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        let moniker_2 = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&3a11c902&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        let moniker_other_port = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&9999aaaa&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        let both_inventory = format!(
+            "[dshow @ 0x1] \"USB Camera\" (video)\n\
+             [dshow @ 0x1]   Alternative name \"{moniker_1}\"\n\
+             [dshow @ 0x1] \"USB Camera\" (video)\n\
+             [dshow @ 0x1]   Alternative name \"{moniker_2}\"\n"
+        );
+        let only_twin_2_inventory = format!(
+            "[dshow @ 0x1] \"USB Camera\" (video)\n\
+             [dshow @ 0x1]   Alternative name \"{moniker_2}\"\n"
+        );
+        let unknown_port_inventory = format!(
+            "[dshow @ 0x1] \"USB Camera\" (video)\n\
+             [dshow @ 0x1]   Alternative name \"{moniker_other_port}\"\n"
+        );
+        let legacy_id = crate::camera_capture::windows_dshow_camera_device_id("USB Camera");
+        let owner_hash = crate::camera_capture::windows_pnp_instance_hash(
+            &crate::camera_capture::windows_pnp_device_instance_path(moniker_1).unwrap(),
+        );
+        let twin_2_hash = crate::camera_capture::windows_pnp_instance_hash(
+            &crate::camera_capture::windows_pnp_device_instance_path(moniker_2).unwrap(),
+        );
+        let owner_ctx = crate::camera_capture::WindowsLegacyOwnerContext {
+            owner_hash: Some(owner_hash),
+            known_other_twin_hashes: vec![twin_2_hash],
+        };
+
+        // 0. Fresh launch with both twins (no owner): refuses instead of guessing.
+        let refused = resolve_windows_camera_in_inventory_with_owner(
+            &both_inventory,
+            &legacy_id,
+            "USB Camera",
+            &crate::camera_capture::WindowsLegacyOwnerContext::default(),
+        )
+        .expect_err("ambiguous legacy id must be refused when no camera owned it alone");
+        assert!(refused.contains("USB Camera"), "{refused}");
+
+        // 1. Mid-show twin plug (both present, owner known): resolves owner first.
+        let resolved = resolve_windows_camera_in_inventory_with_owner(
+            &both_inventory,
+            &legacy_id,
+            "USB Camera",
+            &owner_ctx,
+        )
+        .expect("camera that owned the legacy id alone earlier in this run must still resolve");
+        assert_eq!(resolved, moniker_1);
+
+        // 2. Owner unplugged while known twin 2 remains alone: REFUSES (never
+        // silently opens twin 2 even though the name is now unique).
+        let refused_twin = resolve_windows_camera_in_inventory_with_owner(
+            &only_twin_2_inventory,
+            &legacy_id,
+            "USB Camera",
+            &owner_ctx,
+        )
+        .expect_err("known twin must never be opened when the legacy owner is unplugged");
+        assert!(
+            refused_twin.contains("plug it back into the port it used")
+                || refused_twin.contains("Plug it back into the port it used"),
+            "{refused_twin}"
+        );
+
+        // 3. Owner unplugged and an UNKNOWN instance appears alone (e.g. same
+        // camera replugged into another USB port): name lookup is allowed.
+        let replugged = resolve_windows_camera_in_inventory_with_owner(
+            &unknown_port_inventory,
+            &legacy_id,
+            "USB Camera",
+            &owner_ctx,
+        )
+        .expect("unknown instance of the same camera in another port should open");
+        assert_eq!(replugged, moniker_other_port);
     }
 }

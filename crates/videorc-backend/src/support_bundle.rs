@@ -1343,6 +1343,7 @@ mod tests {
             app: None,
             window_title: Some(title.to_string()),
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
             only_known_display: None,
             id: "window:screencapturekit:77".to_string(),

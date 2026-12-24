@@ -427,6 +427,7 @@ pub mod windows_device {
         WINDOWS_FIRST_READ_DELAY, WINDOWS_POLL_INTERVAL, finish_studio_effects_session,
         poll_studio_effects, settle_owed_restore, start_studio_effects_session,
     };
+    use crate::camera_capture::WindowsDshowCameraIdentity;
     use crate::camera_low_light::windows_device::{CameraLookupError, MatchingCameras};
     use crate::protocol::CameraSystemEffect;
     use crate::storage::Database;
@@ -456,24 +457,23 @@ pub mod windows_device {
         )
     }
 
-    /// The Studio Effects control of every camera with this DirectShow
-    /// name, opened for one read or write pass.
+    /// The Studio Effects control of the Windows camera matching `identity`,
+    /// opened for one read or write pass.
     struct DeviceControl {
-        device_name: String,
+        identity: WindowsDshowCameraIdentity,
     }
 
     impl DeviceControl {
-        /// Runs `each` on each matching camera until one answers `Some`;
-        /// `each` answers `None` when that camera lacks the property, so a
-        /// second camera of the same name is still asked. `Ok(None)` means
-        /// every connected match lacks it. A camera that is not connected
-        /// is an error, worth retrying, never "no control": a restore owed
-        /// to an unplugged camera must survive until it is back.
+        /// Runs `each` on the matching camera; `each` answers `None` when that
+        /// camera lacks the property. `Ok(None)` means the match lacks it. A
+        /// camera that is not connected is an error, worth retrying, never "no
+        /// control": a restore owed to an unplugged camera must survive until
+        /// it is back.
         fn with_controller<R>(
             &self,
             mut each: impl FnMut(&IMFExtendedCameraController) -> Result<Option<R>, String>,
         ) -> Result<Option<R>, String> {
-            let cameras = match MatchingCameras::open(&self.device_name) {
+            let cameras = match MatchingCameras::open(&self.identity) {
                 Ok(cameras) => cameras,
                 Err(CameraLookupError::NotConnected(reason)) => return Err(reason),
                 Err(CameraLookupError::Failed(reason)) => return Err(reason),
@@ -558,8 +558,8 @@ pub mod windows_device {
     /// The control for the Windows camera `camera_id` names, or `None` when
     /// it is not a DirectShow camera.
     fn device_control(camera_id: &str) -> Option<DeviceControl> {
-        crate::camera_capture::parse_windows_dshow_camera_id(camera_id)
-            .map(|device_name| DeviceControl { device_name })
+        crate::camera_capture::parse_windows_dshow_camera_identity(camera_id)
+            .map(|identity| DeviceControl { identity })
     }
 
     /// Runs a call, turning a panic in the driver into a failure.
@@ -1104,5 +1104,35 @@ mod tests {
         assert_eq!(BACKGROUND_SEGMENTATION_BLUR, 1);
         assert_eq!(BACKGROUND_SEGMENTATION_MASK, 2);
         assert_eq!(BACKGROUND_SEGMENTATION_SHALLOW_FOCUS, 4);
+    }
+
+    #[test]
+    fn system_effect_matches_each_windows_twin_camera_by_its_instance_path() {
+        use crate::camera_capture::{
+            MediaFoundationCameraEntry, parse_windows_dshow_camera_identity,
+            select_windows_mf_camera_index, windows_cameras_from_media_foundation,
+        };
+
+        let entries = vec![
+            MediaFoundationCameraEntry {
+                friendly_name: "USB Camera".to_string(),
+                symbolic_link: Some(
+                    r"\\?\USB#VID_046D&PID_0892&MI_00#6&2800B706&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL"
+                        .to_string(),
+                ),
+            },
+            MediaFoundationCameraEntry {
+                friendly_name: "USB Camera".to_string(),
+                symbolic_link: Some(
+                    r"\\?\USB#VID_046D&PID_0892&MI_00#6&3A11C902&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL"
+                        .to_string(),
+                ),
+            },
+        ];
+        let devices = windows_cameras_from_media_foundation(entries.clone());
+        let twin_1 = parse_windows_dshow_camera_identity(&devices[0].id).unwrap();
+        let twin_2 = parse_windows_dshow_camera_identity(&devices[1].id).unwrap();
+        assert_eq!(select_windows_mf_camera_index(&twin_1, &entries), Ok(0));
+        assert_eq!(select_windows_mf_camera_index(&twin_2, &entries), Ok(1));
     }
 }

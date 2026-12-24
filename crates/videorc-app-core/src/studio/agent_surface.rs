@@ -754,6 +754,8 @@ fn agent_surface_camera(snapshot: &super::StudioSnapshot) -> Option<AgentSurface
     let background = super::camera_background_view::background_for(
         snapshot.settings.studio.get("cameraBackgrounds"),
         Some(camera_id),
+        snapshot.settings.capture.camera_name.as_deref(),
+        &snapshot.sources.devices.devices,
     );
     Some(AgentSurfaceCamera {
         mirror: layout.get("cameraMirror").and_then(Value::as_bool) == Some(true),

@@ -82,9 +82,22 @@ impl Inner {
                 let selected = string(self.capture.config["sources"].get("cameraId"))
                     .filter(|id| !id.is_empty())
                     .map(str::to_string);
-                let selected_changed = selected.as_deref().is_some_and(|camera| {
-                    cameras.as_ref().and_then(|all| all.get(camera)) != next.get(camera)
-                });
+                let selected_name = string(self.capture.config["sources"].get("cameraName"))
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string);
+                let before_selected = super::camera_background::read_camera_background(
+                    selected.as_deref(),
+                    selected_name.as_deref(),
+                    &self.sources.devices.devices,
+                    cameras.as_ref(),
+                );
+                let after_selected = super::camera_background::read_camera_background(
+                    selected.as_deref(),
+                    selected_name.as_deref(),
+                    &self.sources.devices.devices,
+                    Some(&next),
+                );
+                let selected_changed = before_selected != after_selected;
                 settings.set("cameraBackgrounds", next);
                 writes.push(SettingWrite::Put {
                     key: keys::SETTINGS.to_string(),
@@ -94,7 +107,9 @@ impl Inner {
                     live = Some(super::camera_background::camera_output_layout(
                         &self.capture.config["layout"],
                         selected.as_deref(),
+                        selected_name.as_deref(),
                         &settings,
+                        &self.sources.devices.devices,
                     ));
                 }
             }
@@ -980,5 +995,66 @@ mod tests {
         studio.flush_settings().await.unwrap();
         assert_eq!(stored_slot_asset(&backend, "bg-06"), None);
         assert_eq!(stored_camera_backgrounds(&backend)["cam-a"]["mode"], "off");
+    }
+
+    /// Plan 279 M1 + Plan 264 C2: when the selected camera shows a picture
+    /// through its twin or alternate id, removing that picture from the
+    /// library still detects the change via `read_camera_background` and
+    /// commits the updated layout to the live stage.
+    #[tokio::test]
+    async fn removing_a_picture_inherited_through_a_twin_commits_to_the_live_stage() {
+        const LEG: &str = "camera:windows-dshow:5553422043616d657261";
+        const T1: &str = "camera:windows-dshow:5553422043616d657261~1111111111111111";
+        const T2: &str = "camera:windows-dshow:5553422043616d657261~2222222222222222";
+        let cam = |id: &str, name: &str, alt: Option<&str>| videorc_protocol::Device {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: videorc_protocol::DeviceKind::Camera,
+            status: videorc_protocol::DeviceStatus::Available,
+            alternate_id: alt.map(str::to_string),
+            app: None,
+            window_title: None,
+            display_uuid: None,
+            builtin: None,
+            only_known_display: None,
+            detail: None,
+            width: None,
+            height: None,
+        };
+        let devices = vec![
+            cam(T1, "USB Camera (1)", Some(LEG)),
+            cam(T2, "USB Camera (2)", None),
+        ];
+        // Picture saved on T1 only; T2 is selected and shows it via the twin rule.
+        let saved = super::super::camera_background::save_camera_background(
+            None,
+            &devices,
+            T1,
+            None,
+            &camera_pick("builtin-bg-06"),
+        )
+        .unwrap();
+        let backend = Arc::new(StoreBackend::with_entries(store_with(
+            saved,
+            Some(json!({
+                "layout": { "layoutPreset": "camera-only" },
+                "sources": { "cameraId": T2 }
+            })),
+        )));
+        let studio = hydrated_studio(backend.clone()).await;
+        {
+            let mut guard = studio.lock();
+            guard.sources.set_devices(DeviceList {
+                devices,
+                warnings: Vec::new(),
+            });
+        }
+        studio.publish();
+
+        studio.remove_background_slot("bg-06").await.unwrap();
+        assert!(
+            !backend.scene_requests.lock().unwrap().is_empty(),
+            "removing a picture shown by T2 through T1 must commit to the live stage"
+        );
     }
 }

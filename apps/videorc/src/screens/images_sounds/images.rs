@@ -1116,12 +1116,14 @@ impl ImagesPanel {
     /// Plan 264 C1: the selected camera, its Background, the room and the
     /// platform, for "Use as camera background" and the "On camera" badge.
     fn read_camera_door(&self) -> CameraDoor {
-        let (camera_id, backgrounds) = {
+        let (camera_id, camera_name, backgrounds, devices) = {
             let watch = self.studio.watch();
             let snapshot = watch.borrow();
             (
                 snapshot.settings.capture.sources.camera_id.clone(),
+                snapshot.settings.capture.camera_name.clone(),
                 snapshot.settings.studio.get("cameraBackgrounds").cloned(),
+                snapshot.sources.devices.devices.clone(),
             )
         };
         let camera_id = camera_id.filter(|id| !id.is_empty());
@@ -1130,6 +1132,8 @@ impl ImagesPanel {
             background: camera_background_view::background_for(
                 backgrounds.as_ref(),
                 camera_id.as_deref(),
+                camera_name.as_deref(),
+                &devices,
             ),
             room_open: videorc_app_core::studio::screen_views::talk_show_room(
                 self.studio.cloud_now().status.as_ref(),

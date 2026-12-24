@@ -951,6 +951,7 @@ mod tests {
                     sysfs_class: sysfs,
                     dev,
                     by_id: root.join("by-id"),
+                    by_path: root.join("by-path"),
                 },
                 sys_module,
                 os_release: os_release_path,

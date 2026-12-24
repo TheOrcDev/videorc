@@ -950,6 +950,7 @@ fn devices(ids: &[&str]) -> DeviceList {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 only_known_display: None,
                 id: id.to_string(),
@@ -979,6 +980,7 @@ fn window_device(id: &str, name: &str) -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         only_known_display: None,
         id: id.to_string(),
@@ -6569,7 +6571,12 @@ async fn a_background_pick_is_the_cameras_and_every_commit_carries_it() {
     assert!(studio.apply_camera_background(&blur).await);
     settled(&studio).await;
     let settings = stored_json(&backend, keys::SETTINGS).unwrap();
-    assert_eq!(settings["cameraBackgrounds"]["camera:1"], blur);
+    assert_eq!(
+        videorc_app_core::studio::camera_background::normalize_camera_background(
+            settings["cameraBackgrounds"].get("camera:1")
+        ),
+        Some(blur.clone())
+    );
     assert_eq!(settings["cameraBackgroundMigration"], 1);
     let commits = layout_commits(&backend);
     let (_, params) = commits.last().expect("the pick commits");
