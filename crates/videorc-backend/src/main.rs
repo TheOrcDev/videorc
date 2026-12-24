@@ -357,6 +357,8 @@ mod windows_capture_owner;
 mod windows_com_lifetime;
 #[cfg(target_os = "windows")]
 mod windows_crash_dump;
+#[cfg(any(target_os = "windows", test))]
+mod windows_d3d11_cameras;
 #[allow(dead_code)]
 mod windows_d3d11_capture;
 #[allow(dead_code)]

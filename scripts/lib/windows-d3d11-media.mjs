@@ -147,6 +147,10 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_capture::tests::windows_d3d11_capture_worker_opens_wgc_when_duplication_is_cross_adapter'
   ]),
   compositor: Object.freeze([
+    'windows_d3d11_cameras::tests::a_closed_camera_leaves_no_picture_behind',
+    'windows_d3d11_cameras::tests::a_revision_names_one_frame_also_when_two_cameras_swap_places',
+    'windows_d3d11_cameras::tests::an_other_cameras_box_never_draws_the_main_camera_in_its_place',
+    'windows_d3d11_cameras::tests::only_the_cameras_a_scene_shows_are_uploaded',
     'windows_d3d11_compositor::runtime::sprite_shader_tests::windows_d3d11_shaders_compile_with_the_buddy_sprite_turn',
     'windows_d3d11_compositor::tests::windows_d3d11_chroma_key_carries_the_reference_floor_and_hide_edges',
     'windows_d3d11_compositor::tests::windows_d3d11_compositor_bt709_video_range_matches_reference_fixtures',
@@ -247,6 +251,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_session::runtime::windows_live_snapshot_fences_precommit_same_id_generations_and_recovery_bootstrap',
     'windows_d3d11_session::runtime::windows_live_startup_scene_holds_the_committed_scene_before_the_coordinator',
     'windows_d3d11_session::runtime::a_camera_cut_changes_the_camera_the_d3d11_session_draws',
+    'windows_d3d11_session::runtime::every_camera_of_a_scene_is_drawn_in_its_own_box',
     'windows_d3d11_session::runtime::windows_overlay_frames_stack_the_buddy_between_captions_and_the_card',
     'windows_d3d11_session::runtime::windows_point_mark_draws_on_each_leg_between_scene_and_banners',
     'windows_d3d11_session::runtime::windows_preview_composition_draws_the_program_while_each_leg_keeps_its_plan',
