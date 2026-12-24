@@ -2691,6 +2691,36 @@ describe('camera shape and aspect (2026-07-06)', () => {
       defaultCaptureConfig.layout.layoutPreset
     )
   })
+
+  it("reads the GPUI app's several cameras as the one this app has", () => {
+    // Plan 279: both apps share a profile. An unknown field or layout is
+    // refused on its way to the backend, so no scene and no recording starts.
+    for (const [stored, shown] of [
+      ['dual-split', 'camera-only'],
+      ['camera-pip', 'camera-only'],
+      ['vertical-dual-split', 'vertical-camera-only'],
+      ['vertical-camera-pip', 'vertical-camera-only']
+    ]) {
+      const layout = normalizeLayoutSettings({
+        layoutPreset: stored,
+        cameraOptions: { 'camera:2': { mirror: true } }
+      })
+      expect(layout.layoutPreset).toBe(shown)
+      expect(layout).not.toHaveProperty('cameraOptions')
+    }
+    seedStoredCaptureConfig(
+      JSON.stringify({
+        sources: { cameraId: 'camera:1', cameras: [{ id: 'camera:2' }] },
+        layout: { layoutPreset: 'dual-split' },
+        lastHorizontalPreset: 'dual-split'
+      })
+    )
+    const config = loadCaptureConfig()
+    expect(config.sources.cameraId).toBe('camera:1')
+    expect(config.sources).not.toHaveProperty('cameras')
+    expect(config.layout.layoutPreset).toBe('camera-only')
+    expect(config.lastHorizontalPreset).toBe(defaultCaptureConfig.lastHorizontalPreset)
+  })
 })
 
 describe('verticalTwinVideo', () => {

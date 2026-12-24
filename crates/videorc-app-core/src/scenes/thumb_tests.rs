@@ -118,3 +118,28 @@ fn an_unknown_preset_draws_only_the_frame() {
     assert!(thumb_areas("freeform", false, ThumbSize::Card, 160., 90.).is_empty());
     assert!(thumb_areas("vertical-unknown", false, ThumbSize::Card, 90., 160.).is_empty());
 }
+
+#[test]
+fn the_two_camera_layouts_draw_two_cameras() {
+    for preset in [
+        "dual-split",
+        "camera-pip",
+        "vertical-dual-split",
+        "vertical-camera-pip",
+    ] {
+        let (w, h) = if preset.starts_with("vertical") {
+            (90., 160.)
+        } else {
+            (160., 90.)
+        };
+        for size in [ThumbSize::Card, ThumbSize::Compact] {
+            let areas = thumb_areas(preset, false, size, w, h);
+            assert_eq!(
+                parts(&areas),
+                [ThumbPart::Camera, ThumbPart::Camera],
+                "{preset}"
+            );
+            assert!(areas.iter().all(|area| area.width > 0. && area.height > 0.));
+        }
+    }
+}

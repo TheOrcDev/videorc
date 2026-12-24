@@ -52,13 +52,13 @@ pub(super) struct PendingBackgroundReplace {
 
 /// Plan 264 C1: what Images' camera door ("Use as camera background" in a
 /// picture tile's ⋯, and the "On camera" badge) knows about the selected
-/// camera: whether there is one, its Background, whether a talk-show room
-/// is open and the platform (the stage runs on macOS first).
+/// camera: whether there is one, its Background, why it can't get an effect
+/// now and the platform (the stage runs on macOS first).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct CameraDoor {
     pub camera_selected: bool,
     pub background: Value,
-    pub room_open: bool,
+    pub effects_lock: Option<&'static str>,
     pub platform: &'static str,
     /// Plan 264 C2: the pictures any camera shows (not only the selected
     /// one), so Remove and Replace can warn before turning them off.
@@ -83,7 +83,7 @@ impl CameraDoor {
             &self.background,
             asset_id,
             self.camera_selected,
-            self.room_open,
+            self.effects_lock,
             Some(self.platform),
         )
     }

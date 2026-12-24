@@ -57,7 +57,9 @@ pub fn simulcast_leg_layout(scene_vertical: &Value, program: &Value) -> Value {
             None => leg.remove(key),
         };
     }
-    Value::Object(leg)
+    let mut leg = Value::Object(leg);
+    crate::cameras::options::with_program_mirrors(&mut leg, program);
+    leg
 }
 
 /// `buildSimulcastParams`: the vertical leg's session params on the
@@ -251,6 +253,8 @@ fn needs_camera(preset: &str) -> bool {
             | "vertical-split"
             | "vertical-screen-camera"
             | "vertical-camera-only"
+            | "vertical-dual-split"
+            | "vertical-camera-pip"
     )
 }
 
@@ -287,8 +291,9 @@ pub fn vertical_stream_layout_view(
     let has_screen = scene.shows != SceneShows::None && (chosen("screenId") || chosen("windowId"));
     let mut blocked: Vec<(String, Vec<SourceGap>)> = Vec::new();
     let choices = VERTICAL_LAYOUT_PRESETS
-        .iter()
-        .map(|&id| {
+        .into_iter()
+        .chain(capture_config::two_camera_layouts_beside(&preset))
+        .map(|id| {
             let mut gaps = Vec::new();
             if needs_camera(id) && !has_camera {
                 gaps.push(SourceGap {

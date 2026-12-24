@@ -190,6 +190,20 @@ setting's in `settings_page/mod.rs`.
   section (in the Show stage's Screens while a room is open), and the chip
   while it holds is "Screen hidden". Never "blur",
   "privacy mode" or "censor".
+- Several cameras (plan 279) are named, never numbered: "Cut to Overhead
+  camera", "Keep Overhead camera ready". Only Settings → Shortcuts names a
+  place, "Cut to camera 2", as the key belongs to the place on the strip. The
+  words live in `crates/videorc-app-core/src/cameras/copy.rs`.
+  - "Ready cameras" is the list in Sources; "Cameras" is the strip under the
+    Preview. A camera's state there is "On stream", "Also on stream" (the
+    second camera), "Ready", "Starting…", "Paused", "Can't open" or "Off".
+  - A problem line says what happens, then why, then what to try, and never
+    promises that another port fixes it: "Overhead camera shares USB bandwidth
+    with Desk camera, so it runs at 720p. Another USB port may help, or a
+    USB 3 camera."
+  - On the Scene page: "Two cameras" (Dual split, Picture in picture), "Second
+    camera", "Add camera" and "Remove camera". Never "PiP", "multicam",
+    "B-cam" or "input".
 - Videorc Camera (plan 214) is the camera other apps see, one name
   everywhere: "Videorc Camera", never "virtual cam", "vcam" or "webcam".
   Its home is Output → Camera for other apps; ⌘K reads "Turn Videorc

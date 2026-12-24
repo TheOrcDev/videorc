@@ -1287,6 +1287,17 @@ impl SourcesPanel {
         });
     }
 
+    /// Ready cameras' Set keys (plan 279).
+    fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_shell(window, cx, |shell, window, cx| {
+            shell.open_settings(
+                Some(videorc_app_core::settings_page::SettingsTab::Shortcuts),
+                window,
+                cx,
+            );
+        });
+    }
+
     /// P283: Open Scenes brings the Studio's Scenes section into view.
     fn open_studio_scenes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.with_shell(window, cx, |shell, window, cx| {
@@ -2158,6 +2169,16 @@ impl Render for SourcesPanel {
                     )),
             );
 
+        // Plan 279: the cameras that stay open for a cut, right under it.
+        let keys_panel = cx.entity();
+        let ready_cameras = crate::cameras::ready::section(
+            move |window, cx| {
+                keys_panel.update(cx, |panel, cx| panel.open_shortcuts(window, cx));
+            },
+            t,
+            cx,
+        );
+
         // The Audio column: Microphone, System audio, then Sounds, one
         // grouped list inside the mixer's key map.
         let mut channels =
@@ -2224,7 +2245,8 @@ impl Render for SourcesPanel {
                                         .min_w(px(0.))
                                         .border_r_1()
                                         .border_color(hsla(t.border))
-                                        .child(video),
+                                        .child(video)
+                                        .children(ready_cameras),
                                 )
                                 .child(div().flex_1().min_w(px(0.)).child(audio_mixer)),
                         ),

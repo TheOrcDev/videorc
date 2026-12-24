@@ -468,6 +468,7 @@ pub fn new_scenes(
             background: template.background.clone(),
             audio: None,
             cloud: None,
+            cameras: template.cameras.clone(),
         });
     }
     NewScenes {

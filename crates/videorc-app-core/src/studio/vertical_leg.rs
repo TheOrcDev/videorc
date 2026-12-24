@@ -26,11 +26,13 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use super::cameras::name_other_cameras;
 use super::capture_config::simulcast_armed;
 use super::scene_switch::APPLY_LIVE_METHOD;
 use super::settings::StudioSettings;
 use super::vertical_stream::simulcast_leg_live_request_of;
 use super::{Connection, Inner, Studio, StudioBackend};
+use crate::cameras::options::with_camera_looks;
 use crate::scenes::v2::{Scene, layout_preset};
 use crate::scenes::view::vertical_leg_borrows_screen;
 use crate::user_error::backend_error_toast_without_context;
@@ -101,6 +103,14 @@ impl Inner {
         let Some(mut request) = simulcast_leg_live_request_of(config, scene) else {
             return false;
         };
+        let others = self.other_cameras_of(&request["layout"], &request["sources"], scene);
+        name_other_cameras(&mut request["sources"], &others);
+        request["layout"] = with_camera_looks(
+            &request["layout"],
+            &others,
+            &self.aligned_studio_settings(),
+            &self.sources.devices.devices,
+        );
         let key = request.to_string();
         if skip_if_unchanged && self.vertical_leg.last_key.as_deref() == Some(key.as_str()) {
             return false;

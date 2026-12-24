@@ -2031,6 +2031,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         },
     ];
     let saved_scene = crate::scenes::v2::Scene {
+        cameras: Vec::new(),
         id: "scene-leg".into(),
         name: "Camera Scene".into(),
         created_at: "2026-12-23T00:00:00Z".into(),
@@ -2070,6 +2071,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         ),
     );
     let library = crate::scenes::v2::SceneLibrary {
+        camera: None,
         scenes: vec![saved_scene],
         on_stream_id: "scene-leg".into(),
         pending_shortcuts: None,
@@ -2206,8 +2208,10 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
     let sent_off = backend
         .last_layout_request()
         .expect("scene switch after turning blur off sends scene.layout.apply_live");
-    assert!(
-        sent_off.get("cameraBackground").is_none(),
+    // Said out loud for a camera with two ids: the engine keeps an effect
+    // until it hears Off under the new one (`cameras::ids::say_off`).
+    assert_eq!(
+        sent_off["cameraBackground"]["mode"], "off",
         "turning blur off must stay off on the other id: {sent_off}"
     );
 

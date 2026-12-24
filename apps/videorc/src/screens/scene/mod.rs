@@ -226,8 +226,11 @@ impl ScenePage {
             &studio.watch().borrow(),
             &editor_state,
             talk_show_room(studio.cloud_now().status.as_ref()).open,
+            crate::cameras::background_limit,
             platform(),
         );
+        // So does a computer that runs no more of them.
+        crate::cameras::on_background_limits(cx, |page, cx| page.refresh_editor(cx));
         // The room's phase turns the Background's effects off (P580).
         let cloud = studio.clone();
         cx.spawn(async move |this, cx| {
@@ -364,7 +367,13 @@ impl ScenePage {
         }
         let room_open = talk_show_room(self.studio.cloud_now().status.as_ref()).open;
         let previous_selection = self.editor.selection.clone();
-        let editor = EditorModel::of(snapshot, &self.editor_state, room_open, platform());
+        let editor = EditorModel::of(
+            snapshot,
+            &self.editor_state,
+            room_open,
+            crate::cameras::background_limit,
+            platform(),
+        );
         // The default selection sticks (`layout-tab.tsx` 530-547); "Overlays
         // on" goes back to Horizontal once the vertical leg is gone.
         self.editor_state.selection = Some(editor.selection.clone());
