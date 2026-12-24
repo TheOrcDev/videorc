@@ -15,6 +15,7 @@
 
 use gpui::{
     App, ElementId, Entity, FocusHandle, IntoElement, SharedString, Window, div, prelude::*, px,
+    relative,
 };
 pub use gpui_base::slider::{SliderEvent, SliderState, SliderValue};
 
@@ -33,6 +34,42 @@ const THUMB: f32 = 16.0;
 /// digits: Electron's `soundKeyBlocked` yields to `role="slider"`) can tell
 /// that a slider has the focus from the focused path's contexts.
 pub const SLIDER_CONTEXT: &str = "Slider";
+
+/// A place on the track as a share of its width plus pixels. The layout
+/// resolves it, so it is right in every frame at any width: worked out from
+/// the width the last paint measured, it stayed where the old width put it
+/// after the window got narrower, and at the left end in the first frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Stop {
+    share: f32,
+    offset: f32,
+}
+
+impl Stop {
+    /// The track's left end.
+    const START: Stop = Stop {
+        share: 0.0,
+        offset: 0.0,
+    };
+
+    /// The thumb's left edge at a fraction of the travel. Edge alignment: the
+    /// thumb travels the track less its own width, `fraction * (width - THUMB)`.
+    fn thumb_left(fraction: f32) -> Stop {
+        Stop {
+            share: fraction,
+            offset: -fraction * THUMB,
+        }
+    }
+
+    /// The thumb's centre at that fraction, where the range ends.
+    fn centre(fraction: f32) -> Stop {
+        let left = Stop::thumb_left(fraction);
+        Stop {
+            offset: left.offset + THUMB / 2.0,
+            ..left
+        }
+    }
+}
 
 #[derive(IntoElement)]
 pub struct Slider {
@@ -126,43 +163,14 @@ impl RenderOnce for Slider {
             })
             .read(cx)
             .clone();
-        let (width, fraction) = {
-            let state = self.state.read(cx);
-            (f32::from(state.bounds().size.width), state.percentage().end)
-        };
-        // The track's width is measured while it paints, so the first frame
-        // reads 0 and puts the thumb at the left end whatever the value is
-        // (the banner Opacity slider at 100%, P605). Ask for one more frame
-        // now the width is known: a refresh made inside the render is lost,
-        // a requested next frame is not. A few tries, so a slider that never
-        // gets a width (hidden, zero-sized) cannot redraw for ever.
-        if width <= 0.0 {
-            let tries = window.use_keyed_state(
-                ElementId::NamedInteger("slider-measure".into(), self.state.entity_id().as_u64()),
-                cx,
-                |_, _| 0u8,
-            );
-            let draw_again = tries.update(cx, |tries, _| {
-                *tries += 1;
-                *tries <= 4
-            });
-            if draw_again {
-                window.request_animation_frame();
-            }
-        }
-        // Edge alignment: the thumb travels the track less its own width,
-        // and the range ends under the thumb's centre.
-        let travel = (width - THUMB).max(0.0);
-        let thumb_left = (fraction * travel).max(0.0);
+        let fraction = self.state.read(cx).percentage().end.clamp(0.0, 1.0);
         // The range runs between the origin and the thumb's centre.
-        let thumb_centre = thumb_left + THUMB / 2.0;
-        let origin_x = if self.origin > 0.0 {
-            self.origin * travel + THUMB / 2.0
+        let (range_from, range_to) = if self.origin > 0.0 {
+            let from = Stop::centre(self.origin.min(fraction));
+            (from, Stop::centre(self.origin.max(fraction)))
         } else {
-            0.0
+            (Stop::START, Stop::centre(fraction))
         };
-        let range_left = origin_x.min(thumb_centre);
-        let range = (origin_x.max(thumb_centre) - range_left).max(0.0);
         let well = self.track.unwrap_or(with_alpha(t.foreground, 0.15));
         let fade = |color: Color| {
             if disabled {
@@ -173,11 +181,16 @@ impl RenderOnce for Slider {
         };
 
         let range_fill = div()
+            .debug_selector(|| "slider-range".into())
             .absolute()
             .top_0()
-            .left(px(range_left))
+            .left(relative(range_from.share))
+            .ml(px(range_from.offset))
             .h_full()
-            .w(px(range))
+            // To the end stop from the right edge, so both ends follow the
+            // track.
+            .right(relative(1.0 - range_to.share))
+            .mr(px(-range_to.offset))
             .rounded_full();
         let range_fill = match self.range {
             Some(color) => range_fill.bg(hsla(fade(color))),
@@ -193,6 +206,7 @@ impl RenderOnce for Slider {
                     Direction::Down,
                 )),
         };
+        let thumb_left = Stop::thumb_left(fraction);
         // A press focuses the slider, as Radix's thumb does on pointer down,
         // so the arrow keys move it next; the focus ring stays keyboard-only.
         let press_focus = focus.clone();
@@ -209,9 +223,11 @@ impl RenderOnce for Slider {
                     }
                 })
             })
+            .debug_selector(|| "slider-thumb".into())
             .absolute()
             .top(px(-6.0))
-            .left(px(thumb_left))
+            .left(relative(thumb_left.share))
+            .ml(px(thumb_left.offset))
             .size(px(THUMB))
             .rounded_full();
         let thumb = if let Some((fill, ring)) = self.thumb {
@@ -289,5 +305,99 @@ impl RenderOnce for Slider {
             .w_full()
             .items_center()
             .child(slider)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, Context, Pixels, Render, TestAppContext, VisualTestContext, size};
+
+    use super::*;
+
+    /// One slider across the window.
+    struct Page {
+        state: Entity<SliderState>,
+        origin: f32,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w_full()
+                .child(Slider::new(&self.state).origin(self.origin))
+        }
+    }
+
+    fn page(
+        cx: &mut TestAppContext,
+        value: f32,
+        origin: f32,
+        width: f32,
+    ) -> &mut VisualTestContext {
+        cx.update(gpui_base::init);
+        let (_, window) = cx.add_window_view(|_, cx| Page {
+            state: cx.new(|_| SliderState::new().min(0.).max(100.).default_value(value)),
+            origin,
+        });
+        window.simulate_resize(size(px(width), px(100.0)));
+        window.run_until_parked();
+        window
+    }
+
+    fn drawn(window: &mut VisualTestContext) -> (Bounds<Pixels>, Bounds<Pixels>) {
+        (
+            window.debug_bounds("slider-thumb").expect("the thumb"),
+            window.debug_bounds("slider-range").expect("the range"),
+        )
+    }
+
+    fn near(got: Pixels, want: f32) {
+        assert!(
+            (f32::from(got) - want).abs() < 0.51,
+            "{got:?} is not {want}"
+        );
+    }
+
+    /// Sources, 24 Dec 2026: a narrower window kept each thumb where the old
+    /// width put it, past the track's end, until something else redrew it.
+    #[gpui::test]
+    fn the_thumb_and_the_range_follow_the_tracks_width(cx: &mut TestAppContext) {
+        let window = page(cx, 100.0, 0.0, 600.0);
+        for width in [600.0, 300.0, 420.0] {
+            window.simulate_resize(size(px(width), px(100.0)));
+            // One frame only: nothing may need a second one.
+            window.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            let (thumb, range) = drawn(window);
+            near(thumb.right(), width);
+            near(thumb.size.width, THUMB);
+            near(range.left(), 0.0);
+            near(range.right(), width - THUMB / 2.0);
+        }
+    }
+
+    #[gpui::test]
+    fn a_half_way_value_sits_in_the_middle(cx: &mut TestAppContext) {
+        let window = page(cx, 50.0, 0.0, 416.0);
+        let (thumb, range) = drawn(window);
+        near(thumb.left(), 200.0);
+        near(range.right(), 208.0);
+    }
+
+    /// A gain fader: the range runs between 0 dB and the thumb, whichever
+    /// side the thumb is on, and nothing is filled at 0 dB.
+    #[gpui::test]
+    fn a_faders_range_runs_from_its_origin(cx: &mut TestAppContext) {
+        for (value, left, right) in [
+            (75.0, 208.0, 308.0),
+            (25.0, 108.0, 208.0),
+            (50.0, 208.0, 208.0),
+        ] {
+            let window = page(cx, value, 0.5, 416.0);
+            let (_, range) = drawn(window);
+            near(range.left(), left);
+            near(range.right(), right);
+        }
     }
 }
