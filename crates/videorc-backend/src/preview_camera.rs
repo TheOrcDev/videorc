@@ -4279,8 +4279,8 @@ async fn latest_camera_bmp(
         let frame = guard.newest()?;
         // The last guard's ground has the number of the frame it stands in for,
         // and the client may have that one: it is never "unchanged".
-        let replaced = (guard.frame_store.latest())
-            .is_some_and(|newest| !FrameHandle::ptr_eq(&newest, &frame));
+        let replaced =
+            (guard.frame_store.latest()).is_some_and(|newest| newest.as_ptr() != frame.as_ptr());
         cursor = cursor.filter(|_| !replaced);
         let raw_epoch = guard.effect.raw_read_epoch();
         drop(guard);

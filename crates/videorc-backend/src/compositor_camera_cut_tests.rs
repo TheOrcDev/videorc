@@ -272,10 +272,10 @@ async fn a_plain_frame_of_a_camera_with_an_effect_reaches_no_output() {
     let mut sources = CompositorLiveSources::default();
     let mut cache = CompositorRenderCache::refresh_initial(&state).await;
     let mut sequence = 0;
-    let mut layout = default_layout_settings();
+    let mut layout = crate::protocol::default_layout_settings();
     for blurred in [false, true, false] {
         // Only the word: nothing tells the running effect stage.
-        layout.camera_background = blurred.then(|| crate::protocol::CameraBackground {
+        layout.camera_background = blurred.then_some(crate::protocol::CameraBackground {
             mode: crate::protocol::CameraBackgroundMode::Blur,
             blur_pct: 70,
             edges: crate::protocol::CameraBackgroundEdges::Balanced,
@@ -311,7 +311,7 @@ async fn a_plain_frame_of_a_camera_with_an_effect_reaches_no_output() {
         let source = source.unwrap();
         let (frame, _) = source.latest_frame_blocking().unwrap();
         assert_eq!(is_ground(&frame.bytes), blurred);
-        let (frame, _) = source.newest_frame_blocking().unwrap();
+        let frame = source.newest_frame_blocking().unwrap();
         assert_eq!(is_ground(&frame.bytes), blurred, "a talk show's picture");
         let png = camera::latest_preview_camera_png(&state, None).await;
         let png = image::load_from_memory(&png.unwrap()).unwrap().to_rgba8();

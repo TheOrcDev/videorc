@@ -3015,7 +3015,7 @@ mod tests {
         drop(held);
         let camera = entry(&state, 2);
         for _ in 0..400 {
-            if camera.lock().await.active.is_some() {
+            if camera_entry_view(&camera).await.active {
                 assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&camera).await);
                 break;
             }

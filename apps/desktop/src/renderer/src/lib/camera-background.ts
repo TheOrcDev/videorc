@@ -439,10 +439,7 @@ export function cameraBackgroundForRoom(
 /** The name saved with a selected or wanted camera, for one that is not listed now. */
 export function savedCameraName(
   cameraId: string,
-  sources: Pick<
-    SourceSelection,
-    'cameraId' | 'cameraName' | 'wantedCameraId' | 'wantedCameraName'
-  >
+  sources: Pick<SourceSelection, 'cameraId' | 'cameraName' | 'wantedCameraId' | 'wantedCameraName'>
 ): string | undefined {
   if (sources.cameraId === cameraId && sources.cameraName) return sources.cameraName
   return sources.wantedCameraId === cameraId ? sources.wantedCameraName : undefined
