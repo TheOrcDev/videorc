@@ -2461,7 +2461,8 @@ enum NoFile {
     /// It gave way before its first picture.
     #[cfg(target_os = "linux")]
     GaveWay { live: bool },
-    /// The take ended before its first picture.
+    /// Its recording ended before its first picture: at Stop, or because its
+    /// source left.
     #[cfg(target_os = "linux")]
     TooShort,
 }
@@ -2493,7 +2494,7 @@ async fn drop_writer(
         NoFile::TooShort => {
             state.emit_log(
                 "info",
-                format!("{subject}: the take ended before its file had a picture."),
+                format!("{subject}: its recording ended before its file had a picture."),
             );
             None
         }
