@@ -25281,9 +25281,10 @@ mod tests {
             (CompositorFrameConsumer::NativePreview, Heard::NoPointer),
         ] {
             let state = test_state();
-            let layout = LayoutSettings::default();
-            let scene = default_scene(SceneConfigParams {
-                sources: SourceSelection {
+            let layout = crate::protocol::default_layout_settings();
+            let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
+                transition_ms: None,
+                sources: crate::protocol::SourceSelection {
                     screen_id: None,
                     window_id: None,
                     camera_id: None,
