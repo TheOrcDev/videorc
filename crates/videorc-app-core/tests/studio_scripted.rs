@@ -15,7 +15,6 @@ use videorc_app_core::client::{BackendEvent, RpcError};
 use videorc_app_core::studio::inspector::StartGates;
 use videorc_app_core::studio::screen_privacy_press::ScreenPrivacyPress;
 use videorc_app_core::studio::session::READY_TO_START_MESSAGE;
-use videorc_app_core::studio::source_selection::SourceKind;
 use videorc_app_core::studio::srt_input::GoOnPath;
 use videorc_app_core::studio::transport::{RecordButtonState, TransportView};
 use videorc_app_core::studio::{
@@ -3973,6 +3972,7 @@ fn fixed_picture_recording(session_id: &str) -> RecordingStatus {
 /// scene on stream stays the one in the file.
 #[tokio::test]
 async fn nothing_changes_the_scene_while_the_recordings_picture_is_fixed() {
+    use videorc_app_core::studio::source_selection::SourceKind;
     let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
     // Something to undo once the recording runs.
     assert!(studio.apply_layout_preset("side-by-side").await);
@@ -4133,6 +4133,7 @@ async fn a_clip_saved_after_camera_only_comes_from_a_ring_without_the_screen() {
 /// the Preview follows, and the ring starts again with the new picture.
 #[tokio::test]
 async fn a_clips_ring_with_a_fixed_picture_refuses_nothing() {
+    use videorc_app_core::studio::source_selection::SourceKind;
     let (backend, studio, _) = clips_studio(capture_config_4k60()).await;
     backend.with(|script| {
         script.start_answers = [Ok(RecordingStatus {
