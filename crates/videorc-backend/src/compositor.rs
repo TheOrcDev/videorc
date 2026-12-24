@@ -879,16 +879,19 @@ impl CompositorSourceIsoFrameStores {
 
     /// The camera each file that still records shows, with the file's place.
     /// `selected` is the first file's: the selection, or the camera a cut took
-    /// off the scene.
+    /// off the scene. `same` tells whether two ids name one camera.
     fn cameras_recorded<'a>(
         &'a self,
         selected: Option<&'a str>,
+        same: impl Fn(&str, &str) -> bool,
     ) -> impl Iterator<Item = (usize, &'a str)> {
         let active = self.batches.membership().active;
         let own = |place: usize| Some(self.cameras.get(place)?.leg.camera_id.as_str());
         // A selection that moved to a camera with a file of its own leaves the
         // first file where it was: no two files of one camera.
-        let doubled = (1..self.cameras.len()).any(|place| own(place) == selected);
+        let doubled = (1..self.cameras.len())
+            .filter_map(own)
+            .any(|other| selected.is_some_and(|selected| same(selected, other)));
         let first = selected.and_then(|selected| if doubled { own(0) } else { Some(selected) });
         (0..self.cameras.len())
             .filter(move |place| active[source_iso_batch::CAMERA + place])
@@ -1668,6 +1671,9 @@ struct CompositorLiveSources {
 
 #[derive(Debug, Clone)]
 struct OtherLiveCamera {
+    /// What the scene or the file calls it: a camera that was plugged in
+    /// elsewhere may run under its other id.
+    camera_id: String,
     source: PreviewCameraFrameSource,
     last_frame: Option<FrameHandle<PreviewCameraPixelFormat>>,
 }
@@ -1890,12 +1896,12 @@ struct CompositorRenderCache {
 impl CompositorRenderCache {
     /// The cameras the take's own files record now, by their files' places. A
     /// selection turned Off ends the first file, whatever a cut made of it.
-    fn recorded_cameras(&self) -> impl Iterator<Item = (usize, &str)> {
+    fn recorded_cameras(&self, state: &AppState) -> impl Iterator<Item = (usize, &str)> {
         let first = selected_camera_id(self.snapshot.as_ref())
             .map(|selected| self.iso_camera.as_deref().unwrap_or(selected));
-        self.source_iso_frame_stores
-            .iter()
-            .flat_map(move |stores| stores.cameras_recorded(first))
+        self.source_iso_frame_stores.iter().flat_map(move |stores| {
+            stores.cameras_recorded(first, |one, other| state.cameras.same_camera(one, other))
+        })
     }
 
     fn capture_source_needs(&self) -> crate::live_layout::SceneSourceNeeds {
@@ -2253,7 +2259,11 @@ impl CompositorLiveSources {
     fn bind_scene_cameras(&mut self, state: &AppState, cache: &CompositorRenderCache) {
         let mut named = scene_camera_ids(cache.snapshot.as_ref())
             .chain(scene_camera_ids(cache.simulcast_snapshot.as_ref()))
-            .chain(cache.recorded_cameras().map(|(_, camera_id)| camera_id));
+            .chain(
+                cache
+                    .recorded_cameras(state)
+                    .map(|(_, camera_id)| camera_id),
+            );
         let main = named.next();
         if self.scene_camera.as_deref() != main {
             let replaces = self.scene_camera.is_some() && main.is_some();
@@ -2266,9 +2276,11 @@ impl CompositorLiveSources {
         let mut others: Vec<OtherLiveCamera> = Vec::new();
         for camera_id in named {
             let bound = |source: &PreviewCameraFrameSource| {
-                source.source_key().is_some_and(|key| key.id == camera_id)
+                source
+                    .source_key()
+                    .is_some_and(|key| state.cameras.same_camera(&key.id, camera_id))
             };
-            if Some(camera_id) == main || others.iter().any(|other| bound(&other.source)) {
+            if Some(camera_id) == main || others.iter().any(|other| other.camera_id == camera_id) {
                 continue;
             }
             // A camera a cut has just taken off the main box is still this
@@ -2282,6 +2294,7 @@ impl CompositorLiveSources {
                     let source = self.camera.clone().filter(bound)?;
                     let last_frame = self.last_camera_frame.as_ref();
                     Some(OtherLiveCamera {
+                        camera_id: camera_id.to_string(),
                         source,
                         last_frame: last_frame.map(|(frame, _)| frame.clone()),
                     })
@@ -2304,7 +2317,11 @@ impl CompositorLiveSources {
                 // rather than draw the box, or the Camera file, without one.
                 Err(()) => held_frame.or_else(|| Some(source.latest_frame_blocking()?.0)),
             };
-            others.push(OtherLiveCamera { source, last_frame });
+            others.push(OtherLiveCamera {
+                camera_id: camera_id.to_string(),
+                source,
+                last_frame,
+            });
         }
         self.other_cameras = others;
         self.cut_camera = cache.cut_camera.clone();
@@ -2606,7 +2623,7 @@ pub(crate) async fn recorded_camera(state: &AppState, place: usize) -> Option<St
     compositor
         .source_iso_frame_stores
         .as_ref()?
-        .cameras_recorded(first)
+        .cameras_recorded(first, |one, other| state.cameras.same_camera(one, other))
         .find(|(at, _)| *at == place)
         .map(|(_, camera_id)| camera_id.to_string())
 }
@@ -2625,7 +2642,8 @@ pub(crate) async fn cameras_in_use(state: &AppState) -> CamerasInUse {
     // The files' own cameras: the one a cut took off the scene (M3), and the
     // ones standing by (M7).
     if let Some(stores) = compositor.source_iso_frame_stores.as_ref() {
-        for (_, recorded) in stores.cameras_recorded(compositor.iso_camera_id()) {
+        let same = |one: &str, other: &str| state.cameras.same_camera(one, other);
+        for (_, recorded) in stores.cameras_recorded(compositor.iso_camera_id(), same) {
             if !shown.iter().any(|known| known == recorded) {
                 shown.push(recorded.to_string());
             }
@@ -3698,7 +3716,11 @@ fn leg_camera_is_not_running(state: &AppState, leg: &CompositorSceneSnapshot) ->
     match try_camera_frame_source_showing(state, Some(camera_id)) {
         Err(()) => false,
         Ok(source) => source
-            .filter(|source| source.source_key().is_some_and(|key| key.id == camera_id))
+            .filter(|source| {
+                source
+                    .source_key()
+                    .is_some_and(|key| state.cameras.same_camera(&key.id, camera_id))
+            })
             .is_none_or(|source| matches!(source.try_latest_frame_result(), Ok(None))),
     }
 }
@@ -13148,7 +13170,7 @@ fn publish_compositor_frame(
     // scene's camera is on the Combined file.
     let iso_camera_snapshots: Vec<(usize, CompositorSceneSnapshot)> = source_iso_output
         .into_iter()
-        .flat_map(|_| render_cache.recorded_cameras())
+        .flat_map(|_| render_cache.recorded_cameras(state))
         .filter_map(|(place, camera_id)| {
             let leg = source_iso_camera_snapshot(state, snapshot.as_ref(), camera_id)?;
             Some((place, leg))
@@ -13261,7 +13283,7 @@ fn publish_compositor_frame(
         .iter()
         .filter_map(|other| {
             Some(LiveCameraFrame {
-                key: other.source.source_key()?.clone(),
+                key: SourceKey::camera(&other.camera_id),
                 identity: camera_capture_identity(&other.source),
                 frame: other.last_frame.clone()?,
             })

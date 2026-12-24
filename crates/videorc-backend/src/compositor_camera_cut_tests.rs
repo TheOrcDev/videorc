@@ -241,6 +241,41 @@ async fn every_camera_file_shows_its_own_camera_through_cuts_and_a_lost_camera()
     panic!("the lost camera's file still shows it");
 }
 
+/// A camera plugged in elsewhere during the take runs under its other id: its
+/// file goes on, and no other file takes it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_camera_file_goes_on_under_the_cameras_other_id() {
+    let (state, first, second) = two_cameras_on_air().await;
+    let before = "camera:fixture:before-it-moved";
+    let leg = |camera_id: &str| SourceIsoCameraLeg {
+        camera_id: camera_id.to_string(),
+        size: (WIDTH, HEIGHT),
+    };
+    let iso = CompositorSourceIsoFrameStores::new(false, vec![leg(&first), leg(before)]);
+    state.compositor.lock().await.source_iso_frame_stores = Some(iso.clone());
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let mut sequence = 0;
+    let mut shows = |wanted: [Option<usize>; 2]| {
+        (0..50).any(|_| {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            std::thread::sleep(Duration::from_millis(1));
+            [0, 1].map(|place| camera_in(&iso.cameras[place].store)) == wanted
+        })
+    };
+    assert!(shows([Some(1), None]), "an id nobody knows");
+    state.cameras.test_alias(before, &second);
+    assert!(shows([Some(1), Some(2)]));
+    let same = |one: &str, other: &str| state.cameras.same_camera(one, other);
+    let files = |selected: &str| -> Vec<String> {
+        let recorded = iso.cameras_recorded(Some(selected), same);
+        recorded.map(|(_, camera_id)| camera_id.into()).collect()
+    };
+    assert_eq!(files(&second), [first.as_str(), before], "one file each");
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_during_a_scene_change_lands_on_the_scene_it_goes_to() {
     let (state, _, second) = two_cameras_on_air().await;
