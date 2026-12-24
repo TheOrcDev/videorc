@@ -54,6 +54,7 @@ mod camera_pool;
 mod camera_sync;
 mod camera_sync_check;
 mod camera_system_effect;
+mod camera_topology;
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 mod camera_yuyv;
 mod canvas_pace;
