@@ -94,8 +94,8 @@ jobs:
 
       - name: Set up Rust
         run: |
-          rustup toolchain install stable --profile minimal --component clippy --no-self-update
-          rustup default stable
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --no-self-update
+          rustup default 1.100.1
 
       - name: Cache cargo build
         # Same pin as the Windows candidate. linux.yml already caches this on
