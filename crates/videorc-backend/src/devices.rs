@@ -3305,8 +3305,10 @@ mod tests {
 [AVFoundation indev @ 0x1] [2]  Leading Space Cam\n\
 [AVFoundation indev @ 0x1] [3] Default Cam\n\
 [AVFoundation indev @ 0x1] [4] Capture\n\
-[AVFoundation indev @ 0x1] [5] Sony ZV-E10\n\
-[AVFoundation indev @ 0x1] [6] Capture screen 0\n";
+[AVFoundation indev @ 0x1] [5] Captures\n\
+[AVFoundation indev @ 0x1] [6] Capture  screen 1\n\
+[AVFoundation indev @ 0x1] [7] Sony ZV-E10\n\
+[AVFoundation indev @ 0x1] [8] Capture screen 0\n";
         let parsed = parse_avfoundation_devices(listing);
         assert_eq!(parsed[2].name, " Leading Space Cam");
 
@@ -3326,6 +3328,14 @@ mod tests {
             ),
             (
                 4,
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                5,
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                6,
                 AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
             ),
         ] {
@@ -3348,13 +3358,13 @@ mod tests {
             assert_eq!(res.safe_camera_name(), None);
         }
 
-        // Index 5 ("Sony ZV-E10") resolves cleanly by exact device name.
+        // Index 7 ("Sony ZV-E10") resolves cleanly by exact device name.
         let safe_res = resolve_avfoundation_video_binding_from_probe(
             &topology,
             &topology,
             &parsed,
             None,
-            Some(AvFoundationCameraTarget::ExplicitIndex(5)),
+            Some(AvFoundationCameraTarget::ExplicitIndex(7)),
         )
         .unwrap();
         assert_eq!(

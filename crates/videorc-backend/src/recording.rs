@@ -48541,6 +48541,224 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// W116 follow-up (G13dw review #6491844086): proves through `start_session`
+    /// that when an overlay camera was resolved initially and then disappears or
+    /// becomes unsafe before `refresh_macos_legacy_video_binding_before_args`,
+    /// `start_session` emits the `camera-source-unavailable` health warning and
+    /// continues with only the freshly bound screen. Fails if the post-refresh
+    /// warning block in `start_session_with_timeline` is removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_session_emits_camera_unavailable_when_startup_refresh_drops_camera() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-w116-refresh-drop-camera-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let probe1_file = temp_dir.join("probe1.txt");
+        let probe2_file = temp_dir.join("probe2.txt");
+        let probe_counter = temp_dir.join("probe-count.txt");
+        let args_log = temp_dir.join("spawned-ffmpeg-args.txt");
+        let script = temp_dir.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 is_avfoundation=0\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"-list_devices\" ]; then\n\
+                     count=0\n\
+                     if [ -f \"{counter}\" ]; then count=$(cat \"{counter}\"); fi\n\
+                     count=$((count + 1))\n\
+                     printf '%s' \"$count\" > \"{counter}\"\n\
+                     if [ \"$count\" -eq 1 ]; then\n\
+                       cat \"{p1}\" >&2\n\
+                     else\n\
+                       cat \"{p2}\" >&2\n\
+                     fi\n\
+                     exit 1\n\
+                   fi\n\
+                   if [ \"$arg\" = \"avfoundation\" ]; then\n\
+                     is_avfoundation=1\n\
+                   fi\n\
+                 done\n\
+                 if [ \"$is_avfoundation\" = \"1\" ]; then\n\
+                   printf '%s\\n' \"$@\" > \"{args}\"\n\
+                 fi\n\
+                 exit 1\n",
+                counter = probe_counter.display(),
+                p1 = probe1_file.display(),
+                p2 = probe2_file.display(),
+                args = args_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_ffmpeg = script.to_string_lossy().into_owned();
+
+        #[cfg(not(target_os = "macos"))]
+        let _legacy_guard = force_legacy_encoder_bridge_for_test();
+
+        std::fs::write(
+            &probe1_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 1\n",
+        )
+        .unwrap();
+
+        let make_params = || {
+            let mut params = base_params(true, false);
+            params.layout.layout_preset = LayoutPreset::ScreenCamera;
+            params.sources.screen_id = Some("screen:screencapturekit:222".to_string());
+            params.sources.window_id = None;
+            params.sources.camera_id = Some("camera:avfoundation:0".to_string());
+            params.sources.microphone_id = None;
+            params.sources.test_pattern = false;
+            params.output.output_directory = Some(temp_dir.to_string_lossy().into_owned());
+            params.output.ffmpeg_path = Some(fake_ffmpeg.clone());
+            #[cfg(target_os = "macos")]
+            {
+                params.output.video = VideoSettings {
+                    preset: VideoPreset::Record4k60Experimental,
+                    width: 3840,
+                    height: 2160,
+                    fps: 60,
+                    bitrate_kbps: 50_000,
+                };
+            }
+            params
+        };
+
+        let initial_topology = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["uid-ft".into()]),
+            topology_generation: 90,
+        };
+
+        // Case A: Camera unplugged before startup refresh -> screen re-binds
+        // from index 2 to index 1, camera is dropped, and the generic
+        // `camera-source-unavailable` notice is emitted after refresh.
+        let unplugged_topology = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec![]),
+            topology_generation: 91,
+        };
+        std::fs::write(
+            &probe2_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 1\n",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&probe_counter);
+        let _ = std::fs::remove_file(&args_log);
+        {
+            let _topology_guard =
+                crate::devices::set_test_macos_avfoundation_topology_sequence(vec![
+                    initial_topology.clone(),
+                    initial_topology.clone(),
+                    unplugged_topology.clone(),
+                    unplugged_topology.clone(),
+                    unplugged_topology.clone(),
+                    unplugged_topology,
+                ]);
+            let state = test_state();
+            let mut events = state.events.subscribe();
+            let result = start_session_waiting_for_parallel_audio_tests(state, make_params()).await;
+            let spawned_args = std::fs::read_to_string(&args_log).unwrap_or_else(|error| {
+                panic!(
+                    "refresh-dropped camera start should continue with screen only (read err={error:?}, start_result={result:?})"
+                )
+            });
+            let spawned_lines: Vec<&str> = spawned_args.lines().collect();
+            assert!(
+                spawned_lines.contains(&"1:none"),
+                "screen must re-bind to index 1 after camera unplug: {spawned_lines:?}"
+            );
+            assert!(!spawned_lines.contains(&"2:none"), "{spawned_lines:?}");
+            assert!(!spawned_lines.contains(&"0:none"), "{spawned_lines:?}");
+            assert!(
+                !spawned_lines.contains(&"FaceTime HD Camera:none"),
+                "{spawned_lines:?}"
+            );
+            let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+            assert!(
+                emitted.iter().any(|event| {
+                    event.event == "health.event"
+                        && event.payload.get("code").and_then(|v| v.as_str())
+                            == Some("camera-source-unavailable")
+                        && event.payload.get("message").and_then(|v| v.as_str())
+                            == Some(
+                                "Selected camera could not be bridged to the current FFmpeg recording path; continuing without the camera.",
+                            )
+                }),
+                "startup refresh dropping disappeared camera must emit camera-source-unavailable notice: {emitted:?}"
+            );
+        }
+
+        // Case B: Camera replaced by an unsafe name (`Capture  screen 1`)
+        // before startup refresh -> camera is dropped with the unsafe-name
+        // notice and only screen `2:none` is opened.
+        let unsafe_topology = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["uid-odd".into()]),
+            topology_generation: 92,
+        };
+        std::fs::write(
+            &probe2_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] Capture  screen 1\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 1\n",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&probe_counter);
+        let _ = std::fs::remove_file(&args_log);
+        {
+            let _topology_guard =
+                crate::devices::set_test_macos_avfoundation_topology_sequence(vec![
+                    initial_topology.clone(),
+                    initial_topology,
+                    unsafe_topology.clone(),
+                    unsafe_topology.clone(),
+                    unsafe_topology.clone(),
+                    unsafe_topology,
+                ]);
+            let state = test_state();
+            let mut events = state.events.subscribe();
+            let result = start_session_waiting_for_parallel_audio_tests(state, make_params()).await;
+            let spawned_args = std::fs::read_to_string(&args_log).unwrap_or_else(|error| {
+                panic!(
+                    "refresh-unsafe camera start should continue with screen only (read err={error:?}, start_result={result:?})"
+                )
+            });
+            let spawned_lines: Vec<&str> = spawned_args.lines().collect();
+            assert!(spawned_lines.contains(&"2:none"), "{spawned_lines:?}");
+            assert!(!spawned_lines.contains(&"0:none"), "{spawned_lines:?}");
+            assert!(
+                !spawned_lines.contains(&"Capture  screen 1:none"),
+                "{spawned_lines:?}"
+            );
+            let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+            assert!(
+                emitted.iter().any(|event| {
+                    event.event == "health.event"
+                        && event.payload.get("code").and_then(|v| v.as_str())
+                            == Some("camera-source-unavailable")
+                        && event.payload.get("message").and_then(|v| v.as_str())
+                            == Some(CAMERA_UNSAFE_NAME_OVERLAY_NOTICE)
+                }),
+                "startup refresh dropping unsafe-name camera must emit unsafe-name camera-source-unavailable notice: {emitted:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     #[test]
     fn a_failed_capture_worker_keeps_a_present_windows_microphone() {
         use crate::audio_capture_adapter::{WorkerStartError, WorkerStartFailureKind};

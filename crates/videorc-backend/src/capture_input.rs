@@ -56,10 +56,17 @@ impl SafeAvFoundationCameraName {
             return Err(AvFoundationUnsafeCameraNameReason::VirtualCamera);
         }
         let lower = raw_name.to_ascii_lowercase();
+        // FFmpeg's `avfoundation.m` parses `"Capture screen %d"` with `sscanf`,
+        // which skips arbitrary whitespace and matches partial prefixes via
+        // `strncmp`, so compacting whitespace catches names like `"Captures"`,
+        // `"Capturescreen"`, and `"Capture  screen 1"` too (review #6491844086).
+        let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
         if lower.starts_with("none")
             || lower.starts_with("default")
             || lower.contains("capture screen")
             || "capture screen ".starts_with(&lower)
+            || compact.starts_with("capturescreen")
+            || "capturescreen".starts_with(&compact)
         {
             return Err(AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen);
         }
@@ -589,6 +596,22 @@ mod tests {
                 AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
             ),
             (
+                "Captures",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Capturescreen",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Capture  screen 1",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Capture   screen 0",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
                 "Videorc Camera",
                 AvFoundationUnsafeCameraNameReason::VirtualCamera,
             ),
@@ -606,6 +629,9 @@ mod tests {
             "Continuity Camera",
             "Center Stage Camera",
             "Sony ZV-E10",
+            "Capture Card",
+            "USB Capture HDMI",
+            "Cam Link 4K",
         ] {
             assert_eq!(
                 SafeAvFoundationCameraName::parse(safe)
