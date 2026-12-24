@@ -13952,6 +13952,44 @@ async fn a_camera_turned_on_for_a_refused_layout_goes_off_again() {
     assert!(saved_ready_ids(&studio).is_empty());
 }
 
+/// A recording that keeps its picture (4K at 60 fps on a Mac) turns no camera
+/// on: the press is refused before one opens, and one that was opening when
+/// the recording began goes off again.
+#[tokio::test(start_paused = true)]
+async fn a_fixed_picture_turns_no_second_camera_on() {
+    for began_first in [true, false] {
+        let (backend, studio) = connected_cameras_studio(2, &[], json!({})).await;
+        assert!(apply(&studio, "default-camera-only").await);
+        let commits = layout_commits(&backend).len();
+        backend.with(|script| {
+            script
+                .start_answers
+                .push_back(Ok(fixed_picture_recording("rec-1")))
+        });
+        let mut notices = studio.notices();
+        if began_first {
+            assert_eq!(studio.start_recording().await, StartOutcome::Started);
+            said(&mut notices);
+            assert!(!studio.show_two_cameras("dual-split").await);
+            assert!(ready_lists(&backend).is_empty());
+        } else {
+            let press = {
+                let studio = studio.clone();
+                tokio::spawn(async move { studio.show_two_cameras("dual-split").await })
+            };
+            a_moment().await;
+            assert_eq!(studio.start_recording().await, StartOutcome::Started);
+            said(&mut notices);
+            camera_is(&backend, "camera:2", json!({ "state": "running" }));
+            assert!(!press.await.unwrap());
+            assert!(ready_lists(&backend).last().unwrap().is_empty());
+        }
+        assert_eq!(said(&mut notices), [fixed_picture_notice()]);
+        assert!(saved_ready_ids(&studio).is_empty());
+        assert_eq!(layout_commits(&backend).len(), commits);
+    }
+}
+
 /// The newest press wins: another layout takes the camera over, and another
 /// scene lets it go.
 #[tokio::test(start_paused = true)]
