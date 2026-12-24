@@ -11,7 +11,7 @@ scene names. Every scene is read back before the layout, the outline and
 Record, and the check stops when one shows anything else. It is a debug build on
 an isolated profile, with the fixture camera and no microphone.
 
-## On someone's Mac: a test window, no recording
+## On someone's Mac: a test window, no file kept
 
 ```sh
 VIDEORC_BLIND_SPOTS_CAPTURE_ATTENDED=1 \
@@ -19,18 +19,22 @@ VIDEORC_BLIND_SPOTS_CAPTURE_SCREEN=window \
 pnpm smoke:blind-spots-capture
 ```
 
-It shares one still test window. No display is captured and nothing is recorded.
+It shares one still test window. No display is captured. Clips runs for part of
+it, so its ring holds a few seconds of the test window until the profile goes.
 
-- **cost**: the CPU time of the app, the backend and WindowServer over 12
-  seconds each, in the Studio and on another page, with the outline off and then
-  on. Nothing moves, so on and off must be the same within the noise. The test
-  window has no shadow: with one, macOS sends it again and again, unchanged. It
-  also reads back that the outline's window is not shareable (`none`).
+- **cost**: the CPU time of the app, the backend and WindowServer over 10
+  seconds each, with the outline off, on, off and on again: in the Studio and on
+  another page without Clips, then in the Studio with it (`clips` in each line).
+  Compare lines with the same `clips` only: Clips keeps the backend drawing. A
+  cost of the outline is what "on" adds beyond the gap between the two "off"
+  lines. The test window has no shadow: with one, macOS sends it again and again,
+  unchanged. It also reads back that the outline's window is not shareable
+  (`none`).
 - **look**: pictures of Videorc's own window with the popover open (off, during
   10 seconds, turned on, dark and light) and of the outline over the test
   window, each window captured alone by its number. It also checks that a look
   can't turn off what is on, that a look ends by itself, and that the outline
-  follows the camera from another page.
+  follows the camera from another page, without Clips and with it.
 
 ## Recording a whole screen
 
@@ -101,10 +105,11 @@ PASS refused: … Turn off Blind spots, then record or go live again.
   from there, be lit through the recording and stay lit after Stop.
 - **during** turns it on in the middle of the recording; **look10** and
   **look3** show it for a moment there, and it must go by itself.
-- **grab** takes the fallback that records the screen through FFmpeg (4K at 60
-  fps does). That grab can leave no window out, so the outline must go dark
-  before it starts, stay dark, and come back after Stop. It makes one file, so
-  the finished video is what the check reads.
+- **grab** records at 4K and 60 fps, set as in Output: such a recording takes
+  the screen through FFmpeg. That grab can leave no window out, so the outline
+  must go dark before it starts, stay dark, and come back after Stop. It makes
+  one file, so the finished video is what the check reads, and it must be 3840 by 2160. A slow Mac may write fewer than 60 frames a second; the pass needs 10
+  pictures of the screen.
 - **refused** is the same with an app that never says its outline is dark. Record
   must be refused, in words that say what to do, and the outline comes back.
 - FFmpeg picks a screen by its place in a list. With more than one screen it

@@ -331,7 +331,7 @@ export function grabFailures(commands, devices) {
   const opened = commands
     .filter((command) => /ffmpeg/i.test(command))
     .flatMap((command) => [...command.matchAll(/-f avfoundation .*?-i (\d+):none/g)])
-    .map(([, at]) => at)
+    .map(([line, at]) => (line.includes('-framerate 60 ') ? at : `${at} not at 60 fps`))
   return opened.includes(screens[0])
     ? []
     : [
@@ -343,10 +343,12 @@ export function grabFailures(commands, devices) {
  * FFmpeg's own grab of the screen. No filter can keep the outline out, so it
  * has to have been dark, and the session has to have waited for that word.
  * `last` is the app's state while it recorded, `pictures` how many different
- * ones of the screen the video holds.
+ * ones of the screen the video holds, `size` the video's own.
  */
-export function judgeGrabPass({ finished, pictures, last, setup = [] }) {
+export function judgeGrabPass({ finished, pictures, last, size, setup = [] }) {
   const failures = [...setup]
+  if (size?.width !== 3840 || size?.height !== 2160)
+    failures.push(`proves nothing about 4K: the video is ${size?.width}x${size?.height}`)
   const hold = last?.status?.hold
   if (typeof hold !== 'number')
     failures.push(
