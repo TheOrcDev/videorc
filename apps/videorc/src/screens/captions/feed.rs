@@ -529,133 +529,21 @@ mod tests {
         assert!(!offline.contains("not-connected"), "{offline}");
     }
 
-    /// A backend that captions and refuses the first `refusals` stops, then
-    /// stops. Its `captions.status` event is lost: the answer must do.
-    mod refusing_backend {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use futures_util::{SinkExt, StreamExt};
-        use serde_json::{Value, json};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::{TcpListener, TcpStream};
-        use tokio_tungstenite::tungstenite::Message;
-        use videorc_app_core::process::BackendBootstrap;
-        use videorc_protocol::backend_proof::{ProofKey, prove_answer};
-
-        const TOKEN: &str = "11111111-2222-3333-4444-555555555555";
-        const ADMIN: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        const PID: u32 = 4242;
-        const START: u64 = 7;
-
-        pub async fn start(refusals: usize) -> (BackendBootstrap, Arc<AtomicUsize>) {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let stops = Arc::new(AtomicUsize::new(0));
-            let counted = stops.clone();
-            tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    tokio::spawn(serve(stream, port, refusals, counted.clone()));
-                }
-            });
-            let bootstrap = BackendBootstrap {
-                host: "127.0.0.1".into(),
-                port,
-                token: TOKEN.into(),
-                admin_token: ADMIN.into(),
-                pid: PID,
-                start: Some(START),
-                parent_pid: None,
-                managed_asset_roots: None,
-            };
-            (bootstrap, stops)
-        }
-
-        async fn serve(stream: TcpStream, port: u16, refusals: usize, stops: Arc<AtomicUsize>) {
-            let mut head = [0u8; 32];
-            while stream.peek(&mut head).await.is_ok_and(|read| read < 21) {
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-            if head.starts_with(b"GET /supervisor/prove") {
-                return prove(stream).await;
-            }
-            let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
-                return;
-            };
-            let (mut sink, mut source) = socket.split();
-            let ready = json!({
-                "event": "backend.ready",
-                "payload": { "host": "127.0.0.1", "port": port, "token": TOKEN, "pid": PID }
-            });
-            let _ = sink.send(Message::text(ready.to_string())).await;
-            let mut status = json!({ "state": "live", "desiredEnabled": true });
-            while let Some(Ok(message)) = source.next().await {
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let command: Value = serde_json::from_str(text.as_str()).unwrap();
-                let answer = match command["method"].as_str().unwrap_or_default() {
-                    "captions.stop" if stops.fetch_add(1, Ordering::SeqCst) < refusals => {
-                        Err(json!({ "code": "backend-busy", "message": "Not now." }))
-                    }
-                    "captions.stop" => {
-                        status = json!({ "state": "idle", "desiredEnabled": false });
-                        Ok(status.clone())
-                    }
-                    "captions.status.get" => Ok(status.clone()),
-                    "events.setIncluded" => Ok(json!({ "included": command["params"]["events"] })),
-                    "events.setExcluded" => Ok(json!({ "excluded": command["params"]["events"] })),
-                    _ => Err(json!({ "code": "not-here", "message": "Not in this test." })),
-                };
-                let reply = match answer {
-                    Ok(payload) => json!({ "id": command["id"], "ok": true, "payload": payload }),
-                    Err(error) => json!({ "id": command["id"], "ok": false, "error": error }),
-                };
-                if sink.send(Message::text(reply.to_string())).await.is_err() {
-                    return;
-                }
-            }
-        }
-
-        /// The token-free proof the client asks for before it sends a token.
-        async fn prove(mut stream: TcpStream) {
-            let mut buffer = vec![0u8; 4096];
-            let read = stream.read(&mut buffer).await.unwrap_or(0);
-            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-            let field = |name: &str| -> String {
-                request
-                    .split(&format!("{name}="))
-                    .nth(1)
-                    .unwrap_or_default()
-                    .chars()
-                    .take_while(char::is_ascii_alphanumeric)
-                    .collect()
-            };
-            let key = ProofKey::parse(&field("key")).unwrap_or(ProofKey::Renderer);
-            let token = match key {
-                ProofKey::Renderer => TOKEN,
-                ProofKey::Admin => ADMIN,
-            };
-            let proof = prove_answer(token, key, &field("challenge"), PID, Some(START));
-            let body = json!({ "pid": PID, "start": START, "proof": proof }).to_string();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
-        }
-    }
-
     /// Captions are off and the backend refuses to stop: the app asks again
     /// until it does, and says so meanwhile. The refused stop used to be the
     /// last one: the page read Off while the microphone went on to the
     /// service.
     #[gpui::test]
     fn a_refused_stop_is_repeated_until_captions_are_off(cx: &mut gpui::TestAppContext) {
-        use std::sync::atomic::Ordering;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
+
+        use serde_json::{Value, json};
         use videorc_app_core::studio::StudioConfig;
         use videorc_app_core::{BackendState, ClientConfig};
+
+        use crate::test_backend;
 
         const REFUSALS: usize = 3;
         cx.executor().allow_parking();
@@ -665,7 +553,24 @@ mod tests {
             .build()
             .unwrap();
         let _entered = runtime.enter();
-        let (bootstrap, stops) = runtime.block_on(refusing_backend::start(REFUSALS));
+        // It captions and refuses the first stops, then stops. Its
+        // `captions.status` event is lost: the answer must do.
+        let stops = Arc::new(AtomicUsize::new(0));
+        let counted = stops.clone();
+        let mut status = json!({ "state": "live", "desiredEnabled": true });
+        let bootstrap = runtime.block_on(test_backend::start(Arc::new(Mutex::new(
+            move |method: &str, _: &Value| match method {
+                "captions.stop" if counted.fetch_add(1, Ordering::SeqCst) < REFUSALS => {
+                    Err(json!({ "code": "backend-busy", "message": "Not now." }))
+                }
+                "captions.stop" => {
+                    status = json!({ "state": "idle", "desiredEnabled": false });
+                    Ok(status.clone())
+                }
+                "captions.status.get" => Ok(status.clone()),
+                _ => Err(test_backend::not_here()),
+            },
+        ))));
         let (_backend, state) = tokio::sync::watch::channel(BackendState::Ready {
             generation: 1,
             bootstrap,

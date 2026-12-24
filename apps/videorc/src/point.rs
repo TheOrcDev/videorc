@@ -22,6 +22,8 @@ use gpui::{
     AnyElement, App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render, Role,
     Styled, Subscription, Window, div, prelude::*, px, relative,
 };
+use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedSender;
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::studio::point::{
     CHANGED_EVENT, CHIP_LABEL, HOLD_LABEL, HOLDS_MS, LISTEN_LABEL, LOOK_LABEL, LOOKS, Missed, NAME,
@@ -61,6 +63,10 @@ enum Change {
 pub struct PointController {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
+    /// Back to [`PointController::changed`], from the core's runtime.
+    changes: UnboundedSender<Change>,
+    /// Asks for the settings to be handed to the backend.
+    hand_over: Arc<Notify>,
     status: Option<PointStatus>,
     prefs: PointPrefs,
     /// The private line on why a name marked nothing, and when it goes.
@@ -100,9 +106,14 @@ impl PointController {
         mirror_for_palette(self);
         cx.notify();
         let studio = self.studio.clone();
+        let changes = self.changes.clone();
         self.runtime.spawn(async move {
-            if let Err(error) = studio.set_point_prefs(prefs).await {
+            // Kept at once, saved after: the snapshot's new prefs hand them
+            // over (`install`), whatever the save answers.
+            if let Err(error) = studio.keep_point_prefs(prefs).await {
                 eprintln!("[videorc-app] Point settings: {error}");
+                // Refused before it was kept: show what is kept.
+                let _ = changes.send(Change::Prefs(studio.point_prefs()));
             }
         });
     }
@@ -617,10 +628,10 @@ enum Fresh {
     Ask,
 }
 
-async fn fresh(studio: &AppStudio, how: Fresh) -> Option<PointStatus> {
-    match how {
-        Fresh::Sync => studio.sync_point().await.ok(),
-        Fresh::Ask => studio.point_status().await.ok(),
+/// What the backend holds now, for the control to show.
+async fn ask(studio: &AppStudio, changes: &UnboundedSender<Change>) {
+    if let Ok(status) = studio.point_status().await {
+        let _ = changes.send(Change::Status(Some(status)));
     }
 }
 
@@ -632,9 +643,13 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         videorc_app_core::studio::point::set_reduce_motion(on);
     }
     let prefs = studio.point_prefs();
+    let (send, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let hand_over = Arc::new(Notify::new());
     let controller = cx.new(|_| PointController {
         studio: studio.clone(),
         runtime: runtime.clone(),
+        changes: send.clone(),
+        hand_over: hand_over.clone(),
         status: None,
         prefs,
         missed: None,
@@ -651,16 +666,36 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         status_bar,
     });
 
-    let (send, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    // The one place the settings go to the backend from: one at a time, so
+    // an older one never lands last, and until the backend has them.
+    let sync_studio = studio.clone();
+    let asked = hand_over.clone();
+    let look = Arc::new(Notify::new());
+    let handed_over = look.clone();
+    runtime.spawn(async move {
+        loop {
+            asked.notified().await;
+            sync_studio.hand_over_point(&asked).await;
+            handed_over.notify_one();
+        }
+    });
+    // The one place the backend's status is read, in the order it came.
     let events_studio = studio.clone();
     let event_send = send.clone();
+    let event_hand_over = hand_over.clone();
+    let look_again = look.clone();
     runtime.spawn(async move {
         let mut events = events_studio.backend().subscribe();
-        if let Some(status) = fresh(&events_studio, Fresh::Sync).await {
-            let _ = event_send.send(Change::Status(Some(status)));
-        }
+        event_hand_over.notify_one();
         loop {
-            match events.recv().await {
+            let event = tokio::select! {
+                event = events.recv() => event,
+                () = look_again.notified() => {
+                    ask(&events_studio, &event_send).await;
+                    continue;
+                }
+            };
+            match event {
                 Ok(BackendEvent::Untyped { event, payload }) if event == CHANGED_EVENT => {
                     if let Some(status) = parse_status(&payload) {
                         let _ = event_send.send(Change::Status(Some(status)));
@@ -674,17 +709,13 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
                 Ok(BackendEvent::ConnectionClosed { .. }) => {
                     let _ = event_send.send(Change::Status(None));
                 }
-                Ok(event) => {
-                    if let Some(how) = wants_fresh_status(&event)
-                        && let Some(status) = fresh(&events_studio, how).await
-                    {
-                        let _ = event_send.send(Change::Status(Some(status)));
-                    }
-                }
+                Ok(event) => match wants_fresh_status(&event) {
+                    Some(Fresh::Sync) => event_hand_over.notify_one(),
+                    Some(Fresh::Ask) => ask(&events_studio, &event_send).await,
+                    None => {}
+                },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if let Some(status) = fresh(&events_studio, Fresh::Ask).await {
-                        let _ = event_send.send(Change::Status(Some(status)));
-                    }
+                    ask(&events_studio, &event_send).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -724,7 +755,8 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
             }
             let consent =
                 watch_studio.read_ui_settings(videorc_app_core::studio::families::ai_consent);
-            if last_prefs != Some(prefs) {
+            let new_prefs = last_prefs != Some(prefs);
+            if new_prefs {
                 last_prefs = Some(prefs);
                 if send.send(Change::Prefs(prefs)).is_err() {
                     break;
@@ -734,21 +766,14 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
             // backend gets them now, not the defaults an earlier sync saw.
             let just_hydrated = hydrated && !was_hydrated;
             was_hydrated = hydrated;
-            let how = if just_hydrated || last_consent.is_some_and(|last| last != consent) {
-                Some(Fresh::Sync)
-            } else if last_scene.as_ref() != Some(&scene) {
-                Some(Fresh::Ask)
-            } else {
-                None
-            };
+            let new_scene = last_scene.as_ref() != Some(&scene);
+            if new_prefs || just_hydrated || last_consent.is_some_and(|last| last != consent) {
+                hand_over.notify_one();
+            } else if new_scene {
+                look.notify_one();
+            }
             last_consent = Some(consent);
             last_scene = Some(scene);
-            if let Some(how) = how
-                && let Some(status) = fresh(&watch_studio, how).await
-                && send.send(Change::Status(Some(status))).is_err()
-            {
-                break;
-            }
             if snapshots.changed().await.is_err() {
                 break;
             }
@@ -782,21 +807,7 @@ pub fn display_options_changed(cx: &mut App) {
     let Some(global) = cx.try_global::<PointGlobal>() else {
         return;
     };
-    let controller = global.controller.read(cx);
-    let studio = controller.studio.clone();
-    let send = global.controller.downgrade();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    controller.runtime.spawn(async move {
-        let _ = tx.send(studio.sync_point().await.ok());
-    });
-    cx.spawn(async move |cx| {
-        if let Ok(Some(status)) = rx.await {
-            let _ = send.update(cx, |this, cx| {
-                this.changed(Change::Status(Some(status)), cx);
-            });
-        }
-    })
-    .detach();
+    global.controller.read(cx).hand_over.notify_one();
 }
 
 /// The control under the Preview.
@@ -893,6 +904,116 @@ mod tests {
         );
     }
 
+    /// Point goes off while the backend refuses, and the settings can't be
+    /// saved either: the app hands "off" over until the backend has it. One
+    /// failed request used to be the last one: the button read off while the
+    /// microphone went on to the service.
+    #[gpui::test]
+    fn a_refused_off_is_handed_over_until_the_backend_has_it(cx: &mut gpui::TestAppContext) {
+        use std::sync::Mutex;
+
+        use serde_json::{Value, json};
+        use videorc_app_core::studio::{StudioConfig, keys};
+        use videorc_app_core::{BackendState, ClientConfig};
+
+        use crate::test_backend;
+
+        const REFUSALS: usize = 2;
+        /// What the backend holds, and how often it was told to stop.
+        #[derive(Default)]
+        struct Held {
+            enabled: bool,
+            offs: usize,
+        }
+
+        cx.executor().allow_parking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let held = Arc::new(Mutex::new(Held::default()));
+        let backend = held.clone();
+        let bootstrap = runtime.block_on(test_backend::start(Arc::new(Mutex::new(
+            move |method: &str, params: &Value| {
+                let mut held = backend.lock().unwrap();
+                match method {
+                    "ui.settings.get" => {
+                        return Ok(json!({
+                            "revision": 1,
+                            "localStorageMigrated": true,
+                            "entries": { keys::SETTINGS: r#"{"point":{"enabled":true}}"# },
+                        }));
+                    }
+                    "point.set" if params["enabled"] == json!(false) => {
+                        held.offs += 1;
+                        if held.offs <= REFUSALS {
+                            return Err(json!({
+                                "code": "command-expired-before-dispatch",
+                                "message": "Not applied.",
+                            }));
+                        }
+                        held.enabled = false;
+                    }
+                    "point.set" => held.enabled = true,
+                    "point.get" => {}
+                    // `ui.settings.set` too: the save never lands.
+                    _ => return Err(test_backend::not_here()),
+                }
+                Ok(json!({
+                    "enabled": held.enabled,
+                    "look": "circle",
+                    "holdMs": 3000,
+                    "reduceMotion": false,
+                    "available": true,
+                    "marking": false,
+                    "hearing": { "on": held.enabled },
+                }))
+            },
+        ))));
+        let (_backend, state) = tokio::sync::watch::channel(BackendState::Ready {
+            generation: 1,
+            bootstrap,
+        });
+        let (client, events) = BackendClient::start(state, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        runtime.spawn(studio.clone().drive(events));
+        cx.update(|cx| install(studio, runtime.handle(), cx));
+
+        let controller = cx.update(|cx| cx.global::<PointGlobal>().controller.clone());
+        let until = |what: &str, on: bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                cx.run_until_parked();
+                let (shown, button) = controller.read_with(cx, |controller, _| {
+                    let shown = controller.status().map(|status| status.enabled);
+                    (shown, controller.prefs().enabled)
+                });
+                let (enabled, offs) = {
+                    let held = held.lock().unwrap();
+                    (held.enabled, held.offs)
+                };
+                if enabled == on && shown == Some(on) && button == on {
+                    return offs;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: the button says {button}, the backend has {enabled}, \
+                     told to stop {offs} times"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(until("Point is on", true), 0);
+        cx.update(|cx| set_enabled(false, cx));
+        assert_eq!(until("Point is off", false), REFUSALS + 1);
+
+        // It has it: nothing more is sent.
+        std::thread::sleep(videorc_app_core::studio::point::HAND_OVER_RETRY * 2);
+        assert_eq!(held.lock().unwrap().offs, REFUSALS + 1);
+    }
+
     #[test]
     fn look_values_are_the_wire_names() {
         for look in LOOKS {
@@ -954,6 +1075,8 @@ mod tests {
         cx.new(|_| PointController {
             studio,
             runtime,
+            changes: tokio::sync::mpsc::unbounded_channel().0,
+            hand_over: Arc::default(),
             status: None,
             prefs: names_on(),
             missed: None,
