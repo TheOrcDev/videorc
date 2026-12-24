@@ -20,6 +20,7 @@ use videorc_app_core::settings_page::agents::copy as agents_copy;
 use videorc_app_core::shortcuts::shortcut_accelerator;
 use videorc_app_core::studio::audio_section::bound_accelerator;
 use videorc_app_core::studio::camera_background_view::{self, ChoiceId};
+use videorc_app_core::studio::fixed_picture;
 use videorc_app_core::studio::inspector::AgentsState;
 use videorc_app_core::studio::scene_on_stream::{
     SCREEN_PRIVACY_GET_METHOD, screen_hide_accelerator, screen_privacy_action_label,
@@ -1695,7 +1696,12 @@ impl CommandPalette {
                                 videorc_app_core::studio::countdown::STILL_VALUE,
                                 &then,
                             );
-                            let _ = studio.backend().request("countdown.start", params).await;
+                            let started = studio.backend().request("countdown.start", params).await;
+                            if started.is_err_and(|error| {
+                                error.code == fixed_picture::TAKEOVER_REFUSED_CODE
+                            }) {
+                                studio.post_notice(vec![fixed_picture::takeover_notice()]);
+                            }
                         }
                         Command::StopCountdown => {
                             let _ = studio.backend().request("countdown.stop", json!({})).await;

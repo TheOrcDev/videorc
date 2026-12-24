@@ -164,6 +164,10 @@ method!(
     PreviewScreenStart, "preview.screen.start", PreviewScreenStartParams => PreviewScreenStatus
 );
 method!(
+    /// Ends the screen or window capture (Screen Off).
+    PreviewScreenStop, "preview.screen.stop", () => PreviewScreenStatus
+);
+method!(
     /// This socket hears only these events from now on (connection-scoped).
     EventsSetIncluded, "events.setIncluded", EventListParams => IncludedEvents
 );

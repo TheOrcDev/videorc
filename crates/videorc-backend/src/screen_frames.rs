@@ -10,6 +10,10 @@
 //!   shows the still after a Show, there is nothing to read yet
 //!   ([`Refused::NoFrame`]). A caller that finishes after a hide checks
 //!   [`ScreenFrameView::still_shown`] and drops what it found.
+//! - **Refused unless the scene in use shows it:** a capture can stay open for
+//!   a quick switch back (plan 231 D18) while the scene shows no screen, or
+//!   Screen is Off. Its picture is nobody's to read then
+//!   ([`Refused::NotInScene`]).
 //! - **The form the capture published:** CPU BGRA bytes (Linux, Windows,
 //!   and macOS with zero-copy off), or on macOS zero-copy the capture's own
 //!   `CVPixelBuffer` / `IOSurface` with no bytes. Vision takes the pixel
@@ -47,6 +51,8 @@ pub(crate) fn cpu_reads() -> u64 {
 pub(crate) enum Refused {
     /// No screen capture is running.
     NoScreen,
+    /// A capture runs, but the scene in use does not show it.
+    NotInScene,
     /// Hide screen is on: nothing is read (plan 210).
     Hidden,
     /// The capture has published nothing readable yet.
@@ -186,6 +192,7 @@ impl Refused {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::NoScreen => "no-screen",
+            Self::NotInScene => "not-in-scene",
             Self::Hidden => "hidden",
             Self::NoFrame => "no-frame",
             Self::Unreadable => "unreadable",
@@ -299,10 +306,34 @@ impl std::fmt::Debug for LumaImage {
 
 /// The running screen capture's newest readable frame, or why not.
 pub(crate) async fn read_latest_screen(state: &AppState) -> Result<ScreenFrameView, Refused> {
+    screen_in_scene(state).await?.readable_frame()
+}
+
+/// The running screen capture, when the scene in use shows exactly that one.
+pub(crate) async fn screen_in_scene(
+    state: &AppState,
+) -> Result<crate::preview_screen::PreviewScreenFrameSource, Refused> {
     let source = crate::preview_screen::preview_screen_frame_source(state)
         .await
         .ok_or(Refused::NoScreen)?;
-    source.readable_frame()
+    let shown = state
+        .compositor
+        .lock()
+        .await
+        .program_shows(source.source_key());
+    shown.then_some(source).ok_or(Refused::NotInScene)
+}
+
+/// Whether the scene in use still shows the very capture that was read: not
+/// another screen or window that took its place meanwhile.
+pub(crate) async fn still_in_scene(
+    state: &AppState,
+    read_from: &crate::preview_screen::PreviewScreenFrameSource,
+) -> Result<(), Refused> {
+    let now = screen_in_scene(state).await?;
+    (now.source_key() == read_from.source_key() && now.generation() == read_from.generation())
+        .then_some(())
+        .ok_or(Refused::NotInScene)
 }
 
 /// BT.709 luma in integer weights that sum to 256.
@@ -531,12 +562,19 @@ mod tests {
         assert_eq!(
             [
                 Refused::NoScreen,
+                Refused::NotInScene,
                 Refused::Hidden,
                 Refused::NoFrame,
                 Refused::Unreadable
             ]
             .map(Refused::code),
-            ["no-screen", "hidden", "no-frame", "unreadable"]
+            [
+                "no-screen",
+                "not-in-scene",
+                "hidden",
+                "no-frame",
+                "unreadable"
+            ]
         );
     }
 

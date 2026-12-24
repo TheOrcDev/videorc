@@ -1,0 +1,112 @@
+//! A backend for tests: the real client connects to it over a loopback
+//! WebSocket, and the test decides what each request gets (a refusal too).
+
+use std::sync::{Arc, Mutex};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+use videorc_app_core::process::BackendBootstrap;
+use videorc_protocol::backend_proof::{ProofKey, prove_answer};
+
+const TOKEN: &str = "11111111-2222-3333-4444-555555555555";
+const ADMIN: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const PID: u32 = 4242;
+const START: u64 = 7;
+
+/// What the test answers to a request: the payload, or the refusal.
+pub type Answers = Arc<Mutex<dyn FnMut(&str, &Value) -> Result<Value, Value> + Send>>;
+
+/// The refusal for everything a test doesn't care about.
+pub fn not_here() -> Value {
+    json!({ "code": "not-here", "message": "Not in this test." })
+}
+
+/// Serves on a free loopback port of its own, on the current runtime.
+pub async fn start(answers: Answers) -> BackendBootstrap {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve(stream, port, answers.clone()));
+        }
+    });
+    BackendBootstrap {
+        host: "127.0.0.1".into(),
+        port,
+        token: TOKEN.into(),
+        admin_token: ADMIN.into(),
+        pid: PID,
+        start: Some(START),
+        parent_pid: None,
+        managed_asset_roots: None,
+    }
+}
+
+async fn serve(stream: TcpStream, port: u16, answers: Answers) {
+    let mut head = [0u8; 32];
+    while stream.peek(&mut head).await.is_ok_and(|read| read < 21) {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    if head.starts_with(b"GET /supervisor/prove") {
+        return prove(stream).await;
+    }
+    let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
+        return;
+    };
+    let (mut sink, mut source) = socket.split();
+    let ready = json!({
+        "event": "backend.ready",
+        "payload": { "host": "127.0.0.1", "port": port, "token": TOKEN, "pid": PID }
+    });
+    let _ = sink.send(Message::text(ready.to_string())).await;
+    while let Some(Ok(message)) = source.next().await {
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let command: Value = serde_json::from_str(text.as_str()).unwrap();
+        let params = &command["params"];
+        let answer = match command["method"].as_str().unwrap_or_default() {
+            "events.setIncluded" => Ok(json!({ "included": params["events"] })),
+            "events.setExcluded" => Ok(json!({ "excluded": params["events"] })),
+            method => (answers.lock().unwrap())(method, params),
+        };
+        let reply = match answer {
+            Ok(payload) => json!({ "id": command["id"], "ok": true, "payload": payload }),
+            Err(error) => json!({ "id": command["id"], "ok": false, "error": error }),
+        };
+        if sink.send(Message::text(reply.to_string())).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The token-free proof the client asks for before it sends a token.
+async fn prove(mut stream: TcpStream) {
+    let mut buffer = vec![0u8; 4096];
+    let read = stream.read(&mut buffer).await.unwrap_or(0);
+    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+    let field = |name: &str| -> String {
+        request
+            .split(&format!("{name}="))
+            .nth(1)
+            .unwrap_or_default()
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect()
+    };
+    let key = ProofKey::parse(&field("key")).unwrap_or(ProofKey::Renderer);
+    let token = match key {
+        ProofKey::Renderer => TOKEN,
+        ProofKey::Admin => ADMIN,
+    };
+    let proof = prove_answer(token, key, &field("challenge"), PID, Some(START));
+    let body = json!({ "pid": PID, "start": START, "proof": proof }).to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
