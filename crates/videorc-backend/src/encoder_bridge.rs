@@ -5128,13 +5128,16 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         let prime_wait_started_at = Instant::now();
         let prime_frame = next_raw_compositor_frame(
             frame_store.as_ref(),
-            first_frame_wait_sequence,
+            // The next one from now: opening the FIFO took a while, and its
+            // timing below counts on a frame that was only just published.
+            initial_bridge_wait_sequence(video_output, frame_store.as_ref()),
             frame_interval + frame_interval,
             byte_len,
         );
         compositor_wait_times_ms.push(prime_wait_started_at.elapsed().as_secs_f64() * 1000.0);
         let submitted_at = Instant::now();
-        let queued_prime = match prime_frame.as_ref() {
+        let clock = RawVideoClock::new(target_fps);
+        let mut queued_prime = match prime_frame.as_ref() {
             Some(frame) => QueuedRawVideoFrame::compositor(frame),
             None => {
                 synthetic_fallback_frames = synthetic_fallback_frames.saturating_add(1);
@@ -5145,6 +5148,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 QueuedRawVideoFrame::synthetic(bytes)
             }
         };
+        queued_prime.ends_on = Some(clock.clone());
         let prime_enqueue = raw_fifo_writer
             .as_ref()
             .expect("raw encoder bridge FIFO writer must be running")
@@ -5238,20 +5242,40 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
             return;
         }
         last_output_progress_at = Instant::now();
-        if let Some(frame) = prime_frame {
+        if let Some(frame) = prime_frame.as_ref() {
             last_fed_sequence = Some(frame.sequence);
             let source_age_ms = frame.captured_at.elapsed().as_millis() as u64;
             max_source_to_encode_age_ms = Some(source_age_ms);
             source_to_encode_age_times_ms.push(source_age_ms as f64);
         }
-        // Audio captured while FFmpeg was initialising is pre-roll. Start its
-        // shared epoch only after the complete video prime reached the reader.
-        let _ = video_epoch.set(Instant::now());
+        // Audio captured while FFmpeg was initialising is pre-roll: the shared
+        // epoch waits for the complete video prime to reach the reader, and
+        // counts back by how old the pictures are when FFmpeg takes them.
+        let accepted_at = Instant::now();
+        let stamped_at = clock.stamped_at.get().copied().unwrap_or(accepted_at);
+        let (epoch, first_tick_at) = raw_prime_timing(
+            prime_frame.as_ref().map(|frame| {
+                let presented_at = frame.frame.metadata.presentation_at();
+                (frame.captured_at, presented_at.unwrap_or(submitted_at))
+            }),
+            stamped_at,
+            frame_interval,
+        );
+        if video_epoch.set(epoch).is_ok() {
+            tracing::info!(
+                accept_ms = accepted_at.duration_since(submitted_at).as_millis() as u64,
+                epoch_age_ms = stamped_at.saturating_duration_since(epoch).as_millis() as u64,
+                first_tick_ms = first_tick_at
+                    .saturating_duration_since(stamped_at)
+                    .as_millis() as u64,
+                "Recording audio epoch established from the first raw video frame"
+            );
+        }
         sequence = 1;
         frames_in_window = 1;
         window_started_at = Instant::now();
         window_started_bytes = video_toolbox_output_bytes;
-        next_frame_at = window_started_at + frame_interval;
+        next_frame_at = first_tick_at;
         first_frame_wait_sequence = None;
         signal_encoder_bridge_startup(&mut startup_ready_tx, Ok(()));
     } else if !video_output.uses_encoded_h264() {
@@ -7509,6 +7533,61 @@ struct QueuedRawVideoFrame {
     payload: RawVideoFramePayload,
     had_metal_target: bool,
     had_metal_export_handle: bool,
+    /// The first frame of a take ends at a boundary of FFmpeg's clock.
+    ends_on: Option<RawVideoClock>,
+}
+
+/// FFmpeg stamps a raw frame as its last byte arrives, by the system clock and
+/// in whole frames: it rounds to the nearest boundary of a grid of `1/fps`. A
+/// first frame that ends halfway between two of them puts every later one a
+/// whole frame off, or now on one and now on the other.
+#[derive(Clone)]
+struct RawVideoClock {
+    fps: u32,
+    /// The boundary the frame ended at.
+    stamped_at: Arc<OnceLock<Instant>>,
+}
+
+impl RawVideoClock {
+    fn new(fps: u32) -> Self {
+        Self {
+            fps: fps.max(1),
+            stamped_at: Arc::default(),
+        }
+    }
+
+    /// How long ago the last boundary was, when the system clock reads `wall`.
+    /// Counted in whole frames of a second: a rounded frame length would be
+    /// seconds off after all the frames since 1970.
+    fn since_boundary(&self, wall: Duration) -> Duration {
+        let parts = wall.as_nanos() * u128::from(self.fps) % 1_000_000_000;
+        Duration::from_nanos((parts / u128::from(self.fps)) as u64)
+    }
+
+    fn since_boundary_now(&self) -> Duration {
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        self.since_boundary(wall.unwrap_or_default())
+    }
+
+    fn frame(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / f64::from(self.fps))
+    }
+
+    fn wait_for_boundary(&self) {
+        thread::sleep(self.frame().saturating_sub(self.since_boundary_now()));
+    }
+
+    /// The frame has just ended.
+    fn stamp(&self) {
+        let (now, since) = (Instant::now(), self.since_boundary_now());
+        let next = self.frame().saturating_sub(since);
+        let boundary = if since <= next {
+            now.checked_sub(since).unwrap_or(now)
+        } else {
+            now + next
+        };
+        let _ = self.stamped_at.set(boundary);
+    }
 }
 
 impl QueuedRawVideoFrame {
@@ -7517,6 +7596,7 @@ impl QueuedRawVideoFrame {
             payload: RawVideoFramePayload::Compositor(frame.frame.clone()),
             had_metal_target: frame.has_metal_iosurface_target,
             had_metal_export_handle: frame.has_metal_export_handle,
+            ends_on: None,
         }
     }
 
@@ -7525,6 +7605,7 @@ impl QueuedRawVideoFrame {
             payload: RawVideoFramePayload::Synthetic(bytes),
             had_metal_target: false,
             had_metal_export_handle: false,
+            ends_on: None,
         }
     }
 
@@ -7815,15 +7896,30 @@ fn run_raw_video_fifo_writer_loop_with_receiver_and_progress<W, F>(
         // misalign every following YUV plane and can corrupt the final file.
         // Finish the in-flight frame; closing the queue prevents any new work
         // from being admitted during stop.
-        match write_all_until(
-            &mut sink,
-            frame.bytes(),
-            &stop,
-            deadline,
-            budget.stall_tolerance,
-            budget.hard_timeout,
-            false,
-        ) {
+        let mut write = |bytes: &[u8], deadline| {
+            write_all_until(
+                &mut sink,
+                bytes,
+                &stop,
+                deadline,
+                budget.stall_tolerance,
+                budget.hard_timeout,
+                false,
+            )
+        };
+        let written = match (&frame.ends_on, frame.bytes().split_last()) {
+            (Some(clock), Some((last, bytes))) => write(bytes, deadline).and_then(|()| {
+                clock.wait_for_boundary();
+                write(
+                    std::slice::from_ref(last),
+                    Instant::now() + budget.stall_tolerance,
+                )?;
+                clock.stamp();
+                Ok(())
+            }),
+            _ => write(frame.bytes(), deadline),
+        };
+        match written {
             Ok(()) => {
                 let had_metal_target = frame.had_metal_target;
                 let had_metal_export_handle = frame.had_metal_export_handle;
@@ -9807,6 +9903,48 @@ pub(crate) fn recording_epoch(
     presented_at
         .checked_sub(frame_interval / 2)
         .unwrap_or(presented_at)
+}
+
+/// Audio sample zero for raw frames, and when the frame after the first is due.
+///
+/// `stamped_at` is when the first frame ended, on a boundary of FFmpeg's clock
+/// ([`RawVideoClock`]): PTS zero. The frame after it gets the next boundary's
+/// time if it arrives less than half a frame before or after that. So its tick
+/// comes as early as it may, which leaves a slow write the most time, and a
+/// quarter of a frame or more from the compositor's frames on both sides:
+/// nearer to one, a little jitter would decide which picture is shown.
+///
+/// `content` is when the first picture was captured and presented (see
+/// `recording_epoch`). The compositor goes on from there, so it says how old the
+/// picture of that next tick is, and the sound starts one frame before it.
+fn raw_prime_timing(
+    content: Option<(Instant, Instant)>,
+    stamped_at: Instant,
+    frame_interval: Duration,
+) -> (Instant, Instant) {
+    let next_stamp = stamped_at + frame_interval;
+    let Some((captured_at, presented_at)) = content else {
+        return (stamped_at, next_stamp);
+    };
+    let quarter = frame_interval / 4;
+    let earliest = next_stamp - quarter * 3 / 2;
+    let frame = frame_interval.as_nanos().max(1);
+    let past = |at: Instant| at.saturating_duration_since(presented_at).as_nanos();
+    let after = Duration::from_nanos((past(earliest) % frame) as u64);
+    let wait = if after < quarter {
+        quarter - after
+    } else if after > quarter * 3 {
+        frame_interval + quarter - after
+    } else {
+        Duration::ZERO
+    };
+    let first_tick_at = earliest + wait;
+    let pictures = Duration::from_nanos((past(first_tick_at) / frame * frame) as u64);
+    let shown = recording_epoch(captured_at, presented_at, frame_interval) + pictures;
+    (
+        shown.checked_sub(frame_interval).unwrap_or(shown),
+        first_tick_at,
+    )
 }
 
 fn latest_compositor_frame(
@@ -16306,6 +16444,86 @@ mod tests {
         // A frame stamped after its composition start is not moved earlier.
         let later = presented + Duration::from_millis(3);
         assert_eq!(recording_epoch(later, presented, tick), later);
+    }
+
+    #[test]
+    fn a_raw_recordings_sound_starts_with_its_first_picture() {
+        let ms = Duration::from_millis;
+        let tick = ms(40);
+        let start = Instant::now() + ms(1_000);
+        // However long FFmpeg took to open, and wherever its clock's frames are
+        // between the compositor's.
+        for stamped in (0..400).map(|step| start + ms(step)) {
+            let (epoch, first_tick_at) =
+                raw_prime_timing(Some((start - ms(50), start - ms(20))), stamped, tick);
+            for n in 1..=100_u32 {
+                // Every write a little late, the compositor early or late.
+                let (late, jitter) = (ms(u64::from(n % 5)), ms(u64::from(n * 7 % 11)));
+                let ticked = first_tick_at + tick * (n - 1) + late;
+                let stamp = ((ticked + tick / 2).duration_since(stamped).as_nanos()
+                    / tick.as_nanos()) as u32;
+                assert_eq!(stamp, n, "FFmpeg's time, in frames");
+                // Its frames come up to 5 ms early or late.
+                let shown = (ticked + ms(5)).duration_since(start - ms(20) + jitter);
+                let pictures = (shown.as_nanos() / tick.as_nanos()) as u32;
+                let captured = start - ms(50) + tick * pictures;
+                assert_eq!(captured.duration_since(epoch), tick * n, "its sound");
+            }
+        }
+        // A screen still for seconds is current when the compositor shows it.
+        let still = Some((start - ms(9_000), start));
+        let (epoch, first_tick_at) = raw_prime_timing(still, start, tick);
+        assert_eq!((epoch, first_tick_at), (start - ms(60), start + ms(25)));
+        // A synthetic frame has no age.
+        assert_eq!(raw_prime_timing(None, start, tick), (start, start + tick));
+    }
+
+    #[test]
+    fn a_takes_first_raw_frame_ends_on_ffmpegs_clock() {
+        let clock = RawVideoClock::new(30);
+        // As FFmpeg counts: microseconds since 1970, times 30.
+        let boundary = Duration::from_secs(1_798_000_000) + Duration::from_nanos(33_333_334);
+        assert_eq!(clock.since_boundary(boundary).as_micros(), 0);
+        let later = clock.since_boundary(boundary + Duration::from_millis(20));
+        assert_eq!(later.as_millis(), 20);
+
+        let written = Arc::new(StdMutex::new(Vec::new()));
+        struct Sink(Arc<StdMutex<Vec<(Instant, usize)>>>);
+        impl StdWrite for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().push((Instant::now(), bytes.len()));
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (frames, frame_rx) = std_mpsc::channel();
+        let (result_tx, results) = std_mpsc::sync_channel(2);
+        let mut first = QueuedRawVideoFrame::synthetic(vec![1; 8]);
+        first.ends_on = Some(clock.clone());
+        frames.send(first).unwrap();
+        frames
+            .send(QueuedRawVideoFrame::synthetic(vec![2; 8]))
+            .unwrap();
+        drop(frames);
+        run_raw_video_fifo_writer_loop(
+            Sink(written.clone()),
+            frame_rx,
+            result_tx,
+            Arc::default(),
+            Arc::default(),
+            EncoderBridgeOutputRole::Recording,
+        );
+        assert_eq!(results.iter().count(), 2);
+        let written = written.lock().unwrap();
+        let sizes: Vec<_> = written.iter().map(|(_, size)| *size).collect();
+        assert_eq!(sizes, [7, 1, 8], "only the first frame waits");
+        let stamped_at = *clock.stamped_at.get().unwrap();
+        let since = clock.since_boundary_now();
+        let whole = (stamped_at.elapsed().saturating_sub(since)).as_secs_f64() * 30.0;
+        assert!((whole - whole.round()).abs() < 0.1, "{whole} frames");
+        assert!(written[1].0 >= written[0].0);
     }
 
     #[test]
