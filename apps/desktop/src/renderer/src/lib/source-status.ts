@@ -2,7 +2,12 @@ import type { StatusTone } from '@/components/status-badge'
 import type { Device, DeviceStatus, PreviewCameraState, PreviewScreenState } from '@/lib/backend'
 import { cameraLowFrameRateLine, type CameraLowFrameRate } from '@/lib/camera-frame-rate'
 import { PICK_SCREEN_AGAIN, type SourceStandIn } from '@/lib/capture'
-import { MIC_SILENT_LABEL, SOURCE_RECEIVING_LABEL, systemAudioIssueLabel } from '@/lib/state-labels'
+import {
+  MIC_SILENT_LABEL,
+  SCREEN_SHARE_DIALOG_PENDING_MESSAGE,
+  SOURCE_RECEIVING_LABEL,
+  systemAudioIssueLabel
+} from '@/lib/state-labels'
 import type { SystemAudioSwitchView } from '@/lib/system-audio'
 
 // Plan 173: one status vocabulary for the four Sources rows. Each row's header
@@ -56,14 +61,6 @@ export function selectedDeviceStatus(
 }
 
 const SWITCHING: SourceStatus = { label: 'Switching', tone: 'warn' }
-
-/**
- * The Starting message the backend publishes while a Linux portal share
- * dialog waits on a person (`SHARE_DIALOG_PENDING_MESSAGE` in
- * preview_screen.rs, plan 0010).
- */
-export const SCREEN_SHARE_DIALOG_PENDING_MESSAGE =
-  'Waiting for you to choose a screen in the share dialog.'
 
 /**
  * Plan 213 E1: the pick is not connected and another source stands in for

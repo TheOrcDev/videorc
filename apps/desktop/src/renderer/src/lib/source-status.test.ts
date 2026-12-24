@@ -6,9 +6,9 @@ import {
   selectedDeviceStatus,
   systemAudioStatus,
   unknownDeviceWarnings,
-  SCREEN_SHARE_DIALOG_PENDING_MESSAGE,
   videoSourceStatus
 } from '@/lib/source-status'
+import { SCREEN_SHARE_DIALOG_PENDING_MESSAGE } from '@/lib/state-labels'
 import { takeoverMicrophoneStatus } from '@/lib/takeover-microphone'
 
 // Plan 173: one status vocabulary for the four Sources rows.

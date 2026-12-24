@@ -13,7 +13,7 @@ import {
   replayStartWaitsForScreen,
   SCREEN_SHARE_GRANTED_MESSAGE
 } from './replay-buffer-grants'
-import { SCREEN_SHARE_DIALOG_PENDING_MESSAGE } from './source-status'
+import { SCREEN_SHARE_DIALOG_PENDING_MESSAGE } from './state-labels'
 import { SRT_CAMERA_ID } from './srt-camera-id'
 
 const sources = {
