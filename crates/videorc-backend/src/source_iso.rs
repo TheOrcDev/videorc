@@ -1756,7 +1756,7 @@ async fn supervise_role(
     let mut end_reason = None;
     let mut early_end = None;
     let mut ended_at = None;
-    let mut sound_goes_on = true;
+    let mut main_ended_alone = false;
     // Plan 198: the recovery latch is process-global and outlives sessions.
     // An incident already latched when this take armed is not a failure of
     // the take (Combined records the same source regardless); only a new
@@ -1935,10 +1935,10 @@ async fn supervise_role(
         // requested before this supervisor's next observation.
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             // Without a Stop, Combined's FFmpeg ended by itself and took the
-            // audio bus with it. The file is whole up to now; it only has no
+            // audio bus with it. The file keeps what it has; it only has no
             // sound for its last moment.
-            sound_goes_on = stop_at.get().is_some();
-            ended_at = Some(stop_at.get().copied().unwrap_or_else(Instant::now));
+            ended_at = stop_at.get().copied();
+            main_ended_alone = ended_at.is_none();
             break;
         }
     }
@@ -1961,14 +1961,19 @@ async fn supervise_role(
             .unwrap_or_else(Instant::now)
             .saturating_duration_since(*epoch)
     });
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut duration_ms = elapsed.map(|elapsed| elapsed.as_millis() as i64);
     #[cfg(target_os = "linux")]
     if let Some(linux) = writer.linux.as_ref() {
-        match ended_at.filter(|_| failure.is_none()) {
+        let now = main_ended_alone.then(Instant::now);
+        match ended_at.or(now).filter(|_| failure.is_none()) {
             Some(boundary) => linux.stop_at(boundary),
             None => linux.stop(),
         }
+    }
+    // A bridge ends at its last whole picture, which no Stop dated: the file's
+    // own length is its length.
+    if main_ended_alone && writer.bridge.is_some() {
+        duration_ms = None;
     }
     if let Some(bridge) = writer.bridge.as_ref() {
         if failure.is_none()
@@ -1983,7 +1988,7 @@ async fn supervise_role(
     // role's tap open until the real samples covering its source boundary have
     // arrived; closing at Stop would replace the last ~150ms with apad silence.
     if failure.is_none()
-        && sound_goes_on
+        && !main_ended_alone
         && let (Some(tap), Some(elapsed)) = (role_audio_tap(&taps, writer.file), elapsed)
     {
         let required_frames =
@@ -2118,7 +2123,10 @@ async fn supervise_role(
         .await;
         match actual {
             Ok(Some(actual))
-                if actual > 0 && duration_ms.is_none_or(|expected| actual + 250 >= expected) => {}
+                if actual > 0 && duration_ms.is_none_or(|expected| actual + 250 >= expected) =>
+            {
+                duration_ms.get_or_insert(actual);
+            }
             Ok(Some(actual)) => {
                 failure = Some(format!(
                     "{} artifact ended at {actual}ms, before its expected {}ms boundary",
