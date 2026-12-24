@@ -205,6 +205,25 @@ jobs:
           test -n "$bin" || { echo "no linked videorc-backend test binary found"; exit 1; }
           node scripts/check-linux-pipewire-wrap.mjs --binary "$bin"
 
+      - name: Separate source fixture smoke (OpenH264)
+        # Plan 279 M12: prove Linux ISO legs (Combined, Screen, Camera, Camera 2)
+        # encode cleanly with the staged LGPL FFmpeg (OpenH264) and pass every
+        # take, audio-source, pixel-identity, and analyzer gate. Reuses the
+        # already-linked test binary without recompiling Cargo.
+        env:
+          CARGO_BUILD_JOBS: '1'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffprobe
+          VIDEORC_SMOKE_HOST_LOCK: '0'
+          VIDEORC_SMOKE_MEMORY_CHECK: '0'
+        run: |
+          bin=$(cargo test -p videorc-backend --bin videorc-backend --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "videorc-backend" and .profile.test == true) | .executable' \
+            | tail -1)
+          test -n "$bin" || { echo "no linked videorc-backend test binary found"; exit 1; }
+          VIDEORC_BACKEND_TEST_EXECUTABLE="$bin" node scripts/smoke-separate-source-fixture.mjs
+
   gates-skip:
     name: Linux gates (FFmpeg policy + Rust compile/test)
     needs: scope

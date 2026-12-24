@@ -16,6 +16,7 @@ import {
   counterDistance,
   layoutRuns,
   numberedFixtureCameraId,
+  pictureOffset,
   readFrames
 } from './multi-camera-smoke.mjs'
 import { isFixtureDeviceId } from './smoke-fixture-devices.mjs'
@@ -153,4 +154,15 @@ test("a camera's own file shows that camera only, and never stands still", () =>
   assert.match(judge([...run(2, 40), frame(null, null)])[0], /shows \[2,null\]/)
   const stuck = Array.from({ length: 31 }, () => frame(2, 40))
   assert.match(judge([...run(2, 40), ...stuck])[0], /stands still for 30 frames/)
+})
+
+test('a camera file is measured against Combined at the same moments', () => {
+  const run = (camera, from, length) =>
+    Array.from({ length }, (_, index) => frame(camera, (from + index) % 65_536))
+  const combined = [...run(1, 100, 30), ...run(2, 65_530, 30)]
+  const offset = (file, camera) => pictureOffset(combined, file, { camera })
+  assert.equal(offset(run(1, 100, 60), 1), 0)
+  assert.equal(offset(run(1, 97, 60), 1), -3)
+  assert.equal(offset(run(2, 65_502, 60), 2), 2)
+  assert.equal(offset(run(3, 0, 60), 3), null)
 })

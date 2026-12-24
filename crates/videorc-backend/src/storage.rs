@@ -3385,12 +3385,12 @@ impl Database {
         Ok(())
     }
 
-    /// The row of a Camera file that never started (plan 279 M7).
+    /// The row of a separate file that never started (plan 279 M7, M12).
     pub fn drop_refused_source_iso_session(&self, session_id: &str) -> Result<()> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction()?;
         let dropped = transaction.execute(
-            "DELETE FROM sessions WHERE id = ?1 AND recording_role = 'camera' AND status = 'running'",
+            "DELETE FROM sessions WHERE id = ?1 AND recording_role IN ('screen', 'camera') AND status = 'running'",
             params![session_id],
         )?;
         if dropped == 1 {

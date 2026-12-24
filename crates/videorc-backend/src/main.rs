@@ -299,6 +299,8 @@ mod sound_player;
 mod sound_store;
 mod source_audio_tap;
 mod source_iso;
+#[cfg(target_os = "linux")]
+mod source_iso_linux;
 mod source_mask;
 mod source_registry;
 mod source_status;

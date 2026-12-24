@@ -27,7 +27,12 @@ use std::time::Duration;
 /// Queue depth before a tap drops chunks: 300 × 10 ms = 3 s of PCM. The ISO
 /// muxer opens its FIFO within milliseconds of spawning; three seconds covers
 /// a cold FFmpeg start on a slow disk without retaining unbounded memory.
+#[cfg(not(target_os = "linux"))]
 const TAP_QUEUE_CHUNKS: usize = 300;
+/// Linux files open their encoders one after the other, up to 2 s each (plan
+/// 279 M12): 8 s, about 3 MB.
+#[cfg(target_os = "linux")]
+const TAP_QUEUE_CHUNKS: usize = 800;
 /// Wait for the FIFO reader this long before the tap gives up. Mirrors the
 /// bus's own epoch deadline spirit: a muxer that never opened is a failed
 /// writer, not a reason to block.

@@ -7532,7 +7532,10 @@ async fn start_session_with_timeline(
     if source_iso_plan.is_some() {
         crate::source_iso::stamp_combined_audio_metadata(&mut args);
         crate::source_iso::bound_combined_iso_pcm_packets(&mut args);
-        if let Some(output) = output_path.as_deref() {
+        // On Linux Combined is written as it is without separate files.
+        if let Some(output) = output_path.as_deref()
+            && !cfg!(target_os = "linux")
+        {
             crate::source_iso::configure_iso_local_muxer(
                 &mut args,
                 output,
@@ -8161,7 +8164,11 @@ async fn start_session_with_timeline(
     .map_or(params.audio.microphone_sync_offset_ms, |split| {
         split.track_shift_ms
     });
-    let source_iso_start_barrier = source_iso_plan.as_ref().map(|plan| {
+    // On Linux the files follow Combined and it waits for none of them.
+    let barrier_plan = source_iso_plan
+        .as_ref()
+        .filter(|_| !cfg!(target_os = "linux"));
+    let source_iso_start_barrier = barrier_plan.map(|plan| {
         crate::encoder_bridge::RecordingStartBarrier::new(
             1 + plan.files().count() + usize::from(encoder_bridge_stream_profile.is_some()),
             encoder_bridge_frame_store.clone(),
@@ -8194,6 +8201,8 @@ async fn start_session_with_timeline(
                         ffmpeg_path: &ffmpeg_path,
                         video: &params.output.video,
                         video_output: encoder_bridge_video_output,
+                        #[cfg(target_os = "linux")]
+                        linux_encoder: &windows_encoded_bridge_decision.fallback_ffmpeg_encoder,
                         frame_stores,
                         video_epoch: video_epoch.clone(),
                         bitrate_kbps: encoder_bridge_recording_bitrate_kbps,
@@ -8400,6 +8409,8 @@ async fn start_session_with_timeline(
                 recording_bridge.wait_until_ready().await?;
             }
             if let Some(iso) = source_iso_runtime.as_mut() {
+                #[cfg(target_os = "linux")]
+                iso.follow_main(recording_bridge.startup_trace(), &ffmpeg_progress);
                 iso.wait_until_ready().await?;
             }
             Result::<()>::Ok(())
@@ -18531,7 +18542,7 @@ fn bool_label(value: bool) -> &'static str {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-enum FfmpegH264Platform {
+pub(crate) enum FfmpegH264Platform {
     Macos,
     LinuxVaapi,
     LinuxSoftware,
@@ -18568,16 +18579,16 @@ struct PlatformEncoderUnsupported {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ResolvedFfmpegH264Encoder {
-    platform: FfmpegH264Platform,
-    vaapi_device: Option<PathBuf>,
-    fallback_reason: Option<String>,
+pub(crate) struct ResolvedFfmpegH264Encoder {
+    pub(crate) platform: FfmpegH264Platform,
+    pub(crate) vaapi_device: Option<PathBuf>,
+    pub(crate) fallback_reason: Option<String>,
     /// Linux only: what the render-node policy saw and did (Plan 052). Empty
     /// elsewhere and for an explicit OpenH264 selection.
     render_nodes: Vec<LinuxRenderNodeDiagnostic>,
     /// Which VAAPI argument set the probe accepted (Plan 053). `Standard`
     /// everywhere except a Linux VAAPI selection that needed `Compat`.
-    vaapi_arg_profile: LinuxVaapiArgProfile,
+    pub(crate) vaapi_arg_profile: LinuxVaapiArgProfile,
 }
 
 impl ResolvedFfmpegH264Encoder {
@@ -18598,7 +18609,7 @@ impl ResolvedFfmpegH264Encoder {
 
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinuxH264EncoderPreference {
+pub(crate) enum LinuxH264EncoderPreference {
     Auto,
     Vaapi,
     OpenH264,
@@ -19337,7 +19348,7 @@ fn linux_vaapi_probe_args(device: &Path, profile: LinuxVaapiArgProfile) -> Vec<S
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn select_linux_h264_encoder(
+pub(crate) fn select_linux_h264_encoder(
     preference: LinuxH264EncoderPreference,
     accepted_device: Option<(PathBuf, LinuxVaapiArgProfile)>,
     rejection_reason: Option<String>,
@@ -19856,7 +19867,7 @@ fn append_h264_encoding_args_for_platform_preserving_input_timestamps(
     args.extend(["-fps_mode".to_string(), "vfr".to_string()]);
 }
 
-fn append_h264_device_args(
+pub(crate) fn append_h264_device_args(
     args: &mut Vec<String>,
     encoder: &ResolvedFfmpegH264Encoder,
 ) -> Result<()> {
@@ -19871,7 +19882,7 @@ fn append_h264_device_args(
     Ok(())
 }
 
-fn append_h264_encoding_args_for_platform(
+pub(crate) fn append_h264_encoding_args_for_platform(
     args: &mut Vec<String>,
     video: &VideoSettings,
     platform: FfmpegH264Platform,
@@ -20845,13 +20856,15 @@ fn windows_bridge_envelope_refusal(
 
 /// Plan 157 / #1631: the bridge outputs whose timestamped MPEG-TS the ISO
 /// muxers can stream-copy: VideoToolbox on macOS, Media Foundation on
-/// Windows. Raw YUV (Linux, or a Windows software fallback) cannot carry them.
+/// Windows. A Windows software fallback's raw YUV cannot carry them. On Linux
+/// each file encodes its own raw YUV (plan 279 M12).
 fn source_iso_video_output_supported(video_output: EncoderBridgeVideoOutput) -> bool {
-    matches!(
-        video_output,
+    match video_output {
         EncoderBridgeVideoOutput::VideoToolboxH264MpegTs
-            | EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs
-    )
+        | EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs => true,
+        EncoderBridgeVideoOutput::RawYuv420p => cfg!(target_os = "linux"),
+        EncoderBridgeVideoOutput::VideoToolboxH264AnnexB => false,
+    }
 }
 
 /// The video output the encoder bridge is asked for, or the raw legacy
@@ -48553,9 +48566,11 @@ mod tests {
         assert!(source_iso_video_output_supported(
             EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs
         ));
-        assert!(!source_iso_video_output_supported(
-            EncoderBridgeVideoOutput::RawYuv420p
-        ));
+        // Plan 279 M12: on Linux each file encodes its own raw YUV.
+        assert_eq!(
+            source_iso_video_output_supported(EncoderBridgeVideoOutput::RawYuv420p),
+            cfg!(target_os = "linux")
+        );
         assert!(!source_iso_video_output_supported(
             EncoderBridgeVideoOutput::VideoToolboxH264AnnexB
         ));

@@ -936,18 +936,42 @@ and one crop angle; the owner cuts between them from the strip.
 camera file.
 **Depends on:** M7 and M13's first pass (D6 decided: built in this plan,
 last, so its risk never holds up M1-M11).
-**Architecture: (a), FFmpeg per ISO leg.** Each ISO leg (the Screen file
-and every camera file) gets its own FFmpeg encoder process fed CFR-paced
-raw YUV420p, as Combined is today (`recording.rs:1942`), encoding with
-`select_linux_h264_encoder` (`recording.rs:18200`: `h264_vaapi` under the
-render-node policy and quarantine, `libopenh264` otherwise) and writing
-its own timestamped file, instead of the macOS and Windows `-c:v copy`
-from MPEG-TS (`source_iso.rs:519-535`). No new encoder FFI. The in-process
-alternative (b) (libva or openh264 bindings writing MPEG-TS, SPS VUI
-rewriting, rate control, glibc and licence checks) is a plan of its own
-and is not part of this slice.
+**Architecture: (a), FFmpeg per ISO leg.** Each file (the Screen and every
+camera) has its own FFmpeg that encodes raw YUV420p with the encoder
+Combined's render-node policy chose (`h264_vaapi`, or `libopenh264` with its
+reason). No new encoder FFI. The in-process alternative (b) (libva or openh264
+bindings writing MPEG-TS, SPS VUI rewriting, rate control, glibc and licence
+checks) is a plan of its own and is not part of this slice.
+**The rule above all: a separate file never shortens, slows or stops the main
+recording.** So on Linux the files only follow it (`source_iso_linux.rs`):
+
+- Combined takes the path it takes with the setting off: no start barrier, no
+  shared batches, wall-clock stamps, its own Stop.
+- A file starts at Combined's epoch and shows, tick for tick, the pictures
+  Combined shows. Its time is its frame count, so no tick is ever skipped.
+  Pictures it owes wait in a queue of at most 128 MB; past that the last one
+  repeats.
+- Encoders open one after the other, Combined's first, then the Screen's, then
+  the cameras' in their order. Record waits for none of them.
+- An encoder that can't open is known by FFmpeg's own line for it, never by a
+  driver's words: that file is left out, with the encoder-limit notice.
+- A file more than 1 s behind ends alone when it falls back further than it
+  began, or has gained nothing in 3 s. One that opened late and catches up is
+  left alone.
+- When a fifth of Combined's pictures are not new two seconds in a row, files
+  end one at a time, the last camera first (plan 200 D1). A computer that misses
+  that many with the setting off too therefore loses all its files. The files'
+  FFmpegs run at a lower CPU priority, so Combined is served first.
+- After Stop a file has 2 s to finish, then keeps what it has. One without a
+  picture is not kept.
+- 128 MB hold about 1.4 s of 1080p30 but only 0.3 s of 4K30, so a 4K file may
+  open on a still. A picture from just before Hide screen can stand there that
+  long; nothing captured while hidden gets in.
+- No trouble of a separate file fails the take, also not at the start: a file
+  that can't start is left out, with a notice.
+
 **Touches:** the Linux arm of `source_iso.rs` (per-leg encoder args from
-`select_linux_h264_encoder`, the CFR pacing, the FIFO per leg),
+`select_linux_h264_encoder`), the new `source_iso_linux.rs`,
 `SEPARATE_SOURCE_RECORDINGS_SUPPORTED` on Linux, the per-leg microphone
 taps from M7, `smoke:separate-source-fixture` on Linux.
 **Done when:** the fixture smoke passes on the Linux CI job (openh264);

@@ -149,6 +149,23 @@ export function assessCameraFile(frames, { camera, fps }) {
   return longest >= fps ? [`it stands still for ${longest} frames`] : []
 }
 
+/**
+ * How far a camera's own file is from Combined at the same moments: the middle
+ * difference of the camera's frame counter where both show it, in its frames.
+ * Both lists hold one frame per tick from the files' start. `null`: never both.
+ */
+export function pictureOffset(combined, file, { camera }) {
+  const offsets = combined.flatMap((shown, tick) => {
+    const own = file[tick]
+    if (shown.camera !== camera || shown.counter === null || (own?.counter ?? null) === null) {
+      return []
+    }
+    const ahead = counterDistance(shown.counter, own.counter)
+    return [ahead > COUNTER_RANGE / 2 ? ahead - COUNTER_RANGE : ahead]
+  })
+  return offsets.toSorted((one, other) => one - other)[Math.floor(offsets.length / 2)] ?? null
+}
+
 /** Frames a camera's own counter moved between two of its frames. */
 export function counterDistance(before, after) {
   return (after - before + COUNTER_RANGE) % COUNTER_RANGE
