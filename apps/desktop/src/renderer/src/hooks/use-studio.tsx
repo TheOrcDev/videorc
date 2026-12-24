@@ -675,6 +675,7 @@ import {
   captionSessionFloor,
   captionsBarRunning,
   captionsStatusIsActive,
+  captionsHaveATake,
   decideCaptionsRuntimeIntent,
   decideOverlayPush,
   LatestWinsScheduler,
@@ -15390,8 +15391,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const captionsStopAttemptedRef = useRef(false)
   const captionsAttemptClientRef = useRef<BackendClient | null>(null)
   const captionsAttemptScopeRef = useRef('')
-  const captionsCaptureActive =
-    talkShowRoomOpen || ['recording', 'streaming'].includes(recording.state)
+  const captionsCaptureActive = captionsHaveATake(recording, talkShowRoomOpen)
   const captionsAttemptScope = [
     captureConfig.captions.enabled ? 'enabled' : 'disabled',
     suppressCaptionsForSession ? 'suppressed' : 'normal',
@@ -15437,8 +15437,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           reasonCode: 'captions-output-unsupported',
           message: captionOutputReadiness.description
         })
-        // Captions start on their own with a session (the Clips ring at
-        // launch too): an entry behind the bell, never a toast.
+        // Captions start on their own with a session: an entry behind the
+        // bell, never a toast.
         withAppNotifications((app) =>
           app.publishCaptionsOutputUnsupported(captionOutputReadiness.description)
         )

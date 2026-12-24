@@ -102,6 +102,18 @@ export function captionsBarRunning(input: {
 }
 
 /**
+ * Whether captions have something to listen to: a recording, a livestream or
+ * a talk-show room. Never Clips' own buffer: captions send the microphone to
+ * a service, and the Captions page promises that only for a take.
+ */
+export function captionsHaveATake(
+  recording: { state: string; replayOnly?: boolean },
+  roomOpen: boolean
+): boolean {
+  return roomOpen || (['recording', 'streaming'].includes(recording.state) && !recording.replayOnly)
+}
+
+/**
  * Reconciles persisted caption consent with backend-owned desired intent.
  * Attempts are tracked by StudioProvider per toggle/capture/client scope so a
  * blocked provider cannot spin, while an explicit retry edge can try once.

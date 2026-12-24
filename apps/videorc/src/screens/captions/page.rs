@@ -301,7 +301,6 @@ impl CaptionsPanel {
             capture,
             status: &status,
             session_active: snapshot.session.is_session_active(),
-            capture_active: feed.capture_active(&snapshot),
             room_open: feed.room_open(),
             gate: &gate,
             platform: feed::platform(),

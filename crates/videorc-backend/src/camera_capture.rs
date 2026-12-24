@@ -229,6 +229,14 @@ pub fn list_native_cameras() -> NativeCameraDevices {
     macos::list_native_cameras()
 }
 
+/// Ordered `uniqueID` list for `AVMediaTypeVideo` followed by `AVMediaTypeMuxed`,
+/// matching the exact two queries FFmpeg's `libavdevice/avfoundation.m` concatenates
+/// for video device indices `0 .. num_video_devices - 1`.
+#[cfg(target_os = "macos")]
+pub(crate) fn avfoundation_video_device_uids() -> Option<Vec<String>> {
+    macos::avfoundation_video_device_uids()
+}
+
 #[cfg(target_os = "windows")]
 pub fn list_native_cameras() -> NativeCameraDevices {
     windows_native::list_native_cameras()
@@ -893,10 +901,26 @@ mod macos {
     use objc2_av_foundation::AVCaptureDeviceTypeExternalUnknown;
     use objc2_av_foundation::{
         AVAuthorizationStatus, AVCaptureDevice, AVCaptureDeviceDiscoverySession,
-        AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera, AVMediaTypeVideo,
+        AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera, AVMediaTypeMuxed,
+        AVMediaTypeVideo,
     };
     use objc2_core_media::CMVideoFormatDescriptionGetDimensions;
     use objc2_foundation::{NSArray, NSString};
+
+    pub(crate) fn avfoundation_video_device_uids() -> Option<Vec<String>> {
+        let video_type = unsafe { AVMediaTypeVideo }?;
+        let muxed_type = unsafe { AVMediaTypeMuxed }?;
+        let mut uids = Vec::new();
+        for media_type in [video_type, muxed_type] {
+            #[allow(deprecated)]
+            let devices = unsafe { AVCaptureDevice::devicesWithMediaType(media_type) };
+            for index in 0..devices.count() {
+                let device = devices.objectAtIndex(index);
+                uids.push(unsafe { device.uniqueID() }.to_string());
+            }
+        }
+        Some(uids)
+    }
 
     pub fn list_native_cameras() -> NativeCameraDevices {
         let Some(video_media_type) = video_media_type() else {
