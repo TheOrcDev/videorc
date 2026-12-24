@@ -13,24 +13,19 @@
 //! slot show the same feed.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use videorc_app_core::smoke;
 use videorc_app_core::studio::capture_config::CaptureConfig;
-use videorc_app_core::studio::preview_scene::{SentReload, preview_scene_reload};
+use videorc_app_core::studio::preview_scene::{
+    FollowStep, SceneFollow, SentReload, preview_scene_reload,
+};
 use videorc_app_core::{BackendClient, Studio};
 use videorc_preview::bounds::Canvas;
 use videorc_preview::feed::{SceneCommitted, SceneFeed};
 use videorc_protocol::{SceneConfigParams, SourceSelection, VideoPreset, VideoSettings};
 
 type AppStudio = Studio<BackendClient>;
-
-/// How long after a layout transaction's commit the capture config's next
-/// scene is taken as that commit's (the settle writes the capture config
-/// once the commit is proven). Electron's skip has no limit; a bound keeps
-/// a later, unrelated change from being adopted instead of committed.
-const ADOPT_WINDOW: Duration = Duration::from_secs(3);
 
 /// The variable that pins the canvas to the test pattern.
 pub const CANVAS_VAR: &str = "VIDEORC_PREVIEW_CANVAS";
@@ -143,6 +138,7 @@ fn follow_studio(
     // going on.
     let held = Arc::new(Mutex::new(SentReload::new(first_mark, first.clone())));
     let (requests, request_rx) = watch::channel(first.map(|reload| reload.request));
+    let sent = requests.borrow().clone();
     let (adopt, adopt_rx) = watch::channel::<Option<(u64, SceneConfigParams)>>(None);
 
     // The request the backend shows now (committed or adopted).
@@ -172,38 +168,43 @@ fn follow_studio(
     let studio = studio.clone();
     let confirm_runtime = runtime.clone();
     runtime.spawn(async move {
-        let mut seen_commit = studio.layout_commit_revision();
-        // A transaction committed: the request it leaves behind, when it
-        // changes, is that commit's scene.
-        let mut armed: Option<(u64, Option<SceneConfigParams>, Instant)> = None;
+        let mut follow = SceneFollow::new(studio.layout_commit_revision(), sent);
         loop {
-            let (reload, now_mark) = {
+            // Before the snapshot (`SceneFollow::next`).
+            let commit = studio
+                .layout_commit_after(follow.seen())
+                .map(|commit| commit.for_preview(smoke_preview));
+            let (reload, now_mark, pending) = {
                 let snapshot = snapshots.borrow_and_update();
                 (
                     preview_scene_reload(&snapshot, smoke_preview),
                     snapshot.scenes.reload_mark.clone(),
+                    snapshot.scenes.transaction_pending,
                 )
             };
             let request = reload.as_ref().map(|reload| reload.request.clone());
-            let commit = studio.layout_commit_revision();
-            if commit > seen_commit {
-                seen_commit = commit;
-                armed = Some((commit, requests.borrow().clone(), Instant::now()));
-            }
-            if let Some((commit, before, at)) = &armed {
-                if at.elapsed() > ADOPT_WINDOW {
-                    armed = None;
-                } else if let Some(params) =
-                    request.as_ref().filter(|now| Some(*now) != before.as_ref())
-                {
-                    adopt.send_replace(Some((*commit, params.clone())));
-                    if let Ok(mut landed) = landed.lock() {
-                        *landed = Some(params.clone());
-                    }
-                    armed = None;
+            // The feed reads `adopt` once the request's wait runs out, so it
+            // is set before the request.
+            let resend = match follow.next(commit, request.as_ref(), pending) {
+                FollowStep::Nothing => false,
+                FollowStep::Hold => {
+                    adopt.send_replace(None);
+                    true
                 }
-            }
-            let resend = *requests.borrow() != request;
+                FollowStep::Adopt(commit) => {
+                    if let Ok(mut landed) = landed.lock() {
+                        *landed = Some(commit.scene.clone());
+                    }
+                    adopt.send_replace(Some((commit.revision, commit.scene)));
+                    *requests.borrow() != request
+                }
+                FollowStep::Send { over } => {
+                    if let Some(commit) = over {
+                        adopt.send_replace(Some((commit.revision, commit.scene)));
+                    }
+                    true
+                }
+            };
             if resend {
                 if let Ok(mut held) = held.lock() {
                     held.send(now_mark.clone(), reload.clone());

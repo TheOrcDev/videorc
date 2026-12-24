@@ -295,6 +295,120 @@ pub fn preview_scene_reload(
     })
 }
 
+/// A layout transaction's scene as the backend committed it, in the words
+/// [`preview_scene_request`] uses once the Studio's settings have taken it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutCommit {
+    pub revision: u64,
+    pub scene: SceneConfigParams,
+}
+
+impl LayoutCommit {
+    /// The preview smoke mode requests its own sources for the same scene.
+    pub fn for_preview(mut self, smoke_preview: bool) -> Self {
+        if smoke_preview {
+            self.scene.sources = smoke_preview_compositor_sources(
+                &self.scene.sources,
+                &self.scene.layout.layout_preset,
+            );
+        }
+        self
+    }
+}
+
+/// What a new look at the Studio's scene asks for ([`SceneFollow::next`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FollowStep {
+    /// Nothing changed, or a transaction is still settling.
+    Nothing,
+    /// A session, a start or a stop holds the scene now.
+    Hold,
+    /// The scene is the one this transaction committed: the backend shows
+    /// it already, so it is not committed again.
+    Adopt(LayoutCommit),
+    /// The scene goes to the backend. `over`: the transaction commit the
+    /// backend shows in its place, so a scene equal to the one sent before
+    /// that commit still goes out.
+    Send { over: Option<LayoutCommit> },
+}
+
+/// Which scenes a follower of the Studio sends. A layout transaction commits
+/// its scene itself, and the settings take it a moment later: that one scene
+/// is adopted. Adopted means equal to what the transaction committed, never
+/// "the next change": taking any change within 3 s as the transaction's
+/// swallowed a Camera Off, a Screen Off or another device picked after a
+/// layout change that changed nothing (W128), and the source stayed in the
+/// Preview and Videorc Camera. Whatever is not the transaction's scene is
+/// sent, at the latest when the transaction ends.
+#[derive(Debug, Default)]
+pub struct SceneFollow {
+    sent: Option<SceneConfigParams>,
+    seen: u64,
+    /// The newest transaction's commit, until a scene is held against it.
+    open: Option<LayoutCommit>,
+}
+
+impl SceneFollow {
+    /// Starts after commit `seen`, with `sent` already on its way.
+    pub fn new(seen: u64, sent: Option<SceneConfigParams>) -> Self {
+        Self {
+            sent,
+            seen,
+            open: None,
+        }
+    }
+
+    /// The newest transaction commit this follower knows.
+    pub fn seen(&self) -> u64 {
+        self.seen
+    }
+
+    /// The scene sent last didn't land: it goes out again.
+    pub fn forget(&mut self) {
+        self.sent = None;
+    }
+
+    /// `commit`: a transaction commit newer than [`Self::seen`], read before
+    /// the snapshot `request` and `pending` (`transaction_pending`) are from,
+    /// so a transaction that is no longer pending has written its settings.
+    pub fn next(
+        &mut self,
+        commit: Option<LayoutCommit>,
+        request: Option<&SceneConfigParams>,
+        pending: bool,
+    ) -> FollowStep {
+        if let Some(commit) = commit {
+            self.seen = commit.revision;
+            self.open = Some(commit);
+        }
+        let Some(now) = request else {
+            if !pending {
+                self.open = None;
+            }
+            return match self.sent.take() {
+                Some(_) => FollowStep::Hold,
+                None => FollowStep::Nothing,
+            };
+        };
+        let unchanged = self.sent.as_ref() == Some(now);
+        match self.open.take() {
+            Some(commit) if commit.scene == *now => {
+                self.sent = Some(now.clone());
+                FollowStep::Adopt(commit)
+            }
+            Some(commit) if unchanged && pending => {
+                self.open = Some(commit);
+                FollowStep::Nothing
+            }
+            None if unchanged => FollowStep::Nothing,
+            over => {
+                self.sent = Some(now.clone());
+                FollowStep::Send { over }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -598,5 +712,128 @@ mod tests {
         let mut moved = request;
         moved.layout.layout_preset = LayoutPreset::CameraOnly;
         assert_eq!(reload.confirms(&moved), None);
+    }
+
+    fn picks(screen: Option<&str>, camera: Option<&str>) -> SceneConfigParams {
+        let mut scene = reload("window:none").request;
+        scene.sources.window_id = None;
+        scene.sources.screen_id = screen.map(str::to_string);
+        scene.sources.camera_id = camera.map(str::to_string);
+        scene
+    }
+
+    fn both() -> SceneConfigParams {
+        picks(Some("screen:1"), Some("camera:1"))
+    }
+
+    fn commit(revision: u64, scene: &SceneConfigParams) -> Option<LayoutCommit> {
+        Some(LayoutCommit {
+            revision,
+            scene: scene.clone(),
+        })
+    }
+
+    fn sent(step: &FollowStep) -> bool {
+        matches!(step, FollowStep::Send { .. })
+    }
+
+    #[test]
+    fn a_new_scene_is_sent_once_and_again_after_a_session() {
+        let mut follow = SceneFollow::new(0, None);
+        assert_eq!(follow.next(None, None, false), FollowStep::Nothing);
+        assert!(sent(&follow.next(None, Some(&both()), false)));
+        assert_eq!(follow.next(None, Some(&both()), false), FollowStep::Nothing);
+        assert_eq!(follow.next(None, None, false), FollowStep::Hold);
+        assert!(sent(&follow.next(None, Some(&both()), false)));
+        follow.forget();
+        assert!(sent(&follow.next(None, Some(&both()), false)));
+    }
+
+    #[test]
+    fn a_layout_transactions_own_scene_is_adopted_not_sent() {
+        let mut follow = SceneFollow::new(0, Some(both()));
+        let mut after = both();
+        after.layout.layout_preset = LayoutPreset::CameraOnly;
+        // Committed, not in the settings yet.
+        assert_eq!(
+            follow.next(commit(1, &after), Some(&both()), true),
+            FollowStep::Nothing
+        );
+        assert_eq!(
+            follow.next(None, Some(&after), true),
+            FollowStep::Adopt(commit(1, &after).unwrap())
+        );
+        // Once: back and forth again is sent.
+        assert!(sent(&follow.next(None, Some(&both()), false)));
+        assert!(sent(&follow.next(None, Some(&after), false)));
+    }
+
+    /// W128: these stayed in the Preview and Videorc Camera.
+    #[test]
+    fn an_off_or_a_device_change_after_a_layout_change_is_sent() {
+        let changes = [
+            ("Camera Off", picks(Some("screen:1"), None)),
+            ("Screen Off", picks(None, Some("camera:1"))),
+            ("another camera", picks(Some("screen:1"), Some("camera:2"))),
+            ("another screen", picks(Some("screen:2"), Some("camera:1"))),
+        ];
+        for (what, after) in changes {
+            // The layout change changed nothing; it settled or not.
+            for pending in [true, false] {
+                let mut follow = SceneFollow::new(0, Some(both()));
+                follow.next(commit(1, &both()), Some(&both()), true);
+                assert!(
+                    sent(&follow.next(None, Some(&after), pending)),
+                    "{what}, pending {pending}"
+                );
+            }
+            // Seen in one look with the commit.
+            let mut follow = SceneFollow::new(0, Some(both()));
+            assert!(
+                sent(&follow.next(commit(1, &both()), Some(&after), true)),
+                "{what} with the commit"
+            );
+            // The layout change is still settling.
+            let mut moved = both();
+            moved.layout.layout_preset = LayoutPreset::CameraOnly;
+            let mut follow = SceneFollow::new(0, Some(both()));
+            follow.next(commit(1, &moved), Some(&both()), true);
+            assert!(
+                sent(&follow.next(None, Some(&after), true)),
+                "{what} before the settle"
+            );
+        }
+    }
+
+    /// The transaction switched the camera on; an Off before the follower
+    /// looked again leaves the scene it sent last, which the backend no
+    /// longer shows.
+    #[test]
+    fn an_off_back_to_the_scene_sent_last_is_sent() {
+        let off = picks(Some("screen:1"), None);
+        let mut follow = SceneFollow::new(0, Some(off.clone()));
+        assert_eq!(
+            follow.next(commit(1, &both()), Some(&off), true),
+            FollowStep::Nothing
+        );
+        assert_eq!(
+            follow.next(None, Some(&off), false),
+            FollowStep::Send {
+                over: commit(1, &both())
+            }
+        );
+        assert_eq!(follow.next(None, Some(&off), false), FollowStep::Nothing);
+    }
+
+    #[test]
+    fn a_commit_made_during_a_session_does_not_outlive_it() {
+        let mut follow = SceneFollow::new(0, Some(both()));
+        assert_eq!(follow.next(None, None, false), FollowStep::Hold);
+        follow.next(commit(1, &both()), None, true);
+        follow.next(None, None, false);
+        assert_eq!(
+            follow.next(None, Some(&both()), false),
+            FollowStep::Send { over: None }
+        );
     }
 }

@@ -56,10 +56,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
+use videorc_protocol::SceneConfigParams;
 
-use super::capture_config::{self, simulcast_armed};
+use super::capture_config::{self, CaptureConfigView, simulcast_armed};
 use super::js_value::{get, string, truthy};
+use super::preview_scene::{LayoutCommit, studio_scene_params};
 use super::settings::{SettingWrite, StudioSettings, encode, keys};
+use super::source_selection::{SourceKind, merge_source_kind, source_kind_fields};
 use super::{Connection, Inner, Studio, StudioBackend};
 use crate::client::RpcError;
 use crate::log::Logger;
@@ -312,6 +315,12 @@ struct Committed {
     layout: Value,
     capture_patch: Option<(Value, Value)>,
     sources: Value,
+    /// The settings' sources when the switch was asked for: a source picked
+    /// or switched off since then is newer than `sources` (W128).
+    sources_before: Value,
+    /// The scene the settings ask for once they have taken this commit
+    /// (`None`: read back from the backend, not sent by the Studio).
+    follow: Option<Arc<SceneConfigParams>>,
     scene_app: Option<Value>,
     saved_id: Option<String>,
     origin: Origin,
@@ -667,6 +676,30 @@ struct Minted {
     protected: Vec<u32>,
     session_active: bool,
     generation: u64,
+}
+
+/// A commit's sources with every kind picked or switched off since the
+/// switch was asked for (`before` is the settings' sources then, `now` the
+/// ones today): the pick is newer than the commit, so it stays, and an Off is
+/// never undone by a scene or look change that was already on its way. True
+/// when the screen or window was picked.
+fn sources_with_newer_picks(committed: &Value, before: &Value, now: &Value) -> (Value, bool) {
+    let mut sources = committed.clone();
+    let mut capture = false;
+    for kind in [
+        SourceKind::Capture,
+        SourceKind::Camera,
+        SourceKind::Microphone,
+    ] {
+        let picked = source_kind_fields(kind)
+            .iter()
+            .any(|field| before.get(*field) != now.get(*field));
+        if picked {
+            sources = merge_source_kind(&sources, now, kind);
+            capture |= kind == SourceKind::Capture;
+        }
+    }
+    (sources, capture)
 }
 
 /// The switch's name when nothing names it (#1275): "Freeform", or the
@@ -1389,6 +1422,7 @@ impl<B: StudioBackend> Studio<B> {
                         &error,
                         revision_before,
                         &requested_scene,
+                        &requested["sources"],
                         &options,
                     )
                     .await;
@@ -1402,6 +1436,21 @@ impl<B: StudioBackend> Studio<B> {
             .filter(|layout| layout.is_object())
             .cloned()
             .unwrap_or(layout);
+        let follow = {
+            let mut config = requested.clone();
+            config["sources"] = sources.clone();
+            config["layout"] = committed_layout.clone();
+            config["video"] = video;
+            let mut scene = studio_scene_params(
+                &CaptureConfigView::from_loaded(&config).config,
+                &studio,
+                false,
+                &protected,
+            );
+            scene.background = get(status.get("scene"), "background")
+                .and_then(|background| serde_json::from_value(background.clone()).ok());
+            Arc::new(scene)
+        };
         let committed = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -1411,6 +1460,8 @@ impl<B: StudioBackend> Studio<B> {
                 layout: committed_layout,
                 capture_patch: options.capture_patch.clone(),
                 sources,
+                sources_before: requested["sources"].clone(),
+                follow: Some(follow),
                 scene_app: match &options.scene_app {
                     Some(app) => app.clone(),
                     None => inner.scenes.switch.working_app.clone(),
@@ -1511,6 +1562,7 @@ impl<B: StudioBackend> Studio<B> {
         error: &RpcError,
         revision_before: Option<u64>,
         requested_scene: &Value,
+        sources_before: &Value,
         options: &TransactionOptions,
     ) -> bool {
         if self.lock().scenes.switch.intent_id != intent {
@@ -1544,6 +1596,7 @@ impl<B: StudioBackend> Studio<B> {
                         .sources_override
                         .clone()
                         .unwrap_or_else(|| inner.capture.config["sources"].clone()),
+                    sources_before: sources_before.clone(),
                     scene_app: match &options.scene_app {
                         Some(app) => app.clone(),
                         None => switch.working_app.clone(),
@@ -1626,11 +1679,22 @@ impl<B: StudioBackend> Studio<B> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let sources = layout_transaction_sources_from_scene(
-            &inner.capture.config["sources"],
+        let settings = &inner.capture.config["sources"];
+        let mut sources = layout_transaction_sources_from_scene(
+            settings,
             &scene_sources,
             !cfg!(debug_assertions),
         );
+        // The scene follows an Off a moment later: one it still shows is
+        // never switched back on in the settings (W128).
+        for (kind, off) in [
+            (SourceKind::Capture, "captureOff"),
+            (SourceKind::Camera, "cameraOff"),
+        ] {
+            if settings[off] == Value::Bool(true) {
+                sources = merge_source_kind(&sources, settings, kind);
+            }
+        }
         let mut with_app = sources.clone();
         if let (Value::Object(map), Some(app)) = (&mut with_app, &switch.working_app) {
             map.insert("app".into(), app.clone());
@@ -1653,6 +1717,8 @@ impl<B: StudioBackend> Studio<B> {
             layout,
             capture_patch: None,
             sources,
+            sources_before: inner.capture.config["sources"].clone(),
+            follow: None,
             scene_app: if matches_working {
                 switch.working_app.clone()
             } else {
@@ -1911,7 +1977,12 @@ impl<B: StudioBackend> Studio<B> {
                 next["video"] = video;
                 next["verticalRestoreVideo"] = restore_video;
             }
-            next["sources"] = committed.sources.clone();
+            let (sources, capture_picked) = sources_with_newer_picks(
+                &committed.sources,
+                &committed.sources_before,
+                &current["sources"],
+            );
+            next["sources"] = sources;
             let (memory_key, memory_value) = layout_preset_memory_patch(&to);
             next[memory_key] = memory_value;
             next["layout"] = committed.layout.clone();
@@ -1921,7 +1992,10 @@ impl<B: StudioBackend> Studio<B> {
                 next["layoutFramingMemory"] =
                     remember_layout_framing(&current["layoutFramingMemory"], &committed.layout);
             }
-            inner.scenes.switch.working_app = committed.scene_app.clone();
+            // A screen picked meanwhile let the working app go (D2).
+            if !capture_picked {
+                inner.scenes.switch.working_app = committed.scene_app.clone();
+            }
             let stored = capture_config::stored_capture_config(&next);
             let write = SettingWrite::Put {
                 key: keys::CAPTURE_CONFIG.to_string(),
@@ -2907,6 +2981,20 @@ impl<B: StudioBackend> Studio<B> {
     /// reloading it (`skipNextConfigSceneReloadRef`, plan 220 S3.1e).
     pub fn layout_commit_revision(&self) -> u64 {
         self.lock().scenes.switch.committed_revision()
+    }
+
+    /// The newest layout transaction's commit when it is newer than `seen`:
+    /// what a follower of the Studio's scene holds the next scene against
+    /// ([`super::preview_scene::SceneFollow`]). `None` too for a scene read
+    /// back from the backend after a failed switch.
+    pub fn layout_commit_after(&self, seen: u64) -> Option<LayoutCommit> {
+        let inner = self.lock();
+        let commit = inner.scenes.switch.last_commit.as_ref()?;
+        let scene = commit.follow.as_ref()?;
+        (commit.revision > seen).then(|| LayoutCommit {
+            revision: commit.revision,
+            scene: (**scene).clone(),
+        })
     }
 
     /// `loadScene`'s `persistWorkingVisual`: the reload committed the
