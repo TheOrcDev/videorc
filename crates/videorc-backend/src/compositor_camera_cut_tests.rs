@@ -175,6 +175,105 @@ async fn a_cut_lands_on_every_output_on_the_same_tick_and_never_shows_black() {
     crate::preview_camera::shutdown_preview_camera(&state).await;
 }
 
+/// How wide the fixture's band of black and white blocks is, as a part of the
+/// frame: closer is wider.
+fn band_width(store: &CompositorFrameStore) -> f64 {
+    let frame = store.lock().unwrap().latest().unwrap();
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let ground = i32::from(frame.bytes[width * (height / 2)]);
+    let hits: Vec<usize> = (0..width * height)
+        .filter(|at| (i32::from(frame.bytes[*at]) - ground).abs() > 40)
+        .map(|at| at % width)
+        .collect();
+    let (first, last) = (hits.iter().min().unwrap(), hits.iter().max().unwrap());
+    (last - first + 1) as f64 / width as f64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_up_reaches_every_output_on_one_tick_but_never_the_camera_file() {
+    let (state, first, _) = two_cameras_on_air().await;
+    let outputs = outputs(&state).await;
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let widths = || {
+        [&outputs.program, &outputs.vertical, &outputs.camera_file].map(|store| band_width(store))
+    };
+    let mut sequence = 1;
+    tick(&state, sequence, &mut sources, &mut cache);
+    let wide = widths();
+    let close = videorc_protocol::cameras::CameraCloseUp {
+        zoom_pct: 125,
+        offset_x: 0,
+        offset_y: 0,
+    };
+    for round in 0..6 {
+        let (close_up, zoom) = if round % 2 == 0 {
+            (Some(close), 1.25)
+        } else {
+            (None, 1.0)
+        };
+        crate::camera_cut::cut_to(&state, &first, close_up)
+            .await
+            .unwrap();
+        let mut now = widths();
+        // A tick that finds the compositor taken draws the one before again.
+        for _ in 0..50 {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            now = widths();
+            if (now[0] / wide[0] - zoom).abs() < 0.05 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        for (name, now, wide, zoom) in [
+            ("program", now[0], wide[0], zoom),
+            ("vertical", now[1], wide[1], zoom),
+            ("Camera file", now[2], wide[2], 1.0),
+        ] {
+            let zoom = (wide * zoom).min(1.0) / wide;
+            assert!(
+                (now / wide - zoom).abs() < 0.05,
+                "round {round}: {name} {now} was {wide}"
+            );
+        }
+        assert_eq!(camera_in(&outputs.program), Some(1), "round {round}");
+    }
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+/// The Windows D3D11 session draws `source_render_edit`, not the tick's scene.
+#[tokio::test]
+async fn the_windows_session_draws_the_close_up_in_both_scenes() {
+    let (state, first, _) = two_cameras_on_air().await;
+    let close = videorc_protocol::cameras::CameraCloseUp {
+        zoom_pct: 200,
+        offset_x: 0,
+        offset_y: 0,
+    };
+    crate::camera_cut::cut_to(&state, &first, Some(close))
+        .await
+        .unwrap();
+    let compositor = state.compositor.lock().await;
+    let edit = compositor.source_edit_snapshot().unwrap();
+    let main_width = |scene: &Scene| {
+        let main = scene
+            .sources
+            .iter()
+            .find(|source| is_main_camera_source(source));
+        crate::focus_zoom::VisibleArea::of(&main.unwrap().transform).width
+    };
+    let wide: Vec<f64> = edit.scenes().map(main_width).collect();
+    let (drawn, _) = compositor.focus_zoomed_render_edit(&state, edit);
+    let drawn: Vec<f64> = drawn.scenes().map(main_width).collect();
+    assert_eq!(wide.len(), 2);
+    for (wide, drawn) in wide.iter().zip(&drawn) {
+        assert!((drawn - wide / 2.0).abs() < 1e-9, "{wide} {drawn}");
+    }
+    drop(compositor);
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_during_a_scene_change_lands_on_the_scene_it_goes_to() {
     let (state, _, second) = two_cameras_on_air().await;

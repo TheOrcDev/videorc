@@ -26,7 +26,12 @@ pub const CAPTURE_KEYS: [&str; 7] = [
     "testPattern",
 ];
 /// `CAMERA_KEYS`: the camera every scene shares.
-pub const CAMERA_KEYS: [&str; 3] = ["cameraId", "cameraName", "cameraOff"];
+pub const CAMERA_KEYS: [&str; 4] = [
+    "cameraId",
+    "cameraName",
+    "cameraOff",
+    crate::cameras::close_up::SOURCE_KEY,
+];
 
 fn pick(sources: &Value, keys: &[&str]) -> Map<String, Value> {
     keys.iter()

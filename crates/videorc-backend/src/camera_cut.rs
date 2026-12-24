@@ -10,12 +10,16 @@
 //! A recording whose picture is fixed refuses it like every other change of
 //! scene, at the request (`ensure_scene_can_change`).
 //!
+//! A cut may ask for the camera's close-up (M11): the same cut, to a closer
+//! framing. Between a camera and its own close-up only the framing changes, so
+//! nothing about the camera is touched.
+//!
 //! A camera that is not running refuses the cut with a reason. A cut never
 //! opens a camera and never shows black.
 use std::sync::Arc;
 
 use chrono::Utc;
-use videorc_protocol::cameras::{CameraCutRefusal, CameraCutResult};
+use videorc_protocol::cameras::{CameraCloseUp, CameraCutRefusal, CameraCutResult};
 
 use crate::live_layout::next_scene_revision;
 use crate::preview_camera::{
@@ -24,22 +28,37 @@ use crate::preview_camera::{
 };
 use crate::state::AppState;
 
+/// [`cut_to`] a camera as the Lens frames it.
+#[cfg(test)]
 pub async fn cut_to_camera(
     state: &AppState,
     camera_id: &str,
 ) -> Result<CameraCutResult, CameraCutRefusal> {
-    // A cut that is refused, or that asks for the camera already there, changes
+    cut_to(state, camera_id, None).await
+}
+
+pub async fn cut_to(
+    state: &AppState,
+    camera_id: &str,
+    close_up: Option<CameraCloseUp>,
+) -> Result<CameraCutResult, CameraCutRefusal> {
+    // A cut that is refused, or that asks for the picture already there, changes
     // nothing, a running recovery included.
-    if let Some(unchanged) = check_cut(state, camera_id).await? {
-        return Ok(unchanged);
-    }
-    let mutation = begin_capture_recovery_explicit_camera_configuration_mutation(state).await;
-    let result = commit_cut(state, camera_id).await;
-    // The camera on air changed by the creator's hand: a recovery of the one
-    // before it no longer has anything to repair.
-    mutation.finish();
-    reconcile_explicit_camera_configuration_change(state).await;
-    let committed = result?;
+    let committed = match check_cut(state, camera_id, close_up).await? {
+        Change::Nothing(unchanged) => return Ok(unchanged),
+        // The same camera goes on, and so does what repairs it.
+        Change::Framing => commit_cut(state, camera_id, close_up).await?,
+        Change::Camera => {
+            let mutation =
+                begin_capture_recovery_explicit_camera_configuration_mutation(state).await;
+            let result = commit_cut(state, camera_id, close_up).await;
+            // The camera on air changed by the creator's hand: a recovery of the
+            // one before it no longer has anything to repair.
+            mutation.finish();
+            reconcile_explicit_camera_configuration_change(state).await;
+            result?
+        }
+    };
     let Committed { result, announce } = committed;
     if let Some(announce) = announce {
         crate::recording::note_live_sources_in_voice_take(state, &announce.scene, &announce.layout)
@@ -55,12 +74,20 @@ pub async fn cut_to_camera(
     Ok(result)
 }
 
-/// Whether the cut would be refused, or (`Some`) would change nothing. A look
-/// only: [`commit_cut`] asks everything again under its locks.
+enum Change {
+    Nothing(CameraCutResult),
+    /// The camera stays, in its close-up or out of it.
+    Framing,
+    Camera,
+}
+
+/// Whether the cut would be refused, and what it would change. A look only:
+/// [`commit_cut`] asks everything again under its locks.
 async fn check_cut(
     state: &AppState,
     camera_id: &str,
-) -> Result<Option<CameraCutResult>, CameraCutRefusal> {
+    close_up: Option<CameraCloseUp>,
+) -> Result<Change, CameraCutRefusal> {
     let (key, camera) = state.cameras.running_entry(camera_id).await?;
     if state.cameras.lock_main().await.lent_to_talk_show {
         return Err(CameraCutRefusal::LentToTalkShow);
@@ -69,8 +96,13 @@ async fn check_cut(
     let Some(mut edit) = compositor.source_edit_snapshot() else {
         return Err(CameraCutRefusal::SceneHasNoCamera);
     };
-    let changed = edit.cut_main_camera(&key.id)? || !state.cameras.is_main(&camera);
-    Ok((!changed).then(|| CameraCutResult {
+    if edit.cut_main_camera(&key.id)? || !state.cameras.is_main(&camera) {
+        return Ok(Change::Camera);
+    }
+    if edit.set_close_up(close_up) {
+        return Ok(Change::Framing);
+    }
+    Ok(Change::Nothing(CameraCutResult {
         camera_id: key.id.clone(),
         changed: false,
         scene_revision: compositor.status.scene_revision.unwrap_or(0),
@@ -91,7 +123,11 @@ struct Announce {
     camera: crate::protocol::PreviewCameraStatus,
 }
 
-async fn commit_cut(state: &AppState, camera_id: &str) -> Result<Committed, CameraCutRefusal> {
+async fn commit_cut(
+    state: &AppState,
+    camera_id: &str,
+    close_up: Option<CameraCloseUp>,
+) -> Result<Committed, CameraCutRefusal> {
     // The same order as a source transaction: intents, commit, scene, camera,
     // compositor, coordinator.
     let mut intents = state.layout_intents.lock().await;
@@ -117,7 +153,7 @@ async fn commit_cut(state: &AppState, camera_id: &str) -> Result<Committed, Came
     let Some(mut edit) = compositor.source_edit_snapshot() else {
         return Err(CameraCutRefusal::SceneHasNoCamera);
     };
-    let changed = edit.cut_main_camera(camera_id)?;
+    let changed = edit.cut_main_camera(camera_id)? | edit.set_close_up(close_up);
     if !changed && state.cameras.is_main(&camera) {
         return Ok(Committed {
             result: CameraCutResult {
@@ -345,6 +381,62 @@ pub(crate) mod tests {
             ],
             "a cut never opens a camera"
         );
+        shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_close_up_is_cut_like_a_camera_and_opens_nothing() {
+        let (state, first, second) = two_cameras_on_air().await;
+        let entries = [
+            state.cameras.entry_showing(Some(first.as_str())),
+            state.cameras.entry_showing(Some(second.as_str())),
+        ];
+        let generations = async || {
+            [
+                test_camera_generation(&entries[0]).await,
+                test_camera_generation(&entries[1]).await,
+            ]
+        };
+        let framings = async || {
+            let compositor = state.compositor.lock().await;
+            let edit = compositor.source_edit_snapshot().unwrap();
+            edit.close_ups()
+        };
+        let before = generations().await;
+        let recovery = state.capture_recovery_camera_mutation_epoch();
+        let close = CameraCloseUp {
+            zoom_pct: 160,
+            offset_x: 55,
+            offset_y: 0,
+        };
+
+        // The camera on air to its own close-up: the camera is not touched.
+        let cut = cut_to(&state, &first, Some(close)).await.unwrap();
+        assert!(cut.changed);
+        assert_eq!(framings().await, [Some(close), Some(close)]);
+        assert_eq!(state.capture_recovery_camera_mutation_epoch(), recovery);
+        let again = cut_to(&state, &first, Some(close)).await.unwrap();
+        assert!(!again.changed && again.scene_revision == cut.scene_revision);
+
+        // A refused one leaves it.
+        let missing = numbered_fixture_device_id(3);
+        assert_eq!(
+            cut_to(&state, &missing, None).await,
+            Err(CameraCutRefusal::NotReady)
+        );
+        assert_eq!(framings().await, [Some(close), Some(close)]);
+
+        // Another camera comes whole, and back into the close-up in one cut.
+        assert!(cut_to(&state, &second, None).await.unwrap().changed);
+        assert_eq!(framings().await, [None, None]);
+        assert!(cut_to(&state, &first, Some(close)).await.unwrap().changed);
+        assert!(state.cameras.is_main(&entries[0]));
+        assert_eq!(framings().await, [Some(close), Some(close)]);
+        assert!(cut_to(&state, &first, None).await.unwrap().changed);
+        assert_eq!(framings().await, [None, None]);
+
+        assert_eq!(generations().await, before, "no camera was opened again");
+        assert_eq!(cameras_status(&state).await.cameras.len(), 2);
         shutdown_preview_camera(&state).await;
     }
 

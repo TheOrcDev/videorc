@@ -1,6 +1,7 @@
 //! What the two surfaces draw: Sources' Ready cameras (its home) and the
 //! Cameras strip under the Preview.
 
+use super::close_up::CameraCloseUp;
 use super::{CameraEntry, MAX_READY, Reason, State, copy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,22 @@ pub struct ReadyRow {
     pub can_retry: bool,
     /// Its place on the strip (from 1), while it is ready.
     pub position: Option<usize>,
+    /// The camera sends pictures now.
+    pub running: bool,
+    /// Its close-up, while the camera is ready.
+    pub close_up: Option<ReadyCloseUp>,
+    /// It is ready and has no close-up yet.
+    pub can_add_close_up: bool,
+}
+
+/// A camera's close-up in Ready cameras.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadyCloseUp {
+    pub name: String,
+    pub close_up: CameraCloseUp,
+    pub on_stream: bool,
+    /// Its place on the strip: after every camera.
+    pub position: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -34,10 +51,13 @@ pub struct ReadyCamerasView {
     pub rows: Vec<ReadyRow>,
 }
 
-/// One camera on the strip.
+/// One camera on the strip, or a camera's close-up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StripCamera {
+    /// The camera's; its close-up has the same.
     pub id: String,
+    /// This card is the camera's close-up.
+    pub close_up: Option<CameraCloseUp>,
     pub name: String,
     /// The camera a cut replaces: the main one, while viewers see it.
     pub on_stream: bool,
@@ -54,7 +74,8 @@ pub struct StripCamera {
     pub position: usize,
 }
 
-/// The strip; empty (not drawn) with fewer than two ready cameras.
+/// The strip: the ready cameras, then their close-ups. Empty (not drawn) with
+/// fewer than two of them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StripView {
     pub cameras: Vec<StripCamera>,
@@ -124,12 +145,22 @@ impl ReadyCamerasView {
     pub fn of(cameras: &[CameraEntry]) -> Self {
         let ready = cameras.iter().filter(|camera| camera.ready).count();
         let mut position = 0;
+        let mut close_up_position = ready;
         let rows = cameras
             .iter()
             .map(|camera| {
                 if camera.ready {
                     position += 1;
                 }
+                let close_up = camera.close_up.filter(|_| camera.ready).map(|close_up| {
+                    close_up_position += 1;
+                    ReadyCloseUp {
+                        name: copy::close_up_name(&camera.name),
+                        close_up,
+                        on_stream: camera.on_stream && camera.in_close_up,
+                        position: close_up_position,
+                    }
+                });
                 let (status, tone) = match camera.state {
                     _ if !camera.ready => (copy::OFF, Tone::Neutral),
                     State::Running if camera.on_stream => (copy::ON_STREAM, Tone::Good),
@@ -156,6 +187,9 @@ impl ReadyCamerasView {
                     line: camera.ready.then(|| reason_line(camera, cameras)).flatten(),
                     can_retry: camera.ready && camera.state == State::Failed,
                     position: camera.ready.then_some(position),
+                    running: camera.state == State::Running,
+                    can_add_close_up: camera.ready && close_up.is_none(),
+                    close_up,
                 }
             })
             .collect();
@@ -166,18 +200,27 @@ impl ReadyCamerasView {
 impl StripView {
     pub fn of(cameras: &[CameraEntry]) -> Self {
         let ready: Vec<&CameraEntry> = cameras.iter().filter(|camera| camera.ready).collect();
-        if ready.len() < 2 {
+        let whole = ready.iter().map(|camera| (*camera, None));
+        let close = ready
+            .iter()
+            .filter_map(|camera| Some((*camera, Some(camera.close_up?))));
+        let cards: Vec<_> = whole.chain(close).collect();
+        if cards.len() < 2 {
             return Self::default();
         }
-        let cameras = ready
+        let cameras = cards
             .into_iter()
             .enumerate()
-            .map(|(index, camera)| {
+            .map(|(index, (camera, close_up))| {
                 let lowered = camera.is_lowered().then(|| camera.size_label()).flatten();
-                let main = camera.on_stream && camera.main;
+                // The camera is on stream either whole or in its close-up; the
+                // other one can be cut to like any camera.
+                let framed = camera.in_close_up == close_up.is_some();
+                let main = camera.on_stream && camera.main && framed;
+                let beside = camera.on_stream && !camera.main;
                 let note = match camera.state {
                     State::Running if main => Some(copy::ON_STREAM.to_string()),
-                    State::Running if camera.on_stream => Some(copy::ALSO_ON_STREAM.to_string()),
+                    State::Running if beside => Some(copy::ALSO_ON_STREAM.to_string()),
                     State::Running => lowered.clone(),
                     _ if camera.is_kept_off() => Some(copy::OFF.into()),
                     State::Starting | State::Closed => Some(copy::STARTING.into()),
@@ -186,9 +229,13 @@ impl StripView {
                 };
                 StripCamera {
                     id: camera.id.clone(),
-                    name: camera.name.clone(),
+                    close_up,
+                    name: match close_up {
+                        Some(_) => copy::close_up_name(&camera.name),
+                        None => camera.name.clone(),
+                    },
                     on_stream: main,
-                    can_cut: camera.state == State::Running && !camera.on_stream,
+                    can_cut: camera.state == State::Running && !main && !beside,
                     running: camera.state == State::Running,
                     starting: matches!(camera.state, State::Starting | State::Closed)
                         && !camera.is_kept_off(),

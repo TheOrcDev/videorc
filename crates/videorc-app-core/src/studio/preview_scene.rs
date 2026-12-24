@@ -136,6 +136,7 @@ pub fn camera_output_layout(
     layout: &LayoutSettings,
     sources: &SourceSelection,
     camera_name: Option<&str>,
+    in_close_up: bool,
     studio: &StudioSettings,
     devices: &[videorc_protocol::Device],
 ) -> LayoutSettings {
@@ -148,6 +149,7 @@ pub fn camera_output_layout(
                 &layout,
                 camera_id,
                 camera_name,
+                in_close_up,
                 studio,
                 devices,
             )
@@ -176,6 +178,7 @@ pub fn studio_scene_params(
         &capture.layout,
         &capture.sources,
         capture.camera_name.as_deref(),
+        capture.camera_in_close_up,
         studio,
         devices,
     );

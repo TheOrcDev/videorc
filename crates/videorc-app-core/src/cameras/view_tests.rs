@@ -1,7 +1,7 @@
 use serde_json::json;
 use videorc_protocol::cameras::{CameraCutRefusal, CamerasStatus};
 
-use super::super::{cut_refusal, entries, is_newer, ready_ids_after};
+use super::super::{CloseUps, close_up, cut_refusal, entries, is_newer, ready_ids_after};
 use super::*;
 
 /// A status as the backend sends it. `state` is its word on the wire.
@@ -325,4 +325,99 @@ fn a_camera_kept_off_for_its_background_says_so_and_never_looks_like_starting() 
     assert_eq!(refusal.title, "Desk camera isn't ready");
     assert_eq!(refusal.detail.as_deref(), Some(words));
     assert_eq!(all[1].background_limit, Some(2));
+}
+
+fn close(mut all: Vec<CameraEntry>, names: &[&str], chosen: bool) -> Vec<CameraEntry> {
+    let close_ups = CloseUps {
+        saved: names
+            .iter()
+            .map(|name| (format!("camera:{name}"), close_up::first()))
+            .collect(),
+        chosen,
+    };
+    close_ups.put_on(&mut all, &[]);
+    all
+}
+
+fn cards(all: &[CameraEntry]) -> Vec<(String, bool, bool, Option<String>)> {
+    StripView::of(all)
+        .cameras
+        .into_iter()
+        .map(|card| (card.name, card.on_stream, card.can_cut, card.note))
+        .collect()
+}
+
+#[test]
+fn one_camera_and_its_close_up_are_two_to_cut_between() {
+    let on = Some("On stream".to_string());
+    let whole = close(held(vec![main("Face")]), &["Face"], false);
+    assert_eq!(
+        cards(&whole),
+        [
+            ("Face camera".into(), true, false, on.clone()),
+            ("Face camera, close".into(), false, true, None),
+        ]
+    );
+    let framed = close(held(vec![main("Face")]), &["Face"], true);
+    assert_eq!(
+        cards(&framed),
+        [
+            ("Face camera".into(), false, true, None),
+            ("Face camera, close".into(), true, false, on),
+        ]
+    );
+    let row = &ReadyCamerasView::of(&framed).rows[0];
+    let close_up = row.close_up.as_ref().unwrap();
+    assert!(close_up.on_stream && !row.can_add_close_up);
+    assert_eq!(close_up.position, 2);
+}
+
+/// The cameras keep their places, and so their keys, when a close-up is added.
+#[test]
+fn close_ups_come_after_every_camera_and_work_as_their_camera_does() {
+    let all = close(
+        held(vec![
+            with(camera("Face", "paused"), json!({ "onStream": false })),
+            main("Desk"),
+            with(camera("Wide", "running"), json!({ "onStream": true })),
+        ]),
+        &["Face", "Wide"],
+        false,
+    );
+    let strip = StripView::of(&all);
+    let shown: Vec<_> = strip
+        .cameras
+        .iter()
+        .map(|card| (card.id.as_str(), card.close_up.is_some(), card.can_cut))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("camera:Face", false, false),
+            ("camera:Desk", false, false),
+            ("camera:Wide", false, false),
+            // Paused, and in the other box: no cut, as the cameras themselves.
+            ("camera:Face", true, false),
+            ("camera:Wide", true, false),
+        ]
+    );
+    let rows = ReadyCamerasView::of(&all).rows;
+    let places: Vec<_> = rows
+        .iter()
+        .map(|row| row.close_up.as_ref().map(|close_up| close_up.position))
+        .collect();
+    assert_eq!(places, [Some(4), None, Some(5)]);
+    assert!(rows[1].can_add_close_up);
+}
+
+#[test]
+fn a_camera_that_is_not_ready_has_no_close_up_to_cut_to() {
+    let mut all = entries(
+        &status(vec![main("Face"), camera("Desk", "running")]),
+        &[device("Wide")],
+    );
+    all = close(all, &["Wide"], false);
+    assert_eq!(StripView::of(&all).cameras.len(), 2);
+    let row = &ReadyCamerasView::of(&all).rows[2];
+    assert!(row.close_up.is_none() && !row.can_add_close_up);
 }

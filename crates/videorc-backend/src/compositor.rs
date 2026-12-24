@@ -2479,7 +2479,7 @@ fn should_blocking_refresh_live_source<P, M>(
 /// The device of every visible camera source, in the scene's order.
 /// The main camera box; every camera source that is not one of the scene's
 /// other cameras (plan 279 M5).
-fn is_main_camera_source(source: &SceneSource) -> bool {
+pub(crate) fn is_main_camera_source(source: &SceneSource) -> bool {
     source.kind == SceneSourceKind::Camera && !is_other_camera_source_id(&source.id)
 }
 
@@ -3109,6 +3109,15 @@ fn apply_focus_zoom_for_tick(
         }
     }
     (legs.primary, legs.simulcast)
+}
+
+/// Plan 279 M11: this tick's scene with its main camera in the layout's
+/// close-up ([`crate::camera_close_up`]).
+fn with_camera_close_up(mut snapshot: CompositorSceneSnapshot) -> CompositorSceneSnapshot {
+    if let Some(scene) = snapshot.scene.as_mut() {
+        crate::camera_close_up::apply_to_scene(scene, &snapshot.layout);
+    }
+    snapshot
 }
 
 /// Plan 274 S3: what Point asks of this tick's zoom. Point ticked first, so
@@ -7942,6 +7951,28 @@ impl CompositorSourceEdit {
         Ok(changed)
     }
 
+    /// Plan 279 M11: the main camera box in `close_up`, or as the Lens frames
+    /// it, in both scenes. Whether that changed anything.
+    pub(crate) fn set_close_up(
+        &mut self,
+        close_up: Option<videorc_protocol::cameras::CameraCloseUp>,
+    ) -> bool {
+        let mut changed = false;
+        for snapshot in std::iter::once(&mut self.primary).chain(self.auxiliary.iter_mut()) {
+            changed |= snapshot.layout.camera_close_up != close_up;
+            snapshot.layout.camera_close_up = close_up;
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_ups(&self) -> Vec<Option<videorc_protocol::cameras::CameraCloseUp>> {
+        std::iter::once(&self.primary)
+            .chain(self.auxiliary.iter())
+            .map(|snapshot| snapshot.layout.camera_close_up)
+            .collect()
+    }
+
     pub(crate) fn patch(
         &mut self,
         kind: crate::live_source_switch::SourceKind,
@@ -8304,9 +8335,9 @@ impl CompositorRuntime {
             edit.auxiliary.take(),
         );
         if let Some(primary) = primary {
-            edit.primary = primary;
+            edit.primary = with_camera_close_up(primary);
         }
-        edit.auxiliary = auxiliary;
+        edit.auxiliary = auxiliary.map(with_camera_close_up);
         (edit, mark)
     }
 
@@ -13084,6 +13115,9 @@ fn publish_compositor_frame(
         snapshot,
         simulcast_snapshot,
     );
+    // Plan 279 M11: also after the ISO legs, so the Camera file stays whole.
+    let snapshot = snapshot.map(with_camera_close_up);
+    let simulcast_snapshot = simulcast_snapshot.map(with_camera_close_up);
     let scene_snapshot_ms = scene_snapshot_started_at.elapsed().as_secs_f64() * 1000.0;
     let draws_camera =
         scene_needs_live_camera_frame(snapshot.as_ref(), active_image_source.as_ref())

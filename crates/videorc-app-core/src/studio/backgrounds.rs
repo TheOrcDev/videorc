@@ -117,6 +117,7 @@ impl Inner {
                         &self.capture.config["layout"],
                         selected.as_deref(),
                         selected_name.as_deref(),
+                        crate::cameras::close_up::is_chosen(&self.capture.config["sources"]),
                         &settings,
                         &self.sources.devices.devices,
                     ));

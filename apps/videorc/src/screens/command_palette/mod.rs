@@ -73,7 +73,10 @@ pub enum Command {
     Clip(u32),
     Scene(String),
     /// Cut to a ready camera (plan 279).
-    CutToCamera(String),
+    CutToCamera {
+        id: String,
+        close_up: bool,
+    },
     /// Studio's Add scene… (plan 231 D14): the Studio page opens its picker.
     AddScene,
     /// Background settings (P575): Scene opens on the camera's Background.
@@ -242,19 +245,26 @@ fn camera_background_commands(
     rows
 }
 
-/// Plan 279: "Cut to Overhead camera" for each ready camera that isn't on
-/// stream; none with one camera.
+/// Plan 279: "Cut to Overhead camera" for each ready camera, and each
+/// close-up, that isn't on stream; none with nothing to cut between.
 fn camera_cut_rows(cuts: Vec<crate::cameras::PaletteCut>, connected: bool) -> Vec<Row> {
     cuts.into_iter()
         .map(|cut| {
             Row::new(
-                format!("camera-cut-{}", cut.id),
+                if cut.close_up {
+                    format!("camera-cut-close-{}", cut.id)
+                } else {
+                    format!("camera-cut-{}", cut.id)
+                },
                 "Session",
                 videorc_app_core::cameras::copy::cut_to(&cut.name),
-                Command::CutToCamera(cut.id),
+                Command::CutToCamera {
+                    id: cut.id,
+                    close_up: cut.close_up,
+                },
                 connected,
             )
-            .keywords(&["camera", "switch camera", "angle"])
+            .keywords(&["camera", "switch camera", "angle", "close-up"])
             .shortcut(cut.key)
             .context("Camera")
         })
@@ -569,7 +579,7 @@ fn command_icon(command: &Command) -> Option<IconName> {
         // the Avatar page's glyph stands in.
         Command::AvatarTab(_) => IconName::Smiley,
         Command::SidekickTab(_) => IconName::UserSound,
-        Command::VideorcCamera(_) | Command::CameraBackground(_) | Command::CutToCamera(_) => {
+        Command::VideorcCamera(_) | Command::CameraBackground(_) | Command::CutToCamera { .. } => {
             IconName::VideoCamera
         }
         Command::RingLight(_) | Command::RingLightSettings => IconName::Lightbulb,
@@ -1621,9 +1631,9 @@ impl CommandPalette {
                 .run(action);
             }
             Command::RingLight(on) => crate::ring_light::set_on(on, cx),
-            Command::CutToCamera(id) => {
+            Command::CutToCamera { id, close_up } => {
                 if let Some(cameras) = crate::cameras::controller(cx) {
-                    cameras.read(cx).cut(&id);
+                    cameras.read(cx).cut(&id, close_up);
                 }
             }
             Command::BlindSpots(on) => crate::blind_spots::set_on(on, cx),
@@ -2190,6 +2200,7 @@ mod tests {
     fn each_ready_camera_has_a_cut_with_its_own_key() {
         let cut = |id: &str, key: Option<&str>| crate::cameras::PaletteCut {
             id: id.into(),
+            close_up: false,
             name: format!("{id} camera"),
             key: key.map(Into::into),
         };
@@ -2197,7 +2208,19 @@ mod tests {
         let rows = camera_cut_rows(vec![cut("Desk", None), cut("Wide", Some("F13"))], true);
         let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
         assert_eq!(labels, ["Cut to Desk camera", "Cut to Wide camera"]);
-        assert_eq!(rows[1].command, Command::CutToCamera("Wide".into()));
+        let to_wide = |close_up| Command::CutToCamera {
+            id: "Wide".into(),
+            close_up,
+        };
+        assert_eq!(rows[1].command, to_wide(false));
+        // The camera's close-up is a row of its own.
+        let close = crate::cameras::PaletteCut {
+            close_up: true,
+            ..cut("Wide", None)
+        };
+        let both = camera_cut_rows(vec![cut("Wide", None), close], true);
+        assert_eq!(both[1].command, to_wide(true));
+        assert_ne!(both[0].id, both[1].id);
         assert_eq!(rows[0].shortcut, None);
         assert!(rows[1].shortcut.is_some());
     }

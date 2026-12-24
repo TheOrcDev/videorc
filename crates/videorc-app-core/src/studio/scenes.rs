@@ -440,7 +440,7 @@ impl Inner {
             return Vec::new();
         };
         let orientation = self.scene_orientation();
-        let ready = self.cameras_ready_now();
+        let ready = self.cameras_to_choose(self.main_camera_id());
         let choice = self.camera_choice(&ready);
         state
             .library
@@ -467,13 +467,13 @@ impl Inner {
         let Some(state) = &self.scenes.state else {
             return sources.clone();
         };
-        let ready = self.cameras_ready_now();
+        let ready = self.cameras_to_choose(self.main_camera_id());
         self.camera_choice(&ready)
             .sources_for(scene, &state.library)
     }
 
     /// Plan 279: a scene remembers a camera the streamer cut to or picked,
-    /// while two or more are ready. True when it was written.
+    /// while there is something to cut between. True when it was written.
     pub(super) fn remember_scene_camera(
         &mut self,
         id: &str,
@@ -481,7 +481,7 @@ impl Inner {
         picked: &SceneCamera,
         now: &str,
     ) -> bool {
-        let ready = self.cameras_ready_with(Some(&picked.id));
+        let ready = self.cameras_to_choose(Some(&picked.id));
         let library = self.scenes.state.as_ref().and_then(|state| {
             remember_scene_camera(&state.library, id, previous, picked, &ready, now)
         });

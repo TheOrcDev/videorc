@@ -1,8 +1,10 @@
 //! Every word about ready cameras and cutting between them (plan 279), in
 //! `docs/ui-copy.md`'s voice. A camera is always called by its name.
 
+use super::close_up::{Framing, Height, Place};
+
 pub const READY_TITLE: &str = "Ready cameras";
-pub const READY_DESCRIPTION: &str = "Ready cameras stay open, so you can cut between them at once. Their lights stay on, even while viewers don't see them. Choose up to 4.";
+pub const READY_DESCRIPTION: &str = "Ready cameras stay open, so you can cut between them at once. Their lights stay on, even while viewers don't see them. Choose up to 4. A close-up is a closer view of a camera, to cut to like a second one.";
 pub const READY_EMPTY: &str = "No camera found";
 pub const SET_KEYS: &str = "Set keys";
 pub const TRY_AGAIN: &str = "Try again";
@@ -21,6 +23,50 @@ pub const SECOND_CAMERA: &str = "Second camera";
 pub const ADD_CAMERA: &str = "Add camera";
 /// Takes an added camera off a Freeform canvas.
 pub const REMOVE_CAMERA: &str = "Remove camera";
+
+pub const ADD_CLOSE_UP: &str = "Add close-up";
+pub const FRAMING: &str = "Framing";
+pub const PLACE_YOU: &str = "Place you";
+/// How high the close-up looks.
+pub const HEIGHT: &str = "Height";
+
+pub fn framing(framing: Framing) -> &'static str {
+    match framing {
+        Framing::Medium => "Medium",
+        Framing::Close => "Close",
+        Framing::Closer => "Closer",
+    }
+}
+
+pub fn place(place: Place) -> &'static str {
+    match place {
+        Place::LeftThird => "Left third",
+        Place::Center => "Center",
+        Place::RightThird => "Right third",
+    }
+}
+
+pub fn height(height: Height) -> &'static str {
+    match height {
+        Height::Higher => "Higher",
+        Height::Middle => "Middle",
+        Height::Lower => "Lower",
+    }
+}
+
+/// A camera's close-up, everywhere a camera is named.
+pub fn close_up_name(name: &str) -> String {
+    format!("{name}, close")
+}
+
+/// The button that adds it, for a screen reader.
+pub fn add_close_up(name: &str) -> String {
+    format!("Add a close-up of {name}")
+}
+
+pub fn remove_close_up(name: &str) -> String {
+    format!("Remove {}", close_up_name(name))
+}
 
 pub const STRIP_LABEL: &str = "Cameras";
 pub const ON_STREAM: &str = "On stream";

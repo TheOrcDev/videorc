@@ -3992,7 +3992,7 @@ fn camera_in_use(studio: &Studio<Scripted>) -> Value {
 async fn each_scene_goes_on_with_the_camera_it_remembers() {
     let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
     assert!(apply(&studio, "default-camera-only").await);
-    studio.cut_to_camera("camera:2").await.unwrap();
+    studio.cut_to_camera("camera:2", false).await.unwrap();
     assert_eq!(camera_in_use(&studio), "camera:2");
     assert_eq!(
         stored_scene(&backend, "default-camera-only").unwrap()["cameras"],
@@ -4080,7 +4080,7 @@ async fn a_commit_from_before_a_cut_keeps_the_cuts_camera() {
     .await;
     // The backend took the scene first (revision 1), then the cut.
     backend.with(|script| script.scene_revision = 40);
-    studio.cut_to_camera("camera:2").await.unwrap();
+    studio.cut_to_camera("camera:2", false).await.unwrap();
     backend.with(|script| script.scene_revision = 10);
     gate.add_permits(1);
     assert!(switching.await.unwrap());
@@ -4103,7 +4103,7 @@ async fn a_commit_from_after_a_cut_has_the_scenes_camera() {
         studio.snapshot().scenes.transaction_pending
     })
     .await;
-    studio.cut_to_camera("camera:2").await.unwrap();
+    studio.cut_to_camera("camera:2", false).await.unwrap();
     assert_eq!(camera_in_use(&studio), "camera:2");
     backend.with(|script| script.scene_revision = 40);
     gate.add_permits(1);
@@ -4124,7 +4124,7 @@ async fn a_cut_after_the_backend_restarted_is_kept() {
     };
     connection.pid += 1;
     studio.handle_event(BackendEvent::Ready(connection)).await;
-    studio.cut_to_camera("camera:2").await.unwrap();
+    studio.cut_to_camera("camera:2", false).await.unwrap();
     assert_eq!(camera_in_use(&studio), "camera:2");
     assert_eq!(
         stored_scene(&backend, "default-camera-only").unwrap()["cameras"][0]["id"],
@@ -4132,8 +4132,8 @@ async fn a_cut_after_the_backend_restarted_is_kept() {
     );
     // And a scene there is not older than a cut of the one before.
     backend.with(|script| script.scene_revision = 80);
-    studio.cut_to_camera("camera:1").await.unwrap();
-    studio.cut_to_camera("camera:2").await.unwrap();
+    studio.cut_to_camera("camera:1", false).await.unwrap();
+    studio.cut_to_camera("camera:2", false).await.unwrap();
     backend.with(|script| script.scene_revision = 1);
     let BackendEvent::Ready(mut connection) = ready() else {
         unreachable!()
@@ -4150,7 +4150,7 @@ async fn a_cut_after_the_backend_restarted_is_kept() {
 async fn a_cut_in_a_scene_that_is_going_on_is_that_scenes() {
     let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
     assert!(apply(&studio, "default-camera-only").await);
-    studio.cut_to_camera("camera:2").await.unwrap();
+    studio.cut_to_camera("camera:2", false).await.unwrap();
     let cameras = |id: &str| stored_scene(&backend, id).unwrap()["cameras"][0]["id"].clone();
     assert_eq!(cameras("default-camera-only"), "camera:2");
     let gate = Arc::new(Semaphore::new(0));
@@ -4166,7 +4166,7 @@ async fn a_cut_in_a_scene_that_is_going_on_is_that_scenes() {
     // The backend took the scene, with camera 1, and then the cut.
     let taken = backend.script.lock().unwrap().scene_revision;
     backend.with(|script| script.scene_revision = taken + 30);
-    studio.cut_to_camera("camera:2").await.unwrap();
+    studio.cut_to_camera("camera:2", false).await.unwrap();
     backend.with(|script| script.scene_revision = taken);
     gate.add_permits(1);
     assert!(switching.await.unwrap());
@@ -11830,7 +11830,7 @@ async fn a_two_camera_scene_keeps_its_second_camera_through_a_cut() {
         ["camera:1", "camera:2"]
     );
 
-    studio.cut_to_camera("camera:3").await.unwrap();
+    studio.cut_to_camera("camera:3", false).await.unwrap();
     assert!(studio.apply_layout_preset("dual-split").await);
     settled(&studio).await;
     assert_eq!(camera_in_use(&studio), "camera:3");
@@ -11921,7 +11921,7 @@ async fn the_cameras_stay_while_the_recordings_picture_is_fixed() {
 
     let both = cameras_status(&["camera:1", "camera:2"]);
     let all = videorc_app_core::cameras::entries(&both, &[]);
-    studio.press_camera_cut(&all[1], &all).await;
+    studio.press_camera_cut(&all[1], false, &all).await;
     assert!(!studio.show_two_cameras("camera-pip").await);
     assert!(!studio.choose_second_camera("camera:3").await);
     assert!(!studio.add_camera_to_canvas("camera:3").await);
@@ -12042,7 +12042,7 @@ async fn a_camera_that_runs_under_its_old_id_stays_in_the_scene() {
     assert_eq!(status.cameras[0].camera_id, "camera:2");
 
     // A cut to it is a cut to the camera the app knows, by either id.
-    studio.cut_to_camera("camera:old").await.unwrap();
+    studio.cut_to_camera("camera:old", false).await.unwrap();
     assert_eq!(camera_in_use(&studio), "camera:2");
     assert_eq!(
         stored_scene(&backend, "default-camera-only").unwrap()["cameras"][0]["id"],
