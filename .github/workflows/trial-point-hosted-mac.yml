@@ -1,0 +1,73 @@
+# Trial, never merged: the whole Point smoke on main (with #3398, #3407, #3415), on a hosted Mac only
+name: Trial Point hosted Mac
+on:
+  push:
+    branches: [trial/point-hosted-mac]
+permissions:
+  contents: read
+env:
+  VIDEORC_SMOKE_HOST_LOCK: '0'
+  VIDEORC_SMOKE_MEMORY_CHECK: '0'
+  VIDEORC_SMOKE_BUILD_SLOTS: '0'
+  RUST_MIN_STACK: '8388608'
+jobs:
+  point:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - run: command -v ffmpeg || brew install --quiet ffmpeg
+      - run: pnpm install --frozen-lockfile
+      - name: The fixture compiles
+        run: swiftc -O scripts/fixtures/fixture-window.swift -o "$RUNNER_TEMP/fixture-window"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Line tables only
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - name: Build the app
+        timeout-minutes: 75
+        run: |
+          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          cargo build --locked -p videorc-app --bin Videorc
+          mkdir -p "$RUNNER_TEMP/app"
+          cp target/debug/Videorc target/debug/videorc-backend target/debug/videorc-mcp "$RUNNER_TEMP/app/"
+      - name: Point, every pass
+        timeout-minutes: 40
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ runner.temp }}/app/Videorc
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/out
+        run: |
+          [ "$GITHUB_ACTIONS" = true ] && [ "$RUNNER_ENVIRONMENT" = github-hosted ] || { echo 'hosted Macs only'; exit 1; }
+          set +e
+          pnpm smoke:point 2>&1 | tee "$RUNNER_TEMP/lines.txt"
+          smoke=${PIPESTATUS[0]}
+          set -e
+          grep -E '^(PASS|FAIL|SKIP)' "$RUNNER_TEMP/lines.txt" || true
+          mkdir -p "$RUNNER_TEMP/numbers"
+          cp "$RUNNER_TEMP/lines.txt" "$RUNNER_TEMP/numbers/"
+          cp "$RUNNER_TEMP"/out/*.json "$RUNNER_TEMP"/out/*.png "$RUNNER_TEMP"/out/*.log "$RUNNER_TEMP/numbers/" 2>/dev/null || true
+          exit "$smoke"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: point-hosted-mac
+          path: ${{ runner.temp }}/numbers
+          if-no-files-found: warn
+          retention-days: 7
