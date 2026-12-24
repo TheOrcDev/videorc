@@ -52,9 +52,7 @@ pub struct Burn {
 /// `remoteOutputIntent` for a running session: what it was started for, or
 /// what it is doing.
 fn session_intent(snapshot: &StudioSnapshot, capture: &Value) -> SessionStartIntent {
-    // The Clips ring counts here (Electron passes `captionsCaptureActive`,
-    // which the ring's `recording` state meets): its capture is what runs.
-    if !snapshot.session.phase.is_active() {
+    if !snapshot.session.owns_transport() {
         return SessionStartIntent {
             record: capture["recordEnabled"].as_bool().unwrap_or(false),
             stream: capture["streamEnabled"].as_bool().unwrap_or(false),
