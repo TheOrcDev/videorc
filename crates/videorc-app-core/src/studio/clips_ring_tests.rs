@@ -439,9 +439,15 @@ fn a_layout_change_during_a_fixed_rings_start_restarts_it_once_it_answers() {
 #[test]
 fn a_new_camera_clock_during_a_start_restarts_the_ring_once_it_answers() {
     let mut ring = armed();
-    assert!(ring.note_camera_clock(None, &facts()).is_empty());
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::default(), &facts())
+            .is_empty()
+    );
     ring.pass(&facts());
-    assert!(ring.note_camera_clock(Some(120), &facts()).is_empty());
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::To(120), &facts())
+            .is_empty()
+    );
     let restart = [ClipsCommand::RestartForSources {
         stop_ring: true,
         reload_scene: false,
@@ -450,16 +456,25 @@ fn a_new_camera_clock_during_a_start_restarts_the_ring_once_it_answers() {
         ring.start_answered(StartOutcome::Started, &no_camera(), None),
         restart
     );
-    assert!(ring.note_camera_clock(Some(120), &ring_only()).is_empty());
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::To(120), &ring_only())
+            .is_empty()
+    );
     // A recording has its own clock; the ring's next start takes the new one.
     let recording = StudioFacts {
         recording_replay_only: false,
         ..ring_only()
     };
-    assert!(ring.note_camera_clock(Some(160), &recording).is_empty());
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::To(160), &recording)
+            .is_empty()
+    );
     // The next backend starts without one.
     ring.forget_camera_clock();
-    assert_eq!(ring.note_camera_clock(Some(160), &ring_only()), restart);
+    assert_eq!(
+        ring.note_camera_clock(MicrophoneMove::To(160), &ring_only()),
+        restart
+    );
 }
 
 #[test]

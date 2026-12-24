@@ -429,3 +429,26 @@ fn a_refused_start_is_said_in_the_dialog() {
         CheckStage::Failed(CheckFailure::Reconnecting)
     );
 }
+
+#[test]
+fn the_sent_list_says_what_the_backend_does_to_the_microphone() {
+    let sent = |cameras: &[(Option<i32>, i32)]| {
+        let cameras: Vec<_> = cameras
+            .iter()
+            .map(|(delay, trim)| match delay {
+                Some(delay) => json!({ "cameraId": "c", "delayMs": delay, "trimMs": trim }),
+                None => json!({ "cameraId": "c", "trimMs": trim }),
+            })
+            .collect();
+        microphone_sent(&json!({ "cameras": cameras }))
+    };
+    assert_eq!(microphone_sent(&json!({})), MicrophoneMove::By(0));
+    assert_eq!(sent(&[(Some(120), 0)]), MicrophoneMove::By(0));
+    assert_eq!(sent(&[(None, 0), (None, 20)]), MicrophoneMove::By(0));
+    assert_eq!(sent(&[(None, -40), (None, 0)]), MicrophoneMove::By(40));
+    assert_eq!(sent(&[(None, 20), (None, 40)]), MicrophoneMove::By(-20));
+    assert_eq!(
+        sent(&[(Some(40), 0), (Some(120), 0)]),
+        MicrophoneMove::To(120)
+    );
+}

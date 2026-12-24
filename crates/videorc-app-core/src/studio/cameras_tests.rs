@@ -1121,6 +1121,15 @@ async fn clips_start_again_when_camera_sync_moves_the_microphone() {
     run_clips(&studio);
     studio.set_ready_cameras(&ids(&["a", "b"])).await.unwrap();
     assert_eq!(queued(), []);
+    // By hand, with no check: later moves only that camera, earlier the sound.
+    studio.set_camera_trim("a", 20).await;
+    assert_eq!(queued(), []);
+    studio.set_camera_trim("b", -40).await;
+    assert_eq!(queued(), restart);
+    studio.set_camera_trim("b", 0).await;
+    assert_eq!(queued(), restart);
+    studio.set_camera_trim("a", 0).await;
+    assert_eq!(queued(), []);
     let found = [("a", 40), ("b", 120)].map(|(id, delay_ms)| CameraSyncResult {
         camera_id: id.into(),
         delay_ms: Some(delay_ms),

@@ -862,7 +862,7 @@ impl<B: StudioBackend> Studio<B> {
             sync::put_on_ready(&mut params, &settings, devices);
             params
         };
-        let microphone_ms = sync::microphone_sent(&params);
+        let microphone_move = sync::microphone_sent(&params);
         let answer = self
             .backend()
             .scene_request(SET_READY_METHOD, params)
@@ -870,7 +870,7 @@ impl<B: StudioBackend> Studio<B> {
         let commands = {
             let mut inner = self.lock();
             let facts = inner.clips_facts(false, false);
-            inner.clips.ring.note_camera_clock(microphone_ms, &facts)
+            inner.clips.ring.note_camera_clock(microphone_move, &facts)
         };
         self.schedule_clips(commands);
         read_status(SET_READY_METHOD, answer)

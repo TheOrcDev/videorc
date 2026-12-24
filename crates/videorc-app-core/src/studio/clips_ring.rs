@@ -40,6 +40,7 @@ use super::clips::{
     self, CameraReport, CameraWait, ClipsWait, ReconcileAction, ReconcileInput,
     SourcesNotReadyNext, copy,
 };
+use crate::cameras::sync::MicrophoneMove;
 
 /// `scheduleReplayReconcile`'s default delay.
 pub const PASS_DELAY: Duration = Duration::from_millis(150);
@@ -168,7 +169,7 @@ pub struct ClipsRing {
     shape_key: Option<String>,
     /// What Camera sync does to the microphone in the backend, last sent
     /// ([`Self::note_camera_clock`]).
-    camera_clock_ms: Option<i32>,
+    microphone_move: MicrophoneMove,
     /// What the layout draws, last seen ([`Self::note_fixed_picture`]).
     picture_key: Option<String>,
     gate_key: Option<(bool, Option<ClipsWait>)>,
@@ -203,7 +204,7 @@ impl ClipsRing {
             sources_key: None,
             visual_key: None,
             shape_key: None,
-            camera_clock_ms: None,
+            microphone_move: MicrophoneMove::default(),
             picture_key: None,
             gate_key: None,
             portal_share: None,
@@ -459,16 +460,16 @@ impl ClipsRing {
         Vec::new()
     }
 
-    /// Plan 279 M8: the backend has a ready list that moves the microphone to
-    /// `microphone_ms` (`None`: not at all). The ring's sound stays where its
+    /// Plan 279 M8: the backend has a ready list that does `microphone_move` to
+    /// the microphone. The ring's sound stays where its
     /// start put it while the pictures move, so a ring that runs comes back
     /// with the new one.
     pub fn note_camera_clock(
         &mut self,
-        microphone_ms: Option<i32>,
+        microphone_move: MicrophoneMove,
         facts: &StudioFacts,
     ) -> Vec<ClipsCommand> {
-        if std::mem::replace(&mut self.camera_clock_ms, microphone_ms) == microphone_ms {
+        if std::mem::replace(&mut self.microphone_move, microphone_move) == microphone_move {
             return Vec::new();
         }
         if clips::should_restart_for_sources(facts.recording_replay_only, &facts.recording_state) {
@@ -482,7 +483,7 @@ impl ClipsRing {
 
     /// The backend went away; the next one starts with no ready list.
     pub fn forget_camera_clock(&mut self) {
-        self.camera_clock_ms = None;
+        self.microphone_move = MicrophoneMove::default();
     }
 
     /// The session's shape changed: the Output quality, the orientation, a

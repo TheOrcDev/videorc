@@ -180,25 +180,42 @@ pub fn put_on_ready(params: &mut Value, studio: &StudioSettings, devices: &[Devi
     }
 }
 
-/// What `params` of `cameras.ready.set` make the backend do to the microphone;
-/// `None` while Microphone sync is the streamer's own.
-pub fn microphone_sent(params: &Value) -> Option<i32> {
+/// What the backend does to the streamer's own Microphone sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicrophoneMove {
+    /// It stands, and what the trims moved the cameras by comes on top.
+    By(i32),
+    /// A check sets it.
+    To(i32),
+}
+
+impl Default for MicrophoneMove {
+    fn default() -> Self {
+        Self::By(0)
+    }
+}
+
+/// What `params` of `cameras.ready.set` make the backend do to the microphone.
+pub fn microphone_sent(params: &Value) -> MicrophoneMove {
     let ms = |camera: &Value, key: &str| camera[key].as_i64().map(|ms| ms as i32);
     let timings: Vec<_> = params["cameras"]
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
         .map(|camera| CameraTiming {
             measured_ms: ms(camera, "delayMs"),
             trim_ms: ms(camera, "trimMs").unwrap_or(0),
         })
         .collect();
-    set_microphone_ms(&timings)
-}
-
-fn set_microphone_ms(timings: &[CameraTiming]) -> Option<i32> {
-    CommonClock::of(timings)
-        .filter(|clock| clock.sets_microphone())
-        .map(|clock| clock.microphone_ms(0))
+    let Some(clock) = CommonClock::of(&timings) else {
+        return MicrophoneMove::default();
+    };
+    let ms = clock.microphone_ms(0);
+    if clock.sets_microphone() {
+        MicrophoneMove::To(ms)
+    } else {
+        MicrophoneMove::By(ms)
+    }
 }
 
 /// What the check sets the microphone to while the `ready` cameras are lined
@@ -208,7 +225,9 @@ pub fn microphone_ms(ready: &[String], syncs: &CameraSyncs, devices: &[Device]) 
         .iter()
         .map(|id| syncs.get(devices, id).timing())
         .collect();
-    set_microphone_ms(&timings)
+    CommonClock::of(&timings)
+        .filter(|clock| clock.sets_microphone())
+        .map(|clock| clock.microphone_ms(0))
 }
 
 /// One ready camera in Camera sync.
