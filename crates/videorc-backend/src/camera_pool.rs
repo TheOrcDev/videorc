@@ -259,6 +259,11 @@ impl CameraPool {
         Arc::clone(beside.map_or(&pool.main, |beside| &beside.slot))
     }
 
+    /// Whether two ids name one physical camera.
+    pub fn same_camera(&self, one: &str, other: &str) -> bool {
+        self.lock().same_camera(one, other)
+    }
+
     /// The entry a start of `key` runs on: its own when it is open, the main
     /// one when nothing has to be kept there, or a new one, so a start never
     /// takes the device from a camera in the ready list. Nothing moves until
@@ -1180,6 +1185,55 @@ mod tests {
                 .collect::<Vec<_>>(),
             [false, true]
         );
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_strip_gets_each_cameras_own_picture_and_never_another_ones() {
+        use crate::preview_bmp::{LatestPreviewBmpPoll, PreviewBmpCursor};
+        use crate::preview_camera::latest_camera_picture;
+
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        // One camera, and no list: an id that is not open has no picture.
+        let missing = numbered_fixture_device_id(3);
+        assert!(
+            latest_camera_picture(&state, &missing, None, None)
+                .await
+                .is_none()
+        );
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+
+        let mut pictures = Vec::new();
+        for number in [1, 2] {
+            let id = numbered_fixture_device_id(number);
+            let poll = latest_camera_picture(&state, &id, Some(80), None).await;
+            let Some(LatestPreviewBmpPoll::Frame(picture)) = poll else {
+                panic!("camera {number} has no picture");
+            };
+            assert_eq!((picture.width, picture.height), (80, 45));
+            pictures.push(picture);
+        }
+        assert_ne!(pictures[0].generation, pictures[1].generation);
+        // The 54-byte header is the same; the plain colour of the first rows
+        // is each camera's own.
+        assert_ne!(pictures[0].bytes[..200], pictures[1].bytes[..200]);
+        assert!(
+            latest_camera_picture(&state, &missing, None, None)
+                .await
+                .is_none()
+        );
+        // A cursor from one camera never says "unchanged" for the other.
+        let cursor = PreviewBmpCursor {
+            generation: pictures[0].generation.clone(),
+            sequence: u64::MAX,
+        };
+        let second = numbered_fixture_device_id(2);
+        assert!(matches!(
+            latest_camera_picture(&state, &second, None, Some(cursor)).await,
+            Some(LatestPreviewBmpPoll::Frame(_))
+        ));
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 

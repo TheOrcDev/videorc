@@ -9,6 +9,16 @@
 //! - `compositor.cameraCut` ([`CameraCutParams`]) answers [`CameraCutResult`],
 //!   or an error whose code is a [`CameraCutRefusal`].
 //!
+//! Pictures for the strip: `GET` [`CAMERA_PICTURE_ROUTE`] with `token`,
+//! `cameraId`, `maxWidth` (320 when absent, at most 640) and, from the last
+//! answer's headers, `afterGeneration` and `afterSequence`. It answers a BMP
+//! with the camera's background effect in it and not mirrored, 204 when there
+//! is no newer frame, 404 when that camera is not open. Ask only while the
+//! strip is on screen.
+//!
+//! A scene needs nothing of its own here: the layout it sends names its camera
+//! in `sources.cameraId`, and a ready one is taken as it runs.
+//!
 //! Event: `cameras.status.changed` carries a whole [`CamerasStatus`], sent when
 //! something in it changed and at most about once a second for rates.
 //!
@@ -18,6 +28,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{CameraBackground, VideoSettings};
+
+/// One open camera's small picture, over HTTP; see the module's text.
+pub const CAMERA_PICTURE_ROUTE: &str = "/cameras/latest.bmp";
 
 /// Local cameras that can be ready at once. The SRT Camera comes on top.
 pub const MAX_READY_LOCAL_CAMERAS: usize = 4;
