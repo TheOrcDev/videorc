@@ -7,11 +7,18 @@
 //           was off air (it never restarted), and every camera kept running
 //           at its rate.
 //
+//   --cut   (M3) two cameras, one session that records and streams to a local
+//           receiver, three cuts. Both files show the cameras in order with
+//           nothing in between, as far apart as the cuts were, and each cut
+//           starts on the same camera frame in both. A cut to a camera that
+//           is not ready is refused with its code.
+//
 // Without a flag it runs every step. Fixture cameras only: it never opens a
 // real one, and nothing goes live.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -19,8 +26,10 @@ import { parseArgs } from 'node:util'
 import { launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import {
+  assessCutOutput,
   assessPoolRecording,
   assessReadyCameras,
+  assessSameFrameCuts,
   frameReaderFilter,
   numberedFixtureCameraId,
   readFrames
@@ -29,7 +38,7 @@ import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
-const STEPS = { pool: poolStep }
+const STEPS = { pool: poolStep, cut: cutStep }
 const { values: flags } = parseArgs({
   options: Object.fromEntries(Object.keys(STEPS).map((name) => [name, { type: 'boolean' }]))
 })
@@ -115,6 +124,101 @@ async function poolStep(app) {
   ]
   assert.deepEqual(failures, [], failures.join('\n'))
   return { recording, awaySeconds, gapFrames: result.gapFrames }
+}
+
+async function cutStep(app) {
+  const pair = cameraIds.slice(0, 2)
+  await readyCameras(app, pair)
+  const streamed = join(outputDirectory, 'cut-stream.flv')
+  const port = await freeTcpPort()
+  const url = `rtmp://127.0.0.1:${port}/live`
+  const receiver = startReceiver(`${url}/smoke`, streamed)
+  try {
+    const session = await startSession(app, pair[0], {
+      streamEnabled: true,
+      rtmp: { preset: 'custom', serverUrl: url, streamKey: 'smoke' }
+    })
+    await sleep(3000)
+    const cutSeconds = []
+    for (const cameraId of [pair[1], pair[0], pair[1]]) {
+      const cut = await app.call('compositor.cameraCut', { cameraId })
+      cutSeconds.push(performance.now() / 1000)
+      assert.deepEqual([cut.cameraId, cut.changed], [cameraId, true])
+      await sleep(2000)
+    }
+    const status = await app.call('cameras.status')
+    assert.deepEqual(
+      status.cameras.map((camera) => [camera.main, camera.onStream]),
+      [
+        [false, false],
+        [true, true]
+      ]
+    )
+    await assert.rejects(
+      app.call('compositor.cameraCut', { cameraId: cameraIds[2] }),
+      /camera-not-ready/
+    )
+    const recording = await stopSession(app, session)
+    await receiver.finished(20_000)
+    const options = { order: [1, 2, 1, 2], cutSeconds, fps: video.fps }
+    const recorded = assessCutOutput(readVideo(recording), options)
+    const sent = assessCutOutput(readVideo(streamed), options)
+    const failures = [
+      ...recorded.failures.map((failure) => `recording: ${failure}`),
+      ...sent.failures.map((failure) => `stream: ${failure}`),
+      ...assessSameFrameCuts(recorded.cuts, sent.cuts)
+    ]
+    assert.deepEqual(failures, [], failures.join('\n'))
+    return { recording, streamed, cuts: recorded.cuts }
+  } finally {
+    receiver.stop()
+  }
+}
+
+/** FFmpeg as the ingest: it takes one publisher on this machine only. */
+function startReceiver(url, path) {
+  const child = spawn(
+    ffmpegPath,
+    ['-y', '-hide_banner', '-loglevel', 'error', '-listen', '1', '-i', url].concat([
+      '-c',
+      'copy',
+      '-f',
+      'flv',
+      path
+    ]),
+    { stdio: ['ignore', 'ignore', 'pipe'] }
+  )
+  let log = ''
+  child.stderr.on('data', (chunk) => {
+    log = `${log}${chunk}`.slice(-4000)
+  })
+  const exited = new Promise((resolveExit) => {
+    child.once('exit', resolveExit)
+    child.once('error', resolveExit)
+  })
+  return {
+    async finished(limitMs) {
+      let timer
+      const late = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`The receiver did not finish: ${log}`)), limitMs)
+      })
+      await Promise.race([exited, late]).finally(() => clearTimeout(timer))
+    },
+    stop() {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }
+}
+
+function freeTcpPort() {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address()
+      server.close(() => resolvePort(port))
+    })
+  })
 }
 
 /** Every `cameras.status.changed` from now on. */

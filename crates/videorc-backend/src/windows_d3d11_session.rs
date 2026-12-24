@@ -2471,8 +2471,18 @@ mod runtime {
         last_frame: &mut Option<FrameHandle<PreviewCameraPixelFormat>>,
     ) -> Option<FrameHandle<PreviewCameraPixelFormat>> {
         let camera = camera?;
-        if let Ok(Some((frame, _))) = camera.source.try_latest_frame_result() {
-            *last_frame = Some(frame);
+        match camera.source.try_latest_frame_result() {
+            Ok(Some((frame, _))) => *last_frame = Some(frame),
+            // The first read of a camera just cut to: nothing older to draw,
+            // so wait out the capture's copy rather than draw a tick without
+            // the camera (plan 279, rule 2).
+            Err(()) if last_frame.is_none() => {
+                *last_frame = camera
+                    .source
+                    .latest_frame_blocking()
+                    .map(|(frame, _)| frame);
+            }
+            Ok(None) | Err(()) => {}
         }
         last_frame.clone().filter(|frame| {
             frame.captured_at.elapsed() <= Duration::from_millis(1500)
@@ -5958,6 +5968,51 @@ mod runtime {
                 .is_err()
         );
         crate::preview_camera::stop_preview_camera(&state).await;
+    }
+
+    /// Plan 279 M3: a cut on the D3D11 media path. The scene plan's camera and
+    /// both scenes change together, and no camera restarts.
+    #[cfg(test)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_camera_cut_changes_the_camera_the_d3d11_session_draws() {
+        let (state, first, second) = crate::camera_cut::tests::two_cameras_on_air().await;
+        state.live_source_switch.lock().unwrap().start(
+            "session".into(),
+            crate::protocol::SourceSelection {
+                camera_id: Some(first.clone()),
+                screen_id: None,
+                window_id: None,
+                microphone_id: None,
+                test_pattern: false,
+            },
+        );
+        let sources = WindowsLiveSources::new(&state, "session");
+        let shown = || async {
+            // The session tries again next tick when a lock is taken.
+            for _ in 0..200 {
+                if let Some(snapshot) = sources.snapshot() {
+                    let camera = snapshot
+                        .camera
+                        .as_ref()
+                        .and_then(|camera| camera.source_key())
+                        .map(|key| key.id.clone());
+                    let scenes = snapshot
+                        .edit
+                        .scenes()
+                        .map(crate::compositor::scene_camera_id)
+                        .collect::<Vec<_>>();
+                    return (camera, scenes);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("the session never read its sources");
+        };
+        assert_eq!(shown().await, (Some(first.clone()), vec![Some(first); 2]));
+        crate::camera_cut::cut_to_camera(&state, &second)
+            .await
+            .unwrap();
+        assert_eq!(shown().await, (Some(second.clone()), vec![Some(second); 2]));
+        crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
     /// #1067: the coordinator lists a session only after its muxer runs, so

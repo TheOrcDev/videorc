@@ -44,6 +44,7 @@ mod buddy_pet_store;
 mod buddy_sprite;
 mod camera_background;
 mod camera_capture;
+mod camera_cut;
 #[cfg(target_os = "macos")]
 mod camera_effect_metal;
 mod camera_fixture;
@@ -6659,6 +6660,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "preview.camera.stop"
         // Plan 279 M2b: admits the ready cameras' opens, never waits for them.
         | "cameras.ready.set"
+        // Plan 279 M3: the hot cut.
+        | "compositor.cameraCut"
         | "preview.screen.start"
         | "preview.screen.stop"
         | "audio.meter.sample"
@@ -16307,6 +16310,36 @@ async fn handle_text_message_with_role(
                 }
             }
         }
+        "compositor.cameraCut" => {
+            match serde_json::from_value::<videorc_protocol::cameras::CameraCutParams>(
+                command.params,
+            ) {
+                Ok(params) => {
+                    if let Err(refused) = recording::ensure_scene_can_change(state).await {
+                        return ServerResponse::error(
+                            command.id,
+                            recording::SCENE_CHANGE_REFUSED_CODE,
+                            refused.to_string(),
+                        );
+                    }
+                    match camera_cut::cut_to_camera(state, &params.camera_id).await {
+                        Ok(result) => ServerResponse::ok(command.id, result),
+                        Err(refusal) => ServerResponse::error(
+                            command.id,
+                            refusal.code(),
+                            format!(
+                                "The cut to {} was refused: {}.",
+                                params.camera_id,
+                                refusal.code()
+                            ),
+                        ),
+                    }
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         "cameras.status" => {
             ServerResponse::ok(command.id, camera_pool::cameras_status(state).await)
         }
@@ -25499,6 +25532,10 @@ mod tests {
                 json!({ "intentId": 94, "sources": window, "layout": layout_json }),
             ),
             (
+                "compositor.cameraCut",
+                json!({ "cameraId": "camera:avfoundation-native:camera-2" }),
+            ),
+            (
                 "scene.source.visibility.update",
                 json!({ "sourceId": "source:camera", "visible": false }),
             ),
@@ -25540,7 +25577,7 @@ mod tests {
             session.replay_only = ring;
             session.set_accepts_live_scene_edits_for_test(!ring);
             *state.recording.lock().await = Some(session);
-            for (method, params) in &changes[4..] {
+            for (method, params) in &changes[5..] {
                 let text = json!({ "id": method, "method": method, "params": params }).to_string();
                 let response =
                     handle_text_message_with_role(&state, &text, BackendRole::Renderer).await;
