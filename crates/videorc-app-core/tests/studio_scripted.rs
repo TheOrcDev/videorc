@@ -51,6 +51,8 @@ struct Script {
     settings_set_fails: bool,
     /// #3115 review: the next this many `ui.settings.get` calls fail.
     settings_get_failures: u32,
+    /// `performance.check.run`'s answer (none: not connected).
+    performance_run: Option<Value>,
     /// `performance.check.get`'s answer (none: not connected).
     performance_get: Option<Value>,
     /// Every `ui.settings.set` the Studio sent, in order.
@@ -596,9 +598,16 @@ impl StudioBackend for Scripted {
     ) -> Result<Value, RpcError> {
         // Counted only when scripted, so the bootstrap's call list stays
         // what every other test expects.
-        let answer = self.script.lock().unwrap().performance_get.clone();
-        match (method, answer) {
-            ("performance.check.get", Some(state)) => {
+        let answer = {
+            let script = self.script.lock().unwrap();
+            match method {
+                "performance.check.get" => script.performance_get.clone(),
+                "performance.check.run" => script.performance_run.clone(),
+                _ => None,
+            }
+        };
+        match answer {
+            Some(state) => {
                 self.note(method);
                 Ok(state)
             }
@@ -10361,6 +10370,68 @@ async fn a_screen_only_or_camera_off_scene_starts_no_camera_at_launch() {
     studio.handle_event(ready()).await;
     sent_times(&backend, "preview.screen.start", 1).await;
     sent_times(&backend, "preview.camera.start", 0).await;
+}
+
+/// #3418: first-run setup starts a performance check as it closes, which
+/// holds the launch's captures. A Record pressed during it opens the scene's
+/// camera itself, before the session: the backend refuses a camera that has
+/// no picture, and its admission waits only for a start that came first.
+#[tokio::test]
+async fn a_record_during_the_launch_check_opens_the_camera_first() {
+    let (backend, studio, workspace) = launch_studio(screen_and_camera()).await;
+    backend.with(|script| {
+        script.performance_run = Some(json!({ "running": true, "stale": false }));
+    });
+    studio.handle_event(ready()).await;
+    studio
+        .run_performance_check(videorc_protocol::PerformanceCheckRunParams {
+            ceiling_width: 1920,
+            ceiling_height: 1080,
+            ceiling_fps: 30,
+            separate_source_recordings: false,
+        })
+        .await
+        .expect("the check runs");
+    workspace.send(true).unwrap();
+    sent_times(&backend, "preview.camera.start", 0).await;
+
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let calls = backend.calls();
+    let at = |method: &str| calls.iter().position(|call| call == method);
+    assert!(
+        at("preview.camera.start").expect("the camera opens") < at("session.start").unwrap(),
+        "{calls:?}"
+    );
+    assert_eq!(backend.count("preview.camera.start"), 1);
+    let script = backend.script.lock().unwrap();
+    let (_, params) = script.camera_requests.last().unwrap();
+    assert_eq!(params["sources"]["cameraId"], "camera:1");
+}
+
+/// A Record touches no camera that already reported (one that failed is
+/// refused as before, not tried again), and none its scene doesn't show.
+#[tokio::test]
+async fn a_record_leaves_a_reported_or_unseen_camera_alone() {
+    for state in ["live", "starting", "failed", "disconnected"] {
+        let (backend, studio) = scenes_studio(screen_and_camera()).await;
+        studio
+            .handle_event(BackendEvent::Untyped {
+                event: "preview.camera.status".to_string(),
+                payload: json!({ "state": state, "cameraId": "camera:1" }),
+            })
+            .await;
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
+        assert_eq!(backend.count("preview.camera.start"), 0, "{state}");
+    }
+
+    for preset in ["screen-only", "vertical-screen-only"] {
+        let mut config = capture_config_with_camera();
+        config["layout"] = json!({ "layoutPreset": preset });
+        let (backend, studio) = scenes_studio(config).await;
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
+        assert_eq!(backend.count("preview.camera.start"), 0, "{preset}");
+        assert_eq!(backend.count("preview.camera.stop"), 0, "{preset}");
+    }
 }
 
 #[tokio::test]

@@ -349,6 +349,37 @@ impl<B: StudioBackend> Studio<B> {
         self.start_picked_screen_capture().await;
     }
 
+    /// Before `session.start` (#3418): opens the camera the session shows
+    /// when nothing has opened it yet. The launch start waits for a scene to
+    /// be committed, and a performance check or a pending start holds that,
+    /// so a Record during the check (it runs as setup closes) met a camera
+    /// nobody had opened and was refused for having no frames.
+    ///
+    /// Sent ahead of the start, the backend's admission waits for the camera
+    /// to come live or fail (`source_transition_fence`) before it opens the
+    /// microphone. A camera that already reported, a failed one included, is
+    /// left alone.
+    pub(super) async fn open_session_camera(&self, params: &videorc_protocol::StartSessionParams) {
+        let Some(camera_id) = session_camera(params) else {
+            return;
+        };
+        // A launch or a pick already on its way to it goes first.
+        let _one_at_a_time = self.camera_pick_lock.lock().await;
+        let reported = self
+            .telemetry
+            .borrow()
+            .preview_camera
+            .as_ref()
+            .is_some_and(|status| status["cameraId"] == camera_id);
+        if reported {
+            return;
+        }
+        self.config.logger.info(
+            "[session-start] the scene's camera is not open yet; opening it before the start",
+        );
+        self.sync_camera_capture().await;
+    }
+
     /// Electron's `ensureNativePreviewCamera` after an idle Camera pick.
     /// Reloading the idle scene does not start capture. Off stops it;
     /// screen-only leaves retirement to the layout transaction's grace.
@@ -357,6 +388,12 @@ impl<B: StudioBackend> Studio<B> {
         if self.session_owns_transport() {
             return;
         }
+        self.sync_camera_capture().await;
+    }
+
+    /// The working camera's start, or its stop when there is none,
+    /// `camera_pick_lock` in hand.
+    async fn sync_camera_capture(&self) {
         let previous = self.telemetry.borrow().preview_camera.clone();
         let (pid, method, params) = {
             let inner = self.lock();
@@ -1187,6 +1224,25 @@ impl<B: StudioBackend> Studio<B> {
             ));
         }
     }
+}
+
+/// The camera whose picture a session's own scene shows; without a scene, the
+/// one its layout does.
+fn session_camera(params: &videorc_protocol::StartSessionParams) -> Option<&str> {
+    let camera_id = params
+        .sources
+        .camera_id
+        .as_deref()
+        .filter(|id| !id.is_empty())?;
+    let shown = match &params.scene {
+        Some(scene) => scene.sources.iter().any(|source| {
+            source.kind == videorc_protocol::SceneSourceKind::Camera
+                && source.visible
+                && source.device_id.is_some()
+        }),
+        None => super::preview_scene::layout_preset_needs_camera(&params.layout.layout_preset),
+    };
+    shown.then_some(camera_id)
 }
 
 /// The device a pick names and the words for "Preparing …".

@@ -3360,6 +3360,7 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.prepare_session_capture(&params.sources, &params.output.video)
             .await;
+        self.open_session_camera(&params).await;
         // Plan 255 D15: no await between this check and the request, so
         // what it reads is what goes live. A cloud resume picks up a show
         // already live: no Go Live to ask in. Refused quietly: the caller
