@@ -15477,20 +15477,22 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     suppressCaptionsForSession,
     wsStatus
   ])
-  const captionsConnected = Boolean(client) && wsStatus === 'connected'
-  const captionsStopOverdue =
-    useCaptionsStop({
-      wanted:
-        decideCaptionsRuntimeIntent({
-          persistedEnabled: captureConfig.captions.enabled,
-          suppressForSession: suppressCaptionsForSession,
-          captureActive: captionsCaptureActive,
-          status: captionsStatus,
-          startAttempted: false
-        }) === 'stop',
-      canAsk: captionsConnected && !captionsCommandPending,
-      stop: stopCaptions
-    }) && captionsConnected
+  // Out of touch, what the backend does isn't known: the next connection
+  // starts over and asks at once.
+  const captionsStopOverdue = useCaptionsStop({
+    wanted:
+      Boolean(client) &&
+      wsStatus === 'connected' &&
+      decideCaptionsRuntimeIntent({
+        persistedEnabled: captureConfig.captions.enabled,
+        suppressForSession: suppressCaptionsForSession,
+        captureActive: captionsCaptureActive,
+        status: captionsStatus,
+        startAttempted: false
+      }) === 'stop',
+    canAsk: !captionsCommandPending,
+    stop: stopCaptions
+  })
 
   // A Go Live override survives confirmation and startup, then clears as soon
   // as that attempted session returns to idle. Persisted consent never changes.

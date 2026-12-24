@@ -332,15 +332,15 @@ impl CaptionsFeed {
             self.start_attempted,
         );
         let can_ask = connected && !self.pending();
+        // Out of touch, what the backend does isn't known: the next
+        // connection starts over and asks at once.
         let stop = self.stop.step(
-            intent == RuntimeIntent::Stop,
+            connected && intent == RuntimeIntent::Stop,
             can_ask,
             cx.background_executor().now(),
         );
-        // Out of touch, what the backend does isn't known.
-        let overdue = connected && stop.overdue;
-        if self.stop_overdue != overdue {
-            self.stop_overdue = overdue;
+        if self.stop_overdue != stop.overdue {
+            self.stop_overdue = stop.overdue;
             cx.notify();
         }
         self.stop_timer = stop.again_in.map(|wait| {
@@ -423,6 +423,13 @@ impl CaptionsFeed {
             let result = job.await;
             let _ = entity.update(cx, |this, cx| {
                 this.pending = this.pending.saturating_sub(1);
+                // The answer is the status too, should its event be lost.
+                if method == methods::STOP
+                    && let Ok(Ok(answer)) = &result
+                    && answer["state"].is_string()
+                {
+                    this.studio.apply_captions_status(answer.clone());
+                }
                 if method == methods::START {
                     this.start_error = match result {
                         Ok(Ok(answer)) => {
@@ -523,7 +530,7 @@ mod tests {
     }
 
     /// A backend that captions and refuses the first `refusals` stops, then
-    /// stops as the real one does: the idle status goes out, then the answer.
+    /// stops. Its `captions.status` event is lost: the answer must do.
     mod refusing_backend {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -593,8 +600,6 @@ mod tests {
                     }
                     "captions.stop" => {
                         status = json!({ "state": "idle", "desiredEnabled": false });
-                        let event = json!({ "event": "captions.status", "payload": status });
-                        let _ = sink.send(Message::text(event.to_string())).await;
                         Ok(status.clone())
                     }
                     "captions.status.get" => Ok(status.clone()),

@@ -175,9 +175,9 @@ export interface CaptionsStopStep {
 export function captionsStopStep(
   requests: CaptionsStopRequests,
   input: {
-    /** `decideCaptionsRuntimeIntent` says stop. */
+    /** Connected, and `decideCaptionsRuntimeIntent` says stop. */
     wanted: boolean
-    /** Connected, and no caption request is on its way. */
+    /** No caption request is on its way. */
     canAsk: boolean
     nowMs: number
   }
@@ -188,7 +188,7 @@ export function captionsStopStep(
   const sinceMs = requests.sinceMs ?? input.nowMs
   const ask = input.canAsk && (requests.askedMs === undefined || left(requests.askedMs) === 0)
   const askedMs = ask ? input.nowMs : requests.askedMs
-  // A new connection or an answer steps again on its own.
+  // An answer steps again on its own.
   const waits = [left(sinceMs), askedMs === undefined ? 0 : left(askedMs)].filter(
     (wait) => wait > 0
   )

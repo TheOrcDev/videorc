@@ -550,7 +550,7 @@ pub struct StopRequests {
 }
 
 impl StopRequests {
-    /// `wanted`: [`runtime_intent`] says Stop. `can_ask`: connected, and no
+    /// `wanted`: connected, and [`runtime_intent`] says Stop. `can_ask`: no
     /// caption request is on its way.
     pub fn step(&mut self, wanted: bool, can_ask: bool, now: Instant) -> StopStep {
         if !wanted {
@@ -566,7 +566,7 @@ impl StopRequests {
         StopStep {
             ask,
             overdue: overdue_in.is_zero(),
-            // A new connection or an answer steps again on its own.
+            // An answer steps again on its own.
             again_in: [Some(overdue_in), self.asked.map(left)]
                 .into_iter()
                 .flatten()
@@ -1036,12 +1036,11 @@ mod tests {
         assert_eq!(waiting.again_in, None);
         // The request failed at last: the next one goes at once.
         assert!(stop.step(true, true, start + STOP_RETRY * 30).ask);
-        // Not connected: nothing to ask, and nothing polls.
-        let mut offline = StopRequests::default();
-        assert!(!offline.step(true, false, start).ask);
-        let later = offline.step(true, false, start + STOP_RETRY);
-        assert!(!later.ask);
-        assert_eq!(later.again_in, None);
+        // A lost connection starts over: the next one asks at once, and is
+        // overdue a second later, not on its first look.
+        stop.step(false, false, start + STOP_RETRY * 40);
+        let back = stop.step(true, true, start + STOP_RETRY * 50);
+        assert!(back.ask && !back.overdue);
     }
 
     #[test]
