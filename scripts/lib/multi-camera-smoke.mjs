@@ -1,0 +1,160 @@
+// Pure helpers of `pnpm smoke:multi-camera` (plan 279): which numbered
+// fixture camera a frame shows, and its frame counter.
+
+/** `NUMBERED_FIXTURE_COLOURS` in `camera_fixture.rs`; the test keeps them equal. */
+export const FIXTURE_COLOURS = Object.freeze([
+  [200, 32, 32],
+  [32, 160, 48],
+  [40, 64, 208],
+  [216, 184, 32]
+])
+const CODE_CELLS = 20
+const NUMBER_CELLS = 4
+const COUNTER_RANGE = 2 ** 16
+/** Bytes per frame of `frameReaderFilter`'s output: two rows of RGB cells. */
+export const FRAME_SAMPLE_BYTES = CODE_CELLS * 2 * 3
+
+/** `camera:avfoundation-native:` + hex(`videorc-fixture-camera-N`). */
+export function numberedFixtureCameraId(number) {
+  return `camera:avfoundation-native:${Buffer.from(`videorc-fixture-camera-${number}`).toString('hex')}`
+}
+
+/**
+ * Two rows of 20 pixels per frame, RGB: the plain colour above the centre,
+ * then the code strip's cells. For a frame the camera fills.
+ */
+export function frameReaderFilter() {
+  return (
+    '[0:v]split[a][b];' +
+    `[a]crop=iw/2:ih/4:iw/4:ih/8,scale=${CODE_CELLS}:1:flags=area,setsar=1[c];` +
+    `[b]crop=iw/2:ih/40:iw/4:ih*0.6125,scale=${CODE_CELLS}:1:flags=area,setsar=1[s];` +
+    '[c][s]vstack,format=rgb24[out]'
+  )
+}
+
+/** What a frame shows: a fixture camera's number, or null for anything else. */
+export function cameraInColour([red, green, blue], tolerance = 40) {
+  const index = FIXTURE_COLOURS.findIndex(
+    (colour) =>
+      Math.abs(colour[0] - red) <= tolerance &&
+      Math.abs(colour[1] - green) <= tolerance &&
+      Math.abs(colour[2] - blue) <= tolerance
+  )
+  return index < 0 ? null : index + 1
+}
+
+/** Every frame of `frameReaderFilter`'s bytes: `{ camera, counter }`. */
+export function readFrames(bytes) {
+  if (bytes.length % FRAME_SAMPLE_BYTES !== 0) {
+    throw new Error(`${bytes.length} bytes is not a whole number of frame samples.`)
+  }
+  const frames = []
+  for (let at = 0; at < bytes.length; at += FRAME_SAMPLE_BYTES) {
+    const middle = at + (CODE_CELLS / 2) * 3
+    const camera = cameraInColour([bytes[middle], bytes[middle + 1], bytes[middle + 2]])
+    const cells = Array.from({ length: CODE_CELLS }, (_, cell) => {
+      const pixel = at + (CODE_CELLS + cell) * 3
+      return bytes[pixel] + bytes[pixel + 1] + bytes[pixel + 2] > 384
+    })
+    const named = cells.slice(0, NUMBER_CELLS).indexOf(true) + 1
+    frames.push({
+      camera,
+      // The strip names the camera too: a counter from another one is noise.
+      counter:
+        camera !== null && named === camera
+          ? cells.slice(NUMBER_CELLS).reduce((count, bit) => count * 2 + Number(bit), 0)
+          : null
+    })
+  }
+  return frames
+}
+
+/** Runs of equal cameras: `{ camera, start, frames }`. */
+export function cameraRuns(frames) {
+  const runs = []
+  for (const [index, { camera }] of frames.entries()) {
+    const last = runs.at(-1)
+    if (last?.camera === camera) last.frames += 1
+    else runs.push({ camera, start: index, frames: 1 })
+  }
+  return runs
+}
+
+/** Frames a camera's own counter moved between two of its frames. */
+export function counterDistance(before, after) {
+  return (after - before + COUNTER_RANGE) % COUNTER_RANGE
+}
+
+/**
+ * The pool step's recording: camera `onAir`, a scene without a camera, the
+ * camera again. Returns what is wrong, and the camera's gap in its own frames.
+ */
+export function assessPoolRecording(frames, { onAir, fps, awaySeconds }) {
+  const failures = []
+  for (const { camera, start, frames: length } of cameraRuns(frames)) {
+    if (camera !== null && camera !== onAir) {
+      failures.push(`camera ${camera} is on the recording for ${length} frames from frame ${start}`)
+    }
+  }
+  const runs = cameraRuns(frames).filter((run) => run.camera === onAir)
+  const [first, back] = [runs.at(0), runs.at(-1)]
+  if (runs.length < 2) {
+    failures.push(`camera ${onAir} is on the recording ${runs.length} times, not before and after`)
+    return { failures, gapFrames: null }
+  }
+  const before = lastCounter(frames, first)
+  const after = firstCounter(frames, back)
+  if (before === null || after === null) {
+    failures.push('the frame counter is not readable at the switch')
+    return { failures, gapFrames: null }
+  }
+  // A restarted camera counts from 0 again: the distance would be far from
+  // the time away.
+  const gapFrames = counterDistance(before, after)
+  const expected = awaySeconds * fps
+  if (Math.abs(gapFrames - expected) > fps) {
+    failures.push(
+      `camera ${onAir} moved ${gapFrames} of its own frames while ${awaySeconds.toFixed(1)} s off air, expected about ${Math.round(expected)}: it restarted or stalled`
+    )
+  }
+  return { failures, gapFrames }
+}
+
+export function firstCounter(frames, run) {
+  return (
+    frames.slice(run.start, run.start + run.frames).find((frame) => frame.counter !== null)
+      ?.counter ?? null
+  )
+}
+
+export function lastCounter(frames, run) {
+  return (
+    frames.slice(run.start, run.start + run.frames).findLast((frame) => frame.counter !== null)
+      ?.counter ?? null
+  )
+}
+
+/**
+ * `cameras.status` and its events: every camera reached running, never left it
+ * after that, and delivers its rate within `tolerance`.
+ */
+export function assessReadyCameras(statuses, { cameraIds, fps, tolerance = 0.1 }) {
+  const failures = []
+  for (const cameraId of cameraIds) {
+    const seen = statuses
+      .map((status) => status.cameras.find((camera) => camera.cameraId === cameraId))
+      .filter(Boolean)
+    const first = seen.findIndex((camera) => camera.state === 'running')
+    if (first < 0) {
+      failures.push(`${cameraId} never ran: ${JSON.stringify(seen.at(-1) ?? null)}`)
+      continue
+    }
+    const left = seen.slice(first).find((camera) => camera.state !== 'running')
+    if (left) failures.push(`${cameraId} left running: ${JSON.stringify(left)}`)
+    const rate = seen.at(-1).mode?.fps
+    if (!(Math.abs(rate - fps) <= Math.max(1, fps * tolerance))) {
+      failures.push(`${cameraId} runs at ${rate} fps, expected ${fps}`)
+    }
+  }
+  return failures
+}

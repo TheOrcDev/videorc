@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+
+import {
+  FIXTURE_COLOURS,
+  assessPoolRecording,
+  assessReadyCameras,
+  cameraInColour,
+  cameraRuns,
+  counterDistance,
+  numberedFixtureCameraId,
+  readFrames
+} from './multi-camera-smoke.mjs'
+import { isFixtureDeviceId } from './smoke-fixture-devices.mjs'
+
+const frame = (camera, counter) => ({ camera, counter })
+const sample = (camera, counter) => {
+  const colour = camera ? FIXTURE_COLOURS[camera - 1] : [0, 0, 0]
+  const cells = Array.from({ length: 20 }, (_, cell) =>
+    (cell < 4 ? cell + 1 === camera : (counter >> (19 - cell)) & 1) ? 235 : 16
+  )
+  return Buffer.from([
+    ...Array.from({ length: 20 }, () => colour).flat(),
+    ...cells.flatMap((cell) => [cell, cell, cell])
+  ])
+}
+
+test('the colours are the ones the backend draws', () => {
+  const source = readFileSync(
+    new URL('../../crates/videorc-backend/src/camera_fixture.rs', import.meta.url),
+    'utf8'
+  )
+  const block = /NUMBERED_FIXTURE_COLOURS[^=]*=\s*(\[\[[\s\S]*?\]\]);/.exec(source)?.[1]
+  assert.deepEqual(JSON.parse(block.replace(/,\s*\]/g, ']')), FIXTURE_COLOURS)
+})
+
+test('numbered fixtures are fixtures to every smoke', () => {
+  for (const number of [1, 2, 3, 4]) assert.ok(isFixtureDeviceId(numberedFixtureCameraId(number)))
+  assert.ok(!isFixtureDeviceId(numberedFixtureCameraId(5)))
+})
+
+test('a frame says which camera it is and which of its frames', () => {
+  const frames = readFrames(Buffer.concat([sample(1, 5), sample(3, 40_001), sample(null, 0)]))
+  assert.deepEqual(frames, [frame(1, 5), frame(3, 40_001), frame(null, null)])
+  assert.equal(cameraInColour([215, 50, 20]), 1)
+  assert.equal(cameraInColour([128, 128, 128]), null)
+  assert.equal(counterDistance(65_530, 4), 10)
+  assert.deepEqual(cameraRuns(frames.slice(0, 1).concat(frames.slice(0, 1))), [
+    { camera: 1, start: 0, frames: 2 }
+  ])
+})
+
+test('the pool recording: one camera only, and it kept running while off air', () => {
+  const count = (camera, from, length) =>
+    Array.from({ length }, (_, index) => frame(camera, camera ? from + index : null))
+  const options = { onAir: 1, fps: 30, awaySeconds: 3 }
+  const good = [...count(1, 0, 60), ...count(null, 0, 90), ...count(1, 150, 60)]
+  assert.deepEqual(assessPoolRecording(good, options), { failures: [], gapFrames: 91 })
+  const restarted = [...count(1, 100, 60), ...count(null, 0, 90), ...count(1, 0, 60)]
+  assert.match(assessPoolRecording(restarted, options).failures[0], /restarted or stalled/)
+  const leaked = [...count(1, 0, 60), ...count(2, 0, 1), ...count(1, 61, 60)]
+  assert.match(assessPoolRecording(leaked, options).failures[0], /camera 2 is on the recording/)
+})
+
+test('a ready camera runs, stays running and keeps its rate', () => {
+  const status = (state, fps) => ({ cameras: [{ cameraId: 'a', state, mode: { fps } }] })
+  const options = { cameraIds: ['a'], fps: 30 }
+  assert.deepEqual(
+    assessReadyCameras([status('starting'), status('running', 30), status('running', 29)], options),
+    []
+  )
+  assert.match(
+    assessReadyCameras(
+      [status('running', 30), status('starting'), status('running', 30)],
+      options
+    )[0],
+    /left running/
+  )
+  assert.match(assessReadyCameras([status('running', 20)], options)[0], /runs at 20 fps/)
+  assert.match(assessReadyCameras([status('failed')], options)[0], /never ran/)
+})

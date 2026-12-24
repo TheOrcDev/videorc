@@ -350,6 +350,7 @@
     "smoke:banners": "node scripts/smoke-banners-app.mjs",
     "smoke:html-overlay": "node scripts/smoke-html-overlay-app.mjs",
     "smoke:srt-camera": "node scripts/smoke-srt-camera-app.mjs",
+    "smoke:multi-camera": "node scripts/smoke-multi-camera-app.mjs",
     "smoke:camera-background": "node scripts/smoke-camera-background-app.mjs",
     "smoke:camera-vision": "node scripts/with-build-slot.mjs cargo build -p videorc-backend && node scripts/smoke-camera-vision.mjs",
     "smoke:live-background": "node scripts/smoke-live-background-app.mjs",

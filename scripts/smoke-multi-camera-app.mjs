@@ -1,0 +1,240 @@
+// `pnpm smoke:multi-camera` (plan 279): several cameras open at once, through
+// the debug app with an isolated profile and the numbered fixture cameras.
+//
+//   --pool  (M2b) four cameras ready, camera 1 on air, one recording with a
+//           scene without a camera in the middle. The recording shows only
+//           camera 1's colour, camera 1's own frame counter ran on while it
+//           was off air (it never restarted), and every camera kept running
+//           at its rate.
+//
+// Without a flag it runs every step. Fixture cameras only: it never opens a
+// real one, and nothing goes live.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+
+import { launchDevApp } from './lib/app-launcher.mjs'
+import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
+import {
+  assessPoolRecording,
+  assessReadyCameras,
+  frameReaderFilter,
+  numberedFixtureCameraId,
+  readFrames
+} from './lib/multi-camera-smoke.mjs'
+import { analyzeRecording } from './lib/recording-analyzer.mjs'
+import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
+import { connectBackend, request } from './smoke-recording-session.mjs'
+
+const STEPS = { pool: poolStep }
+const { values: flags } = parseArgs({
+  options: Object.fromEntries(Object.keys(STEPS).map((name) => [name, { type: 'boolean' }]))
+})
+const steps = Object.keys(flags).length > 0 ? Object.keys(flags) : Object.keys(STEPS)
+
+const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 90_000)
+const ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
+const ffprobePath = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
+const outputDirectory = resolve(
+  process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? join(tmpdir(), `videorc-multi-camera-smoke-${Date.now()}`)
+)
+const userDataDir = mkdtempSync(join(tmpdir(), 'videorc-multi-camera-smoke-user-data-'))
+const video = { preset: 'custom', width: 1280, height: 720, fps: 30, bitrateKbps: 6000 }
+const cameraIds = [1, 2, 3, 4].map(numberedFixtureCameraId)
+const evidence = { platform: process.platform, video, steps: {} }
+mkdirSync(outputDirectory, { recursive: true })
+
+let stopApp = async () => {}
+try {
+  const launch = await launchDevApp({
+    env: {
+      VIDEORC_SMOKE_COMMAND_SERVER: '1',
+      VIDEORC_SMOKE_PREVIEW_MOTION: '1',
+      // The smoke owns the cameras: the Studio's own preview would move them.
+      VIDEORC_DISABLE_AUTO_SOURCE_PREVIEW: '1',
+      VIDEORC_FIXTURE_CAMERAS: '4',
+      VIDEORC_SMOKE_STATE_DIR: outputDirectory,
+      VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
+      VIDEORC_USER_DATA_DIR: userDataDir,
+      VIDEORC_DATABASE_PATH: join(userDataDir, 'videorc.sqlite3'),
+      VIDEORC_SECRETS_PATH: join(userDataDir, 'videorc-secrets.json')
+    },
+    timeoutMs,
+    requiredMarkers: ['backend-ready', 'preview-motion-ready'],
+    onLine: (line) => console.log(line)
+  })
+  stopApp = launch.stop
+  const ws = await connectBackend(launch.connections['backend-ready'], timeoutMs)
+  const app = {
+    ws,
+    smoke: launch.connections['preview-motion-ready'],
+    call: (method, params) => request(ws, timeoutMs, method, params)
+  }
+  const { devices } = await app.call('devices.list')
+  for (const cameraId of cameraIds) {
+    assert(
+      devices.some((device) => device.id === cameraId && device.status === 'available'),
+      `${cameraId} is not listed: this needs a debug build with VIDEORC_FIXTURE_CAMERAS`
+    )
+  }
+  for (const name of steps) {
+    console.log(`[multi-camera] ${name}`)
+    evidence.steps[name] = await STEPS[name](app)
+    console.log(`[multi-camera] ${name} PASS ${JSON.stringify(evidence.steps[name])}`)
+  }
+} finally {
+  writeFileSync(join(outputDirectory, 'evidence.json'), `${JSON.stringify(evidence, null, 2)}\n`)
+  await stopApp()
+}
+console.log(`Multi-camera smoke PASS (${steps.join(', ')}). Evidence: ${outputDirectory}`)
+
+async function poolStep(app) {
+  const statuses = watchCameras(app.ws)
+  await readyCameras(app, cameraIds)
+  const session = await startSession(app, cameraIds[0])
+  await sleep(4000)
+  const awayAt = performance.now()
+  await showScene(app, cameraIds[0], 'screen-only', true)
+  await sleep(3000)
+  await showScene(app, cameraIds[0], 'camera-only', false)
+  const awaySeconds = (performance.now() - awayAt) / 1000
+  await sleep(4000)
+  statuses.push(await app.call('cameras.status'))
+  const recording = await stopSession(app, session)
+  const result = assessPoolRecording(readVideo(recording), {
+    onAir: 1,
+    fps: video.fps,
+    awaySeconds
+  })
+  const failures = [
+    ...result.failures,
+    ...assessReadyCameras(statuses, { cameraIds, fps: video.fps })
+  ]
+  assert.deepEqual(failures, [], failures.join('\n'))
+  return { recording, awaySeconds, gapFrames: result.gapFrames }
+}
+
+/** Every `cameras.status.changed` from now on. */
+function watchCameras(ws) {
+  const statuses = []
+  ws.addEventListener('message', (message) => {
+    const event = JSON.parse(message.data)
+    if (event.event === 'cameras.status.changed') statuses.push(event.payload)
+  })
+  return statuses
+}
+
+async function readyCameras(app, ids) {
+  await app.call('cameras.ready.set', {
+    cameras: ids.map((cameraId) => ({ cameraId })),
+    video,
+    ffmpegPath
+  })
+  const deadline = Date.now() + 20_000
+  for (;;) {
+    const status = await app.call('cameras.status')
+    const running = status.cameras.filter((camera) => camera.state === 'running')
+    if (running.length === ids.length) return status
+    if (Date.now() > deadline) {
+      throw new Error(`The cameras are not all running: ${JSON.stringify(status)}`)
+    }
+    await sleep(100)
+  }
+}
+
+async function startSession(app, cameraId, output = {}) {
+  await app.call('preview.camera.start', {
+    sources: sourcesFor(cameraId),
+    layout: layoutFor('camera-only'),
+    video,
+    ffmpegPath
+  })
+  const recordings = await requestSmokeCommand(
+    app.smoke,
+    'authorize-smoke-resource',
+    { path: outputDirectory, kind: 'output-directory' },
+    { timeoutMs }
+  )
+  const started = await app.call('session.start', {
+    sources: sourcesFor(cameraId),
+    layout: layoutFor('camera-only'),
+    output: {
+      recordEnabled: true,
+      streamEnabled: false,
+      outputDirectoryCapability: recordings.capabilityId,
+      video,
+      rtmp: { preset: 'custom', serverUrl: '', streamKey: '' },
+      ...output
+    }
+  })
+  assert.ok(
+    ['recording', 'streaming'].includes(started.state),
+    `session.start: ${started.state} ${started.message ?? ''}`
+  )
+  return started
+}
+
+async function stopSession(app, started) {
+  const stopped = await app.call('session.stop')
+  const recording = await resolveFinalRecordingPath({ started, stopped, timeoutMs: 60_000 })
+  const quality = await analyzeRecording(recording, {
+    ffmpegPath,
+    ffprobePath,
+    intendedFps: video.fps,
+    // The session records no microphone: its track is silent by design.
+    microphoneAvailable: false
+  })
+  assert.ok(quality.verdict.pass, `the analyzer: ${quality.verdict.failures.join('; ')}`)
+  return recording
+}
+
+function showScene(app, cameraId, layoutPreset, testPattern) {
+  return app.call('scene.layout.apply_live', {
+    sources: { ...sourcesFor(cameraId), testPattern },
+    layout: layoutFor(layoutPreset),
+    video
+  })
+}
+
+function readVideo(path) {
+  const decoded = spawnSync(
+    ffmpegPath,
+    ['-hide_banner', '-loglevel', 'error', '-i', path].concat(
+      ['-filter_complex', frameReaderFilter(), '-map', '[out]', '-fps_mode', 'passthrough'],
+      ['-f', 'rawvideo', 'pipe:1']
+    ),
+    { maxBuffer: 256 * 1024 * 1024 }
+  )
+  assert.equal(decoded.status, 0, `ffmpeg could not read ${path}: ${decoded.stderr}`)
+  return readFrames(decoded.stdout)
+}
+
+function sourcesFor(cameraId) {
+  return { screenId: null, windowId: null, cameraId, microphoneId: null, testPattern: false }
+}
+
+function layoutFor(layoutPreset) {
+  return {
+    layoutPreset,
+    cameraTransformMode: 'preset',
+    cameraTransform: null,
+    cameraCorner: 'bottom-right',
+    cameraSize: 'medium',
+    cameraShape: 'rectangle',
+    cameraMargin: 32,
+    cameraFit: 'fill',
+    cameraMirror: false,
+    cameraZoom: 100,
+    cameraOffsetX: 0,
+    cameraOffsetY: 0,
+    sideBySideSplit: '70-30',
+    sideBySideCameraSide: 'right'
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms))
+}

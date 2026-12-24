@@ -45,6 +45,7 @@ fn inputs(snapshot: Option<&CompositorSceneSnapshot>) -> CompositorRenderInputs<
         active_image_source: None,
         background_image_source: None,
         camera_frame: None,
+        cameras: CameraBinding::default(),
         screen_frame: None,
         caption_overlay: None,
         highlight_overlay: None,
@@ -2868,4 +2869,62 @@ async fn a_live_frame_not_covered_yet_is_never_drawn_while_hidden() {
     publish(&state, &mut sources, &mut cache).await;
     assert!(sources.last_screen_frame.is_some(), "the still is on air");
     assert!(middle_row_step(&latest_bytes(&state).await, 64, 36) < 40);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_camera_that_is_only_ready_is_never_read_by_the_picture() {
+    // Plan 279 M2b, D2: a standby camera costs capture and decode, no upload.
+    use crate::camera_fixture::numbered_fixture_device_id;
+    use videorc_protocol::cameras::{CamerasReadySetParams, PoolCameraState, ReadyCamera};
+    let state = state();
+    let cameras = [1, 2].map(numbered_fixture_device_id);
+    crate::camera_pool::set_ready_cameras(
+        &state,
+        CamerasReadySetParams {
+            cameras: cameras
+                .iter()
+                .map(|camera_id| ReadyCamera {
+                    camera_id: camera_id.clone(),
+                    background: None,
+                    mirror: false,
+                })
+                .collect(),
+            video: crate::protocol::VideoSettings {
+                width: 64,
+                height: 36,
+                ..video()
+            },
+            ffmpeg_path: Some("ffmpeg".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    for attempt in 0.. {
+        let status = crate::camera_pool::cameras_status(&state).await;
+        let running = |camera: &videorc_protocol::cameras::PoolCameraStatus| {
+            camera.state == PoolCameraState::Running
+        };
+        if status.cameras.iter().all(running) {
+            break;
+        }
+        assert!(attempt < 200, "the cameras never ran: {status:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let shown = SourceKey::camera(cameras[1].clone());
+    let mut scene = snapshot(SceneSourceKind::Camera);
+    scene.scene.as_mut().unwrap().sources[0].device_id = Some(shown.id.clone());
+    state.compositor.lock().await.scene = Some(scene);
+
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    for _ in 0..5 {
+        publish(&state, &mut sources, &mut cache).await;
+        let read = sources
+            .camera
+            .as_ref()
+            .and_then(|camera| camera.source_key());
+        assert_eq!(read, Some(&shown), "the scene's camera is the one read");
+        assert!(sources.other_cameras.is_empty(), "and no other one");
+    }
+    crate::preview_camera::shutdown_preview_camera(&state).await;
 }

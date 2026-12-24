@@ -309,6 +309,7 @@ impl Case {
                 active_image_source: None,
                 background_image_source: self.background.then_some(&grey),
                 camera_frame: Some(&camera),
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen),
                 caption_overlay: None,
                 highlight_overlay: None,
