@@ -185,10 +185,8 @@ try {
     outputDir: join(tmpdir(), `videorc-fixture-apps-${fixtureSourceHash}`)
   })
   log(`fixture apps in ${fixtures.outputDir}`)
-  // Beta sits above Alpha's motion strip, never over it: both strips stay
-  // visible, so neither window goes still on screen.
-  const alpha = await launchFixture(fixtures.apps.alpha, { x: 40, y: 40 })
-  let beta = await launchFixture(fixtures.apps.beta, { x: 200, y: 230 })
+  const alpha = await launchFixture(fixtures.apps.alpha)
+  let beta = await launchFixture(fixtures.apps.beta)
   log(
     `fixtures: alpha window ${alpha.windowId} (pid ${alpha.pid}), beta window ${beta.windowId} (pid ${beta.pid})`
   )
@@ -1211,7 +1209,7 @@ try {
           `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(targets.beta.sceneId)})`
         )
     const afterRefusal = await renderer.state()
-    beta = await launchFixture(fixtures.apps.beta, { x: 200, y: 230 })
+    beta = await launchFixture(fixtures.apps.beta)
     targets.beta.fixture = beta
     fixtureProcesses.splice(
       fixtureProcesses.findIndex((entry) => entry.windowId === windowIdBefore),
@@ -1537,7 +1535,10 @@ try {
         outputs[name] = {
           ok: false,
           failures: [
-            'no white flash frame found; the file cannot be aligned to the hide and show presses'
+            `no white flash frame found in ${analysis.features.length} frames; the file cannot be aligned to the hide and show presses` +
+              (name === 'screenFile' && shedEvent
+                ? ` (separate files shed under load, plan 200 D1, ${hideAtMs - shedEvent.atMs} ms before the hide)`
+                : '')
           ],
           file,
           frameCount: analysis.features.length
@@ -2671,10 +2672,27 @@ async function waitForEvent(predicate, description, waitMs) {
 // ---------------------------------------------------------------------------
 // Fixtures and the RTMP sink
 
-async function launchFixture(app, placement) {
-  const fixture = await launchFixtureApp(app, { ...placement, width: 1280, height: 720 })
-  fixtureProcesses.push(fixture)
-  return fixture
+/**
+ * 16:9, so a full window fills the picture: the layout, the content clock and
+ * the frost are all read by where they are in it. AppKit gives a window that
+ * doesn't fit the screen another shape (a hosted Mac's is about 1024x768), so
+ * the smaller size is for those. Beta sits above Alpha's motion strip, never
+ * over it: both strips stay visible, so neither window goes still on screen.
+ */
+async function launchFixture(app) {
+  for (const { width, height, ...places } of [
+    { width: 1280, height: 720, alpha: { x: 40, y: 40 }, beta: { x: 200, y: 230 } },
+    { width: 960, height: 540, alpha: { x: 20, y: 100 }, beta: { x: 50, y: 190 } }
+  ]) {
+    const fixture = await launchFixtureApp(app, { ...places[app.key], width, height })
+    fixtureProcesses.push(fixture)
+    if (fixture.frame?.width === width && fixture.frame.height === height) return fixture
+    log(
+      `${app.name} asked for ${width}x${height} and got ${fixture.frame?.width}x${fixture.frame?.height}`
+    )
+    await stopFixtureApp(fixture)
+  }
+  fail(`${app.name} fits this screen at neither size; its pictures can't be judged`)
 }
 
 function fixtureByKey(key) {
