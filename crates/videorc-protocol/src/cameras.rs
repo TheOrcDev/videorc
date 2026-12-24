@@ -1,5 +1,5 @@
-//! Plan 279 M2b and M3: Ready cameras (several cameras open at once, one on
-//! air) and the hot cut between them.
+//! Plan 279 M2b, M3 and M5: Ready cameras (several cameras open at once), the
+//! hot cut between them, and scenes that show more than one.
 //!
 //! Methods:
 //! - `cameras.ready.set` ([`CamerasReadySetParams`]) answers [`CamerasStatus`].
@@ -16,8 +16,16 @@
 //! is no newer frame, 404 when that camera is not open. Ask only while the
 //! strip is on screen.
 //!
-//! A scene needs nothing of its own here: the layout it sends names its camera
-//! in `sources.cameraId`, and a ready one is taken as it runs.
+//! A scene needs no method of its own: the layout it sends names its main
+//! camera in `sources.cameraId`, and a ready one is taken as it runs.
+//!
+//! A scene with more cameras names the others in `sources.cameras`. They must
+//! be in the ready list: a scene opens only its main camera. One that is not
+//! running is left out of the picture, the scene change goes through, and its
+//! status says why with `onStream: false`; send the scene again once it runs.
+//! The main box is always [`MAIN_CAMERA_SOURCE_ID`], another camera's is
+//! [`other_camera_source_id`]. A cut changes what the main box shows and
+//! renames nothing.
 //!
 //! Event: `cameras.status.changed` carries a whole [`CamerasStatus`], sent when
 //! something in it changed and at most about once a second for rates.
@@ -27,7 +35,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CameraBackground, VideoSettings};
+use crate::{
+    CameraAspect, CameraBackground, CameraFit, CameraKeyEdges, CameraLook, CameraShape,
+    LayoutSettings, VideoSettings,
+};
 
 /// One open camera's small picture, over HTTP; see the module's text.
 pub const CAMERA_PICTURE_ROUTE: &str = "/cameras/latest.bmp";
@@ -40,6 +51,131 @@ pub const MAX_READY_LOCAL_CAMERAS: usize = 4;
 pub const CAMERAS_TOO_MANY_CODE: &str = "too-many-cameras";
 /// `cameras.ready.set` naming one camera twice. Nothing changes.
 pub const CAMERAS_DUPLICATE_CODE: &str = "duplicate-camera";
+
+/// The scene source of the main camera, whichever camera it shows.
+pub const MAIN_CAMERA_SOURCE_ID: &str = "source:camera";
+
+/// The scene source of one of the scene's other cameras.
+pub fn other_camera_source_id(camera_id: &str) -> String {
+    format!("{MAIN_CAMERA_SOURCE_ID}:{camera_id}")
+}
+
+/// Cameras a scene shows beside its main one. Any after these are left out,
+/// and so is the main camera when the list names it too.
+pub const MAX_OTHER_CAMERAS: usize = 3;
+
+/// A switch into a scene with more than one camera while a Windows session
+/// runs on the media path that draws one. Nothing changes; the session has to
+/// be restarted.
+pub const TWO_CAMERAS_NEED_RESTART_CODE: &str = "two-cameras-need-restart";
+
+/// How one of the scene's other cameras is shown. Its box takes the layout's
+/// value where a field is absent; its picture never does, because a zoom, a
+/// look or a green screen set for the main camera is wrong for another one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CameraOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<CameraShape>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corner_radius_pct: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aspect: Option<CameraAspect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit: Option<CameraFit>,
+    pub mirror: bool,
+    pub zoom: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    #[serde(skip_serializing_if = "CameraLook::is_neutral")]
+    pub look: CameraLook,
+    /// The green or blue screen; absent is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<CameraKey>,
+}
+
+impl Default for CameraOptions {
+    fn default() -> Self {
+        Self {
+            shape: None,
+            corner_radius_pct: None,
+            aspect: None,
+            fit: None,
+            mirror: false,
+            zoom: crate::default_camera_zoom(),
+            offset_x: 0,
+            offset_y: 0,
+            look: CameraLook::default(),
+            key: None,
+        }
+    }
+}
+
+/// The layout's `cameraChromaKey*` fields for another camera, in their units.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CameraKey {
+    pub color: String,
+    pub similarity_pct: u32,
+    pub smoothness_pct: u32,
+    pub spill_pct: u32,
+    #[serde(skip_serializing_if = "CameraKeyEdges::is_none")]
+    pub edges: CameraKeyEdges,
+}
+
+impl Default for CameraKey {
+    fn default() -> Self {
+        Self {
+            color: crate::default_camera_chroma_key_color(),
+            similarity_pct: crate::default_camera_chroma_key_similarity_pct(),
+            smoothness_pct: crate::default_camera_chroma_key_smoothness_pct(),
+            spill_pct: crate::default_camera_chroma_key_spill_pct(),
+            edges: CameraKeyEdges::default(),
+        }
+    }
+}
+
+impl LayoutSettings {
+    /// This layout as one of the scene's other cameras reads it: the same
+    /// fields every renderer reads for the main camera, with that camera's
+    /// [`CameraOptions`] in them.
+    pub fn for_other_camera(&self, camera_id: &str) -> LayoutSettings {
+        let options = self
+            .camera_options
+            .get(camera_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut layout = self.clone();
+        if let Some(shape) = options.shape {
+            layout.camera_shape = shape;
+        }
+        if let Some(corner_radius_pct) = options.corner_radius_pct {
+            layout.camera_corner_radius_pct = corner_radius_pct;
+        }
+        if let Some(aspect) = options.aspect {
+            layout.camera_aspect = aspect;
+        }
+        if let Some(fit) = options.fit {
+            layout.camera_fit = fit;
+        }
+        layout.camera_mirror = options.mirror;
+        layout.camera_zoom = options.zoom;
+        layout.camera_offset_x = options.offset_x;
+        layout.camera_offset_y = options.offset_y;
+        layout.camera_look = options.look;
+        // The main camera's. Another camera's effect runs in its own session,
+        // from the ready list.
+        layout.camera_background = None;
+        layout.camera_chroma_key_enabled = options.key.is_some();
+        let key = options.key.unwrap_or_default();
+        layout.camera_chroma_key_color = key.color;
+        layout.camera_chroma_key_similarity_pct = key.similarity_pct;
+        layout.camera_chroma_key_smoothness_pct = key.smoothness_pct;
+        layout.camera_chroma_key_spill_pct = key.spill_pct;
+        layout.camera_chroma_key_edges = key.edges;
+        layout
+    }
+}
 
 /// One camera the creator keeps ready.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,6 +371,87 @@ impl CameraCutRefusal {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn layout() -> LayoutSettings {
+        serde_json::from_value(json!({
+            "cameraCorner": "bottom-right",
+            "cameraSize": "medium",
+            "cameraShape": "circle",
+            "cameraMargin": 24,
+            "cameraMirror": true,
+            "cameraZoom": 180,
+            "cameraChromaKeyEnabled": true
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_one_camera_scene_keeps_its_wire() {
+        let wire = serde_json::to_value(layout()).unwrap();
+        assert!(wire.get("cameraOptions").is_none());
+        let sources: crate::SourceSelection =
+            serde_json::from_value(json!({ "cameraId": "camera:a" })).unwrap();
+        assert!(sources.cameras.is_empty());
+        assert!(
+            serde_json::to_value(&sources)
+                .unwrap()
+                .get("cameras")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn another_camera_takes_the_box_of_the_layout_and_never_its_picture() {
+        let plain = layout().for_other_camera("camera:b");
+        assert_eq!(plain.camera_shape, CameraShape::Circle);
+        assert!(!plain.camera_mirror && !plain.camera_chroma_key_enabled);
+        assert_eq!(plain.camera_zoom, 100);
+
+        let mut own = layout();
+        let options = json!({
+            "shape": "rectangle",
+            "mirror": true,
+            "offsetX": -20,
+            "key": { "color": "#0000FF" }
+        });
+        own.camera_options.insert(
+            "camera:b".to_string(),
+            serde_json::from_value(options).unwrap(),
+        );
+        let other = own.for_other_camera("camera:b");
+        assert_eq!(other.camera_shape, CameraShape::Rectangle);
+        assert!(other.camera_mirror && other.camera_chroma_key_enabled);
+        assert_eq!(other.camera_offset_x, -20);
+        assert_eq!(other.camera_chroma_key_color, "#0000FF");
+        assert_eq!(other.camera_chroma_key_similarity_pct, 40);
+        // The main camera's box never reads the map.
+        assert_eq!(own.camera_shape, CameraShape::Circle);
+        assert_eq!(own.camera_zoom, 180);
+    }
+
+    #[test]
+    fn the_two_camera_presets_keep_their_wire_names() {
+        for (preset, wire, vertical) in [
+            (crate::LayoutPreset::DualSplit, "dual-split", false),
+            (crate::LayoutPreset::CameraPip, "camera-pip", false),
+            (
+                crate::LayoutPreset::VerticalDualSplit,
+                "vertical-dual-split",
+                true,
+            ),
+            (
+                crate::LayoutPreset::VerticalCameraPip,
+                "vertical-camera-pip",
+                true,
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&preset).unwrap(), wire);
+            assert!(preset.shows_two_cameras());
+            assert_eq!(preset.is_vertical(), vertical);
+        }
+        assert!(!crate::LayoutPreset::CameraOnly.shows_two_cameras());
+        assert_eq!(other_camera_source_id("camera:b"), "source:camera:camera:b");
+    }
 
     #[test]
     fn a_status_keeps_its_wire_names() {

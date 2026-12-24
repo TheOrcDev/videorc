@@ -238,6 +238,7 @@ mod tests {
     fn selection_problems_name_missing_and_unavailable_devices() {
         let mut sources = SourcesState::default();
         let selection = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:1".to_string()),
             window_id: None,
             camera_id: Some("camera:gone".to_string()),
