@@ -8,7 +8,8 @@
 
 use serde_json::{Map, Value, json};
 use videorc_protocol::cameras::{
-    CamerasStatus, PoolCameraReason, is_other_camera_source_id, other_camera_source_id,
+    CameraSyncCheckStatus, CamerasStatus, PoolCameraReason, is_other_camera_source_id,
+    other_camera_source_id,
 };
 use videorc_protocol::{
     CameraBackground, Device, DeviceKind, LayoutSettings, Scene, SourceSelection,
@@ -279,6 +280,15 @@ pub fn name_status(status: &mut CamerasStatus, own: impl Fn(&str) -> Option<Stri
                 other_camera_ids, ..
             }) => other_camera_ids.iter_mut().for_each(name),
             _ => {}
+        }
+    }
+}
+
+/// What a Sync check found, as [`name_status`].
+pub fn name_check(status: &mut CameraSyncCheckStatus, own: impl Fn(&str) -> Option<String>) {
+    for result in &mut status.cameras {
+        if let Some(own) = own(&result.camera_id) {
+            result.camera_id = own;
         }
     }
 }

@@ -24,7 +24,7 @@
 //           path drew the layouts; no switch may change it. Add
 //           VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA=1 to refuse any other path.
 //
-//   --iso   (M7, macOS and Windows) two cameras, no screen, separate files on,
+//   --iso   (M7, M12) two cameras, no screen, separate files on,
 //           one cut. Combined shows the cut; each camera's own file shows that
 //           camera from start to end, on air or not, and the Library names it.
 //   --sync  (M8) two cameras that show the same clapping hands 40 and 160 ms
@@ -62,6 +62,7 @@ import {
   framingReaderFilter,
   layoutRuns,
   numberedFixtureCameraId,
+  pictureOffset,
   readClicks,
   readFlashes,
   readFrames,
@@ -341,7 +342,7 @@ async function layoutsStep(app) {
 }
 
 async function isoStep(app) {
-  if (!['darwin', 'win32'].includes(process.platform)) {
+  if (!['darwin', 'win32', 'linux'].includes(process.platform)) {
     console.log(`[multi-camera] iso SKIP: no separate files on ${process.platform} yet`)
     return { skipped: true }
   }
@@ -362,10 +363,17 @@ async function isoStep(app) {
     fps: video.fps
   })
   const failures = combined.failures.map((failure) => `Combined: ${failure}`)
+  const offsets = []
   for (const [index, file] of files.entries()) {
     const path = file.mp4Path ?? file.outputPath
     const wrong = assessCameraFile(readVideo(path), { camera: index + 1, fps: video.fps })
     failures.push(...wrong.map((failure) => `${file.sourceLabel}: ${failure}`))
+    // Laid under Combined in an editor, the file shows the same moment.
+    const offset = pictureOffset(readTicks(recording), readTicks(path), { camera: index + 1 })
+    offsets.push(offset)
+    if (offset === null || Math.abs(offset) > 2) {
+      failures.push(`${file.sourceLabel}: it is ${offset} camera frames from Combined`)
+    }
     const quality = await analyzeRecording(path, {
       ffmpegPath,
       ffprobePath,
@@ -379,7 +387,7 @@ async function isoStep(app) {
     failures.push(`the Library names the files ${JSON.stringify(names)}`)
   }
   assert.deepEqual(failures, [], failures.join('\n'))
-  return { recording, files: files.map((file) => [file.sourceLabel, file.id]) }
+  return { recording, offsets, files: files.map((file) => [file.sourceLabel, file.id]) }
 }
 
 /** The Library's Camera rows of a take, in the cameras' order, once saved. */
@@ -627,6 +635,12 @@ function showCameras(app, cameraId, cameras, layout) {
 
 function readVideo(path) {
   return readFrames(decodeVideo(path, frameReaderFilter()))
+}
+
+/** One frame per tick from the file's start, whatever its frames' times. */
+function readTicks(path) {
+  const ticks = `[0:v]fps=${video.fps}:start_time=0[ticks];`
+  return readFrames(decodeVideo(path, ticks + frameReaderFilter().replace('[0:v]', '[ticks]')))
 }
 
 function decodeVideo(path, filter) {

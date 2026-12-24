@@ -77,6 +77,8 @@ pub enum Command {
         id: String,
         close_up: bool,
     },
+    /// Plan 279 M8: Sources, with the Sync check open.
+    CheckCameraSync,
     /// Studio's Add scene… (plan 231 D14): the Studio page opens its picker.
     AddScene,
     /// Background settings (P575): Scene opens on the camera's Background.
@@ -269,6 +271,21 @@ fn camera_cut_rows(cuts: Vec<crate::cameras::PaletteCut>, connected: bool) -> Ve
             .context("Camera")
         })
         .collect()
+}
+
+/// Plan 279 M8: with two or more ready cameras.
+fn camera_sync_row(can_check: Option<bool>) -> Option<Row> {
+    Some(
+        Row::new(
+            "camera-sync-check",
+            "Session",
+            videorc_app_core::cameras::sync_copy::CHECK_COMMAND,
+            Command::CheckCameraSync,
+            can_check?,
+        )
+        .keywords(&["camera", "lip sync", "delay", "late", "clap"])
+        .context("Sources"),
+    )
 }
 
 /// Plan 263 R4: "Turn on ring light" or "Turn off ring light", and "Ring
@@ -579,9 +596,10 @@ fn command_icon(command: &Command) -> Option<IconName> {
         // the Avatar page's glyph stands in.
         Command::AvatarTab(_) => IconName::Smiley,
         Command::SidekickTab(_) => IconName::UserSound,
-        Command::VideorcCamera(_) | Command::CameraBackground(_) | Command::CutToCamera { .. } => {
-            IconName::VideoCamera
-        }
+        Command::VideorcCamera(_)
+        | Command::CameraBackground(_)
+        | Command::CutToCamera { .. }
+        | Command::CheckCameraSync => IconName::VideoCamera,
         Command::RingLight(_) | Command::RingLightSettings => IconName::Lightbulb,
         Command::BlindSpots(_) | Command::BlindSpotsPeek | Command::BlindSpotsSettings => {
             IconName::FrameCorners
@@ -1026,6 +1044,7 @@ impl CommandPalette {
             );
         }
         rows.extend(camera_cut_rows(crate::cameras::palette_cuts(), connected));
+        rows.extend(camera_sync_row(crate::cameras::palette_sync_check()));
         // Plan 263 R4: the ring light's two rows; the toggle is off while
         // the platform can't draw it, its settings always open.
         rows.extend(ring_light_rows(crate::ring_light::palette_state()));
@@ -1636,6 +1655,10 @@ impl CommandPalette {
                     cameras.read(cx).cut(&id, close_up);
                 }
             }
+            Command::CheckCameraSync => {
+                cx.emit(Command::Page(PageId::Sources));
+                crate::cameras::sync::request_check(cx);
+            }
             Command::BlindSpots(on) => crate::blind_spots::set_on(on, cx),
             Command::BlindSpotsPeek => crate::blind_spots::peek(cx),
             Command::FocusZoom(on) => crate::focus_zoom::set_on(on, cx),
@@ -2223,6 +2246,14 @@ mod tests {
         assert_ne!(both[0].id, both[1].id);
         assert_eq!(rows[0].shortcut, None);
         assert!(rows[1].shortcut.is_some());
+    }
+
+    #[test]
+    fn the_sync_check_is_listed_only_with_cameras_to_line_up() {
+        assert!(camera_sync_row(None).is_none());
+        let row = camera_sync_row(Some(false)).unwrap();
+        assert_eq!(row.label, "Check camera sync…");
+        assert_eq!(row.command, Command::CheckCameraSync);
     }
 
     /// The settings as hydrated: `videorc.theme` (`None` the default) and

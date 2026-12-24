@@ -20,6 +20,7 @@ import {
   flashLags,
   layoutRuns,
   numberedFixtureCameraId,
+  pictureOffset,
   readClicks,
   readFlashes,
   readFrames,
@@ -223,4 +224,15 @@ test('a clap more than a frame from its click fails, early or late', () => {
   assert.equal(assessFlashLags(lags(0.04, 0.02), { fps: 30 }).length, 1)
   assert.equal(assessFlashLags(lags(0.02, -0.05), { fps: 30 }).length, 1)
   assert.equal(assessFlashLags({ 1: [0, 0], 2: [0] }, { fps: 30 }).length, 1)
+})
+
+test('a camera file is measured against Combined at the same moments', () => {
+  const run = (camera, from, length) =>
+    Array.from({ length }, (_, index) => frame(camera, (from + index) % 65_536))
+  const combined = [...run(1, 100, 30), ...run(2, 65_530, 30)]
+  const offset = (file, camera) => pictureOffset(combined, file, { camera })
+  assert.equal(offset(run(1, 100, 60), 1), 0)
+  assert.equal(offset(run(1, 97, 60), 1), -3)
+  assert.equal(offset(run(2, 65_502, 60), 2), 2)
+  assert.equal(offset(run(3, 0, 60), 3), null)
 })

@@ -710,11 +710,15 @@ impl StudioSettings {
 type Normalize = fn(Option<&Value>) -> Option<Value>;
 
 /// The settings kept by camera id that move with a camera.
-pub(crate) const PER_CAMERA_SETTINGS: [(&str, Normalize); 2] = [
+pub(crate) const PER_CAMERA_SETTINGS: [(&str, Normalize); 3] = [
     ("cameraLooks", normalize_camera_look),
     (
         crate::cameras::close_up::CLOSE_UPS_KEY,
         crate::cameras::close_up::normalize,
+    ),
+    (
+        crate::cameras::sync::SYNC_KEY,
+        crate::cameras::sync::normalize,
     ),
 ];
 

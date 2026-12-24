@@ -301,4 +301,13 @@ fn a_status_names_each_camera_once_by_the_apps_own_id() {
         status["cameras"][1]["reason"]["otherCameraIds"],
         json!([NEW, "camera:main"])
     );
+
+    let mut check: CameraSyncCheckStatus = serde_json::from_value(json!({
+        "check": 1, "phase": "done", "claps": 3,
+        "cameras": [{ "cameraId": "camera:main", "delayMs": 40 }, { "cameraId": OLD, "delayMs": 90 }],
+    }))
+    .unwrap();
+    name_check(&mut check, own);
+    let measured: Vec<_> = check.cameras.iter().map(|it| &it.camera_id).collect();
+    assert_eq!(measured, ["camera:main", NEW]);
 }

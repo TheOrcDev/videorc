@@ -251,7 +251,9 @@ export type SeparateSourceRecordingsIneligibility =
  * start before any Library row exists.
  */
 export function separateSourceRecordingsSupported(platform: string | undefined): boolean {
-  return platform === undefined || platform === 'darwin' || platform === 'win32'
+  return (
+    platform === undefined || platform === 'darwin' || platform === 'win32' || platform === 'linux'
+  )
 }
 
 /**
@@ -278,7 +280,7 @@ export function separateSourceRecordingsIneligibilityCopy(
 ): string {
   switch (reason) {
     case 'unsupported-platform':
-      return 'Works on Mac and Windows only for now. On this computer every recording is the Combined file.'
+      return "This computer can't save separate files. Every recording is the Combined file."
     case 'record-disabled':
       return 'Turn on local recording to save separate source files.'
     case 'missing-camera':

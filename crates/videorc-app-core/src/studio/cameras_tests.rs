@@ -10,8 +10,13 @@ use videorc_protocol::{
 };
 
 use super::super::StudioConfig;
+use super::super::clips_ring::ClipsCommand;
 use super::super::test_support::Silent;
 use super::*;
+use crate::cameras::sync::{
+    CHECK_CHANGED_EVENT, CHECK_START_METHOD, CameraSyncCheckStatus, CameraSyncPhase,
+};
+use crate::client::BackendEvent;
 use crate::client::methods::RemoteIntentAckParams;
 
 /// Answers the camera requests and remembers them; nothing else.
@@ -51,8 +56,12 @@ impl StudioBackend for Cameras {
     async fn session_start(&self, params: StartSessionParams) -> Result<RecordingStatus, RpcError> {
         Silent.session_start(params).await
     }
-    async fn session_stop(&self, params: SessionStopParams) -> Result<RecordingStatus, RpcError> {
-        Silent.session_stop(params).await
+    async fn session_stop(&self, _params: SessionStopParams) -> Result<RecordingStatus, RpcError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(("session.stop", Value::Null));
+        Ok(crate::studio::session::initial_status())
     }
     async fn audio_processing_update(
         &self,
@@ -84,9 +93,32 @@ impl StudioBackend for Cameras {
             SET_READY_METHOD | STATUS_METHOD => Ok(json!({
                 "revision": 1, "cameras": *self.held.lock().unwrap(),
             })),
+            CHECK_START_METHOD => Ok(json!(check(2, CameraSyncPhase::Listening))),
             _ => Err(RpcError::not_connected(method)),
         }
     }
+}
+
+fn check(number: u64, phase: CameraSyncPhase) -> CameraSyncCheckStatus {
+    CameraSyncCheckStatus {
+        check: number,
+        phase,
+        ..Default::default()
+    }
+}
+
+fn run_clips(studio: &Studio<Cameras>) {
+    let mut inner = studio.lock();
+    inner.connection = crate::studio::Connection::Connected { pid: 1 };
+    let clips = RecordingStatus {
+        state: videorc_protocol::RecordingState::Recording,
+        session_id: Some("clips".into()),
+        replay_only: true,
+        ..crate::studio::session::initial_status()
+    };
+    let _ = inner
+        .session
+        .apply_reported_status(clips, std::time::Instant::now());
 }
 
 fn studio() -> (Arc<Cameras>, Studio<Cameras>) {
@@ -988,4 +1020,131 @@ async fn a_fixed_picture_keeps_the_close_up_viewers_see() {
     assert_eq!(saved(), before);
     assert!(before.is_some());
     assert_eq!(backend.asked.lock().unwrap().len(), asked);
+}
+
+/// Plan 279 M8: what a check finds and the streamer's own trim go to the
+/// backend with the ready list, and Microphone sync follows them.
+#[tokio::test]
+async fn a_finished_sync_check_lines_the_cameras_up() {
+    use crate::cameras::sync::CameraSyncResult;
+    let (backend, studio) = studio();
+    studio.set_ready_cameras(&ids(&["a", "b"])).await.unwrap();
+    let microphone = || {
+        let snapshot = studio.snapshot();
+        let settings = &snapshot.settings;
+        super::super::camera_sync::microphone_ms(
+            &settings.studio,
+            &settings.capture_doc["sources"],
+            &[],
+        )
+    };
+    assert_eq!(microphone(), None);
+    let found = [("a", 40), ("b", 120)].map(|(id, delay_ms)| CameraSyncResult {
+        camera_id: id.into(),
+        delay_ms: Some(delay_ms),
+        miss: None,
+    });
+    studio.use_sync_results(&found).await;
+    studio.set_camera_trim("b", -20).await;
+    let sent = backend.asked.lock().unwrap().last().unwrap().1.clone();
+    let cameras: Vec<_> = sent["cameras"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|camera| (camera["delayMs"].clone(), camera["trimMs"].clone()))
+        .collect();
+    assert_eq!(
+        cameras,
+        [(json!(40), Value::Null), (json!(120), json!(-20))]
+    );
+    assert_eq!(microphone(), Some(140));
+}
+
+/// Clips are on by default and have the microphone.
+#[tokio::test]
+async fn clips_step_aside_for_a_sync_check_until_it_is_over() {
+    let (backend, studio) = studio();
+    let held = || studio.lock().clips_facts(false, false).check_hold;
+    let says = async |number, phase| {
+        let event = BackendEvent::Untyped {
+            event: CHECK_CHANGED_EVENT.into(),
+            payload: json!(check(number, phase)),
+        };
+        studio.handle_event(event).await;
+    };
+    run_clips(&studio);
+    studio.start_sync_check("m").await.unwrap();
+    let methods: Vec<_> = backend
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|it| it.0)
+        .collect();
+    assert_eq!(methods, ["session.stop", CHECK_START_METHOD]);
+    assert!(held());
+    // The end of the one before it.
+    says(1, CameraSyncPhase::Failed).await;
+    assert!(held());
+    says(2, CameraSyncPhase::Measuring).await;
+    assert!(held());
+    says(2, CameraSyncPhase::Done).await;
+    assert!(!held());
+    // An answer that comes after the end.
+    studio.start_sync_check("m").await.unwrap();
+    assert!(!held());
+
+    *backend.refuse.lock().unwrap() = Some("sync-check-busy");
+    studio.start_sync_check("m").await.unwrap_err();
+    assert!(!held());
+
+    says(3, CameraSyncPhase::Listening).await;
+    assert!(held());
+    let reason = "gone".into();
+    studio
+        .handle_event(BackendEvent::ConnectionClosed { reason })
+        .await;
+    assert!(!held(), "the check went with its backend");
+}
+
+/// Their sound stays where their start put it, so they start again once the
+/// backend moves the microphone; a time that doesn't move it leaves them on.
+#[tokio::test]
+async fn clips_start_again_when_camera_sync_moves_the_microphone() {
+    use crate::cameras::sync::CameraSyncResult;
+    let (backend, studio) = studio();
+    let queued = || std::mem::take(&mut studio.lock().clips.queued);
+    let restart = [ClipsCommand::RestartForSources {
+        stop_ring: true,
+        reload_scene: false,
+    }];
+    run_clips(&studio);
+    studio.set_ready_cameras(&ids(&["a", "b"])).await.unwrap();
+    assert_eq!(queued(), []);
+    // By hand, with no check: later moves only that camera, earlier the sound.
+    studio.set_camera_trim("a", 20).await;
+    assert_eq!(queued(), []);
+    studio.set_camera_trim("b", -40).await;
+    assert_eq!(queued(), restart);
+    studio.set_camera_trim("b", 0).await;
+    assert_eq!(queued(), restart);
+    studio.set_camera_trim("a", 0).await;
+    assert_eq!(queued(), []);
+    let found = [("a", 40), ("b", 120)].map(|(id, delay_ms)| CameraSyncResult {
+        camera_id: id.into(),
+        delay_ms: Some(delay_ms),
+        miss: None,
+    });
+    *backend.refuse.lock().unwrap() = Some("no");
+    studio.use_sync_results(&found).await;
+    assert_eq!(queued(), [], "the backend has not heard it");
+    *backend.refuse.lock().unwrap() = None;
+    studio.send_ready_cameras().await.unwrap();
+    assert_eq!(queued(), restart);
+    studio.send_ready_cameras().await.unwrap();
+    // The faster camera is only held back less.
+    studio.set_camera_trim("a", 20).await;
+    assert_eq!(queued(), []);
+    studio.set_camera_trim("b", 20).await;
+    assert_eq!(queued(), restart);
 }
