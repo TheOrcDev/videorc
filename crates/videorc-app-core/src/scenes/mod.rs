@@ -7,6 +7,7 @@
 //!   writes them. The v2 store reads its scenes' layouts, audio and
 //!   background through it, and the migration reads v1 libraries with it.
 //! - [`background`]: a saved scene's background, by id, never a path.
+//! - [`cameras`]: the camera each scene remembers (plan 279).
 //! - [`v2`]: plan 231's scene (`lib/scenes.ts`): what it shows, both
 //!   layouts, the library with the scene on stream.
 //! - [`store`]: the v2 reader, the delete rule, the #1706 repair and the
@@ -35,6 +36,7 @@
 //!   what an answer does (`hooks/use-scene-pictures.ts`).
 
 pub mod background;
+pub mod cameras;
 pub mod follow;
 pub mod framing;
 pub mod library;

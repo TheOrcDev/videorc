@@ -55,6 +55,7 @@ fn state() -> ScenesState {
             on_stream_id: "default-screen-camera".into(),
             pending_shortcuts: None,
             vertical_layouts_repaired: true,
+            camera: None,
         },
         read_only: false,
         error: None,

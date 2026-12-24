@@ -23,6 +23,7 @@
 use std::time::Duration;
 
 use serde_json::Value;
+use videorc_protocol::cameras::is_other_camera_source_id;
 use videorc_protocol::{
     ArrangementMode, LayoutPreset, LayoutSettings, RecordingState, ReplayBufferState, ReplayParams,
     SRT_CAMERA_ID, Scene, SceneSource, SceneSourceKind, SourceSelection, StartSessionParams,
@@ -597,6 +598,7 @@ pub fn waits_for_preview(
         && !flag(sources, "captureOff")
         && !flag(sources, "testPattern")
         && *layout_preset != LayoutPreset::CameraOnly
+        && !layout_preset.shows_two_cameras()
         && preview_has_no_frame_yet(preview_screen, "sourceId", screen)
     {
         return Some(copy::WAITS_FOR_SCREEN_PREVIEW);
@@ -805,6 +807,9 @@ pub fn scene_misses_selected_sources(
     let (cameras, screens): (Vec<_>, Vec<_>) = scene
         .sources
         .iter()
+        // Another camera of the scene (plan 279 M5) is left out while it isn't
+        // running, which is no reason to wait.
+        .filter(|source| !is_other_camera_source_id(&source.id))
         .partition(|source| source.kind == SceneSourceKind::Camera);
     let stale = |layers: &[&SceneSource], selected: Option<&str>, expected: bool| {
         (expected && layers.is_empty())

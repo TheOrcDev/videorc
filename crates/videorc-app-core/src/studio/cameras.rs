@@ -1,0 +1,1040 @@
+//! Ready cameras and the cut (plan 279 M2b, M3): what the Studio saves and
+//! what it asks the backend. The rules and the words are
+//! [`crate::cameras`]'s.
+//!
+//! The backend keeps no list, so the app sends it again after every backend
+//! start. With no second camera saved nothing is sent, and a Studio with one
+//! camera runs as it always did.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use videorc_protocol::cameras::{
+    CameraCutRefusal, CameraCutResult, MAX_OTHER_CAMERAS, other_camera_source_id,
+};
+use videorc_protocol::{
+    ArrangementMode, Device, DeviceStatus, LayoutSettings, SceneSource, SceneSourceKind,
+    SimulcastParams, SourceSelection,
+};
+
+use super::camera_background::{ResolvedCameraBackground, read_camera_background};
+use super::camera_background_view::is_effect;
+use super::fixed_picture::{SCENE_CHANGE_REFUSED_CODE, scene_notice};
+use super::scene_switch::{LastCut, TransactionOptions};
+use super::settings::{SettingWrite, StudioSettings, keys};
+use super::source_selection::{
+    SourceKind, build_camera_sources, camera_picker_devices, merge_source_kind,
+};
+use super::{Inner, Studio, StudioBackend, capture_config};
+use crate::cameras::options::{CAMERA_OPTIONS_KEY, is_two_camera_layout, patch_for_camera};
+use crate::cameras::{
+    CUT_METHOD, CameraEntry, CamerasStatus, CutRefusal, MAX_READY, SET_READY_METHOD, STATUS_METHOD,
+    State, copy, cut_refusal, ids,
+};
+use crate::client::RpcError;
+use crate::editor::stage::{
+    CameraCorner, PresetCameraLayout, StageRect, preset_camera_corner_rect,
+};
+use crate::notices::{NoticeCommand, ToastRequest};
+use crate::scenes::cameras::{
+    SceneCamera, may_show_more_cameras, other_cameras, remember_second_camera,
+};
+use crate::scenes::v2::{Scene, SceneLibrary};
+
+/// The ready cameras (id and name) in the strip's order, in the Studio's settings.
+pub const READY_CAMERAS_KEY: &str = "readyCameras";
+
+/// One warning at a time, however often a key is pressed.
+const CUT_TOAST_ID: &str = "camera-cut";
+
+/// The waits before a ready list that failed goes out again.
+const READY_RETRY_WAITS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
+
+/// No more of them after this long.
+const READY_RETRY_LIMIT: Duration = Duration::from_secs(5);
+
+const BACKGROUND_TOAST_ID: &str = "camera-background";
+
+/// A cut that didn't happen.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CutError {
+    /// The backend said no, and why. Nothing changed on any output.
+    Refused(CameraCutRefusal),
+    Failed(RpcError),
+}
+
+/// `sources.cameras`, without blanks or repeats.
+pub fn camera_ids(value: Option<&Value>) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in value.and_then(Value::as_array).into_iter().flatten() {
+        if let Some(id) = id.as_str().filter(|id| !id.is_empty())
+            && !ids.iter().any(|known| known == id)
+        {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// The saved ready list, each camera once. The name finds an identical
+/// camera's blur while this one is away.
+pub fn saved_ready(studio: &StudioSettings) -> Vec<SceneCamera> {
+    let mut cameras: Vec<SceneCamera> = Vec::new();
+    let saved = studio.get(READY_CAMERAS_KEY).and_then(Value::as_array);
+    for camera in saved
+        .into_iter()
+        .flatten()
+        .filter_map(SceneCamera::from_json)
+    {
+        if !cameras.iter().any(|known| known.id == camera.id) {
+            cameras.push(camera);
+        }
+    }
+    cameras
+}
+
+fn ids_of(cameras: &[SceneCamera]) -> Vec<String> {
+    cameras.iter().map(|camera| camera.id.clone()).collect()
+}
+
+fn ready_json(cameras: &[SceneCamera]) -> Value {
+    cameras.iter().map(SceneCamera::to_json).collect()
+}
+
+/// The name the app saved for a camera, for when it isn't connected: with the
+/// main camera, on the ready list or in a scene.
+pub fn saved_camera_name(
+    id: &str,
+    sources: &Value,
+    studio: &StudioSettings,
+    library: Option<&SceneLibrary>,
+) -> Option<String> {
+    // A main camera that went away is kept as the one that is wanted.
+    let wanted = text(sources, "wantedCameraId").map(|id| SceneCamera {
+        id: id.to_string(),
+        name: text(sources, "wantedCameraName").map(str::to_string),
+    });
+    SceneCamera::of_sources(sources)
+        .into_iter()
+        .chain(wanted)
+        .chain(saved_ready(studio))
+        .find(|camera| camera.id == id && camera.name.is_some())
+        .and_then(|camera| camera.name)
+        .or_else(|| library.and_then(|library| ids::saved_name(library, id)))
+}
+
+/// The saved list with the main camera in it (first, when it was picked after
+/// the list was made; a full list loses its last camera).
+fn ready_list(saved: &[String], main: Option<&str>) -> Vec<String> {
+    let mut ids = saved.to_vec();
+    if let Some(main) = main
+        && !ids.iter().any(|id| id == main)
+    {
+        ids.insert(0, main.to_string());
+        ids.truncate(MAX_READY);
+    }
+    ids
+}
+
+/// [`ready_list`], or `None` when the main camera is the only one: the backend
+/// holds that camera without a list.
+pub fn list_to_send(saved: &[String], main: Option<&str>) -> Option<Vec<String>> {
+    let ids = ready_list(saved, main);
+    ids.iter()
+        .any(|id| Some(id.as_str()) != main)
+        .then_some(ids)
+}
+
+/// `cameras.ready.set`'s params: each camera with its own background, which
+/// runs while the camera is only ready, so a cut never shows a raw frame.
+/// Nothing is said for a camera without a saved choice, or with an Off that may
+/// be an old one. The backend takes that for Off, except when the camera's id
+/// has just changed: then it keeps what the camera has.
+fn ready_params(
+    ready: &[String],
+    config: &Value,
+    backgrounds: Option<&Value>,
+    devices: &[Device],
+    name: impl Fn(&str) -> Option<String>,
+) -> Value {
+    let mirror = config["layout"]["cameraMirror"] == Value::Bool(true);
+    let cameras: Vec<Value> = ready
+        .iter()
+        .map(|id| {
+            let mut camera = json!({ "cameraId": id, "mirror": mirror });
+            let name = name(id);
+            match read_camera_background(Some(id), name.as_deref(), devices, backgrounds) {
+                ResolvedCameraBackground::Effect(background)
+                | ResolvedCameraBackground::CoveredOff(background) => {
+                    camera["background"] = background;
+                }
+                ResolvedCameraBackground::NothingSaved => {}
+            }
+            camera
+        })
+        .collect();
+    json!({ "cameras": cameras, "video": config["video"] })
+}
+
+fn read_status(method: &'static str, answer: Value) -> Result<CamerasStatus, RpcError> {
+    serde_json::from_value(answer)
+        .map_err(|error| RpcError::new(method, "invalid-response", error.to_string()))
+}
+
+/// `sources.cameras` as the wire wants it: absent with one camera.
+pub(super) fn name_other_cameras(sources: &mut Value, others: &[String]) {
+    let Value::Object(map) = sources else {
+        return;
+    };
+    if others.is_empty() {
+        map.remove("cameras");
+    } else {
+        map.insert("cameras".into(), json!(others));
+    }
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key)?.as_str().filter(|text| !text.is_empty())
+}
+
+impl Inner {
+    /// The cameras `scene` shows in `layout` beside the main one of
+    /// `sources` (plan 279 M5).
+    pub(super) fn other_cameras_of(
+        &self,
+        layout: &Value,
+        sources: &Value,
+        scene: Option<&Scene>,
+    ) -> Vec<String> {
+        // No setting is read for a layout with one camera.
+        if !may_show_more_cameras(layout) {
+            return Vec::new();
+        }
+        let mut remembered = scene.map(|scene| scene.cameras.clone()).unwrap_or_default();
+        // Then the one shown now: a cut of the main camera moves no other.
+        if scene.is_some_and(|scene| self.scenes.on_stream.as_deref() == Some(&scene.id)) {
+            let shown = sources.get("cameras").and_then(Value::as_array);
+            remembered.extend(shown.into_iter().flatten().filter_map(|id| {
+                Some(SceneCamera {
+                    id: id.as_str()?.to_string(),
+                    name: None,
+                })
+            }));
+        }
+        let ready = self.cameras_ready_now();
+        let devices = &self.sources.devices.devices;
+        for camera in &mut remembered {
+            if let Some(used) = self.id_in_use(&ready, &camera.id) {
+                camera.id = used.to_string();
+            }
+        }
+        other_cameras(
+            layout,
+            text(sources, "cameraId"),
+            &remembered,
+            &ready,
+            |id| {
+                ids::connected(devices, id)
+                    .is_some_and(|device| device.status == DeviceStatus::Available)
+            },
+        )
+    }
+
+    /// The cameras only the vertical stream shows, for a session start: its
+    /// one list of sources serves both streams. A Freeform program shows
+    /// every camera it is given, so there the vertical stream's own request
+    /// brings them a moment later.
+    pub(super) fn add_vertical_cameras(
+        &self,
+        sources: &mut SourceSelection,
+        program: &LayoutSettings,
+        leg: &SimulcastParams,
+    ) {
+        if program.arrangement_mode == ArrangementMode::Freeform {
+            return;
+        }
+        let scene = self
+            .scenes
+            .on_stream
+            .as_deref()
+            .and_then(|id| self.stored_scene(id));
+        let (Ok(layout), Ok(now)) = (
+            serde_json::to_value(&leg.layout),
+            serde_json::to_value(&*sources),
+        ) else {
+            return;
+        };
+        for id in self.other_cameras_of(&layout, &now, scene.as_ref()) {
+            if !sources.cameras.contains(&id) {
+                sources.cameras.push(id);
+            }
+        }
+        sources.cameras.truncate(MAX_OTHER_CAMERAS);
+    }
+
+    /// The id a picked camera is in use under. During a show an identical
+    /// camera plugged in lists it under another one, which has none of the
+    /// camera's settings and would open it a second time.
+    pub(super) fn camera_id_in_use(&self, id: &str) -> String {
+        let ready = self.cameras_ready_now();
+        let main = text(&self.capture.config["sources"], "cameraId");
+        let used: Vec<String> = main.map(str::to_string).into_iter().chain(ready).collect();
+        self.id_in_use(&used, id).unwrap_or(id).to_string()
+    }
+
+    /// The one of `used` that names the same camera as `id`. While nothing
+    /// runs, an id that names a USB port is only itself: the ids that moved
+    /// have moved ([`Studio::follow_camera_ids`]), and another camera may be in
+    /// that port now.
+    fn id_in_use<'a>(&self, used: &'a [String], id: &str) -> Option<&'a str> {
+        let devices = &self.sources.devices.devices;
+        ids::in_use(devices, used.iter().map(String::as_str), id).filter(|used| {
+            *used == id || self.session.is_active() || ids::other_id(devices, id).is_some()
+        })
+    }
+
+    /// The cameras kept ready now, the main one among them. Empty with fewer
+    /// than two.
+    pub(super) fn cameras_ready_now(&self) -> Vec<String> {
+        let settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
+        list_to_send(
+            &ids_of(&saved_ready(&settings)),
+            self.capture.config["sources"]["cameraId"]
+                .as_str()
+                .filter(|id| !id.is_empty()),
+        )
+        .unwrap_or_default()
+    }
+
+    /// [`saved_camera_name`] in the settings and scenes as they are now.
+    pub(super) fn saved_camera_name(&self, id: &str) -> Option<String> {
+        saved_camera_name(
+            id,
+            &self.capture.config["sources"],
+            &StudioSettings::load(self.settings.get(keys::SETTINGS)),
+            self.scenes.state.as_ref().map(|state| &state.library),
+        )
+    }
+}
+
+impl Inner {
+    /// The scene on stream remembers `second` beside its main camera.
+    fn remember_second_camera(&mut self, second: &str, now: &str) {
+        let Some(main) = SceneCamera::of_sources(&self.capture.config["sources"]) else {
+            return;
+        };
+        let second = SceneCamera {
+            id: second.to_string(),
+            name: ids::connected(&self.sources.devices.devices, second)
+                .map(|device| device.name.clone())
+                .or_else(|| self.saved_camera_name(second)),
+        };
+        let library = self
+            .scenes
+            .state
+            .as_ref()
+            .zip(self.scenes.on_stream.as_deref())
+            .and_then(|(state, id)| {
+                remember_second_camera(&state.library, id, &main, &second, now)
+            });
+        if let Some(library) = library {
+            self.write_library(library, false);
+        }
+    }
+}
+
+impl Inner {
+    /// Every camera id the app saved, moved. The ready cameras after it;
+    /// `None` when none of them had moved.
+    fn move_camera_ids(
+        &mut self,
+        moved: &[ids::Moved],
+        logger: &crate::log::Logger,
+    ) -> Option<Vec<String>> {
+        self.capture.sync(self.settings.get(keys::CAPTURE_CONFIG));
+        let mut writes = Vec::new();
+
+        let mut settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
+        let saved = saved_ready(&settings);
+        let ready = ids::move_cameras(&saved, moved);
+        if ready != saved {
+            settings.set(READY_CAMERAS_KEY, ready_json(&ready));
+            ids::move_looks(&mut settings, &saved, moved);
+            writes.push(SettingWrite::Put {
+                key: keys::SETTINGS.to_string(),
+                value: settings.stored(),
+            });
+        }
+
+        let mut config = self.capture.config.clone();
+        let others = camera_ids(config["sources"].get("cameras"));
+        name_other_cameras(&mut config["sources"], &ids::move_ids(&others, moved));
+        ids::move_layout(&mut config["layout"], moved);
+        let config_moved = config != self.capture.config;
+        let stored = capture_config::stored_capture_config(&config);
+        if config_moved {
+            writes.push(SettingWrite::Put {
+                key: keys::CAPTURE_CONFIG.to_string(),
+                value: stored.clone(),
+            });
+        }
+
+        let library = self.scenes.state.as_ref().and_then(|state| {
+            let mut library = state.library.clone();
+            ids::move_library(&mut library, moved);
+            (library != state.library).then_some(library)
+        });
+
+        if writes.is_empty() && library.is_none() {
+            return None;
+        }
+        if !writes.is_empty() && self.stage_writes(&writes, logger).is_err() {
+            return None;
+        }
+        if config_moved {
+            self.capture.set(config, Some(stored));
+        }
+        if let Some(library) = library {
+            self.write_library(library, true);
+        }
+        Some(self.cameras_ready_now())
+    }
+}
+
+/// The cameras that run in `now` and didn't in `before`.
+fn began_to_run(before: Option<&CamerasStatus>, now: &CamerasStatus) -> Vec<String> {
+    let running = |status: &CamerasStatus, id: &str| {
+        status
+            .cameras
+            .iter()
+            .any(|camera| camera.camera_id == id && camera.state == State::Running)
+    };
+    now.cameras
+        .iter()
+        .map(|camera| &camera.camera_id)
+        .filter(|id| running(now, id) && !before.is_some_and(|before| running(before, id)))
+        .cloned()
+        .collect()
+}
+
+/// The ready cameras that Freeform's Add camera offers for the capture
+/// config; none outside Freeform.
+pub fn cameras_to_add(config: &Value, ready: &[String]) -> Vec<String> {
+    ready
+        .iter()
+        .filter(|id| canvas_with_camera(config, None, id).is_some())
+        .cloned()
+        .collect()
+}
+
+/// Whom a two-camera scene can show beside the main camera, and which one it
+/// shows. Nothing to choose with fewer than three ready.
+pub fn second_camera_choices(config: &Value, ready: &[String]) -> Option<(Vec<String>, String)> {
+    if !is_two_camera_layout(&config["layout"]) {
+        return None;
+    }
+    let main = text(&config["sources"], "cameraId");
+    let shown = config["sources"]["cameras"].get(0)?.as_str()?.to_string();
+    let choices: Vec<String> = ready
+        .iter()
+        .filter(|id| Some(id.as_str()) != main)
+        .cloned()
+        .collect();
+    (choices.len() > 1).then_some((choices, shown))
+}
+
+/// The Freeform layout with a box for `camera_id`; `None` when it has one, is
+/// the main camera, or the layout isn't Freeform.
+fn canvas_with_camera(
+    config: &Value,
+    scene: Option<&videorc_protocol::Scene>,
+    camera_id: &str,
+) -> Option<Value> {
+    let mut layout = config["layout"].clone();
+    let id = other_camera_source_id(camera_id);
+    if text(&layout, "arrangementMode") != Some("freeform")
+        || text(&config["sources"], "cameraId") == Some(camera_id)
+        || layout["sourceTransformOverrides"].get(&id).is_some()
+    {
+        return None;
+    }
+    let side = |key: &str, fallback: f64| config["video"][key].as_f64().unwrap_or(fallback);
+    let boxes: Vec<StageRect> = scene
+        .into_iter()
+        .flat_map(|scene| &scene.sources)
+        .filter(|source| source.kind == SceneSourceKind::Camera)
+        .map(|source| StageRect::of(&source.transform))
+        .collect();
+    let place = free_corner(
+        &PresetCameraLayout::of(&layout),
+        side("width", 1920.0),
+        side("height", 1080.0),
+        &boxes,
+    );
+    let mut overrides = layout["sourceTransformOverrides"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    overrides.insert(
+        id,
+        json!({ "x": place.x, "y": place.y, "width": place.width, "height": place.height }),
+    );
+    layout["sourceTransformOverrides"] = Value::Object(overrides);
+    // Its own shape from the start, so a change to the main camera's shape
+    // doesn't change this one too.
+    let own = [
+        "cameraShape",
+        "cameraCornerRadiusPct",
+        "cameraAspect",
+        "cameraFit",
+    ]
+    .into_iter()
+    .filter_map(|key| Some((key.to_string(), layout.get(key)?.clone())))
+    .collect();
+    let options = patch_for_camera(&layout, camera_id, own);
+    layout.as_object_mut()?.extend(options);
+    Some(layout)
+}
+
+fn canvas_without_camera(config: &Value, camera_id: &str) -> Option<Value> {
+    let mut layout = config["layout"].clone();
+    layout
+        .get_mut("sourceTransformOverrides")?
+        .as_object_mut()?
+        .remove(&other_camera_source_id(camera_id))?;
+    if let Some(Value::Object(options)) = layout.get_mut(CAMERA_OPTIONS_KEY) {
+        options.remove(camera_id);
+    }
+    Some(layout)
+}
+
+/// The corner whose camera box covers the least of `taken`, the first of
+/// them. A main camera over the whole canvas is under each corner, so the
+/// cameras added before it still count.
+fn free_corner(
+    camera: &PresetCameraLayout,
+    width: f64,
+    height: f64,
+    taken: &[StageRect],
+) -> StageRect {
+    let shared = |a: &StageRect, b: &StageRect| {
+        let across = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+        let down = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+        across.max(0.0) * down.max(0.0)
+    };
+    let corners = [
+        CameraCorner::BottomRight,
+        CameraCorner::BottomLeft,
+        CameraCorner::TopRight,
+        CameraCorner::TopLeft,
+    ]
+    .map(|corner| preset_camera_corner_rect(camera, corner, width, height));
+    let covered = corners.map(|corner| {
+        taken
+            .iter()
+            .map(|other| shared(&corner, other))
+            .sum::<f64>()
+    });
+    let least = covered.into_iter().fold(f64::INFINITY, f64::min);
+    // Sums of the same boxes may differ in the last digits.
+    let index = covered.iter().position(|area| *area <= least + 1e-6);
+    corners[index.unwrap_or(0)]
+}
+
+/// The scene's sources with each camera's own name when it shows more than
+/// one: the backend calls every camera "Camera", as a scene with one still does.
+pub fn sources_with_camera_names<'a>(
+    scene_sources: &'a [SceneSource],
+    sources: &Value,
+    studio: &StudioSettings,
+    devices: &[Device],
+) -> Cow<'a, [SceneSource]> {
+    let camera = |source: &&SceneSource| source.kind == SceneSourceKind::Camera;
+    if scene_sources.iter().filter(camera).count() < 2 {
+        return Cow::Borrowed(scene_sources);
+    }
+    let mut named = scene_sources.to_vec();
+    for source in named
+        .iter_mut()
+        .filter(|source| source.kind == SceneSourceKind::Camera)
+    {
+        let own = source.device_id.as_deref().and_then(|id| {
+            ids::connected(devices, id)
+                .map(|device| device.name.clone())
+                .or_else(|| saved_camera_name(id, sources, studio, None))
+        });
+        if let Some(own) = own {
+            source.name = own;
+        }
+    }
+    Cow::Owned(named)
+}
+
+impl<B: StudioBackend> Studio<B> {
+    pub async fn cameras_status(&self) -> Result<CamerasStatus, RpcError> {
+        let answer = self
+            .backend()
+            .scene_request(STATUS_METHOD, json!({}))
+            .await?;
+        read_status(STATUS_METHOD, answer)
+    }
+
+    /// The ready list, saved and sent. The save comes first: a backend that
+    /// is away gets the list when it is back ([`Self::send_ready_cameras`]).
+    pub async fn set_ready_cameras(&self, ids: &[String]) -> Result<CamerasStatus, RpcError> {
+        let cameras: Vec<SceneCamera> = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let named = |id: &String| SceneCamera {
+                id: id.clone(),
+                name: ids::connected(&inner.sources.devices.devices, id)
+                    .map(|device| device.name.clone())
+                    .or_else(|| inner.saved_camera_name(id)),
+            };
+            ids.iter().map(named).collect()
+        };
+        let saved = self
+            .update_studio_settings(|settings| {
+                settings.set(READY_CAMERAS_KEY, ready_json(&cameras));
+            })
+            .await;
+        if let Err(error) = saved
+            && !super::settings_write_kept(&error)
+        {
+            return Err(error);
+        }
+        self.request_ready_cameras().await
+    }
+
+    /// The saved list again: for a backend that has just started, and after a
+    /// background changed, which a camera that is only ready hears of nowhere
+    /// else. So a request that fails is tried again before it is given up. A
+    /// backend that is away gets the list when it is back.
+    pub(super) async fn send_ready_cameras(&self) -> Result<(), RpcError> {
+        let mut waits = READY_RETRY_WAITS.iter();
+        let began = tokio::time::Instant::now();
+        loop {
+            let connected = {
+                let mut guard = self.lock();
+                let inner = &mut *guard;
+                inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+                if inner.cameras_ready_now().is_empty() {
+                    return Ok(());
+                }
+                matches!(inner.connection, super::Connection::Connected { .. })
+            };
+            let Err(error) = self.request_ready_cameras().await else {
+                return Ok(());
+            };
+            self.config.logger.warn(format!(
+                "Studio: the ready cameras weren't sent: {} ({})",
+                error.message, error.code
+            ));
+            // A backend that lets a request time out won't answer the next one:
+            // better to say so now.
+            let again = connected && began.elapsed() < READY_RETRY_LIMIT;
+            match waits.next().filter(|_| again) {
+                Some(wait) => tokio::time::sleep(*wait).await,
+                None => return Err(error),
+            }
+        }
+    }
+
+    /// The backend didn't hear a camera's new background, so the camera goes
+    /// on with the one before.
+    pub(super) fn say_background_not_changed(&self, camera_id: &str, background: &Value) {
+        let name = {
+            let inner = self.lock();
+            ids::connected(&inner.sources.devices.devices, camera_id)
+                .map(|device| device.name.clone())
+                .or_else(|| inner.saved_camera_name(camera_id))
+        };
+        let detail = if is_effect(Some(background)) {
+            copy::ROOM_MAY_SHOW
+        } else {
+            super::live_sources::copy::TRY_AGAIN
+        };
+        self.post(vec![NoticeCommand::Show(
+            ToastRequest::error(copy::couldnt_change_background(name.as_deref()))
+                .id(BACKGROUND_TOAST_ID)
+                .description(detail)
+                .finish(),
+        )]);
+    }
+
+    /// The saved ids move to the ones the cameras are listed under, once an
+    /// identical camera was plugged in or out ([`ids`]). The backend hears the
+    /// ready list again, so its status names the same cameras the app does; it
+    /// reopens none. `allowed` is asked under the lock: nothing may run.
+    pub(super) async fn follow_camera_ids(&self, allowed: impl FnOnce(&Inner) -> bool) {
+        let ready = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            if !allowed(inner) {
+                return;
+            }
+            let moved = ids::moved_cameras(&inner.sources.devices.devices, |id| {
+                inner.saved_camera_name(id)
+            });
+            if moved.is_empty() {
+                return;
+            }
+            let Some(ready) = inner.move_camera_ids(&moved, &self.config.logger) else {
+                return;
+            };
+            ready
+        };
+        self.publish();
+        if let Err(error) = self.flush_settings().await
+            && !super::settings_write_kept(&error)
+        {
+            self.config.logger.warn(format!(
+                "Studio: the cameras' new ids were not saved: {}",
+                error.message
+            ));
+        }
+        if ready.is_empty() {
+            return;
+        }
+        if let Err(error) = self.request_ready_cameras().await {
+            self.config.logger.warn(format!(
+                "Studio: the ready cameras weren't sent under their new ids: {} ({})",
+                error.message, error.code
+            ));
+        }
+    }
+
+    /// Sends the ready list as it is saved now. One at a time: an older list
+    /// never arrives after a newer one.
+    async fn request_ready_cameras(&self) -> Result<CamerasStatus, RpcError> {
+        let _in_order = self.ready_list_lock.lock().await;
+        let params = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+            ready_params(
+                &ready_list(
+                    &ids_of(&saved_ready(&settings)),
+                    text(&inner.capture.config["sources"], "cameraId"),
+                ),
+                &inner.capture.config,
+                settings.get("cameraBackgrounds"),
+                &inner.sources.devices.devices,
+                |id| inner.saved_camera_name(id),
+            )
+        };
+        let answer = self
+            .backend()
+            .scene_request(SET_READY_METHOD, params)
+            .await?;
+        read_status(SET_READY_METHOD, answer)
+    }
+
+    /// Cuts to a ready camera. The backend cuts first; then the Studio's
+    /// camera follows, because the next scene or layout it sends must name
+    /// the camera that was cut to, or it would switch back.
+    pub async fn cut_to_camera(&self, camera_id: &str) -> Result<(), CutError> {
+        // Quick cuts land in the order they were pressed. The save is not
+        // waited for in here, so it never holds up the next cut.
+        let in_order = self.camera_cut_lock.lock().await;
+        let answer = self
+            .backend()
+            .scene_request(CUT_METHOD, json!({ "cameraId": camera_id }))
+            .await
+            .map_err(|error| match CameraCutRefusal::from_code(&error.code) {
+                Some(refusal) => CutError::Refused(refusal),
+                None => CutError::Failed(error),
+            })?;
+        let result: CameraCutResult = serde_json::from_value(answer).map_err(|error| {
+            CutError::Failed(RpcError::new(
+                CUT_METHOD,
+                "invalid-response",
+                error.to_string(),
+            ))
+        })?;
+        // The cut is on every output now, saved or not.
+        self.keep_cut_camera(&result);
+        drop(in_order);
+        self.publish();
+        if let Err(error) = self.flush_settings().await
+            && !super::settings_write_kept(&error)
+        {
+            self.config.logger.warn(format!(
+                "Studio: the camera of a cut wasn't saved: {} ({})",
+                error.message, error.code
+            ));
+        }
+        Ok(())
+    }
+
+    /// A click or a key: the cut, and one warning when it can't happen. A cut
+    /// that worked says nothing, because the Preview shows it.
+    pub async fn press_camera_cut(self: &Arc<Self>, camera: &CameraEntry, all: &[CameraEntry]) {
+        if self.refuse_fixed_picture() {
+            return;
+        }
+        let warning = match self.cut_to_camera(&camera.id).await {
+            Ok(()) => return,
+            Err(CutError::Refused(refusal)) => cut_refusal(refusal, camera, all),
+            // The recording began between the press and the cut.
+            Err(CutError::Failed(error)) if error.code == SCENE_CHANGE_REFUSED_CODE => {
+                self.post(vec![scene_notice()]);
+                return;
+            }
+            Err(CutError::Failed(error)) => {
+                self.config.logger.warn(format!(
+                    "Studio: a cut failed: {} ({})",
+                    error.message, error.code
+                ));
+                CutRefusal {
+                    title: copy::couldnt_cut(&camera.name),
+                    detail: Some(super::live_sources::copy::TRY_AGAIN.to_string()),
+                }
+            }
+        };
+        let mut toast = ToastRequest::warning(warning.title).id(CUT_TOAST_ID);
+        if let Some(detail) = warning.detail {
+            toast = toast.description(detail);
+        }
+        // The answer to a press: a toast, not an entry behind the bell.
+        self.post_press_answers(vec![NoticeCommand::Show(toast.finish())]);
+    }
+
+    /// A camera picked in Sources or the Studio, once it is the camera: the
+    /// scene on stream remembers it, and it joins the ready list, or a cut
+    /// away from it would close it. Nothing with one camera, as always.
+    pub(super) async fn camera_was_picked(&self, previous: Option<SceneCamera>) {
+        let joins = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let Some(picked) = SceneCamera::of_sources(&inner.capture.config["sources"]) else {
+                return;
+            };
+            let now = (self.config.clock)();
+            inner.remember_scene_camera(previous.as_ref(), &picked, &now);
+            let ready = inner.cameras_ready_now();
+            let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+            (!ready.is_empty() && ready != ids_of(&saved_ready(&settings))).then_some(ready)
+        };
+        self.publish();
+        let Some(ready) = joins else {
+            return;
+        };
+        if let Err(error) = self.set_ready_cameras(&ready).await {
+            self.config.logger.warn(format!(
+                "Studio: the picked camera didn't join the ready ones: {} ({})",
+                error.message, error.code
+            ));
+        }
+    }
+
+    /// The backend's camera status moved from `before` to `now`: the scene is
+    /// sent again when a camera it shows has just begun to run, because the
+    /// backend leaves out a box without a picture, or when the scene's other
+    /// cameras changed with the ready list or the main camera.
+    pub async fn cameras_changed(
+        self: &Arc<Self>,
+        before: Option<&CamerasStatus>,
+        now: &CamerasStatus,
+    ) {
+        let began = began_to_run(before, now);
+        // Nobody asked for this one, so a recording that keeps its picture is
+        // left alone without a word, and the scene goes out once it has ended.
+        let waited = self.picture_is_fixed();
+        if waited && !self.wait_for_a_free_picture().await {
+            return;
+        }
+        // The layout read below is the last one that landed.
+        self.wait_for_layout_proof().await;
+        let again = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let config = &inner.capture.config;
+            let scene = inner
+                .scenes
+                .on_stream
+                .as_deref()
+                .and_then(|id| inner.stored_scene(id));
+            let shown =
+                inner.other_cameras_of(&config["layout"], &config["sources"], scene.as_ref());
+            let vertical = scene
+                .as_ref()
+                .filter(|_| capture_config::simulcast_armed(config))
+                .map(|scene| {
+                    inner.other_cameras_of(&scene.vertical, &config["sources"], Some(scene))
+                })
+                .unwrap_or_default();
+            let named = camera_ids(config["sources"].get("cameras"));
+            let connected = matches!(inner.connection, super::Connection::Connected { .. });
+            let again = (waited && !shown.is_empty())
+                || named != shown
+                || shown.iter().chain(&vertical).any(|id| began.contains(id));
+            (connected && again).then(|| config["layout"].clone())
+        };
+        if let Some(layout) = again {
+            self.send_scene_again(layout).await;
+        }
+    }
+
+    /// Until no recording keeps the picture it started with. False when
+    /// another change of the cameras waits already.
+    async fn wait_for_a_free_picture(&self) -> bool {
+        if std::mem::replace(&mut self.lock().scenes.switch.cameras_wait, true) {
+            return false;
+        }
+        let mut snapshots = self.watch();
+        while self.picture_is_fixed() && snapshots.changed().await.is_ok() {}
+        self.lock().scenes.switch.cameras_wait = false;
+        true
+    }
+
+    /// The scene on stream as it is, with the cameras it shows now.
+    async fn send_scene_again(self: &Arc<Self>, layout: Value) -> bool {
+        self.request_layout_transaction(
+            layout,
+            TransactionOptions {
+                quiet: true,
+                ..TransactionOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Dual split or Picture in picture for the scene on stream (plan 279
+    /// M5). The scene remembers the camera beside the main one from here on.
+    pub async fn show_two_cameras(self: &Arc<Self>, preset: &str) -> bool {
+        if self.refuse_fixed_picture() {
+            return false;
+        }
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let scene = inner
+                .scenes
+                .on_stream
+                .as_deref()
+                .and_then(|id| inner.stored_scene(id));
+            let sources = inner.capture.config["sources"].clone();
+            let layout = json!({ "layoutPreset": preset });
+            let second = inner.other_cameras_of(&layout, &sources, scene.as_ref());
+            if let Some(second) = second.first() {
+                inner.remember_second_camera(second, &(self.config.clock)());
+            }
+        }
+        self.apply_layout_preset(preset).await
+    }
+
+    /// Which ready camera stands beside the main one in the scene on stream.
+    pub async fn choose_second_camera(self: &Arc<Self>, camera_id: &str) -> bool {
+        self.wait_for_layout_proof().await;
+        if self.refuse_fixed_picture() {
+            return false;
+        }
+        let layout = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            inner.remember_second_camera(camera_id, &(self.config.clock)());
+            inner.capture.config["layout"].clone()
+        };
+        self.send_scene_again(layout).await
+    }
+
+    /// Freeform's Add camera (plan 279 M6): another ready camera on the
+    /// canvas, in a corner no camera is in.
+    pub async fn add_camera_to_canvas(self: &Arc<Self>, camera_id: &str) -> bool {
+        self.edit_canvas(|config, scene| canvas_with_camera(config, scene, camera_id))
+            .await
+    }
+
+    /// Takes a camera that was added off the canvas. The main camera stays.
+    pub async fn remove_camera_from_canvas(self: &Arc<Self>, camera_id: &str) -> bool {
+        self.edit_canvas(|config, _| canvas_without_camera(config, camera_id))
+            .await
+    }
+
+    async fn edit_canvas(
+        self: &Arc<Self>,
+        edit: impl FnOnce(&Value, Option<&videorc_protocol::Scene>) -> Option<Value>,
+    ) -> bool {
+        self.wait_for_layout_proof().await;
+        if self.refuse_fixed_picture() {
+            return false;
+        }
+        let layout = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            edit(&inner.capture.config, inner.sources.scene.as_ref())
+        };
+        match layout {
+            Some(layout) => self.send_scene_again(layout).await,
+            None => false,
+        }
+    }
+
+    fn keep_cut_camera(&self, cut: &CameraCutResult) {
+        let camera_id = cut.camera_id.as_str();
+        let now = (self.config.clock)();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        // A scene or layout committed after the cut already named its camera.
+        if inner.scenes.switch.committed_revision() > cut.scene_revision {
+            return;
+        }
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        let mut next = inner.capture.config.clone();
+        let previous = SceneCamera::of_sources(&next["sources"]);
+        let camera = |sources: &Value| SceneCamera {
+            id: camera_id.to_string(),
+            name: SceneCamera::of_sources(sources).and_then(|camera| camera.name),
+        };
+        if next["sources"]["cameraId"] == camera_id {
+            inner.scenes.switch.last_cut = Some(LastCut {
+                revision: cut.scene_revision,
+                camera: camera(&next["sources"]),
+            });
+            return;
+        }
+        let picked = build_camera_sources(
+            &next["sources"],
+            &camera_picker_devices(&inner.sources.devices.devices),
+            Some(camera_id),
+        );
+        next["sources"] = merge_source_kind(&next["sources"], &picked, SourceKind::Camera);
+        ids::name_selection(&mut next["sources"], &inner.sources.devices.devices);
+        // It may have left the list since: its blur may be found by name only.
+        if next["sources"]["cameraName"].is_null()
+            && let Some(name) = inner.saved_camera_name(camera_id)
+        {
+            next["sources"]["cameraName"] = json!(name);
+        }
+        let camera = camera(&next["sources"]);
+        inner.scenes.switch.last_cut = Some(LastCut {
+            revision: cut.scene_revision,
+            camera: camera.clone(),
+        });
+        let stored = capture_config::stored_capture_config(&next);
+        let write = SettingWrite::Put {
+            key: keys::CAPTURE_CONFIG.to_string(),
+            value: stored.clone(),
+        };
+        match inner.stage_writes(&[write], &self.config.logger) {
+            Ok(()) => inner.capture.set(next, Some(stored)),
+            // As a confirmed live switch: this window follows what runs.
+            Err(_) => inner.capture.replace_config(next),
+        }
+        inner.remember_scene_camera(previous.as_ref(), &camera, &now);
+    }
+}
+
+#[cfg(test)]
+#[path = "cameras_tests.rs"]
+mod tests;

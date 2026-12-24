@@ -1,0 +1,349 @@
+//! The Cameras strip under the Preview (plan 279 M3): one card per ready
+//! camera, in the ready list's order. A click cuts to it; the one on stream
+//! wears the chrome plate. A camera that can't be cut to says why.
+
+use std::collections::HashMap;
+
+use gpui::{
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, ObjectFit, ParentElement, Render,
+    Role, SharedString, Styled, Subscription, Task, Window, canvas, div, img, prelude::*, px,
+};
+use tokio::task::JoinHandle;
+use videorc_app_core::cameras::options::is_mirrored;
+use videorc_app_core::cameras::pictures::{MAX_BYTES, POLL_INTERVAL, picture_path};
+use videorc_app_core::cameras::{StripCamera, StripView, copy};
+use videorc_app_core::client::ConnectionState;
+use videorc_app_core::studio::camera_background_frames::read_camera_poll;
+use videorc_app_core::studio::cameras::camera_ids;
+use videorc_app_core::studio::room_frames::{FrameCursor, POLL_DEADLINE};
+use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
+use videorc_kit::media_card::MediaCard;
+use videorc_kit::shortcut_keys::ShortcutKeys;
+use videorc_kit::spinner::Spinner;
+use videorc_kit::theme::{self, TypeScale, hsla, with_alpha};
+use videorc_kit::tokens::{Theme, radius, text};
+use videorc_kit::tooltip::tooltip;
+
+use super::CamerasController;
+use crate::screens::chat_media::release_render_image;
+use crate::screens::studio::quick_settings::{ViewerPoll, viewer_poll};
+use crate::screens::studio::room_tile_http::{tile_client, tile_get};
+
+/// A card's picture, 16:9.
+const PICTURE_WIDTH: f32 = 80.;
+const PICTURE_HEIGHT: f32 = 45.;
+/// Under this a card's name has no room beside its picture.
+const CARD_MIN_WIDTH: f32 = 196.;
+const GAP: f32 = 8.;
+/// The polls between two checks that the strip is still drawn (about 2 s).
+const SEEN_TICKS: u32 = 4;
+
+pub struct Strip {
+    controller: Entity<CamerasController>,
+    /// The row's width at the last paint.
+    width: f32,
+    client: reqwest::Client,
+    /// Asks for the pictures; none while no window draws the strip.
+    feed: Option<Task<()>>,
+    /// Drawn since the feed last checked.
+    seen: bool,
+    _observe: Subscription,
+}
+
+impl Strip {
+    pub(super) fn new(controller: Entity<CamerasController>, cx: &mut Context<Self>) -> Self {
+        let observe = cx.observe(&controller, |_, _, cx| cx.notify());
+        Self {
+            controller,
+            width: 0.,
+            client: tile_client().unwrap_or_default(),
+            feed: None,
+            seen: false,
+            _observe: observe,
+        }
+    }
+
+    fn picture(&self, camera: &StripCamera, t: &Theme, cx: &App) -> AnyElement {
+        let still = self.controller.read(cx).pictures.get(&camera.id).cloned();
+        let shown = still.filter(|_| camera.running);
+        div()
+            .flex_none()
+            .w(px(PICTURE_WIDTH))
+            .h(px(PICTURE_HEIGHT))
+            .rounded(px(radius::CHIP))
+            .overflow_hidden()
+            .bg(hsla(with_alpha(t.foreground, 0.06)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .map(|well| match shown {
+                Some(still) => well.child(
+                    img(still)
+                        .size_full()
+                        .rounded(px(radius::CHIP))
+                        .object_fit(ObjectFit::Cover),
+                ),
+                None if camera.starting => well.child(
+                    Spinner::new(SharedString::from(format!("camera-starting-{}", camera.id)))
+                        .size(14.)
+                        .hidden(true),
+                ),
+                None => well.child(icon(IconName::VideoCamera, 16., hsla(t.muted_foreground))),
+            })
+            .into_any_element()
+    }
+
+    /// The second line: the note, or the key when there is nothing to say.
+    fn note(&self, camera: &StripCamera, t: &Theme, cx: &App) -> AnyElement {
+        let key = self.controller.read(cx).key(camera.position);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_w_0()
+            .h(px(20.))
+            .type_scale(text::META)
+            .text_color(hsla(t.muted_foreground))
+            .when(camera.warn, |row| {
+                row.child(icon(IconName::Warning, 14., hsla(t.warning)))
+            })
+            .children(camera.note.clone().map(|note| {
+                div().min_w_0().truncate().child(static_text_with_id(
+                    SharedString::from(format!("camera-note-{}", camera.id)),
+                    note,
+                ))
+            }))
+            .children(key.map(|key| {
+                div()
+                    .flex_none()
+                    .child(ShortcutKeys::accelerator(key.to_string()))
+            }))
+            .into_any_element()
+    }
+
+    fn card(&self, camera: &StripCamera, width: f32, t: &Theme, cx: &App) -> AnyElement {
+        let body = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .min_w_0()
+            .p(px(6.))
+            .child(self.picture(camera, t, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(t.foreground))
+                            .child(camera.name.clone()),
+                    )
+                    .child(self.note(camera, t, cx)),
+            );
+        let id = SharedString::from(format!("camera-cut-{}", camera.id));
+        // A camera that can't be cut to is no button: its note says why.
+        let pressable = camera.can_cut || camera.on_stream;
+        let mut card = MediaCard::new(id)
+            .selected(camera.on_stream)
+            .accessibility_label(if pressable {
+                copy::cut_to(&camera.name)
+            } else {
+                camera.name.clone()
+            });
+        if pressable {
+            let (controller, id) = (self.controller.clone(), camera.id.clone());
+            card = card.on_click(move |_, _, cx| controller.read(cx).cut(&id));
+        }
+        div()
+            .id(SharedString::from(format!("camera-card-{}", camera.id)))
+            .flex_none()
+            .w(px(width))
+            .when_some(camera.detail.clone(), |card, detail| {
+                card.tooltip(tooltip(detail))
+            })
+            .child(card.child(body))
+            .into_any_element()
+    }
+
+    /// Asks for the pictures while the strip is on screen; a strip no window
+    /// draws stops asking and lets its pictures go.
+    fn feed(&mut self, cx: &mut Context<Self>) {
+        self.seen = true;
+        if self.feed.is_some() {
+            return;
+        }
+        self.feed = Some(cx.spawn(async move |this, cx| {
+            let mut cursors: HashMap<String, FrameCursor> = HashMap::new();
+            for tick in 1_u32.. {
+                let Ok(asks) = this.update(cx, |strip, cx| strip.asks(&mut cursors, cx)) else {
+                    return;
+                };
+                let mut polls = Vec::new();
+                for (camera, job) in asks {
+                    if let Ok(Ok(poll)) = job.await {
+                        polls.push((camera, poll));
+                    }
+                }
+                // All in one go: a new picture draws the whole window again.
+                let taken = this.update(cx, |strip, cx| {
+                    for (camera, poll) in polls {
+                        strip.take(camera, poll, &mut cursors, cx);
+                    }
+                });
+                if taken.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                if tick % SEEN_TICKS == 0 {
+                    // Ask for a draw; a strip on screen answers before the
+                    // next check.
+                    let seen = this.update(cx, |strip, cx| {
+                        cx.notify();
+                        std::mem::take(&mut strip.seen)
+                    });
+                    if !matches!(seen, Ok(true)) {
+                        break;
+                    }
+                }
+            }
+            let _ = this.update(cx, |strip, cx| {
+                // This task is the feed's own: let go of, not cancelled.
+                if let Some(feed) = strip.feed.take() {
+                    feed.detach();
+                }
+                strip.controller.update(cx, |controller, cx| {
+                    for (_, still) in controller.pictures.drain() {
+                        release_render_image(still, cx);
+                    }
+                });
+            });
+        }));
+    }
+
+    /// One request per camera that runs, all at once.
+    fn asks(
+        &self,
+        cursors: &mut HashMap<String, FrameCursor>,
+        cx: &mut App,
+    ) -> Vec<(String, JoinHandle<anyhow::Result<ViewerPoll>>)> {
+        let controller = self.controller.read(cx);
+        let running: Vec<String> = controller
+            .strip()
+            .cameras
+            .into_iter()
+            .filter(|camera| camera.running)
+            .map(|camera| camera.id)
+            .collect();
+        cursors.retain(|id, _| running.contains(id));
+        let ConnectionState::Connected { ready, .. } = controller.studio.backend().current_state()
+        else {
+            return Vec::new();
+        };
+        let snapshot = controller.studio.snapshot();
+        let config = &snapshot.settings.capture_doc;
+        let others = camera_ids(config["sources"].get("cameras"));
+        running
+            .into_iter()
+            .map(|id| {
+                let path = picture_path(&ready.token, &id, cursors.get(&id));
+                let mirror = is_mirrored(&config["layout"], &others, &id);
+                let (client, port) = (self.client.clone(), ready.port);
+                let job = controller.runtime.spawn(async move {
+                    let (status, headers, body) =
+                        tile_get(&client, port, &path, MAX_BYTES, POLL_DEADLINE).await?;
+                    Ok(viewer_poll(
+                        read_camera_poll(status, &headers, body),
+                        mirror,
+                    ))
+                });
+                (id, job)
+            })
+            .collect()
+    }
+
+    fn take(
+        &self,
+        camera: String,
+        poll: ViewerPoll,
+        cursors: &mut HashMap<String, FrameCursor>,
+        cx: &mut App,
+    ) {
+        self.controller.update(cx, |controller, cx| {
+            let before = match poll {
+                ViewerPoll::Frame(cursor, still) => {
+                    cursors.insert(camera.clone(), cursor);
+                    controller.pictures.insert(camera, still)
+                }
+                ViewerPoll::Empty => {
+                    cursors.remove(&camera);
+                    let before = controller.pictures.remove(&camera);
+                    if before.is_none() {
+                        return;
+                    }
+                    before
+                }
+                ViewerPoll::Unchanged => return,
+            };
+            if let Some(before) = before {
+                release_render_image(before, cx);
+            }
+            cx.notify();
+        });
+    }
+}
+
+impl Render for Strip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::resolve(None, window, cx);
+        let view = self.controller.read(cx).strip();
+        self.feed(cx);
+        let count = view.cameras.len();
+        let columns = StripView::columns(count, self.width, CARD_MIN_WIDTH, GAP);
+        let card_width = ((self.width - GAP * (columns - 1) as f32) / columns as f32)
+            .floor()
+            .max(0.);
+        let strip = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, window, cx| {
+                let width = f32::from(bounds.size.width);
+                let changed = strip.update(cx, |strip, cx| {
+                    let changed = (strip.width - width).abs() >= 0.5;
+                    if changed {
+                        strip.width = width;
+                        cx.notify();
+                    }
+                    changed
+                });
+                // A change made mid-draw needs a frame of its own.
+                if matches!(changed, Ok(true)) {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let row = div()
+            .id("cameras-strip")
+            .relative()
+            .role(Role::Group)
+            .aria_label(copy::STRIP_LABEL)
+            .flex()
+            .flex_wrap()
+            .gap(px(GAP))
+            .w_full()
+            .child(measure);
+        row.children(
+            view.cameras
+                .iter()
+                .map(|camera| self.card(camera, card_width, t, cx)),
+        )
+    }
+}

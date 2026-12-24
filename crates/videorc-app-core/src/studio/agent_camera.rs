@@ -118,7 +118,7 @@ impl<B: StudioBackend> Studio<B> {
             if let Some(value) = read("saturation") {
                 sliders.saturation = value;
             }
-            if !self.apply_camera_look(look_of_sliders(sliders)).await {
+            if !self.apply_camera_look(None, look_of_sliders(sliders)).await {
                 return AgentIntentOutcome::refused(self.scene_change_failure(copy::FAILED));
             }
             result["look"] = json!({

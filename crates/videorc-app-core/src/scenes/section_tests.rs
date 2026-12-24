@@ -101,7 +101,7 @@ fn asks_only_when_a_screen_layout_goes_on_a_scene_that_shows_none() {
 
 #[test]
 fn lists_the_layouts_of_the_studios_mode_the_camera_ones_off_without_a_camera() {
-    let labels: Vec<String> = scene_layout_choices(Orientation::Horizontal, true)
+    let labels: Vec<String> = scene_layout_choices(Orientation::Horizontal, true, "screen-only")
         .into_iter()
         .map(|choice| choice.label)
         .collect();
@@ -114,8 +114,15 @@ fn lists_the_layouts_of_the_studios_mode_the_camera_ones_off_without_a_camera() 
             "Side by side"
         ]
     );
-    assert_eq!(scene_layout_choices(Orientation::Vertical, true).len(), 6);
-    let off = scene_layout_choices(Orientation::Horizontal, false);
+    assert_eq!(
+        scene_layout_choices(Orientation::Vertical, true, "vertical-split").len(),
+        6
+    );
+    // Plan 279 M5: a scene with two cameras lists its own kind too.
+    let two = scene_layout_choices(Orientation::Vertical, true, "vertical-camera-pip");
+    let two: Vec<_> = two.iter().skip(6).map(|choice| choice.value).collect();
+    assert_eq!(two, ["vertical-dual-split", "vertical-camera-pip"]);
+    let off = scene_layout_choices(Orientation::Horizontal, false, "screen-only");
     let disabled: Vec<&str> = off
         .iter()
         .filter(|choice| choice.disabled)
@@ -127,7 +134,11 @@ fn lists_the_layouts_of_the_studios_mode_the_camera_ones_off_without_a_camera() 
         Some("Choose a camera in Sources to use Screen + camera, Camera only, and Side by side.")
     );
     assert_eq!(
-        scene_layout_camera_line(&scene_layout_choices(Orientation::Horizontal, true)),
+        scene_layout_camera_line(&scene_layout_choices(
+            Orientation::Horizontal,
+            true,
+            "screen-only"
+        )),
         None
     );
 }

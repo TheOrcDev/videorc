@@ -72,6 +72,8 @@ pub enum Command {
     Microphone,
     Clip(u32),
     Scene(String),
+    /// Cut to a ready camera (plan 279).
+    CutToCamera(String),
     /// Studio's Add scene… (plan 231 D14): the Studio page opens its picker.
     AddScene,
     /// Background settings (P575): Scene opens on the camera's Background.
@@ -238,6 +240,25 @@ fn camera_background_commands(
         },
     ));
     rows
+}
+
+/// Plan 279: "Cut to Overhead camera" for each ready camera that isn't on
+/// stream; none with one camera.
+fn camera_cut_rows(cuts: Vec<crate::cameras::PaletteCut>, connected: bool) -> Vec<Row> {
+    cuts.into_iter()
+        .map(|cut| {
+            Row::new(
+                format!("camera-cut-{}", cut.id),
+                "Session",
+                videorc_app_core::cameras::copy::cut_to(&cut.name),
+                Command::CutToCamera(cut.id),
+                connected,
+            )
+            .keywords(&["camera", "switch camera", "angle"])
+            .shortcut(cut.key)
+            .context("Camera")
+        })
+        .collect()
 }
 
 /// Plan 263 R4: "Turn on ring light" or "Turn off ring light", and "Ring
@@ -548,7 +569,9 @@ fn command_icon(command: &Command) -> Option<IconName> {
         // the Avatar page's glyph stands in.
         Command::AvatarTab(_) => IconName::Smiley,
         Command::SidekickTab(_) => IconName::UserSound,
-        Command::VideorcCamera(_) | Command::CameraBackground(_) => IconName::VideoCamera,
+        Command::VideorcCamera(_) | Command::CameraBackground(_) | Command::CutToCamera(_) => {
+            IconName::VideoCamera
+        }
         Command::RingLight(_) | Command::RingLightSettings => IconName::Lightbulb,
         Command::BlindSpots(_) | Command::BlindSpotsPeek | Command::BlindSpotsSettings => {
             IconName::FrameCorners
@@ -988,6 +1011,7 @@ impl CommandPalette {
                 .context("Camera"),
             );
         }
+        rows.extend(camera_cut_rows(crate::cameras::palette_cuts(), connected));
         // Plan 263 R4: the ring light's two rows; the toggle is off while
         // the platform can't draw it, its settings always open.
         rows.extend(ring_light_rows(crate::ring_light::palette_state()));
@@ -1593,6 +1617,11 @@ impl CommandPalette {
                 .run(action);
             }
             Command::RingLight(on) => crate::ring_light::set_on(on, cx),
+            Command::CutToCamera(id) => {
+                if let Some(cameras) = crate::cameras::controller(cx) {
+                    cameras.read(cx).cut(&id);
+                }
+            }
             Command::BlindSpots(on) => crate::blind_spots::set_on(on, cx),
             Command::BlindSpotsPeek => crate::blind_spots::peek(cx),
             Command::FocusZoom(on) => crate::focus_zoom::set_on(on, cx),
@@ -2151,6 +2180,22 @@ mod tests {
         palette.update_in(window, |palette, window, cx| palette.toggle(window, cx));
         window.run_until_parked();
         (runtime, palette, window)
+    }
+
+    #[test]
+    fn each_ready_camera_has_a_cut_with_its_own_key() {
+        let cut = |id: &str, key: Option<&str>| crate::cameras::PaletteCut {
+            id: id.into(),
+            name: format!("{id} camera"),
+            key: key.map(Into::into),
+        };
+        assert!(camera_cut_rows(Vec::new(), true).is_empty());
+        let rows = camera_cut_rows(vec![cut("Desk", None), cut("Wide", Some("F13"))], true);
+        let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["Cut to Desk camera", "Cut to Wide camera"]);
+        assert_eq!(rows[1].command, Command::CutToCamera("Wide".into()));
+        assert_eq!(rows[0].shortcut, None);
+        assert!(rows[1].shortcut.is_some());
     }
 
     /// The settings as hydrated: `videorc.theme` (`None` the default) and

@@ -6,6 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
+use super::cameras::{SceneCamera, normalize_scene_cameras};
 use super::model::{
     NamedScene, hydrate_working_scene, normalize_saved_scene_cloud, normalize_scene_app,
     normalize_scene_audio, normalize_scene_visual, scene_name_error,
@@ -129,6 +130,7 @@ pub fn normalize_scene(raw: &Value) -> Result<Scene, Invalid> {
         background: horizontal["background"].clone(),
         audio,
         cloud: normalize_saved_scene_cloud(field("cloud")),
+        cameras: normalize_scene_cameras(field("cameras")),
     })
 }
 
@@ -198,6 +200,7 @@ pub fn hydrate_scenes(raw: Option<&Value>) -> HydratedScenes {
             pending_shortcuts: pending_shortcuts.cloned(),
             vertical_layouts_repaired: raw.get("verticalLayoutsRepaired")
                 == Some(&Value::Bool(true)),
+            camera: raw.get("camera").and_then(SceneCamera::from_json),
         }),
         read_only: false,
         error,
@@ -300,6 +303,8 @@ pub fn vertical_twin_preset(preset: &str) -> &str {
     match preset {
         "camera-only" => "vertical-camera-only",
         "screen-only" => "vertical-screen-only",
+        "dual-split" => "vertical-dual-split",
+        "camera-pip" => "vertical-camera-pip",
         _ => DEFAULT_LAST_VERTICAL_PRESET,
     }
 }

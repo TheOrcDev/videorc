@@ -617,6 +617,12 @@ impl<B: StudioBackend> Studio<B> {
                             None,
                         )
                         .map(|mut params| {
+                            crate::cameras::ids::say_off_at_start(
+                                &mut params.layout,
+                                &view.capture.sources,
+                                &inner.sources.devices.devices,
+                                &view.studio,
+                            );
                             // As a Record start sends it (`start_scene`), and
                             // as Electron's `startBufferOnlySession` did: the
                             // committed scene with the working background.
@@ -896,12 +902,18 @@ impl<B: StudioBackend> Studio<B> {
             // The mark with the capture config it is read with.
             let mark: ReloadMark = inner.reload_mark();
             let view = inner.settings_view();
-            let params = preview_scene::studio_scene_params(
+            let mut params = preview_scene::studio_scene_params(
                 &view.capture,
                 &view.studio,
                 &inner.sources.devices.devices,
                 false,
                 &inner.exclusion.wanted,
+            );
+            crate::cameras::ids::say_off_at_start(
+                &mut params.layout,
+                &view.capture.sources,
+                &inner.sources.devices.devices,
+                &view.studio,
             );
             let Ok(mut params) = serde_json::to_value(&params) else {
                 return Ok(());

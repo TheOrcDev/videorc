@@ -23,6 +23,13 @@
   on two cameras on Mac and one elsewhere, fold B-cam's B1 in, and build
   Linux ISO files last (see [Owner decisions](#owner-decisions)). The
   slices are written for these answers.
+- **The look, answered 2026-12-23** on its own Live page (W125, Q488 to
+  Q491): small live pictures in the Cameras strip; **Ready cameras lives in
+  Sources → Camera, not in a Cameras tab in Settings** (read "Settings →
+  Cameras" below as Sources); **each scene remembers its camera**, so a cut
+  saves into the scene on stream and the scene keys switch cameras too; the
+  rest as shown. A scene that never had a cut shows the camera picked in
+  Sources, and with one ready camera nothing changes.
 - **Base:** `origin/main` `d19eb914e` (2026-12-21).
 - **Starting point:** Neon's multi-camera audit on main `d19eb914e`
   (Live page `170a6125…`, thread S4z:P7998:G15sa). Every claim it made

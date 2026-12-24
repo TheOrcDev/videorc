@@ -1,0 +1,724 @@
+use std::sync::{Arc, Mutex};
+
+use videorc_protocol::ui_settings::{
+    UiSettingsChange, UiSettingsGetParams, UiSettingsSetParams, UiSettingsSnapshot,
+};
+use videorc_protocol::{
+    AudioProcessingUpdateParams, AudioProcessingUpdateResult, BackendHealth, DeviceList,
+    PreviewScreenStartParams, PreviewScreenStatus, RecordingStatus, Scene, SessionStopParams,
+    StartSessionParams,
+};
+
+use super::super::StudioConfig;
+use super::super::test_support::Silent;
+use super::*;
+use crate::client::methods::RemoteIntentAckParams;
+
+/// Answers the camera requests and remembers them; nothing else.
+#[derive(Default)]
+struct Cameras {
+    asked: Mutex<Vec<(&'static str, Value)>>,
+    refuse: Mutex<Option<&'static str>>,
+}
+
+impl StudioBackend for Cameras {
+    async fn health(&self) -> Result<BackendHealth, RpcError> {
+        Silent.health().await
+    }
+    async fn devices(&self) -> Result<DeviceList, RpcError> {
+        Silent.devices().await
+    }
+    async fn recording_status(&self) -> Result<RecordingStatus, RpcError> {
+        Silent.recording_status().await
+    }
+    async fn scene(&self) -> Result<Scene, RpcError> {
+        Silent.scene().await
+    }
+    async fn settings_get(
+        &self,
+        params: UiSettingsGetParams,
+    ) -> Result<UiSettingsSnapshot, RpcError> {
+        Silent.settings_get(params).await
+    }
+    async fn settings_set(
+        &self,
+        params: UiSettingsSetParams,
+    ) -> Result<UiSettingsChange, RpcError> {
+        Silent.settings_set(params).await
+    }
+    async fn session_start(&self, params: StartSessionParams) -> Result<RecordingStatus, RpcError> {
+        Silent.session_start(params).await
+    }
+    async fn session_stop(&self, params: SessionStopParams) -> Result<RecordingStatus, RpcError> {
+        Silent.session_stop(params).await
+    }
+    async fn audio_processing_update(
+        &self,
+        params: AudioProcessingUpdateParams,
+    ) -> Result<AudioProcessingUpdateResult, RpcError> {
+        Silent.audio_processing_update(params).await
+    }
+    async fn remote_intent_ack(&self, params: RemoteIntentAckParams) -> Result<(), RpcError> {
+        Silent.remote_intent_ack(params).await
+    }
+    async fn remote_surface_publish(&self, snapshot: Value) -> Result<(), RpcError> {
+        Silent.remote_surface_publish(snapshot).await
+    }
+    async fn preview_screen_start(
+        &self,
+        params: PreviewScreenStartParams,
+    ) -> Result<PreviewScreenStatus, RpcError> {
+        Silent.preview_screen_start(params).await
+    }
+    async fn scene_request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
+        self.asked.lock().unwrap().push((method, params.clone()));
+        if let Some(code) = *self.refuse.lock().unwrap() {
+            return Err(RpcError::new(method, code, "no"));
+        }
+        match method {
+            CUT_METHOD => Ok(json!({
+                "cameraId": params["cameraId"], "changed": true, "sceneRevision": 4,
+            })),
+            SET_READY_METHOD | STATUS_METHOD => Ok(json!({ "revision": 1, "cameras": [] })),
+            _ => Err(RpcError::not_connected(method)),
+        }
+    }
+}
+
+fn studio() -> (Arc<Cameras>, Studio<Cameras>) {
+    let backend = Arc::new(Cameras::default());
+    let studio = Studio::new(backend.clone(), StudioConfig::default());
+    studio.lock().settings.hydrate(UiSettingsSnapshot {
+        revision: 1,
+        entries: Default::default(),
+        local_storage_migrated: true,
+    });
+    (backend, studio)
+}
+
+fn camera_id(studio: &Studio<Cameras>) -> Value {
+    studio.lock().capture.config["sources"]["cameraId"].clone()
+}
+
+fn ids(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+#[test]
+fn a_saved_list_reads_without_blanks_or_repeats() {
+    assert_eq!(camera_ids(None), ids(&[]));
+    assert_eq!(camera_ids(Some(&json!("a"))), ids(&[]));
+    assert_eq!(
+        camera_ids(Some(&json!(["a", "", 3, "b", "a"]))),
+        ids(&["a", "b"])
+    );
+    let ready = |saved: Value| {
+        let settings = json!({ "readyCameras": saved }).to_string();
+        ids_of(&saved_ready(&StudioSettings::load(Some(&Value::String(
+            settings,
+        )))))
+    };
+    assert_eq!(ready(json!(null)), ids(&[]));
+    assert_eq!(
+        ready(json!([{ "id": "a", "name": "A" }, { "id": "" }, 3, { "id": "b" }, { "id": "a" }])),
+        ids(&["a", "b"])
+    );
+}
+
+#[test]
+fn nothing_is_sent_for_a_studio_with_one_camera() {
+    assert_eq!(list_to_send(&[], None), None);
+    assert_eq!(list_to_send(&[], Some("a")), None);
+    assert_eq!(list_to_send(&ids(&["a"]), Some("a")), None);
+    // A main camera picked later still goes in, or a cut away closes it.
+    assert_eq!(
+        list_to_send(&ids(&["b"]), Some("a")),
+        Some(ids(&["a", "b"]))
+    );
+    assert_eq!(
+        list_to_send(&ids(&["b", "a"]), Some("a")),
+        Some(ids(&["b", "a"]))
+    );
+}
+
+#[tokio::test]
+async fn the_list_is_saved_and_sent_again_to_a_new_backend() {
+    let (backend, studio) = studio();
+    studio.send_ready_cameras().await.unwrap();
+    assert!(backend.asked.lock().unwrap().is_empty());
+
+    studio.set_ready_cameras(&ids(&["a", "b"])).await.unwrap();
+    studio.send_ready_cameras().await.unwrap();
+    let asked = backend.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    for (method, params) in asked.iter() {
+        assert_eq!(*method, SET_READY_METHOD);
+        assert_eq!(params["cameras"][0]["cameraId"], "a");
+        assert_eq!(params["cameras"][1]["cameraId"], "b");
+        // The canvas a camera is opened for, so a cut restarts nothing.
+        assert!(params["video"]["width"].is_number());
+        serde_json::from_value::<videorc_protocol::cameras::CamerasReadySetParams>(params.clone())
+            .expect("the backend reads it");
+    }
+}
+
+#[test]
+fn each_camera_brings_its_own_background() {
+    let backgrounds = json!({ "b": { "mode": "blur", "blurPct": 60 } });
+    let params = ready_params(
+        &ids(&["a", "b"]),
+        &json!({ "layout": { "cameraMirror": true }, "video": {} }),
+        Some(&backgrounds),
+        &[],
+        |_| None,
+    );
+    assert!(params["cameras"][0].get("background").is_none());
+    assert_eq!(params["cameras"][1]["background"]["mode"], "blur");
+    assert_eq!(params["cameras"][0]["mirror"], true);
+}
+
+#[tokio::test]
+async fn after_a_cut_the_studio_names_that_camera() {
+    let (backend, studio) = studio();
+    studio.cut_to_camera("b").await.unwrap();
+    assert_eq!(camera_id(&studio), "b");
+    assert_eq!(
+        *backend.asked.lock().unwrap(),
+        [(CUT_METHOD, json!({ "cameraId": "b" }))]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_cut_changes_nothing() {
+    let (backend, studio) = studio();
+    let before = camera_id(&studio);
+    *backend.refuse.lock().unwrap() = Some("camera-paused");
+    assert_eq!(
+        studio.cut_to_camera("b").await,
+        Err(CutError::Refused(CameraCutRefusal::Paused))
+    );
+    *backend.refuse.lock().unwrap() = Some("invalid-params");
+    assert!(matches!(
+        studio.cut_to_camera("b").await,
+        Err(CutError::Failed(_))
+    ));
+    assert_eq!(camera_id(&studio), before);
+}
+
+#[tokio::test]
+async fn quick_cuts_end_on_the_last_one() {
+    let (_, studio) = studio();
+    let (first, second, third) = tokio::join!(
+        studio.cut_to_camera("a"),
+        studio.cut_to_camera("b"),
+        studio.cut_to_camera("c"),
+    );
+    assert!(first.is_ok() && second.is_ok() && third.is_ok());
+    assert_eq!(camera_id(&studio), "c");
+}
+
+/// The backend has cut: the app follows it even when it can't save that.
+#[tokio::test]
+async fn a_cut_that_could_not_be_saved_is_still_followed() {
+    let backend = Arc::new(Cameras::default());
+    let studio = Studio::new(backend, StudioConfig::default());
+    studio.cut_to_camera("b").await.unwrap();
+    assert_eq!(camera_id(&studio), "b");
+}
+
+#[tokio::test]
+async fn a_refused_press_answers_with_one_toast_and_a_cut_says_nothing() {
+    let (backend, studio) = studio();
+    let studio = Arc::new(studio);
+    let mut notices = studio.notices();
+    let status = serde_json::from_value(json!({ "revision": 1, "cameras": [{
+        "cameraId": "b", "name": "Desk camera", "state": "paused",
+        "main": false, "ready": true, "onStream": false,
+    }]}))
+    .unwrap();
+    let all = crate::cameras::entries(&status, &[]);
+
+    studio.press_camera_cut(&all[0], &all).await;
+    assert!(notices.try_recv().is_err(), "the Preview shows a cut");
+
+    *backend.refuse.lock().unwrap() = Some("camera-paused");
+    studio.press_camera_cut(&all[0], &all).await;
+    let Ok(NoticeCommand::Show(toast)) = notices.try_recv() else {
+        panic!("a toast");
+    };
+    assert!(toast.answers_press);
+    assert_eq!(toast.title, "Desk camera is paused");
+    assert!(notices.try_recv().is_err());
+
+    // A recording that keeps its picture began meanwhile: main's own words.
+    *backend.refuse.lock().unwrap() = Some("scene-change-refused");
+    studio.press_camera_cut(&all[0], &all).await;
+    let Ok(NoticeCommand::Show(toast)) = notices.try_recv() else {
+        panic!("a toast");
+    };
+    assert_eq!(toast.title, super::super::fixed_picture::copy::SCENE);
+    assert!(notices.try_recv().is_err());
+}
+
+const OLD: &str = "camera:windows-dshow:usb";
+const NEW: &str = "camera:windows-dshow:usb~1111";
+const TWIN: &str = "camera:windows-dshow:usb~2222";
+
+fn listed(id: &str, other: Option<&str>) -> Device {
+    serde_json::from_value(json!({
+        "id": id, "name": format!("name of {id}"), "kind": "camera", "status": "available",
+        "alternateId": other,
+    }))
+    .unwrap()
+}
+
+/// What the ready list says of `id`'s background, read as the backend reads it.
+fn said(id: &str, name: Option<&str>, backgrounds: &Value, devices: &[Device]) -> Option<String> {
+    let video = capture_config::CaptureConfig::default().video;
+    let config = json!({ "layout": {}, "video": video });
+    let params = ready_params(&ids(&[id]), &config, Some(backgrounds), devices, |_| {
+        name.map(str::to_string)
+    });
+    serde_json::from_value::<videorc_protocol::cameras::CamerasReadySetParams>(params.clone())
+        .expect("the backend reads it");
+    params["cameras"][0]["background"]["mode"]
+        .as_str()
+        .map(str::to_string)
+}
+
+#[test]
+fn a_background_is_found_under_every_id_of_its_camera() {
+    let blur = json!({ "mode": "blur", "blurPct": 60, "cameraName": "USB Camera" });
+    let twins = [listed(NEW, Some(OLD)), listed(TWIN, None)];
+    let blurred = Some("blur".to_string());
+    assert_eq!(said(NEW, None, &json!({ OLD: blur }), &twins), blurred);
+    assert_eq!(said(OLD, None, &json!({ NEW: blur }), &twins), blurred);
+    // An Off from another time never uncovers the room; one for all the ids
+    // the camera has does.
+    let old = json!({ NEW: { "mode": "off" }, OLD: blur });
+    assert_eq!(said(NEW, None, &old, &twins), blurred);
+    let chosen = json!({ NEW: { "mode": "off", "coversIds": [NEW, OLD] }, OLD: blur });
+    assert_eq!(said(NEW, None, &chosen, &twins).as_deref(), Some("off"));
+    // An Off that may be an old one is not said.
+    assert_eq!(
+        said(NEW, None, &json!({ NEW: { "mode": "off" } }), &twins),
+        None
+    );
+}
+
+/// Away, a camera has only the name the app saved: with it, it is sent with
+/// its twin's blur, so it never opens plain when it is plugged in.
+#[tokio::test]
+async fn a_ready_camera_that_is_away_is_sent_with_its_blur() {
+    let (backend, studio) = studio();
+    let named = |id: &str| -> Device {
+        serde_json::from_value(json!({
+            "id": id, "name": "USB Camera", "kind": "camera", "status": "available",
+        }))
+        .unwrap()
+    };
+    let (first, second) = (
+        "camera:avfoundation-native:01",
+        "camera:avfoundation-native:02",
+    );
+    studio.lock().sources.devices.devices = vec![named(first), named(second)];
+    studio
+        .set_ready_cameras(&ids(&["desk", first, second]))
+        .await
+        .unwrap();
+    let studio = Arc::new(studio);
+    studio
+        .apply_background_of(Some(first), &json!({ "mode": "blur", "blurPct": 60 }))
+        .await;
+    // The second one goes, and the list is saved again without it.
+    studio.lock().sources.devices.devices = vec![named(first)];
+    studio
+        .set_ready_cameras(&ids(&["desk", second]))
+        .await
+        .unwrap();
+    backend.asked.lock().unwrap().clear();
+    studio.send_ready_cameras().await.unwrap();
+    let asked = backend.asked.lock().unwrap();
+    let cameras = asked[0].1["cameras"].as_array().unwrap();
+    let away = cameras.iter().find(|camera| camera["cameraId"] == second);
+    assert_eq!(away.unwrap()["background"]["mode"], "blur");
+}
+
+/// A blur picked for a ready camera that is away is saved with that camera's
+/// name, not the main one's, and is there when it comes back in another port.
+#[tokio::test]
+async fn a_blur_picked_while_a_camera_is_away_finds_it_again() {
+    let (backend, studio) = studio();
+    let named = |id: &str| -> Device {
+        serde_json::from_value(json!({
+            "id": id, "name": "USB Camera", "kind": "camera", "status": "available",
+        }))
+        .unwrap()
+    };
+    let port = |n: u8| format!("camera:linux-v4l2:2f6465762f76346c2f62792d706174682f6{n}");
+    let (before, after) = (port(1), port(2));
+    {
+        let mut inner = studio.lock();
+        let mut config = inner.capture.config.clone();
+        config["sources"]["cameraId"] = json!("desk");
+        config["sources"]["cameraName"] = json!("Desk camera");
+        inner.capture.set(config, None);
+        inner.sources.devices.devices = vec![named(&before)];
+    }
+    let studio = Arc::new(studio);
+    studio
+        .set_ready_cameras(&ids(&["desk", &before]))
+        .await
+        .unwrap();
+    studio.lock().sources.devices.devices = Vec::new();
+    studio
+        .apply_background_of(Some(&before), &json!({ "mode": "blur", "blurPct": 60 }))
+        .await;
+    studio.lock().sources.devices.devices = vec![named(&after)];
+    backend.asked.lock().unwrap().clear();
+    studio
+        .set_ready_cameras(&ids(&["desk", &after]))
+        .await
+        .unwrap();
+    let asked = backend.asked.lock().unwrap();
+    let cameras = asked[0].1["cameras"].as_array().unwrap();
+    assert_eq!(cameras[1]["background"]["mode"], "blur");
+    assert!(
+        cameras[0].get("background").is_none(),
+        "never the main one's"
+    );
+}
+
+/// An identical camera is plugged in beside a ready one: everything saved for
+/// the first goes on with it, and the backend hears its new id with its blur.
+#[tokio::test]
+async fn the_saved_cameras_move_to_their_new_ids() {
+    let (backend, studio) = studio();
+    studio
+        .set_ready_cameras(&ids(&["desk", OLD]))
+        .await
+        .unwrap();
+    studio
+        .update_studio_settings(|settings| {
+            settings.set(
+                "cameraBackgrounds",
+                json!({ OLD: { "mode": "blur", "blurPct": 60 } }),
+            );
+        })
+        .await
+        .ok();
+    let on_canvas = other_camera_source_id(OLD);
+    {
+        let mut inner = studio.lock();
+        let mut config = inner.capture.config.clone();
+        config["sources"]["cameraId"] = json!("desk");
+        config["sources"]["cameras"] = json!([OLD]);
+        config["layout"]["sourceTransformOverrides"] = json!({ on_canvas.as_str(): { "x": 1 } });
+        config["layout"]["cameraOptions"] = json!({ OLD: { "mirror": true } });
+        inner.capture.set(config, None);
+        inner.sources.devices.devices = vec![
+            listed("desk", None),
+            listed(NEW, Some(OLD)),
+            listed(TWIN, None),
+        ];
+    }
+    backend.asked.lock().unwrap().clear();
+
+    // Not while something runs.
+    studio.follow_camera_ids(|_| false).await;
+    assert!(backend.asked.lock().unwrap().is_empty());
+
+    studio.follow_camera_ids(|_| true).await;
+    {
+        let inner = studio.lock();
+        assert_eq!(inner.cameras_ready_now(), ids(&["desk", NEW]));
+        let config = &inner.capture.config;
+        assert_eq!(config["sources"]["cameras"], json!([NEW]));
+        assert_eq!(
+            config["layout"]["sourceTransformOverrides"],
+            json!({ other_camera_source_id(NEW): { "x": 1 } })
+        );
+        assert_eq!(
+            config["layout"]["cameraOptions"],
+            json!({ NEW: { "mirror": true } })
+        );
+        let asked = backend.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, SET_READY_METHOD);
+        assert_eq!(asked[0].1["cameras"][1]["cameraId"], NEW);
+        assert_eq!(asked[0].1["cameras"][1]["background"]["mode"], "blur");
+    }
+
+    // Once: the next device list has nothing left to move.
+    studio.follow_camera_ids(|_| true).await;
+    assert_eq!(backend.asked.lock().unwrap().len(), 1);
+}
+
+/// While a show runs the camera keeps the id it was opened under.
+#[tokio::test]
+async fn a_cut_to_a_camera_under_its_old_id_keeps_its_name() {
+    let (_, studio) = studio();
+    studio.lock().sources.devices.devices = vec![listed(NEW, Some(OLD)), listed(TWIN, None)];
+    studio.cut_to_camera(OLD).await.unwrap();
+    let inner = studio.lock();
+    let sources = &inner.capture.config["sources"];
+    assert_eq!(sources["cameraId"], OLD);
+    assert_eq!(sources["cameraName"], format!("name of {NEW}"));
+}
+
+/// During a show Sources lists a ready camera under its new id. Picking it is
+/// picking the camera that runs.
+#[test]
+fn a_pick_during_a_show_keeps_the_id_in_use() {
+    let (_, studio) = studio();
+    let mut inner = studio.lock();
+    let mut config = inner.capture.config.clone();
+    config["sources"]["cameraId"] = json!(OLD);
+    inner.capture.set(config, None);
+    inner.sources.devices.devices = vec![listed(NEW, Some(OLD)), listed(TWIN, None)];
+    assert_eq!(inner.camera_id_in_use(NEW), OLD);
+    assert_eq!(inner.camera_id_in_use(OLD), OLD);
+    assert_eq!(inner.camera_id_in_use(TWIN), TWIN);
+    // Another camera in the USB port of one that was ready is not that one.
+    let port = "camera:linux-v4l2:2f6465762f76346c2f62792d706174682f61";
+    let mut config = inner.capture.config.clone();
+    config["sources"]["cameraId"] = json!(port);
+    inner.capture.set(config, None);
+    inner.sources.devices.devices = vec![listed("brio", Some(port))];
+    assert_eq!(inner.camera_id_in_use("brio"), "brio");
+}
+
+/// The Studio starts with both twins plugged in: the saved camera can't be
+/// told from the other, so nothing takes its place or its background.
+#[tokio::test]
+async fn a_saved_camera_nobody_answers_to_is_not_guessed() {
+    let (backend, studio) = studio();
+    studio
+        .set_ready_cameras(&ids(&["desk", OLD]))
+        .await
+        .unwrap();
+    studio
+        .update_studio_settings(|settings| {
+            settings.set(
+                "cameraBackgrounds",
+                json!({ OLD: { "mode": "blur", "blurPct": 60 } }),
+            );
+        })
+        .await
+        .ok();
+    {
+        let mut inner = studio.lock();
+        let mut config = inner.capture.config.clone();
+        config["sources"]["cameraId"] = json!("desk");
+        inner.capture.set(config, None);
+        inner.sources.devices.devices =
+            vec![listed("desk", None), listed(NEW, None), listed(TWIN, None)];
+    }
+    backend.asked.lock().unwrap().clear();
+    studio.follow_camera_ids(|_| true).await;
+    assert!(backend.asked.lock().unwrap().is_empty());
+    studio.send_ready_cameras().await.unwrap();
+    let asked = backend.asked.lock().unwrap();
+    let cameras = asked[0].1["cameras"].as_array().unwrap();
+    assert_eq!(cameras.len(), 2);
+    // Under its own id, which the backend refuses to guess, with its blur.
+    assert_eq!(cameras[1]["cameraId"], OLD);
+    assert_eq!(cameras[1]["background"]["mode"], "blur");
+}
+
+/// Blur turned off under the new id is off, whatever the old one had.
+#[tokio::test]
+async fn a_background_turned_off_stays_off() {
+    let (backend, studio) = studio();
+    let studio = Arc::new(studio);
+    studio
+        .set_ready_cameras(&ids(&["desk", NEW]))
+        .await
+        .unwrap();
+    studio
+        .update_studio_settings(|settings| {
+            settings.set(
+                "cameraBackgrounds",
+                json!({ OLD: { "mode": "blur", "blurPct": 60 } }),
+            );
+        })
+        .await
+        .ok();
+    studio.lock().sources.devices.devices = vec![listed(NEW, Some(OLD)), listed(TWIN, None)];
+    backend.asked.lock().unwrap().clear();
+    studio
+        .apply_background_of(Some(NEW), &json!({ "mode": "off" }))
+        .await;
+    let asked = backend.asked.lock().unwrap();
+    let sent = asked
+        .iter()
+        .find(|(method, _)| *method == SET_READY_METHOD)
+        .expect("the ready list");
+    let camera = sent.1["cameras"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|camera| camera["cameraId"] == NEW)
+        .unwrap();
+    assert_eq!(camera["background"]["mode"], "off");
+}
+
+/// The same for the ready list: the blur in use is sent, never an old Off.
+#[test]
+fn the_ready_list_never_says_an_old_off() {
+    let port = "camera:linux-v4l2:2f6465762f76346c2f62792d706174682f61";
+    let by_id = "camera:linux-v4l2:aa";
+    for (used, now) in [(OLD, NEW), (NEW, OLD), (by_id, port), (port, by_id)] {
+        let all = json!({ used: { "mode": "blur", "blurPct": 60 }, now: { "mode": "off" } });
+        let devices = [listed(now, Some(used))];
+        assert_eq!(
+            said(now, None, &all, &devices).as_deref(),
+            Some("blur"),
+            "{used}"
+        );
+    }
+}
+
+/// Two identical cameras in one scene: a green screen for one leaves the other
+/// as it is, and an Off for one leaves the other's blur.
+#[tokio::test]
+async fn identical_cameras_keep_their_own_choice() {
+    let (_, studio) = studio();
+    let studio = Arc::new(studio);
+    let twins = vec![listed(NEW, None), listed(TWIN, None)];
+    studio.lock().sources.devices.devices = twins.clone();
+    let mode = |id: &str| {
+        let inner = studio.lock();
+        let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+        said(
+            id,
+            None,
+            settings.get("cameraBackgrounds").unwrap_or(&json!({})),
+            &twins,
+        )
+    };
+    studio
+        .apply_background_of(Some(NEW), &json!({ "mode": "off" }))
+        .await;
+    studio
+        .apply_background_of(Some(TWIN), &json!({ "mode": "green" }))
+        .await;
+    assert_eq!(mode(NEW).as_deref(), Some("off"));
+    assert_eq!(mode(TWIN).as_deref(), Some("green"));
+    studio
+        .apply_background_of(Some(TWIN), &json!({ "mode": "blur", "blurPct": 60 }))
+        .await;
+    studio
+        .apply_background_of(Some(NEW), &json!({ "mode": "off" }))
+        .await;
+    assert_eq!(mode(NEW).as_deref(), Some("off"));
+    assert_eq!(mode(TWIN).as_deref(), Some("blur"));
+}
+
+/// The app is closed and started again with both twins plugged in, so no
+/// camera names its earlier id. The ready camera that had the blur has it.
+#[tokio::test]
+async fn a_moved_camera_keeps_its_blur_after_a_restart() {
+    let (backend, studio) = studio();
+    studio
+        .set_ready_cameras(&ids(&["desk", OLD]))
+        .await
+        .unwrap();
+    studio
+        .update_studio_settings(|settings| {
+            settings.set(
+                "cameraBackgrounds",
+                json!({ OLD: { "mode": "blur", "blurPct": 60 }, NEW: { "mode": "off" } }),
+            );
+            settings.set("cameraLooks", json!({ OLD: { "brightness": 0.2 } }));
+        })
+        .await
+        .ok();
+    {
+        let mut inner = studio.lock();
+        let mut config = inner.capture.config.clone();
+        config["sources"]["cameraId"] = json!("desk");
+        inner.capture.set(config, None);
+        inner.sources.devices.devices = vec![
+            listed("desk", None),
+            listed(NEW, Some(OLD)),
+            listed(TWIN, None),
+        ];
+    }
+    studio.follow_camera_ids(|_| true).await;
+    studio.lock().sources.devices.devices =
+        vec![listed("desk", None), listed(NEW, None), listed(TWIN, None)];
+    backend.asked.lock().unwrap().clear();
+    studio.send_ready_cameras().await.unwrap();
+    let asked = backend.asked.lock().unwrap();
+    let camera = &asked[0].1["cameras"][1];
+    assert_eq!(camera["cameraId"], NEW);
+    assert_eq!(camera["background"]["mode"], "blur");
+    let inner = studio.lock();
+    let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+    assert_eq!(settings.get("cameraLooks").unwrap()[NEW]["brightness"], 0.2);
+}
+
+fn camera_box(id: &str, x: f64, y: f64, width: f64, height: f64) -> SceneSource {
+    let transform = json!({"x": x, "y": y, "width": width, "height": height});
+    serde_json::from_value(json!({
+        "id": format!("source:{id}"), "name": "Camera", "kind": "camera", "deviceId": id,
+        "transform": transform, "defaultTransform": transform,
+    }))
+    .unwrap()
+}
+
+/// Seen in the real app: with the main camera over the whole canvas, each
+/// added camera landed on the one before it.
+#[test]
+fn added_cameras_take_their_own_corners_over_a_full_picture() {
+    let layout = PresetCameraLayout::of(&json!({}));
+    let mut taken = vec![StageRect::of(
+        &camera_box("main", 0.0, 0.0, 1.0, 1.0).transform,
+    )];
+    for _ in 0..3 {
+        let place = free_corner(&layout, 1920.0, 1080.0, &taken);
+        for other in &taken[1..] {
+            assert!(place.x != other.x || place.y != other.y, "{place:?}");
+        }
+        taken.push(place);
+    }
+    assert!(taken[1].x > 0.5 && taken[1].y > 0.5, "bottom right first");
+}
+
+/// Two cameras are told apart by their names; one stays "Camera".
+#[test]
+fn cameras_in_a_scene_go_by_their_names_from_the_second_on() {
+    let studio = StudioSettings::load(Some(&json!({
+        "readyCameras": [{"id": "gone", "name": "Overhead"}]
+    })));
+    let devices = [listed("desk", None)];
+    let names = |all: &[SceneSource]| -> Vec<String> {
+        sources_with_camera_names(all, &json!({}), &studio, &devices)
+            .iter()
+            .map(|source| source.name.clone())
+            .collect()
+    };
+    let all = [
+        camera_box("desk", 0.0, 0.0, 1.0, 1.0),
+        camera_box("gone", 0.5, 0.5, 0.2, 0.2),
+        camera_box("unknown", 0.0, 0.5, 0.2, 0.2),
+    ];
+    assert_eq!(names(&all[..1]), ["Camera"]);
+    assert_eq!(names(&all), ["name of desk", "Overhead", "Camera"]);
+}
+
+/// A camera that left the list just as the backend cut to it keeps the name the
+/// app saved: its blur may be found by nothing else.
+#[tokio::test]
+async fn a_cut_to_a_camera_that_has_just_gone_keeps_its_name() {
+    let (_, studio) = studio();
+    studio.lock().sources.devices.devices = vec![listed("a", None), listed("b", None)];
+    studio.set_ready_cameras(&ids(&["a", "b"])).await.unwrap();
+    studio.lock().sources.devices.devices = vec![listed("a", None)];
+    studio.cut_to_camera("b").await.unwrap();
+    let inner = studio.lock();
+    assert_eq!(inner.capture.config["sources"]["cameraName"], "name of b");
+    let cut = inner.scenes.switch.last_cut.as_ref().unwrap();
+    assert_eq!(cut.camera.name.as_deref(), Some("name of b"));
+}

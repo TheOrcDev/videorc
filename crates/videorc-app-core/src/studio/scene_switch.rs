@@ -57,16 +57,19 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 
+use super::cameras::name_other_cameras;
 use super::capture_config::{self, CaptureConfigView, simulcast_armed};
 use super::js_value::{get, string, truthy};
 use super::preview_scene::{LayoutCommit, studio_scene_params};
 use super::settings::{SettingWrite, StudioSettings, encode, keys};
 use super::source_selection::{SourceKind, merge_source_kind, source_kind_fields};
 use super::{Connection, Inner, Studio, StudioBackend};
+use crate::cameras::options::with_camera_looks;
 use crate::client::RpcError;
 use crate::log::Logger;
 use crate::notices::{NoticeCommand, NotifyOnce, ToastRequest};
 use crate::scenes::background::{resolve_saved_background, snapshot_background};
+use crate::scenes::cameras::{SceneCamera, name_camera};
 use crate::scenes::framing::{
     layout_preset_memory_patch, orientation_default_preset, recalled_layout_framing,
     remember_layout_framing, vertical_orientation_video_patch,
@@ -334,6 +337,13 @@ struct Committed {
     scene_switch: bool,
 }
 
+/// A camera cut the backend confirmed.
+#[derive(Debug, Clone)]
+pub(super) struct LastCut {
+    pub(super) revision: u64,
+    pub(super) camera: SceneCamera,
+}
+
 /// `persistedWorkingRef`: the scene and look last persisted, so a commit
 /// that only repeats them is not taken for an edit, and what the capture
 /// showed then (D2's pick is a change of it).
@@ -393,6 +403,12 @@ pub(super) struct SwitchCore {
     going_on: HashMap<String, usize>,
     /// `latestLayoutTransactionCommitRef`: the newest commit by revision.
     last_commit: Option<Committed>,
+    /// Plan 279: the last cut and its scene revision. A commit from before it
+    /// that is applied after it keeps the cut's camera.
+    pub(super) last_cut: Option<LastCut>,
+    /// A change of the cameras waits for the end of a recording that keeps
+    /// its picture.
+    pub(super) cameras_wait: bool,
     /// `sceneSwitchProgress` (#1275).
     pub(super) progress: Option<SceneSwitchProgress>,
     /// `confirmedVisualRef`: the look last persisted (`None`: the launch's,
@@ -585,6 +601,14 @@ pub fn scene_reload_retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(ms.min(15_000))
 }
 
+/// The keys of a source selection that say which camera it uses.
+fn is_camera_key(key: &str) -> bool {
+    matches!(
+        key,
+        "cameraId" | "cameraName" | "cameraOff" | "wantedCameraId" | "wantedCameraName"
+    )
+}
+
 /// `{...sources, ...cameraSources(from)}`: every camera key written, an
 /// absent one removed.
 fn apply_camera_sources(sources: &mut Map<String, Value>, from: &Value) {
@@ -699,6 +723,8 @@ struct Minted {
     protected: Vec<u32>,
     session_active: bool,
     generation: u64,
+    /// The scene's other cameras (plan 279 M5).
+    others: Vec<String>,
 }
 
 /// A commit's sources with every kind picked or switched off since the
@@ -1005,12 +1031,19 @@ impl Inner {
             Some(id) => id.clone(),
             None => self.scenes.on_stream.clone(),
         };
+        let leg_scene = leg_id.and_then(|id| self.stored_scene(&id));
+        let sources = options
+            .sources_override
+            .as_ref()
+            .unwrap_or(&self.capture.config["sources"]);
+        let others = self.other_cameras_of(layout, sources, leg_scene.as_ref());
         Minted {
+            others,
             intent,
             requested: self.capture.config.clone(),
             studio: self.aligned_studio_settings(),
             background,
-            leg_scene: leg_id.and_then(|id| self.stored_scene(&id)),
+            leg_scene,
             protected: self.exclusion.wanted.clone(),
             session_active,
             generation: self.bootstrap_generation,
@@ -1314,6 +1347,7 @@ impl<B: StudioBackend> Studio<B> {
             protected,
             session_active,
             generation,
+            others,
         } = minted;
         // From here the transaction ends however this future ends.
         let ending = TransactionEnd {
@@ -1322,10 +1356,11 @@ impl<B: StudioBackend> Studio<B> {
         };
         self.publish();
 
-        let sources = options
+        let mut sources = options
             .sources_override
             .clone()
             .unwrap_or_else(|| requested["sources"].clone());
+        name_other_cameras(&mut sources, &others);
         let devices = self.lock().sources.devices.devices.clone();
         // Plan 258: the camera's look and background at the output boundary
         // (`cameraOutputLayout`), so no commit can drop either.
@@ -1335,6 +1370,13 @@ impl<B: StudioBackend> Studio<B> {
             string(sources.get("cameraName")),
             &studio,
             &devices,
+        );
+        let mut layout = with_camera_looks(&layout, &others, &studio, &devices);
+        crate::cameras::ids::say_off(
+            &mut layout,
+            string(sources.get("cameraId")),
+            &devices,
+            &studio,
         );
 
         // Plan 210 S3: the strict check, against the held devices (one fresh
@@ -2023,11 +2065,34 @@ impl<B: StudioBackend> Studio<B> {
                 next["video"] = video;
                 next["verticalRestoreVideo"] = restore_video;
             }
-            let (sources, capture_picked) = sources_with_newer_picks(
-                &committed.sources,
-                &committed.sources_before,
-                &current["sources"],
-            );
+            // A cut the backend made before this commit is not a pick: the
+            // commit named the camera after it. A cut made later stays, also
+            // when it went to the camera the settings named already.
+            let cut = inner
+                .scenes
+                .switch
+                .last_cut
+                .take()
+                .filter(|cut| current["sources"]["cameraId"] == cut.camera.id.as_str());
+            let (undone, cut) = match cut {
+                Some(cut) if cut.revision <= committed.revision => (true, None),
+                cut => (false, cut),
+            };
+            let now = if undone {
+                merge_source_kind(
+                    &current["sources"],
+                    &committed.sources_before,
+                    SourceKind::Camera,
+                )
+            } else {
+                current["sources"].clone()
+            };
+            let (mut sources, capture_picked) =
+                sources_with_newer_picks(&committed.sources, &committed.sources_before, &now);
+            if let (Some(cut), Value::Object(sources)) = (&cut, &mut sources) {
+                name_camera(sources, &cut.camera);
+            }
+            inner.scenes.switch.last_cut = cut;
             next["sources"] = sources;
             let (memory_key, memory_value) = layout_preset_memory_patch(&to);
             next[memory_key] = memory_value;
@@ -2275,6 +2340,21 @@ impl<B: StudioBackend> Studio<B> {
     /// False with no camera, a background that isn't one, or a refused
     /// commit (the next commit carries it).
     pub async fn apply_camera_background(self: &Arc<Self>, background: &Value) -> bool {
+        self.apply_background_of(None, background).await
+    }
+
+    /// The background of one camera of the scene on stream: the main one
+    /// (`None`) or another by its id (plan 279 M5). The ready list carries it
+    /// to the camera itself, before the scene goes out again.
+    pub async fn apply_background_of(
+        self: &Arc<Self>,
+        camera_id: Option<&str>,
+        background: &Value,
+    ) -> bool {
+        if camera_id.is_some() {
+            self.wait_for_layout_proof().await;
+        }
+        // After the wait: a recording may have begun in it.
         if self.refuse_fixed_picture() {
             return false;
         }
@@ -2282,15 +2362,14 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            let Some(camera) = string(inner.capture.config["sources"].get("cameraId"))
+            let main = string(inner.capture.config["sources"].get("cameraId"))
                 .filter(|id| !id.is_empty())
-                .map(str::to_string)
-            else {
+                .map(str::to_string);
+            let Some(camera) = camera_id.map(str::to_string).or_else(|| main.clone()) else {
                 return false;
             };
-            let camera_name = string(inner.capture.config["sources"].get("cameraName"))
-                .filter(|name| !name.is_empty())
-                .map(str::to_string);
+            let main_name = main.as_deref().and_then(|id| inner.saved_camera_name(id));
+            let camera_name = inner.saved_camera_name(&camera);
             let mut settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
             let Some(backgrounds) = super::camera_background::save_camera_background(
                 settings.get("cameraBackgrounds"),
@@ -2316,22 +2395,42 @@ impl<B: StudioBackend> Studio<B> {
             }
             super::camera_background::camera_output_layout(
                 &inner.capture.config["layout"],
-                Some(&camera),
-                camera_name.as_deref(),
+                main.as_deref(),
+                main_name.as_deref(),
                 &settings,
                 &inner.sources.devices.devices,
             )
         };
         self.publish();
         let _ = self.flush_settings().await;
-        self.request_layout_transaction(
-            layout,
-            TransactionOptions {
-                quiet: true,
-                ..TransactionOptions::default()
-            },
-        )
-        .await
+        let quiet = TransactionOptions {
+            quiet: true,
+            ..TransactionOptions::default()
+        };
+        // The ready list is nothing with one camera.
+        let Some(camera_id) = camera_id else {
+            // The main camera's background is in the layout, which waits for
+            // nothing. The list has it too: a cut away from the camera must
+            // find the background it has now.
+            let committed = self.request_layout_transaction(layout, quiet).await;
+            let _ = self.send_ready_cameras().await;
+            return committed;
+        };
+        // Another camera's goes out in that list alone.
+        let told = self.send_ready_cameras().await.is_ok();
+        // Read again: the layout may have changed while the list was tried.
+        self.wait_for_layout_proof().await;
+        let layout = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            inner.capture.config["layout"].clone()
+        };
+        let committed = self.request_layout_transaction(layout, quiet).await;
+        if !told {
+            self.say_background_not_changed(camera_id, background);
+        }
+        told && committed
     }
 
     /// Plan 258 D4 (`migratedSettings` in use-studio.tsx): until it settles,
@@ -2486,13 +2585,14 @@ impl<B: StudioBackend> Studio<B> {
         if refused {
             return ApplyResult::fixed_picture();
         }
-        let Some((stored, config)) = ({
+        let Some((stored, config, camera_sources)) = ({
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            inner
-                .stored_scene(id)
-                .map(|scene| (scene, inner.capture.config.clone()))
+            inner.stored_scene(id).map(|scene| {
+                let camera_sources = inner.sources_with_scene_camera(&scene);
+                (scene, inner.capture.config.clone(), camera_sources)
+            })
         }) else {
             return ApplyResult::failed();
         };
@@ -2505,7 +2605,7 @@ impl<B: StudioBackend> Studio<B> {
         if let Some(layout) = &options.layout {
             target.set_layout(orientation, layout.clone());
         }
-        let saved = saved_scene_view(&target, orientation, &config["sources"]);
+        let saved = saved_scene_view(&target, orientation, &camera_sources);
         // Plan 210 S10: the follower hears every apply that is not its own.
         if !options.origin_follow {
             let _ = self
@@ -2635,6 +2735,14 @@ impl<B: StudioBackend> Studio<B> {
             }
             if repaired.is_some() {
                 apply_camera_sources(&mut sources, &visual["sources"]);
+            } else {
+                // Plan 279: the camera this scene remembers. Read here, not
+                // from before the window was found: a cut can land between.
+                let own = self.lock().sources_with_scene_camera(&stored);
+                if let Value::Object(own) = own {
+                    sources.retain(|key, _| own.contains_key(key) || !is_camera_key(key));
+                    sources.extend(own.into_iter().filter(|(key, _)| is_camera_key(key)));
+                }
             }
             if !live && let Some(microphone) = &microphone {
                 for (key, value) in [
@@ -3223,6 +3331,7 @@ mod tests {
             background: Value::Null,
             audio: None,
             cloud: None,
+            cameras: Vec::new(),
         }
     }
 

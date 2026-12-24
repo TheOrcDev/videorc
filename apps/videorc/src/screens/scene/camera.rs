@@ -14,9 +14,10 @@ use gpui::{
     point, prelude::*, px,
 };
 use serde_json::json;
+use videorc_app_core::cameras::copy as cameras_copy;
 use videorc_app_core::editor::inspector::{
-    InspectorSelection, InspectorView, camera_settings_defaults, camera_shape_patch,
-    copy as inspector_copy, show_whole_picture_patch,
+    InspectorSelection, InspectorView, camera_shape_patch, copy as inspector_copy,
+    show_whole_picture_patch,
 };
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::camera_background_art::{Art, choice_art};
@@ -169,15 +170,22 @@ impl ScenePage {
                 .title(view.title.clone())
                 .children(self.visibility_row(view, cx))
                 .child(
-                    Button::new("scene-camera-reset")
-                        .icon(IconName::ArrowCounterClockwise)
-                        .label(inspector_copy::CAMERA_RESET_LABEL)
-                        .size(ButtonSize::Xs)
-                        .variant(ButtonVariant::Outline)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.controls.camera_reset.open(window, cx);
-                            cx.notify();
-                        })),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("scene-camera-reset")
+                                .icon(IconName::ArrowCounterClockwise)
+                                .label(inspector_copy::CAMERA_RESET_LABEL)
+                                .size(ButtonSize::Xs)
+                                .variant(ButtonVariant::Outline)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.controls.camera_reset.open(window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .children(self.remove_camera_button(cx)),
                 )
                 .into_any_element(),
         );
@@ -398,6 +406,27 @@ impl ScenePage {
             );
         }
         sections
+    }
+
+    /// Plan 279 M6: takes an added camera off the Freeform canvas.
+    fn remove_camera_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let camera = self.editor.other_camera.clone()?;
+        if !self.model.layout.freeform {
+            return None;
+        }
+        Some(
+            Button::new("scene-camera-remove")
+                .icon(IconName::Trash)
+                .label(cameras_copy::REMOVE_CAMERA)
+                .size(ButtonSize::Xs)
+                .variant(ButtonVariant::Outline)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    let (studio, camera) = (this.studio.clone(), camera.clone());
+                    this.run(async move {
+                        studio.remove_camera_from_canvas(&camera).await;
+                    });
+                })),
+        )
     }
 
     /// One background tile (`camera-background-tiles.tsx`): the kit's
@@ -870,7 +899,11 @@ impl ScenePage {
                 .label(inspector_copy::CAMERA_RESET_LABEL)
                 .variant(ButtonVariant::Destructive)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.apply_layout_patch(camera_settings_defaults());
+                    let studio = this.studio.clone();
+                    let camera = this.editor.other_camera.clone();
+                    this.run(async move {
+                        studio.reset_camera(camera.as_deref()).await;
+                    });
                     this.controls.camera_reset.close(window, cx);
                     cx.notify();
                 })),
