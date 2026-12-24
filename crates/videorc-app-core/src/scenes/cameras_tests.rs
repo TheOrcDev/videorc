@@ -189,9 +189,8 @@ fn a_broken_camera_never_costs_the_scene() {
 #[test]
 fn only_a_layout_for_more_cameras_names_another() {
     let ready = ids(&["desk", "wide", "overhead"]);
-    let others = |layout: Value, main: Option<&str>, own: &[&str], away: &[&str]| {
-        let own: Vec<SceneCamera> = own.iter().map(|id| camera(id)).collect();
-        other_cameras(&layout, main, &own, &ready, |id| !away.contains(&id))
+    let others = |layout: Value, main: Option<&str>, second: Option<&str>, away: &[&str]| {
+        other_cameras(&layout, main, second, &ready, |id| !away.contains(&id))
     };
     let split = json!({ "layoutPreset": "dual-split", "arrangementMode": "preset" });
     let pip = json!({ "layoutPreset": "vertical-camera-pip" });
@@ -202,31 +201,41 @@ fn only_a_layout_for_more_cameras_names_another() {
         "vertical-split",
     ] {
         let layout = json!({ "layoutPreset": one });
-        assert!(others(layout, Some("desk"), &["desk", "wide"], &[]).is_empty());
+        assert!(others(layout, Some("desk"), Some("wide"), &[]).is_empty());
     }
-    assert_eq!(others(split.clone(), Some("desk"), &[], &[]), ["wide"]);
+    // A layout that never had one starts with a camera that is there.
+    assert_eq!(others(split.clone(), Some("desk"), None, &[]), ["wide"]);
     assert_eq!(
-        others(pip.clone(), Some("desk"), &["desk", "overhead"], &[]),
+        others(split.clone(), Some("desk"), None, &["wide"]),
         ["overhead"]
     );
     // The main camera is never its own second one.
-    assert_eq!(others(pip, Some("wide"), &["desk", "wide"], &[]), ["desk"]);
+    assert_eq!(
+        others(pip.clone(), Some("wide"), Some("wide"), &[]),
+        ["desk"]
+    );
     assert!(
-        others(split.clone(), None, &[], &[]).is_empty(),
+        others(split.clone(), None, Some("wide"), &[]).is_empty(),
         "camera off"
     );
-    // Unplugged: another one stands in, and it is back when it is plugged in.
-    let own = ["desk", "overhead"];
-    assert_eq!(
-        others(split.clone(), Some("desk"), &own, &["overhead"]),
-        ["wide"]
-    );
-    assert_eq!(
-        others(split.clone(), Some("desk"), &own, &["overhead", "wide"]),
-        ["overhead"]
-    );
+    // The scene's own keeps its box while it is unplugged, beside a camera that
+    // could stand in: viewers never see one nobody picked. Off the ready list it
+    // is off air, and nobody takes its place either.
+    for layout in [&split, &pip] {
+        for away in [&[][..], &["overhead"], &["overhead", "wide"]] {
+            assert_eq!(
+                others(layout.clone(), Some("desk"), Some("overhead"), away),
+                ["overhead"]
+            );
+        }
+        for ready in [&["desk", "wide"][..], &[]] {
+            let ready = ids(ready);
+            let shown = other_cameras(layout, Some("desk"), Some("overhead"), &ready, |_| true);
+            assert!(shown.is_empty(), "{shown:?}");
+        }
+    }
     let one = ids(&["desk"]);
-    assert!(other_cameras(&split, Some("desk"), &[], &one, |_| true).is_empty());
+    assert!(other_cameras(&split, Some("desk"), None, &one, |_| true).is_empty());
 
     let free = json!({
         "layoutPreset": "camera-only", "arrangementMode": "freeform",
@@ -236,10 +245,10 @@ fn only_a_layout_for_more_cameras_names_another() {
         }
     });
     assert_eq!(
-        others(free.clone(), Some("desk"), &[], &[]),
+        others(free.clone(), Some("desk"), None, &[]),
         ["wide", "overhead"]
     );
-    assert_eq!(others(free, Some("wide"), &[], &[]), ["overhead"]);
+    assert_eq!(others(free, Some("wide"), None, &[]), ["overhead"]);
 }
 
 #[test]
