@@ -66,6 +66,7 @@ import { takeSiblingPaths } from './lib/separate-source-take-gates.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
+import { waitUntilStill } from './lib/ui-stands-still.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 // Point is in the GPUI app only.
@@ -240,6 +241,8 @@ async function turnPointOn() {
   const before = await ask('point.get')
   assert.equal(before.enabled, false, 'Point must be off until it is turned on')
   const ui = createUiDriver(smoke)
+  // The row under the Preview still moves right after the start.
+  await waitUntilStill(() => ui.waitFor(POINT_SWITCH))
   const { element: clicked } = await ui.click(POINT_SWITCH)
   const on = await waitFor(
     () => ask('point.get'),
@@ -247,7 +250,7 @@ async function turnPointOn() {
     'the Studio switch to turn Point on'
   ).catch(async (error) => {
     const now = await ui.waitFor(POINT_SWITCH).catch(String)
-    const { entries } = await ask('ui.settings.get')
+    const { entries } = await ask('ui.settings.get', {})
     const kept = JSON.parse(entries['videorc.settings'] ?? '{}').point
     // Off and not kept: the click never reached the switch. On: the app took
     // it, and the backend was not told.
