@@ -17388,13 +17388,35 @@ fn blit_rgba_to_yuv420p(
             map_source_column(dest_x as u32, source, &fit, options.mirror_x)
         })
         .collect::<Vec<_>>();
+    let draw_width = draw_right - draw_left;
+    let draw_height = draw_bottom - draw_top;
+    let plain = !masked && options.camera_look.is_neutral();
+    let repeats_rows = (source.height as usize) * 2 <= draw_height;
+    // A screen that is not the canvas's size: nothing to decide per pixel, so
+    // its rows take the 1:1 copy's loops.
+    if plain
+        && !repeats_rows
+        && let Some(luma_columns) = luma_columns.iter().copied().collect::<Option<Vec<_>>>()
+        && let Some(chroma_columns) = chroma_columns.iter().copied().collect::<Option<Vec<_>>>()
+    {
+        compositor_cpu_pool().install(|| {
+            blit_resized_rgba_to_yuv420p(
+                source,
+                dest,
+                (canvas_width, canvas_height),
+                &fit,
+                (draw_left, draw_top, draw_right, draw_bottom),
+                (&luma_columns, &chroma_columns),
+                write_black,
+            );
+        });
+        return true;
+    }
     let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
     let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
     // A nearest-neighbour upscale repeats source rows. Reuse complete rows
     // within each band so workers can write their slices independently.
-    let draw_width = draw_right - draw_left;
-    let draw_height = draw_bottom - draw_top;
-    if !masked && options.camera_look.is_neutral() && (source.height as usize) * 2 <= draw_height {
+    if plain && repeats_rows {
         let draw_luma_band = |band_top: usize, band: &mut [u8]| {
             let mut previous_source_y = None;
             for row_index in 0..band.len() / canvas_width {
@@ -18223,6 +18245,104 @@ fn blit_keyed_rgba_to_yuv420p(
                         }
                     }
                 });
+        },
+    );
+}
+
+/// A nearest-neighbour draw with no mask, key or camera look: each row's
+/// source pixels are gathered in order, then converted by the 1:1 copy's row
+/// loops. `columns` are the source columns of the drawn luma and chroma texels.
+fn blit_resized_rgba_to_yuv420p(
+    source: &RgbaSource<'_>,
+    dest: &mut [u8],
+    canvas: (usize, usize),
+    fit: &SourceFit,
+    draw: (usize, usize, usize, usize),
+    columns: (&[u32], &[u32]),
+    write_black: bool,
+) {
+    let blit = match (source.format, write_black) {
+        (SourcePixelFormat::Bgra, false) => blit_resized_ordered_to_yuv420p::<2, 0, false>,
+        (SourcePixelFormat::Bgra, true) => blit_resized_ordered_to_yuv420p::<2, 0, true>,
+        (SourcePixelFormat::Rgba, false) => blit_resized_ordered_to_yuv420p::<0, 2, false>,
+        (SourcePixelFormat::Rgba, true) => blit_resized_ordered_to_yuv420p::<0, 2, true>,
+    };
+    blit(source, dest, canvas, fit, draw, columns);
+}
+
+fn blit_resized_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: bool>(
+    source: &RgbaSource<'_>,
+    dest: &mut [u8],
+    (canvas_width, canvas_height): (usize, usize),
+    fit: &SourceFit,
+    (draw_left, draw_top, draw_right, draw_bottom): (usize, usize, usize, usize),
+    (luma_columns, chroma_columns): (&[u32], &[u32]),
+) {
+    let uv_width = canvas_width.div_ceil(2);
+    let uv_height = canvas_height.div_ceil(2);
+    let uv_left = draw_left / 2;
+    let uv_top = draw_top / 2;
+    let uv_right = uv_left + chroma_columns.len();
+    let uv_bottom = draw_bottom.div_ceil(2).min(uv_height);
+    let source_row = |dest_y: usize| {
+        let source_y = map_source_row(dest_y as u32, source, fit)? as usize;
+        let stride = source.width as usize * 4;
+        Some(
+            source.bytes[source_y * stride..][..stride]
+                .as_chunks::<4>()
+                .0,
+        )
+    };
+    let (y_plane, chroma_planes) = dest.split_at_mut(canvas_width * canvas_height);
+    let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
+    rayon::join(
+        || {
+            y_plane[draw_top * canvas_width..draw_bottom * canvas_width]
+                .par_chunks_mut(canvas_width)
+                .enumerate()
+                .for_each_init(
+                    || vec![0_u8; luma_columns.len() * 4],
+                    |gathered, (relative_y, row)| {
+                        let Some(pixels) = source_row(draw_top + relative_y) else {
+                            return;
+                        };
+                        for (pixel, column) in
+                            gathered.as_chunks_mut::<4>().0.iter_mut().zip(luma_columns)
+                        {
+                            *pixel = pixels[*column as usize];
+                        }
+                        luma_row::<R, B, BLACK>(&mut row[draw_left..draw_right], gathered);
+                    },
+                );
+        },
+        || {
+            u_plane[uv_top * uv_width..uv_bottom * uv_width]
+                .par_chunks_mut(uv_width)
+                .zip(v_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
+                .enumerate()
+                .for_each_init(
+                    // `chroma_row` reads the first of each pair.
+                    || vec![0_u8; chroma_columns.len() * 8],
+                    |gathered, (relative_y, (u_row, v_row))| {
+                        let dest_y = ((uv_top + relative_y) * 2).min(draw_bottom - 1);
+                        let Some(pixels) = source_row(dest_y) else {
+                            return;
+                        };
+                        for (pair, column) in gathered
+                            .as_chunks_mut::<8>()
+                            .0
+                            .iter_mut()
+                            .zip(chroma_columns)
+                        {
+                            pair[..4].copy_from_slice(&pixels[*column as usize]);
+                        }
+                        chroma_row::<R, B, BLACK>(
+                            &mut u_row[uv_left..uv_right],
+                            &mut v_row[uv_left..uv_right],
+                            gathered,
+                        );
+                    },
+                );
         },
     );
 }
@@ -21715,6 +21835,200 @@ mod tests {
                 )
             },
         );
+    }
+
+    /// The per-pixel form a resized draw had, as the oracle for its row loops.
+    fn blit_resized_per_pixel_reference(
+        source: &RgbaSource<'_>,
+        dest: &mut [u8],
+        (width, height): (usize, usize),
+        fit: &SourceFit,
+        mirror_x: bool,
+        write_black: bool,
+    ) {
+        let cut = fit
+            .rect()
+            .intersect_canvas(width as u32, height as u32)
+            .unwrap()
+            .visible;
+        let (left, top) = (cut.x as usize, cut.y as usize);
+        let (right, bottom) = (left + cut.width as usize, top + cut.height as usize);
+        let sample = |x: usize, y: usize| {
+            let source_x = map_source_column(x as u32, source, fit, mirror_x)?;
+            let source_y = map_source_row(y as u32, source, fit)?;
+            let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
+            if a >= 16 {
+                let (u, v) = rgb_to_uv(r, g, b);
+                Some((rgb_to_y(r, g, b), u, v))
+            } else {
+                write_black.then_some((16, 128, 128))
+            }
+        };
+        for y in top..bottom {
+            for x in left..right {
+                if let Some((luma, ..)) = sample(x, y) {
+                    dest[y * width + x] = luma;
+                }
+            }
+        }
+        let (uv_width, uv_height) = (width.div_ceil(2), height.div_ceil(2));
+        for uv_y in top / 2..bottom.div_ceil(2) {
+            for uv_x in left / 2..right.div_ceil(2) {
+                if let Some((_, u, v)) =
+                    sample((uv_x * 2).min(right - 1), (uv_y * 2).min(bottom - 1))
+                {
+                    let at = width * height + uv_y * uv_width + uv_x;
+                    dest[at] = u;
+                    dest[at + uv_width * uv_height] = v;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resized_row_loops_match_the_per_pixel_form() {
+        let crop = SceneCrop {
+            left: 0.1,
+            top: 0.2,
+            right: 0.05,
+            bottom: 0.0,
+        };
+        // Canvas, source, and the box: smaller, larger and squeezed, at odd
+        // and even places, and hanging off each side of the canvas.
+        let cases = [
+            ((40, 24), (32, 18), (0, 0, 40, 24)),
+            ((41, 25), (50, 31), (0, 0, 41, 25)),
+            ((40, 24), (33, 19), (3, 5, 21, 13)),
+            ((40, 24), (33, 19), (4, 2, 20, 12)),
+            ((41, 25), (30, 20), (-7, -3, 37, 27)),
+            ((41, 25), (30, 20), (11, 9, 43, 29)),
+            ((40, 24), (9, 40), (5, 3, 30, 20)),
+        ];
+        let mut resized = 0;
+        for (index, ((canvas_w, canvas_h), (source_w, source_h), (x, y, width, height))) in
+            cases.into_iter().enumerate()
+        {
+            let pixels = noisy_rgba(source_w, source_h, 0x51_7cc1 + index as u64);
+            let canvas = noisy_rgba(canvas_w, canvas_h, 11 + index as u64);
+            let before = canvas[..raw_yuv420p_len(canvas_w, canvas_h)].to_vec();
+            let rect = SignedPixelRect {
+                x,
+                y,
+                width,
+                height,
+            };
+            for (format, needs_base) in [
+                (SourcePixelFormat::Bgra, false),
+                (SourcePixelFormat::Rgba, false),
+                (SourcePixelFormat::Bgra, true),
+                (SourcePixelFormat::Rgba, true),
+            ] {
+                for (crop, contain, mirror_x) in [
+                    (SceneCrop::none(), false, false),
+                    (SceneCrop::none(), true, false),
+                    (crop, false, true),
+                ] {
+                    let source = RgbaSource {
+                        bytes: &pixels,
+                        width: source_w,
+                        height: source_h,
+                        format,
+                    };
+                    let options = SourceRenderOptions {
+                        crop,
+                        pan: (0.0, 0.0),
+                        contain,
+                        mirror_x,
+                        mask: SceneMask::None,
+                        chroma_key: None,
+                        camera_look: crate::protocol::CameraLook::default(),
+                        linear: false,
+                    };
+                    let fit =
+                        source_fit(source_w, source_h, rect, contain, crop, (0.0, 0.0)).unwrap();
+                    let (w, h) = (canvas_w as usize, canvas_h as usize);
+                    let mut expected = before.clone();
+                    if needs_base {
+                        fill_yuv420p(&mut expected, canvas_w, canvas_h, 16, 128, 128);
+                    }
+                    resized += usize::from(cpu_fit_is_scaled(&fit));
+                    blit_resized_per_pixel_reference(
+                        &source,
+                        &mut expected,
+                        (w, h),
+                        &fit,
+                        mirror_x,
+                        needs_base,
+                    );
+                    let mut actual = before.clone();
+                    assert!(blit_rgba_to_yuv420p(
+                        &source,
+                        &mut actual,
+                        canvas_w,
+                        canvas_h,
+                        rect,
+                        needs_base,
+                        options,
+                    ));
+                    assert_eq!(
+                        actual, expected,
+                        "case {index} {format:?} base {needs_base} contain {contain} mirror {mirror_x}"
+                    );
+                }
+            }
+        }
+        assert!(resized > 60, "{resized}");
+    }
+
+    /// `cargo test -p videorc-backend --lib resized_1080p_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing probe, run by hand"]
+    fn resized_1080p_cost() {
+        let (width, height) = (1920_u32, 1080_u32);
+        for (source_w, source_h) in [(1600, 900), (2560, 1440)] {
+            let pixels = noisy_rgba(source_w, source_h, 42);
+            let source = RgbaSource {
+                bytes: &pixels,
+                width: source_w,
+                height: source_h,
+                format: SourcePixelFormat::Bgra,
+            };
+            let rect = SignedPixelRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            // A mask-free draw with a look that changes nothing visible takes
+            // the per-pixel loops, so it is the "before".
+            for (label, contrast) in [("row loops", 1.0), ("per pixel, with a look", 1.000_01)] {
+                let options = SourceRenderOptions {
+                    crop: SceneCrop::none(),
+                    pan: (0.0, 0.0),
+                    contain: false,
+                    mirror_x: false,
+                    mask: SceneMask::None,
+                    chroma_key: None,
+                    camera_look: crate::protocol::CameraLook {
+                        contrast,
+                        ..Default::default()
+                    },
+                    linear: false,
+                };
+                let mut bytes = vec![0; raw_yuv420p_len(width, height)];
+                let mut frames = Vec::new();
+                for _ in 0..200 {
+                    let started = Instant::now();
+                    blit_rgba_to_yuv420p(&source, &mut bytes, width, height, rect, true, options);
+                    frames.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                frames.sort_by(f64::total_cmp);
+                eprintln!(
+                    "{source_w}x{source_h} {label}: {:.3} ms/frame wall",
+                    frames[100]
+                );
+            }
+        }
     }
 
     /// Even and odd canvases, the degenerate 0x0 (sized as 1x1), and 1080p.
