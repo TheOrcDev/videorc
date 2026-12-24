@@ -115,6 +115,8 @@ const LIGHT_MS = 2000
 const SLOW = process.env.VIDEORC_BLIND_SPOTS_CAPTURE_SLOW === '1'
 const PATIENCE = SLOW ? 4 : 1
 const AFTER_MS = 3000 * (SLOW ? 2 : 1)
+/** A slow hosted Mac draws under one new picture a second at 4K 60, and ten are needed. */
+const GRAB_AFTER_MS = 3000 * (SLOW ? 6 : 1)
 /** The owner agrees to clips of about six seconds. */
 const MAX_CLIP_MS = 7500 * PATIENCE
 const NAME = 'smoke:blind-spots-capture'
@@ -491,7 +493,8 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
     if (way === 'during') await set({ on: true })
     if (way.startsWith('look')) await set({ [way]: true })
     const lit = grab ? await state() : await lights(LIGHT_MS)
-    const [windows] = await Promise.all([windowsOnScreen(), sleep(way === 'look3' ? 0 : AFTER_MS)])
+    const after = grab ? GRAB_AFTER_MS : way === 'look3' ? 0 : AFTER_MS
+    const [windows] = await Promise.all([windowsOnScreen(), sleep(after)])
     const now = await state()
     const setup = grab
       ? [...coverFailures(windows, place), ...grabFailures(await commandLines(), screens)]
