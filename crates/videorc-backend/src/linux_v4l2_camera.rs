@@ -198,6 +198,24 @@ fn twin_group_needs_by_path(nodes: &[&DiscoveredV4l2Node]) -> bool {
     false
 }
 
+/// Whether the camera at `index` shares its `by-id` link with another USB
+/// camera that is plugged in now: udev builds the link from the model and the
+/// serial, so two devices with the same ones (or with no serial) fight for it.
+fn shares_by_id_link(nodes: &[DiscoveredV4l2Node], index: usize) -> bool {
+    let Some(own) = nodes[index].usb.as_ref() else {
+        return false;
+    };
+    nodes.iter().enumerate().any(|(other, node)| {
+        other != index
+            && node.usb.as_ref().is_some_and(|usb| {
+                usb.vendor == own.vendor
+                    && usb.product == own.product
+                    && usb.serial == own.serial
+                    && (usb.usb_port.is_none() || usb.usb_port != own.usb_port)
+            })
+    })
+}
+
 /// In-run identity memory for Linux V4L2 USB cameras (plan 279 M1):
 /// - Once a physical camera (`by_path`) was listed under its `by-path` id in
 ///   this run, it keeps that id even if its twin is unplugged.
@@ -214,6 +232,11 @@ pub struct LinuxCameraStickyIds {
     /// Last seen V4L2 card name per `by_path_key` so swapping a different
     /// camera into the same USB port clears stale sticky/owner entries.
     port_card_name: std::collections::HashMap<String, String>,
+    /// `by-id` camera ids that two cameras answered to at once in this run
+    /// (plan 279 M2b). Such an id never names one camera again: a camera found
+    /// alone under it later may be either one, so it goes by its USB port, and
+    /// the camera that had the id stays missing until its own port is back.
+    shared_by_id: std::collections::HashSet<String>,
     current_aliases: std::collections::HashMap<String, String>,
 }
 
@@ -242,33 +265,38 @@ fn linux_camera_sticky_ids() -> &'static std::sync::Mutex<LinuxCameraStickyIds> 
 /// Resolves a Linux V4L2 device path (such as a `/dev/v4l/by-id/...` link) to
 /// its stable physical `/dev/v4l/by-path/...` link so an on-air camera stays
 /// bound to its physical USB port even if a twin plugs in and udev rewrites
-/// the shared `by-id` symlink to the new twin (plan 279 M1).
+/// the shared `by-id` symlink to the new twin (plan 279 M1). `None` for a
+/// `by-id` link that two cameras shared in this run when no port is known to
+/// have had it: the link may be either camera (plan 279 M2b).
 #[cfg(unix)]
 pub fn resolve_linux_v4l2_running_path_with_state(
     roots: &V4l2Roots,
     device_path: &str,
     state: &LinuxCameraStickyIds,
-) -> String {
+) -> Option<String> {
     if device_path.contains("/by-path/") {
-        return device_path.to_string();
+        return Some(device_path.to_string());
     }
     let camera_id = linux_v4l2_camera_id(device_path);
     if let Some(owned_by_path) = state.owner_by_path_for_by_id(&camera_id) {
-        return owned_by_path.to_string();
+        return Some(owned_by_path.to_string());
+    }
+    if state.shared_by_id.contains(&camera_id) {
+        return None;
     }
     if let Ok(resolved) = std::fs::canonicalize(device_path)
         && let Some(node) = resolved.file_name().and_then(|name| name.to_str())
         && let Some(by_path) = stable_path_for(&roots.by_path, node)
     {
-        return by_path.to_string_lossy().into_owned();
+        return Some(by_path.to_string_lossy().into_owned());
     }
-    device_path.to_string()
+    Some(device_path.to_string())
 }
 
 /// Production Linux helper for pinning a running camera's `by-id` path to its
 /// physical `by-path` link.
 #[cfg(target_os = "linux")]
-pub fn resolve_linux_v4l2_running_path(device_path: &str) -> String {
+pub fn resolve_linux_v4l2_running_path(device_path: &str) -> Option<String> {
     let state = linux_camera_sticky_ids()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -381,11 +409,15 @@ pub fn list_v4l2_cameras_with_state(
         }
     }
 
+    let shares_by_id: Vec<bool> = (0..discovered.len())
+        .map(|index| shares_by_id_link(&discovered, index))
+        .collect();
+
     state.current_aliases.clear();
     discovered
         .into_iter()
-        .zip(use_by_path)
-        .map(|(entry, is_twin_by_path)| {
+        .zip(use_by_path.into_iter().zip(shares_by_id))
+        .map(|(entry, (is_twin_by_path, shares_by_id))| {
             let port_suffix = entry
                 .usb
                 .as_ref()
@@ -402,15 +434,26 @@ pub fn list_v4l2_cameras_with_state(
                 .as_ref()
                 .map(|path| linux_v4l2_camera_id(&path.to_string_lossy()));
 
-            if is_twin_by_path {
+            if let Some(by_id_id) = by_id_id.as_ref().filter(|_| shares_by_id) {
+                state.shared_by_id.insert(by_id_id.clone());
+            }
+            let shared_earlier = by_id_id
+                .as_ref()
+                .is_some_and(|by_id_id| state.shared_by_id.contains(by_id_id));
+            if is_twin_by_path || shared_earlier {
                 if let (Some(by_path_key), Some(by_path_id)) = (by_path_key, by_path_id) {
-                    // If a different camera model replaced what was previously
-                    // in this USB port, drop the old port owner first.
-                    if state
+                    // If a different camera replaced what was previously in
+                    // this USB port, drop the old port owner first.
+                    let other_model = state
                         .port_card_name
                         .get(&by_path_key)
-                        .is_some_and(|prev| prev != &entry.name)
-                    {
+                        .is_some_and(|prev| prev != &entry.name);
+                    let other_link = by_id_id.is_some()
+                        && state
+                            .port_by_id_owner
+                            .get(&by_path_key)
+                            .is_some_and(|prev| Some(prev) != by_id_id.as_ref());
+                    if other_model || other_link {
                         state.port_by_id_owner.remove(&by_path_key);
                     }
                     state
@@ -423,6 +466,9 @@ pub fn list_v4l2_cameras_with_state(
                     // in this port carries that `by-id` as its alternate_id.
                     let alternate_id = state.port_by_id_owner.get(&by_path_key).cloned();
                     if let Some(alt) = alternate_id.as_deref() {
+                        if shares_by_id {
+                            state.shared_by_id.insert(alt.to_string());
+                        }
                         state
                             .current_aliases
                             .insert(by_path_id.clone(), alt.to_string());
@@ -3190,7 +3236,7 @@ mod tests {
         // Running path pinned from by-id -> by-path A (video0).
         assert_eq!(
             resolve_linux_v4l2_running_path_with_state(&roots, &usb_by_id_str, &state),
-            path_a_str
+            Some(path_a_str.clone())
         );
 
         // 3. Plug twin USB Camera into port B (udev moves by-id -> video2).
@@ -3220,7 +3266,7 @@ mod tests {
         // usb_by_id STILL resolves to port A (video0), never video2.
         assert_eq!(
             resolve_linux_v4l2_running_path_with_state(&roots, &usb_by_id_str, &state),
-            path_a_str
+            Some(path_a_str.clone())
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -3264,7 +3310,7 @@ mod tests {
         );
         assert_eq!(
             resolve_linux_v4l2_running_path_with_state(&roots, &by_id_path, &state),
-            path_a
+            Some(path_a.clone())
         );
 
         // Unplug from port A and plug the same camera into port B.
@@ -3293,9 +3339,129 @@ mod tests {
         );
         assert_eq!(
             resolve_linux_v4l2_running_path_with_state(&roots, &by_id_path, &state),
-            path_b
+            Some(path_b.clone())
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// G13dw on #3416: the first of two identical cameras is unplugged, then the
+    /// second is moved, alone, to a port not used before in this run. It must
+    /// never take the first one's id: which of the two it is cannot be told.
+    #[cfg(unix)]
+    #[test]
+    fn linux_an_identical_camera_moved_alone_never_takes_the_missing_ones_id() {
+        for serial in [None, Some("S1")] {
+            let (root, roots) = empty_fake_roots("linux-moved-twin");
+            let by_id_name = "usb-046d_USB_Camera-video-index0";
+            let by_id_path = roots.by_id.join(by_id_name).to_string_lossy().into_owned();
+            let by_id_id = linux_v4l2_camera_id(&by_id_path);
+            let port = |port: &str| format!("pci-0000:00:14.0-usb-0:{port}:1.0-video-index0");
+            let path = |name: &str| {
+                roots
+                    .by_path
+                    .join(port(name))
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let plug = |node: &str, name: &str| {
+                std::fs::write(roots.dev.join(node), b"").unwrap();
+                let _ = std::fs::remove_file(roots.by_id.join(by_id_name));
+                add_fake_usb_node(
+                    &root,
+                    &roots,
+                    FakeUsbNode {
+                        node,
+                        card_name: "USB Camera",
+                        usb_port: &format!("1-{name}"),
+                        vendor: "046d",
+                        product: "0825",
+                        serial,
+                        by_id_name: Some(by_id_name),
+                        by_path_name: Some(&port(name)),
+                    },
+                );
+            };
+            let unplug = |node: &str, name: &str| {
+                let _ = std::fs::remove_dir_all(roots.sysfs_class.join(node));
+                let _ = std::fs::remove_file(roots.by_path.join(port(name)));
+            };
+            let mut state = LinuxCameraStickyIds::default();
+            let list = |state: &mut LinuxCameraStickyIds| {
+                list_v4l2_cameras_with_state(&roots, |_| NodeAccess::Ok, state)
+            };
+
+            plug("video0", "2");
+            assert_eq!(list(&mut state)[0].id, by_id_id);
+            plug("video2", "3");
+            assert_eq!(list(&mut state).len(), 2);
+            unplug("video0", "2");
+            assert_eq!(list(&mut state)[0].id, linux_v4l2_camera_id(&path("3")));
+            unplug("video2", "3");
+            let _ = std::fs::remove_file(roots.by_id.join(by_id_name));
+            assert!(list(&mut state).is_empty());
+
+            // The second camera in a new port: known by that port only.
+            plug("video0", "7");
+            let moved = list(&mut state);
+            assert_eq!(moved.len(), 1);
+            assert_eq!(moved[0].id, linux_v4l2_camera_id(&path("7")));
+            assert_eq!(moved[0].alternate_id, None);
+            assert_eq!(state.alternate_id_for(&by_id_id), None);
+            // The first camera's saved id still means its own, empty port.
+            assert_eq!(
+                resolve_linux_v4l2_running_path_with_state(&roots, &by_id_path, &state),
+                Some(path("2"))
+            );
+
+            // The first camera back in its own port is itself again.
+            plug("video2", "2");
+            let both = list(&mut state);
+            let first = both
+                .iter()
+                .find(|camera| camera.id == linux_v4l2_camera_id(&path("2")))
+                .expect("the first camera's port");
+            assert_eq!(first.alternate_id.as_deref(), Some(by_id_id.as_str()));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Two identical cameras from the start: no port ever had the shared id
+    /// alone, so a scene saved with it shows a missing camera, not the one
+    /// udev's link happens to point at.
+    #[cfg(unix)]
+    #[test]
+    fn linux_a_shared_id_no_port_ever_had_opens_no_camera() {
+        let (root, roots) = empty_fake_roots("linux-shared-id");
+        let by_id_name = "usb-046d_USB_Camera-video-index0";
+        let by_id_path = roots.by_id.join(by_id_name).to_string_lossy().into_owned();
+        for (node, port) in [("video0", "2"), ("video2", "3")] {
+            std::fs::write(roots.dev.join(node), b"").unwrap();
+            let _ = std::fs::remove_file(roots.by_id.join(by_id_name));
+            add_fake_usb_node(
+                &root,
+                &roots,
+                FakeUsbNode {
+                    node,
+                    card_name: "USB Camera",
+                    usb_port: &format!("1-{port}"),
+                    vendor: "046d",
+                    product: "0825",
+                    serial: None,
+                    by_id_name: Some(by_id_name),
+                    by_path_name: Some(&format!("pci-0000:00:14.0-usb-0:{port}:1.0-video-index0")),
+                },
+            );
+        }
+        let mut state = LinuxCameraStickyIds::default();
+        assert_eq!(
+            list_v4l2_cameras_with_state(&roots, |_| NodeAccess::Ok, &mut state).len(),
+            2
+        );
+        assert_eq!(
+            resolve_linux_v4l2_running_path_with_state(&roots, &by_id_path, &state),
+            None
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
