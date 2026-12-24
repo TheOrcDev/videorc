@@ -12,7 +12,8 @@ import { asOnMain, packetNumbers, withFilter, withStandIn } from './lib/trial-gu
 
 const directory = process.env.VIDEORC_TRIAL_DIR
 const app = JSON.parse(readFileSync(process.env.VIDEORC_TRIAL_ARGS, 'utf8'))
-const bin = resolve('vendor/ffmpeg/current/bin')
+// Another folder only to try the script itself on Linux.
+const bin = resolve(process.env.VIDEORC_TRIAL_BIN ?? 'vendor/ffmpeg/current/bin')
 const [ffmpeg, ffprobe] = [join(bin, 'ffmpeg'), join(bin, 'ffprobe')]
 const SECONDS = 8
 const PICTURES = SECONDS * 30
@@ -71,6 +72,8 @@ const made = run(
   [
     ...['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i'],
     `testsrc2=s=1080x1920:r=30:d=${SECONDS},noise=alls=14:allf=t,format=nv12,settb=1/1000000,setpts='N*33333+mod(N*7919\\,5000)'`,
+    // Without this the file names 30 a second, and FFmpeg has nothing to guess.
+    ...['-vf', 'setpts=PTS:strip_fps=1'],
     ...[
       '-fps_mode',
       'passthrough',
