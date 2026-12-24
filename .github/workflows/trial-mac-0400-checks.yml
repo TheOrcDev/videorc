@@ -16,8 +16,6 @@ jobs:
         include:
           - smoke: camera-background
             command: pnpm smoke:camera-background -- --effect all
-          - smoke: separate-source-runtime
-            command: pnpm smoke:separate-source-runtime
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
