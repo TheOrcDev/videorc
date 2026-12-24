@@ -1632,10 +1632,15 @@ export function loadCaptureConfig(): CaptureConfig {
   ) as Partial<CaptureConfig>
   const {
     testPattern: _loadedTestPattern,
-    // The GPUI app's second cameras (plan 279). This app has one camera.
+    // The GPUI app's second cameras and close-ups (plan 279). This app has one
+    // camera and shows it whole.
     cameras: _loadedCameras,
+    cameraCloseUp: _loadedCloseUp,
     ...loadedSources
-  } = (loaded.sources ?? {}) as Partial<CaptureConfig['sources']> & { cameras?: unknown }
+  } = (loaded.sources ?? {}) as Partial<CaptureConfig['sources']> & {
+    cameras?: unknown
+    cameraCloseUp?: unknown
+  }
   const layout = normalizeLayoutSettings(loaded.layout)
 
   return {
@@ -2020,9 +2025,11 @@ export function normalizeLayoutSettings(layout: unknown): LayoutSettings {
     verticalCameraFraming: storedCameraFraming,
     // The other cameras' own settings (plan 279, the GPUI app only).
     cameraOptions: _storedCameraOptions,
+    cameraCloseUp: _storedCloseUp,
     ...candidate
   } = (layout && typeof layout === 'object' ? layout : {}) as Partial<LayoutSettings> & {
     cameraOptions?: unknown
+    cameraCloseUp?: unknown
   }
   const cameraLook = normalizeCameraLook(storedLook)
   const cameraBackground = normalizeCameraBackground(storedBackground)

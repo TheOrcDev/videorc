@@ -245,6 +245,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_preview_handover::tests::preview_handover_writer_never_picks_the_latest_slot',
     'windows_d3d11_session::benchmark::tests::a_refused_frame_stays_for_the_retry',
     'windows_d3d11_session::runtime::windows_buddy_legs_of_one_tick_share_the_animator_step',
+    'windows_d3d11_session::runtime::windows_camera_close_up_narrows_the_camera_on_each_leg',
     'windows_d3d11_session::runtime::windows_html_banner_draws_its_latest_frame_on_each_leg',
     'windows_d3d11_session::runtime::windows_live_plan_draws_the_live_background_on_the_stream_target',
     'windows_d3d11_session::runtime::windows_live_scene_mapping_keeps_slots_auxiliary_geometry_and_takeover',

@@ -666,7 +666,12 @@ pub fn scene_reload_retry_delay(attempt: u32) -> Duration {
 fn is_camera_key(key: &str) -> bool {
     matches!(
         key,
-        "cameraId" | "cameraName" | "cameraOff" | "wantedCameraId" | "wantedCameraName"
+        "cameraId"
+            | "cameraName"
+            | "cameraOff"
+            | "cameraCloseUp"
+            | "wantedCameraId"
+            | "wantedCameraName"
     )
 }
 
@@ -1060,7 +1065,7 @@ impl Inner {
                     (0, on_stream)
                 } else if commit.follow.is_none()
                     && SceneCamera::of_sources(&commit.sources)
-                        .is_some_and(|shown| shown.id == camera.id)
+                        .is_some_and(|shown| shown.shows_as(&camera))
                 {
                     // Read back from the backend with the cut in it.
                     (commit.revision, on_stream)
@@ -1518,6 +1523,7 @@ impl<B: StudioBackend> Studio<B> {
             &layout,
             string(sources.get("cameraId")),
             string(sources.get("cameraName")),
+            crate::cameras::close_up::is_chosen(&sources),
             &studio,
             &devices,
         );
@@ -2229,7 +2235,7 @@ impl<B: StudioBackend> Studio<B> {
                 .switch
                 .last_cut
                 .take()
-                .filter(|cut| current["sources"]["cameraId"] == cut.camera.id.as_str());
+                .filter(|cut| inner.shows_camera(&cut.camera));
             let (undone, cut) = match cut {
                 Some(cut) if cut.revision <= committed.revision => (true, None),
                 cut => (false, cut),
@@ -2553,6 +2559,7 @@ impl<B: StudioBackend> Studio<B> {
                 &inner.capture.config["layout"],
                 main.as_deref(),
                 main_name.as_deref(),
+                crate::cameras::close_up::is_chosen(&inner.capture.config["sources"]),
                 &settings,
                 &inner.sources.devices.devices,
             )
@@ -3454,6 +3461,7 @@ mod tests {
         SceneCamera {
             id: "2".into(),
             name: None,
+            close_up: false,
         }
     }
 

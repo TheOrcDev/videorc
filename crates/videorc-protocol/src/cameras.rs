@@ -31,6 +31,10 @@
 //! [`other_camera_source_id`]. A cut changes what the main box shows and
 //! renames nothing.
 //!
+//! A close-up is a closer framing of a camera that is open anyway: a cut takes
+//! it as `closeUp` beside `cameraId`, and a scene as `layout.cameraCloseUp`. It
+//! opens nothing, and the Camera file of the take stays the whole picture.
+//!
 //! Background effects run on two open cameras at a time on a Mac, the only
 //! system that has them so far; elsewhere there is no limit to report. The main
 //! camera comes first, then the ones on air, then the ones that have one
@@ -126,6 +130,23 @@ impl Default for CameraOptions {
     }
 }
 
+/// A closer framing of the main camera's own picture. It only ever narrows
+/// what the box shows already, so it never brings back what the Lens, a cut
+/// edge or a portrait box leaves out.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraCloseUp {
+    /// How much closer than the box without it, 125 to 200.
+    pub zoom_pct: u32,
+    /// Where it looks, as viewers see the picture (a mirrored one too): -100
+    /// is as far left, 100 as far right as it can, 0 the middle.
+    #[serde(default)]
+    pub offset_x: i32,
+    /// -100 is the top, 100 the bottom.
+    #[serde(default)]
+    pub offset_y: i32,
+}
+
 /// The layout's `cameraChromaKey*` fields for another camera, in their units.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -189,6 +210,7 @@ impl LayoutSettings {
         // The main camera's. Another camera's effect runs in its own session,
         // from the ready list.
         layout.camera_background = None;
+        layout.camera_close_up = None;
         layout.camera_chroma_key_enabled = options.key.is_some();
         let key = options.key.unwrap_or_default();
         layout.camera_chroma_key_color = key.color;
@@ -463,6 +485,9 @@ pub struct CameraSyncCheckStatus {
 #[serde(rename_all = "camelCase")]
 pub struct CameraCutParams {
     pub camera_id: String,
+    /// The camera's close-up instead of its whole framing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_up: Option<CameraCloseUp>,
 }
 
 /// The cut is committed: every output shows the camera from the same tick on.
@@ -472,7 +497,8 @@ pub struct CameraCutParams {
 #[serde(rename_all = "camelCase")]
 pub struct CameraCutResult {
     pub camera_id: String,
-    /// `false` when it already was the main camera: nothing was done.
+    /// `false` when it already was the main camera, framed like this: nothing
+    /// was done.
     pub changed: bool,
     /// The compositor's scene revision after the cut.
     pub scene_revision: u64,
@@ -553,6 +579,36 @@ mod tests {
                 .get("cameras")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_close_up_travels_with_the_cut_and_the_layout_and_only_when_asked() {
+        let plain: CameraCutParams =
+            serde_json::from_value(json!({ "cameraId": "camera:a" })).unwrap();
+        assert_eq!(plain.close_up, None);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({ "cameraId": "camera:a" })
+        );
+        let close: CameraCutParams = serde_json::from_value(json!({
+            "cameraId": "camera:a", "closeUp": { "zoomPct": 160, "offsetX": 55 },
+        }))
+        .unwrap();
+        let framing = close.close_up.unwrap();
+        assert_eq!(
+            (framing.zoom_pct, framing.offset_x, framing.offset_y),
+            (160, 55, 0)
+        );
+        assert!(
+            serde_json::to_value(layout())
+                .unwrap()
+                .get("cameraCloseUp")
+                .is_none()
+        );
+        // It frames the main camera, never the one beside it.
+        let mut both = layout();
+        both.camera_close_up = Some(framing);
+        assert_eq!(both.for_other_camera("camera:b").camera_close_up, None);
     }
 
     #[test]

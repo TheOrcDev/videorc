@@ -711,6 +711,11 @@ pub struct LayoutSettings {
     /// look. Nothing renders from it until the camera effect stage (S3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_background: Option<CameraBackground>,
+    /// Plan 279 M11: the main camera box shows a closer framing of its camera.
+    /// A cut sets it with the camera; a scene that has none shows the camera
+    /// as the Lens frames it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_close_up: Option<cameras::CameraCloseUp>,
     #[serde(default = "default_layout_preset")]
     pub layout_preset: LayoutPreset,
     #[serde(default = "default_camera_transform_mode")]
@@ -1887,6 +1892,7 @@ pub fn default_layout_settings() -> LayoutSettings {
         camera_aspect: default_camera_aspect(),
         camera_look: Default::default(),
         camera_background: None,
+        camera_close_up: None,
         camera_chroma_key_enabled: false,
         camera_chroma_key_color: default_camera_chroma_key_color(),
         camera_chroma_key_similarity_pct: default_camera_chroma_key_similarity_pct(),

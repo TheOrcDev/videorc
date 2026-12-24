@@ -335,6 +335,8 @@ pub fn build_camera_sources(
     let mut next = object(current);
     next.remove("wantedCameraId");
     next.remove("wantedCameraName");
+    // A picked camera comes whole.
+    next.remove("cameraCloseUp");
     match camera_id {
         Some(id) => {
             let name = cameras
@@ -401,6 +403,7 @@ pub fn source_kind_fields(kind: SourceKind) -> &'static [&'static str] {
             "cameraId",
             "cameraName",
             "cameraOff",
+            "cameraCloseUp",
             "wantedCameraId",
             "wantedCameraName",
         ],

@@ -7,6 +7,7 @@ fn camera(id: &str) -> SceneCamera {
     SceneCamera {
         id: id.to_string(),
         name: Some(format!("{id} name")),
+        close_up: false,
     }
 }
 
@@ -178,7 +179,8 @@ fn a_broken_camera_never_costs_the_scene() {
         read.scenes[0].cameras,
         [SceneCamera {
             id: "desk".into(),
-            name: None
+            name: None,
+            close_up: false,
         }]
     );
     assert!(read.scenes[1].cameras.is_empty() && read.camera.is_none());
@@ -286,4 +288,33 @@ fn a_scene_finds_its_camera_under_the_id_it_runs_by() {
     }
     .sources_for(&library.scenes[0], &library);
     assert_eq!(sources["cameraId"], "desk");
+}
+
+#[test]
+fn a_scene_remembers_the_close_up_with_its_camera_even_with_one_camera() {
+    let ready = ids(&["desk"]);
+    let close = SceneCamera {
+        close_up: true,
+        ..camera("desk")
+    };
+    let library = remember_scene_camera(
+        &library(),
+        "drawing",
+        Some(&camera("desk")),
+        &close,
+        &ready,
+        "now",
+    )
+    .expect("a change");
+    let read = hydrate_scenes(Some(&library.to_json())).library.unwrap();
+    assert_eq!(read, library, "it survives the store");
+    let whole = json!({ "cameraId": "desk", "cameraName": "desk name" });
+    let mut framed = whole.clone();
+    framed["cameraCloseUp"] = json!("desk");
+    assert_eq!(camera_of(&library, 1, &["desk"], &whole), framed);
+    // The other scene keeps the whole camera.
+    assert_eq!(camera_of(&library, 0, &["desk"], &framed), whole);
+    // Back to the whole camera is a change of its own.
+    let back = remember_scene_camera(&library, "drawing", None, &camera("desk"), &ready, "later");
+    assert!(back.is_some_and(|library| !library.scenes[1].cameras[0].close_up));
 }

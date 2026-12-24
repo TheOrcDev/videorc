@@ -19,7 +19,7 @@ use crate::scenes::cameras::SceneCamera;
 use crate::scenes::model::{camera_alternate_id_matches, is_linux_by_path_camera_id};
 use crate::scenes::v2::SceneLibrary;
 use crate::studio::camera_background::{ResolvedCameraBackground, read_camera_background};
-use crate::studio::settings::StudioSettings;
+use crate::studio::settings::{PER_CAMERA_SETTINGS, StudioSettings};
 
 const BOXES_KEY: &str = "sourceTransformOverrides";
 
@@ -295,7 +295,7 @@ pub fn name_scene_json(scene: &mut Value, own: impl Fn(&str) -> Option<String>) 
     }
 }
 
-/// The looks of the cameras kept `ready`. M1 moves the main camera's own; a
+/// The looks and close-ups of the cameras kept `ready`. M1 moves the main camera's own; a
 /// camera that is only ready must find its look after a restart too, when no
 /// camera names its earlier id any more. A background needs no move: it is
 /// found under every id its camera has ([`read_camera_background`]).
@@ -305,13 +305,15 @@ pub fn move_looks(studio: &mut StudioSettings, ready: &[SceneCamera], moved: &[M
         .filter(|camera| ready.iter().any(|ready| ready.id == camera.from))
         .cloned()
         .collect();
-    let Some(saved) = studio.get("cameraLooks").and_then(Value::as_object) else {
-        return;
-    };
-    let mut next = saved.clone();
-    move_keys(&mut next, &moved, str::to_string);
-    if next != *saved {
-        studio.set("cameraLooks", Value::Object(next));
+    for (key, _) in PER_CAMERA_SETTINGS {
+        let Some(saved) = studio.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        let mut next = saved.clone();
+        move_keys(&mut next, &moved, str::to_string);
+        if next != *saved {
+            studio.set(key, Value::Object(next));
+        }
     }
 }
 

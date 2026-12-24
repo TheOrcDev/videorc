@@ -1,8 +1,9 @@
 //! Plan 279 (Q490): each scene remembers its camera.
 //!
-//! It works only while two or more cameras are ready. With one camera the
-//! Studio keeps plan 231 D9: every scene shows the camera in Sources, and
-//! nothing here is read or written.
+//! It works only while there is something to cut between: two or more ready
+//! cameras, or one with a close-up (M11), which a scene remembers with its
+//! camera. With one camera alone the Studio keeps plan 231 D9: every scene
+//! shows the camera in Sources, and nothing here is read or written.
 //!
 //! A cut, or a camera picked in Sources, is remembered by the scene on
 //! stream. The other scenes keep what they showed: the first time, the camera
@@ -15,6 +16,7 @@ use videorc_protocol::{Device, DeviceStatus};
 
 use super::model::camera_alternate_id_matches;
 use super::v2::{Scene, SceneLibrary};
+use crate::cameras::close_up;
 use crate::cameras::ids::{connected, in_use};
 use crate::studio::capture_config::TWO_CAMERA_LAYOUT_PRESETS;
 use crate::studio::js_value::{get, string};
@@ -25,6 +27,8 @@ use crate::studio::js_value::{get, string};
 pub struct SceneCamera {
     pub id: String,
     pub name: Option<String>,
+    /// In its close-up (plan 279 M11).
+    pub close_up: bool,
 }
 
 impl SceneCamera {
@@ -35,6 +39,7 @@ impl SceneCamera {
         Some(Self {
             id: text("cameraId")?.to_string(),
             name: text("cameraName").map(str::to_string),
+            close_up: close_up::is_chosen(sources),
         })
     }
 
@@ -44,7 +49,15 @@ impl SceneCamera {
         if let Some(name) = &self.name {
             out.insert("name".into(), json!(name));
         }
+        if self.close_up {
+            out.insert("closeUp".into(), json!(true));
+        }
         Value::Object(out)
+    }
+
+    /// The same camera, framed the same.
+    pub fn shows_as(&self, other: &Self) -> bool {
+        self.id == other.id && self.close_up == other.close_up
     }
 
     /// `None` for anything that isn't a camera: a scene is never lost over it.
@@ -53,6 +66,7 @@ impl SceneCamera {
         Some(Self {
             id: text("id")?.to_string(),
             name: text("name").map(str::to_string),
+            close_up: value.get("closeUp") == Some(&Value::Bool(true)),
         })
     }
 }
@@ -81,6 +95,7 @@ pub fn name_camera(sources: &mut Map<String, Value>, camera: &SceneCamera) {
         Some(name) => sources.insert("cameraName".into(), json!(name)),
         None => sources.remove("cameraName"),
     };
+    close_up::choose(sources, &camera.id, camera.close_up);
     for key in ["cameraOff", "wantedCameraId", "wantedCameraName"] {
         sources.remove(key);
     }
@@ -89,8 +104,8 @@ pub fn name_camera(sources: &mut Map<String, Value>, camera: &SceneCamera) {
 /// What a scene's camera is chosen from.
 #[derive(Debug, Clone, Copy)]
 pub struct CameraChoice<'a> {
-    /// The ready cameras, the one in use among them. Empty with fewer than
-    /// two.
+    /// The ready cameras, the one in use among them. Empty when there is
+    /// nothing to choose: one camera, without a close-up.
     pub ready: &'a [String],
     pub devices: &'a [Device],
     /// The Studio's sources now.
@@ -114,6 +129,7 @@ impl CameraChoice<'_> {
         Some(SceneCamera {
             id: ready.to_string(),
             name: Some(device.name.clone()),
+            close_up: camera.close_up,
         })
     }
 
@@ -122,7 +138,7 @@ impl CameraChoice<'_> {
     /// the camera in use, and a camera turned off stays off in every scene.
     pub fn sources_for(&self, scene: &Scene, library: &SceneLibrary) -> Value {
         let mut sources = self.sources.clone();
-        if self.ready.len() < 2 || self.sources.get("cameraOff") == Some(&Value::Bool(true)) {
+        if self.ready.is_empty() || self.sources.get("cameraOff") == Some(&Value::Bool(true)) {
             return sources;
         }
         let camera = scene
@@ -131,7 +147,7 @@ impl CameraChoice<'_> {
             .and_then(|camera| self.usable(camera))
             .or_else(|| library.camera.as_ref().and_then(|own| self.usable(own)));
         if let (Some(camera), Value::Object(map)) = (camera, &mut sources)
-            && map.get("cameraId").and_then(Value::as_str) != Some(camera.id.as_str())
+            && !SceneCamera::of_sources(self.sources).is_some_and(|now| now.shows_as(&camera))
         {
             name_camera(map, &camera);
         }
@@ -224,7 +240,7 @@ pub fn remember_scene_camera(
     ready: &[String],
     now: &str,
 ) -> Option<SceneLibrary> {
-    if ready.len() < 2 || !ready.contains(&picked.id) {
+    if !ready.contains(&picked.id) {
         return None;
     }
     let mut next = library.clone();
@@ -239,7 +255,11 @@ pub fn remember_scene_camera(
         next.camera = Some(previous.clone());
     }
     let scene = next.scenes.iter_mut().find(|scene| scene.id == scene_id)?;
-    if scene.cameras.first().map(|camera| &camera.id) != Some(&picked.id) {
+    if !scene
+        .cameras
+        .first()
+        .is_some_and(|camera| camera.shows_as(picked))
+    {
         // The camera that left the main box doesn't move to another one.
         scene.cameras.retain(|camera| camera.id != picked.id);
         if scene.cameras.is_empty() {
