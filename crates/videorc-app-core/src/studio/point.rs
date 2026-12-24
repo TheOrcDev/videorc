@@ -8,8 +8,10 @@
 //! app shows what the backend holds, never what it asked for.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 use videorc_protocol::{ModelRow, ModelStatus};
 pub use videorc_protocol::{PointHearing, PointLook, PointStatus};
 
@@ -21,6 +23,8 @@ pub const MARK_METHOD: &str = "point.mark";
 pub const GET_METHOD: &str = "point.get";
 pub const SET_METHOD: &str = "point.set";
 pub const CLEAR_METHOD: &str = "point.clear";
+/// How long after a failed hand-over the next one goes out.
+pub const HAND_OVER_RETRY: Duration = Duration::from_secs(1);
 /// The backend's event for every change.
 pub const CHANGED_EVENT: &str = "point.changed";
 /// A spoken name with no single clear match (plan 274 S4); its payload is
@@ -493,20 +497,40 @@ impl<B: StudioBackend> Studio<B> {
         self.send_point(SET_METHOD, params).await
     }
 
-    /// The popover and the toggle: keep `prefs` and hand them over.
-    pub async fn set_point_prefs(&self, prefs: PointPrefs) -> Result<PointStatus, RpcError> {
-        self.update_studio_settings(|settings| prefs.write(settings))
-            .await?;
-        self.sync_point().await
+    /// The popover and the toggle: keep `prefs` now, before the next click
+    /// can. Whoever follows the snapshot hands them over
+    /// ([`Self::hand_over_point`]); the caller saves them
+    /// ([`Self::flush_settings`]), and a save that is slow or fails never
+    /// keeps the backend listening.
+    pub fn keep_point_prefs(&self, prefs: PointPrefs) -> Result<(), RpcError> {
+        self.keep_studio_settings(|settings| prefs.write(settings))
     }
 
-    /// The Studio's toggle and ⌘K's rows.
-    pub async fn set_point_enabled(&self, enabled: bool) -> Result<PointStatus, RpcError> {
-        let prefs = PointPrefs {
-            enabled,
-            ..self.point_prefs()
-        };
-        self.set_point_prefs(prefs).await
+    /// [`Self::sync_point`] until the backend has the settings. One failed
+    /// "off" used to be the last one: the button read off while the
+    /// microphone went on to the service, in the next recording too.
+    /// `changed` cuts the wait short; each try reads the newest settings.
+    /// Without a backend it only waits for `changed`: a connection is one.
+    pub async fn hand_over_point(&self, changed: &Notify) -> PointStatus {
+        let mut said = false;
+        loop {
+            if !self.is_connected() {
+                changed.notified().await;
+                continue;
+            }
+            match self.sync_point().await {
+                Ok(status) => return status,
+                Err(_) if !self.is_connected() => continue,
+                Err(error) if !said => {
+                    said = true;
+                    self.config.logger.warn(format!(
+                        "Point: the backend didn't take its settings, trying again until it does: {error}"
+                    ));
+                }
+                Err(_) => {}
+            }
+            let _ = tokio::time::timeout(HAND_OVER_RETRY, changed.notified()).await;
+        }
     }
 
     /// The Point here key: a mark at the pointer now. Free (D5): it needs
