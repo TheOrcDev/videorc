@@ -341,6 +341,8 @@ mod virtual_camera_service;
 mod warm_microphone;
 mod watchdog;
 mod web_host;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod window_size_follow;
 #[cfg(target_os = "windows")]
 mod windows_capture_outline;
 #[allow(dead_code)]

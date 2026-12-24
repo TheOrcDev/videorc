@@ -199,7 +199,7 @@ export function decodeContentClock(frame, width, height, clock = CONTENT_CLOCK) 
   const data = bits.slice(0, clock.dataBits)
   const parity = bits[clock.dataBits]
   const ones = data.filter(Boolean).length
-  if (ones % 2 === 1 !== parity) return null
+  if ((ones % 2 === 1) !== parity) return null
   const value = data.reduce((acc, bit) => acc * 2 + (bit ? 1 : 0), 0)
   return value * clock.stepMs
 }
@@ -803,6 +803,48 @@ export function newScenesGate(scenes, fixtures) {
     if (scene.visual.sources.screenId) failures.push(`scene "${scene.name}" still names a display`)
   }
   return { ok: failures.length === 0, failures }
+}
+
+/**
+ * W117: whether a red fixture window of `window` size fills the picture as
+ * Fit draws it: centred, and as large as the frame takes. `frame` is one RGB
+ * frame. The middle row and the middle column carry the window's red from edge
+ * to edge (the marker letter only darkens it).
+ */
+export function windowFillsPictureVerdict({ frame, width, height, window, tolerance = 0.012 }) {
+  const red = (x, y) => {
+    const at = (y * width + x) * 3
+    return frame[at] > 90 && frame[at] > 2 * frame[at + 1] && frame[at] > 2 * frame[at + 2]
+  }
+  const extent = (length, isRed) => {
+    let first = -1
+    let last = -1
+    for (let index = 0; index < length; index += 1) {
+      if (!isRed(index)) continue
+      if (first < 0) first = index
+      last = index
+    }
+    return first < 0 ? null : [first / length, (last + 1) / length]
+  }
+  const across = extent(width, (x) => red(x, Math.floor(height / 2)))
+  const down = extent(height, (y) => red(Math.floor(width / 2), y))
+  const fit = Math.min(width / window.width, height / window.height)
+  const wanted = [(window.width * fit) / width, (window.height * fit) / height].map((share) => [
+    (1 - share) / 2,
+    (1 + share) / 2
+  ])
+  const size = `${window.width}x${window.height}`
+  const percent = (range) =>
+    range ? range.map((at) => (at * 100).toFixed(1)).join(' to ') : 'none'
+  const failures = []
+  for (const [name, seen, want] of [
+    ['across', across, wanted[0]],
+    ['down', down, wanted[1]]
+  ]) {
+    if (!seen || seen.some((at, index) => Math.abs(at - want[index]) > tolerance))
+      failures.push(`the ${size} window covers ${percent(seen)} % ${name}, not ${percent(want)} %`)
+  }
+  return { ok: failures.length === 0, failures, across, down }
 }
 
 /**

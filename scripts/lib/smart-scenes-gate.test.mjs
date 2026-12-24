@@ -26,8 +26,50 @@ import {
   relaunchGate,
   sharpFraction,
   smartScenesVerdict,
-  switchGate
+  switchGate,
+  windowFillsPictureVerdict
 } from './smart-scenes-gate.mjs'
+
+describe('windowFillsPictureVerdict (W117)', () => {
+  const width = 480
+  const height = 270
+  /** Red from `left`, `top` on, in fractions of the picture; black around it. */
+  const picture = (left, top, right, bottom) => {
+    const frame = new Uint8Array(width * height * 3)
+    for (let y = Math.round(top * height); y < Math.round(bottom * height); y += 1)
+      for (let x = Math.round(left * width); x < Math.round(right * width); x += 1)
+        frame.set([169, 20, 20], (y * width + x) * 3)
+    return frame
+  }
+  const verdict = (frame, window) => windowFillsPictureVerdict({ frame, width, height, window })
+
+  it('takes a window that is centred and as high as the picture', () => {
+    const share = 960 / 624 / (16 / 9)
+    const frame = picture((1 - share) / 2, 0, (1 + share) / 2, 1)
+    assert.deepEqual(verdict(frame, { width: 960, height: 624 }).failures, [])
+  })
+
+  it('refuses the strip 0.39.13 left below a window resized while shared', () => {
+    // Measured in 960x540: 792x514 and 792x484, from the top, centred.
+    for (const [size, bottom] of [
+      [{ width: 960, height: 624 }, 514 / 540],
+      [{ width: 640, height: 392 }, 484 / 540]
+    ]) {
+      const { ok, failures } = verdict(picture(84 / 960, 0, 876 / 960, bottom), size)
+      assert.equal(ok, false)
+      assert.match(
+        failures.join(),
+        /covers 0\.0 to 9\d\.\d % down, not 0\.0 to 100\.0 %|covers 0\.0 to 89\.\d % down/
+      )
+    }
+  })
+
+  it('refuses a window in the corner, and a picture without it', () => {
+    const size = { width: 640, height: 392 }
+    assert.equal(verdict(picture(0, 0, 0.67, 0.73), size).ok, false)
+    assert.equal(verdict(picture(0, 0, 0, 0), size).ok, false)
+  })
+})
 
 const WIDTH = 32
 const HEIGHT = 18
