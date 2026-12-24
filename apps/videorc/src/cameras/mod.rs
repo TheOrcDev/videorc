@@ -8,6 +8,7 @@
 
 pub mod ready;
 pub mod strip;
+pub mod sync;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,6 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use gpui::{App, AppContext, Context, Entity, Global, RenderImage};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedSender;
+use videorc_app_core::cameras::sync::{
+    CHECK_CHANGED_EVENT, CameraSyncCheckStatus, CameraSyncs, CheckNeeds,
+};
 use videorc_app_core::cameras::{
     CHANGED_EVENT, CameraCloseUp, CameraEntry, CamerasStatus, CloseUps, ReadyCamerasView,
     StripView, entries, is_newer, ready_ids_after,
@@ -31,7 +35,7 @@ use crate::screens::chat_media::release_render_image;
 type AppStudio = Studio<BackendClient>;
 
 /// The events this control listens to; `main.rs`'s include list takes them.
-pub const EVENTS: [&str; 1] = [CHANGED_EVENT];
+pub const EVENTS: [&str; 2] = [CHANGED_EVENT, CHECK_CHANGED_EVENT];
 
 /// What the controller hears.
 enum News {
@@ -40,6 +44,11 @@ enum News {
     Devices(Vec<Device>),
     Keys(HashMap<usize, String>),
     CloseUps(CloseUps),
+    /// Each camera's saved time and trim.
+    Syncs(CameraSyncs),
+    /// What the Sync check needs, and how it goes.
+    SyncNeeds(CheckNeeds),
+    SyncCheck(CameraSyncCheckStatus),
     /// A camera-cut key, by its place on the strip.
     Cut(usize),
 }
@@ -61,6 +70,10 @@ pub struct CamerasController {
     devices: Vec<Device>,
     close_ups: CloseUps,
     entries: Vec<CameraEntry>,
+    syncs: CameraSyncs,
+    sync_needs: CheckNeeds,
+    /// The last thing the backend said about a Sync check.
+    sync_check: Option<CameraSyncCheckStatus>,
     /// Each camera's newest small picture, and its close-up's, by
     /// [`picture_key`] ([`strip`] asks for them while they are on screen).
     pictures: HashMap<String, Arc<RenderImage>>,
@@ -73,7 +86,10 @@ impl CamerasController {
     /// knows no ready cameras.
     fn hear(&mut self, news: News, cx: &mut Context<Self>) {
         match news {
-            News::Status(None) => self.status = None,
+            News::Status(None) => {
+                self.status = None;
+                self.sync_check = None;
+            }
             News::Status(Some(next)) => {
                 if !is_newer(self.status.as_ref(), &next) {
                     return;
@@ -90,6 +106,9 @@ impl CamerasController {
                 self.show(cx);
                 return self.frame_pictures(cx);
             }
+            News::Syncs(syncs) => self.syncs = syncs,
+            News::SyncNeeds(needs) => self.sync_needs = needs,
+            News::SyncCheck(status) => self.sync_check = Some(status),
             News::Cut(position) => return self.cut_at(position),
         }
         self.show(cx);
@@ -136,6 +155,7 @@ impl CamerasController {
         self.close_ups.put_on(&mut self.entries, &self.devices);
         *shared() = Shared {
             cuts: self.palette_cuts(),
+            sync_check: sync::palette_check(self),
             background_limits: self
                 .entries
                 .iter()
@@ -233,6 +253,8 @@ pub struct PaletteCut {
 #[derive(Default)]
 struct Shared {
     cuts: Vec<PaletteCut>,
+    /// [`palette_sync_check`].
+    sync_check: Option<bool>,
     /// The cameras that can't be given a background effect now, by id, and
     /// how many cameras can have one.
     background_limits: BTreeMap<String, u32>,
@@ -240,6 +262,7 @@ struct Shared {
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     cuts: Vec::new(),
+    sync_check: None,
     background_limits: BTreeMap::new(),
 });
 
@@ -249,6 +272,11 @@ fn shared() -> MutexGuard<'static, Shared> {
 
 pub fn palette_cuts() -> Vec<PaletteCut> {
     shared().cuts.clone()
+}
+
+/// Whether the Sync check can run now; none with nothing to line up.
+pub fn palette_sync_check() -> Option<bool> {
+    shared().sync_check
 }
 
 /// How many cameras can have a background effect, while this one can't be
@@ -280,6 +308,7 @@ pub fn on_background_limits<T: 'static>(
 struct CamerasGlobal {
     controller: Entity<CamerasController>,
     strip: Entity<strip::Strip>,
+    sync: Entity<sync::SyncPanel>,
 }
 
 impl Global for CamerasGlobal {}
@@ -292,13 +321,18 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         devices: Vec::new(),
         close_ups: CloseUps::default(),
         entries: Vec::new(),
+        syncs: CameraSyncs::default(),
+        sync_needs: CheckNeeds::default(),
+        sync_check: None,
         pictures: HashMap::new(),
         keys: HashMap::new(),
     });
     let strip = cx.new(|cx| strip::Strip::new(controller.clone(), cx));
+    let sync = cx.new(|cx| sync::SyncPanel::new(controller.clone(), cx));
     cx.set_global(CamerasGlobal {
         controller: controller.clone(),
         strip,
+        sync,
     });
 
     let (news, mut heard) = tokio::sync::mpsc::unbounded_channel();
@@ -325,16 +359,25 @@ async fn follow_backend(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
     let mut events = studio.backend().subscribe();
     let mut ask = true;
     loop {
-        if std::mem::take(&mut ask)
-            && let Ok(status) = studio.cameras_status().await
-        {
-            let _ = news.send(News::Status(Some(status)));
+        if std::mem::take(&mut ask) {
+            if let Ok(status) = studio.cameras_status().await {
+                let _ = news.send(News::Status(Some(status)));
+            }
+            if let Ok(status) = studio.sync_check().await {
+                let _ = news.send(News::SyncCheck(status));
+            }
         }
         match events.recv().await {
             Ok(BackendEvent::Untyped { event, payload }) if event == CHANGED_EVENT => {
                 if let Ok(status) = serde_json::from_value(payload) {
                     let status = studio.status_with_own_ids(status);
                     let _ = news.send(News::Status(Some(status)));
+                }
+            }
+            Ok(BackendEvent::Untyped { event, payload }) if event == CHECK_CHANGED_EVENT => {
+                if let Ok(status) = serde_json::from_value(payload) {
+                    let status = studio.check_with_own_ids(status);
+                    let _ = news.send(News::SyncCheck(status));
                 }
             }
             // The next backend counts its revisions from the start.
@@ -371,13 +414,15 @@ fn cut_keys(snapshot: &StudioSnapshot) -> HashMap<usize, String> {
         .collect()
 }
 
-/// The connected cameras, the keys and the close-ups, when one changes.
+/// What the Studio holds of the cameras, each when it changes.
 async fn follow_studio(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
     let mut snapshots = studio.watch();
+    let mut cloud = studio.cloud();
+    let (mut last_syncs, mut last_needs) = (CameraSyncs::default(), CheckNeeds::default());
     let (mut last_devices, mut last_keys) = (Vec::new(), HashMap::new());
     let mut last_close_ups = CloseUps::default();
     loop {
-        let (devices, keys, close_ups) = {
+        let (devices, keys, close_ups, syncs) = {
             let snapshot = snapshots.borrow_and_update();
             let cameras: Vec<Device> = snapshot
                 .sources
@@ -389,7 +434,8 @@ async fn follow_studio(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
                 .collect();
             let settings = &snapshot.settings;
             let close_ups = CloseUps::of(&settings.studio, &settings.capture_doc["sources"]);
-            (cameras, cut_keys(&snapshot), close_ups)
+            let syncs = CameraSyncs::of(&settings.studio);
+            (cameras, cut_keys(&snapshot), close_ups, syncs)
         };
         if devices != last_devices {
             last_devices.clone_from(&devices);
@@ -403,10 +449,28 @@ async fn follow_studio(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
             last_close_ups.clone_from(&close_ups);
             let _ = news.send(News::CloseUps(close_ups));
         }
-        if snapshots.changed().await.is_err() {
+        if syncs != last_syncs {
+            last_syncs.clone_from(&syncs);
+            let _ = news.send(News::Syncs(syncs));
+        }
+        let needs = studio.sync_check_needs();
+        if needs != last_needs {
+            last_needs.clone_from(&needs);
+            let _ = news.send(News::SyncNeeds(needs));
+        }
+        // A room opens and closes in the cloud's status.
+        let changed = tokio::select! {
+            changed = snapshots.changed() => changed,
+            changed = cloud.changed() => changed,
+        };
+        if changed.is_err() {
             return;
         }
     }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
 }
 
 pub fn controller(cx: &App) -> Option<Entity<CamerasController>> {
@@ -450,8 +514,8 @@ mod seed {
     use serde_json::{Map, Value};
 
     /// `cameras-parity-seed`: a status, more connected cameras, pictures by
-    /// camera id (files), keys by place and close-ups by camera id, for
-    /// pictures of every state.
+    /// camera id (files), keys by place, close-ups by camera id and Camera
+    /// sync, for pictures of every state.
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", default)]
     #[derive(Default)]
@@ -462,6 +526,12 @@ mod seed {
         keys: HashMap<usize, String>,
         close_ups: std::collections::BTreeMap<String, CameraCloseUp>,
         in_close_up: bool,
+        /// Camera sync: the times as they are saved, what the check needs,
+        /// how it goes, and the row opened to Fine-tune.
+        syncs: Value,
+        sync_needs: Option<CheckNeeds>,
+        sync_check: Option<CameraSyncCheckStatus>,
+        fine_tune: Option<String>,
     }
 
     /// GPUI draws BGRA.
@@ -490,6 +560,10 @@ mod seed {
                 chosen: seed.in_close_up,
                 ..self.close_ups.clone()
             };
+            self.syncs = CameraSyncs::read(Some(&seed.syncs));
+            if let Some(needs) = seed.sync_needs {
+                self.sync_needs = needs;
+            }
             self.show(cx);
             self.frame_pictures(cx);
             Ok(())
@@ -500,7 +574,10 @@ mod seed {
         let seed: Seed = serde_json::from_value(Value::Object(params.clone()))
             .map_err(|error| format!("cameras-parity-seed: {error}"))?;
         let controller = controller(cx).ok_or("The cameras are not installed.")?;
+        let (check, fine_tune) = (seed.sync_check.clone(), seed.fine_tune.clone());
         controller.update(cx, |this, cx| this.seed(seed, cx))?;
+        let sync = cx.global::<CamerasGlobal>().sync.clone();
+        sync.update(cx, |sync, cx| sync.seed(check, fine_tune, cx));
         Ok(serde_json::json!({ "ok": true }))
     }
 }

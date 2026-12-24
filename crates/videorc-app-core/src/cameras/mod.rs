@@ -15,6 +15,9 @@ pub mod copy;
 pub mod ids;
 pub mod options;
 pub mod pictures;
+pub mod sync;
+pub mod sync_check;
+pub mod sync_copy;
 pub mod view;
 
 pub use close_up::{CameraCloseUp, CloseUps};
