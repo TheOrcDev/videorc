@@ -7552,6 +7552,22 @@ mod windows {
             }
         }
 
+        if let Some(source) = parse_windows_dxgi_source_id(&config.source_id)
+            && let Err(error) =
+                crate::screen_capture::verify_windows_dxgi_output_for_ddagrab(source)
+        {
+            tracing::warn!(
+                source_id = %config.source_id,
+                ?error,
+                wgc_error = ?graphics_capture_fallback_reason,
+                "Refusing Windows FFmpeg ddagrab fallback because the chosen DXGI output is missing or on a non-default adapter"
+            );
+            let _ = startup_tx.send(NativeScreenStartup::SourceMissing(
+                crate::recording::CHOSEN_SCREEN_NOT_FOUND_MESSAGE.to_string(),
+            ));
+            return;
+        }
+
         let backend = match windows_screen_preview_backend(&config) {
             Ok(backend) => backend,
             Err(message) => {
