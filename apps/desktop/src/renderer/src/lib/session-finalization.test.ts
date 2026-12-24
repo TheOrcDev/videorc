@@ -190,6 +190,17 @@ describe('session finalization helpers', () => {
     expect(finalizationEventNeedsRefresh([row({ id: 's-3' })], event)).toBe(false)
     expect(finalizationEventNeedsRefresh([row()], { ...event, state: 'finalizing' })).toBe(false)
   })
+
+  it("asks for a refresh when one file of a take is saved, for its other files' rows", () => {
+    const event = { sessionId: 'take', state: 'finalized' as const, updatedAt: 't' }
+    const main = row({ id: 'take' })
+    const screen = row({ id: 'take-screen', takeId: 'take' })
+    expect(finalizationEventNeedsRefresh([main, screen], event)).toBe(true)
+    expect(finalizationEventNeedsRefresh([screen], { ...event, sessionId: 'take-screen' })).toBe(
+      true
+    )
+    expect(finalizationEventNeedsRefresh([main, screen], { ...event, state: 'failed' })).toBe(false)
+  })
 })
 
 it('keeps completion and retry events newer than an in-flight Library snapshot', () => {

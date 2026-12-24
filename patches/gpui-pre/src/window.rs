@@ -19,7 +19,7 @@ use crate::{
     Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
     RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    Slide, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
     SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
     TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
     TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
@@ -5073,6 +5073,57 @@ impl Window {
         let result = f(self);
         self.next_frame.scene.pop_layer();
         result
+    }
+
+    /// Paints glyphs that [`Self::slide_painted`] can then move up or down
+    /// without the window being drawn again. They show inside the current
+    /// content mask; `f` runs with it `overscan` taller at both ends, so that
+    /// what a move brings in is painted already. Glyphs and emoji only, one
+    /// group to a window, and never in a cached view: its picture is replayed
+    /// where it stands and has to be drawn again before it slides.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_sliding<R>(
+        &mut self,
+        overscan: Pixels,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+
+        let mask = self.snapped_content_mask();
+        let mut painted = self.content_mask();
+        let reach = ScaledPixels((overscan.0 * self.scale_factor()).floor());
+        if self
+            .next_frame
+            .scene
+            .push_sliding_layer(Slide::new(mask, reach))
+        {
+            painted.bounds.origin.y -= overscan;
+            painted.bounds.size.height += overscan * 2.;
+        }
+        self.content_mask_stack.push(painted);
+        let result = f(self);
+        self.content_mask_stack.pop();
+        self.next_frame.scene.pop_layer();
+        result
+    }
+
+    /// Moves what [`Self::paint_sliding`] painted by whole device pixels, down
+    /// being positive, and presents the window again without drawing it.
+    ///
+    /// Returns false, changing nothing, when the window has to be drawn
+    /// instead: it is about to be anyway, nothing was painted to slide, or the
+    /// move would show more than was painted.
+    pub fn slide_painted(&mut self, by: i32) -> bool {
+        if self.invalidator.is_dirty()
+            || !self.rendered_frame.scene.slide(ScaledPixels(by as f32))
+        {
+            return false;
+        }
+        self.needs_present.set(true);
+        self.platform_window.schedule_frame();
+        self.invalidator.wake_platform();
+        true
     }
 
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current

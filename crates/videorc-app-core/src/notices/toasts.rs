@@ -271,9 +271,6 @@ pub mod copy {
     pub const DROPPED_FRAMES: &str = "This recording has dropped frames";
     pub const NO_SOUND: &str = "Recording has no sound";
     pub const MICROPHONE_SILENT: &str = "Microphone is silent";
-    pub const SEPARATE_FILES_SHED_TITLE: &str =
-        "Separate files stopped so the main recording keeps up";
-    pub const SEPARATE_FILES_SHED_DESCRIPTION: &str = "Your Mac fell behind encoding the separate files. The separate files keep what they recorded, and your Combined recording keeps going.";
     pub const MP4_FINALIZING_DESCRIPTION: &str =
         "Your recording is safe. Long recordings can take several minutes to save as MP4.";
     pub const MP4_READY: &str = "MP4 ready";

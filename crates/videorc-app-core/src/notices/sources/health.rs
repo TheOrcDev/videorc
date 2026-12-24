@@ -23,9 +23,18 @@ use crate::notices::toasts::{
 use crate::notices::types::{Action, ActionKind, Input, Resolution, Tone};
 use crate::studio::session::RecordingFailedNotice;
 
-/// `SEPARATE_FILES_SHED_WORDS`.
-pub const SEPARATE_FILES_SHED_TITLE: &str = "Separate files stopped so the main recording keeps up";
-pub const SEPARATE_FILES_SHED_DESCRIPTION: &str = "Your Mac fell behind encoding the separate files. The separate files keep what they recorded, and your Combined recording keeps going.";
+/// `separateFilesShedTitle` (W135): the file the message names when only one
+/// ended (`shed_message` in the backend's `source_iso.rs` writes it).
+pub fn separate_files_shed_title(message: &str) -> &'static str {
+    match (
+        message.contains("Screen file"),
+        message.contains("Camera file"),
+    ) {
+        (true, false) => "Screen file stopped early",
+        (false, true) => "Camera file stopped early",
+        _ => "Separate files stopped early",
+    }
+}
 /// `DISK_FULL_WORDS`.
 pub const DISK_FULL_TITLE: &str = "Recording stopped: the recordings folder is full";
 pub const DISK_FULL_DESCRIPTION: &str =
@@ -246,8 +255,8 @@ fn publish_custom(
                         event.session_id.as_deref().unwrap_or("take")
                     ),
                     kind: "separate-file".into(),
-                    title: SEPARATE_FILES_SHED_TITLE.into(),
-                    detail: Some(SEPARATE_FILES_SHED_DESCRIPTION.into()),
+                    title: separate_files_shed_title(&event.message).into(),
+                    detail: Some(event.message.clone()),
                     actions: vec![door(HealthDoor::Health)],
                     once: true,
                     ..Input::default()
@@ -781,6 +790,47 @@ mod tests {
         assert_eq!(state("cloud-status"), Some(State::Open));
     }
 
+    /// W135: the backend's own words, with the file named when only one ended.
+    #[test]
+    fn a_shed_names_the_file_that_ended_and_shows_the_backends_words() {
+        for (message, title) in [
+            (
+                "Your computer couldn't keep up. The separate files end at 0:04. Your main recording keeps going.",
+                "Separate files stopped early",
+            ),
+            (
+                "Your computer couldn't keep up. The Screen file ends at 0:03 and the Camera file at 0:04. Your main recording keeps going.",
+                "Separate files stopped early",
+            ),
+            (
+                "Your computer couldn't keep up. The Screen file ends at 0:04. Your main recording keeps going.",
+                "Screen file stopped early",
+            ),
+            (
+                "Your computer couldn't keep up. The Camera file ends at 0:04.",
+                "Camera file stopped early",
+            ),
+        ] {
+            let mut store = Store::new(0, 0);
+            let mut event = health(
+                "1",
+                "separate-source-recordings-shed",
+                HealthLevel::Warn,
+                "a",
+            );
+            event.message = message.into();
+            assert!(publish_health_event(
+                &mut store,
+                &event,
+                &HealthContext::default(),
+                1_000
+            ));
+            let entry = &store.snapshot()[0];
+            assert_eq!(entry.title, title);
+            assert_eq!(entry.detail.as_deref(), Some(message));
+        }
+    }
+
     /// The words are Electron's.
     #[test]
     fn the_words_are_electrons() {
@@ -788,8 +838,9 @@ mod tests {
             "../../../../../apps/desktop/src/renderer/src/lib/notifications/sources/health.ts"
         );
         for words in [
-            SEPARATE_FILES_SHED_TITLE,
-            SEPARATE_FILES_SHED_DESCRIPTION,
+            separate_files_shed_title(""),
+            separate_files_shed_title("The Screen file ends at 0:04."),
+            separate_files_shed_title("The Camera file ends at 0:04."),
             DISK_FULL_TITLE,
             DISK_FULL_DESCRIPTION,
             "label: 'Open Permissions'",

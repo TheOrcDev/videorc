@@ -156,8 +156,7 @@ describe('caption runtime helpers', () => {
         suppressForSession: false,
         captureActive: false,
         status: { state: 'idle', desiredEnabled: false },
-        startAttempted: false,
-        stopAttempted: false
+        startAttempted: false
       })
     ).toBe('start')
     expect(
@@ -166,8 +165,7 @@ describe('caption runtime helpers', () => {
         suppressForSession: false,
         captureActive: false,
         status: { state: 'ready', desiredEnabled: true },
-        startAttempted: true,
-        stopAttempted: false
+        startAttempted: true
       })
     ).toBe('none')
   })
@@ -181,8 +179,7 @@ describe('caption runtime helpers', () => {
           suppressForSession: false,
           captureActive: false,
           status: { state, desiredEnabled: true },
-          startAttempted: false,
-          stopAttempted: false
+          startAttempted: false
         })
       ).toBe('stop')
     }
@@ -195,8 +192,7 @@ describe('caption runtime helpers', () => {
         suppressForSession: false,
         captureActive: true,
         status: { state: 'ready', desiredEnabled: true },
-        startAttempted: false,
-        stopAttempted: false
+        startAttempted: false
       })
     ).toBe('start')
     expect(
@@ -205,18 +201,7 @@ describe('caption runtime helpers', () => {
         suppressForSession: false,
         captureActive: true,
         status: { state: 'blocked', desiredEnabled: true },
-        startAttempted: true,
-        stopAttempted: false
-      })
-    ).toBe('none')
-    expect(
-      decideCaptionsRuntimeIntent({
-        persistedEnabled: false,
-        suppressForSession: false,
-        captureActive: false,
-        status: { state: 'error', desiredEnabled: true },
-        startAttempted: false,
-        stopAttempted: true
+        startAttempted: true
       })
     ).toBe('none')
   })

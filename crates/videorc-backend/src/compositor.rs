@@ -733,6 +733,15 @@ impl CompositorFrameConsumer {
         )
     }
 
+    /// The run feeds an encoder: a session's own run, or the Preview's while
+    /// a session holds it.
+    const fn feeds_an_encoder(self) -> bool {
+        matches!(
+            self,
+            Self::VideoToolboxEncoder | Self::MediaFoundationEncoder | Self::RawYuvEncoder
+        )
+    }
+
     const fn requires_cpu_fallback(self) -> bool {
         !matches!(self, Self::NativePreview)
     }
@@ -9443,8 +9452,6 @@ async fn run_synthetic_compositor_loop(
                 let surface_status = match try_update_preview_surface_frames(
                     &state,
                     surface_sequence,
-                    published.held_unchanged,
-                    published.live_source,
                 ) {
                     Ok(Some(status)) => {
                         preview_surface_active = status.transport.is_surface();
@@ -10036,8 +10043,6 @@ struct CompositorPublishResult {
     /// Plan 261 S2: the tick held the last published picture (its inputs
     /// did not change): nothing composed, nothing published.
     held_unchanged: bool,
-    /// The scene draws a live camera, screen or window.
-    live_source: bool,
     fallback_frame_age_ms: u64,
     fingerprint: SourceFrameFingerprint,
     compositor_backend: CompositorBackend,
@@ -13059,7 +13064,11 @@ fn publish_compositor_frame(
         &render_cache.point,
         &render_cache.focus_zoom,
         render_cache.benchmark,
-        render_cache.capture_leased,
+        // A session with a second picture (a vertical stream, separate
+        // source files) or no Preview to take over records from a run of its
+        // own, which nobody leases. Point kept no pointer there, so "look at
+        // this" marked nothing.
+        render_cache.capture_leased || frame_consumer.feeds_an_encoder(),
         live_sources
             .last_screen_frame
             .as_ref()
@@ -13587,7 +13596,6 @@ fn publish_compositor_frame(
         return CompositorPublishResult {
             primary_published: false,
             held_unchanged: true,
-            live_source,
             fallback_frame_age_ms: current_at.elapsed().as_millis() as u64,
             fingerprint,
             compositor_backend: echo.compositor_backend,
@@ -14471,7 +14479,6 @@ fn publish_compositor_frame(
     CompositorPublishResult {
         primary_published,
         held_unchanged: false,
-        live_source,
         fallback_frame_age_ms,
         fingerprint,
         compositor_backend,
@@ -15760,8 +15767,6 @@ fn render_unavailable_source_rect(
 fn try_update_preview_surface_frames(
     state: &AppState,
     frames_rendered: u64,
-    held_unchanged: bool,
-    live_source: bool,
 ) -> Result<Option<PreviewSurfaceStatus>, ()> {
     let Ok(mut surface) = state.preview_surface.try_lock() else {
         return Err(());
@@ -15776,11 +15781,6 @@ fn try_update_preview_surface_frames(
     // `max` is a no-op for them.
     surface.status.frames_rendered = surface.status.frames_rendered.max(frames_rendered);
     surface.status.updated_at = Utc::now().to_rfc3339();
-    // Not with a live source: macOS holds single ticks between its frames, and
-    // its presenter's gaps (a stalled app, a hung source) must reach Health.
-    if held_unchanged && !live_source {
-        surface.unchanged_picture_held_at = Some(Instant::now());
-    }
     Ok(Some(surface.status.clone()))
 }
 
@@ -25777,6 +25777,95 @@ mod tests {
         );
     }
 
+    /// A session with a second picture records from a run of its own, which
+    /// nobody leases: "look at this" marks there too. The Preview's run, with
+    /// nothing recording, keeps no pointer.
+    #[tokio::test]
+    async fn a_phrase_marks_in_a_session_with_its_own_run() {
+        use crate::say_point::{Heard, PointCommand};
+
+        for (consumer, heard) in [
+            (CompositorFrameConsumer::RawYuvEncoder, Heard::Marked),
+            (CompositorFrameConsumer::VideoToolboxEncoder, Heard::Marked),
+            (
+                CompositorFrameConsumer::MediaFoundationEncoder,
+                Heard::Marked,
+            ),
+            (CompositorFrameConsumer::NativePreview, Heard::NoPointer),
+        ] {
+            let state = test_state();
+            let layout = crate::protocol::default_layout_settings();
+            let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
+                transition_ms: None,
+                sources: crate::protocol::SourceSelection {
+                    screen_id: None,
+                    window_id: None,
+                    camera_id: None,
+                    microphone_id: None,
+                    test_pattern: true,
+                },
+                layout: layout.clone(),
+                video: Some(tiny_video()),
+                background: None,
+                protected_overlay_window_ids: Vec::new(),
+            });
+            let point =
+                {
+                    let mut compositor = state.compositor.lock().await;
+                    compositor.scene = Some(CompositorSceneSnapshot {
+                        synthetic_hard_content: false,
+                        selected_sources: None,
+                        revision: 1,
+                        scene: Some(scene),
+                        layout,
+                        active_screen: None,
+                    });
+                    compositor.focus_zoom.set_pointer_override(Some(
+                        crate::focus_zoom::SourcePoint { x: 0.25, y: 0.75 },
+                    ));
+                    compositor.point.set(&crate::protocol::PointSetParams {
+                        enabled: Some(true),
+                        ..Default::default()
+                    });
+                    assert!(compositor.capture_lease.is_none() && !compositor.buffer_only_run);
+                    compositor.point.clone()
+                };
+            let mut live_sources = CompositorLiveSources::default();
+            let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+            publish_compositor_frame(
+                &state,
+                "point-own-run-test",
+                1,
+                16,
+                8,
+                &mut live_sources,
+                &mut render_cache,
+                None,
+                consumer,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                ChatOverlayLegs::OFF,
+                LiveBackgroundLeg::unmeasured(&mut None),
+                ProgramLeg::off(&mut ProgramLegState::default()),
+            );
+            let now = Instant::now();
+            assert_eq!(
+                point.hear(PointCommand::Point(None), now, now),
+                heard,
+                "{consumer:?}"
+            );
+        }
+    }
+
     async fn publish_native_preview_tick_without_gpu(
         state: &AppState,
         sequence: u64,
@@ -26070,34 +26159,6 @@ mod tests {
             0,
             "released: metadata frames again"
         );
-    }
-
-    /// Plan 272: only a picture with no live source keeps the presenter's gaps
-    /// out of Health. A held tick beside a live one (macOS) says nothing.
-    #[tokio::test]
-    async fn only_a_held_static_picture_marks_the_surface_held() {
-        let state = test_state();
-        state.preview_surface.lock().await.status.state = PreviewSurfaceState::Live;
-        for (held_unchanged, live_source, marked) in [
-            (false, false, false),
-            (false, true, false),
-            (true, true, false),
-            (true, false, true),
-        ] {
-            state.preview_surface.lock().await.unchanged_picture_held_at = None;
-            let status = try_update_preview_surface_frames(&state, 1, held_unchanged, live_source);
-            assert!(matches!(status, Ok(Some(_))), "the surface is live");
-            assert_eq!(
-                state
-                    .preview_surface
-                    .lock()
-                    .await
-                    .unchanged_picture_held_at
-                    .is_some(),
-                marked,
-                "held {held_unchanged}, live source {live_source}"
-            );
-        }
     }
 
     /// Plan 272: the GPUI Preview's ring reads this run. A static picture is

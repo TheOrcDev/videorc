@@ -5,7 +5,8 @@
 // release can never disagree.
 //
 // The shape is electron-builder's `latest-mac.yml` / `latest.yml`: `version`,
-// `files` (`url`, `sha512` in base64, `size`), `path`, `sha512`, `releaseDate`.
+// `files` (`url`, `sha512` in base64, `size`), `path`, `sha512`, `releaseDate`,
+// and on macOS `minimumSystemVersion`.
 // What the app reads is pinned by `crates/videorc-updater/src/feed.rs` (its real
 // feeds, and a golden of this generator's output in
 // `protocol-fixtures/gpui-update-feed/`, which a Rust test parses with the
@@ -92,12 +93,26 @@ export function archSuffixFromLipo(archs) {
 }
 
 /**
+ * A macOS version as the feed's `minimumSystemVersion` has it: its kernel's.
+ * electron-updater compares that field with `os.release()`, which on macOS 13 is
+ * 22, so a plain `13.0` would hold nobody back. Apple went from 15 to 26. A point
+ * release is refused, not rounded: kernels count those differently (13.1 is 22.2),
+ * and rounding down would offer the update to a Mac that cannot open it.
+ */
+export function macosKernelVersion(macos) {
+  const major = Number(/^(\d+)(?:\.0){0,2}$/.exec(macos)?.[1])
+  if (major >= 11 && major <= 15) return `${major + 9}.0.0`
+  if (major >= 26) return `${major - 1}.0.0`
+  throw new Error(`${JSON.stringify(macos)} is not a whole macOS version (13.0)`)
+}
+
+/**
  * The feed file, from digests. `files` are `{ name, size, sha512 }`; `path` names
  * the one the updater downloads (default: the first).
  *
- * @param {{version:string, files:{name:string,size:number,sha512:string}[], path?:string, releaseDate:string}} release
+ * @param {{version:string, files:{name:string,size:number,sha512:string}[], path?:string, releaseDate:string, minimumMacos?:string}} release
  */
-export function updateInfoYamlFromDigests({ version, files, path, releaseDate }) {
+export function updateInfoYamlFromDigests({ version, files, path, releaseDate, minimumMacos }) {
   if (files.length === 0) throw new Error('a release names at least one file')
   const primary = path ?? files[0].name
   const entry = files.find((file) => file.name === primary)
@@ -116,11 +131,18 @@ export function updateInfoYamlFromDigests({ version, files, path, releaseDate })
     lines.push(`  - url: ${file.name}`, `    sha512: ${file.sha512}`, `    size: ${file.size}`)
   }
   lines.push(`path: ${primary}`, `sha512: ${entry.sha512}`, `releaseDate: '${releaseDate}'`)
+  if (minimumMacos) lines.push(`minimumSystemVersion: ${macosKernelVersion(minimumMacos)}`)
   return `${lines.join('\n')}\n`
 }
 
 /** The same, from the bytes themselves (rehearsals serve small in-memory files). */
-export function updateInfoYaml({ version, files, path, releaseDate = '2026-11-28T12:00:00.000Z' }) {
+export function updateInfoYaml({
+  version,
+  files,
+  path,
+  releaseDate = '2026-11-28T12:00:00.000Z',
+  minimumMacos
+}) {
   return updateInfoYamlFromDigests({
     version,
     files: files.map((file) => ({
@@ -129,7 +151,8 @@ export function updateInfoYaml({ version, files, path, releaseDate = '2026-11-28
       sha512: sha512Base64(file.bytes)
     })),
     path,
-    releaseDate
+    releaseDate,
+    minimumMacos
   })
 }
 
@@ -175,6 +198,9 @@ export async function buildMacUpdate({
   }
   const feedVersion = version ?? bundleVersion
   requirePlainVersion(feedVersion)
+  // The app's own word for the oldest macOS it opens on, so the feed can never
+  // promise more than the app holds.
+  const minimumMacos = read('LSMinimumSystemVersion')
   const executable = join(app, 'Contents', 'MacOS', read('CFBundleExecutable'))
   // The name's architecture is read from the app's own executable; a stand-in
   // that is not Mach-O (a rehearsal's payload) names it instead.
@@ -193,7 +219,8 @@ export async function buildMacUpdate({
     updateInfoYamlFromDigests({
       version: feedVersion,
       files,
-      releaseDate: releaseDate ?? new Date().toISOString()
+      releaseDate: releaseDate ?? new Date().toISOString(),
+      minimumMacos
     })
   )
   log(`wrote ${feed} (${digest.size} bytes, sha512 ${digest.sha512.slice(0, 12)}...)`)

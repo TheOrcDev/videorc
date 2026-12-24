@@ -77,7 +77,11 @@ qrcode = { version = "0.14", default-features = false }
 #    tests only (`test-support`), `TestAppContext::cursor_style`, which reads
 #    the cursor the window last asked for, and
 #    `VisualTestContext::simulate_pointer_over_window`, without which no
-#    cursor reaches the test platform (the Notes arrow, #3124).
+#    cursor reaches the test platform (the Notes arrow, #3124). And (plan 281)
+#    `Window::paint_sliding` and `Window::slide_painted`: text a window painted
+#    moves by whole device pixels without the window being drawn again, and
+#    `ForegroundExecutor::timer` waits without a background task. The
+#    teleprompter does both 30 times a second.
 # 3. gpui-pre-linux 0.3.14: X11 IME through XIM (S0.5). No IC request before
 #    the XIM handshake has made one (fcitx5 answered BadProtocol and GPUI
 #    dropped XIM for the session), and the IC is focused when it is made (on

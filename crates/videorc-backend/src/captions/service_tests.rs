@@ -156,6 +156,9 @@ async fn captions_hear(
         marker_utterance: std::sync::Mutex::new(Default::default()),
         room_clip_words: std::sync::Mutex::new(Default::default()),
         marker_buffer_epoch: std::sync::Mutex::new(None),
+        audio_clock: std::sync::Mutex::new(None),
+        point_tail: std::sync::Mutex::new(Default::default()),
+        fast_stream_refused: None,
     }));
     let feeder = tokio::spawn(async move {
         let mut index = 0u64;

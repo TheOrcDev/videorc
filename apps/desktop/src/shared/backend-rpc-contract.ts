@@ -3487,7 +3487,11 @@ const sessionSummarySchema = boundedSemanticValue(
       takeId: optionalSchema(boundedString),
       recordingRole: optionalSchema(enumSchema(['combined', 'screen', 'camera'])),
       // A take that ended early, recovered as MP4 (or not).
-      interruptionRecovery: optionalSchema(interruptionRecoverySchema)
+      interruptionRecovery: optionalSchema(interruptionRecoverySchema),
+      // W135: a separate file the computer couldn't keep up with.
+      endedEarly: optionalSchema(
+        objectSchema({ mainRecordingComplete: booleanSchema }, { allowUnknown: false })
+      )
     },
     { allowUnknown: false }
   )

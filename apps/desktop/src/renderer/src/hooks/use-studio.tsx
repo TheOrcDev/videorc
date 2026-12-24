@@ -250,6 +250,7 @@ import type {
 import type { AgentSurfaceInput } from '@/lib/agent-surface'
 import type { AgentStudioLink } from '@/lib/agent-studio-link'
 import type { RemoteSurfacePublisher, RemoteSurfaceValues } from '@/lib/remote-surface'
+import { useCaptionsStop } from './use-captions-stop'
 import { useScreenPrivacy } from './use-screen-privacy'
 import { useMarkerContextPublisher } from './use-marker-context-publisher'
 import type { MarkerContext } from '../../../shared/session-markers'
@@ -675,6 +676,7 @@ import {
   captionsBarRunning,
   captionsStatusIsActive,
   captionsHaveATake,
+  captionsStopWanted,
   decideCaptionsRuntimeIntent,
   decideOverlayPush,
   LatestWinsScheduler,
@@ -15476,7 +15478,6 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   // One attempt per capture/toggle/client edge prevents blocked/error states
   // from spinning, while explicit retry edges deliberately try once again.
   const captionsStartAttemptedRef = useRef(false)
-  const captionsStopAttemptedRef = useRef(false)
   const captionsAttemptClientRef = useRef<BackendClient | null>(null)
   const captionsAttemptScopeRef = useRef('')
   const captionsCaptureActive = captionsHaveATake(recording, talkShowRoomOpen)
@@ -15499,7 +15500,6 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       captionsAttemptClientRef.current = client
       captionsAttemptScopeRef.current = captionsAttemptScope
       captionsStartAttemptedRef.current = false
-      captionsStopAttemptedRef.current = false
     }
     if (!client || wsStatus !== 'connected' || captionsCommandPending) return
     const action = decideCaptionsRuntimeIntent({
@@ -15507,8 +15507,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       suppressForSession: suppressCaptionsForSession,
       captureActive: captionsCaptureActive,
       status: captionsStatus,
-      startAttempted: captionsStartAttemptedRef.current,
-      stopAttempted: captionsStopAttemptedRef.current
+      startAttempted: captionsStartAttemptedRef.current
     })
     if (action === 'start') {
       if (
@@ -15533,7 +15532,6 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         return
       }
       captionsStartAttemptedRef.current = true
-      captionsStopAttemptedRef.current = false
       const language = captureConfig.captions.language
       const start = (current = language): void => {
         void startCaptionsRef.current(current).catch((error: unknown) => {
@@ -15547,10 +15545,6 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         if (captions.enabled) start(captions.language)
       }
       start()
-    } else if (action === 'stop') {
-      captionsStartAttemptedRef.current = false
-      captionsStopAttemptedRef.current = true
-      void stopCaptions().catch(() => {})
     }
   }, [
     captionsAttemptScope,
@@ -15564,10 +15558,22 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     client,
     commitCaptionsStatus,
     startCaptions,
-    stopCaptions,
     suppressCaptionsForSession,
     wsStatus
   ])
+  // The stop is asked for here, never above: again and again until it is taken.
+  // Out of touch, what the backend does isn't known: the next connection
+  // starts over and asks at once.
+  useCaptionsStop(
+    Boolean(client) &&
+      wsStatus === 'connected' &&
+      captionsStopWanted(
+        captureConfig.captions.enabled && !suppressCaptionsForSession,
+        captionsStatus
+      ),
+    !captionsCommandPending,
+    stopCaptions
+  )
 
   // A Go Live override survives confirmation and startup, then clears as soon
   // as that attempted session returns to idle. Persisted consent never changes.

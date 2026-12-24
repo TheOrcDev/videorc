@@ -893,6 +893,11 @@ describe('backend RPC contract', () => {
         items: [{ ...item, interruptionRecovery: 'pending' }]
       })
     ).toThrow()
+    // A separate file the computer couldn't keep up with (W135).
+    const endedEarly = { ...item, endedEarly: { mainRecordingComplete: true } }
+    expect(validateBackendRpcResult('sessions.list', { items: [endedEarly] })).toEqual({
+      items: [endedEarly]
+    })
     const finalized = {
       sessionId: 'session-1',
       state: 'finalized',

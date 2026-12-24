@@ -343,6 +343,9 @@ pub struct RowView {
     /// for a take nobody named, so the start is said once.
     pub history_title: String,
     pub meta: String,
+    /// A separate file that ended before its take did, in a line of its own
+    /// under the row (W135).
+    pub ended_early: Option<String>,
     pub quality: Option<Chip>,
     pub scene: Option<SceneBadge>,
     pub duration: String,
@@ -1028,6 +1031,7 @@ fn row_view(
             library_title(&session.title)
         },
         meta,
+        ended_early: separate_file_ended_early(session),
         quality: quality_chip(session.quality_status.as_ref()),
         scene,
         duration,

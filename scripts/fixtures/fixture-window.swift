@@ -15,6 +15,10 @@
 //                                    1280x720 to fill a 16:9 canvas exactly
 //   --x 80 --y 80                    bottom-left origin on the main display
 //   --fps 30                         redraw cadence
+//   --panel point                    a calm panel instead of the colour: a Save and
+//                                    a Deploy button and an error line, for
+//                                    smoke:point (plan 274 S9); its places are
+//                                    `POINT_PANEL` in lib/point-smoke-gate.mjs
 //
 // Content clock (plan 210 D8): a strip of 17 black and white cells along the
 // top right carries the wall time each frame was drawn, so a smoke can read
@@ -55,6 +59,7 @@ struct FixtureOptions {
   var x: CGFloat = 80
   var y: CGFloat = 80
   var fps: Double = 30
+  var panel = ""
 }
 
 func parseColor(_ text: String) -> NSColor? {
@@ -103,6 +108,7 @@ func parseOptions() -> FixtureOptions {
     case "--x": options.x = CGFloat(Double(value) ?? 80)
     case "--y": options.y = CGFloat(Double(value) ?? 80)
     case "--fps": options.fps = max(1, Double(value) ?? 30)
+    case "--panel": options.panel = value
     default: break
     }
   }
@@ -228,6 +234,55 @@ final class FixtureView: NSView {
   }
 }
 
+/// The panel `smoke:point` names things on. Nothing in it is near the ring's
+/// yellow, only Deploy is green (its width reads the zoom), and the one moving
+/// block stays at the bottom edge so ScreenCaptureKit keeps delivering frames.
+final class PointPanelView: NSView {
+  var frameCounter: UInt64 = 0
+
+  override var isOpaque: Bool { true }
+
+  /// Fractions of the panel from the top left, as POINT_PANEL gives them.
+  private func area(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSRect {
+    NSRect(
+      x: (x - w / 2) * bounds.width, y: (1 - y - h / 2) * bounds.height,
+      width: w * bounds.width, height: h * bounds.height)
+  }
+
+  private func write(_ text: String, in area: NSRect, font: NSFont, color: NSColor) {
+    let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+    let size = (text as NSString).size(withAttributes: attributes)
+    (text as NSString).draw(
+      at: NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2),
+      withAttributes: attributes)
+  }
+
+  private func button(_ title: String, in area: NSRect, fill: NSColor) {
+    fill.setFill()
+    NSBezierPath(roundedRect: area, xRadius: 10, yRadius: 10).fill()
+    write(
+      title, in: area, font: .systemFont(ofSize: bounds.height * 0.055, weight: .semibold),
+      color: .white)
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    parseColor("#eceef2")!.setFill()
+    bounds.fill()
+    button("Save", in: area(0.26, 0.34, 0.16, 0.12), fill: parseColor("#2563eb")!)
+    button("Deploy", in: area(0.70, 0.34, 0.16, 0.12), fill: parseColor("#1f9d55")!)
+    write(
+      "error: mismatched types", in: area(0.5, 0.70, 0.5, 0.08),
+      font: .monospacedSystemFont(ofSize: bounds.height * 0.047, weight: .semibold),
+      color: parseColor("#b91c1c")!)
+    parseColor("#aab0ba")!.setFill()
+    let step = CGFloat(frameCounter % 12) / 12
+    NSRect(
+      x: step * bounds.width * 0.34, y: 0, width: bounds.width * 0.06,
+      height: bounds.height * 0.05
+    ).fill()
+  }
+}
+
 final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let options: FixtureOptions
   var window: NSWindow?
@@ -261,7 +316,8 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // 1280x720 fixture fills a 16:9 canvas edge to edge.
     window.setFrame(contentRect, display: false)
     let view = FixtureView(frame: contentRect, color: options.color, letter: options.letter)
-    window.contentView = view
+    let panel = options.panel == "point" ? PointPanelView(frame: contentRect) : nil
+    window.contentView = panel ?? view
     window.makeKeyAndOrderFront(nil)
     self.window = window
     self.view = view
@@ -269,7 +325,12 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     NSApp.activate(ignoringOtherApps: true)
 
     timer = Timer.scheduledTimer(withTimeInterval: 1.0 / options.fps, repeats: true) {
-      [weak view] _ in
+      [weak view, weak panel] _ in
+      if let panel {
+        panel.frameCounter &+= 1
+        panel.needsDisplay = true
+        return
+      }
       guard let view else { return }
       view.frameCounter &+= 1
       view.needsDisplay = true

@@ -9257,6 +9257,7 @@ mod macos {
         }
         let portrait = portrait_known && unsafe { device.isPortraitEffectActive() };
         let studio_light = studio_light_known && unsafe { device.isStudioLightActive() };
+        #[expect(clippy::disallowed_methods, reason = "asked for just above")]
         let replacement = replacement_known && unsafe { device.isBackgroundReplacementActive() };
         Some(crate::camera_system_effect::macos_effect(
             portrait,

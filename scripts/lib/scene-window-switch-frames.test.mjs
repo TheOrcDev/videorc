@@ -28,15 +28,20 @@ const COLORS = {
 
 // `noise` changes one pixel inside the motion strip (bottom-left);
 // `noiseOutside` changes one pixel outside it (top-left).
-// `border` paints the top-left corner (a shrunk window leaves canvas there).
-function solidFrame(rgb, { inset = null, border = null, noise = 0, noiseOutside = 0 } = {}) {
+// `border` paints the canvas left of a window shrunk to 70 %; `badge` paints
+// the title bar's corner, where the counter and macOS's sharing badge are.
+function solidFrame(
+  rgb,
+  { inset = null, border = null, badge = null, noise = 0, noiseOutside = 0 } = {}
+) {
   const frame = Buffer.alloc(WIDTH * HEIGHT * 3)
   for (let y = 0; y < HEIGHT; y += 1) {
     for (let x = 0; x < WIDTH; x += 1) {
       const offset = (y * WIDTH + x) * 3
       const inInset = inset && x >= Math.floor(0.82 * WIDTH) && y >= Math.floor(0.72 * HEIGHT)
-      const inBorder = border && x < Math.ceil(0.1 * WIDTH) && y < Math.ceil(0.14 * HEIGHT)
-      const color = inInset ? inset : inBorder ? border : rgb
+      const inBorder = border && x < Math.floor(0.15 * WIDTH)
+      const inBadge = badge && x < Math.ceil(0.17 * WIDTH) && y < Math.ceil(0.1 * HEIGHT)
+      const color = inInset ? inset : inBorder ? border : inBadge ? badge : rgb
       frame[offset] = color[0]
       frame[offset + 1] = color[1]
       frame[offset + 2] = color[2]
@@ -98,6 +103,11 @@ describe('featuresFromRawFrames', () => {
     })
     assert.equal(bordered[0].centre, 'blue')
     assert.equal(bordered[0].layoutMark, true, 'a shrunk window shows canvas top-left')
+    const badged = featuresFromRawFrames(solidFrame(COLORS.red, { badge: COLORS.white }), {
+      width: WIDTH,
+      height: HEIGHT
+    })
+    assert.equal(badged[0].layoutMark, false, 'the title bar corner is no border')
   })
 })
 
