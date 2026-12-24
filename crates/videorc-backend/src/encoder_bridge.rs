@@ -2468,14 +2468,6 @@ impl IsoVideoStopBoundary {
     }
 }
 
-/// Frames each separate file keeps after a shed, `None` for one that did not
-/// end with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SourceIsoShedFrames {
-    pub screen: Option<u64>,
-    pub camera: Option<u64>,
-}
-
 #[derive(Clone, Debug)]
 struct IsoBatchMember {
     store: Arc<SourceIsoBatchStore>,
@@ -2527,12 +2519,7 @@ fn bridge_accounts_session_frames(
 /// shutdown report) lands after the Combined bridge has finished and before
 /// the frame-accounting line at Stop reads the snapshot.
 fn bridge_feeds_session_diagnostics(iso_member: Option<&IsoBatchMember>) -> bool {
-    !iso_member.is_some_and(|member| {
-        matches!(
-            member.role,
-            source_iso_batch::SCREEN | source_iso_batch::CAMERA
-        )
-    })
+    !iso_member.is_some_and(|member| member.role != source_iso_batch::COMBINED)
 }
 
 /// Plan 200 D1: a bridge lag above this, held for `ISO_SHED_LAG_HOLD`, sheds
@@ -2546,18 +2533,29 @@ const ISO_SHED_LAG_HOLD: Duration = Duration::from_millis(500);
 /// Watches one writer's schedule lag for the shed trigger.
 #[derive(Debug, Default)]
 struct IsoShedLagWatch {
-    over_since: Option<Instant>,
+    /// Since when the lag is over the line, and how long it was then.
+    over: Option<(Instant, Duration)>,
+    /// A file went for this lag already.
+    asked: bool,
 }
 
 impl IsoShedLagWatch {
-    /// True once the lag stayed above `ISO_SHED_LAG` for `ISO_SHED_LAG_HOLD`.
+    /// True once the lag stayed above `ISO_SHED_LAG` for `ISO_SHED_LAG_HOLD`,
+    /// and again after each further hold. A lag that shrinks after a shed is an
+    /// encoder that is catching up: that file was enough.
     fn observe(&mut self, lag: Duration, now: Instant) -> bool {
         if lag <= ISO_SHED_LAG {
-            self.over_since = None;
+            *self = Self::default();
             return false;
         }
-        let since = *self.over_since.get_or_insert(now);
-        now.saturating_duration_since(since) >= ISO_SHED_LAG_HOLD
+        let (since, before) = *self.over.get_or_insert((now, lag));
+        if now.saturating_duration_since(since) < ISO_SHED_LAG_HOLD {
+            return false;
+        }
+        self.over = Some((now, lag));
+        let enough = self.asked && lag <= before.mul_f64(0.9);
+        self.asked |= !enough;
+        !enough
     }
 }
 
@@ -3054,6 +3052,7 @@ pub struct EncoderBridgeRecordingSession {
     iso_member: Option<IsoBatchMember>,
     terminal_failure: Arc<StdMutex<Option<String>>>,
     startup_ready: Option<oneshot::Receiver<std::result::Result<(), String>>>,
+    preparation_deadline: Duration,
     /// The writer thread's start-step stamps (#1267), folded into the
     /// session's start timeline once the bridge is ready.
     startup_trace: Arc<BridgeStartupTrace>,
@@ -3120,14 +3119,19 @@ impl EncoderBridgeRecordingSession {
         shed_late_iso_member_at_stop(self.iso_member.as_ref(), self.graceful_stop_at.as_deref());
     }
 
-    /// Plan 200 D1: `Some` for exactly one caller per take after a shed, with
-    /// the frames the Screen and the Camera file keep.
-    pub(crate) fn claim_source_iso_shed_report(&self) -> Option<SourceIsoShedFrames> {
-        let kept = self.iso_member.as_ref()?.store.claim_shed_report()?;
-        Some(SourceIsoShedFrames {
-            screen: kept[source_iso_batch::SCREEN],
-            camera: kept[source_iso_batch::CAMERA],
-        })
+    /// The computer had no encoder left for this file; the take starts without
+    /// it (plan 279 M7).
+    pub(crate) fn refused_for_encoder_limit(&self) -> bool {
+        self.iso_member
+            .as_ref()
+            .is_some_and(|member| member.store.refused(member.role))
+    }
+
+    /// Which member fell too far behind when this file shed, and by how many
+    /// ticks (W135), for the log.
+    pub(crate) fn source_iso_shed_by(&self) -> Option<(usize, u64)> {
+        let member = self.iso_member.as_ref()?;
+        member.store.shed_by(member.role)
     }
 
     /// ISO local output closes on the shared content-clock boundary. Abort and
@@ -3266,7 +3270,7 @@ impl EncoderBridgeRecordingSession {
         let Some(startup_ready) = self.startup_ready.take() else {
             return Ok(());
         };
-        match tokio::time::timeout(Duration::from_secs(4), startup_ready).await {
+        match tokio::time::timeout(self.preparation_deadline, startup_ready).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(message))) => bail!(message),
             Ok(Err(_)) => bail!("Encoder bridge stopped before its first frame was ready"),
@@ -3302,6 +3306,7 @@ impl EncoderBridgeRecordingSession {
                 iso_member: None,
                 terminal_failure: Arc::new(StdMutex::new(None)),
                 startup_ready: None,
+                preparation_deadline: PREPARATION_DEADLINE,
                 startup_trace: Arc::default(),
                 bootstrap_reader: StdMutex::new(None),
                 fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -3748,6 +3753,36 @@ struct RecordingStartBarrierState {
     stores: Vec<Option<CompositorFrameStore>>,
     frames: Vec<Option<FedCompositorFrame>>,
     released_at: Option<Instant>,
+    /// Further cameras' files the computer has no encoder for.
+    withdrawn: usize,
+    /// Why a leg could not start. The take has no start then, so the others
+    /// stop waiting and say the same.
+    failed: Option<String>,
+    /// The take's epoch, set when the last leg is ready.
+    epoch: Option<Arc<OnceLock<Instant>>>,
+}
+
+impl RecordingStartBarrierState {
+    fn ensure_none_failed(&self) -> Result<()> {
+        match &self.failed {
+            Some(error) => bail!("{error}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Preparing the take's encoders, and what each further camera's adds: they
+/// open one after the other.
+const PREPARATION_DEADLINE: Duration = Duration::from_secs(4);
+const FURTHER_ENCODER_DEADLINE: Duration = Duration::from_millis(1500);
+
+/// The computer runs no more video encoders at once: `MF_E_UNSUPPORTED_D3D_TYPE`,
+/// which NVIDIA's encoder answers past its session limit, and VideoToolbox's
+/// `kVTVideoEncoderNotAvailableNowErr`.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn is_encoder_session_limit(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_ascii_uppercase();
+    text.contains("0XC00D6D76") || text.contains("-12915")
 }
 
 impl RecordingStartBarrier {
@@ -3784,11 +3819,14 @@ impl RecordingStartBarrier {
             source_iso_batch::COMBINED
         } else if Arc::ptr_eq(store, &iso.screen) {
             source_iso_batch::SCREEN
-        } else if Arc::ptr_eq(store, &iso.camera) {
-            source_iso_batch::CAMERA
         } else {
-            return None;
-        }; // Dedicated stream encoder is not a local ISO member.
+            // Dedicated stream encoder is not a local ISO member.
+            let place = iso
+                .cameras
+                .iter()
+                .position(|camera| Arc::ptr_eq(store, &camera.store))?;
+            source_iso_batch::CAMERA + place
+        };
         Some(IsoBatchMember {
             store: iso.batches.clone(),
             role,
@@ -3799,13 +3837,146 @@ impl RecordingStartBarrier {
         self.stop_at.clone()
     }
 
+    fn further_cameras(&self) -> usize {
+        let cameras = self.iso_stores.as_ref().map_or(0, |iso| iso.cameras.len());
+        cameras.saturating_sub(1)
+    }
+
+    fn preparation_deadline(&self) -> Duration {
+        PREPARATION_DEADLINE + FURTHER_ENCODER_DEADLINE * self.further_cameras() as u32
+    }
+
+    /// Opens a leg's encoder (plan 279 M7). Where the computer limits how many
+    /// run at once, a further camera's file is the one to go without: it opens
+    /// after every other leg and the cameras before it. Refused for the limit,
+    /// it leaves the take, which starts without it. Any other failure, or any
+    /// other leg's, fails the start.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    fn open_encoder<T>(
+        &self,
+        member: Option<&IsoBatchMember>,
+        stop: &AtomicBool,
+        open: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let further = member
+            .and_then(|member| member.role.checked_sub(source_iso_batch::CAMERA + 1))
+            .zip(member);
+        let Some((place, member)) = further else {
+            return open().inspect_err(|error| self.fail(error));
+        };
+        let first = self.participants - self.further_cameras() + place;
+        let deadline = Instant::now() + self.preparation_deadline();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            while state.stores.len() + state.withdrawn < first {
+                state.ensure_none_failed()?;
+                anyhow::ensure!(
+                    !stop.load(Ordering::Acquire),
+                    "Recording start barrier was cancelled"
+                );
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "Recording encoder preparation barrier timed out"
+                );
+                (state, _) = self
+                    .changed
+                    .wait_timeout(state, Duration::from_millis(20))
+                    .unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        open().inspect_err(|error| {
+            if is_encoder_session_limit(error) {
+                member.store.refuse(member.role);
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.withdrawn += 1;
+                self.changed.notify_all();
+                if let Err(error) = self.release_when_complete(&mut state) {
+                    tracing::warn!(%error, "the take's other encoders could not start");
+                    state.failed.get_or_insert(format!("{error:#}"));
+                }
+            } else {
+                self.fail(error);
+            }
+        })
+    }
+
+    /// A leg can't start: the others must not wait for it.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    fn fail(&self, error: &anyhow::Error) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.failed.get_or_insert(format!("{error:#}"));
+        self.changed.notify_all();
+    }
+
+    /// Hands every leg its first frame once all of them are ready.
+    fn release_when_complete(&self, state: &mut RecordingStartBarrierState) -> Result<()> {
+        if state.stores.len() + state.withdrawn != self.participants {
+            return Ok(());
+        }
+        state.frames = state
+            .stores
+            .iter()
+            .map(|store| {
+                if let Some(member) = self.member_for(store.as_ref()) {
+                    member
+                        .store
+                        .select(0, member.role, |_| true)
+                        .ok()
+                        .flatten()
+                        .map(fed_iso_frame)
+                } else {
+                    latest_compositor_frame(store.as_ref())
+                }
+            })
+            .collect();
+        tracing::debug!(
+            frames = ?state.frames.iter().map(Option::is_some).collect::<Vec<_>>(),
+            "ISO start barrier full"
+        );
+        anyhow::ensure!(
+            state.frames.iter().all(Option::is_some),
+            "A separate recording encoder has no initial compositor frame"
+        );
+        let released_at = Instant::now();
+        // Retained content comes from the most recent compositor tick.
+        // Every leg uses this same audio origin, even a delayed muxer.
+        let primary = self
+            .origin_store
+            .as_ref()
+            .and_then(|origin| {
+                state.stores.iter().position(|store| {
+                    store
+                        .as_ref()
+                        .is_some_and(|store| Arc::ptr_eq(store, origin))
+                })
+            })
+            .and_then(|index| state.frames[index].as_ref());
+        let origin = primary.map_or(released_at, |frame| {
+            recording_epoch(
+                frame.captured_at,
+                frame
+                    .frame
+                    .metadata
+                    .presentation_at()
+                    .unwrap_or(released_at),
+                Duration::from_secs_f64(1.0 / f64::from(self.fps.max(1))),
+            )
+        });
+        if let Some(epoch) = state.epoch.as_ref() {
+            let _ = epoch.set(origin);
+        }
+        state.released_at = Some(released_at);
+        self.changed.notify_all();
+        Ok(())
+    }
+
     fn prepared(
         &self,
         store: Option<CompositorFrameStore>,
-        epoch: &OnceLock<Instant>,
+        epoch: &Arc<OnceLock<Instant>>,
         stop: &AtomicBool,
     ) -> Result<(Instant, Option<FedCompositorFrame>)> {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + self.preparation_deadline();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let index = state.stores.len();
         tracing::debug!(
@@ -3815,64 +3986,18 @@ impl RecordingStartBarrier {
             "ISO start barrier arrival"
         );
         state.stores.push(store);
-        if state.stores.len() == self.participants {
-            state.frames = state
-                .stores
-                .iter()
-                .map(|store| {
-                    if let Some(member) = self.member_for(store.as_ref()) {
-                        member
-                            .store
-                            .select(0, member.role, |_| true)
-                            .ok()
-                            .flatten()
-                            .map(fed_iso_frame)
-                    } else {
-                        latest_compositor_frame(store.as_ref())
-                    }
-                })
-                .collect();
-            tracing::debug!(
-                frames = ?state.frames.iter().map(Option::is_some).collect::<Vec<_>>(),
-                "ISO start barrier full"
-            );
-            anyhow::ensure!(
-                state.frames.iter().all(Option::is_some),
-                "A separate recording encoder has no initial compositor frame"
-            );
-            let released_at = Instant::now();
-            // Retained content comes from the most recent compositor tick.
-            // Every leg uses this same audio origin, even a delayed muxer.
-            let primary = self
-                .origin_store
-                .as_ref()
-                .and_then(|origin| {
-                    state.stores.iter().position(|store| {
-                        store
-                            .as_ref()
-                            .is_some_and(|store| Arc::ptr_eq(store, origin))
-                    })
-                })
-                .and_then(|index| state.frames[index].as_ref());
-            let origin = primary.map_or(released_at, |frame| {
-                recording_epoch(
-                    frame.captured_at,
-                    frame
-                        .frame
-                        .metadata
-                        .presentation_at()
-                        .unwrap_or(released_at),
-                    Duration::from_secs_f64(1.0 / f64::from(self.fps.max(1))),
-                )
-            });
-            let _ = epoch.set(origin);
-            state.released_at = Some(released_at);
+        state.epoch.get_or_insert_with(|| epoch.clone());
+        self.changed.notify_all();
+        if let Err(error) = self.release_when_complete(&mut state) {
+            state.failed.get_or_insert(format!("{error:#}"));
             self.changed.notify_all();
+            return Err(error);
         }
         loop {
             if let Some(at) = state.released_at {
                 return Ok((at, state.frames[index].take()));
             }
+            state.ensure_none_failed()?;
             anyhow::ensure!(
                 !stop.load(Ordering::Acquire),
                 "Recording start barrier was cancelled"
@@ -3967,6 +4092,11 @@ pub fn start_synthetic_recording_bridge(
         .as_ref()
         .and_then(|barrier| barrier.member_for(frame_store.as_ref()));
     let writer_iso_member = iso_member.clone();
+    let preparation_deadline = start_barrier
+        .as_ref()
+        .map_or(PREPARATION_DEADLINE, |barrier| {
+            barrier.preparation_deadline()
+        });
     let terminal_failure = Arc::new(StdMutex::new(None));
     let (startup_ready_tx, startup_ready_rx) = oneshot::channel();
     let startup_trace = Arc::new(BridgeStartupTrace::default());
@@ -4055,6 +4185,7 @@ pub fn start_synthetic_recording_bridge(
         terminal_failure,
         bootstrap_reader: StdMutex::new(bootstrap_reader),
         startup_ready: Some(startup_ready_rx),
+        preparation_deadline,
         startup_trace,
         fifo_path,
         writer: Some(writer),
@@ -4422,7 +4553,12 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                     }
                 }
             }
-            None => MediaFoundationH264Encoder::new(config),
+            None => match start_barrier.as_ref() {
+                Some(barrier) => barrier.open_encoder(iso_member.as_ref(), &stop, || {
+                    MediaFoundationH264Encoder::new(config)
+                }),
+                None => MediaFoundationH264Encoder::new(config),
+            },
         };
         let encoder = match encoder_result {
             Ok(mut encoder) => {
@@ -4789,7 +4925,12 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         .then(|| stream_uplink_overflow_counter(&session_id));
     #[cfg(target_os = "macos")]
     if video_output.uses_video_toolbox()
-        && let Err(error) = video_toolbox_probe.prepare_session()
+        && let Err(error) = match start_barrier.as_ref() {
+            Some(barrier) => barrier.open_encoder(iso_member.as_ref(), &stop, || {
+                video_toolbox_probe.prepare_session()
+            }),
+            None => video_toolbox_probe.prepare_session(),
+        }
     {
         let error = record_encoder_bridge_terminal_failure(
             &terminal_failure,
@@ -5213,20 +5354,21 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 Some(max_deadline_lag_ms.map_or(lag_ms, |current| current.max(lag_ms)));
             late_deadline_ticks = late_deadline_ticks.saturating_add(1);
         }
-        // Plan 200 D1: any batch member falling behind real time sheds the
-        // separate files (never after Stop, which owns its own drain).
+        // Plan 200 D1: any batch member falling behind real time sheds a
+        // separate file (never after Stop, which owns its own drain).
         if let Some(member) = iso_member.as_ref()
             && graceful_stop_at
                 .as_ref()
                 .and_then(|at| at.boundary())
                 .is_none()
             && iso_shed_lag.observe(tick_lag, now)
-            && member.store.shed_separate_files()
+            && let Some(shed) = member.store.shed_for_lag(now)
         {
             tracing::warn!(
+                shed,
                 role = member.role,
                 lag_ms = tick_lag.as_millis() as u64,
-                "separate source files shed so the Combined recording keeps up"
+                "a separate source file was shed so the Combined recording keeps up"
             );
         }
         let tick_plan = plan_bridge_tick(tick_lag, frame_interval);
@@ -11536,6 +11678,7 @@ mod tests {
             iso_member: None,
             terminal_failure: Arc::new(StdMutex::new(None)),
             startup_ready: None,
+            preparation_deadline: PREPARATION_DEADLINE,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -11841,6 +11984,7 @@ mod tests {
             iso_member: None,
             terminal_failure,
             startup_ready: None,
+            preparation_deadline: PREPARATION_DEADLINE,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -12063,6 +12207,7 @@ mod tests {
             iso_member: None,
             terminal_failure,
             startup_ready: None,
+            preparation_deadline: PREPARATION_DEADLINE,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -14178,6 +14323,15 @@ mod tests {
             Duration::from_millis(900),
             start + Duration::from_millis(800) + ISO_SHED_LAG_HOLD
         ));
+        // The file it cost was enough: the lag shrinks and no other one goes.
+        let shed_at = start + Duration::from_millis(800) + ISO_SHED_LAG_HOLD;
+        assert!(!watch.observe(Duration::from_millis(600), shed_at + ISO_SHED_LAG_HOLD));
+        // It was not: the lag stays where it is.
+        assert!(watch.observe(Duration::from_millis(600), shed_at + ISO_SHED_LAG_HOLD * 2));
+        // A spike that settles above the line is pressure from the start.
+        let mut settles = IsoShedLagWatch::default();
+        assert!(!settles.observe(Duration::from_millis(500), start));
+        assert!(settles.observe(Duration::from_millis(440), start + ISO_SHED_LAG_HOLD));
         // Exactly 250 ms is not over the line.
         let mut edge = IsoShedLagWatch::default();
         assert!(!edge.observe(ISO_SHED_LAG, start));
@@ -14199,7 +14353,11 @@ mod tests {
             vec![0; 6],
         );
         let frame = frames.latest();
-        assert!(store.publish(store.membership(), 7, [frame.clone(), frame.clone(), frame]));
+        assert!(store.publish(
+            store.membership(),
+            7,
+            std::array::from_fn(|_| frame.clone())
+        ));
         for role in [
             source_iso_batch::COMBINED,
             source_iso_batch::SCREEN,
@@ -14224,7 +14382,10 @@ mod tests {
             30
         ));
         assert_eq!(stop_at.boundary(), None);
-        assert!(store.shed_separate_files());
+        assert_eq!(
+            store.shed_for_lag(Instant::now()),
+            Some(source_iso_batch::CAMERA)
+        );
         assert!(!camera.active());
         // No epoch yet, or no graceful boundary: never a shed install.
         assert!(!install_iso_shed_boundary(
@@ -14274,7 +14435,7 @@ mod tests {
             assert!(store.publish(
                 store.membership(),
                 index + 8,
-                [frame.clone(), frame.clone(), frame]
+                std::array::from_fn(|_| frame.clone())
             ));
             for role in [
                 source_iso_batch::COMBINED,
@@ -14345,6 +14506,7 @@ mod tests {
             iso_member: None,
             terminal_failure: terminal_failure.clone(),
             startup_ready: None,
+            preparation_deadline: PREPARATION_DEADLINE,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: std::env::temp_dir().join(format!(
@@ -15758,21 +15920,15 @@ mod tests {
     /// take's own start barrier must let it catch up.
     #[test]
     fn source_iso_take_survives_one_encoder_pausing_at_its_start() {
-        let make_store = || Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
-        let (primary, screen, camera) = (make_store(), make_store(), make_store());
-        let batches = Arc::new(SourceIsoBatchStore::default());
-        let _barrier = RecordingStartBarrier::new(
-            3,
-            Some(primary.clone()),
-            30,
-            0,
-            Some(CompositorSourceIsoFrameStores {
-                screen: screen.clone(),
-                camera: camera.clone(),
-                camera_size: (4, 4),
-                batches: batches.clone(),
-            }),
-        );
+        let primary = Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
+        let leg = crate::compositor::SourceIsoCameraLeg {
+            camera_id: "camera:1".into(),
+            size: (4, 4),
+        };
+        let iso = CompositorSourceIsoFrameStores::new(true, vec![leg]);
+        let (screen, camera) = (iso.screen.clone(), iso.cameras[0].store.clone());
+        let batches = iso.batches.clone();
+        let _barrier = RecordingStartBarrier::new(3, Some(primary.clone()), 30, 0, Some(iso));
         let at = Instant::now();
         let clock = |index: u64, now: Instant| {
             IsoCompositorContentClock::for_tick(at, index + 1, 30, now, true, now)
@@ -15802,6 +15958,7 @@ mod tests {
                 publish_test_compositor_frame(store, index + 1, 4, 4, &[0; 24]);
                 store.lock().unwrap().latest()
             });
+            let frames = std::array::from_fn(|role| frames.get(role).cloned().flatten());
             assert!(batches.publish(batches.membership(), index + 1, frames));
             for role in roles {
                 // The Camera encoder stands still after its first picture.
@@ -15817,8 +15974,113 @@ mod tests {
                 "the Camera file ended at picture {index}: {sequence:?}"
             );
         }
-        assert_eq!(batches.membership().active, [true; 3]);
+        assert_eq!(batches.membership().active[..3], [true; 3]);
         assert_eq!(batches.shed_frames(source_iso_batch::SCREEN), None);
+    }
+
+    /// Plan 279 M7: a computer that runs three encoders at once keeps the
+    /// Screen file and the first camera's; the take starts without the others.
+    #[test]
+    fn only_a_further_cameras_file_goes_without_an_encoder() {
+        const LIMIT: &str = "no encoder: The type is unsupported. (0xC00D6D76)";
+        let make_store = || Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
+        let leg = |number| crate::compositor::SourceIsoCameraLeg {
+            camera_id: format!("camera:{number}"),
+            size: (4, 4),
+        };
+        let combined = make_store();
+        let iso = CompositorSourceIsoFrameStores::new(true, vec![leg(1), leg(2), leg(3)]);
+        let stores = [combined.clone(), iso.screen.clone()]
+            .into_iter()
+            .chain(iso.cameras.iter().map(|camera| camera.store.clone()))
+            .collect::<Vec<_>>();
+        for store in &stores {
+            publish_test_compositor_frame(store, 7, 4, 4, &[42; 24]);
+        }
+        let membership = iso.batches.membership();
+        assert!(iso.batches.publish(
+            membership,
+            7,
+            std::array::from_fn(|role| stores.get(role)?.lock().unwrap().latest()),
+        ));
+        let barrier = RecordingStartBarrier::new(5, Some(combined), 30, 0, Some(iso.clone()));
+        let epoch = Arc::new(OnceLock::new());
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The cameras' threads first: the order they start in must not matter.
+        let workers: Vec<_> = stores
+            .iter()
+            .rev()
+            .map(|store| {
+                let (barrier, epoch) = (barrier.clone(), epoch.clone());
+                let (running, store) = (running.clone(), store.clone());
+                std::thread::spawn(move || -> Result<u64> {
+                    let stop = AtomicBool::new(false);
+                    let member = barrier.member_for(Some(&store));
+                    barrier.open_encoder(member.as_ref(), &stop, || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        let before = running.fetch_add(1, Ordering::SeqCst);
+                        anyhow::ensure!(before < 3, LIMIT);
+                        Ok(())
+                    })?;
+                    let (_, frame) = barrier.prepared(Some(store), &epoch, &stop)?;
+                    Ok(frame.context("a first frame")?.sequence)
+                })
+            })
+            .collect();
+        let mut started: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap().ok())
+            .collect();
+        started.reverse();
+        assert_eq!(started, [Some(7), Some(7), Some(7), None, None]);
+        assert!(epoch.get().is_some());
+        let active = iso.batches.membership().active;
+        assert_eq!(active, [true, true, true, false, false, false]);
+        assert!(iso.batches.refused(source_iso_batch::CAMERA + 1));
+        assert!(!iso.batches.refused(source_iso_batch::CAMERA));
+        // It never recorded, so it is no shed.
+        assert_eq!(iso.batches.shed_frames(source_iso_batch::CAMERA + 1), None);
+    }
+
+    /// A leg that can't start ends the wait of the others at once, with its own
+    /// words, wherever it is in the order.
+    #[test]
+    fn a_leg_that_cannot_start_ends_the_wait_of_the_others() {
+        let make_store = || Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
+        let leg = |number| crate::compositor::SourceIsoCameraLeg {
+            camera_id: format!("camera:{number}"),
+            size: (4, 4),
+        };
+        for failing in 0..4 {
+            let combined = make_store();
+            let iso = CompositorSourceIsoFrameStores::new(true, vec![leg(1), leg(2)]);
+            let stores = [combined.clone(), iso.screen.clone()]
+                .into_iter()
+                .chain(iso.cameras.iter().map(|camera| camera.store.clone()));
+            let barrier = RecordingStartBarrier::new(4, Some(combined), 30, 0, Some(iso.clone()));
+            let started_at = Instant::now();
+            let workers: Vec<_> = stores
+                .enumerate()
+                .map(|(place, store)| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || -> Result<()> {
+                        let stop = AtomicBool::new(false);
+                        let member = barrier.member_for(Some(&store));
+                        barrier.open_encoder(member.as_ref(), &stop, || {
+                            anyhow::ensure!(place != failing, "the driver is gone");
+                            Ok(())
+                        })?;
+                        barrier.prepared(Some(store), &Arc::new(OnceLock::new()), &stop)?;
+                        Ok(())
+                    })
+                })
+                .collect();
+            for worker in workers {
+                let error = worker.join().unwrap().expect_err("the take cannot start");
+                assert_eq!(error.to_string(), "the driver is gone");
+            }
+            assert!(started_at.elapsed() < Duration::from_secs(2));
+        }
     }
 
     #[test]

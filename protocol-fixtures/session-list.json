@@ -47,6 +47,7 @@
     "finalizationError": "An error",
     "takeId": "session-take",
     "recordingRole": "combined",
+    "sourceLabel": "Desk camera",
     "interruptionRecovery": "recovered",
     "voiceOnly": true,
     "endedEarly": {

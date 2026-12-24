@@ -262,6 +262,7 @@ export const HEALTH_KINDS: Record<string, HealthKindRow> = {
   // The take's files and its start.
   'separate-source-recordings-role-failed': { effect: 'custom' },
   'separate-source-recordings-shed': { effect: 'custom' },
+  'separate-source-recordings-encoder-limit': { effect: 'custom' },
   'recording-quality-not-100': { effect: 'custom' },
   'recording-startup-cadence-unsteady': { effect: 'custom' },
   'recording-output-stepped-down': { effect: 'custom' },
