@@ -959,3 +959,33 @@ async fn a_pick_is_no_older_cut_to_the_same_camera() {
     assert!(inner.shows_camera(&shows(true)));
     assert!(!inner.shows_camera(&shows(false)));
 }
+
+/// What viewers see can't change while a recording keeps its picture, so the
+/// close-up they see is neither changed nor removed in the settings.
+#[tokio::test]
+async fn a_fixed_picture_keeps_the_close_up_viewers_see() {
+    let (backend, studio) = studio();
+    let studio = Arc::new(studio);
+    let camera = one_camera_entry("a");
+    studio.set_close_up(&camera, Some(close_up::first())).await;
+    studio.cut_to_camera("a", true).await.unwrap();
+    let mut status = studio.lock().session.status().clone();
+    status.session_id = Some("s1".into());
+    status.state = videorc_protocol::RecordingState::Recording;
+    status.accepts_live_scene_edits = Some(false);
+    studio.lock().session.set_status_for_test(status);
+    assert!(studio.picture_is_fixed());
+
+    let saved = || studio.lock().settings.get(keys::SETTINGS).cloned();
+    let before = saved();
+    let asked = backend.asked.lock().unwrap().len();
+    let mut notices = studio.notices();
+    studio.set_close_up(&camera, None).await;
+    let Ok(NoticeCommand::Show(toast)) = notices.try_recv() else {
+        panic!("a toast");
+    };
+    assert_eq!(toast.title, super::super::fixed_picture::copy::SCENE);
+    assert_eq!(saved(), before);
+    assert!(before.is_some());
+    assert_eq!(backend.asked.lock().unwrap().len(), asked);
+}

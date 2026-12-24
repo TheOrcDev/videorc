@@ -1008,6 +1008,8 @@ impl<B: StudioBackend> Studio<B> {
             && next.is_none()
         {
             self.name_whole_camera(&camera.id);
+            self.publish();
+            let _ = self.flush_settings().await;
         }
         if next.is_none() {
             // The list held it for its close-up: nobody would find the switch
