@@ -7813,6 +7813,16 @@ async fn start_session_with_timeline(
         // only: the recording file when one is written (plan 218 S2), and
         // nothing at all (`N/A`) when that output is a fifo leg.
         let progress_describes_recording = params.output.record_enabled;
+        let mut legacy_pictures = (progress_describes_recording && !use_encoder_bridge)
+            .then(|| {
+                LegacyPictureMeter::for_capture(
+                    &capture.video,
+                    params.sources.screen_id.as_deref(),
+                    target_fps,
+                )
+            })
+            .flatten();
+        let streaming = params.output.stream_enabled;
         let stream_targets_snapshot = stream_targets_snapshot.clone();
         let ffmpeg_audio_reply_sender = ffmpeg_audio_reply_sender;
         let ffmpeg_live_audio_session = ffmpeg_live_audio_stderr_session;
@@ -7837,6 +7847,7 @@ async fn start_session_with_timeline(
             let mut last_stream_health_published_at = Instant::now();
             let mut encoded_video_meter = EncodedVideoMeter::default();
             let mut encoder_pace = MediaPaceSinceFirstOutput::default();
+            let mut progress_frames = 0_u64;
             let mut direct_pulse_microphone_loss_seen = false;
             let mut direct_pulse_microphone_loss_reported = false;
             let stderr_reached_eof = loop {
@@ -7965,9 +7976,21 @@ async fn start_session_with_timeline(
                 if let Some(delta) = parse_ffmpeg_stream_health(trimmed) {
                     pending_stream_health.merge(delta);
                 }
+                if let Some(frames) = parse_ffmpeg_progress_frames(trimmed) {
+                    progress_frames = frames;
+                }
                 let progress_report_ended = is_ffmpeg_progress_report_boundary(trimmed);
                 if progress_report_ended {
                     encoder_pace.observe(Instant::now(), progress_beacon.media_micros());
+                    if let Some(meter) = legacy_pictures.as_mut() {
+                        meter.watch(
+                            &log_state,
+                            &log_session_id,
+                            streaming,
+                            Instant::now(),
+                            progress_frames,
+                        );
+                    }
                 }
                 let publish_stream_health = progress_report_ended
                     && (trimmed == "progress=end"
@@ -26039,7 +26062,8 @@ fn ffmpeg_args_with_encoder_and_replay(
     if primary_output {
         args.extend(["-map".to_string(), "[v_main]".to_string()]);
         append_audio_output_args(&mut args, &input_layout);
-        append_h264_encoding_args_for_platform(
+        // `-r` would encode a repeat for every picture a slow computer missed.
+        append_h264_encoding_args_for_platform_preserving_input_timestamps(
             &mut args,
             &params.output.video,
             encoder.platform,
@@ -26085,7 +26109,7 @@ fn ffmpeg_args_with_encoder_and_replay(
 
     if let Some(replay) = replay {
         let mut encoder_args = Vec::new();
-        append_h264_encoding_args_for_platform(
+        append_h264_encoding_args_for_platform_preserving_input_timestamps(
             &mut encoder_args,
             &params.output.video,
             encoder.platform,
@@ -27569,6 +27593,27 @@ fn recording_video_filter_for_encoder(
     }
 }
 
+/// The black canvas of a legacy scene, one for each picture of the captured
+/// input (FFmpeg's input 0), at that picture's time.
+///
+/// A `color` source ticks at the output rate by itself, and each tick is
+/// composed, converted and encoded. A computer that can't do that in time fell
+/// into a loop: FFmpeg read no screen meanwhile, then drew a repeat for every
+/// tick of the gap, so the next gap was longer. 20 s of recording at 4K 60 left
+/// 1 to 6 s of video (hosted Macs, 2026-12-24). Linux's raw bridge had the same
+/// loop (issue #984). Paced by the capture, a slow computer draws fewer
+/// pictures and the video keeps its length.
+///
+/// The captured picture itself is cut off: two of its pixels carry the canvas,
+/// two pixels to the left of what stays.
+fn scene_canvas_filter(input_layout: &InputLayout, width: u32, height: u32) -> String {
+    format!(
+        "[{}:v]setpts=PTS-STARTPTS,crop=2:2:0:0,format=rgba,pad={}:{height}:0:0:black,crop={width}:{height}:2:0,setsar=1",
+        input_layout.video_input_index,
+        width + 2
+    )
+}
+
 fn scene_video_filter(
     scene: &Scene,
     capture: &CaptureInputs,
@@ -27578,19 +27623,17 @@ fn scene_video_filter(
     let video = &params.output.video;
     let width = video.width.max(1);
     let height = video.height.max(1);
-    let fps = video.fps.max(1);
     let background = scene
         .background
         .as_ref()
         .filter(|background| !background.managed_asset_path.trim().is_empty());
+    let canvas = scene_canvas_filter(input_layout, width, height);
     let mut graph = match background {
         Some(background) => vec![
-            format!("color=c=black:s={width}x{height}:r={fps}[scene_canvas_base]"),
-            scene_background_canvas_filter(background, width, height, fps),
+            format!("{canvas}[scene_canvas_base]"),
+            scene_background_canvas_filter(background, width, height),
         ],
-        None => vec![format!(
-            "color=c=black:s={width}x{height}:r={fps}[scene_canvas0]"
-        )],
+        None => vec![format!("{canvas}[scene_canvas0]")],
     };
     let mut canvas_label = "scene_canvas0".to_string();
     let mut layer_index = 0usize;
@@ -27640,21 +27683,24 @@ fn scene_video_filter(
     if layer_index == 0 {
         graph.push("[scene_canvas0]null[v]".to_string());
     } else {
-        graph.push(format!("[{canvas_label}]fps={fps}[v]"));
+        // No `fps=` here: on a slow computer it would draw the missing
+        // pictures again, each at the full price of an encoded one.
+        graph.push(format!("[{canvas_label}]null[v]"));
     }
     graph.join(";")
 }
 
+/// Draws the picture once and keeps it (`repeatlast`): fitting it again for
+/// every tick cost more than all the rest of a 4K picture.
 fn scene_background_canvas_filter(
     background: &EffectiveSceneBackground,
     width: u32,
     height: u32,
-    fps: u32,
 ) -> String {
     let path = escape_filter_path(&background.managed_asset_path);
     let fit = scene_background_fit_filter(&background.fit, width, height);
     format!(
-        "movie=filename='{path}',loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB,{fit},format=rgba[scene_background];[scene_canvas_base][scene_background]overlay=x=0:y=0:shortest=0:repeatlast=1[scene_canvas0]"
+        "movie=filename='{path}',trim=end_frame=1,{fit},format=rgba[scene_background];[scene_canvas_base][scene_background]overlay=x=0:y=0:shortest=0:repeatlast=1[scene_canvas0]"
     )
 }
 
@@ -34372,6 +34418,114 @@ impl EncodedVideoMeter {
         self.last = Some((total_bytes, media_micros));
         sample
     }
+}
+
+/// How many pictures a second FFmpeg really writes when it draws the scene
+/// itself (the legacy graph, 4K 60 on a Mac), so the encoder bridge's own watch
+/// has nothing to count. [`scene_canvas_filter`] keeps FFmpeg's media clock in
+/// step on a computer that is too slow, so the encoder's pace reads healthy
+/// there: only the pictures show it.
+#[derive(Debug)]
+struct LegacyPictureMeter {
+    started: Instant,
+    /// What the recording should reach: a screen gives no more pictures than
+    /// it refreshes, and a 30 Hz one is not a slow computer.
+    target_fps: u32,
+    window: Option<(Instant, u64)>,
+    watch: crate::encoder_bridge::RecordingFpsWatch,
+}
+
+/// One picture more or less moves a window this long by half a picture a second.
+const LEGACY_PICTURE_WINDOW: Duration = Duration::from_secs(2);
+
+impl LegacyPictureMeter {
+    /// `None` when nothing says how many pictures the capture should give: a
+    /// camera slows down by itself in a dark room.
+    fn for_capture(video: &VideoInput, screen_id: Option<&str>, fps: u32) -> Option<Self> {
+        if !matches!(video, VideoInput::MacScreen { .. }) {
+            return None;
+        }
+        let refresh_hz = crate::screen_capture::display_refresh_hz(screen_id?)?;
+        Some(Self::new(Instant::now(), fps, refresh_hz))
+    }
+
+    /// `refresh_hz` is 0 for a display that doesn't say (a built-in one).
+    fn new(started: Instant, fps: u32, refresh_hz: f64) -> Self {
+        let target_fps = if refresh_hz >= 1.0 {
+            fps.min(refresh_hz.round() as u32)
+        } else {
+            fps
+        };
+        Self {
+            started,
+            target_fps,
+            window: None,
+            watch: crate::encoder_bridge::RecordingFpsWatch::default(),
+        }
+    }
+
+    /// Pictures a second since the last window, at a progress report's end.
+    fn sample(&mut self, at: Instant, frames: u64) -> Option<f64> {
+        let Some((since, before)) = self.window else {
+            // Before the first picture FFmpeg is still starting.
+            if frames > 0 {
+                self.window = Some((at, frames));
+            }
+            return None;
+        };
+        let span = at.saturating_duration_since(since);
+        if span < LEGACY_PICTURE_WINDOW {
+            return None;
+        }
+        self.window = Some((at, frames));
+        Some(frames.saturating_sub(before) as f64 / span.as_secs_f64())
+    }
+
+    /// Says once a session that the recording is falling behind, in the words
+    /// and at the limit the encoder bridge uses.
+    fn watch(
+        &mut self,
+        state: &AppState,
+        session_id: &str,
+        streaming: bool,
+        at: Instant,
+        frames: u64,
+    ) {
+        let Some(fps) = self.sample(at, frames) else {
+            return;
+        };
+        // Stopping also slows FFmpeg down, and only a kept file can end choppy.
+        if !state.recording.try_lock().is_ok_and(|active| {
+            active.as_ref().is_some_and(|active| {
+                active.session_id == session_id
+                    && !active.stop_requested
+                    && !active.performance_check
+                    && !active.replay_only
+            })
+        }) {
+            return;
+        }
+        let now_ms = at.saturating_duration_since(self.started).as_millis();
+        if crate::encoder_bridge::recording_fps_watch_update(
+            &mut self.watch,
+            session_id,
+            Some(fps),
+            self.target_fps,
+            now_ms,
+        ) {
+            let _ = emit_health_event(
+                state,
+                Some(session_id),
+                HealthLevel::Warn,
+                "recording-degraded",
+                &crate::encoder_bridge::recording_degraded_message(streaming, fps, self.target_fps),
+            );
+        }
+    }
+}
+
+fn parse_ffmpeg_progress_frames(line: &str) -> Option<u64> {
+    line.trim().strip_prefix("frame=")?.trim().parse().ok()
 }
 
 fn parse_ffmpeg_stream_health(line: &str) -> Option<ParsedStreamHealthDelta> {
@@ -56374,10 +56528,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             arg_value(&args, "-force_key_frames"),
             Some("expr:gte(t,n_forced*2)")
         );
-        let fps = arg_value(&args, "-r")
-            .and_then(|value| value.parse::<u32>().ok())
-            .expect("fps arg present");
-        let expected_gop = (fps * 2).to_string();
+        // The graph's own timestamps: `-r` would encode the ticks a slow
+        // computer left out.
+        assert_eq!(arg_value(&args, "-r"), None);
+        assert_eq!(arg_value(&args, "-fps_mode"), Some("vfr"));
+        let expected_gop = (params.output.video.fps * 2).to_string();
         assert_eq!(arg_value(&args, "-g"), Some(expected_gop.as_str()));
         assert!(args.contains(&"8000k".to_string()));
         assert!(args.iter().any(|arg| arg.contains("pad=2560:1440")));
@@ -56943,7 +57098,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
         let filter = arg_value(&args, "-filter_complex").unwrap();
         let camera_layer = filter.find("[1:v]setpts=PTS-STARTPTS").unwrap();
-        let screen_layer = filter.find("[0:v]setpts=PTS-STARTPTS").unwrap();
+        // The canvas reads the screen too, before every layer.
+        let screen_layer = filter.rfind("[0:v]setpts=PTS-STARTPTS").unwrap();
         let first_overlay = filter.find("[scene_canvas0][scene_layer0]").unwrap();
         let second_overlay = filter.find("[scene_canvas1][scene_layer1]").unwrap();
         assert!(camera_layer < screen_layer, "{filter}");
@@ -61329,6 +61485,116 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 media_micros + half * 500_000,
             );
         }
+    }
+
+    /// A legacy scene has only the pictures of its capture: no part of the graph
+    /// or of an output may tick by itself or repeat one.
+    #[test]
+    fn a_legacy_scene_takes_every_picture_from_the_capture() {
+        for background in [false, true] {
+            let mut params = base_params(true, false);
+            params.output.video.fps = 60;
+            let mut scene = scene_with_sources(vec![scene_source(
+                "screen",
+                SceneSourceKind::Screen,
+                scene_transform(0.0, 0.0, 1.0, 1.0),
+                true,
+            )]);
+            if background {
+                scene.background = Some(EffectiveSceneBackground {
+                    asset_id: "builtin-bg-01".to_string(),
+                    managed_asset_path: "/Users/me/Application Support/Videorc/code-demo.webp"
+                        .to_string(),
+                    fit: BackgroundFit::Fill,
+                    scale: 100.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur_px: 0.0,
+                    dim_percent: 0.0,
+                    saturation_percent: 100.0,
+                    vignette_percent: 0.0,
+                    visibility_percent: 20.0,
+                    live: None,
+                });
+            }
+            params.scene = Some(scene);
+            let replay = ReplayOutput {
+                dir: PathBuf::from("/tmp/videorc-ring"),
+                seconds: 10,
+            };
+            let args = ffmpeg_args_with_encoder_and_replay(
+                &CaptureInputs {
+                    video: VideoInput::MacScreen { index: 3 },
+                    camera_index: None,
+                    microphone: None,
+                },
+                &params,
+                Some(Path::new("/tmp/videorc-test.mkv")),
+                &[],
+                None,
+                &ResolvedFfmpegH264Encoder::for_platform(FfmpegH264Platform::Macos),
+                Some(&replay),
+            )
+            .unwrap();
+
+            let filter = arg_value(&args, "-filter_complex").unwrap();
+            let canvas = filter.split(';').next().unwrap();
+            assert!(canvas.starts_with("[0:v]setpts=PTS-STARTPTS,"), "{filter}");
+            for ticks_by_itself in ["color=c=", "loop=", "fps=60"] {
+                assert!(!filter.contains(ticks_by_itself), "{filter}");
+            }
+            // The recording and the Clips ring, each with its own encoder.
+            let modes = args.windows(2).filter(|pair| pair == &["-fps_mode", "vfr"]);
+            assert_eq!(modes.count(), 2, "{args:?}");
+            assert!(!args.iter().any(|arg| arg == "-r"), "{args:?}");
+        }
+    }
+
+    /// Runs FFmpeg (test sources only): the canvas is black in every pixel and
+    /// has one picture for each captured one, here 40 in two seconds.
+    #[test]
+    #[ignore = "spawns ffmpeg; run on recording-studio hosts"]
+    fn the_scene_canvas_is_black_and_follows_the_capture() {
+        let input_layout = InputLayout {
+            video_input_index: 0,
+            camera_input_index: None,
+            screen_overlay_input_index: None,
+            audio_inputs: Vec::new(),
+            microphone_graph_gain: false,
+            microphone_is_linux_pulse: false,
+        };
+        let graph = format!("{}[v]", scene_canvas_filter(&input_layout, 64, 36));
+        let output = std::process::Command::new(crate::ffmpeg::default_ffmpeg_path())
+            .args(["-hide_banner", "-v", "error", "-f", "lavfi"])
+            .args(["-i", "color=c=white:s=128x72:r=20:d=2,format=nv12"])
+            .args(["-filter_complex", &graph, "-map", "[v]"])
+            .args(["-fps_mode", "vfr", "-pix_fmt", "rgb24"])
+            .args(["-f", "rawvideo", "pipe:1"])
+            .output()
+            .expect("FFmpeg runs");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout.len(), 40 * 64 * 36 * 3);
+        assert!(output.stdout.iter().all(|value| *value == 0));
+    }
+
+    #[test]
+    fn legacy_pictures_are_counted_over_the_wall_clock() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut meter = LegacyPictureMeter::new(start, 60, 0.0);
+        assert_eq!(meter.sample(at(0), 0), None, "still starting");
+        assert_eq!(meter.sample(at(3_000), 10), None, "the first picture");
+        assert_eq!(meter.sample(at(4_000), 26), None, "too short to judge");
+        assert_eq!(meter.sample(at(5_000), 42), Some(16.0));
+        assert_eq!(meter.sample(at(7_000), 162), Some(60.0));
+        // The screen's own rate is the most a recording can reach.
+        for (refresh_hz, target) in [(0.0, 60), (30.0, 30), (59.94, 60), (120.0, 60)] {
+            let meter = LegacyPictureMeter::new(start, 60, refresh_hz);
+            assert_eq!(meter.target_fps, target, "{refresh_hz} Hz");
+        }
+        assert_eq!(parse_ffmpeg_progress_frames("frame=162"), Some(162));
+        assert_eq!(parse_ffmpeg_progress_frames("frame= 2224 fps= 29"), None);
+        assert_eq!(parse_ffmpeg_progress_frames("drop_frames=2"), None);
     }
 
     #[test]

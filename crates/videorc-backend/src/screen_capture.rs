@@ -418,6 +418,18 @@ pub fn parse_screencapturekit_display_id(id: &str) -> Option<u32> {
     id.strip_prefix(SCREEN_CAPTUREKIT_PREFIX)?.parse().ok()
 }
 
+/// How often a display refreshes, 0 when it doesn't say. `None` for an id that
+/// names no connected display.
+#[cfg(target_os = "macos")]
+pub fn display_refresh_hz(screen_id: &str) -> Option<f64> {
+    macos::display_refresh_hz(parse_screencapturekit_display_id(screen_id)?)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn display_refresh_hz(_screen_id: &str) -> Option<f64> {
+    None
+}
+
 pub fn parse_screencapturekit_window_id(id: &str) -> Option<u32> {
     id.strip_prefix(WINDOW_CAPTUREKIT_PREFIX)?.parse().ok()
 }
@@ -1975,6 +1987,11 @@ pub(crate) mod macos {
             (Some(width), Some(height)) => (width, height),
             _ => (fallback_width, fallback_height),
         }
+    }
+
+    pub(super) fn display_refresh_hz(display_id: CGDirectDisplayID) -> Option<f64> {
+        let mode = CGDisplayCopyDisplayMode(display_id)?;
+        Some(CGDisplayMode::refresh_rate(Some(&mode)))
     }
 
     fn display_dimension_detail(
