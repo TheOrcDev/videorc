@@ -11899,6 +11899,46 @@ async fn a_second_camera_that_begins_to_run_gets_its_box() {
     assert_eq!(sent_cameras(&backend), json!(["camera:3"]));
 }
 
+/// A session says which sources it has; that is news, not a wish. Its other
+/// cameras are the scene's: one the app didn't send (another client's, or its
+/// own from a moment ago) stays on stream and is never answered with a scene.
+#[tokio::test]
+async fn the_cameras_a_session_confirms_send_no_scene() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    let both = cameras_status(&["camera:1", "camera:2"]);
+    let confirm = async |cameras: Value| {
+        let snapshot = serde_json::from_value(json!({
+            "sessionId": "rec-1", "sourceRevision": 1,
+            "confirmed": { "cameraId": "camera:1", "cameras": cameras, "testPattern": false },
+        }))
+        .unwrap();
+        let current = studio.snapshot().settings.capture_doc["sources"].clone();
+        let confirmed = videorc_app_core::studio::live_sources::confirmed_source_selection(
+            &current,
+            &snapshot,
+            &[],
+        );
+        studio.note_session_sources_confirmed(confirmed).await;
+        studio.cameras_changed(Some(&both), &both).await;
+        settled(&studio).await;
+    };
+
+    // One camera in the app's scene, two in the session's.
+    assert!(apply(&studio, "default-camera-only").await);
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let sent = layout_commits(&backend).len();
+    confirm(json!(["camera:2"])).await;
+    assert_eq!(layout_commits(&backend).len(), sent);
+
+    // Two in the app's scene, and the session still names the one before.
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    let sent = layout_commits(&backend).len();
+    confirm(json!(["camera:3"])).await;
+    assert_eq!(layout_commits(&backend).len(), sent);
+    assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+}
+
 /// Plan 279 with a recording whose picture is fixed: no cut and no second
 /// camera, with the same notice, and nothing written. A change of the cameras
 /// nobody asked for says nothing and goes out when the recording has ended.
