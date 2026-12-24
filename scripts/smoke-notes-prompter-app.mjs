@@ -95,6 +95,14 @@ async function main() {
     await sleep(3400)
 
     const run = await watch(6000)
+    // A step moves the text already painted. The window is drawn again for the
+    // time left, and when a line has gone by.
+    const paints = run.after.paints - run.before.paints
+    check(
+      'draws the window only when it has to',
+      paints > run.seconds * 3 + 3 ? [`${paints} paints in ${run.seconds.toFixed(1)} s`] : [],
+      { paints }
+    )
     check('plays', [...redrawFailures({ ...run, scale }), ...paceFailures(run)], {
       px: +(run.before.remainingPx - run.after.remainingPx).toFixed(1),
       redraws: run.after.draws - run.before.draws,
