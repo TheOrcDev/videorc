@@ -1672,7 +1672,7 @@ pub(crate) async fn wait_for_source_iso_audio_boundary(
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut readiness = tokio::time::interval(Duration::from_millis(5));
         while tap.offered_frames() < required_frames {
-            if let Some(error) = tap.terminal_failure() {
+            if let Some(error) = tap.failure_after_end() {
                 return Err(error);
             }
             readiness.tick().await;
@@ -2026,6 +2026,10 @@ async fn supervise_role(
             Ok(linux)
                 if linux.refused() || (linux.wrote_nothing() && linux.failure().is_none()) =>
             {
+                // Nobody reads its sound any more, so Stop doesn't wait for it.
+                if let Some(tap) = role_audio_tap(&taps, file) {
+                    tap.request_abort();
+                }
                 let _ = tap_close.await;
                 let why = if linux.refused() {
                     NoFile::EncoderLimit
@@ -2060,7 +2064,7 @@ async fn supervise_role(
         failure.get_or_insert(format!("Audio teardown failed: {error}"));
     }
     if let Some(error) =
-        role_audio_tap(&taps, writer.file).and_then(SourceAudioTap::terminal_failure)
+        role_audio_tap(&taps, writer.file).and_then(SourceAudioTap::failure_after_end)
     {
         failure.get_or_insert(error);
     }
@@ -2883,7 +2887,8 @@ mod tests {
     impl LinuxTake {
         /// A file's stand-in for FFmpeg does `opens` before it opens its input and
         /// `encoder` between its first picture and the rest: shell words with the
-        /// file's name in `$last`.
+        /// file's name in `$last`. It leaves with sound unread, as a real one does
+        /// at a file's end.
         /// With `main_misses`, Combined has no new pictures while the last camera
         /// is recorded.
         async fn record(seconds: f64, opens: &str, encoder: &str, main_misses: bool) -> Self {
@@ -2906,8 +2911,9 @@ mod tests {
             let ffmpeg = script(
                 "ffmpeg",
                 format!(
-                    r#"for a; do [ "$last" = -i ] && in=$a; last=$a; done
+                    r#"for a; do [ "$last" = -i ] && sound=${{sound-$a}} && in=$a; last=$a; done
 picture() {{ head -c {PICTURE} <&3; }}
+exec 4<"$sound"
 {opens}
 exec 3<"$in"
 picture >"$last"
@@ -2951,6 +2957,9 @@ echo "$(stat -Lc %s "${{last#file:}}")" | awk '{{ printf "{{\"format\":{{\"durat
                 size: (320, 180),
             });
             let frame_stores = CompositorSourceIsoFrameStores::new(true, legs.collect());
+            let taps = Arc::new(prepare_source_audio_taps(&id, &plan).unwrap());
+            // 10 s of sound: more than a pipe holds.
+            taps.offer_chunk(&vec![0.0; 960_000], None);
             let linux_encoder = crate::recording::select_linux_h264_encoder(
                 crate::recording::LinuxH264EncoderPreference::OpenH264,
                 None,
@@ -2982,7 +2991,7 @@ echo "$(stat -Lc %s "${{last#file:}}")" | awk '{{ printf "{{\"format\":{{\"durat
                     keep_original_media: true,
                     start_barrier: None,
                 },
-                Arc::new(SourceAudioTaps::default()),
+                taps,
             )
             .unwrap();
             let runtime = guard.runtime.as_ref().unwrap();

@@ -62,6 +62,8 @@ pub struct SourceAudioTap {
     owed_silence: Arc<AtomicU64>,
     writer: Mutex<Option<thread::JoinHandle<()>>>,
     failure: Arc<Mutex<Option<String>>>,
+    /// The muxer closed the FIFO before the tap did.
+    reader_left: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for SourceAudioTap {
@@ -91,17 +93,22 @@ impl SourceAudioTap {
         let dropped = Arc::new(AtomicU64::new(0));
         let owed_silence = Arc::new(AtomicU64::new(0));
         let failure = Arc::new(Mutex::new(None));
+        let reader_left = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel::<TapChunk>(TAP_QUEUE_CHUNKS);
         let writer = {
             let path = path.clone();
             let stop = stop.clone();
             let owed_silence = owed_silence.clone();
             let failure = failure.clone();
+            let reader_left = reader_left.clone();
             thread::Builder::new()
                 .name(format!("videorc-source-audio-tap-{label}"))
                 .spawn(move || {
                     if let Err(error) = run_tap_writer(&path, &stop, receiver, &owed_silence, label)
                     {
+                        if error.kind() == std::io::ErrorKind::BrokenPipe {
+                            reader_left.store(true, Ordering::Release);
+                        }
                         *failure.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(error.to_string());
                     }
@@ -122,6 +129,7 @@ impl SourceAudioTap {
             dropped,
             owed_silence,
             failure,
+            reader_left,
             writer: Mutex::new(writer),
         }
     }
@@ -139,6 +147,15 @@ impl SourceAudioTap {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// The failure once the file's end is set. On Linux FFmpeg leaves as soon as
+    /// it has the sound for the last picture, often before the tap has written
+    /// all of its own. Its exit status and the file's length then tell whether
+    /// the file is whole.
+    pub fn failure_after_end(&self) -> Option<String> {
+        let left = cfg!(target_os = "linux") && self.reader_left.load(Ordering::Acquire);
+        self.terminal_failure().filter(|_| !left)
     }
 
     pub fn path(&self) -> &Path {
@@ -363,6 +380,7 @@ mod tests {
             owed_silence: Arc::new(AtomicU64::new(0)),
             writer: Mutex::new(None),
             failure: Arc::new(Mutex::new(None)),
+            reader_left: Arc::new(AtomicBool::new(false)),
         };
         (tap, receiver)
     }
