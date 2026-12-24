@@ -3009,7 +3009,7 @@ mod tests {
         assert_eq!(
             read_linux_v4l2_topology(
                 &SysfsTopologyRoots::default(),
-                Path::new("camera:srt:default"),
+                Path::new(crate::srt_camera::SRT_CAMERA_ID),
             ),
             CameraBusTopology::NonUsb
         );

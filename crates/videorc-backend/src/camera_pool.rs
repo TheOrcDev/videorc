@@ -2817,10 +2817,23 @@ mod tests {
             "third USB 2 camera should plan at 720p"
         );
 
-        // Closing the lowered camera releases its reservation and bumps revision.
+        // Taking the lowered camera off the ready list closes it, releases its
+        // reservation, and bumps revision.
         let rev_before = state.camera_reservations.revision();
         let lowered_slot_id = crate::preview_camera::camera_slot_id(&lowered_slot);
-        close_ready_camera(&state, &lowered_slot).await;
+        let kept: Vec<usize> = [1, 2, 3]
+            .into_iter()
+            .filter(|&n| numbered_fixture_device_id(n) != lowered.camera_id)
+            .collect();
+        let mut kept_ready = ready(&kept);
+        kept_ready.video = video_1080p();
+        set_ready_cameras(&state, kept_ready).await.unwrap();
+        let deadline = tokio::time::Instant::now() + LEFT_SCENE_GRACE + KEEPER_TICK * 3;
+        while state.camera_reservations.has_reservation(lowered_slot_id)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert!(!state.camera_reservations.has_reservation(lowered_slot_id));
         assert!(state.camera_reservations.revision() > rev_before);
 
