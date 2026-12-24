@@ -6951,8 +6951,6 @@ mod runtime {
     }
 }
 
-#[cfg(all(target_os = "windows", test))]
-pub(crate) use runtime::media_device_for_test;
 #[cfg(target_os = "windows")]
 #[allow(unused_imports)]
 pub(crate) use runtime::{
@@ -6963,6 +6961,9 @@ pub(crate) use runtime::{
     WindowsD3d11MediaClient, WindowsD3d11MediaThread, WindowsD3d11PreviewOffer,
     WindowsD3d11TestPatternSubmission, WindowsD3d11TicketedTexture, WindowsD3d11UploadPixels,
 };
+
+#[cfg(all(target_os = "windows", test))]
+pub(crate) use runtime::media_device_for_test;
 
 #[cfg(test)]
 mod tests {
